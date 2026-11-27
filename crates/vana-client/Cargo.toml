@@ -4,6 +4,12 @@ version = "1.0.16"
 edition = "2024"
 license = "MIT"
 
+# NativeActivity loads libvana_client.so (built as a cdylib only in release/build-android-apk.sh).
+# The desktop binary links the rlib and calls `entry`.
+[lib]
+name = "vana_client"
+crate-type = ["rlib"]
+
 [lints.clippy]
 # Long argument lists and nested types are accepted here (functions opted out one by one before).
 too_many_arguments = "allow"

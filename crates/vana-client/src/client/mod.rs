@@ -23750,6 +23750,14 @@ pub fn run(cfg: Config, drive: Drive) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub(crate) use android::{
+    android_activity_ptr, android_block_reentry, android_event_loop_running, android_resume_after_activity,
+    set_android_app,
+};
+
 /// The window's egui context: no egui keyboard zoom (Ctrl+0 / Ctrl+Plus / Ctrl+Minus are macro keys), and no quit
 /// shortcut (egui consumes Ctrl+Q, and we never act on its close).
 fn app_egui_context() -> egui::Context {
