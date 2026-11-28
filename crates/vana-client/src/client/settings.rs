@@ -1071,6 +1071,9 @@ pub struct SettingsUi {
     pub m_remove: Option<(usize, bool)>,
     /// The Material Maps strength the material pack's DATs row turns back on to (the last one on; Medium at first).
     material_last: u32,
+    /// The material pack's row switched Material Maps (the in-game Mods window hands only that and its list to the
+    /// app).
+    pub material_changed: bool,
     /// Extras: the Lua mods' pages after ours, and their changes for the app to apply (mod, key, value).
     pub mod_pages: Vec<ModPage>,
     pub mod_changes: Vec<(String, String, serde_json::Value)>,
@@ -1119,6 +1122,7 @@ impl SettingsUi {
             m_mods: (0, 0),
             m_remove: None,
             material_last: if c.material_maps > 0 { c.material_maps } else { 2 },
+            material_changed: false,
             mod_pages: Vec::new(),
             mod_changes: Vec::new(),
             tab_rows: Vec::new(),
@@ -2385,7 +2389,9 @@ impl SettingsUi {
             self.material_last = self.s.material_maps;
         }
         let to = if on { self.material_last } else { 0 };
-        self.dirty |= self.s.material_maps != to;
+        if self.s.material_maps != to {
+            (self.dirty, self.material_changed) = (true, true);
+        }
         self.s.material_maps = to;
         true
     }
@@ -2464,6 +2470,8 @@ impl SettingsUi {
             && m.tick(&mut self.s.mods)
         {
             self.dirty = true;
+            // The rows moved under an Uninstall question (it names a row by its place): it is not asked any more.
+            self.m_remove = None;
             // A Lua mod just installed starts at once (in game).
             let now = crate::modpack::lua_folders();
             for id in now.iter().filter(|id| !self.lua_names.contains(*id)) {
@@ -3402,7 +3410,7 @@ mod tests {
         // OFF turns Material Maps off; ON brings back its strength.
         ui.key(egui::Key::ArrowRight);
         ui.key(egui::Key::Enter);
-        assert_eq!((ui.s.material_maps, ui.dirty), (0, true));
+        assert_eq!((ui.s.material_maps, ui.dirty, ui.material_changed), (0, true, true));
         assert!(!ui.mods_rows(false).0[1].1);
         ui.mod_enable(1, true);
         assert_eq!(ui.s.material_maps, 3);

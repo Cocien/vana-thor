@@ -710,13 +710,16 @@ fn installed_materials() -> Option<String> {
 
 impl Mods {
     /// The material pack uninstalled: its folder moved aside at once (so the pack opened again finds none) and deleted
-    /// off the UI thread; the catalogue rows offer it again. False when it is not installed.
+    /// off the UI thread; the catalogue rows offer it again. False when it is not installed, or is being updated.
     pub fn remove_materials(&mut self) -> bool {
         let root = crate::config::data_dir();
         let dir = root.join(catalogue::MATERIALS);
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let gone = root.join(format!(".{}-removed-{stamp}", catalogue::MATERIALS));
-        if self.materials.is_none() || !dir.is_dir() {
+        // Not while it is being updated: the new copy would be put back after.
+        let busy = self.installing.as_ref().is_some_and(|i| i.0 == catalogue::MATERIALS)
+            || self.queue.iter().any(|id| id == catalogue::MATERIALS);
+        if self.materials.is_none() || busy || !dir.is_dir() {
             return false;
         }
         if let Err(e) = std::fs::rename(&dir, &gone) {
