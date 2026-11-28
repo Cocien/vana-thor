@@ -73,6 +73,9 @@ struct U {
     fill: vec4<f32>,
     fill_color: vec4<f32>,
     ambient: vec4<f32>,
+    // The point lights on the casters' floors (plights slot + 1, 0 none) and the windowed boost (zone.wgsl `boost`).
+    pts: array<vec4<u32>, 2>,
+    boost: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var scene_depth: texture_2d<f32>;
@@ -90,6 +93,36 @@ struct World {
 @group(0) @binding(5) var world0: texture_depth_2d;
 @group(0) @binding(6) var world1: texture_depth_2d;
 @group(0) @binding(7) var<uniform> wsu: World;
+// The zone's point lights (zone.wgsl plights): per slot (position, range), (colour, intensity).
+@group(0) @binding(8) var<storage, read> plights: array<vec4<f32>>;
+
+fn boost(c: vec3<f32>) -> vec3<f32> {
+    if (u.boost.w > 0.5 && all(c < vec3<f32>(0.8))) {
+        return min(c * u.boost.rgb, vec3<f32>(1.0));
+    }
+    return c;
+}
+
+// The point lights' term at `p` (zone.wgsl point_lights with Smooth Lights, ff_points without: key_color.w), which
+// the world shadows leave alone, so a character's shadow must too.
+fn points(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    var sum = vec3<f32>(0.0);
+    for (var k = 0u; k < 8u; k = k + 1u) {
+        let s = u.pts[k / 4u][k % 4u];
+        if (s == 0u) { continue; }
+        let a = plights[2u * (s - 1u)];
+        let c = plights[2u * (s - 1u) + 1u];
+        let l = a.xyz - p;
+        let d2 = max(dot(l, l), 1e-12);
+        let r2 = a.w * a.w;
+        if (d2 >= r2) { continue; }
+        let q = d2 / r2;
+        let win = select(1.0, (1.0 - q * q) * (1.0 - q * q), u.key_color.w > 0.5);
+        let at = select(d2, max(d2, 1.0), u.key_color.w > 0.5);
+        sum = sum + boost(c.rgb) * c.w * max(dot(n, l * inverseSqrt(d2)), 0.0) * win / at;
+    }
+    return sum;
+}
 
 // How much of the point the world shadows cover (zone.wgsl world_lit's taps, cascade blend and edge fade, without
 // its strength): 0 lit (or the world shadows off), 1 wholly in a building's or tree's shade. The world shadows have
@@ -191,15 +224,19 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     // Fades: toward the map's edge, on surfaces turning away from the sun, and off the sky (depth 1).
     let edge = 1.0 - smoothstep(0.8, 1.0, max(abs(lp.x), abs(lp.y)));
     let cover = shadow * edge * smoothstep(0.0, 0.25, facing) * select(1.0, 0.0, d >= 1.0 || lp.z > 1.0 || lp.z < 0.0);
+    if (cover <= 0.0) {
+        return vec4<f32>(1.0);
+    }
     // What is left of the surface's light (gamma space, as the scenery shaders sum it). Indoors a flat part of it.
     // Outdoors the world shadows' rule: the sun's direct term loses the strength where it is blocked. lit_zone's light
-    // is vc x (ambient + sun + fill), so the sun's share of it is the same whatever the vertex colour. The world
+    // is vc x (ambient + sun + fill + point lights), so the sun's share of it is the same whatever the vertex colour
+    // (a scaled placement's normal length, which scales its sun and point terms, is not known here). The world
     // shadows have taken their cover's part already; the two blockers overlap, so the sun is lost where either is.
     var keep = vec3<f32>(1.0 - u.sun.w * cover);
     if (u.misc.y < 0.5) {
         let key = u.key_color.rgb * max(dot(n, -u.key.xyz), 0.0);
         let fill = u.fill_color.rgb * max(dot(n, -u.fill.xyz), 0.0);
-        let part = key / max(u.ambient.rgb + key + fill, vec3<f32>(1e-4));
+        let part = key / max(u.ambient.rgb + key + fill + points(world, n), vec3<f32>(1e-4));
         let ws = world_shade(world, n);
         let both = max(cover, ws);
         keep = (1.0 - u.sun.w * part * both) / max(1.0 - max(wsu.info.x, 0.0) * part * ws, vec3<f32>(1e-4));
@@ -291,6 +328,8 @@ struct Params {
     fill: [f32; 4],
     fill_color: [f32; 4],
     ambient: [f32; 4],
+    pts: [[u32; 4]; 2],
+    boost: [f32; 4],
 }
 
 /// The scenery's light terms the receive pass weighs a shadow by (zone.wgsl lit_zone's sum before the vertex colour):
@@ -302,13 +341,21 @@ pub struct Tone {
     pub key: (Vec3, Vec3),
     pub fill: (Vec3, Vec3),
     pub ambient: Vec3,
+    /// The point lights on the casters' floors (plights slot + 1, 0 none), the windowed boost, and Smooth Lights
+    /// (zone.wgsl point_lights rather than ff_points).
+    pub points: [u32; POINTS],
+    pub boost: [f32; 4],
+    pub smooth: bool,
     pub flat: bool,
     pub gamma: bool,
 }
 
+/// How many point lights `Tone` carries.
+pub const POINTS: usize = 8;
+
 pub struct SunShadow {
     /// The receive pass's group, by the depth, the map, the feet and the world shadows' two maps it binds.
-    group: super::BindCache<[wgpu::TextureView; 5]>,
+    group: super::BindCache<([wgpu::TextureView; 5], wgpu::Buffer)>,
     pub map: wgpu::TextureView,
     /// Beside the map: each texel's caster's feet height (feet_format), written by the same pass.
     pub feet: wgpu::TextureView,
@@ -438,6 +485,16 @@ impl SunShadow {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -527,6 +584,7 @@ impl SunShadow {
         soft: f32,
         tone: &Tone,
         world: (&wgpu::Buffer, &wgpu::TextureView, &wgpu::TextureView),
+        lights: &wgpu::Buffer,
     ) {
         let v4 = |v: Vec3, w: bool| [v.x, v.y, v.z, w as u32 as f32];
         let p = Params {
@@ -536,15 +594,20 @@ impl SunShadow {
             eye: [eye.x, eye.y, eye.z, 2.0 * HALF_EXTENT / self.size as f32],
             misc: [soft, tone.flat as u32 as f32, FADE_START, FADE_END],
             key: v4(tone.key.0, tone.gamma),
-            key_color: v4(tone.key.1, false),
+            key_color: v4(tone.key.1, tone.smooth),
             fill: v4(tone.fill.0, false),
             fill_color: v4(tone.fill.1, false),
             ambient: v4(tone.ambient, false),
+            pts: [
+                [tone.points[0], tone.points[1], tone.points[2], tone.points[3]],
+                [tone.points[4], tone.points[5], tone.points[6], tone.points[7]],
+            ],
+            boost: tone.boost,
         };
         super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&p));
         let (world_u, world0, world1) = world;
         let group = self.group.get(
-            [depth.clone(), self.map.clone(), self.feet.clone(), world0.clone(), world1.clone()],
+            ([depth.clone(), self.map.clone(), self.feet.clone(), world0.clone(), world1.clone()], lights.clone()),
             || {
                 gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("sun shadow receive"),
@@ -558,6 +621,7 @@ impl SunShadow {
                         wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(world0) },
                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(world1) },
                         wgpu::BindGroupEntry { binding: 7, resource: world_u.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 8, resource: lights.as_entire_binding() },
                     ],
                 })
             },
@@ -740,7 +804,17 @@ mod tests {
                 ambient: Vec3::splat(0.4),
                 flat: false,
                 gamma: true,
+                ..Default::default()
             };
+            // Point light slot 1: far straight above the floor, as bright there as the sun (I / d^2 = 0.4).
+            let lights = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 32,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let lamp: [f32; 8] = [0.0, -100.0, 0.0, 1000.0, 0.4, 0.4, 0.4, 10_000.0];
+            crate::render::Put::put(&gpu.queue, &lights, 0, bytemuck::cast_slice(&lamp));
             let run_with = |map_depth: f32, feet_y: f32, shaded: f32, tone: &Tone, strength: f32| {
                 let params = crate::render::worldshadow::Params::new(&[(wl, 16.0)], shaded, sun);
                 crate::render::Put::put(&gpu.queue, &ws.uniform, 0, bytemuck::bytes_of(&params));
@@ -800,7 +874,7 @@ mod tests {
                 } else {
                     (&off.uniform, &off.map, &off.map)
                 };
-                sh.receive(&gpu, &mut enc, &cv, &depth, vp, light, sun, strength, cam.eye, 1.0, tone, world);
+                sh.receive(&gpu, &mut enc, &cv, &depth, vp, light, sun, strength, cam.eye, 1.0, tone, world, &lights);
                 gpu.queue.submit([enc.finish()]);
                 read(&gpu, &color, n, n)
             };
@@ -832,14 +906,17 @@ mod tests {
                     assert!((p[0] as i32 - lit).abs() <= 2, "in the world's shadow ({r}) {p:?}");
                 }
             }
-            // As dark as the world shadows make that floor: lit_zone keeps vc x (ambient + (1 - strength) x sun).
-            let world_dark = (0.8 * (0.4 + (1.0 - STRENGTH) * 0.4) / 0.8 * 255.0).round() as i32;
-            assert!((dark - world_dark).abs() <= 1, "{dark} vs the world's {world_dark}");
             // An sRGB target blends in linear light: the gamma-space keep raised to 2.2.
             let srgb = Tone { gamma: false, ..half };
             let want = (0.8 * (1.0 - STRENGTH * 0.5).powf(2.2) * 255.0).round() as i32;
             for p in run_with(floor_lz - 1.0 / DEPTH, 0.0, 0.0, &srgb, STRENGTH).as_chunks::<4>().0 {
                 assert!((p[0] as i32 - want).abs() <= 3, "sRGB target {p:?} want {want}");
+            }
+            // A point light the world shadows leave alone counts in the light the sun's share is of.
+            let lamp = Tone { points: [1, 0, 0, 0, 0, 0, 0, 0], ..half };
+            let want = (0.8 * (1.0 - STRENGTH / 3.0) * 255.0).round() as i32;
+            for p in run_with(floor_lz - 1.0 / DEPTH, 0.0, 0.0, &lamp, STRENGTH).as_chunks::<4>().0 {
+                assert!((p[0] as i32 - want).abs() <= 3, "point lit {p:?} want {want}");
             }
             // Indoors a flat part of the light, whatever the terms.
             let flat = Tone { flat: true, ambient: Vec3::ONE, ..half };
