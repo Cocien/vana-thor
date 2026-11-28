@@ -3215,7 +3215,8 @@ impl Session<'_> {
         if self.zoned && (self.due || self.last_send.elapsed() >= Duration::from_millis(self.interval as u64)) {
             // The datagram the 0x00A forces carries the session's own sends alone, also when the zone was loaded
             // already (a zone-in into the scene we stand in) and NetCommand::ZoneLoaded beat it here.
-            let game = self.loaded && !std::mem::take(&mut self.due);
+            let forced = std::mem::take(&mut self.due);
+            let game = self.loaded && !forced;
             let parked = park(game, &mut self.queue, &mut self.early);
             let stepped = step_interval(self.interval, self.base, self.map.lag());
             if stepped != self.interval {
