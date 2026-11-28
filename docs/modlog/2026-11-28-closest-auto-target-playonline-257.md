@@ -36,6 +36,9 @@ Read again for this, and brought to the game's rule where ours differed:
   field updates all under mask 0x20 clear). Ours read it from 0x00E only, so a player never had one and the pick's
   team case could not happen; `net::entity` reads it from 0x00D too. <bt> (FUN_10077d80) compares the same field on
   any actor with a model. LSB sends 0 there for players.
+- `<bt>`, FUN_10077d80: the first slot of 0..0x8ff with a model (+0xa0) whose +0x188 is the id of one of our party's
+  members (the walk FUN_100e8cc0(0) / FUN_100e8db0, us included) and whose status is not 2 or 3. Ours tested HP above
+  0 and no model; `textcmd::battle_rule` is the game's test.
 
 The team byte is 0x00D / 0x00E u8 @0x29 (0x037: u32 @0x34 >> 21), `Marks::alleg` / `World::my_team`. Not seen live:
 no server here sets Belligerency sides.

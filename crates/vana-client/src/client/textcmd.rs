@@ -357,14 +357,22 @@ fn current_target(w: &World) -> Option<(u32, u16)> {
     w.entities.get(&t).map(|e| (t, e.index))
 }
 
-/// FUN_10077d80: the first living actor claimed by a party member. It wants the actor's model (+0xa0), which
-/// FUN_10096640 frees on a despawned slot: a parked slot is never the battle target.
+/// FUN_10077d80's test of one slot: a model (+0xa0), +0x188 a party member's id, status (+0x170) not 2 or 3. It
+/// reads no HP and no kind: a player whose 0x00D names a party member there counts as a monster does.
+fn battle_rule(model: bool, claim: u32, party: &[u32], status: u8) -> bool {
+    model && claim != 0 && party.contains(&claim) && !matches!(status, 2 | 3)
+}
+
+/// FUN_10077d80: the first slot with a model that a party member claimed and that is not dead. FUN_10096640 frees
+/// the model on a despawned slot: a parked slot is never the battle target.
 fn battle_target(w: &World) -> Option<(u32, u16)> {
     let party: Vec<u32> = w.party.members().map(|m| m.id).filter(|&id| id != 0).chain([w.my_id]).collect();
     let mut found: Vec<(u32, u16)> = w
         .entities
         .iter()
-        .filter(|(id, e)| e.hpp > 0 && e.claim != 0 && party.contains(&e.claim) && !super::event::is_parked(w, **id))
+        .filter(|(id, e)| {
+            battle_rule(has_model(w, **id), e.claim, &party, e.motion.status) && !super::event::is_parked(w, **id)
+        })
         .map(|(id, e)| (*id, e.index))
         .collect();
     found.sort_by_key(|f| f.1);
@@ -3379,6 +3387,19 @@ fn bstpet_named(w: &World, word: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FUN_10077d80: `<bt>` wants a model, a party member's id in +0x188 and a status other than 2 / 3.
+    #[test]
+    fn battle_target_rule() {
+        let party = [0x0100_0004, 0x0100_0005];
+        assert!(battle_rule(true, 0x0100_0005, &party, 1));
+        assert!(battle_rule(true, 0x0100_0004, &party, 0));
+        assert!(!battle_rule(false, 0x0100_0005, &party, 1));
+        assert!(!battle_rule(true, 0, &party, 1));
+        assert!(!battle_rule(true, 0x0100_0006, &party, 1));
+        assert!(!battle_rule(true, 0x0100_0005, &party, 2));
+        assert!(!battle_rule(true, 0x0100_0005, &party, 3));
+    }
 
     /// FUN_10079c10: J / E always, G / F only without the European flag, anything else the client's language.
     #[test]
