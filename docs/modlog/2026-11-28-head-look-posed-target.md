@@ -9,8 +9,10 @@
 - Ours read the rest pose (the "*inf: retail reads the animated one*" left in the head look section). A hovering
   model floats by its idle motion: the Moogle's (model 82) point 3 is 0.35 above its feet at rest and 1.13 in idl0;
   a tome's (2290) is on the ground at rest and 1.02 up. Ordinary models move by a few hundredths (Hume, 300, 2289).
-- Now: `attach_point` reads the actor's CPU pose (Actor::bones) when it has one; every actor another actor looks at
-  (face target, our target, an event look's actor) is posed on the CPU in pose_actors, so the next frame's look reads
-  last frame's drawn point, as retail's vt+0x1c4 does. A target's first frame still gives the rest point (the look's
-  weight ramps in over it). The portrait camera keeps the rest point (steady framing, not a retail path).
+- Now: each frame the actors that heads look at are listed with the points looked at (WorldFrame::look_targets);
+  once posed and drawn, those points are read back from the GPU pose (render::points, key 3 << 62 | id << 16 | k),
+  relative to the actor root, so they carry the target's own head look and every other pose step the renderer does.
+  `look_point` adds the root and the bone-0 drop; until the first read-back (a frame or two, while the look's weight
+  ramps in) it falls back to `attach_point`, which now reads the CPU pose when the actor has one, else the rest pose.
+  The portrait camera keeps the rest point (steady framing, not a retail path).
 - Test: dat::npc::tests::hover_head_point_is_posed.
