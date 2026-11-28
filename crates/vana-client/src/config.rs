@@ -446,7 +446,8 @@ pub struct Config {
     /// (client/lamps.rs).
     pub lamp_lights: bool,
     /// Auto-target picks the closest monster fighting our side (in front first, else behind) and keeps us engaged;
-    /// not retail (the server picks in a front cone, or lets us go).
+    /// not retail (the server picks in a front cone, or lets us go), and never on a PlayOnline login, where it would
+    /// send target switches the game does not (client/target.rs `closest_on`).
     pub closest_auto_target: bool,
     /// Not retail (Settings' Light Shading Smooth): the scenery's point lights per pixel with a soft edge, in place of
     /// retail's per-vertex lights with a hard cut at the range.

@@ -1281,14 +1281,25 @@ fn pad_party_step(slots: &[Option<u32>], pick: Option<u32>, me: u32, inc: u32, d
     found.or_else(|| (inc & 0x200 != 0).then_some(me))
 }
 
-/// FUN_101514a0: while engaged with no target, the first attackable actor we claimed that is alive. With the closest
-/// auto-target, the closest one fighting our side instead, and the attack switched to it.
+/// FUN_1008e8d0: both on a Belligerency side (+0x1ff 8 or 9), and not the same one.
+fn opposed(mine: u8, theirs: u8) -> bool {
+    matches!(mine, 8 | 9) && matches!(theirs, 8 | 9) && mine != theirs
+}
+
+/// FUN_10159330 (from the per-frame FUN_101597b0): while engaged with no target, the first slot we claimed (+0x188)
+/// that is a monster (+0x120 bit 13) or on the other Belligerency side, targetable (+0x130 bit 7, +0x128 bit 4 clear),
+/// not dead (status 2 / 3) and with a model. It sends nothing. With the closest auto-target, the closest one fighting
+/// our side instead, and the attack switched to it.
 fn auto_target(w: &World) -> Option<u32> {
     if closest_on(w) {
         return closest(w, None, None);
     }
     let alive = |e: &super::Entity| {
-        e.flags & 1 != 0 && e.claim == w.my_id && !e.untargetable && !e.target_off && !matches!(e.motion.status, 2 | 3)
+        (e.flags & 1 != 0 || opposed(w.my_team, e.marks.alleg))
+            && e.claim == w.my_id
+            && !e.untargetable
+            && !e.target_off
+            && !matches!(e.motion.status, 2 | 3)
     };
     w.entities
         .iter()
@@ -1323,9 +1334,16 @@ fn asked_lately(w: &World) -> bool {
     w.closest.asked.is_some_and(|t| t.elapsed().as_secs_f32() < ASKED_SECS)
 }
 
-/// On, and the server's auto-target too (/autotarget: 0x0B4 byte 1 bit 6 set is off).
+/// On, and the server's auto-target too (/autotarget: 0x0B4 byte 1 bit 6 set is off). Never on a PlayOnline login:
+/// the game switches targets with c2s 0x01A 0x0f only from two typed-command handlers (FUN_1007a7a0, /attack, and
+/// FUN_1007a9d0; table pointers 0x10357f90 / 0x10357fb4), and neither its 0x058 handler (FUN_1009fed0) nor its own
+/// pick (FUN_10159330) sends anything, so there the server's auto-target stands.
 fn closest_on(w: &World) -> bool {
-    w.closest.on && w.conf_sys[1] & 0x40 == 0
+    closest_allowed(w.closest.on, w.playonline, w.conf_sys[1])
+}
+
+fn closest_allowed(on: bool, playonline: bool, conf1: u8) -> bool {
+    on && !playonline && conf1 & 0x40 == 0
 }
 
 fn fightable(w: &World, id: u32, e: &super::Entity) -> bool {
@@ -1447,18 +1465,46 @@ pub fn numpad_star(w: &mut World) {
     }
 }
 
-/// What LAB_1009e570 does with an s2c 0x058: None = nothing (not about us, no target, or no such actor with a
-/// model, +0x120 bit 9), else Some(lock): set the target, and lock when it is a monster (+0x120 bit 13, inferred
-/// the 0x00E monster bit) and auto lock-on is on (+0x51, config 7 = 0, the default).
-fn assist_rule(player: u32, me: u32, target: u32, modelled: bool, monster: bool, auto_lock: bool) -> Option<bool> {
-    (player == me && target != 0 && modelled).then_some(monster && auto_lock)
+/// The actor's kind byte (+0xee) as FUN_10099ae0 (0x00D: 0) and FUN_1009b550's look switch (0x00E @0x30 & 7) leave
+/// it: a model id 2; a slot look 1, or 0 on a talkable pet (+0x12c bit 30); then 3..8 (doors, lifts and ships, props,
+/// and the two 0x9000 looks at 6 / 7).
+fn kind_byte(pc: bool, sub_kind: u8, npc_pet: bool) -> u8 {
+    match (pc, sub_kind) {
+        (true, _) => 0,
+        (_, 0) => 2,
+        (_, 1) => u8::from(!npc_pet),
+        (_, k) => k + 1,
+    }
+}
+
+/// What the 0x058 handler reads of its target: the kind byte, the monster bit (+0x120 bit 13) and the team (+0x1ff).
+#[derive(Clone, Copy)]
+struct Assisted {
+    kind: u8,
+    monster: bool,
+    team: u8,
+}
+
+/// What FUN_1009fed0 does with an s2c 0x058: None = nothing (not about us, no target, no such actor with a model
+/// (+0x120 bit 9), or a kind that is never taken: 1 unless a monster, 3..5, 8), else Some(lock): set the target, and
+/// lock when auto lock-on is on (+0x51, config 7 = 0, the default) and it is a monster or both of us are on a
+/// Belligerency side (+0x1ff 8 or 9, the same one too).
+fn assist_rule(player: u32, me: u32, target: u32, it: Option<Assisted>, my_team: u8, auto_lock: bool) -> Option<bool> {
+    let it = it.filter(|_| player == me && target != 0)?;
+    let taken = matches!(it.kind, 0 | 2 | 6 | 7) || (it.kind == 1 && it.monster);
+    let teams = matches!(my_team, 8 | 9) && matches!(it.team, 8 | 9);
+    taken.then_some((it.monster || teams) && auto_lock)
 }
 
 /// s2c 0x058 (LSB sends it on engage, on a target change and on auto-target): our assist target.
 pub fn assist(w: &mut World, player: u32, target: u32) {
-    let modelled = w.entities.contains_key(&target)
-        && w.actors.get(&target).is_some_and(|a| a.gpu.is_some() || a.character.is_some());
-    let monster = w.entities.get(&target).is_some_and(|e| e.mob);
+    let modelled = w.actors.get(&target).is_some_and(|a| a.gpu.is_some() || a.character.is_some());
+    let it = w.entities.get(&target).filter(|_| modelled).map(|e| Assisted {
+        kind: kind_byte(e.kind == super::EntityKind::Player, e.sub_kind, e.marks.npc_pet),
+        monster: e.mob,
+        team: e.marks.alleg,
+    });
+    let monster = it.is_some_and(|i| i.monster);
     if player == w.my_id
         && target != 0
         && w.my_motion.status == 1
@@ -1485,7 +1531,7 @@ pub fn assist(w: &mut World, player: u32, target: u32) {
         closest_attack(w, c, "over the server's pick");
         return;
     }
-    let rule = assist_rule(player, w.my_id, target, modelled, monster, w.auto_lock);
+    let rule = assist_rule(player, w.my_id, target, it, w.my_team, w.auto_lock);
     log::info!("0x058 assist {target:#x}: {rule:?} (monster {monster}, auto lock-on {})", w.auto_lock);
     let Some(locks) = rule else { return };
     set(w, Some(target));
@@ -1511,7 +1557,8 @@ fn closest_after_letgo(w: &mut World, st: u8) {
 
 /// Per frame (FUN_10151100): own death unlocks (FUN_10150e30); leaving the engaged status (not by dying)
 /// unlocks and keeps the target (FUN_10089d50 case 3); an invalid target goes at once with the lock; engaged
-/// with no target picks one (FUN_10151910).
+/// with no target picks one (FUN_10151910; in 30261102_0 FUN_101597b0 -> FUN_10159330), unless busy (an event,
+/// frozen, charmed).
 pub fn update(w: &mut World) {
     let st = w.my_motion.status;
     if w.locked && (w.dead() || (w.last_status == 1 && st != 1 && st != 3)) {
@@ -1528,7 +1575,8 @@ pub fn update(w: &mut World) {
             super::send_chat(w, "/attackoff".into());
         }
     }
-    if st == 1 && w.target.is_none() && !super::event::active(w) {
+    // FUN_101597b0 sets its pick unforced (FUN_10159230(.., 0, 0)): FUN_10159110 refuses it while FUN_10087070(0).
+    if st == 1 && w.target.is_none() && !super::textcmd::busy(w) {
         let t = auto_target(w);
         if let Some(id) = t.filter(|_| closest_on(w)) {
             closest_attack(w, id, "our target gone");
@@ -1850,12 +1898,62 @@ mod tests {
         let me = 0x0100_0004;
         let auto = crate::gamecfg::Values::default().get(7) == 0;
         assert!(auto, "config 7 defaults to 0 = auto lock-on");
-        assert_eq!(assist_rule(me, me, 0x0106_5013, true, true, auto), Some(true));
-        assert_eq!(assist_rule(me, me, 0x0106_5013, true, true, false), Some(false));
-        assert_eq!(assist_rule(me, me, 0x0106_5239, true, false, auto), Some(false));
-        assert_eq!(assist_rule(0x0100_0099, me, 0x0106_5013, true, true, auto), None);
-        assert_eq!(assist_rule(me, me, 0, true, true, auto), None);
-        assert_eq!(assist_rule(me, me, 0x0106_5013, false, true, auto), None);
+        let it = |kind, monster, team| Some(Assisted { kind, monster, team });
+        let (mob, npc) = (it(2, true, 0), it(2, false, 0));
+        assert_eq!(assist_rule(me, me, 0x0106_5013, mob, 0, auto), Some(true));
+        assert_eq!(assist_rule(me, me, 0x0106_5013, mob, 0, false), Some(false));
+        assert_eq!(assist_rule(me, me, 0x0106_5239, npc, 0, auto), Some(false));
+        assert_eq!(assist_rule(0x0100_0099, me, 0x0106_5013, mob, 0, auto), None);
+        assert_eq!(assist_rule(me, me, 0, mob, 0, auto), None);
+        assert_eq!(assist_rule(me, me, 0x0106_5013, None, 0, auto), None);
+    }
+
+    /// FUN_1009fed0's kind test (+0xee): players, model-id actors and the 0x9000 looks are taken; a slot-look NPC only
+    /// as a monster (or as a talkable pet, kind 0); doors, lifts, props and kind 8 never. A player locks only when
+    /// both are on a Belligerency side.
+    #[test]
+    fn assist_kinds() {
+        let me = 0x0100_0004;
+        let rule = |kind, monster, team, mine| {
+            assist_rule(me, me, 0x0106_5013, Some(Assisted { kind, monster, team }), mine, true)
+        };
+        for kind in [0, 2, 6, 7] {
+            assert_eq!(rule(kind, false, 0, 0), Some(false), "kind {kind}");
+        }
+        assert_eq!(rule(1, false, 0, 0), None);
+        assert_eq!(rule(1, true, 0, 0), Some(true));
+        for kind in [3, 4, 5, 8] {
+            assert_eq!(rule(kind, true, 0, 0), None, "kind {kind}");
+        }
+        assert_eq!(rule(0, false, 8, 9), Some(true));
+        assert_eq!(rule(0, false, 9, 9), Some(true));
+        assert_eq!(rule(0, false, 8, 0), Some(false));
+        assert_eq!(rule(0, false, 7, 8), Some(false));
+        assert_eq!(rule(0, false, 10, 9), Some(false));
+        // 0x00D players 0; 0x00E look kinds 0..7.
+        assert_eq!(kind_byte(true, 0, false), 0);
+        assert_eq!((0..8).map(|k| kind_byte(false, k, false)).collect::<Vec<_>>(), [2, 1, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(kind_byte(false, 1, true), 0);
+        assert_eq!(kind_byte(false, 0, true), 2);
+    }
+
+    /// FUN_1008e8d0: the engaged pick also takes a claimed actor on the other Belligerency side.
+    #[test]
+    fn belligerency_opponents() {
+        assert!(opposed(8, 9) && opposed(9, 8));
+        assert!(!opposed(8, 8) && !opposed(9, 9));
+        assert!(!opposed(0, 9) && !opposed(8, 0) && !opposed(7, 8) && !opposed(9, 10));
+    }
+
+    /// The closest auto-target is ours: never on a PlayOnline login, and elsewhere only with the setting and
+    /// /autotarget on (0x0B4 byte 1 bit 6 clear).
+    #[test]
+    fn closest_never_on_playonline() {
+        assert!(closest_allowed(true, false, 0));
+        assert!(!closest_allowed(true, true, 0));
+        assert!(!closest_allowed(false, false, 0));
+        assert!(!closest_allowed(true, false, 0x40));
+        assert!(closest_allowed(true, false, 0xbf));
     }
 
     /// `<lastst>` resolves us by our index, anyone else by the entity's, and nobody gone.
