@@ -119,12 +119,22 @@ impl Pack {
 /// The open pack while config `material_maps` is on (and the pack exists).
 static PACK: RwLock<Option<Arc<Pack>>> = RwLock::new(None);
 
-/// Mod image copies' stock content keys (copy -> stock), from the overlay builds read so far.
-static STOCK: RwLock<Option<HashMap<u64, u64>>> = RwLock::new(None);
+/// Mod image copies' stock content keys (copy -> stock), from the overlay builds read so far; None where one copy
+/// (the same bytes) replaced different stock images, so it is not known whose maps it should take.
+static STOCK: RwLock<Option<HashMap<u64, Option<u64>>>> = RwLock::new(None);
 
 /// Records (copy key, stock key) pairs (dat/overlay.rs, before the file's textures are attached).
 pub fn add_stock_keys(pairs: &[(u64, u64)]) {
-    STOCK.write_locked().get_or_insert_default().extend(pairs.iter().copied());
+    add_pairs(STOCK.write_locked().get_or_insert_default(), pairs);
+}
+
+fn add_pairs(map: &mut HashMap<u64, Option<u64>>, pairs: &[(u64, u64)]) {
+    for &(copy, stock) in pairs {
+        let e = map.entry(copy).or_insert(Some(stock));
+        if *e != Some(stock) {
+            *e = None;
+        }
+    }
 }
 
 /// The pack folder; VANA_MATERIALS points elsewhere (tests).
@@ -199,7 +209,7 @@ pub fn attach(textures: &mut [crate::dat::zone::Texture]) -> usize {
     // The stock keys looked up first: no map file is read under the lock.
     let stock: HashMap<u64, u64> = {
         let s = STOCK.read_locked();
-        keys.iter().filter_map(|k| Some((*k, *s.as_ref()?.get(k)?))).collect()
+        keys.iter().filter_map(|k| Some((*k, (*s.as_ref()?.get(k)?)?))).collect()
     };
     for (t, k) in textures.iter_mut().zip(keys) {
         t.material = pack.find(k, &stock);
@@ -297,5 +307,17 @@ mod tests {
         assert_eq!(pack.find(m[0], &stock_of).unwrap().normal[0], 1);
         assert_eq!(pack.find(m[1], &stock_of).unwrap().normal[0], 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One copy that replaced two different stock images takes neither's maps; seen twice for one stock image, it
+    /// keeps that one's.
+    #[test]
+    fn shared_copy_ambiguous() {
+        let mut map = HashMap::new();
+        add_pairs(&mut map, &[(1, 10), (2, 20), (2, 20)]);
+        add_pairs(&mut map, &[(1, 11)]);
+        add_pairs(&mut map, &[(1, 10)]);
+        assert_eq!(map[&1], None);
+        assert_eq!(map[&2], Some(20));
     }
 }

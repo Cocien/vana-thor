@@ -119,8 +119,7 @@ impl Overlays {
         Some(out)
     }
 
-    /// Hands a build's stock keys to material.rs (once a process, while a material pack is open): from `<build>.keys`,
-    /// else worked out from the stock file and the build (`bytes` when just merged) and saved there.
+    /// Hands a build's stock keys (`build_keys`) to material.rs, once a process, while a material pack is open.
     fn stock_keys(&self, build: &Path, stock: &Path, bytes: Option<(&[u8], &[u8])>) {
         use crate::lock::Locked;
         if !crate::material::available() {
@@ -130,29 +129,7 @@ impl Overlays {
         if self.keyed.locked().contains(&stem) {
             return;
         }
-        let path = build.with_extension("keys");
-        let pairs = match std::fs::read(&path).ok().and_then(|b| read_keys(&b)) {
-            Some(p) => p,
-            None => {
-                let read;
-                let (s, m) = match bytes {
-                    Some(b) => b,
-                    None => {
-                        let (Ok(s), Ok(m)) = (std::fs::read(stock), std::fs::read(build)) else { return };
-                        read = (s, m);
-                        (&read.0[..], &read.1[..])
-                    }
-                };
-                let p = image_stock_keys(s, m);
-                static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let tmp = path.with_extension(format!("keys.{}-{n}.tmp", std::process::id()));
-                if std::fs::write(&tmp, write_keys(&p)).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-                p
-            }
-        };
+        let Some(pairs) = build_keys(build, stock, bytes) else { return };
         crate::material::add_stock_keys(&pairs);
         self.keyed.locked().insert(stem);
     }
@@ -239,6 +216,31 @@ pub fn image_stock_keys(stock: &[u8], merged: &[u8]) -> Vec<(u64, u64)> {
             Some((key(c.bytes)?, key(s)?))
         })
         .collect()
+}
+
+/// A build's stock keys: from `<build>.keys`, else worked out from the stock file and the build (`bytes` when just
+/// merged; a build cached before the keys were kept) and saved there. None when the files cannot be read.
+fn build_keys(build: &Path, stock: &Path, bytes: Option<(&[u8], &[u8])>) -> Option<Vec<(u64, u64)>> {
+    let path = build.with_extension("keys");
+    if let Some(p) = std::fs::read(&path).ok().and_then(|b| read_keys(&b)) {
+        return Some(p);
+    }
+    let read;
+    let (s, m) = match bytes {
+        Some(b) => b,
+        None => {
+            read = (std::fs::read(stock).ok()?, std::fs::read(build).ok()?);
+            (&read.0[..], &read.1[..])
+        }
+    };
+    let p = image_stock_keys(s, m);
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("keys.{}-{n}.tmp", std::process::id()));
+    if std::fs::write(&tmp, write_keys(&p)).and_then(|_| std::fs::rename(&tmp, &path)).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Some(p)
 }
 
 /// `<build>.keys`: u64 pairs, little-endian.
@@ -423,6 +425,58 @@ mod tests {
         assert_eq!(super::read_keys(&b).unwrap(), pairs);
         assert!(super::read_keys(&b[..20]).is_none());
         assert!(super::image_stock_keys(b"not a dat", b"not a dat").is_empty());
+    }
+
+    /// A build cached without `.keys` gets them from the stock file and the build, saved beside it and read back from
+    /// there after; pruning the build takes its keys too.
+    #[test]
+    fn cached_build_gets_keys() {
+        let dir = std::env::temp_dir().join(format!("vana-overlay-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = |v: u8| {
+            let mut d = vec![0u8; 57];
+            d[0] = 0x01;
+            d[1..5].copy_from_slice(b"tex1");
+            d[21..25].copy_from_slice(&1u32.to_le_bytes());
+            d[25..29].copy_from_slice(&1u32.to_le_bytes());
+            d[31] = 32;
+            d.extend_from_slice(&[v, v, v, 255]);
+            chunk(b"img1", 0x20, &d)
+        };
+        let (stock, hd) = (dir.join("stock.DAT"), dir.join("hd.DAT"));
+        std::fs::write(&stock, img(1)).unwrap();
+        std::fs::write(&hd, img(2)).unwrap();
+        let o = Overlays {
+            by_id: [(7, vec![hd.clone()])].into(),
+            dirs: Vec::new(),
+            cache: dir.join("cache"),
+            keyed: Default::default(),
+        };
+        let build = o.resolve(7, &stock).unwrap();
+        let keys = build.with_extension("keys");
+        let _ = std::fs::remove_file(&keys);
+        let want = super::image_stock_keys(&std::fs::read(&stock).unwrap(), &std::fs::read(&build).unwrap());
+        assert_eq!(want.len(), 1);
+        assert_eq!(super::build_keys(&build, &stock, None).unwrap(), want);
+        assert_eq!(super::read_keys(&std::fs::read(&keys).unwrap()).unwrap(), want);
+        // Read back, not worked out again.
+        std::fs::write(&keys, super::write_keys(&[(5, 6)])).unwrap();
+        assert_eq!(super::build_keys(&build, &stock, None).unwrap(), [(5, 6)]);
+        // A newer build of the same file: the older one and its keys go once a third replaces them.
+        o.prune(7, "7-0000000000000000");
+        let builds = |ext: &str| {
+            std::fs::read_dir(dir.join("cache"))
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(ext))
+                .count()
+        };
+        assert_eq!((builds(".DAT"), builds(".keys")), (1, 1), "the newest other build stays with its keys");
+        std::fs::copy(&build, dir.join("cache/7-1111111111111111.DAT")).unwrap();
+        o.prune(7, "7-0000000000000000");
+        assert_eq!(builds(".keys"), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A mod's image too small for its size is passed over: the next mod's (or stock) stays.

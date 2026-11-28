@@ -24945,6 +24945,7 @@ only per-pixel relief is config 0017's Bp height maps on some zones' walls ("Con
   (dat/overlay.rs) now records, for every image a mod replaced, the copy's content key and the stock image's, in
   `<build>.keys` beside the cached DAT (worked out from the two files for a build without one), and hands them to
   material.rs while a pack is open; `attach` falls back to the stock image's maps. That build now gets 36 of 51.
+  A copy whose bytes replaced two different stock images takes neither's maps (which one it stands for is unknown).
 
 ## Upscaling: FSR 3.1 and the inputs for a temporal upscaler (ours, not retail)
 
