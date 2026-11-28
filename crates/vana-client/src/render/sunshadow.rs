@@ -103,7 +103,7 @@ fn boost(c: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
-// The point lights' term at `p` (zone.wgsl point_lights with Smooth Lights, ff_points without: key_color.w), which
+// The point lights' term at `p` (zone.wgsl point_lights; ff_points' falloff without Smooth Lights: key_color.w), which
 // the world shadows leave alone, so a character's shadow must too.
 fn points(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
@@ -117,7 +117,9 @@ fn points(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let r2 = a.w * a.w;
         if (d2 >= r2) { continue; }
         let q = d2 / r2;
-        let win = select(1.0, (1.0 - q * q) * (1.0 - q * q), u.key_color.w > 0.5);
+        // Always point_lights' soft window: ff_points' hard range cut is per vertex there, interpolated across the
+        // triangle, so taken per pixel here it would draw the range's edge into the shadow.
+        let win = (1.0 - q * q) * (1.0 - q * q);
         let at = select(d2, max(d2, 1.0), u.key_color.w > 0.5);
         sum = sum + boost(c.rgb) * c.w * max(dot(n, l * inverseSqrt(d2)), 0.0) * win / at;
     }

@@ -5368,12 +5368,8 @@ impl ZoneRenderer {
         // A light too dim to cast, or the dawn / dusk fade near zero, falls back to retail's (sunshadow::HANDOFF).
         // Indoors (no sun or moon) a dark room light still casts, from its data direction at a fixed strength.
         let base = sunshadow::strength(l.diffuse);
-        let st = if l.fixed {
-            sunshadow::INDOOR_STRENGTH * if base >= sunshadow::HANDOFF { base / sunshadow::STRENGTH } else { 1.0 }
-        } else {
-            base * self.shadow_level.clamp(0.0, 1.0)
-        };
-        // A fixed light always casts (its strength is the flat indoor one, held to at least a quarter of it).
+        let st = if l.fixed { sunshadow::INDOOR_STRENGTH } else { base * self.shadow_level.clamp(0.0, 1.0) };
+        // A fixed light always casts, at the flat indoor strength whatever its colour.
         (l.fixed || st >= sunshadow::HANDOFF).then_some(())?;
         Some((sunshadow::light_matrix(l.dir, target, s.size)?, sunshadow::sun_direction(l.dir)?, st))
     }
