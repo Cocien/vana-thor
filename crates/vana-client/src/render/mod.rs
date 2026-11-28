@@ -4906,7 +4906,8 @@ impl ZoneRenderer {
                         Some(w) => (&w.uniform, &w.maps[0], w.far()),
                         None => (&self.world_off.uniform, &self.world_off.map, &self.world_off.map),
                     };
-                    s.receive(gpu, encoder, color, depth, vp, *m, *d, *st, camera.eye, self.shadow_soft, world);
+                    let tone = self.sun_shadow_tone();
+                    s.receive(gpu, encoder, color, depth, vp, *m, *d, *st, camera.eye, self.shadow_soft, &tone, world);
                 }
                 if sun_now {
                     self.lamp_shadow.receive(gpu, encoder, color, depth, vp, lamps, camera.eye, &self.lights);
@@ -5354,12 +5355,37 @@ impl ZoneRenderer {
         // Indoors (no sun or moon) a dark room light still casts, from its data direction at a fixed strength.
         let base = sunshadow::strength(l.diffuse);
         let st = if l.fixed {
-            if base >= sunshadow::HANDOFF { base } else { sunshadow::INDOOR_STRENGTH }
+            sunshadow::INDOOR_STRENGTH * if base >= sunshadow::HANDOFF { base / sunshadow::STRENGTH } else { 1.0 }
         } else {
             base * self.shadow_level.clamp(0.0, 1.0)
         };
         (st >= sunshadow::HANDOFF).then_some(())?;
         Some((sunshadow::light_matrix(l.dir, target, s.size)?, sunshadow::sun_direction(l.dir)?, st))
+    }
+
+    /// The scenery's light terms the real shadows are weighed by (sunshadow::Tone), as frame_uniforms hands them to
+    /// lit_zone: one eased light (config 0017 on), or the sun and the moon with the shadow taking the one nearer the
+    /// shadows' light, which casts the world shadows too.
+    fn sun_shadow_tone(&self) -> sunshadow::Tone {
+        let Some(l) = &self.lighting else {
+            return sunshadow::Tone { flat: true, gamma: self.encode_gamma, ..Default::default() };
+        };
+        let b = |c: Vec3| boosted(c, self.light_boost);
+        let ambient = self.mod_ambient.map_or(l.ambient, Vec3::from);
+        let ambient = (b(ambient).min(Vec3::ONE) * 128.0).floor() / 255.0;
+        let (key, fill) = if self.bump_mode {
+            ((l.dir, b(l.diffuse)), (Vec3::Y, Vec3::ZERO))
+        } else {
+            let sun = (l.two[0], b(l.two[1]));
+            let moon = (l.two[2], b(l.two[3]));
+            let to = l.dir.normalize_or_zero();
+            if l.two[0].normalize_or_zero().dot(to) >= l.two[2].normalize_or_zero().dot(to) {
+                (sun, moon)
+            } else {
+                (moon, sun)
+            }
+        };
+        sunshadow::Tone { key, fill, ambient, flat: l.fixed, gamma: self.encode_gamma }
     }
 
     /// Why the real shadows are off this frame, or how `actor` stands in their map (diagnostics, log target

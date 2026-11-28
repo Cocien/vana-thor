@@ -16,8 +16,9 @@ pub const LAYERS: usize = 4;
 pub const SIZE: u32 = 512;
 /// A character this close to a lamp casts from it (client/lamps.rs REACH, the floor lamp's reach).
 pub const REACH: f32 = 16.0;
-/// How much a full lamp shadow darkens a surface: the sun's (sunshadow::STRENGTH), so both look alike.
-pub const STRENGTH: f32 = super::sunshadow::STRENGTH;
+/// How much a full lamp shadow darkens a surface: the indoor sun shadow's (sunshadow::INDOOR_STRENGTH), so both look
+/// alike.
+pub const STRENGTH: f32 = super::sunshadow::INDOOR_STRENGTH;
 /// The shadow fades out between these distances of the surface from the lamp (as fractions of its light's range,
 /// at most REACH).
 const FADE_START: f32 = 0.6;

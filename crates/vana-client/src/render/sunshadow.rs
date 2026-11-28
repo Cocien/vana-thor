@@ -18,15 +18,18 @@ pub const HALF_EXTENT: f32 = 16.0;
 /// How far the light's eye sits back from the target, and the depth range it covers.
 const BACK: f32 = 150.0;
 const DEPTH: f32 = 300.0;
-/// The most a shadow takes off a surface (multiplied by 1 - this), at full sun: half of retail's silhouette's
-/// (MODULATE2X of diffuse 0x40 into ZERO / INVSRCCOLOR, render/shadow.rs vs_ground, which keeps half the light), so a
-/// shadowed surface keeps three quarters of its light; the lamp shadows match it (lampshadow::STRENGTH).
-pub const STRENGTH: f32 = 64.0 / 255.0;
+/// The most a shadow takes off the sun's direct term at full sun: the world shadows' (worldshadow::STRENGTH), so a
+/// character's shadow on the ground is as dark as a building's beside it. What that leaves of a surface's light goes by
+/// how much of it the sun gives (`Tone`), as the scenery shaders' sum does.
+pub const STRENGTH: f32 = super::worldshadow::STRENGTH;
 /// Below this strength (dawn and dusk, a dim light) retail's shadows draw instead, so no character goes without one.
 pub const HANDOFF: f32 = 0.25 * STRENGTH;
-/// Indoors (a fixed-light environment whose light has no colour, as in every Mog House: straight down, black) the
-/// shadows fall from the room's light direction at the full strength.
-pub const INDOOR_STRENGTH: f32 = STRENGTH;
+/// Indoors (a fixed-light environment whose light has no colour, as in every Mog House: straight down, black) the room
+/// gives no direct term to take, so the shadows fall from the room's light direction and take this part of the
+/// surface's light (gamma space): half of retail's silhouette's (MODULATE2X of diffuse 0x40 into ZERO / INVSRCCOLOR,
+/// render/shadow.rs vs_ground, which keeps half the light), so a shadowed surface keeps three quarters of its light;
+/// the lamp shadows match it (lampshadow::STRENGTH).
+pub const INDOOR_STRENGTH: f32 = 64.0 / 255.0;
 /// How far below its caster's feet (world units, straight down) a shadow stays full, and where it has faded out: a
 /// character atop a wall casts nothing onto the ground far below. Measured from the feet rather than along the light,
 /// so a low sun or a small step in the ground (a seam between terrain pieces) does not cut a shadow off.
@@ -59,9 +62,17 @@ struct U {
     sun: vec4<f32>,
     // xyz: the eye; w: one map texel in world units.
     eye: vec4<f32>,
-    // x: the PCF taps' spacing in texels (wider is softer: the moon's); y: unused;
+    // x: the PCF taps' spacing in texels (wider is softer: the moon's); y: 1 indoors (a flat strength, `Tone`);
     // z, w: the drops below the caster's feet where the shadow starts and ends fading.
     misc: vec4<f32>,
+    // The scenery's light terms (zone.wgsl lit_zone, before the vertex colour both take): `key` the light the shadow
+    // takes (xyz its travel, w 1 when the target stores gamma: the frame is darkened as written), `fill` the other one
+    // (two-light mode's moon or sun, else none), each colour boosted, and the ambient term.
+    key: vec4<f32>,
+    key_color: vec4<f32>,
+    fill: vec4<f32>,
+    fill_color: vec4<f32>,
+    ambient: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var scene_depth: texture_2d<f32>;
@@ -81,9 +92,8 @@ struct World {
 @group(0) @binding(7) var<uniform> wsu: World;
 
 // How much of the point the world shadows cover (zone.wgsl world_lit's taps, cascade blend and edge fade, without
-// its strength): 0 lit (or the world shadows off), 1 wholly in a building's or tree's shade. A character's shadow
-// there would darken the ground's painted shade, which the world shadows leave alone, so it is scaled by what is
-// left uncovered; at dusk both are equally faint (each takes the twilight level).
+// its strength): 0 lit (or the world shadows off), 1 wholly in a building's or tree's shade. The world shadows have
+// already taken that much of the sun there, so a character's shadow takes only the rest (`fs`).
 fn world_pcf0(lp: vec3<f32>) -> f32 {
     let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
     let t = 0.75 * wsu.misc.x;
@@ -180,9 +190,23 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
     let shadow = dark / 9.0;
     // Fades: toward the map's edge, on surfaces turning away from the sun, and off the sky (depth 1).
     let edge = 1.0 - smoothstep(0.8, 1.0, max(abs(lp.x), abs(lp.y)));
-    let k = u.sun.w * shadow * edge * smoothstep(0.0, 0.25, facing) * select(1.0, 0.0, d >= 1.0 || lp.z > 1.0 || lp.z < 0.0)
-        * (1.0 - world_shade(world, n));
-    return vec4<f32>(vec3<f32>(1.0 - k), 1.0);
+    let cover = shadow * edge * smoothstep(0.0, 0.25, facing) * select(1.0, 0.0, d >= 1.0 || lp.z > 1.0 || lp.z < 0.0);
+    // What is left of the surface's light (gamma space, as the scenery shaders sum it). Indoors a flat part of it.
+    // Outdoors the world shadows' rule: the sun's direct term loses the strength where it is blocked. lit_zone's light
+    // is vc x (ambient + sun + fill), so the sun's share of it is the same whatever the vertex colour. The world
+    // shadows have taken their cover's part already; the two blockers overlap, so the sun is lost where either is.
+    var keep = vec3<f32>(1.0 - u.sun.w * cover);
+    if (u.misc.y < 0.5) {
+        let key = u.key_color.rgb * max(dot(n, -u.key.xyz), 0.0);
+        let fill = u.fill_color.rgb * max(dot(n, -u.fill.xyz), 0.0);
+        let part = key / max(u.ambient.rgb + key + fill, vec3<f32>(1e-4));
+        let ws = world_shade(world, n);
+        let both = max(cover, ws);
+        keep = (1.0 - u.sun.w * part * both) / max(1.0 - max(wsu.info.x, 0.0) * part * ws, vec3<f32>(1e-4));
+    }
+    keep = clamp(keep, vec3<f32>(0.0), vec3<f32>(1.0));
+    // An sRGB target blends in linear light: the gamma-space part to keep, raised as the scenery's output is.
+    return vec4<f32>(select(pow(keep, vec3<f32>(2.2)), keep, u.key.w > 0.5), 1.0);
 }
 "#;
 
@@ -262,6 +286,24 @@ struct Params {
     sun: [f32; 4],
     eye: [f32; 4],
     misc: [f32; 4],
+    key: [f32; 4],
+    key_color: [f32; 4],
+    fill: [f32; 4],
+    fill_color: [f32; 4],
+    ambient: [f32; 4],
+}
+
+/// The scenery's light terms the receive pass weighs a shadow by (zone.wgsl lit_zone's sum before the vertex colour):
+/// the light the shadow takes and the other one (two-light mode), each a travel direction and a boosted colour, and the
+/// ambient term (ambient_rs / 255). `flat`: indoors, the strength is a flat part of the light (INDOOR_STRENGTH);
+/// `gamma`: the target stores gamma (the shader writes it as is) rather than sRGB.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tone {
+    pub key: (Vec3, Vec3),
+    pub fill: (Vec3, Vec3),
+    pub ambient: Vec3,
+    pub flat: bool,
+    pub gamma: bool,
 }
 
 pub struct SunShadow {
@@ -468,8 +510,9 @@ impl SunShadow {
         super::Put::put(&gpu.queue, &self.matrix, 0, bytemuck::cast_slice(&light_vp.to_cols_array()));
     }
 
-    /// Darkens `color` where the map shadows the scenery in `depth` (the scene's), less where the world shadows
-    /// (`world`: their uniform and two maps, or the off stand-ins) already shade it. `soft`: the PCF spacing in texels.
+    /// Darkens `color` where the map shadows the scenery in `depth` (the scene's) by what the sun gives the surface
+    /// (`tone`), less where the world shadows (`world`: their uniform and two maps, or the off stand-ins) already shade
+    /// it. `soft`: the PCF spacing in texels.
     pub fn receive(
         &self,
         gpu: &Gpu,
@@ -482,14 +525,21 @@ impl SunShadow {
         strength: f32,
         eye: Vec3,
         soft: f32,
+        tone: &Tone,
         world: (&wgpu::Buffer, &wgpu::TextureView, &wgpu::TextureView),
     ) {
+        let v4 = |v: Vec3, w: bool| [v.x, v.y, v.z, w as u32 as f32];
         let p = Params {
             inv_view_proj: view_proj.inverse().to_cols_array_2d(),
             light_vp: light_vp.to_cols_array_2d(),
             sun: [sun.x, sun.y, sun.z, strength],
             eye: [eye.x, eye.y, eye.z, 2.0 * HALF_EXTENT / self.size as f32],
-            misc: [soft, 0.0, FADE_START, FADE_END],
+            misc: [soft, tone.flat as u32 as f32, FADE_START, FADE_END],
+            key: v4(tone.key.0, tone.gamma),
+            key_color: v4(tone.key.1, false),
+            fill: v4(tone.fill.0, false),
+            fill_color: v4(tone.fill.1, false),
+            ambient: v4(tone.ambient, false),
         };
         super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&p));
         let (world_u, world0, world1) = world;
@@ -682,7 +732,16 @@ mod tests {
                 drop(_p);
                 gpu.queue.submit([enc.finish()]);
             }
-            let run_in = |map_depth: f32, feet_y: f32, shaded: f32| {
+            // Light straight down on the floor: half the light from the sun, half ambient, so a full shadow keeps
+            // 1 - strength / 2 of it (gamma space, which the plain target stores as is).
+            let half = Tone {
+                key: (sun, Vec3::splat(0.4)),
+                fill: (sun, Vec3::ZERO),
+                ambient: Vec3::splat(0.4),
+                flat: false,
+                gamma: true,
+            };
+            let run_with = |map_depth: f32, feet_y: f32, shaded: f32, tone: &Tone, strength: f32| {
                 let params = crate::render::worldshadow::Params::new(&[(wl, 16.0)], shaded, sun);
                 crate::render::Put::put(&gpu.queue, &ws.uniform, 0, bytemuck::bytes_of(&params));
                 let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -741,13 +800,18 @@ mod tests {
                 } else {
                     (&off.uniform, &off.map, &off.map)
                 };
-                sh.receive(&gpu, &mut enc, &cv, &depth, vp, light, sun, STRENGTH, cam.eye, 1.0, world);
+                sh.receive(&gpu, &mut enc, &cv, &depth, vp, light, sun, strength, cam.eye, 1.0, tone, world);
                 gpu.queue.submit([enc.finish()]);
                 read(&gpu, &color, n, n)
             };
+            // The world shadows and the character's at one strength, as the renderer sets them (both take the light's
+            // dimness and the twilight level).
+            let run_in = |map_depth: f32, feet_y: f32, shaded: f32| {
+                run_with(map_depth, feet_y, shaded, &half, if shaded > 0.0 { shaded } else { STRENGTH })
+            };
             let run = |map_depth: f32, feet_y: f32| run_in(map_depth, feet_y, 0.0);
             let lit = (0.8f32 * 255.0).round() as i32;
-            let dark = (0.8 * (1.0 - STRENGTH) * 255.0).round() as i32;
+            let dark = (0.8 * (1.0 - STRENGTH * 0.5) * 255.0).round() as i32;
             for p in run(1.0, 0.0).as_chunks::<4>().0 {
                 assert!((p[0] as i32 - lit).abs() <= 2, "unshadowed {p:?}");
             }
@@ -767,6 +831,21 @@ mod tests {
                 for p in run_in(floor_lz - 1.0 / DEPTH, 0.0, r).as_chunks::<4>().0 {
                     assert!((p[0] as i32 - lit).abs() <= 2, "in the world's shadow ({r}) {p:?}");
                 }
+            }
+            // As dark as the world shadows make that floor: lit_zone keeps vc x (ambient + (1 - strength) x sun).
+            let world_dark = (0.8 * (0.4 + (1.0 - STRENGTH) * 0.4) / 0.8 * 255.0).round() as i32;
+            assert!((dark - world_dark).abs() <= 1, "{dark} vs the world's {world_dark}");
+            // An sRGB target blends in linear light: the gamma-space keep raised to 2.2.
+            let srgb = Tone { gamma: false, ..half };
+            let want = (0.8 * (1.0 - STRENGTH * 0.5).powf(2.2) * 255.0).round() as i32;
+            for p in run_with(floor_lz - 1.0 / DEPTH, 0.0, 0.0, &srgb, STRENGTH).as_chunks::<4>().0 {
+                assert!((p[0] as i32 - want).abs() <= 3, "sRGB target {p:?} want {want}");
+            }
+            // Indoors a flat part of the light, whatever the terms.
+            let flat = Tone { flat: true, ambient: Vec3::ONE, ..half };
+            let want = (0.8 * (1.0 - INDOOR_STRENGTH) * 255.0).round() as i32;
+            for p in run_with(floor_lz - 1.0 / DEPTH, 0.0, 0.0, &flat, INDOOR_STRENGTH).as_chunks::<4>().0 {
+                assert!((p[0] as i32 - want).abs() <= 3, "indoors {p:?} want {want}");
             }
         }
     }
