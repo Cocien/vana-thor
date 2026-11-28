@@ -310,6 +310,11 @@ enum Task {
     Ship(Result<ships::Loaded>),
 }
 
+/// A head-look read-back key: bits 63 and 62, the actor, the attach point.
+fn look_key(id: u32, k: u16) -> u64 {
+    3 << 62 | (id as u64) << 16 | k as u64
+}
+
 /// A pick read-back key: bit 63, the actor, a bone or 0x8000 | attach point.
 fn pick_key(id: u32, k: u16) -> u64 {
     1 << 63 | (id as u64) << 16 | k as u64
@@ -7559,7 +7564,38 @@ fn rig_camera(w: &World) -> Option<Camera> {
     Some(Camera { jitter: glam::Vec2::ZERO, eye, target, up, fov_y: crate::dat::title::fov_y(focal) })
 }
 
+/// Attach point `k` of actor `id` in world space, as CXiSkeletonActor vt+0x1c4 (FUN_100d4560 -> FUN_1002c400 /
+/// FUN_1002a750) reads it: from the bones the actor was last drawn with, so a motion that lifts the body (a Moogle's or
+/// a tome's hover) lifts the point. An actor not posed on the CPU (see pose_actors) gives its rest pose.
 fn attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Option<Vec3> {
+    let bones = w.actors.get(&id).map(|a| if a.bones.is_empty() { &a.rest } else { &a.bones })?;
+    point_on(w, places, id, k, bones)
+}
+
+/// The point a head look aims at (FUN_100d5b10 / FUN_10087f00 through vt+0x1c4): attach point `k` of the pose
+/// actor `id` was last drawn with, its own head look included, read back from the GPU (look_drawn), plus the bone-0
+/// drop; attach_point until the first read-back comes.
+fn look_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Option<Vec3> {
+    let Some(off) = w.look_drawn.get(&(id, k)) else { return attach_point(w, places, id, k) };
+    let p = places.get(&id)?;
+    let a = w.actors.get(&id)?;
+    let bone = a.character.as_ref()?.skeleton.points.get(k as usize)?.0;
+    let drop = if bone == 0 { ride::bone0_drop(w, id, p.status) * a.scale } else { 0.0 };
+    Some(p.pos + *off + Vec3::new(0.0, drop, 0.0))
+}
+
+/// Attach point `k` of the rest pose (steady, for a camera framing the actor).
+fn rest_attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Option<Vec3> {
+    point_on(w, places, id, k, &w.actors.get(&id)?.rest)
+}
+
+fn point_on(
+    w: &World,
+    places: &HashMap<u32, Place>,
+    id: u32,
+    k: u16,
+    bones: &[crate::dat::character::BoneXf],
+) -> Option<Vec3> {
     let p = places.get(&id)?;
     let a = w.actors.get(&id)?;
     let ch = a.character.as_ref()?;
@@ -7569,7 +7605,7 @@ fn attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Opt
         .skeleton
         .points
         .get(k as usize)
-        .and_then(|(bone, off)| a.rest.get(*bone as usize).map(|x| (*bone, x.at(*off))))
+        .and_then(|(bone, off)| bones.get(*bone as usize).map(|x| (*bone, x.at(*off))))
     {
         Some((bone, local)) => Some(model.transform_point3(local) + Vec3::new(0.0, drop(bone), 0.0)),
         None => Some(p.pos + Vec3::new(0.0, a.top * 1.2, 0.0)),
@@ -7647,6 +7683,21 @@ impl FxActors<'_> {
 
     fn ship(&self, id: u32) -> Option<&(u32, u32, glam::Mat4, Vec3, bool)> {
         self.ships.iter().find(|s| s.0 == id)
+    }
+}
+
+#[cfg(test)]
+mod look_key_tests {
+    /// Head-look read-back keys keep apart from the riding (bits 63..62 = 1) and pick (bit 63) keys and from the
+    /// footsteps' small ones, and give back their actor and point.
+    #[test]
+    fn look_keys_apart() {
+        let k = super::look_key(0x0102_0304, 0x7f);
+        assert_eq!(k >> 62, 3);
+        assert!(!super::ride::is_key(k));
+        assert_eq!(((k >> 16) as u32, k as u16), (0x0102_0304, 0x7f));
+        assert_ne!(super::pick_key(0x0102_0304, 0x8000 | 3) >> 62, 3);
+        assert_ne!(super::footsteps::key(u32::MAX, 3) >> 62, 3);
     }
 }
 
@@ -9071,6 +9122,9 @@ struct World {
     /// read-back points (key: bone, or 0x8000 | attach point) relative to the actor root.
     pick_rect: HashSet<u32>,
     pick_points: HashMap<u32, HashMap<u16, Vec3>>,
+    /// Head-look targets' attach points as last drawn (vt+0x1c4), by (actor, point), relative to the actor root in
+    /// world axes; kept while something looks at that point (look_point).
+    look_drawn: HashMap<(u32, u16), Vec3>,
     /// Synthesis: tskill1, the request state, the result lines and the animations.
     synth: synth::State,
     /// Party join requests: the history (pec.dat) and the blacklist (client/partyreq.rs).
@@ -11750,6 +11804,7 @@ impl App {
                             guild: Default::default(),
                             pick_rect: HashSet::new(),
                             pick_points: HashMap::new(),
+                            look_drawn: HashMap::new(),
                             synth: synth::State::default(),
                             partyreq: partyreq::State::default(),
                             ext_job: [[0; 0x9c]; 2],
@@ -20827,6 +20882,8 @@ struct WorldFrame {
     look_points: HashMap<u32, Vec3>,
     face_points: HashMap<u32, Vec3>,
     fx_posed: HashSet<u32>,
+    /// The attach points other actors' heads look at this frame, by actor: read back from the GPU pose (look_drawn).
+    look_targets: HashMap<u32, Vec<u16>>,
     new_lamps: Option<Vec<lamps::Lamp>>,
     ev_clock: Option<event::HeldClock>,
     portrait_cams: Vec<(lua::hud::Wanted, crate::render::Camera)>,
@@ -20856,6 +20913,7 @@ impl WorldFrame {
             look_points,
             face_points,
             fx_posed,
+            look_targets,
             new_lamps,
             ev_clock,
             portrait_cams,
@@ -20877,6 +20935,7 @@ impl WorldFrame {
         look_points.clear();
         face_points.clear();
         fx_posed.clear();
+        look_targets.clear();
         portrait_cams.clear();
         visible.clear();
         shines.clear();
@@ -20901,6 +20960,7 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         look_points,
         face_points,
         fx_posed,
+        look_targets,
         portrait_cams,
         ..
     } = wf;
@@ -20952,8 +21012,27 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
             size: 0,
         });
     }
+    // Points that came back from earlier frames: head-look targets', riding points, the pick's, and the feet for the
+    // steps (FUN_100d2970).
+    if let Some(pts) = w.renderer.as_mut().map(|r| r.points.take()) {
+        let (looks, pts): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| k >> 62 == 3);
+        w.look_drawn.extend(looks.into_iter().map(|(k, p)| (((k >> 16) as u32, k as u16), p)));
+        let (rides, pts): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| ride::is_key(*k));
+        ride::points(w, rides);
+        let (pick, steps): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| k >> 63 != 0);
+        let mut fresh: HashMap<u32, HashMap<u16, Vec3>> = HashMap::new();
+        for (k, p) in pick {
+            fresh.entry((k >> 16) as u32).or_default().insert(k as u16, p);
+        }
+        w.pick_points.extend(fresh);
+        w.pick_points.retain(|id, _| w.pick_rect.contains(id));
+        footsteps::steps(w, places, steps);
+    }
     look_points.extend(w.actors.iter().filter_map(|(id, a)| match a.look.mode {
-        actmotion::LookMode::Actor(t, k) => attach_point(w, places, t, k).map(|p| (*id, p)),
+        actmotion::LookMode::Actor(t, k) => {
+            look_targets.entry(t).or_default().push(k);
+            look_point(w, places, t, k).map(|p| (*id, p))
+        }
         _ => None,
     }));
     // FUN_100d5b10: we look at our target, everyone else at its server face target, only in the statuses
@@ -20970,25 +21049,18 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         if t == *id || t == myroom::DOOR_ID || w.entities.get(&t).is_some_and(|e| e.door != 0) {
             return None;
         }
-        let mut q = attach_point(w, places, t, 3)?;
+        look_targets.entry(t).or_default().push(3);
+        let mut q = look_point(w, places, t, 3)?;
         if hidden.contains(&t) {
             q.y -= 1.2;
         }
         Some((*id, q))
     }));
-    // Foot points that came back from earlier frames: steps (FUN_100d2970).
-    if let Some(pts) = w.renderer.as_mut().map(|r| r.points.take()) {
-        let (rides, pts): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| ride::is_key(*k));
-        ride::points(w, rides);
-        let (pick, steps): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| k >> 63 != 0);
-        let mut fresh: HashMap<u32, HashMap<u16, Vec3>> = HashMap::new();
-        for (k, p) in pick {
-            fresh.entry((k >> 16) as u32).or_default().insert(k as u16, p);
-        }
-        w.pick_points.extend(fresh);
-        w.pick_points.retain(|id, _| w.pick_rect.contains(id));
-        footsteps::steps(w, places, steps);
+    for ks in look_targets.values_mut() {
+        ks.sort_unstable();
+        ks.dedup();
     }
+    w.look_drawn.retain(|(id, k), _| look_targets.get(id).is_some_and(|ks| ks.contains(k)));
     let eye = w.cam.eye;
     footsteps::wade(w, places, eye);
     // Door parts animate against the zone's tick clock; the frame's scheduler moves go in first.
@@ -21263,6 +21335,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         look_points,
         face_points,
         fx_posed,
+        look_targets,
         visible,
         shines,
         refracts,
@@ -21939,6 +22012,12 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         if drawn {
             r.pose_actor_gpu(g, &ch, &job, over, model, look, &held);
             fg.counts.posed += 1;
+            // vt+0x1c4 for the heads looking at this actor: its points on the pose drawn, head look included.
+            for &k in look_targets.get(id).into_iter().flatten() {
+                if let Some(&(bone, off)) = ch.skeleton.points.get(k as usize) {
+                    r.query_point(g, look_key(*id, k), bone, off);
+                }
+            }
             // FUN_100c9330: a mounted rider's point 0x6b and the mount's saddle point, for the offset.
             if let Some((key, k)) = ride::query(&w.rides, *id)
                 && let Some(&(bone, off)) = ch.skeleton.points.get(k)
@@ -21976,6 +22055,12 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
                         r.query_point(g, footsteps::key(*id, slot), bone, off);
                     }
                 }
+            }
+        } else {
+            // Not posed on the GPU this frame (first person's faded self, hidden): the look falls back to
+            // attach_point (the CPU pose where there is one) rather than keep a stale read-back.
+            for &k in look_targets.get(id).into_iter().flatten() {
+                w.look_drawn.remove(&(*id, k));
             }
         }
         // After the pose: the step reads this frame's bones in the pose region.

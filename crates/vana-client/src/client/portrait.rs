@@ -50,7 +50,7 @@ fn premul(c: [u8; 4]) -> [f32; 4] {
 pub(super) fn camera(w: &World, places: &HashMap<u32, Place>, id: u32, oval: bool) -> Option<Camera> {
     let p = places.get(&id)?;
     let a = w.actors.get(&id)?;
-    let head = super::attach_point(w, places, id, 3)?;
+    let head = super::rest_attach_point(w, places, id, 3)?;
     // y is down: the model's top is above the head point.
     let top = p.pos.y + a.top;
     let span = (head.y - top).abs().max(0.05);
