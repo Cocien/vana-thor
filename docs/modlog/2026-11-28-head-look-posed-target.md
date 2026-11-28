@@ -13,6 +13,7 @@
   once posed and drawn, those points are read back from the GPU pose (render::points, key 3 << 62 | id << 16 | k),
   relative to the actor root, so they carry the target's own head look and every other pose step the renderer does.
   `look_point` adds the root and the bone-0 drop; until the first read-back (a frame or two, while the look's weight
-  ramps in) it falls back to `attach_point`, which now reads the CPU pose when the actor has one, else the rest pose.
+  ramps in), and while the target is not drawn (our own faded model in first person, a hidden one), it falls back to
+  `attach_point`, which now reads the CPU pose when the actor has one, else the rest pose.
   The portrait camera keeps the rest point (steady framing, not a retail path).
 - Test: dat::npc::tests::hover_head_point_is_posed.

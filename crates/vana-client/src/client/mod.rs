@@ -22056,6 +22056,12 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
                     }
                 }
             }
+        } else {
+            // Not posed on the GPU this frame (first person's faded self, hidden): the look falls back to
+            // attach_point (the CPU pose where there is one) rather than keep a stale read-back.
+            for &k in look_targets.get(id).into_iter().flatten() {
+                w.look_drawn.remove(&(*id, k));
+            }
         }
         // After the pose: the step reads this frame's bones in the pose region.
         // The tick is the renderer's once taken; one it could not take comes again next frame.
