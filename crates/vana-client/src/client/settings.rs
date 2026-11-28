@@ -30,6 +30,7 @@ pub struct Settings {
     pub lamp_lights: bool,
     pub smooth_lights: bool,
     pub material_maps: u32,
+    pub material_maps_last: u32,
     pub actor_shadows: u32,
     pub shadow_map: u32,
     pub ssao: bool,
@@ -88,6 +89,7 @@ impl Settings {
             lamp_lights: c.lamp_lights,
             smooth_lights: c.smooth_lights,
             material_maps: c.material_maps,
+            material_maps_last: c.material_maps_last,
             actor_shadows: c.actor_shadows,
             shadow_map: c.shadow_map,
             ssao: c.ssao,
@@ -142,6 +144,8 @@ impl Settings {
         c.lamp_lights = self.lamp_lights;
         c.smooth_lights = self.smooth_lights;
         c.material_maps = self.material_maps;
+        // The last strength on: the one on now, else the one kept.
+        c.material_maps_last = if self.material_maps > 0 { self.material_maps } else { self.material_maps_last };
         c.actor_shadows = self.actor_shadows;
         c.shadow_map = self.shadow_map;
         c.ssao = self.ssao;
@@ -1069,8 +1073,6 @@ pub struct SettingsUi {
     /// The modern Mods page's cursor (stop, button) and a removal being asked (pack, Yes on the cursor).
     pub m_mods: (usize, usize),
     pub m_remove: Option<(usize, bool)>,
-    /// The Material Maps strength the material pack's DATs row turns back on to (the last one on; Medium at first).
-    material_last: u32,
     /// The material pack's row switched Material Maps (the in-game Mods window hands only that and its list to the
     /// app).
     pub material_changed: bool,
@@ -1121,7 +1123,6 @@ impl SettingsUi {
             nr_browse: None,
             m_mods: (0, 0),
             m_remove: None,
-            material_last: if c.material_maps > 0 { c.material_maps } else { 2 },
             material_changed: false,
             mod_pages: Vec::new(),
             mod_changes: Vec::new(),
@@ -2386,9 +2387,14 @@ impl SettingsUi {
             return false;
         }
         if self.s.material_maps > 0 {
-            self.material_last = self.s.material_maps;
+            self.s.material_maps_last = self.s.material_maps;
         }
-        let to = if on { self.material_last } else { 0 };
+        // Back to the last strength on (kept in the config, so another window or a restart has it), Medium at first.
+        let to = match self.s.material_maps_last {
+            _ if !on => 0,
+            0 => 2,
+            last => last.min(3),
+        };
         if self.s.material_maps != to {
             (self.dirty, self.material_changed) = (true, true);
         }
@@ -3412,6 +3418,19 @@ mod tests {
         ui.key(egui::Key::Enter);
         assert_eq!((ui.s.material_maps, ui.dirty, ui.material_changed), (0, true, true));
         assert!(!ui.mods_rows(false).0[1].1);
+        // The strength is kept in the config: a window opened anew (the in-game Mods window) turns it back to High.
+        let mut c = c.clone();
+        ui.s.store(&mut c);
+        assert_eq!((c.material_maps, c.material_maps_last), (0, 3));
+        let mut ui2 = SettingsUi::open(&c, [1280, 800]);
+        ui2.s.mods = ui.s.mods.clone();
+        ui2.lua_names = std::collections::HashSet::new();
+        let mut mods = super::super::modsui::Mods::empty();
+        mods.materials = Some("1.0.0".into());
+        ui2.mods_ui = Some(mods);
+        ui2.tab = PACKS;
+        ui2.mod_enable(1, true);
+        assert_eq!(ui2.s.material_maps, 3);
         ui.mod_enable(1, true);
         assert_eq!(ui.s.material_maps, 3);
         // It stays last: no moving it, nor a pack past it.

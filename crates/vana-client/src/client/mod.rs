@@ -18746,9 +18746,11 @@ impl App {
                     }
                     // The DATs page's material pack row: Material Maps as it switched it.
                     if std::mem::take(&mut mm.s.material_changed) {
-                        self.cfg.material_maps = mm.s.s.material_maps;
+                        (self.cfg.material_maps, self.cfg.material_maps_last) =
+                            (mm.s.s.material_maps, mm.s.s.material_maps_last);
                         if let Some(s) = world.settings.as_mut() {
-                            s.s.material_maps = mm.s.s.material_maps;
+                            (s.s.material_maps, s.s.material_maps_last) =
+                                (mm.s.s.material_maps, mm.s.s.material_maps_last);
                         }
                         apply = true;
                     }
@@ -18763,7 +18765,8 @@ impl App {
                     s.s.store(&mut self.cfg);
                     // The Mods window's copy of Material Maps (its material pack row) follows.
                     if let Some(mm) = world.modmgr.as_mut() {
-                        mm.s.s.material_maps = self.cfg.material_maps;
+                        (mm.s.s.material_maps, mm.s.s.material_maps_last) =
+                            (self.cfg.material_maps, self.cfg.material_maps_last);
                         mm.s.material_changed = false;
                     }
                     apply = true;
