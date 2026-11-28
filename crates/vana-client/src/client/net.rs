@@ -1174,6 +1174,9 @@ pub enum NetCommand {
     GroupListReq,
     /// Touched a zone line: its tag, and where we are.
     ZoneLine { tag: u32, pos: [f32; 3] },
+    /// The zone the 0x00A named is loaded (FUN_10094190 is through): FUN_10093db0's c2s 0x00C goes, and with it the
+    /// sends held behind it.
+    ZoneLoaded,
     /// c2s 0x05B: mode 0 end, 1 update.
     EventEnd { target: u32, index: u16, option: u32, zone: u16, event: u16, mode: u16 },
     /// c2s 0x05C: event position update (mode 1).
@@ -1274,8 +1277,10 @@ pub struct SelfState {
     /// c2s 0x015 @0x15 bit 0 TargetMode and bit 1 RunMode (FUN_100983f0): our actor's +0x124 bits 18 / 19, which
     /// only the last s2c 0x00D about us writes (`EntityUpdate::modes`).
     pub modes: (bool, bool),
-    /// FUN_100983f0 builds no 0x015 (the datagram still goes): our status in force is 0x1c / 0x1f, our model is not
-    /// made (+0x120 bit 9), or we are bound to the running event without Mode bit 4 (`event::no_position`).
+    /// No 0x015 is built (the datagram still goes). FUN_100983f0: our status in force is 0x1c / 0x1f, our model is not
+    /// made (+0x120 bit 9), or we are bound to the running event without Mode bit 4 (`event::no_position`). Its caller
+    /// FUN_10096640: the zone load's waits are not over (the King NPC count or 600 ticks, the Mog House room's 20
+    /// frames; `ResRdy`).
     pub silent: bool,
     /// The control lock (World::control_lock, DAT_10482f18 in 30261006_0): FUN_100983f0 builds no c2s 0x015 while
     /// it is set (0x10098530). Ours sets it for a talk request, a zone-in event and op 0x20.
@@ -1390,6 +1395,14 @@ pub fn charreq_body(index: u16) -> [u8; 4] {
 fn sends_position(s: &SelfState) -> bool {
     // 0x10098513: none either for a place whose z + y + x is exactly 0.
     !s.silent && !s.arriving && !s.locked && s.pos[2] as f64 + s.pos[1] as f64 + s.pos[0] as f64 != 0.0
+}
+
+/// A due datagram's load into `queue`: the session's own sends (`early`) first, and until the zone is loaded only
+/// those, the game's sends taken out and handed back to be put in again after the datagram.
+fn park(loaded: bool, queue: &mut Vec<Vec<u8>>, early: &mut Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    let parked = (!loaded).then(|| std::mem::take(queue));
+    queue.splice(0..0, early.drain(..));
+    parked
 }
 
 /// c2s 0x015's body as FUN_100983f0 fills it (packet offsets): the place @4, the move's ticks @0x12, the heading
@@ -2088,6 +2101,16 @@ struct Session<'a> {
     tries: u32,
     answered: bool,
     zoned: bool,
+    /// FUN_10093db0 has built the zone-in's c2s 0x00C (DAT_10486b94 cleared): the main thread's first frame with the
+    /// zone loaded (NetCommand::ZoneLoaded). Retail loads the zone on its one thread (FUN_10094190), so nothing of the
+    /// game's is built from the 0x00A until then; ours keeps the main thread's sends in `queue` meanwhile and sends
+    /// `early` alone.
+    loaded: bool,
+    /// What the session itself builds between the 0x00A and the load's end: c2s 0x011 (FUN_100fb980 -> FUN_100fbc90).
+    early: Vec<Vec<u8>>,
+    /// Timer 0 was restarted (FUN_100dc150 clears every timer's count and running flag): FUN_100dbfe0 answers the
+    /// next test at once, whatever the interval.
+    due: bool,
     queue: Vec<Vec<u8>>,
     /// FUN_100fc3c0's per-id send times (char data +0x41b4), for the gated ids.
     gate: SendGate,
@@ -2207,6 +2230,9 @@ fn session(
         tries: 1,
         answered: false,
         zoned: false,
+        loaded: false,
+        early: Vec::new(),
+        due: false,
         queue: Vec::new(),
         gate: SendGate::default(),
         last_send: now,
@@ -2306,8 +2332,12 @@ impl Session<'_> {
                 *self.me.locked() = SelfState { pos, dir: p.u8(11), locked, arriving: true, ..Default::default() };
                 self.zoned = true;
                 self.my_index = p.u16(8);
-                self.queue.push(build(0x00C, &[0u8; 8]));
-                self.queue.push(build(0x011, &[2, 0, 0, 0]));
+                // FUN_100fae40 sets the clock from the 0x00A (FUN_100dc150), which restarts every timer, the send
+                // timer with them: the next pump builds c2s 0x011 (FUN_100fb980, state 3) and sends it at once, alone
+                // (captures: 0.01 to 0.03 s after the 0x00A, the next datagram one interval later). c2s 0x00C waits
+                // for the zone's load (FUN_10093db0, NetCommand::ZoneLoaded).
+                self.early.push(build(0x011, &[2, 0, 0, 0]));
+                self.due = true;
                 // Ours: the GM level and command list (c2s 0x1F0), only to a private server and only with GM
                 // Window on (a server without the extension logs an unknown packet).
                 if self.login.lsb.is_some() && self.stats.gm_window.load(Relaxed) {
@@ -3085,6 +3115,14 @@ impl Session<'_> {
                     self.queue.push(build(0x01A, &action_body(target, index, action)))
                 }
                 NetCommand::Packet { id, body } => self.queue.push(build(id, &body)),
+                // FUN_10093db0: c2s 0x00C ahead of everything the game built in its first pass. One read before this
+                // session's zone-in is the last session's, late.
+                NetCommand::ZoneLoaded if self.zoned && !self.loaded => {
+                    self.loaded = true;
+                    self.queue.insert(0, build(0x00C, &[0u8; 8]));
+                    continue;
+                }
+                NetCommand::ZoneLoaded => continue,
                 NetCommand::Inject(packets) => {
                     // A replacement for a packet a hook held back takes that packet's gate slot; the rest ask, each
                     // in its place.
@@ -3174,7 +3212,9 @@ impl Session<'_> {
             let interval = if self.zoned { wanted } else { connect_interval(wanted) };
             (self.wanted, self.base, self.interval) = (wanted, wanted, interval);
         }
-        if self.zoned && self.last_send.elapsed() >= Duration::from_millis(self.interval as u64) {
+        if self.zoned && (self.due || self.last_send.elapsed() >= Duration::from_millis(self.interval as u64)) {
+            self.due = false;
+            let parked = park(self.loaded, &mut self.queue, &mut self.early);
             let stepped = step_interval(self.interval, self.base, self.map.lag());
             if stepped != self.interval {
                 log::debug!(
@@ -3189,8 +3229,8 @@ impl Session<'_> {
             let body = position_body(&s, self.map.clock.time_now());
             // A batch holding an id a mod hooks goes to the main thread and comes back as SendBatch; the mods'
             // injected packets (hooked already) join it then, else they join this one.
-            let injected = std::mem::take(&mut self.injected);
-            let position = sends_position(&s).then(|| build(0x015, &body));
+            let injected = if self.loaded { std::mem::take(&mut self.injected) } else { Vec::new() };
+            let position = (self.loaded && sends_position(&s)).then(|| build(0x015, &body));
             let hooked = self.hooks.load(Ordering::Relaxed) & HOOK_OUT != 0
                 && self.queue.iter().chain(&position).any(|p| self.stats.hooked(true, sub_id(p)));
             if hooked || self.away_out > 0 {
@@ -3216,6 +3256,9 @@ impl Session<'_> {
                 self.tx_seen = self.map.bytes_out;
             }
             self.queue.clear();
+            if let Some(parked) = parked {
+                self.queue = parked;
+            }
             self.last_send = Instant::now();
             self.publish_waiting();
         }
@@ -3226,6 +3269,27 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The zone-in's datagrams as retail captures have them: c2s 0x011 alone at once, then, the zone loaded, 0x00C
+    /// ahead of the game's first sends (0x061, ...).
+    #[test]
+    fn zone_in_datagrams() {
+        let ids = |q: &[Vec<u8>]| q.iter().map(|p| sub_id(p)).collect::<Vec<_>>();
+        let mut queue = vec![build(0x061, &[0; 4]), build(0x118, &[0; 4])];
+        let mut early = vec![build(0x011, &[2, 0, 0, 0])];
+        let parked = park(false, &mut queue, &mut early);
+        assert_eq!(ids(&queue), [0x011]);
+        assert!(early.is_empty());
+        let mut queue = parked.unwrap();
+        // A later datagram before the load's end carries nothing of the game's.
+        let parked = park(false, &mut queue, &mut early);
+        assert!(queue.is_empty());
+        let mut queue = parked.unwrap();
+        // NetCommand::ZoneLoaded.
+        queue.insert(0, build(0x00C, &[0u8; 8]));
+        assert!(park(true, &mut queue, &mut early).is_none());
+        assert_eq!(ids(&queue), [0x00C, 0x061, 0x118]);
+    }
 
     /// LoginState by the 0x00A handler's jump table (0x100fb790): only 3, 4 and 5 are returns from PlayOnline.
     #[test]

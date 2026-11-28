@@ -45,7 +45,7 @@
   passes the checks; FUN_101fec10 then copies its encoding to +0x3c, so later event ends match and send nothing.
 - The existing sends in retail's order too: ours sent 0x053 (equipsets::field_entry) before 0x118 and 0x061
   (StatusRequest) after 0x11B; now 0x061 (FUN_10093db0, after its 0x00C), 0x118 / 0x11B (FUN_10095650), 0x053.
-- Open: retail sends the zone-in's batch (0x00C on) when the zone is loaded (FUN_10093db0, about 2 s after the
-  0x00A); ours sends it at the 0x00A.
+- Retail sends the zone-in's batch (0x00C on) when the zone is loaded (FUN_10093db0, about 2 s after the
+  0x00A); ours sent it at the 0x00A. Built 2026-11-28 (item 261, 2026-11-28-zone-in-first-position-261.md).
 - Tests: battlefield.rs (sends, gates, both replies, dropped replies), region.rs (zone-in ask, one request out, the
   0x05E drop, colonization kept), partymenu.rs (the captured 0x0DB byte for byte), mod.rs (the walk's order).

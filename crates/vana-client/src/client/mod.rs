@@ -515,9 +515,6 @@ fn jump(w: &mut World) {
     let _ = w.net.commands.send(NetCommand::Packet { id: 0x11D, body: b });
 }
 
-/// FUN_10096640 / FUN_100882d0: c2s 0x01A ActionID 0x14 once per zone load (LSB SendResRdy; in the Mog House it
-/// sends the moogle). Waits for the world (and our model), then outside the Mog House for SendCount KingFlag
-/// actors or 600 ticks from the zone load; in the Mog House for the room object's 20-frame count.
 /// Switches Lua mods set (client.set_option): retail's waits (on by default) and the cutscene speed.
 #[derive(Clone, Copy, Debug)]
 struct Opts {
@@ -570,28 +567,58 @@ impl Default for Opts {
     }
 }
 
+/// FUN_10096640's waits after a zone load, and what they hold back (30261102_0). The pass runs every frame; after
+/// FUN_10094190 (the load) and FUN_10093db0 (c2s 0x00C, `loaded`) it returns until DAT_104840f3 is set (`open`):
+/// outside the Mog House once the 0x00A's SendCount (u16 @0xac) is reached by the actors whose 0x00E had KingFlag
+/// (u32 @0x18 bit 16, counted once an actor: FUN_1009b550), or once DAT_10480cec, 600 ticks from the first pass, has
+/// run out (0x10096704); in the Mog House FUN_10094190 sets it with the room. Then, in the Mog House, it returns
+/// while the room object counts its 20 frames (+0x18, 0x1009676d). Past both (`pass`) come the zone-in event's
+/// start, FUN_100882d0's c2s 0x01A ActionID 0x14 (`sent`: once a zone load, when our model is up; LSB SendResRdy,
+/// which in the Mog House sends the moogle) and FUN_100983f0's c2s 0x015. The walk gate (FUN_100964f0) and the
+/// zone's fade in (FUN_1008abe0) read DAT_104840f3 alone.
 #[derive(Default)]
 struct ResRdy {
     pub sent: bool,
     send_count: u16,
     kings: HashSet<u32>,
     since: Option<Instant>,
+    loaded: bool,
+    open: bool,
+    pass: bool,
+}
+
+/// FUN_10096640 0x10096704: the wait's step for one frame with `ticks` gone since the first pass: the flag after it,
+/// and whether the pass goes on this frame. The frame the 600 ticks run out sets the flag and still returns short of
+/// the count (0x10096743).
+fn wait_step(open: bool, kings: usize, send_count: u16, ticks: f32) -> (bool, bool) {
+    if open {
+        return (true, true);
+    }
+    if kings < send_count as usize { (ticks > 600.0, false) } else { (true, true) }
 }
 
 fn res_rdy(w: &mut World) {
-    if w.res_rdy.sent || !event::zone_ready(w) {
+    if !event::zone_ready(w) {
         return;
+    }
+    // FUN_10093db0 (0x100966f7): the zone-in's c2s 0x00C, built once the zone is loaded; the net thread holds every
+    // send of ours behind it.
+    if !w.res_rdy.loaded {
+        w.res_rdy.loaded = true;
+        let _ = w.net.commands.send(NetCommand::ZoneLoaded);
     }
     let since = *w.res_rdy.since.get_or_insert_with(Instant::now);
     let ticks = since.elapsed().as_secs_f32() * 60.0;
+    let room = w.myroom.is_some();
+    let (open, on) = wait_step(w.res_rdy.open || room, w.res_rdy.kings.len(), w.res_rdy.send_count, ticks);
+    w.res_rdy.open = open;
     // Ticks of 1/60 s for the room's 20 frames (inferred).
-    let go = if w.myroom.is_some() {
-        ticks >= 20.0
-    } else {
-        w.res_rdy.kings.len() >= w.res_rdy.send_count as usize || ticks >= 600.0
-    };
+    if !on || room && ticks < 20.0 {
+        return;
+    }
+    w.res_rdy.pass = true;
     // FUN_100882d0 (0x100882e2): only once our model is up (+0x120 bit 9), each frame until then.
-    if go && w.my_model_up() {
+    if !w.res_rdy.sent && w.my_model_up() {
         w.res_rdy.sent = true;
         let body = net::action_body(w.my_id, w.my_index, 0x14);
         let _ = w.net.commands.send(NetCommand::Packet { id: 0x01A, body });
@@ -12293,6 +12320,11 @@ impl App {
             }
             Err(e) => {
                 world.downloading = None;
+                // Ours (retail has no failed load): the zone-in's sends still go, so the server hears from us.
+                if !world.res_rdy.loaded {
+                    world.res_rdy.loaded = true;
+                    let _ = world.net.commands.send(NetCommand::ZoneLoaded);
+                }
                 self.status = format!("Loading zone {zone_id}: {e:#}");
             }
         }
@@ -12698,7 +12730,8 @@ impl App {
                     world.conquest.zone_load();
                     world.battlefield.zone_load();
                     world.names_hidden = None;
-                    world.res_rdy = ResRdy { send_count, since: Some(Instant::now()), ..ResRdy::default() };
+                    // FUN_10093720: the waits start over; their ticks count from the first pass after the load.
+                    world.res_rdy = ResRdy { send_count, ..ResRdy::default() };
                     world.myroom = myroom;
                     (world.garden, world.garden_away, world.moogle_hidden) = (None, None, false);
                     world.room_flag = room_flag;
@@ -12770,8 +12803,9 @@ impl App {
                     event::cancel_queues(world);
                     world.hud_top.enter();
                     // The zone-in's sends in retail's order (captures, 30261102_0): FUN_10093db0's c2s 0x061 (after its
-                    // 0x00C, which the net thread sends), FUN_10095650's 0x118 / 0x11B, the lockstyle's 0x053, then
-                    // netstat's 0x0E0 / 0x00F and the handler walk (seacom::zone_in, zone_walk below).
+                    // 0x00C), FUN_10095650's 0x118 / 0x11B, the lockstyle's 0x053, then netstat's 0x0E0 / 0x00F and
+                    // the handler walk (seacom::zone_in, zone_walk below). Retail builds them in its first pass after
+                    // the load; the net thread holds ours until then, behind the 0x00C (NetCommand::ZoneLoaded).
                     let _ = world.net.commands.send(NetCommand::StatusRequest(0));
                     // FUN_10095650 at the world start: the Unity chat setting (config 0xb2) and the job master display
                     // (config 0x99 bit 8 clear) go to the server again.
@@ -14840,7 +14874,9 @@ impl App {
         // entered only without a zone-in event (FUN_10093db0), and left for good at that point (`sound_reset`).
         let model_wait =
             !world.sound_reset && world.event.is_none() && world.event_pending.is_none() && !world.my_model_up();
+        // FUN_1008abe0 runs past the zone load's wait only (0x10096750, `ResRdy`).
         let ready = world.zoning_since.is_none()
+            && world.res_rdy.open
             && world.in_scene()
             && world.renderer.is_some()
             && world.zone_uploading.is_none()
@@ -15017,7 +15053,8 @@ impl App {
                 _ => world.autorun = false,
             }
         }
-        let held = effect_held(world);
+        // FUN_100964f0 refuses the walk too until the zone load's wait is over (DAT_104840f3, `ResRdy`).
+        let held = effect_held(world) || !world.res_rdy.open;
         // A mod's run to a point: steered as /follow, ended there.
         if let Some((x, z, within)) = world.run_to {
             let d = Vec3::new(x - world.pos.x, 0.0, z - world.pos.z);
@@ -15579,8 +15616,12 @@ impl App {
             // bit 2) = HackMove | +0x120 bit 21 | GroundFlag, the bits FUN_10084640 reads.
             let bound = event::bound(world, world.my_id);
             let status = if bound { event::event_status(world, world.my_id) } else { world.my_motion.status };
-            // Nor before our model is made (+0x120 bit 9, 0x10098416).
-            me.silent = carrier::rider_set(status).is_some() || event::no_position(world) || !world.my_model_up();
+            // Nor before our model is made (+0x120 bit 9, 0x10098416), nor before FUN_10096640 gets as far as its
+            // call after a zone load (`ResRdy`).
+            me.silent = carrier::rider_set(status).is_some()
+                || event::no_position(world)
+                || !world.my_model_up()
+                || !world.res_rdy.pass;
             me.ground_mode = world.my_plate.no_snap
                 || world.event.as_ref().is_some_and(|l| l.no_ground(world.my_id, world.my_id))
                 || carrier::no_ground(status, bound);
@@ -23316,6 +23357,19 @@ mod tests {
     #[test]
     fn zone_in_config_block() {
         assert_eq!(super::zone_conf([4, 0x18, 0, 1]), [4, 0x18, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// FUN_10096640's wait after a zone load (0x10096704): through at once with no King NPC owed (LSB outside
+    /// cutscene zone-ins, retail's zones without one) or once they are all in (retail: about 5 s after c2s 0x00C);
+    /// else the frame after the 600 ticks run out.
+    #[test]
+    fn zone_load_wait() {
+        assert_eq!(super::wait_step(false, 0, 0, 0.0), (true, true));
+        assert_eq!(super::wait_step(false, 0, 1, 599.0), (false, false));
+        assert_eq!(super::wait_step(false, 1, 1, 10.0), (true, true));
+        assert_eq!(super::wait_step(false, 6, 7, 600.0), (false, false));
+        assert_eq!(super::wait_step(false, 6, 7, 600.5), (true, false));
+        assert_eq!(super::wait_step(true, 6, 7, 601.0), (true, true));
     }
 
     #[test]
