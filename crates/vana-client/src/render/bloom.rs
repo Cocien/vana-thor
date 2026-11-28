@@ -3,9 +3,13 @@
 //! fixed threshold either misses the lamps or washes the day out. The threshold follows the neighbourhood instead: the
 //! scene is first halved down the chain as it is, and the smallest level (1/64 of the scene's size), copied aside, is
 //! the local mean; a pixel glows by how far its luma is over that mean times a ratio, held between a floor and a
-//! ceiling (soft knee). Then the bright part is prefiltered into the half-size level (13 taps, each box weighted down by
-//! its luma so a single bright pixel can't flicker), halved again up to five times with the same 13-tap filter, summed
-//! back up the chain with a 3 x 3 tent, and the half-size sum added to the scene.
+//! ceiling (soft knee). The mean stands in for how much light there is only at night: in daylight a dark
+//! neighbourhood is shade, and a character standing in it (lit by the ambient light alone, still well over the dark
+//! ground and walls around it) would glow as if it were a lamp. So the floor rises toward the ceiling with the sun
+//! (`daylight`), and by day only what is bright outright glows. Then the bright part is prefiltered into the half-size
+//! level (13 taps, each box weighted down by its luma so a single bright pixel can't flicker), halved again up to five
+//! times with the same 13-tap filter, summed back up the chain with a 3 x 3 tent, and the half-size sum added to the
+//! scene.
 
 use super::Gpu;
 use super::scenefx::{ADD, pass, pipeline, soft_format, target};
@@ -16,8 +20,8 @@ const LEVELS: usize = 6;
 const SMALLEST: u32 = 4;
 
 /// (ratio, floor, ceiling, intensity, knee) for Subtle (1) and Strong (2): the threshold is the local mean luma times
-/// the ratio, held within floor..ceiling (gamma-space luma 0..1), eased in over the knee; the intensity scales the
-/// chain's sum (all levels added) as it goes onto the scene.
+/// the ratio, held within floor..ceiling (gamma-space luma 0..1; the floor raised by daylight, see `daylight`), eased
+/// in over the knee; the intensity scales the chain's sum (all levels added) as it goes onto the scene.
 pub fn params(strength: u32) -> [f32; 5] {
     match strength {
         2 => [1.8, 0.28, 0.78, 1.4, 0.12],
@@ -25,8 +29,20 @@ pub fn params(strength: u32) -> [f32; 5] {
     }
 }
 
+/// How far the threshold's floor is raised toward its ceiling this frame: 1 under a full sun, 0 under the moon, indoors
+/// or without zone lighting, eased between as the sun's colour dims (dawn, dusk), as the character shadows fade out.
+pub fn daylight(frame: &super::scenefx::Frame) -> f32 {
+    match frame.sun {
+        Some(s) if !s.moon => {
+            let lum = s.color[0] * 0.299 + s.color[1] * 0.587 + s.color[2] * 0.114;
+            ((lum - 0.05) / 0.25).clamp(0.0, 1.0)
+        }
+        _ => 0.0,
+    }
+}
+
 const WGSL: &str = r#"
-struct P { ratio: f32, floor: f32, ceiling: f32, intensity: f32, knee: f32, pad0: f32, pad1: f32, pad2: f32 };
+struct P { ratio: f32, floor: f32, ceiling: f32, intensity: f32, knee: f32, day: f32, pad1: f32, pad2: f32 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
@@ -66,7 +82,9 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
 
 @fragment fn fs_prefilter(i: VOut) -> @location(0) vec4<f32> {
     var s = taps13(i.uv);
-    let t = clamp(luma(textureSampleLevel(mean, samp, i.uv, 0.0).rgb) * p.ratio, p.floor, p.ceiling);
+    // By day the floor rises to the ceiling: a dark neighbourhood is shade there, not night (see daylight()).
+    let m = luma(textureSampleLevel(mean, samp, i.uv, 0.0).rgb);
+    let t = clamp(m * p.ratio, mix(p.floor, p.ceiling, p.day), p.ceiling);
     for (var k = 0; k < 13; k++) { s[k] = bright(s[k], t); }
     let inner = karis(s[3], s[4], s[8], s[9]) * 0.5;
     let tl = karis(s[0], s[1], s[5], s[6]) * 0.125;
@@ -124,6 +142,8 @@ pub struct Bloom {
     /// The prefilter's group, by the scene view it reads.
     scene_group: super::BindCache<wgpu::TextureView>,
     strength: u32,
+    /// The daylight the uniform holds (written only on a change).
+    day: std::cell::Cell<f32>,
 }
 
 impl Bloom {
@@ -216,6 +236,7 @@ impl Bloom {
             groups: Vec::new(),
             scene_group: Default::default(),
             strength: 0,
+            day: std::cell::Cell::new(0.0),
         }
     }
 
@@ -266,14 +287,18 @@ impl Bloom {
         if self.strength != strength {
             self.strength = strength;
             let [ratio, floor, ceiling, intensity, knee] = params(strength);
-            let u = [ratio, floor, ceiling, intensity, knee, 0.0, 0.0, 0.0];
+            let u = [ratio, floor, ceiling, intensity, knee, self.day.get(), 0.0, 0.0];
             super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::cast_slice(&u));
         }
     }
 
-    /// The glow added to `scene` (the size given to `resize`).
-    pub fn draw(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView) {
+    /// The glow added to `scene` (the size given to `resize`), at `day` (`daylight`).
+    pub fn draw(&self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, scene: &wgpu::TextureView, day: f32) {
         let (Some(first), Some(mean), Some(copy)) = (self.levels.first(), &self.mean, &self.copy_group) else { return };
+        if self.day.get() != day {
+            self.day.set(day);
+            super::Put::put(&gpu.queue, &self.uniform, 20, bytemuck::bytes_of(&day));
+        }
         let g = self.scene_group.get(scene.clone(), || self.group_on(&gpu.device, scene, mean));
         // The scene halved down the chain as it is; the smallest level is the local mean.
         pass(encoder, "bloom mean", first, false, &self.down, &g);
@@ -320,14 +345,14 @@ mod tests {
             b.set_strength(&gpu, strength);
             let (tex, view) = filled(&gpu, size, |_, _| [90, 100, 110, 255]);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            b.draw(&gpu, &mut enc, &view);
+            b.draw(&gpu, &mut enc, &view, 0.0);
             gpu.queue.submit([enc.finish()]);
             assert!(read(&gpu, &tex).iter().all(|p| *p == [90, 100, 110, 255]), "strength {strength}");
 
             let spot = |x: u32, y: u32| (28..36).contains(&x) && (28..36).contains(&y);
             let (tex, view) = filled(&gpu, size, |x, y| if spot(x, y) { [255; 4] } else { [20, 20, 20, 255] });
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            b.draw(&gpu, &mut enc, &view);
+            b.draw(&gpu, &mut enc, &view, 0.0);
             gpu.queue.submit([enc.finish()]);
             let px = read(&gpu, &tex);
             let at = |x: u32, y: u32| px[(y * size[0] + x) as usize];
@@ -335,5 +360,51 @@ mod tests {
             assert!(near > far && far >= corner && near > 30, "strength {strength}: {near} {far} {corner}");
             assert_eq!(at(0, 0)[3], 255, "alpha kept");
         }
+    }
+
+    /// A mid-bright figure on dark ground (a character in shade) glows at night, but not by day; something bright
+    /// outright still glows by day.
+    #[test]
+    fn daylight_keeps_shade_from_glowing() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let size = [64u32, 64];
+        let spot = |x: u32, y: u32| (28..36).contains(&x) && (28..36).contains(&y);
+        for strength in [1, 2] {
+            let mut b = Bloom::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+            b.resize(&gpu, size);
+            b.set_strength(&gpu, strength);
+            let glow = |b: &Bloom, lit: u8, day: f32| {
+                let (tex, view) =
+                    filled(&gpu, size, |x, y| if spot(x, y) { [lit, lit, lit, 255] } else { [20, 20, 20, 255] });
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                b.draw(&gpu, &mut enc, &view, day);
+                gpu.queue.submit([enc.finish()]);
+                read(&gpu, &tex)[(32 * size[0] + 38) as usize][0]
+            };
+            assert!(glow(&b, 150, 0.0) > 20, "strength {strength}: night");
+            assert_eq!(glow(&b, 150, 1.0), 20, "strength {strength}: day");
+            assert!(glow(&b, 255, 1.0) > 30, "strength {strength}: bright by day");
+        }
+    }
+
+    #[test]
+    fn daylight_follows_the_sun_not_the_moon() {
+        let camera = crate::render::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: glam::Vec3::ZERO,
+            target: glam::Vec3::Z,
+            up: glam::Vec3::NEG_Y,
+            fov_y: 1.0,
+        };
+        let mut f = super::super::scenefx::Frame::new(&camera, 1.0, None);
+        assert_eq!(daylight(&f), 0.0, "no zone lighting");
+        let sun =
+            |color: f32, moon: bool| super::super::scenefx::SunFrame { dir: [0.0, 1.0, 0.0], color: [color; 3], moon };
+        f.sun = Some(sun(1.1, false));
+        assert_eq!(daylight(&f), 1.0);
+        f.sun = Some(sun(0.175, false));
+        assert!((daylight(&f) - 0.5).abs() < 1e-5, "dusk");
+        f.sun = Some(sun(1.1, true));
+        assert_eq!(daylight(&f), 0.0, "moon");
     }
 }

@@ -179,7 +179,7 @@ impl SceneFx {
             r.draw(gpu, encoder, scene, depth, frame);
         }
         if let Some(b) = &self.bloom {
-            b.draw(gpu, encoder, scene);
+            b.draw(gpu, encoder, scene, super::bloom::daylight(frame));
         }
         if let Some(d) = &self.dof {
             d.draw(gpu, encoder, scene, depth, frame);
