@@ -473,7 +473,14 @@ mod tests {
                 .count()
         };
         assert_eq!((builds(".DAT"), builds(".keys")), (1, 1), "the newest other build stays with its keys");
-        std::fs::copy(&build, dir.join("cache/7-1111111111111111.DAT")).unwrap();
+        let newer = dir.join("cache/7-1111111111111111.DAT");
+        std::fs::copy(&build, &newer).unwrap();
+        // Times set apart: a tie would leave which build is newer to the file system's clock.
+        let now = std::time::SystemTime::now();
+        let at =
+            |p: &std::path::Path, t| std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        at(&build, now - std::time::Duration::from_secs(60));
+        at(&newer, now);
         o.prune(7, "7-0000000000000000");
         assert_eq!(builds(".keys"), 0);
         let _ = std::fs::remove_dir_all(&dir);
