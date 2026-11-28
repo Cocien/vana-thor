@@ -2876,7 +2876,9 @@ pub fn ready(w: &mut World, dt: f32, queued: &HashSet<u32>) {
     if w.event.is_none()
         && let Some(mut wt) = w.event_pending.take()
     {
-        if !zone_ready(w) {
+        // 0x1009677c, 0x10096714: the zone-in event's start and every queued event's check come after the zone
+        // load's waits (`ResRdy`).
+        if !zone_ready(w) || !w.res_rdy.pass {
             w.event_pending = Some(wt);
         } else {
             if wt.blocks.is_none() {

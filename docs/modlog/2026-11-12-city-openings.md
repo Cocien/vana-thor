@@ -57,6 +57,7 @@ Mode 0x83) played live on the test bed and set against retail footage. Addresses
   (item 166). Not retail, and already so before this change (left open): a zone-in event starts as soon as its bound
   actors are there, where retail first waits for the King NPC count of the 0x00A (DAT_104840f3, or 600 ticks); LSB
   sends a count of 1 and no King NPC, so retail's order would hold every zone-in event 10 s on black.
+  Built 2026-11-28 (item 261, 2026-11-28-zone-in-first-position-261.md): the start waits as retail's.
 - Live (test bed, character Opencs, 2026-11-12): Port Windurst 305 and Windurst Waters 531 start with 6 and 4 actors
   hidden, ours among them; the player is not drawn through the flyover and appears from the script's `4e 0` on, and
   after the swap back every actor is there again for the talk.
