@@ -4567,6 +4567,17 @@ impl ZoneRenderer {
         }
     }
 
+    /// The scene effects' frame (render/scenefx.rs) for `camera` at `aspect` under this lighting, its shade with the
+    /// windowed boost and a mod's ambient as the actors are lit.
+    pub fn fx_frame(&self, camera: &Camera, aspect: f32) -> scenefx::Frame {
+        let mut f = scenefx::Frame::new(camera, aspect, self.lighting.as_ref());
+        if let Some(l) = &self.lighting {
+            let ambient = self.mod_ambient.map_or(l.actor_ambient, Vec3::from);
+            f.shade = bloom::shade(ambient, self.light_boost);
+        }
+        f
+    }
+
     /// A shine image goes up once (effect file, IMG node).
     pub fn has_shine(&self, key: (u32, usize)) -> bool {
         self.shine_tex.contains_key(&key)
@@ -6317,7 +6328,7 @@ pub fn render_pngs_post(
                     upscale::snap(&mut encoder, scene, &s[2]);
                 }
                 if let Some(fx) = &scene_fx {
-                    let frame = scenefx::Frame::new(&cam, aspect, lighting.as_ref());
+                    let frame = renderer.fx_frame(&cam, aspect);
                     fx.draw(&gpu, &mut encoder, &view, &depth, &frame);
                 }
                 let out = fsr3.as_mut().and_then(|f| {
@@ -6435,7 +6446,7 @@ pub fn render_pngs_post(
             upscale::snap(&mut encoder, scene, &s[2]);
         }
         if let Some(fx) = &scene_fx {
-            let frame = scenefx::Frame::new(camera, width as f32 / height as f32, lighting.as_ref());
+            let frame = renderer.fx_frame(camera, width as f32 / height as f32);
             fx.draw(&gpu, &mut encoder, &view, &depth, &frame);
         }
         let out = fsr3.as_mut().and_then(|f| {

@@ -233,7 +233,7 @@ mod tests {
             up: Vec3::NEG_Y,
             fov_y: 0.8,
         };
-        (Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog, sun: None }, cam)
+        (Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog, sun: None, shade: 0.0 }, cam)
     }
 
     #[test]

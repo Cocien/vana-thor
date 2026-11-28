@@ -265,7 +265,8 @@ mod tests {
             up: Vec3::NEG_Y,
             fov_y: 0.8,
         };
-        let f = Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog: None, sun: None };
+        let f =
+            Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog: None, sun: None, shade: 0.0 };
         let u = uniform(&f, 1);
         assert!((u[0] - 8.0).abs() < 1e-5 && u[1] == 12.0);
     }
@@ -282,7 +283,8 @@ mod tests {
             up: Vec3::NEG_Y,
             fov_y: 0.8,
         };
-        let f = Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog: None, sun: None };
+        let f =
+            Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog: None, sun: None, shade: 0.0 };
         let mut dof = Dof::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
         dof.resize(&gpu, [n, n]);
         dof.set_strength(2);
