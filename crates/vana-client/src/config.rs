@@ -455,6 +455,8 @@ pub struct Config {
     /// Not retail (Settings' Material Maps): normal / roughness / metal maps from the material pack (material.rs); 0
     /// off, 1..3 Low / Medium / High, their strength.
     pub material_maps: u32,
+    /// The last Material Maps strength on (1..3; 0 none yet): where the DATs page's material pack row turns it back on.
+    pub material_maps_last: u32,
     /// Character shadows: 0 retail's (blob / silhouette), 1 real (a shadow map from the sun, render/sunshadow.rs,
     /// retail's where there is no sun). Not a retail option.
     pub actor_shadows: u32,
@@ -852,6 +854,7 @@ impl Default for Config {
             closest_auto_target: true,
             smooth_lights: false,
             material_maps: 0,
+            material_maps_last: 0,
             actor_shadows: 0,
             shadow_map: 2048,
             ssao: false,

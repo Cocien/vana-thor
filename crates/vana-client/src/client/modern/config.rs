@@ -1186,9 +1186,11 @@ fn mods_stops(s: &SettingsUi, cat: &ModsCatalogue) -> Vec<Stop> {
     } else {
         out.push(Stop::Tabs { n: 2, at: s.m_dat_tab.min(1) });
         if s.m_dat_tab == 0 {
+            // The material pack's row (last) has no place in the packs' order: no up / down there, nor down onto it.
+            let mat = s.material_at();
             out.extend((0..n).map(|i| Stop::Buttons {
                 n: 4,
-                off: ((i == 0) as u64) << 1 | ((i + 1 == n) as u64) << 2,
+                off: ((i == 0 || mat == Some(i)) as u64) << 1 | ((i + 1 == n || mat == Some(i + 1)) as u64) << 2,
                 pair: Some(1),
             }));
         } else {
@@ -1943,7 +1945,11 @@ pub(super) fn mods_page(
     }
     if let Some((i, yes)) = s.m_remove {
         let name = s.mods_rows(false).0.get(i).map_or(String::new(), |p| p.0.clone());
-        let q = format!("Uninstall {name}? Its folder in the mods folder is deleted.");
+        let q = if s.material_at() == Some(i) {
+            format!("Uninstall {name}? The material pack is deleted.")
+        } else {
+            format!("Uninstall {name}? Its folder in the mods folder is deleted.")
+        };
         if let Some(a) = kit::yes_no(ui, m, &q, ["Yes", "No"], yes, m.theme.small) {
             act.push(ModDo::Remove(a));
         }
@@ -2050,7 +2056,9 @@ pub(super) fn mods_page(
                     Some(2) => Some(false),
                     _ => None,
                 };
-                if let Some(up) = kit::chevrons(ui, m, ("mod move", i), ch, i == 0, i + 1 == n) {
+                let mat = s.material_at();
+                let (no_up, no_down) = (i == 0 || mat == Some(i), i + 1 == n || mat == Some(i + 1));
+                if let Some(up) = kit::chevrons(ui, m, ("mod move", i), ch, no_up, no_down) {
                     act.push(ModDo::Press(st, if up { 1 } else { 2 }));
                 }
                 toggle(ui, *enabled, cur, act, st);
@@ -2877,6 +2885,8 @@ pub(super) fn mods_help(s: &SettingsUi, cat: &ModsCatalogue) -> String {
         st if st >= first && st - first < packs.len() && (lua || s.m_dat_tab == 0) => {
             if lua {
                 "Left / Right: ON / OFF, Settings, Uninstall. ON starts the mod at once, OFF stops it.".into()
+            } else if s.material_at() == Some(st - first) {
+                "The material pack: ON / OFF is the Material Maps setting (at the next zone load), or Uninstall.".into()
             } else {
                 "Left / Right: ON / OFF, the order (the higher pack wins), Uninstall. Takes effect on restart.".into()
             }

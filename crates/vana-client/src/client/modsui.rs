@@ -49,6 +49,9 @@ pub struct Mods {
     pub top: usize,
     /// The modern page's file picker, while open.
     pub browse: Option<Browse>,
+    /// The material pack's version when it is installed (`<data>/materials`; "" without the catalogue's mark). It is
+    /// not a DAT pack in `mods`, so the DATs page lists it apart, after them.
+    pub materials: Option<String>,
 }
 
 /// Rows shown at once (a page of 296 px from y 36, 34 px apart).
@@ -153,6 +156,7 @@ impl Mods {
             error: None,
             top: 0,
             browse: None,
+            materials: installed_materials(),
         }
     }
 
@@ -181,6 +185,7 @@ impl Mods {
             error: None,
             top: 0,
             browse: None,
+            materials: None,
         }
     }
 
@@ -616,6 +621,7 @@ impl Mods {
                     .any(|e| e.0.id == slug && e.0.kind == "materials")
                 {
                     crate::material::reopen();
+                    self.materials = installed_materials();
                 } else if !mods.iter().any(|m| m.name == slug) {
                     mods.insert(0, ModRef::new(slug, true));
                 }
@@ -694,6 +700,45 @@ impl Mods {
                 self.top = i + 1 - VISIBLE;
             }
         }
+    }
+}
+
+/// The installed material pack's version (catalogue::installed), if there is one.
+fn installed_materials() -> Option<String> {
+    catalogue::installed(&crate::config::data_dir(), catalogue::MATERIALS)
+}
+
+impl Mods {
+    /// The material pack uninstalled: its folder moved aside at once (so the pack opened again finds none) and deleted
+    /// off the UI thread; the catalogue rows offer it again. False when it is not installed, or is being updated.
+    pub fn remove_materials(&mut self) -> bool {
+        let root = crate::config::data_dir();
+        let dir = root.join(catalogue::MATERIALS);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let gone = root.join(format!(".{}-removed-{stamp}", catalogue::MATERIALS));
+        // Not while it is being updated: the new copy would be put back after.
+        let busy = self.installing.as_ref().is_some_and(|i| i.0 == catalogue::MATERIALS)
+            || self.queue.iter().any(|id| id == catalogue::MATERIALS);
+        if self.materials.is_none() || busy || !dir.is_dir() {
+            return false;
+        }
+        if let Err(e) = std::fs::rename(&dir, &gone) {
+            log::warn!("mods: removing {}: {e}", dir.display());
+            return false;
+        }
+        std::thread::spawn(move || match std::fs::remove_dir_all(&gone) {
+            Err(e) => log::warn!("mods: removing {}: {e}", gone.display()),
+            Ok(()) => log::info!("mods: removed {}", dir.display()),
+        });
+        crate::material::reopen();
+        self.materials = None;
+        for e in self.entries.iter_mut().filter(|e| e.0.kind == "materials") {
+            e.1 = catalogue::entry_status(&e.0, catalogue::Source::Standard, &[]);
+        }
+        for e in self.server_entries.iter_mut().filter(|e| e.0.kind == "materials") {
+            e.1 = catalogue::entry_status(&e.0, catalogue::Source::Server, &self.server_keys);
+        }
+        true
     }
 }
 

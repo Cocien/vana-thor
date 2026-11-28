@@ -30,6 +30,7 @@ pub struct Settings {
     pub lamp_lights: bool,
     pub smooth_lights: bool,
     pub material_maps: u32,
+    pub material_maps_last: u32,
     pub actor_shadows: u32,
     pub shadow_map: u32,
     pub ssao: bool,
@@ -88,6 +89,7 @@ impl Settings {
             lamp_lights: c.lamp_lights,
             smooth_lights: c.smooth_lights,
             material_maps: c.material_maps,
+            material_maps_last: c.material_maps_last,
             actor_shadows: c.actor_shadows,
             shadow_map: c.shadow_map,
             ssao: c.ssao,
@@ -142,6 +144,8 @@ impl Settings {
         c.lamp_lights = self.lamp_lights;
         c.smooth_lights = self.smooth_lights;
         c.material_maps = self.material_maps;
+        // The last strength on: the one on now, else the one kept.
+        c.material_maps_last = if self.material_maps > 0 { self.material_maps } else { self.material_maps_last };
         c.actor_shadows = self.actor_shadows;
         c.shadow_map = self.shadow_map;
         c.ssao = self.ssao;
@@ -1069,6 +1073,9 @@ pub struct SettingsUi {
     /// The modern Mods page's cursor (stop, button) and a removal being asked (pack, Yes on the cursor).
     pub m_mods: (usize, usize),
     pub m_remove: Option<(usize, bool)>,
+    /// The material pack's row switched Material Maps (the in-game Mods window hands only that and its list to the
+    /// app).
+    pub material_changed: bool,
     /// Extras: the Lua mods' pages after ours, and their changes for the app to apply (mod, key, value).
     pub mod_pages: Vec<ModPage>,
     pub mod_changes: Vec<(String, String, serde_json::Value)>,
@@ -1116,6 +1123,7 @@ impl SettingsUi {
             nr_browse: None,
             m_mods: (0, 0),
             m_remove: None,
+            material_changed: false,
             mod_pages: Vec::new(),
             mod_changes: Vec::new(),
             tab_rows: Vec::new(),
@@ -2239,7 +2247,13 @@ impl SettingsUi {
                 }
                 VRow { label: format!("{}. {}", i + 1, m.name), ctl: VCtl::Buttons(b) }
             });
+            let materials = self.material_name().map(|name| {
+                let on = self.material_on();
+                let label = format!("{}. {name}", self.on_page().len() + 1);
+                VRow { label, ctl: VCtl::Buttons(vec![("ON".into(), on), ("OFF".into(), !on)]) }
+            });
             installed
+                .chain(materials)
                 .chain(
                     offers
                         .into_iter()
@@ -2299,6 +2313,9 @@ impl SettingsUi {
     }
 }
 
+/// The material pack's row on the DATs page: what its ON / OFF does.
+const MATERIAL_TOGGLE_HELP: &str = "The material pack (not a DAT pack): ON / OFF turns the Material Maps setting on at its last strength, or off. Takes effect at the next zone load.";
+
 /// The DAT Packs and Mods pages (client/modsui.rs): the installed DAT packs (ON / OFF / Move) or Lua mods (ON / OFF),
 /// then the offers of that kind (Install / Update).
 impl SettingsUi {
@@ -2327,7 +2344,62 @@ impl SettingsUi {
     }
 
     fn mods_total(&self) -> usize {
-        self.on_page().len() + self.offers(self.lua_page(), false).len()
+        self.installed_len() + self.offers(self.lua_page(), false).len()
+    }
+
+    /// The installed rows: the page's packs or mods, then on DATs the material pack's (Material Maps) when installed.
+    fn installed_len(&self) -> usize {
+        self.on_page().len() + self.material_at().is_some() as usize
+    }
+
+    /// The material pack's row among the DATs page's installed (after the packs: it is not in their order), when it
+    /// is installed.
+    pub fn material_at(&self) -> Option<usize> {
+        let installed = self.mods_ui.as_ref().is_some_and(|m| m.materials.is_some());
+        (installed && !self.lua_page()).then(|| self.on_page().len())
+    }
+
+    /// The material pack's row name: the catalogue's entry's (else "Material Maps") and the version installed.
+    fn material_name(&self) -> Option<String> {
+        self.material_at()?;
+        let m = self.mods_ui.as_ref()?;
+        let name = m
+            .entries
+            .iter()
+            .chain(m.server_entries.iter())
+            .find(|e| e.0.kind == "materials")
+            .map_or("Material Maps", |e| e.0.name.as_str());
+        Some(match m.materials.as_deref() {
+            Some(v) if !v.is_empty() => format!("{name} {v}"),
+            _ => name.to_string(),
+        })
+    }
+
+    /// The material pack's row is on: Settings' Material Maps is (and the GPU can show it).
+    fn material_on(&self) -> bool {
+        self.s.material_maps > 0 && crate::material::gpu_supported()
+    }
+
+    /// The material pack's row on or off: Material Maps back to its last strength, or off. False where the GPU can't
+    /// show them (the setting is Unavailable).
+    fn set_material(&mut self, on: bool) -> bool {
+        if !crate::material::gpu_supported() {
+            return false;
+        }
+        if self.s.material_maps > 0 {
+            self.s.material_maps_last = self.s.material_maps;
+        }
+        // Back to the last strength on (kept in the config, so another window or a restart has it), Medium at first.
+        let to = match self.s.material_maps_last {
+            _ if !on => 0,
+            0 => 2,
+            last => last.min(3),
+        };
+        if self.s.material_maps != to {
+            (self.dirty, self.material_changed) = (true, true);
+        }
+        self.s.material_maps = to;
+        true
     }
 
     /// Buttons on a row: ON / OFF (and Move for a pack, Update for a mod with one), or an offer's one.
@@ -2340,6 +2412,7 @@ impl SettingsUi {
                     3
                 }
             }
+            Some(i) if Some(i) == self.material_at() => 2,
             _ => 1,
         }
     }
@@ -2361,8 +2434,10 @@ impl SettingsUi {
 
     fn mods_marked(&self) -> usize {
         let sh = self.on_page();
-        match self.row.checked_sub(1).and_then(|i| sh.get(i)).copied() {
+        let i = self.row.checked_sub(1);
+        match i.and_then(|i| sh.get(i)).copied() {
             Some(k) if !self.mod_on(k) => 1,
+            None if i.is_some() && i == self.material_at() && !self.material_on() => 1,
             _ => 0,
         }
     }
@@ -2401,6 +2476,8 @@ impl SettingsUi {
             && m.tick(&mut self.s.mods)
         {
             self.dirty = true;
+            // The rows moved under an Uninstall question (it names a row by its place): it is not asked any more.
+            self.m_remove = None;
             // A Lua mod just installed starts at once (in game).
             let now = crate::modpack::lua_folders();
             for id in now.iter().filter(|id| !self.lua_names.contains(*id)) {
@@ -2504,6 +2581,7 @@ impl SettingsUi {
         let Some(i) = self.row.checked_sub(1) else { return };
         let sh = self.on_page();
         let lua = self.lua_page();
+        let offer = i.wrapping_sub(self.installed_len());
         if let Some(&k) = sh.get(i) {
             if lua && self.col >= 2 {
                 return self.mod_update_now(i);
@@ -2517,7 +2595,10 @@ impl SettingsUi {
                 m.held = Some(self.s.mods.clone());
             }
             self.sounds.push(Se::Select);
-        } else if self.mods_ui.as_mut().is_some_and(|m| m.install_offer(i - sh.len(), lua, false)) {
+        } else if Some(i) == self.material_at() {
+            let ok = self.set_material(self.col == 0);
+            self.sounds.push(if ok { Se::Select } else { Se::Error });
+        } else if self.mods_ui.as_mut().is_some_and(|m| m.install_offer(offer, lua, false)) {
             self.sounds.push(Se::Select);
         } else {
             self.sounds.push(Se::Error);
@@ -2527,7 +2608,7 @@ impl SettingsUi {
     /// The shown rows' buttons, relative to the page: conf3win's three for a pack (two for a mod), conf2win's first
     /// for an offer.
     fn mods_controls(&self, top: usize) -> Vec<(usize, usize, [f32; 4])> {
-        let n = self.on_page().len();
+        let n = self.installed_len();
         let mut out = Vec::new();
         for (vis, i) in (top..self.mods_total()).take(super::modsui::VISIBLE).enumerate() {
             let y = Self::TOP + PITCH * vis as f32 + 14.0;
@@ -2565,7 +2646,8 @@ impl SettingsUi {
         let (top, held) = (self.mods_top(), m.is_some_and(|m| m.held.is_some()));
         self.drawn.set(Some(top));
         let sh = self.on_page();
-        let n = sh.len();
+        let n = self.installed_len();
+        let mat = self.material_at();
         let total = self.mods_total();
         let offers = self.offers(self.lua_page(), false);
         for (vis, i) in (top..total).take(super::modsui::VISIBLE).enumerate() {
@@ -2582,6 +2664,7 @@ impl SettingsUi {
                         None => (format!("{}. {name}", i + 1), if held && self.row == i + 1 { ON } else { N }),
                     }
                 }
+                (None, _) if Some(i) == mat => (format!("{}. {}", i + 1, self.material_name().unwrap_or_default()), N),
                 // A row being installed shows its per cent, lit.
                 (None, Some(o)) => (o.label.clone(), if o.label.contains("%  ") { ON } else { N }),
                 _ => continue,
@@ -2598,7 +2681,8 @@ impl SettingsUi {
             button(gu, [x + b[0] + d, y + b[1] + d, b[2], b[3]], tint);
             let cap = if row - 1 < n { captions[c] } else { offers.get(row - 1 - n).map_or("Install", |o| o.button) };
             gu.label(cap, x + b[0] + 5.0 + d, y + b[1] + 1.0 + d, tint, true);
-            if row - 1 < n && c < 2 && self.mod_on(sh[row - 1]) == (c == 0) {
+            let on_now = |i: usize| if Some(i) == mat { self.material_on() } else { self.mod_on(sh[i]) };
+            if row - 1 < n && c < 2 && on_now(row - 1) == (c == 0) {
                 marker(gu, x + b[0], y + b[1], b[2]);
             }
             if on {
@@ -2633,7 +2717,9 @@ impl SettingsUi {
     /// A Lua mod goes by its mod.toml's name. `server` picks standard or server catalogue rows on DATs.
     pub fn mods_rows(&self, server: bool) -> (Vec<(String, bool)>, Vec<super::modsui::Offer>) {
         let name = |n: &String| self.lua_info.get(n).map_or_else(|| n.clone(), |i| i.name.clone());
-        let packs = self.on_page().into_iter().map(|k| (name(&self.s.mods[k].name), self.mod_on(k))).collect();
+        let mut packs: Vec<_> =
+            self.on_page().into_iter().map(|k| (name(&self.s.mods[k].name), self.mod_on(k))).collect();
+        packs.extend(self.material_name().map(|n| (n, self.material_on())));
         (packs, self.offers(self.lua_page(), server))
     }
 
@@ -2646,6 +2732,9 @@ impl SettingsUi {
     pub fn mod_enable(&mut self, i: usize, on: bool) {
         if let Some(&k) = self.on_page().get(i) {
             let done = self.set_mod(k, on);
+            self.sounds.push(if done { Se::Select } else { Se::Error });
+        } else if Some(i) == self.material_at() {
+            let done = self.set_material(on);
             self.sounds.push(if done { Se::Select } else { Se::Error });
         }
     }
@@ -2666,6 +2755,11 @@ impl SettingsUi {
 
     /// The page's pack or mod `i` removed: its folder deleted and its entry dropped.
     pub fn mod_remove(&mut self, i: usize) {
+        if Some(i) == self.material_at() {
+            let done = self.mods_ui.as_mut().is_some_and(|m| m.remove_materials());
+            self.sounds.push(if done { Se::Select } else { Se::Error });
+            return;
+        }
         let Some(&k) = self.on_page().get(i) else { return };
         if self.lua_page() {
             self.mod_changes.push((self.s.mods[k].name.clone(), super::lua::ENABLED.into(), false.into()));
@@ -2706,9 +2800,12 @@ impl SettingsUi {
             }
             .into();
         }
-        let n = self.on_page().len();
+        let n = self.installed_len();
+        let mat = self.material_at().map(|i| i + 2);
         match self.m_mods {
             (0, _) => "Left / Right or Tab: another page of settings.".into(),
+            (st, 0) if Some(st) == mat => MATERIAL_TOGGLE_HELP.into(),
+            (st, _) if Some(st) == mat => "Deletes the material pack.".into(),
             (1, _) if lua => {
                 "Pick a Lua mod's archive (zip, 7z, rar) or folder to install. It starts at the next login.".into()
             }
@@ -2751,7 +2848,12 @@ impl SettingsUi {
                 "DAT pack {} of {n}: a higher one's textures win. ON / OFF, or Move it. Takes effect on restart.",
                 i + 1
             ),
-            Some(i) => self.offers(self.lua_page(), false).into_iter().nth(i - n).map_or_else(String::new, |o| o.help),
+            Some(i) if Some(i) == self.material_at() => MATERIAL_TOGGLE_HELP.into(),
+            Some(i) => self
+                .offers(self.lua_page(), false)
+                .into_iter()
+                .nth(i - self.installed_len())
+                .map_or_else(String::new, |o| o.help),
         }
     }
 }
@@ -3293,5 +3395,48 @@ mod tests {
         assert_eq!(ui.mods_rows(false).0.iter().map(|r| r.0.as_str()).collect::<String>(), "bc");
         assert!(ui.mod_move(0, false));
         assert_eq!(names(&ui), "cab");
+    }
+
+    /// The installed material pack lists after the DAT packs (not on Mods), its ON / OFF the Material Maps setting,
+    /// out of the packs' order.
+    #[test]
+    fn mods_page_material_pack() {
+        use crate::config::ModRef;
+        let c = Config { material_maps: 3, ..Config::default() };
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.s.mods = vec![ModRef::new("a", true)];
+        ui.lua_names = std::collections::HashSet::new();
+        let mut mods = super::super::modsui::Mods::empty();
+        mods.materials = Some("1.0.0".into());
+        ui.mods_ui = Some(mods);
+        (ui.tab, ui.row, ui.col) = (PACKS, 2, 0);
+        assert_eq!(ui.material_at(), Some(1));
+        assert_eq!(ui.mods_rows(false).0, vec![("a".to_string(), true), ("Material Maps 1.0.0".to_string(), true)]);
+        assert_eq!((ui.mods_total(), ui.mods_cols(2)), (2, 2));
+        // OFF turns Material Maps off; ON brings back its strength.
+        ui.key(egui::Key::ArrowRight);
+        ui.key(egui::Key::Enter);
+        assert_eq!((ui.s.material_maps, ui.dirty, ui.material_changed), (0, true, true));
+        assert!(!ui.mods_rows(false).0[1].1);
+        // The strength is kept in the config: a window opened anew (the in-game Mods window) turns it back to High.
+        let mut c = c.clone();
+        ui.s.store(&mut c);
+        assert_eq!((c.material_maps, c.material_maps_last), (0, 3));
+        let mut ui2 = SettingsUi::open(&c, [1280, 800]);
+        ui2.s.mods = ui.s.mods.clone();
+        ui2.lua_names = std::collections::HashSet::new();
+        let mut mods = super::super::modsui::Mods::empty();
+        mods.materials = Some("1.0.0".into());
+        ui2.mods_ui = Some(mods);
+        ui2.tab = PACKS;
+        ui2.mod_enable(1, true);
+        assert_eq!(ui2.s.material_maps, 3);
+        ui.mod_enable(1, true);
+        assert_eq!(ui.s.material_maps, 3);
+        // It stays last: no moving it, nor a pack past it.
+        assert!(!ui.mod_move(1, true) && !ui.mod_move(0, false));
+        assert_eq!(ui.s.mods.len(), 1);
+        ui.goto(MODS, 1);
+        assert_eq!((ui.material_at(), ui.mods_rows(false).0.len()), (None, 0));
     }
 }

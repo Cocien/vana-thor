@@ -18744,6 +18744,16 @@ impl App {
                         s.s.mods = mm.s.s.mods.clone();
                         (s.lua_names, s.lua_info) = (mm.s.lua_names.clone(), mm.s.lua_info.clone());
                     }
+                    // The DATs page's material pack row: Material Maps as it switched it.
+                    if std::mem::take(&mut mm.s.material_changed) {
+                        (self.cfg.material_maps, self.cfg.material_maps_last) =
+                            (mm.s.s.material_maps, mm.s.s.material_maps_last);
+                        if let Some(s) = world.settings.as_mut() {
+                            (s.s.material_maps, s.s.material_maps_last) =
+                                (mm.s.s.material_maps, mm.s.s.material_maps_last);
+                        }
+                        apply = true;
+                    }
                     save = true;
                 }
                 if world.modmgr.as_ref().is_some_and(|m| !m.open) {
@@ -18753,6 +18763,12 @@ impl App {
                 if let Some(s) = world.settings.as_mut().filter(|s| s.dirty) {
                     s.dirty = false;
                     s.s.store(&mut self.cfg);
+                    // The Mods window's copy of Material Maps (its material pack row) follows.
+                    if let Some(mm) = world.modmgr.as_mut() {
+                        (mm.s.s.material_maps, mm.s.s.material_maps_last) =
+                            (self.cfg.material_maps, self.cfg.material_maps_last);
+                        mm.s.material_changed = false;
+                    }
                     apply = true;
                     // UI Setup's Reset: this character's saved places go; From: another setup copied in; the row reads As
                     // Moved again.
