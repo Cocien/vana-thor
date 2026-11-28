@@ -30,12 +30,15 @@ pub fn params(strength: u32) -> [f32; 5] {
 }
 
 /// How far the threshold's floor is raised toward its ceiling this frame: 1 under a full sun, 0 under the moon, indoors
-/// or without zone lighting, eased between as the sun's colour dims (dawn, dusk), as the character shadows fade out.
+/// or without zone lighting. Eased in as the sun's colour brightens (as the character shadows) and as it climbs off the
+/// horizon (its height 0..0.2, about the 45 minutes after 6:00 and before 18:00 of sunshadow::twilight), so it is 0
+/// already when the sun hands over to the moon and the threshold never jumps.
 pub fn daylight(frame: &super::scenefx::Frame) -> f32 {
     match frame.sun {
         Some(s) if !s.moon => {
             let lum = s.color[0] * 0.299 + s.color[1] * 0.587 + s.color[2] * 0.114;
-            ((lum - 0.05) / 0.25).clamp(0.0, 1.0)
+            let t = (s.dir[1] / 0.2).clamp(0.0, 1.0);
+            ((lum - 0.05) / 0.25).clamp(0.0, 1.0) * t * t * (3.0 - 2.0 * t)
         }
         _ => 0.0,
     }
@@ -406,5 +409,15 @@ mod tests {
         assert!((daylight(&f) - 0.5).abs() < 1e-5, "dusk");
         f.sun = Some(sun(1.1, true));
         assert_eq!(daylight(&f), 0.0, "moon");
+        // Eased in off the horizon, from 0 at the sun / moon change; the minutes are sun_moon_tilted's.
+        let at = |minute: f32| {
+            let (dir, _) = crate::dat::weather::sun_moon_tilted(minute, 0);
+            let mut f = f;
+            f.sun = Some(super::super::scenefx::SunFrame { dir: dir.to_array(), color: [1.1; 3], moon: false });
+            daylight(&f)
+        };
+        assert!(at(360.0).abs() < 1e-4 && at(1080.0).abs() < 1e-4, "at the change");
+        assert!(at(380.0) > 0.0 && at(380.0) < 0.5, "just after 6:00: {}", at(380.0));
+        assert_eq!(at(420.0), 1.0, "7:00");
     }
 }
