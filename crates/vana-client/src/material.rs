@@ -1,6 +1,7 @@
 //! Material maps (ours, not retail): a normal map and a roughness / metal map per texture, from a material pack in
 //! `<data>/materials` (made by `mat-pack`, texpack.rs). The pack indexes textures by Texture::content_key, so one map
-//! serves the stock image and every pack copy it was indexed for.
+//! serves the stock image and every pack copy it was indexed for. A copy it was not indexed for (another build of the
+//! HD pack, or another pack) takes its stock image's maps: dat/overlay.rs hands over each copy's stock key.
 //!
 //! `index.bin`: "VMIX", u32 count, then count x (u64 content key, u64 map key), sorted by content key.
 //! `maps/<first two hex digits>/<map key>.vmat`: "VMAT", u32 version (1), u32 width, u32 height, u32 levels, then the
@@ -98,6 +99,11 @@ impl Pack {
         Some(Pack { dir: dir.to_path_buf(), index, loaded: Default::default() })
     }
 
+    /// The maps for `content`, else for the stock image a mod copy `content` replaced (`stock`: copy -> stock key).
+    fn find(&self, content: u64, stock: &HashMap<u64, u64>) -> Option<Arc<Material>> {
+        self.get(content).or_else(|| self.get(*stock.get(&content)?))
+    }
+
     fn get(&self, content: u64) -> Option<Arc<Material>> {
         let at = self.index.binary_search_by_key(&content, |e| e.0).ok()?;
         let key = self.index[at].1;
@@ -112,6 +118,14 @@ impl Pack {
 
 /// The open pack while config `material_maps` is on (and the pack exists).
 static PACK: RwLock<Option<Arc<Pack>>> = RwLock::new(None);
+
+/// Mod image copies' stock content keys (copy -> stock), from the overlay builds read so far.
+static STOCK: RwLock<Option<HashMap<u64, u64>>> = RwLock::new(None);
+
+/// Records (copy key, stock key) pairs (dat/overlay.rs, before the file's textures are attached).
+pub fn add_stock_keys(pairs: &[(u64, u64)]) {
+    STOCK.write_locked().get_or_insert_default().extend(pairs.iter().copied());
+}
 
 /// The pack folder; VANA_MATERIALS points elsewhere (tests).
 pub fn dir() -> PathBuf {
@@ -181,8 +195,14 @@ pub fn gpu_supported() -> bool {
 /// Returns how many have maps (0 while the pack is closed).
 pub fn attach(textures: &mut [crate::dat::zone::Texture]) -> usize {
     let Some(pack) = PACK.read_locked().clone() else { return 0 };
-    for t in textures.iter_mut() {
-        t.material = pack.get(t.content_key());
+    let keys: Vec<u64> = textures.iter().map(|t| t.content_key()).collect();
+    // The stock keys looked up first: no map file is read under the lock.
+    let stock: HashMap<u64, u64> = {
+        let s = STOCK.read_locked();
+        keys.iter().filter_map(|k| Some((*k, *s.as_ref()?.get(k)?))).collect()
+    };
+    for (t, k) in textures.iter_mut().zip(keys) {
+        t.material = pack.find(k, &stock);
     }
     textures.iter().filter(|t| t.material.is_some()).count()
 }
@@ -211,5 +231,71 @@ mod tests {
         let bad =
             Material { width: 8, height: 8, levels: 3, normal: vec![], rough_metal: vec![], gpu: Default::default() };
         assert!(Material::parse(&bad.write()).is_none());
+    }
+
+    /// A mod's copy of an image the pack indexed only stock (or another build's copy) for takes the stock image's maps
+    /// through the overlay build's stock keys; an image the mod left alone keeps its own.
+    #[test]
+    fn copy_takes_stock_maps() {
+        let chunk = |name: &[u8; 4], data: &[u8]| {
+            let size = (16 + data.len()).div_ceil(16) * 16;
+            let mut c = name.to_vec();
+            c.extend_from_slice(&(0x20 | ((size / 16) as u32) << 7).to_le_bytes());
+            c.extend_from_slice(&[0; 8]);
+            c.extend_from_slice(data);
+            c.resize(size, 0);
+            c
+        };
+        // A 32-bit image of one colour, `side` square.
+        let img = |name: &[u8; 4], side: u32, v: u8| {
+            let mut d = vec![0u8; 57];
+            d[0] = 0x01;
+            d[1..5].copy_from_slice(name);
+            d[21..25].copy_from_slice(&side.to_le_bytes());
+            d[25..29].copy_from_slice(&side.to_le_bytes());
+            d[31] = 32;
+            d.extend(std::iter::repeat_n([v, v, v, 255], (side * side) as usize).flatten());
+            chunk(name, &d)
+        };
+        let stock = [img(b"tex1", 4, 10), img(b"tex2", 4, 20)].concat();
+        let hd = [img(b"tex1", 8, 11), img(b"tex2", 4, 20)].concat();
+        let merged = crate::dat::overlay::merge(&stock, &[hd]).unwrap();
+        let keys = |b: &[u8]| -> Vec<u64> {
+            crate::dat::chunks(b)
+                .unwrap()
+                .iter()
+                .map(|c| crate::dat::zone::parse_img(c.data).unwrap().content_key())
+                .collect()
+        };
+        let (s, m) = (keys(&stock), keys(&merged));
+        assert_ne!(s[0], m[0]);
+        assert_eq!(s[1], m[1]);
+        let pairs = crate::dat::overlay::image_stock_keys(&stock, &merged);
+        assert_eq!(pairs, [(m[0], s[0])]);
+
+        let dir = std::env::temp_dir().join(format!("vana-material-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n = Material::chain_size(4, 4, 1);
+        for (key, v) in [(1u64, 1u8), (2, 2)] {
+            let m = Material {
+                width: 4,
+                height: 4,
+                levels: 1,
+                normal: vec![v; n],
+                rough_metal: vec![v; n],
+                gpu: Default::default(),
+            };
+            let p = map_path(&dir, key);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, m.write()).unwrap();
+        }
+        let mut index = vec![(s[0], 1), (s[1], 2)];
+        index.sort();
+        let pack = Pack { dir: dir.clone(), index, loaded: Default::default() };
+        assert!(pack.find(m[0], &HashMap::new()).is_none(), "the copy is not indexed");
+        let stock_of: HashMap<u64, u64> = pairs.into_iter().collect();
+        assert_eq!(pack.find(m[0], &stock_of).unwrap().normal[0], 1);
+        assert_eq!(pack.find(m[1], &stock_of).unwrap().normal[0], 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
