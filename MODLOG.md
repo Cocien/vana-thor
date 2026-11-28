@@ -24939,6 +24939,13 @@ only per-pixel relief is config 0017's Bp height maps on some zones' walls ("Con
   - Metal on actors reflects the zone's sky dome (the room's ambient without one), blurred by roughness, and takes a
     quarter of the diffuse. Few equipment texels are tagged metal (a plate body 16 shows only specks), so armour
     changes little until the metal maps improve.
+- Copies the pack was not indexed for (2026-11-28): the index holds the stock images' keys and one build of our HD
+  pack's, so another build's copies (or another pack's) found no maps. The user's East Sarutabaruta: 36 of 51 with
+  stock images or the build the index was made from, 3 of 51 with the older build's merged file. Each overlay build
+  (dat/overlay.rs) now records, for every image a mod replaced, the copy's content key and the stock image's, in
+  `<build>.keys` beside the cached DAT (worked out from the two files for a build without one), and hands them to
+  material.rs while a pack is open; `attach` falls back to the stock image's maps. That build now gets 36 of 51.
+  A copy whose bytes replaced two different stock images takes neither's maps (which one it stands for is unknown).
 
 ## Upscaling: FSR 3.1 and the inputs for a temporal upscaler (ours, not retail)
 
