@@ -7559,7 +7559,26 @@ fn rig_camera(w: &World) -> Option<Camera> {
     Some(Camera { jitter: glam::Vec2::ZERO, eye, target, up, fov_y: crate::dat::title::fov_y(focal) })
 }
 
+/// Attach point `k` of actor `id` in world space, as CXiSkeletonActor vt+0x1c4 (FUN_100d4560 -> FUN_1002c400 /
+/// FUN_1002a750) reads it: from the bones the actor was last drawn with, so a motion that lifts the body (a Moogle's or
+/// a tome's hover) lifts the point. An actor not posed on the CPU (see pose_actors) gives its rest pose.
 fn attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Option<Vec3> {
+    let bones = w.actors.get(&id).map(|a| if a.bones.is_empty() { &a.rest } else { &a.bones })?;
+    point_on(w, places, id, k, bones)
+}
+
+/// Attach point `k` of the rest pose (steady, for a camera framing the actor).
+fn rest_attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Option<Vec3> {
+    point_on(w, places, id, k, &w.actors.get(&id)?.rest)
+}
+
+fn point_on(
+    w: &World,
+    places: &HashMap<u32, Place>,
+    id: u32,
+    k: u16,
+    bones: &[crate::dat::character::BoneXf],
+) -> Option<Vec3> {
     let p = places.get(&id)?;
     let a = w.actors.get(&id)?;
     let ch = a.character.as_ref()?;
@@ -7569,7 +7588,7 @@ fn attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Opt
         .skeleton
         .points
         .get(k as usize)
-        .and_then(|(bone, off)| a.rest.get(*bone as usize).map(|x| (*bone, x.at(*off))))
+        .and_then(|(bone, off)| bones.get(*bone as usize).map(|x| (*bone, x.at(*off))))
     {
         Some((bone, local)) => Some(model.transform_point3(local) + Vec3::new(0.0, drop(bone), 0.0)),
         None => Some(p.pos + Vec3::new(0.0, a.top * 1.2, 0.0)),
@@ -20827,6 +20846,8 @@ struct WorldFrame {
     look_points: HashMap<u32, Vec3>,
     face_points: HashMap<u32, Vec3>,
     fx_posed: HashSet<u32>,
+    /// Actors another actor's head looks at this frame: posed on the CPU so the next frame reads their drawn point.
+    look_targets: HashSet<u32>,
     new_lamps: Option<Vec<lamps::Lamp>>,
     ev_clock: Option<event::HeldClock>,
     portrait_cams: Vec<(lua::hud::Wanted, crate::render::Camera)>,
@@ -20856,6 +20877,7 @@ impl WorldFrame {
             look_points,
             face_points,
             fx_posed,
+            look_targets,
             new_lamps,
             ev_clock,
             portrait_cams,
@@ -20877,6 +20899,7 @@ impl WorldFrame {
         look_points.clear();
         face_points.clear();
         fx_posed.clear();
+        look_targets.clear();
         portrait_cams.clear();
         visible.clear();
         shines.clear();
@@ -20901,6 +20924,7 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         look_points,
         face_points,
         fx_posed,
+        look_targets,
         portrait_cams,
         ..
     } = wf;
@@ -20953,7 +20977,10 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         });
     }
     look_points.extend(w.actors.iter().filter_map(|(id, a)| match a.look.mode {
-        actmotion::LookMode::Actor(t, k) => attach_point(w, places, t, k).map(|p| (*id, p)),
+        actmotion::LookMode::Actor(t, k) => {
+            look_targets.insert(t);
+            attach_point(w, places, t, k).map(|p| (*id, p))
+        }
         _ => None,
     }));
     // FUN_100d5b10: we look at our target, everyone else at its server face target, only in the statuses
@@ -20970,6 +20997,7 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         if t == *id || t == myroom::DOOR_ID || w.entities.get(&t).is_some_and(|e| e.door != 0) {
             return None;
         }
+        look_targets.insert(t);
         let mut q = attach_point(w, places, t, 3)?;
         if hidden.contains(&t) {
             q.y -= 1.2;
@@ -21263,6 +21291,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         look_points,
         face_points,
         fx_posed,
+        look_targets,
         visible,
         shines,
         refracts,
@@ -21678,6 +21707,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         if (w.locked && (*id == w.my_id || w.target == Some(*id)))
             || (w.camst.first && *id == w.my_id)
             || fx_posed.contains(id)
+            || look_targets.contains(id)
             || posed_anchor
             || a.camera_rig
             || feet_pose

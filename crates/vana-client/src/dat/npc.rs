@@ -298,6 +298,22 @@ pub fn load_npc(index: &DatIndex, look: &NpcLook) -> Result<Character> {
 mod tests {
     use super::*;
 
+    /// Hovering models float by their idle motion, not their rest pose: the Moogle's (82) head point 3 sits 0.35
+    /// above its feet at rest and 1.13 in idl0, a tome's (2290) on the ground at rest and 1.02 up. Head looks aim at
+    /// the drawn point (client attach_point), so the rest one would look at the ground.
+    #[test]
+    fn hover_head_point_is_posed() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        for (model, rest_y, idle_y) in [(82u16, -0.345f32, -1.128f32), (2290, 0.0, -1.018)] {
+            let Ok(ch) = load_model(&index, model) else { return };
+            let (bone, off) = ch.skeleton.points[3];
+            let idle: Vec<_> = ch.find_animations("idl0").into_iter().map(|a| (a, 0.0f32)).collect();
+            let rest = crate::dat::character::pose(&ch.skeleton, &[])[bone as usize].at(off);
+            let posed = crate::dat::character::pose(&ch.skeleton, &idle)[bone as usize].at(off);
+            assert!((rest.y - rest_y).abs() < 0.01 && (posed.y - idle_y).abs() < 0.01, "{model}: {rest} / {posed}");
+        }
+    }
+
     /// Titan's effect file (50196) keeps a whole model in folder 'iwa ' (skeleton, mesh hf_d, motions idl0 / iwa0): a
     /// CMoSkeletonElem's actor loads from that range alone.
     #[test]

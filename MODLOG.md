@@ -2398,7 +2398,7 @@ are marked *(inf)*. Live checks on lnxtest01: the new character Lnxcsfix (Hume M
   0x1031f240, 0x103261d8, 0x1031ffcc), then the point resets to (20, 0, 0). FUN_10029e40 turns the bones of attach
   points 3 and 7 (one bone for some statuses). Ours: in the GPU pose pass, each of the two bones turns its share (half)
   of the arc from the body's forward to the point *(inf: retail's per-bone aim is not decoded)*. The target point is
-  the rest-pose attach point *(inf: retail reads the animated one)*.
+  the drawn (posed) attach point, vt+0x1c4 (section "Head looks aim at the target's drawn head point").
 
 ### Emotes (op 0x6e / 0x99)
 - 0x6e (FUN_100b5db0) waits while actor +0x1b8 is busy, then FUN_1009f200: emote -> motion index by table 0x103504a8
