@@ -3213,8 +3213,10 @@ impl Session<'_> {
             (self.wanted, self.base, self.interval) = (wanted, wanted, interval);
         }
         if self.zoned && (self.due || self.last_send.elapsed() >= Duration::from_millis(self.interval as u64)) {
-            self.due = false;
-            let parked = park(self.loaded, &mut self.queue, &mut self.early);
+            // The datagram the 0x00A forces carries the session's own sends alone, also when the zone was loaded
+            // already (a zone-in into the scene we stand in) and NetCommand::ZoneLoaded beat it here.
+            let game = self.loaded && !std::mem::take(&mut self.due);
+            let parked = park(game, &mut self.queue, &mut self.early);
             let stepped = step_interval(self.interval, self.base, self.map.lag());
             if stepped != self.interval {
                 log::debug!(
@@ -3229,8 +3231,8 @@ impl Session<'_> {
             let body = position_body(&s, self.map.clock.time_now());
             // A batch holding an id a mod hooks goes to the main thread and comes back as SendBatch; the mods'
             // injected packets (hooked already) join it then, else they join this one.
-            let injected = if self.loaded { std::mem::take(&mut self.injected) } else { Vec::new() };
-            let position = (self.loaded && sends_position(&s)).then(|| build(0x015, &body));
+            let injected = if game { std::mem::take(&mut self.injected) } else { Vec::new() };
+            let position = (game && sends_position(&s)).then(|| build(0x015, &body));
             let hooked = self.hooks.load(Ordering::Relaxed) & HOOK_OUT != 0
                 && self.queue.iter().chain(&position).any(|p| self.stats.hooked(true, sub_id(p)));
             if hooked || self.away_out > 0 {
@@ -3289,6 +3291,11 @@ mod tests {
         queue.insert(0, build(0x00C, &[0u8; 8]));
         assert!(park(true, &mut queue, &mut early).is_none());
         assert_eq!(ids(&queue), [0x00C, 0x061, 0x118]);
+        // NetCommand::ZoneLoaded ahead of the datagram the 0x00A forces: that one is still 0x011 alone.
+        let mut early = vec![build(0x011, &[2, 0, 0, 0])];
+        let parked = park(false, &mut queue, &mut early);
+        assert_eq!(ids(&queue), [0x011]);
+        assert_eq!(ids(&parked.unwrap()), [0x00C, 0x061, 0x118]);
     }
 
     /// LoginState by the 0x00A handler's jump table (0x100fb790): only 3, 4 and 5 are returns from PlayOnline.

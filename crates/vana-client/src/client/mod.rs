@@ -19444,12 +19444,15 @@ impl App {
             let name = t.name();
             perf::timed(|| format!("task {name}"), || self.handle_task(t));
         }
+        // FUN_10096640's waits come before its event start and check (`event::ready`, run with the network's events).
+        if let Phase::World(w) = &mut self.phase {
+            res_rdy(w);
+        }
         perf::timed(|| "network".into(), || self.poll_network());
         self.switch_area();
         self.update_sub_area();
         if let Phase::World(w) = &mut self.phase {
             place_mogdoor(w);
-            res_rdy(w);
             moogle::update(w);
             post::update(w);
             treasure::update(w);
