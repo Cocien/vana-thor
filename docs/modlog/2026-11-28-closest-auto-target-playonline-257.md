@@ -32,5 +32,10 @@ Read again for this, and brought to the game's rule where ours differed:
 - The pick is set unforced, so FUN_10159110 drops it while FUN_10087070(0): an event, frozen or charmed. Ours looked at
   the event only (`textcmd::busy` now).
 
+- +0x188 is u32 @0x2C with mask 0x02 in both handlers: FUN_1009b550 (0x00E) and FUN_10099ae0 (0x00D, 0x10099ae0's
+  field updates all under mask 0x20 clear). Ours read it from 0x00E only, so a player never had one and the pick's
+  team case could not happen; `net::entity` reads it from 0x00D too. <bt> (FUN_10077d80) compares the same field on
+  any actor with a model. LSB sends 0 there for players.
+
 The team byte is 0x00D / 0x00E u8 @0x29 (0x037: u32 @0x34 >> 21), `Marks::alleg` / `World::my_team`. Not seen live:
 no server here sets Belligerency sides.

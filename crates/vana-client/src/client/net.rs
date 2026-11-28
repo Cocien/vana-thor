@@ -41,7 +41,7 @@ pub struct EntityUpdate {
     /// An NPC or monster model, when a 0x00E carries one.
     pub npc: Option<crate::dat::npc::NpcLook>,
     pub motion: MotionState,
-    /// Claim owner u32 @0x2C (claim bit 0x02), 0 when unclaimed.
+    /// Claim owner u32 @0x2C (claim bit 0x02), 0 when unclaimed; players' 0x00D carries the field too (+0x188).
     pub claim: Option<u32>,
     /// The monster flag (actor +0x120 bit 13): @0x20 bit 0, read with masks 1 / 2 / 4. (@0x25 is the hitbox size.)
     pub mob: Option<bool>,
@@ -1767,7 +1767,11 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
             && (!matches!(p.u8(0x30) & 7, 1 | 7) || flags & 0x10 != 0))
             .then(|| crate::dat::npc::parse_look(&std::array::from_fn::<u8, 20, _>(|i| p.u8(0x30 + i))).ok())
             .flatten(),
-        claim: (kind == EntityKind::Npc && flags & 0x02 != 0).then(|| p.u32(0x2C)),
+        // +0x188 from u32 @0x2C with mask 0x02: FUN_1009b550 (0x00E) and FUN_10099ae0 (0x00D, never on a despawn:
+        // its field updates all sit under mask 0x20 clear). On a player it is the same field the engaged pick and
+        // <bt> compare with a player id.
+        claim: (flags & 0x02 != 0 && (kind == EntityKind::Npc || (flags & 0x20 == 0 && p.data.len() >= 0x30)))
+            .then(|| p.u32(0x2C)),
         mob: (kind == EntityKind::Npc && flags & 7 != 0).then(|| p.u8(0x20) & 1 != 0),
         male: (flags & 0x04 != 0 && p.data.len() >= 0x24).then(|| p.u32(0x20) >> 15 & 1 != 0),
         marks: (flags & 0x04 != 0 && p.data.len() >= 0x2C).then(|| {
@@ -3670,6 +3674,12 @@ mod tests {
         assert!(!r.despawn && !r.king && r.mask == 0);
         assert!(r.claim.is_none() && r.hpp.is_none() && r.face.is_none() && r.npc.is_none() && r.mob.is_none());
         assert!(full.reserved(true).pos.is_none());
+        // A player's 0x00D carries +0x188 too (FUN_10099ae0, mask 0x02), but not on a despawn.
+        let pc = |mask: u8| {
+            let p = sub(0x00D, 0x48, &[(8, &0x400u16.to_le_bytes()), (10, &[mask]), (0x2c, &7u32.to_le_bytes())]);
+            entity(&p, EntityKind::Player).claim
+        };
+        assert_eq!((pc(0x02), pc(0x0d), pc(0x22)), (Some(7), None, None));
     }
 
     /// A 0x00E trimmed after its name (0x3c bytes) still gives its model; a trimmed lift (kind 3) its lift data.
