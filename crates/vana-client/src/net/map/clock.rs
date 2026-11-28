@@ -119,6 +119,12 @@ impl Clock {
             (secs.wrapping_sub(self.secs) as i32).wrapping_mul(1000).wrapping_add(ms.wrapping_sub(self.ms) as i32);
     }
 
+    /// The ms a sync left to slew (+0x14).
+    #[cfg(test)]
+    pub fn owed(&self) -> i32 {
+        self.adjust
+    }
+
     /// FUN_100fa710's end for a datagram it handled (0x100faa08): the clock advanced, and its time kept (+0x4188).
     pub fn received(&mut self) {
         self.rx_last = self.time_now();

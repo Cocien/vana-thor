@@ -12629,7 +12629,11 @@ impl App {
                     world.my_pool_off = false;
                     // The new entity has seen no full update (+0x145) and its +0x124 is clear.
                     world.my_known = false;
-                    world.net.me.locked().modes = (false, false);
+                    // From here our state is this zone's: the model is not made yet (+0x120 bit 9), so no 0x015 until
+                    // the frame says otherwise.
+                    let mut me = world.net.me.locked();
+                    (me.modes, me.silent, me.arriving) = ((false, false), true, false);
+                    drop(me);
                     world.conf_sys = zone_conf(conf);
                     config_anon(world.config.as_mut(), &world.conf_sys);
                     // FUN_100fa000 (the map session's setup, run for every zone) zero-fills the whole character data

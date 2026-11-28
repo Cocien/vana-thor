@@ -1268,6 +1268,9 @@ pub struct SelfState {
     pub target: u16,
     /// c2s 0x015 @0x15 bit 2, GroundMode (FUN_100983f0): HackMove, GroundFlag or entity +0x120 bit 21.
     pub ground_mode: bool,
+    /// Set by the zone-in until the main thread has taken it (`NetEvent::ZoneIn`): what it wrote before that is the
+    /// last zone's (its place, a model that is gone), so no 0x015 is built from it.
+    pub arriving: bool,
     /// c2s 0x015 @0x15 bit 0 TargetMode and bit 1 RunMode (FUN_100983f0): our actor's +0x124 bits 18 / 19, which
     /// only the last s2c 0x00D about us writes (`EntityUpdate::modes`).
     pub modes: (bool, bool),
@@ -1386,7 +1389,7 @@ pub fn charreq_body(index: u16) -> [u8; 4] {
 /// 0x015 riding with the 0x05C would give it the pre-event place back (Port Jeuno's airship doors).
 fn sends_position(s: &SelfState) -> bool {
     // 0x10098513: none either for a place whose z + y + x is exactly 0.
-    !s.silent && !s.locked && s.pos[2] as f64 + s.pos[1] as f64 + s.pos[0] as f64 != 0.0
+    !s.silent && !s.arriving && !s.locked && s.pos[2] as f64 + s.pos[1] as f64 + s.pos[0] as f64 != 0.0
 }
 
 /// c2s 0x015's body as FUN_100983f0 fills it (packet offsets): the place @4, the move's ticks @0x12, the heading
@@ -2300,7 +2303,7 @@ impl Session<'_> {
                 let (event_num, event_para) = (p.u16(0x62), p.u16(0x64));
                 // FUN_10094190 locks control here when the 0x00A carries an event: no 0x015 before the first frame.
                 let locked = event_num != 0;
-                *self.me.locked() = SelfState { pos, dir: p.u8(11), locked, ..Default::default() };
+                *self.me.locked() = SelfState { pos, dir: p.u8(11), locked, arriving: true, ..Default::default() };
                 self.zoned = true;
                 self.my_index = p.u16(8);
                 self.queue.push(build(0x00C, &[0u8; 8]));
@@ -3855,6 +3858,7 @@ mod tests {
         assert!(sends_position(&at));
         assert!(!sends_position(&SelfState { locked: true, ..at }));
         assert!(!sends_position(&SelfState { silent: true, ..at }));
+        assert!(!sends_position(&SelfState { arriving: true, ..at }));
         // A place that sums to 0 goes unsent (0x10098513).
         assert!(!sends_position(&SelfState::default()));
         assert!(!sends_position(&SelfState { pos: [2.0, -0.5, -1.5], ..Default::default() }));

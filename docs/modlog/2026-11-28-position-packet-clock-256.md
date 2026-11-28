@@ -47,3 +47,8 @@ the rest, @0x1c is always 0.
 
 A capture's first 0x015 after a zone-in whose 0x00A carried 1795653514 s 92 ms has TimeNow 0x154a3b80: the wrapped ms
 count 2.07 s later. Not seen live against a retail server.
+
+Ours, around the two threads: the zone-in's clock is set where the datagram is read (the game's handler runs inside
+the read; a mod's hook may hold the sub-packet while later datagrams come), and from the zone-in until the main thread
+has taken it no 0x015 is built (`SelfState::arriving`): what the main thread wrote before is the last zone's place
+and model.
