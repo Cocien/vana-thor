@@ -8419,6 +8419,8 @@ struct World {
     /// Our +0x130 bit 25: a 0x00D about us, u8 @0x33 bit 0 (0x10099ae0; clear on our new entity). FUN_100ad950 reads
     /// it with the zone's treasure pool flag (combat::PrintView::filter_relation).
     my_pool_off: bool,
+    /// Our actor's +0x145: a full 0x00D about us has come in this zone (FUN_10099ae0 drops a partial one before it).
+    my_known: bool,
     /// FUN_101347b0's repeat guard: the last check's id and time (DAT_105781c4).
     last_check: Option<(u32, Instant)>,
     /// S+0x40daa: the index of the NPC we last talked to, tried first as the moogle actor (batch 6 item 17). Cleared
@@ -11306,6 +11308,7 @@ impl App {
                             my_sync: 0,
                             my_group: (0, 0),
                             my_pool_off: false,
+                            my_known: false,
                             last_check: None,
                             talked_index: 0,
                             block_help: false,
@@ -12624,6 +12627,9 @@ impl App {
                     // FUN_1008a350 zeroes the new entity's +0x200 / +0x201; our next 0x067 sets them.
                     world.my_group = (0, 0);
                     world.my_pool_off = false;
+                    // The new entity has seen no full update (+0x145) and its +0x124 is clear.
+                    world.my_known = false;
+                    world.net.me.locked().modes = (false, false);
                     world.conf_sys = zone_conf(conf);
                     config_anon(world.config.as_mut(), &world.conf_sys);
                     // FUN_100fa000 (the map session's setup, run for every zone) zero-fills the whole character data
@@ -12937,6 +12943,9 @@ impl App {
                         if e.complete() && world.self_lock.take().is_some() {
                             log::info!("event: our full update came");
                         }
+                        let mut me = world.net.me.locked();
+                        (world.my_known, me.modes) = e.own_modes(world.my_known, me.modes);
+                        drop(me);
                         continue;
                     }
                     // The slot is the index's: another UniqueNo in it resets it, and the slot that held this id
@@ -15566,7 +15575,8 @@ impl App {
             // bit 2) = HackMove | +0x120 bit 21 | GroundFlag, the bits FUN_10084640 reads.
             let bound = event::bound(world, world.my_id);
             let status = if bound { event::event_status(world, world.my_id) } else { world.my_motion.status };
-            me.silent = carrier::rider_set(status).is_some() || event::no_position(world);
+            // Nor before our model is made (+0x120 bit 9, 0x10098416).
+            me.silent = carrier::rider_set(status).is_some() || event::no_position(world) || !world.my_model_up();
             me.ground_mode = world.my_plate.no_snap
                 || world.event.as_ref().is_some_and(|l| l.no_ground(world.my_id, world.my_id))
                 || carrier::no_ground(status, bound);

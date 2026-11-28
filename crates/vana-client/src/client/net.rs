@@ -3,6 +3,7 @@
 
 use crate::lock::Locked;
 use crate::net::lobby::MapLogin;
+use crate::net::map::clock::Clock;
 use crate::net::map::compress::Codec;
 use crate::net::map::session::{MapSession, SubPacket, build};
 use anyhow::Result;
@@ -109,6 +110,9 @@ pub struct EntityUpdate {
     pub shadowless: Option<bool>,
     /// 0x00E u32 @0x18 bit 16 (KingFlag): counted toward 0x00A SendCount before c2s 0x01A 0x14 (all.asm 167839).
     pub king: bool,
+    /// With the position, u32 @0x18 bit 14 (TargetMode, actor +0x124 bit 18) and bit 13 (RunMode, bit 19):
+    /// FUN_10099ae0 0x1009a02e / FUN_1009b550 0x1009bbc5. Nothing reads them but our own c2s 0x015 (FUN_100983f0).
+    pub modes: Option<(bool, bool)>,
     /// 0x00D mask 0x04: ChocoboIndex u32 @0x20 bits 5..7 (asm 0x1009a1e7), the mount id u32 @0x44 bits 4..11 (asm
     /// 0x1009aa8d), CustomProperties @0x34 / @0x38 (FUN_1009ab40).
     pub ride: Option<Ride>,
@@ -1264,8 +1268,11 @@ pub struct SelfState {
     pub target: u16,
     /// c2s 0x015 @0x15 bit 2, GroundMode (FUN_100983f0): HackMove, GroundFlag or entity +0x120 bit 21.
     pub ground_mode: bool,
-    /// FUN_100983f0 builds no 0x015 (the datagram still goes): our status in force is 0x1c / 0x1f, or we are bound to
-    /// the running event without Mode bit 4 (`event::no_position`).
+    /// c2s 0x015 @0x15 bit 0 TargetMode and bit 1 RunMode (FUN_100983f0): our actor's +0x124 bits 18 / 19, which
+    /// only the last s2c 0x00D about us writes (`EntityUpdate::modes`).
+    pub modes: (bool, bool),
+    /// FUN_100983f0 builds no 0x015 (the datagram still goes): our status in force is 0x1c / 0x1f, our model is not
+    /// made (+0x120 bit 9), or we are bound to the running event without Mode bit 4 (`event::no_position`).
     pub silent: bool,
     /// The control lock (World::control_lock, DAT_10482f18 in 30261006_0): FUN_100983f0 builds no c2s 0x015 while
     /// it is set (0x10098530). Ours sets it for a talk request, a zone-in event and op 0x20.
@@ -1378,7 +1385,25 @@ pub fn charreq_body(index: u16) -> [u8; 4] {
 /// 0x10098530 in 30261006_0). The retail server answers an event's 0x05C with the place it has stored for us, so a
 /// 0x015 riding with the 0x05C would give it the pre-event place back (Port Jeuno's airship doors).
 fn sends_position(s: &SelfState) -> bool {
-    !s.silent && !s.locked
+    // 0x10098513: none either for a place whose z + y + x is exactly 0.
+    !s.silent && !s.locked && s.pos[2] as f64 + s.pos[1] as f64 + s.pos[0] as f64 != 0.0
+}
+
+/// c2s 0x015's body as FUN_100983f0 fills it (packet offsets): the place @4, the move's ticks @0x12, the heading
+/// @0x14, TargetMode / RunMode / GroundMode in @0x15 bits 0..2, the target's ActIndex @0x16 (FUN_1015adc0) and
+/// TimeNow @0x18, the clock's ms count (FUN_100dc120). The game never writes @0x10, the rest of @0x15 or @0x1c: there
+/// it sends what the send slot last carried, 0 in most packets, and ours sends 0.
+fn position_body(s: &SelfState, time_now: u32) -> [u8; 28] {
+    let mut body = [0u8; 28];
+    for (i, v) in s.pos.iter().enumerate() {
+        body[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    body[14..16].copy_from_slice(&s.move_time.to_le_bytes());
+    body[16] = s.dir;
+    body[17] = s.modes.0 as u8 | (s.modes.1 as u8) << 1 | (s.ground_mode as u8) << 2;
+    body[18..20].copy_from_slice(&s.target.to_le_bytes());
+    body[20..24].copy_from_slice(&time_now.to_le_bytes());
+    body
 }
 
 /// The tick's 0x015 into the datagram: last, as retail. Ours, for LSB only (`lsb`): its server starts a cast, a ranged
@@ -1856,6 +1881,7 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
         hp_bits: (kind == EntityKind::Npc && flags & 0x04 != 0 && p.data.len() >= 0x2C)
             .then(|| (p.u8(0x22) & 1 != 0, p.u8(0x22) & 1 == 0 && p.u8(0x2B) & 0x20 != 0)),
         face: (flags & 1 != 0).then(|| ((p.u32(0x18) >> 17) & 0x7fff) as u16),
+        modes: (flags & 1 != 0).then(|| (p.u32(0x18) >> 14 & 1 != 0, p.u32(0x18) >> 13 & 1 != 0)),
         spawn_fx: (flags & 0x04 != 0 && p.data.len() > 0x28).then(|| p.u8(0x28) & 0x04 != 0),
         shadowless: (flags & 0x04 != 0 && p.data.len() > 0x27).then(|| p.u8(0x27) & 0x02 != 0),
         // Counted only with 0x04 (0x1009c739).
@@ -1926,6 +1952,7 @@ impl EntityUpdate {
             mon_stat: None,
             half_fade: None,
             face: None,
+            modes: None,
             spawn_fx: None,
             shadowless: None,
             ride: None,
@@ -1952,6 +1979,17 @@ impl EntityUpdate {
         match self.kind {
             EntityKind::Player => (0x400..0x700).contains(&self.index),
             _ => self.index < 0x400 || (0x700..0x900).contains(&self.index),
+        }
+    }
+
+    /// An 0x00D about us (FUN_10099ae0): the full update's mark (+0x145) and the two bits our c2s 0x015 sends back
+    /// as TargetMode / RunMode. The full mask sets the mark. A despawn writes no field and clears the mark; a
+    /// partial update without the mark resets the actor (FUN_1008a350: +0x124 = 0x880) and stops there.
+    pub fn own_modes(&self, known: bool, modes: (bool, bool)) -> (bool, (bool, bool)) {
+        match (known || self.complete(), self.despawn) {
+            (_, true) => (false, modes),
+            (false, false) => (false, (false, false)),
+            (true, false) => (true, self.modes.unwrap_or(modes)),
         }
     }
 
@@ -2010,9 +2048,11 @@ fn run(
 ) -> Result<()> {
     let mut addr = SocketAddr::from((login.map.0, login.map.1));
     let mut sess = 0u32;
+    // The game's one clock, through every zone's session.
+    let mut clock = Clock::new();
     loop {
         sess += 1;
-        match session(addr, &login, account, codec, tx, rx, me, stats, hooks, sess)? {
+        match session(addr, &login, account, codec, tx, rx, me, stats, hooks, sess, &mut clock)? {
             Outcome::Zone(next, key) => {
                 (login.key, login.old_key) = (key, None);
                 let counter = u32::from_le_bytes(login.key[16..20].try_into().unwrap()).wrapping_add(2);
@@ -2141,8 +2181,10 @@ fn session(
     stats: &NetStats,
     hooks: &AtomicU8,
     sess: u32,
+    clock: &mut Clock,
 ) -> Result<Outcome> {
     let mut map = MapSession::connect(addr, &login.key, codec.clone())?.or_key(login.old_key);
+    map.clock = *clock;
     map.send_login(login.char_id, &login.name, account, 0)?;
     let now = Instant::now();
     let wanted = wanted_interval(stats, login.lsb.is_some(), None);
@@ -2183,10 +2225,12 @@ fn session(
         if let Some(packets) = s.receive()? {
             for p in packets {
                 if let Some(out) = s.decode(p)? {
+                    *clock = s.map.clock;
                     return Ok(out);
                 }
             }
         }
+        s.map.clock.poll(s.zoned);
         s.retry_login()?;
         s.commands()?;
         s.send_due()?;
@@ -3139,15 +3183,7 @@ impl Session<'_> {
                 self.interval = stepped;
             }
             let s = *self.me.locked();
-            let mut body = [0u8; 28];
-            for (i, v) in s.pos.iter().enumerate() {
-                body[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            body[14..16].copy_from_slice(&s.move_time.to_le_bytes());
-            body[16] = s.dir;
-            body[17] = (s.ground_mode as u8) << 2;
-            // FUN_10096c00: @0x16 the current target's ActIndex (FUN_10152f20).
-            body[18..20].copy_from_slice(&s.target.to_le_bytes());
+            let body = position_body(&s, self.map.clock.time_now());
             // A batch holding an id a mod hooks goes to the main thread and comes back as SendBatch; the mods'
             // injected packets (hooked already) join it then, else they join this one.
             let injected = std::mem::take(&mut self.injected);
@@ -3646,6 +3682,46 @@ mod tests {
         assert_eq!(e.name_for(&list), None);
     }
 
+    /// c2s 0x015 as FUN_100983f0 lays it out, and the two mode bits it sends back from an 0x00D's u32 @0x18.
+    #[test]
+    fn position_packet_fields() {
+        let s = SelfState {
+            pos: [1.0, 2.0, 3.0],
+            dir: 0x38,
+            move_time: 8,
+            target: 0x123,
+            modes: (true, false),
+            ground_mode: true,
+            ..Default::default()
+        };
+        let p = build(0x015, &position_body(&s, 0x154a_3b80));
+        assert_eq!(p.len(), 0x20);
+        assert_eq!(p[4..0x10], [0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 0, 0, 0x40, 0x40]);
+        assert_eq!(p[0x10..], [0, 0, 8, 0, 0x38, 0b101, 0x23, 1, 0x80, 0x3b, 0x4a, 0x15, 0, 0, 0, 0]);
+        let run = SelfState { modes: (false, true), ..Default::default() };
+        assert_eq!(position_body(&run, 0)[17], 0b010);
+        // RunMode is bit 13 and TargetMode bit 14, read only with the position (mask 0x01).
+        let modes = |mask: u8, word: u32| {
+            entity(&sub(0x00D, 0x48, &[(10, &[mask]), (0x18, &word.to_le_bytes())]), EntityKind::Player).modes
+        };
+        assert_eq!(modes(0x1f, 1 << 13), Some((false, true)));
+        assert_eq!(modes(0x01, 1 << 14 | 0x1fff), Some((true, false)));
+        assert_eq!(modes(0x1e, 3 << 13), None);
+        // About us: kept from the full update on, through updates without the position; a despawn ends the mark and
+        // a partial update without it clears them.
+        let own = |mask: u8, known, old| {
+            let word = (3u32 << 13).to_le_bytes();
+            entity(&sub(0x00D, 0x48, &[(10, &[mask]), (0x18, &word)]), EntityKind::Player).own_modes(known, old)
+        };
+        let (off, on) = ((false, false), (true, true));
+        assert_eq!(own(0x01, false, off), (false, off));
+        assert_eq!(own(0x1f, false, off), (true, on));
+        assert_eq!(own(0x01, true, off), (true, on));
+        assert_eq!(own(0x04, true, on), (true, on));
+        assert_eq!(own(0x3f, true, on), (false, on));
+        assert_eq!(own(0x01, false, on), (false, off));
+    }
+
     /// The handlers' index ranges (FUN_1009ceb0 / FUN_1009aad0), and what a reserved actor's 0x00E keeps.
     #[test]
     fn index_ranges_and_reserved_view() {
@@ -3775,9 +3851,13 @@ mod tests {
     /// c2s 0x015 goes out unless we ride or the control lock is on (FUN_100983f0).
     #[test]
     fn position_gate() {
-        assert!(sends_position(&SelfState::default()));
-        assert!(!sends_position(&SelfState { locked: true, ..Default::default() }));
-        assert!(!sends_position(&SelfState { silent: true, ..Default::default() }));
+        let at = SelfState { pos: [1.0, 0.0, 0.0], ..Default::default() };
+        assert!(sends_position(&at));
+        assert!(!sends_position(&SelfState { locked: true, ..at }));
+        assert!(!sends_position(&SelfState { silent: true, ..at }));
+        // A place that sums to 0 goes unsent (0x10098513).
+        assert!(!sends_position(&SelfState::default()));
+        assert!(!sends_position(&SelfState { pos: [2.0, -0.5, -1.5], ..Default::default() }));
     }
 
     /// GP_CLI_COMMAND_EVENTEND: UniqueNo, EndPara, ActIndex, Mode, EventNum, EventPara.
