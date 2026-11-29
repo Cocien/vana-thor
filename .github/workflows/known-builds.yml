@@ -1,6 +1,6 @@
 # Every day: asks the PlayOnline patch server for the current FFXiMain.dll (`vana-client known-build`, nothing else
 # downloaded or kept) and, when its checksum is not in crates/vana-client/assets/known-builds.txt, opens a PR into
-# develop that adds it. A known build plays without the PlayOnline unknown-build warning, so check the new build's
+# develop that adds it. PlayOnline sign-in refuses a build that isn't known, so check the new build's
 # packets against the client's (re-notes builds, the DLL index) before merging.
 # The PR needs "Allow GitHub Actions to create and approve pull requests" (Settings > Actions > General).
 name: Known builds
@@ -73,5 +73,5 @@ jobs:
           # a branch with no PR (an earlier run's PR step failed) gets its PR as it is, never rewritten
           gh pr create --base develop --head "$branch" --title "Known build $VERSION (FFXiMain.dll $SUM)" --body \
             "The patch server's FFXiMain.dll is a build the client doesn't know yet: checksum $SUM, version $VERSION.
-          Merging this adds it to assets/known-builds.txt, so PlayOnline sign-in stops showing the unknown-build warning for it.
+          Merging this adds it to assets/known-builds.txt, so PlayOnline sign-in stops refusing it.
           The patch server is SE's plain PlayOnline protocol (no signature, as the retail updater has it), so this PR is the trust point: check the build's packets against the client's first (newbuild.py watch comments the packet diff here)."

@@ -50,8 +50,8 @@ pub fn ffximain_checksum(dll: &[u8]) -> u32 {
 }
 
 /// The retail builds this client knows, by the installed FFXiMain.dll's checksum (the 0x26 value), with the version
-/// each sends: assets/known-builds.txt. A build there plays without the unknown-build warning, so one is added only by
-/// a reviewed PR (the known-builds workflow opens it) once the build's packets are checked against the client's.
+/// each sends: assets/known-builds.txt. Only a build there plays on PlayOnline, so one is added only by a reviewed PR
+/// (the known-builds workflow opens it) once the build's packets are checked against the client's.
 pub fn known_builds() -> &'static [(u32, &'static str)] {
     static LIST: std::sync::OnceLock<Vec<(u32, &'static str)>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| parse_known_builds(KNOWN_BUILDS).expect("assets/known-builds.txt"))
@@ -90,7 +90,7 @@ pub struct GameBuild {
     /// known build's own when they record none or an older one. Never a stale config value.
     pub version: String,
     /// One of known_builds(): the packet layouts are this client's. An unknown one (a retail update newer than the
-    /// client) may still play, but the player is warned first.
+    /// client) is refused on PlayOnline (`unknown_build_message`).
     pub known: bool,
 }
 
@@ -99,6 +99,17 @@ pub struct GameBuild {
 /// with a version from somewhere else.
 pub fn playonline_build(dll: &[u8], patched: Option<&str>) -> Result<GameBuild> {
     build_among(known_builds(), dll, patched)
+}
+
+/// Why a PlayOnline sign-in stops for a game build this client does not know.
+pub fn unknown_build_message(build: &GameBuild) -> String {
+    let newest = known_builds().iter().map(|b| b.1).max_by_key(|v| crate::patch::version_key(v)).unwrap_or("none");
+    format!(
+        "This game's FFXiMain.dll ({:08X}, version {}) is a retail build this vana-client doesn't know yet (newest \
+         known: {newest}). Its packets haven't been checked against this client, so PlayOnline sign-in waits until \
+         vana-client knows the build. Update vana-client, then sign in again.",
+        build.checksum, build.version
+    )
 }
 
 fn build_among(known: &[(u32, &str)], dll: &[u8], patched: Option<&str>) -> Result<GameBuild> {
@@ -1963,6 +1974,8 @@ mod create_tests {
         let b = playonline_build(b"dll", Some("30261201_0")).unwrap();
         assert_eq!((b.version.as_str(), b.known), ("30261201_0", false));
         assert!(playonline_build(b"dll", None).is_err());
+        let m = unknown_build_message(&b);
+        assert!(m.contains(&format!("{:08X}", b.checksum)) && m.contains("30261201_0") && m.contains("30261102_0"));
         // A known one sends its own version whatever the patch files say (a table holding this test's bytes).
         let table = [(ffximain_checksum(b"dll"), "30261102_0")];
         let g = build_among(&table, b"dll", Some("1_0")).unwrap();
