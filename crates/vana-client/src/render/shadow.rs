@@ -877,9 +877,10 @@ mod tests {
 
     /// Windurst Woods at 7:48, clear, World Shadows High when `shade`: how much retail's quad shadow (mode 2) under a
     /// caster at Taraihi-Perunhi's spot (in the shade of the tree beside her) darkens the frame, summed over the pixels
-    /// (gamma luma); `down` casts it from the mannequin's straight-down light instead of the sun. None without the
+    /// (gamma luma); `down` casts it from the mannequin's straight-down light instead of the sun; `area` stands the
+    /// caster in an area with its own light (the zone's first area key, given the zone's lighting). None without the
     /// game's DATs or a GPU.
-    fn darkening(shade: bool, down: bool) -> Option<f32> {
+    fn darkening(shade: bool, down: bool, area: bool) -> Option<f32> {
         use crate::render::{Camera, Gpu, ZoneRenderer, depth_view, scenefx::test_util};
         use glam::Vec3;
         let cfg = crate::config::Config::load();
@@ -902,6 +903,13 @@ mod tests {
             r.prepare_world_shadow(&gpu, 2);
         }
         r.set_shadow_texture(&gpu, &kage, format);
+        let area = if area {
+            let key = *r.area_keys.first()?;
+            r.set_area_lights(vec![Some(light)]);
+            key
+        } else {
+            0
+        };
         let camera = Camera {
             jitter: glam::Vec2::ZERO,
             eye: Vec3::new(97.0, -6.4, -57.0),
@@ -934,7 +942,7 @@ mod tests {
                     state: 0,
                     fresh: true,
                     down,
-                    area: 0,
+                    area,
                     cells: None,
                     actor: None,
                     layer: 0,
@@ -955,13 +963,16 @@ mod tests {
     /// sun (here the mannequin's straight-down one) still casts it.
     #[test]
     fn world_shade_takes_retail_sun_shadow() {
-        let Some(lit) = darkening(false, false) else { return };
+        let Some(lit) = darkening(false, false, false) else { return };
         assert!(lit > 5.0, "without world shadows the shadow darkens {lit}");
-        let shaded = darkening(true, false).unwrap();
+        let shaded = darkening(true, false, false).unwrap();
         assert!(shaded < 0.1 * lit, "in world shade the sun's shadow darkens {shaded} (lit {lit})");
         // The shade darkens the ground under it, and with it what a shadow takes off.
-        let down_lit = darkening(false, true).unwrap();
-        let down = darkening(true, true).unwrap();
+        let down_lit = darkening(false, true, false).unwrap();
+        let down = darkening(true, true, false).unwrap();
         assert!(down > 0.3 * down_lit, "a straight-down light's shadow darkens {down} in shade ({down_lit} lit)");
+        // An area with its own light has no world shadows: its sun shadow stays whatever the map says.
+        let Some(area) = darkening(true, false, true) else { return };
+        assert!(area > 0.3 * lit, "an area-lit caster's shadow darkens {area} (lit {lit})");
     }
 }
