@@ -177,8 +177,11 @@ impl Settings {
         if (c.actor_shadows, c.shadow_map, c.world_shadows) != shadows_before {
             c.shadows = c.legacy_shadows();
         }
-        if (c.lamp_lights, c.smooth_lights) != lights_before {
-            c.lighting = u32::from(c.lamp_lights || c.smooth_lights);
+        // Lighting follows the row just changed (Lamp Lights Real on by default says nothing, as in the move).
+        if c.smooth_lights != lights_before.1 {
+            c.lighting = u32::from(c.smooth_lights);
+        } else if c.lamp_lights != lights_before.0 {
+            c.lighting = u32::from(c.lamp_lights);
         }
     }
 }
@@ -3464,6 +3467,17 @@ mod tests {
         s.smooth_lights = true;
         s.store(&mut c);
         assert_eq!((c.shadows, c.lighting), (2, 1));
+        // Smooth back off with Lamp Lights still on (their default): Retail, as the move gives.
+        let mut s = Settings::of(&c);
+        s.smooth_lights = false;
+        s.store(&mut c);
+        assert_eq!((c.shadows, c.lighting), (2, 0));
+        // Lamp Lights turned on: Enhanced.
+        c.lamp_lights = false;
+        let mut s = Settings::of(&c);
+        s.lamp_lights = true;
+        s.store(&mut c);
+        assert_eq!(c.lighting, 1);
         // Lamp Lights' default on is not a change: Lighting stays where the player left it.
         c.lighting = 0;
         Settings::of(&c).store(&mut c);
