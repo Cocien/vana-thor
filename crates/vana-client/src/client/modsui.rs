@@ -908,5 +908,7 @@ mod tests {
         assert_eq!(m.category_of("srv"), Some("Server Mods"));
         assert_eq!(m.category_of("blank"), None);
         assert_eq!(m.category_of("none"), None);
+        m.entries.push((entry("timers", "lua"), Some(false)));
+        assert_eq!(m.category_of("timers"), None);
     }
 }
