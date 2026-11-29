@@ -2636,6 +2636,11 @@ mod tests {
             mm.s.lua_info.insert(id.into(), LuaInfo { name: id.into(), category: cat.into(), ..Default::default() });
         }
         assert_eq!((mm.category(3), mm.category(4)), ("Combat".into(), "Mine".into()));
+        // A catalogue's category wins over the built-in one when they differ.
+        let v = serde_json::json!({"id": "dps", "name": "DPS", "version": "1.0.0", "category": "Meters", "files": []});
+        let e = serde_json::from_value::<super::super::super::catalogue::Entry>(v).unwrap();
+        mm.s.mods_mut().unwrap().entries.push((e, Some(false)));
+        assert_eq!(mm.category(3), "Meters");
     }
 
     /// Get mods: headings folded until opened; the search finds names and ids and opens the headings with a match,
