@@ -1,0 +1,408 @@
+//! actor-shot (ours): a posed character standing in a zone at an hour, drawn offscreen from camera presets around it,
+//! one PNG each, with the Enhanced Graphics values from FFXI_EG_* (enhanced::Enhanced::from_env) gated by the
+//! adapter as the client gates them. The before / after renders of the Enhanced Graphics work come from here: with
+//! no FFXI_EG_* set (or on a gated adapter) a frame is retail's look and must not change from one build to the next.
+//!
+//! The frame follows the client's (client/mod.rs shadow_setup and draw_scene) for what a still scene has: the zone's
+//! lighting and its areas at the hour, the camera list and clipping, retail's blob / silhouette shadow (config 0x3a),
+//! and today's passes behind each Enhanced Graphics row. Not drawn: zone effects, lamps (client/lamps.rs), other
+//! actors, and the post chain (Anti-aliasing, Colour Grading, Neural Rendering, the upscalers).
+
+use crate::client::{ground::Ground, shadows};
+use crate::enhanced::{Caps, Enhanced};
+use crate::{config, dat, render};
+use anyhow::{Context, Result};
+use glam::{Mat4, Vec3};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// One test character: race (1..8) and its look.
+struct Case {
+    name: &'static str,
+    look: dat::character::Look,
+}
+
+const fn look(race: u8, face: u16, head: u16, body: u16, rest: u16, main: u16) -> dat::character::Look {
+    dat::character::Look { race, face, head, body, hands: rest, legs: rest, feet: rest, main, sub: 0, range: 0 }
+}
+
+/// The plan's cases (model ids from LSB's item_equipment MId): a Hume with a brimmed hat (Wool Hat 18, Doublet 21,
+/// leather 1), a Galka with a great sword (Claymore 66, bronze 15), a Mithra whose hair is alpha-cut cards (face 3,
+/// leather 1).
+const CASES: [Case; 3] = [
+    Case { name: "hume-hat", look: look(1, 2, 18, 21, 1, 0) },
+    Case { name: "galka-sword", look: look(8, 1, 0, 15, 15, 66) },
+    Case { name: "mithra-hair", look: look(7, 3, 0, 1, 1, 0) },
+];
+
+/// Where a case stands: the scene (zone number), the feet (snapped to the floor under them), the facing (radians
+/// about y), and the hours drawn when none are given.
+struct Place {
+    name: &'static str,
+    zone: u32,
+    feet: [f32; 3],
+    yaw: f32,
+    hours: &'static [f32],
+}
+
+const PLACES: [Place; 2] = [
+    // Bastok Markets' cobbled square by the crates (Nudara's), open to the sun from morning to late afternoon.
+    Place { name: "markets", zone: 235, feet: [-198.0, -6.0, -69.0], yaw: 0.0, hours: &[9.0, 12.0, 16.5] },
+    // Bastok's Mog House (the 0x00A room map 0x102, its own scene), lit by the room's fixed light.
+    Place { name: "mog", zone: 0x102, feet: [0.0, 0.0, 0.0], yaw: std::f32::consts::PI, hours: &[12.0] },
+];
+
+/// The camera presets: the eye's offset from the feet in the character's frame (forward, right, up in units of its
+/// height) and the height looked at.
+const CAMERAS: [(&str, [f32; 3], f32); 5] = [
+    ("front", [1.9, 0.35, 0.65], 0.55),
+    ("side", [0.2, 1.9, 0.6], 0.55),
+    ("back", [-1.9, -0.35, 0.7], 0.55),
+    ("close", [0.75, 0.2, 0.95], 0.88),
+    ("high", [2.2, 0.8, 2.4], 0.4),
+];
+
+pub struct Args {
+    pub cases: Vec<String>,
+    pub place: String,
+    pub hours: Vec<f32>,
+    pub cameras: Vec<String>,
+    pub feet: Option<[f32; 3]>,
+    pub yaw: Option<f32>,
+    pub weather: String,
+    pub out_dir: std::path::PathBuf,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Picks named entries of a list ("all" or empty: every one).
+fn pick<'a, T>(list: &'a [T], name: impl Fn(&T) -> &str, want: &[String], what: &str) -> Result<Vec<&'a T>> {
+    if want.is_empty() || want.iter().any(|w| w == "all") {
+        return Ok(list.iter().collect());
+    }
+    want.iter()
+        .map(|w| {
+            list.iter().find(|t| name(t) == w).with_context(|| {
+                let names: Vec<&str> = list.iter().map(&name).collect();
+                format!("no {what} {w} (one of {})", names.join(", "))
+            })
+        })
+        .collect()
+}
+
+pub fn run(a: &Args) -> Result<()> {
+    let place = pick(&PLACES, |p| p.name, std::slice::from_ref(&a.place), "place")?[0];
+    let cases = pick(&CASES, |c| c.name, &a.cases, "case")?;
+    let cameras = pick(&CAMERAS, |c| c.0, &a.cameras, "camera")?;
+    let hours: Vec<f32> = if a.hours.is_empty() { place.hours.to_vec() } else { a.hours.clone() };
+    std::fs::create_dir_all(&a.out_dir)?;
+
+    let cfg = config::Config::load();
+    let gpu = render::Gpu::headless()?;
+    let info = gpu.adapter.get_info();
+    let caps = Caps::detect(&info);
+    let asked = Enhanced::from_env()?;
+    let eg = asked.gated(caps);
+    println!("GPU {} ({:?}, {:?}): Enhanced Graphics {}", info.name, info.backend, info.device_type, caps.enhanced);
+    let note = if eg != asked {
+        " (gated: retail)"
+    } else if eg.is_retail() {
+        " (retail)"
+    } else {
+        ""
+    };
+    println!("Enhanced Graphics values: {eg:?}{note}");
+    // Material Maps attach to textures as the scene and models decode: the pack opens first (the device has set
+    // whether it can sample them), as Settings opens it in play.
+    crate::material::set_enabled(eg.material_maps != 0);
+    let index = dat::DatIndex::open(&cfg.ffxi_dir())?;
+    let keys = dat::zone::Keys::from_ffximain(&std::fs::read(dat::ffximain(&cfg.ffxi_dir()))?)?;
+    let zone = place.zone;
+    let file = index.read(dat::zone::file_id(zone))?;
+    let mut scene = dat::zone::load_scene(&keys, &file)?;
+    // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zone 182.
+    let bump = cfg.tool("0017") != 0 && zone != 182;
+    if bump {
+        scene.bumps = dat::bump::parse(&index.read(dat::bump::file_id(zone)).unwrap_or_default());
+    }
+    let sky = dat::weather::Sky::of_zone_file(&file);
+    let weathers = dat::weather::ZoneWeather::parse(&file).ok();
+    let ground = scene.collision.as_ref().map(|c| Ground::from_collision(c, &scene.light_keys));
+
+    if eg.lighting != 0 {
+        println!("Lighting Enhanced: smooth lights only (no lamps in this tool)");
+    }
+    if eg.grading != 0 || eg.antialias != 0 || eg.neural {
+        println!("Colour Grading / Anti-aliasing / Neural Rendering: not drawn (the client's post chain)");
+    }
+
+    // A plain (not sRGB) target: the scene is written and blended in gamma space, as D3D8 did; its bytes are the PNG's.
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let (w, h) = (a.width, a.height);
+    let mut r = render::ZoneRenderer::new(&gpu, &scene, format);
+    r.bump_mode = bump;
+    r.set_sway(0.0, crate::sway_steps(cfg.tool("0011")), dat::zone::SWAY_TAGS.iter().position(|t| *t == a.weather));
+    if let Some(t) = shadows::kage_texture(&index) {
+        r.set_shadow_texture(&gpu, &t, format);
+    }
+    // Today's passes behind each row (the Dynamic shadows and the Lighting row replace them as they land).
+    // Config 0x3a (Shadows: 1 off, 2 High) as the account-wide values hold it.
+    let setting = cfg.game.for_character(None).get(0x3a);
+    let (world_level, map) = match eg.shadows {
+        0 => (0, 0),
+        1 => (1, 1024),
+        2 => (2, 2048),
+        _ => (2, 4096),
+    };
+    r.prepare_world_shadow(&gpu, world_level);
+    r.prepare_sun_shadow(&gpu, map != 0 && setting != 1, map);
+    r.prepare_ssao(&gpu, eg.ssao, [w, h]);
+    r.prepare_reflections(&gpu, eg.reflections, eg.reflect_floors);
+    r.smooth_lights = eg.lighting != 0;
+    r.material_maps = eg.material_maps != 0 && crate::material::available();
+    r.material_strength = eg.material_maps as f32;
+    let want = render::scenefx::Want {
+        bloom: eg.bloom,
+        fog: eg.height_fog,
+        rays: eg.god_rays,
+        dof: eg.dof,
+        wet: eg.wet_ground,
+    };
+    let mut fx = want.any().then(|| render::scenefx::SceneFx::new(format));
+    if let Some(fx) = fx.as_mut() {
+        fx.prepare(&gpu, want, [w, h]);
+        fx.set_rain(render::rain::Wetness::soaked(1.3));
+    }
+
+    let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("actor-shot"),
+        size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let depth = render::depth_view(&gpu.device, w, h);
+
+    // The feet: the place's (or --pos), settled onto the floor under them.
+    let feet0 = Vec3::from(a.feet.unwrap_or(place.feet));
+    let feet = match ground.as_ref() {
+        Some(g) => {
+            let y = g.settle(feet0.x, feet0.z, feet0.y).or_else(|| g.nearest(feet0.x, feet0.z, feet0.y, 50.0));
+            Vec3::new(feet0.x, y.unwrap_or(feet0.y), feet0.z)
+        }
+        None => feet0,
+    };
+    let yaw = a.yaw.map_or(place.yaw, f32::to_radians);
+    let model = Mat4::from_translation(feet) * Mat4::from_rotation_y(yaw);
+    println!("zone {zone}, feet {feet} (asked {feet0}), facing {:.1} deg", yaw.to_degrees());
+
+    for case in cases {
+        let ch = std::sync::Arc::new(
+            dat::character::load_character(&index, &case.look).with_context(|| format!("loading {}", case.name))?,
+        );
+        let mut actor = r.new_skinned(&gpu, &ch);
+        if let Some(g) = ground.as_ref() {
+            actor.lights = g.lights(feet);
+            actor.area = g.area(feet).unwrap_or(0);
+        }
+        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+        let layers = render::anim::plain_layers(&ch, &idle);
+        let bones = dat::character::pose(&ch.skeleton, &idle);
+        // y down: the top is negative.
+        let tall = (-render::character::skinned_top(&ch, &bones)).max(0.5);
+        let forward = model.transform_vector3(Vec3::X).normalize();
+        let right = forward.cross(Vec3::NEG_Y).normalize();
+        for &hour in &hours {
+            light_at(&mut r, weathers.as_ref(), &sky, &a.weather, zone, hour)?;
+            // The clipping first: the camera list's far reach is the zone's retail distance at this hour.
+            clip(&mut r, eg.draw_distance, zone);
+            let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
+            for (cam, off, look_at) in &cameras {
+                let at = feet + Vec3::NEG_Y * tall * look_at;
+                let eye = feet + (forward * off[0] + right * off[1] + Vec3::NEG_Y * off[2]) * tall.max(1.2);
+                let camera = render::Camera {
+                    jitter: glam::Vec2::ZERO,
+                    eye,
+                    target: at,
+                    up: Vec3::NEG_Y,
+                    fov_y: 40f32.to_radians(),
+                };
+                let aspect = w as f32 / h as f32;
+                // FUN_10179390: the camera list under the eye, as the client's draw_scene picks it.
+                let list = ground.as_ref().map_or(0, |g| g.camera_list(eye));
+                r.set_camera_list(&gpu, list, far);
+                r.update_leak(&gpu, &camera, aspect);
+                r.begin_poses();
+                r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], model, None, &[]);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                r.upload_poses(&gpu, &mut enc);
+                r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &[&actor]);
+                if let Some(g) = ground.as_ref() {
+                    retail_shadow(
+                        &mut r,
+                        &gpu,
+                        &mut enc,
+                        (&view, &depth),
+                        [w, h],
+                        g,
+                        &actor,
+                        &ch,
+                        model,
+                        &camera,
+                        setting,
+                        zone,
+                    );
+                }
+                r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &[&actor]);
+                if let Some(fx) = &fx {
+                    fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
+                }
+                let name = format!(
+                    "{}_{}_{:02}{:02}_{cam}.png",
+                    case.name,
+                    place.name,
+                    hour as u32,
+                    ((hour.fract()) * 60.0).round() as u32
+                );
+                write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
+                println!("wrote {name}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The zone's lighting at `hour` (and its areas'), with the real shadows' level and softness, as the client sets them.
+fn light_at(
+    r: &mut render::ZoneRenderer,
+    weathers: Option<&dat::weather::ZoneWeather>,
+    sky: &dat::weather::Sky,
+    weather: &str,
+    zone: u32,
+    hour: f32,
+) -> Result<()> {
+    let m = sky.minute(hour * 60.0);
+    // A scene with no weather data takes retail's default env (as the client).
+    let fallback;
+    let w = match weathers.filter(|w| w.at(weather, m).is_some()) {
+        Some(w) => w,
+        None => {
+            fallback = dat::weather::ZoneWeather::retail_default();
+            &fallback
+        }
+    };
+    let env = w.at(weather, m).with_context(|| format!("zone {zone} has no env"))?;
+    let l = dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0);
+    r.lighting = Some(l);
+    r.shadow_level = render::sunshadow::twilight(m);
+    r.shadow_soft = if l.fixed || dat::weather::sun_moon_tilted(m, sky.tilt).0.y >= 0.0 { 1.0 } else { 2.0 };
+    let lights = r
+        .area_keys()
+        .iter()
+        .map(|k| {
+            w.areas
+                .get(k)
+                .and_then(|a| a.at(weather, m))
+                .map(|e| dat::weather::Lighting::from_env_k(&e, m, sky.tilt, 1.0))
+        })
+        .collect();
+    r.set_area_lights(lights);
+    Ok(())
+}
+
+/// The clipping at full Clipping, scaled by Draw Distance (client/mod.rs: 0 lifts the zone's distance).
+fn clip(r: &mut render::ZoneRenderer, draw_distance: u32, zone: u32) {
+    let (d, k) = dat::weather::clipping(r.lighting.map_or(100.0, |l| l.draw_dist), 1.0, zone as u16);
+    let scale = draw_distance as f32 / 100.0;
+    r.clip = if scale > 0.0 { [d * scale, k * scale * scale] } else { [0.0, k * 9.0] };
+    r.retail_reach = d;
+}
+
+/// Retail's ground shadow for the one actor (client/shadows.rs, render/shadow.rs), unless the real shadows' map
+/// covers it (client/mod.rs shadow_setup).
+#[allow(clippy::too_many_arguments)]
+fn retail_shadow(
+    r: &mut render::ZoneRenderer,
+    gpu: &render::Gpu,
+    enc: &mut wgpu::CommandEncoder,
+    (view, depth): (&wgpu::TextureView, &wgpu::TextureView),
+    size: [u32; 2],
+    g: &Ground,
+    actor: &render::ActorGpu,
+    ch: &dat::character::Character,
+    model: Mat4,
+    camera: &render::Camera,
+    setting: u32,
+    zone: u32,
+) {
+    const ME: u32 = 1;
+    let Some(b) = ch.skeleton.boxes.first().copied() else { return };
+    let cs = crate::client::box_corners(b);
+    let view_m = camera.view();
+    let seen_one = shadows::Seen {
+        pos: model.w_axis.truncate(),
+        corners: cs.map(|c| model.transform_point3(c)),
+        depth: cs.iter().map(|c| -view_m.transform_point3(model.transform_point3(*c)).z).fold(f32::MIN, f32::max),
+    };
+    if let Some((m, _, _)) = r.sun_shadow_light(camera.target) {
+        let radius = seen_one.corners.iter().map(|c| c.distance(seen_one.pos)).fold(0.0, f32::max);
+        if actor.casts_shadow(gpu.mips_done()) && render::sunshadow::covers(m, seen_one.pos, radius) {
+            return;
+        }
+    }
+    let seen = HashMap::from([(ME, seen_one)]);
+    let has = |id: u32| id == ME;
+    let flags = |_: u32| (false, false);
+    let ctx = shadows::Ctx {
+        ground: g,
+        setting,
+        me: ME,
+        zone: zone as u16,
+        has: &has,
+        flags: &flags,
+        layers: r.shadow_layers(size),
+    };
+    let modes = shadows::modes(&ctx, &seen, camera.eye);
+    let drawn = HashMap::from([(ME, actor)]);
+    let mut slots = shadows::Slots::default();
+    let casters = shadows::casters(&mut slots, g, modes, &drawn, &|_| false);
+    let sun = r.lighting.map_or([0.0; 4], |l| [l.actor_dir.x, l.actor_dir.y, l.actor_dir.z, 1.0]);
+    r.draw_shadows(gpu, enc, view, depth, size, g, &casters, sun, 1.0);
+}
+
+fn write_png(
+    gpu: &render::Gpu,
+    mut enc: wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+    [w, h]: [u32; 2],
+    path: &Path,
+) -> Result<()> {
+    let row = (w * 4).div_ceil(256) * 256;
+    let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (row * h) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buf,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(h) },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit([enc.finish()]);
+    buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
+    let data = buf.slice(..).get_mapped_range().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let px: Vec<u8> = (0..h).flat_map(|y| data[(y * row) as usize..(y * row + w * 4) as usize].to_vec()).collect();
+    drop(data);
+    render::ui::write_png(path, w, h, &px)
+}

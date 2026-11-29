@@ -1,0 +1,202 @@
+//! Enhanced Graphics (ours, not retail): the one menu that holds every non-retail look of the 3D scene, and the
+//! hardware gate in front of it. An adapter that can't run it (the GL / GLES backend, or a software rasterizer such
+//! as llvmpipe or WARP) gets no menu and renders retail whatever the config says; the saved values are kept for
+//! when the game runs on a GPU that can. The renderer reads `Enhanced::effective`, never the config's fields.
+
+use crate::config::Config;
+
+/// What the adapter can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Caps {
+    /// Enhanced Graphics: Vulkan, DX12 or Metal on a hardware adapter (integrated GPUs included).
+    pub enhanced: bool,
+}
+
+impl Caps {
+    /// From the adapter's backend and device type alone.
+    pub fn of(info: &wgpu::AdapterInfo) -> Self {
+        Self::of_kind(info.backend, info.device_type)
+    }
+
+    fn of_kind(backend: wgpu::Backend, device_type: wgpu::DeviceType) -> Self {
+        let api = matches!(backend, wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal);
+        Self { enhanced: api && device_type != wgpu::DeviceType::Cpu }
+    }
+
+    /// The running adapter's, with FFXI_EG_GATED set (tests, the shot tools) gated whatever it is.
+    pub fn detect(info: &wgpu::AdapterInfo) -> Self {
+        let gated = std::env::var_os("FFXI_EG_GATED").is_some();
+        Self { enhanced: Self::of(info).enhanced && !gated }
+    }
+}
+
+/// The Enhanced Graphics values the renderer uses. Each is the config key of the same name (see its doc there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Enhanced {
+    /// 0 Retail, 1 Enhanced.
+    pub lighting: u32,
+    /// 0 Retail, 1 Low, 2 Medium, 3 High.
+    pub shadows: u32,
+    pub ssao: bool,
+    pub reflections: bool,
+    pub reflect_floors: bool,
+    pub material_maps: u32,
+    pub bloom: u32,
+    pub height_fog: u32,
+    pub god_rays: u32,
+    pub dof: u32,
+    pub wet_ground: u32,
+    pub grading: u32,
+    pub antialias: u32,
+    pub neural: bool,
+    /// Percent of retail's distance, 0 no limit (retail is 100).
+    pub draw_distance: u32,
+}
+
+impl Enhanced {
+    /// Every row at retail's look.
+    pub const RETAIL: Self = Self {
+        lighting: 0,
+        shadows: 0,
+        ssao: false,
+        reflections: false,
+        reflect_floors: false,
+        material_maps: 0,
+        bloom: 0,
+        height_fog: 0,
+        god_rays: 0,
+        dof: 0,
+        wet_ground: 0,
+        grading: 0,
+        antialias: 0,
+        neural: false,
+        draw_distance: 100,
+    };
+
+    /// The values as saved, whatever the adapter.
+    #[allow(dead_code)] // The client's frame reads `effective` once the menu is in.
+    pub fn saved(c: &Config) -> Self {
+        Self {
+            lighting: c.lighting,
+            shadows: c.shadows,
+            ssao: c.ssao,
+            reflections: c.reflections,
+            reflect_floors: c.reflect_floors,
+            material_maps: c.material_maps,
+            bloom: c.bloom,
+            height_fog: c.height_fog,
+            god_rays: c.god_rays,
+            dof: c.dof,
+            wet_ground: c.wet_ground,
+            grading: c.grading,
+            antialias: c.antialias,
+            neural: c.neural,
+            draw_distance: c.draw_distance,
+        }
+    }
+
+    /// What the renderer draws with: the saved values, or retail's on an adapter without Enhanced Graphics.
+    #[allow(dead_code)] // The client's frame reads it once the menu is in.
+    pub fn effective(c: &Config, caps: Caps) -> Self {
+        if caps.enhanced { Self::saved(c) } else { Self::RETAIL }
+    }
+
+    /// Retail's values with any FFXI_EG_<KEY> set (KEY as the field, upper case: FFXI_EG_SHADOWS=2,
+    /// FFXI_EG_SSAO=1), for the shot tools. A value that doesn't parse is an error, not a silent retail.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_vars(|k| std::env::var(k).ok())
+    }
+
+    fn from_vars(var: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let mut e = Self::RETAIL;
+        let num = |k: &str, v: &mut u32| -> anyhow::Result<()> {
+            if let Some(s) = var(&format!("FFXI_EG_{k}")) {
+                *v = s.trim().parse().map_err(|_| anyhow::anyhow!("FFXI_EG_{k}={s}: not a number"))?;
+            }
+            Ok(())
+        };
+        let flag = |k: &str, v: &mut bool| -> anyhow::Result<()> {
+            let mut n = u32::from(*v);
+            num(k, &mut n)?;
+            *v = n != 0;
+            Ok(())
+        };
+        num("LIGHTING", &mut e.lighting)?;
+        num("SHADOWS", &mut e.shadows)?;
+        flag("SSAO", &mut e.ssao)?;
+        flag("REFLECTIONS", &mut e.reflections)?;
+        flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
+        num("MATERIAL_MAPS", &mut e.material_maps)?;
+        num("BLOOM", &mut e.bloom)?;
+        num("HEIGHT_FOG", &mut e.height_fog)?;
+        num("GOD_RAYS", &mut e.god_rays)?;
+        num("DOF", &mut e.dof)?;
+        num("WET_GROUND", &mut e.wet_ground)?;
+        num("GRADING", &mut e.grading)?;
+        num("ANTIALIAS", &mut e.antialias)?;
+        flag("NEURAL", &mut e.neural)?;
+        num("DRAW_DISTANCE", &mut e.draw_distance)?;
+        Ok(e)
+    }
+
+    /// As `effective`, for values not from a config (the shot tools).
+    pub fn gated(self, caps: Caps) -> Self {
+        if caps.enhanced { self } else { Self::RETAIL }
+    }
+
+    /// Every row at retail's look.
+    pub fn is_retail(&self) -> bool {
+        *self == Self::RETAIL
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Vulkan / DX12 / Metal on hardware keep the menu, integrated GPUs too; GL and software adapters don't.
+    #[test]
+    fn gate_by_backend_and_device() {
+        use wgpu::{Backend as B, DeviceType as D};
+        for (b, d, want) in [
+            (B::Vulkan, D::DiscreteGpu, true),
+            (B::Vulkan, D::IntegratedGpu, true),
+            (B::Dx12, D::IntegratedGpu, true),
+            (B::Metal, D::IntegratedGpu, true),
+            (B::Vulkan, D::Cpu, false),
+            (B::Dx12, D::Cpu, false),
+            (B::Gl, D::DiscreteGpu, false),
+            (B::Gl, D::Cpu, false),
+        ] {
+            assert_eq!(Caps::of_kind(b, d).enhanced, want, "{b:?} {d:?}");
+        }
+    }
+
+    /// A gated adapter draws retail whatever is saved, and the saved values stay.
+    #[test]
+    fn gated_adapter_draws_retail() {
+        let c = Config { shadows: 3, lighting: 1, bloom: 2, ssao: true, draw_distance: 0, ..Config::default() };
+        let on = Enhanced::effective(&c, Caps { enhanced: true });
+        assert_eq!((on.shadows, on.lighting, on.bloom, on.ssao, on.draw_distance), (3, 1, 2, true, 0));
+        let off = Enhanced::effective(&c, Caps { enhanced: false });
+        assert!(off.is_retail() && off.draw_distance == 100);
+        assert_eq!((c.shadows, c.lighting), (3, 1));
+    }
+
+    /// A new config's values are retail's.
+    #[test]
+    fn new_config_is_retail() {
+        assert!(Enhanced::saved(&Config::default()).is_retail());
+    }
+
+    #[test]
+    fn env_values() {
+        let vars = |list: &'static [(&'static str, &'static str)]| {
+            move |k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        assert!(Enhanced::from_vars(vars(&[])).unwrap().is_retail());
+        let e = Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "2"), ("FFXI_EG_SSAO", "1")])).unwrap();
+        assert_eq!((e.shadows, e.ssao, e.lighting), (2, true, 0));
+        assert!(Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "high")])).is_err());
+    }
+}

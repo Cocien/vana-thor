@@ -1,6 +1,7 @@
 // Windows release builds open no console window; main() attaches to the parent one when started from a terminal.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod actorshot;
 mod audio;
 mod cabx;
 mod client;
@@ -10,6 +11,7 @@ mod config;
 mod creatorshot;
 mod dat;
 mod dialogshot;
+mod enhanced;
 mod event_vm;
 mod eventdump;
 mod flashshot;
@@ -519,6 +521,37 @@ enum Cmd {
         steps: u32,
         #[arg(long)]
         out_dir: PathBuf,
+    },
+    /// A posed character in a zone at an hour from camera presets, one PNG each (actorshot.rs): the Enhanced
+    /// Graphics before / after renders. FFXI_EG_<KEY>=N sets a value (FFXI_EG_SHADOWS=2), gated by the adapter as in
+    /// the client; FFXI_EG_GATED gates any adapter. Files are CASE_PLACE_HHMM_CAMERA.png.
+    ActorShot {
+        /// Cases, comma separated: hume-hat, galka-sword, mithra-hair, or all.
+        #[arg(long, value_delimiter = ',', default_value = "all")]
+        case: Vec<String>,
+        /// markets (Bastok Markets) or mog (Bastok's Mog House).
+        #[arg(long, default_value = "markets")]
+        place: String,
+        /// Vana'diel hours, comma separated (default: the place's: markets 9, 12, 16.5).
+        #[arg(long, value_delimiter = ',')]
+        hour: Vec<f32>,
+        /// Cameras, comma separated: front, side, back, close, high, or all.
+        #[arg(long, value_delimiter = ',', default_value = "all")]
+        camera: Vec<String>,
+        /// The feet in place of the place's (world x, y, z; settled onto the floor).
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        pos: Option<Vec<f32>>,
+        /// Facing in degrees about y in place of the place's.
+        #[arg(long, allow_hyphen_values = true)]
+        yaw: Option<f32>,
+        #[arg(long, default_value = "suny")]
+        weather: String,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 1600)]
+        width: u32,
+        #[arg(long, default_value_t = 900)]
+        height: u32,
     },
     /// Replay LSB-built 0x028 / 0x029 / 0x02D packets into the chat log, with the action menu, to a PNG.
     CombatShot {
@@ -2546,6 +2579,27 @@ fn main() -> Result<()> {
             let v: Vec<f32> = pos.split(',').filter_map(|s| s.trim().parse().ok()).collect();
             anyhow::ensure!(v.len() == 3, "--pos wants x,y,z");
             clothshot::run(file, zone, hour, [v[0], v[1], v[2]], steps, &out_dir)
+        }
+        Cmd::ActorShot { case, place, hour, camera, pos, yaw, weather, out_dir, width, height } => {
+            let feet = match pos {
+                Some(v) => {
+                    anyhow::ensure!(v.len() == 3, "--pos wants x,y,z");
+                    Some([v[0], v[1], v[2]])
+                }
+                None => None,
+            };
+            actorshot::run(&actorshot::Args {
+                cases: case,
+                place,
+                hours: hour,
+                cameras: camera,
+                feet,
+                yaw,
+                weather,
+                out_dir,
+                width,
+                height,
+            })
         }
         Cmd::CombatShot { out, mob, layout, width, height } => {
             combatshot::combat_shot(&out, &mob, layout, width, height)
