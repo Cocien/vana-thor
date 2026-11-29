@@ -1325,6 +1325,82 @@ pub struct NetStats {
     pub hooked: [[AtomicU64; 8]; 2],
 }
 
+/// Ours: the s2c packets retail 30261102_0 sent at one size only, (id, bytes with the header). From the 11 retail
+/// captures of 2026-11-17..26 (Ashita/captures/memoria): each id seen at least 10 times in at least 2 captures, never
+/// at another size. A PlayOnline packet of another size is logged once per id (`size_drift`), the first sign that a
+/// retail update changed its layout; its fields are still read as they are (a short one's missing bytes as 0).
+const RETAIL_S2C_SIZES: &[(u16, u16)] = &[
+    (0x008, 52),
+    (0x00A, 260),
+    (0x00B, 28),
+    (0x01B, 132),
+    (0x01C, 100),
+    (0x01D, 12),
+    (0x01E, 12),
+    (0x01F, 16),
+    (0x020, 44),
+    (0x026, 28),
+    (0x027, 112),
+    (0x029, 28),
+    (0x02D, 28),
+    (0x032, 20),
+    (0x034, 52),
+    (0x036, 16),
+    (0x037, 96),
+    (0x038, 20),
+    (0x041, 248),
+    (0x044, 160),
+    (0x04B, 20),
+    (0x04C, 60),
+    (0x04F, 8),
+    (0x050, 8),
+    (0x051, 24),
+    (0x052, 8),
+    (0x053, 16),
+    (0x055, 136),
+    (0x056, 40),
+    (0x057, 12),
+    (0x058, 16),
+    (0x05B, 28),
+    (0x05C, 36),
+    (0x05E, 180),
+    (0x061, 112),
+    (0x062, 256),
+    (0x065, 32),
+    (0x071, 204),
+    (0x077, 136),
+    (0x08D, 260),
+    (0x08E, 104),
+    (0x08F, 176),
+    (0x0AA, 132),
+    (0x0AB, 24),
+    (0x0AC, 228),
+    (0x0AD, 132),
+    (0x0AE, 12),
+    (0x0B4, 24),
+    (0x0C8, 248),
+    (0x0CA, 148),
+    (0x0CC, 176),
+    (0x0D2, 60),
+    (0x0D3, 60),
+    (0x0DF, 40),
+    (0x0E0, 8),
+    (0x110, 20),
+    (0x111, 260),
+    (0x112, 136),
+    (0x119, 260),
+];
+
+/// The ids already logged by `size_drift`, one bit each.
+static DRIFT_LOGGED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// True the first time an s2c `id` arrives at a size retail 30261102_0 never sent it at (RETAIL_S2C_SIZES).
+fn size_drift(id: u16, len: usize) -> bool {
+    let Some(&(_, want)) = RETAIL_S2C_SIZES.iter().find(|e| e.0 == id) else { return false };
+    let (word, bit) = (usize::from(id >> 6) & 7, 1u64 << (id & 63));
+    len != usize::from(want) && DRIFT_LOGGED[word].fetch_or(bit, Relaxed) & bit == 0
+}
+
 /// Retail's PacketCnt from the config (+0xd0): the datagram interval in ms until s2c 0x005 sets another.
 const RETAIL_INTERVAL: u32 = 400;
 /// s2c 0x005: the server's PacketCnt.
@@ -2306,6 +2382,14 @@ impl Session<'_> {
 
     /// One s2c sub-packet into its event; a logout or zone change ends the session.
     fn decode(&mut self, p: SubPacket) -> Result<Option<Outcome>> {
+        if self.login.lsb.is_none() && size_drift(p.id, p.data.len()) {
+            log::warn!(
+                "map: s2c 0x{:03X} is {} bytes; retail 30261102_0 sends it at {} (a retail update may have changed it)",
+                p.id,
+                p.data.len(),
+                RETAIL_S2C_SIZES.iter().find(|e| e.0 == p.id).map_or(0, |e| e.1)
+            );
+        }
         match p.id {
             // A zone-in once in the session is ignored (FUN_100fa5c0: error 0x10 outside state 2).
             0x00A if self.zoned => log::info!("map: a repeated zone-in ignored"),
@@ -3272,6 +3356,18 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A size retail never sent an id at is reported once; an id's own size, and ids not in the table, never.
+    #[test]
+    fn size_drift_once_per_id() {
+        assert!(RETAIL_S2C_SIZES.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(RETAIL_S2C_SIZES.iter().all(|e| e.1 % 4 == 0 && e.1 >= 4 && e.0 < 0x200));
+        assert!(!size_drift(0x118, 999));
+        assert!(!size_drift(0x00A, 260));
+        assert!(size_drift(0x00A, 264));
+        assert!(!size_drift(0x00A, 264));
+        assert!(!size_drift(0x00A, 256));
+    }
 
     /// The zone-in's datagrams as retail captures have them: c2s 0x011 alone at once, then, the zone loaded, 0x00C
     /// ahead of the game's first sends (0x061, ...).
