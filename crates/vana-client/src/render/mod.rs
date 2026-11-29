@@ -4509,7 +4509,8 @@ impl ZoneRenderer {
         }
         pass.set_pipeline(&self.motion_pipeline);
         pass.set_bind_group(0, &self.globals, &[]);
-        for a in actors.iter().filter(|a| a.mips <= done && a.refract.is_none() && a.alpha >= 1.0) {
+        // Blur actors write depth in their offscreen pass, after this one: left out as the faded ones.
+        for a in actors.iter().filter(|a| a.mips <= done && a.refract.is_none() && a.alpha >= 1.0 && a.blur.is_none()) {
             let Some(skin) = a.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { continue };
             let (g3, off) = match skin.prev_offset {
                 Some(o) if prev_ok => (&m.prev_group, o),

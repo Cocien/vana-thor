@@ -65,12 +65,15 @@ pub fn record(b: &BlurDraw, w: u32, h: u32, gamma: bool) -> Vec<f32> {
 
 /// The texels of the 256 x 256 copy whose bilinear samples of a `w` x `h` target fall inside its rect `[x, y, rw, rh]`
 /// (texel t takes the target at t x w / 256, D3D's integer pixel centres): the rest of our offscreen target is not
-/// cleared for this actor, and there retail's is 0, which the alpha test leaves out. None when there are none.
+/// cleared for this actor, and there retail's is 0, which the alpha test leaves out (the rect's margin keeps the model
+/// clear of its edges, so a sample straddling one would only mix zeros). None when there are none.
 pub fn copy_rect(rect: [u32; 4], w: u32, h: u32) -> Option<[u32; 4]> {
+    // At the target's own edge the clamp sampler reads the edge pixel, which is inside the rect.
     let span = |lo: u32, len: u32, full: u32| {
         let k = SIZE as f32 / full as f32;
-        let a = ((lo as f32 + 0.5) * k).ceil().clamp(0.0, SIZE as f32) as u32;
-        let b = (((lo + len) as f32 - 0.5) * k).ceil().clamp(0.0, SIZE as f32) as u32;
+        let a = if lo == 0 { 0 } else { ((lo as f32 + 0.5) * k).ceil().clamp(0.0, SIZE as f32) as u32 };
+        let b =
+            if lo + len >= full { SIZE } else { (((lo + len) as f32 - 0.5) * k).ceil().clamp(0.0, SIZE as f32) as u32 };
         (b > a).then_some((a, b - a))
     };
     let (x, rw) = span(rect[0], rect[2], w)?;
@@ -383,8 +386,8 @@ mod tests {
 
     #[test]
     fn copy_rects() {
-        // The whole target maps to the whole texture, less the edge texels whose bilinear sample reaches past it.
-        assert_eq!(copy_rect([0, 0, 1024, 1024], 1024, 1024), Some([1, 1, 255, 255]));
+        // The whole target maps to the whole texture (the clamp sampler keeps edge samples on it).
+        assert_eq!(copy_rect([0, 0, 1024, 1024], 1024, 1024), Some([0, 0, 256, 256]));
         // A 200 x 100 rect at (512, 256) of 1024 x 512: texels 129..177 across and down.
         assert_eq!(copy_rect([512, 256, 200, 100], 1024, 512), Some([129, 129, 49, 49]));
         assert_eq!(copy_rect([10, 10, 2, 2], 1024, 1024), None);
