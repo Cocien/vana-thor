@@ -5578,6 +5578,10 @@ impl ZoneRenderer {
         let chars = self.char_shadow_light(camera.target).zip(self.pose_gpu.as_ref());
         ws.set_chars(gpu, chars.map(|(c, _)| c));
         if let Some((_, (_, group, _))) = chars {
+            // Not those standing in an area with a light of its own (a shop by a sunlit street): it casts nothing of
+            // the zone's sun, and the client gives them retail's shadow (area_lit).
+            let actors: Vec<&ActorGpu> = actors.iter().copied().filter(|a| !self.area_lit(a.area)).collect();
+            let actors = actors.as_slice();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("character shadow depth"),
                 color_attachments: &[],
