@@ -181,8 +181,8 @@ pub fn unknown_build_message(build: &GameBuild) -> String {
     format!(
         "This game's FFXiMain.dll ({:08X}, version {}) is a retail build this vana-client doesn't know yet (newest \
          known: {newest}). Its packets haven't been checked against this client, so PlayOnline sign-in waits until \
-         the build is added to vana-client's known builds, which the client fetches when it starts. Restart \
-         vana-client later, or update it, then sign in again.",
+         the build is added to vana-client's known builds. Each sign-in checks that list again, so try again \
+         later, or update vana-client.",
         build.checksum, build.version
     )
 }
