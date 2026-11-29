@@ -21252,7 +21252,7 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
             if want.any() {
                 let sfx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
                 sfx.prepare(&gfx.gpu, want, bg);
-                let frame = crate::render::scenefx::Frame::new(&cam, aspect, r.lighting.as_ref());
+                let frame = r.fx_frame(&cam, aspect);
                 sfx.draw(&gfx.gpu, &mut enc, target, &scene_depth, &frame);
             }
             gfx.gpu.queue.submit([enc.finish()]);
@@ -22546,7 +22546,7 @@ fn world_overlays(
         let fx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
         fx.prepare(&gfx.gpu, want, bg);
         fx.set_rain(w.wetness);
-        let frame = crate::render::scenefx::Frame::new(camera, fg.aspect, r.lighting.as_ref());
+        let frame = r.fx_frame(camera, fg.aspect);
         fx.draw(&gfx.gpu, &mut fg.encoder, &scene_raw, &scene_depth, &frame);
         fg.mark("scene fx");
     } else {

@@ -297,7 +297,14 @@ mod tests {
             fov_y: 0.8,
         };
         let sun = SunFrame { dir: (-toward).to_array(), color: [1.0; 3], moon: false };
-        let fr = Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog: None, sun: Some(sun) };
+        let fr = Frame {
+            view_proj: cam.view_proj(1.0),
+            eye: cam.eye,
+            target: cam.target,
+            fog: None,
+            sun: Some(sun),
+            shade: 0.0,
+        };
         let mut rays = GodRays::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
         rays.resize(&gpu, [n, n]);
         rays.set_strength(2);
@@ -341,7 +348,14 @@ mod tests {
             fov_y: 0.8,
         };
         let sun = SunFrame { dir: (-toward).to_array(), color: [1.0; 3], moon: false };
-        let fr = Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog: None, sun: Some(sun) };
+        let fr = Frame {
+            view_proj: cam.view_proj(1.0),
+            eye: cam.eye,
+            target: cam.target,
+            fog: None,
+            sun: Some(sun),
+            shade: 0.0,
+        };
         let mut rays = GodRays::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
         rays.resize(&gpu, [n, n]);
         rays.set_strength(2);
@@ -388,7 +402,14 @@ mod tests {
             fov_y: 0.8,
         };
         let sun = SunFrame { dir: (-toward).to_array(), color: [1.0; 3], moon: false };
-        let fr = Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog: None, sun: Some(sun) };
+        let fr = Frame {
+            view_proj: cam.view_proj(1.0),
+            eye: cam.eye,
+            target: cam.target,
+            fog: None,
+            sun: Some(sun),
+            shade: 0.0,
+        };
         let mut rays = GodRays::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
         rays.resize(&gpu, [n, n]);
         rays.set_strength(2);
@@ -437,7 +458,7 @@ mod tests {
     fn frame(sun: Option<SunFrame>, target: Vec3) -> Frame {
         let cam =
             crate::render::Camera { jitter: glam::Vec2::ZERO, eye: Vec3::ZERO, target, up: Vec3::NEG_Y, fov_y: 0.8 };
-        Frame { view_proj: cam.view_proj(16.0 / 9.0), eye: cam.eye, target: cam.target, fog: None, sun }
+        Frame { view_proj: cam.view_proj(16.0 / 9.0), eye: cam.eye, target: cam.target, fog: None, sun, shade: 0.0 }
     }
 
     /// The sun ahead and up (y down) lands in the upper half of the screen; behind the camera, under the horizon or

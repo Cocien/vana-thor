@@ -38,6 +38,8 @@ pub struct Frame {
     pub fog: Option<FogFrame>,
     /// The zone's sun (or moon) this frame, None indoors (no sky dome, or a fixed light) or without zone lighting.
     pub sun: Option<SunFrame>,
+    /// The brightest a character in shade can be (render/bloom.rs `shade`), 0 without zone lighting.
+    pub shade: f32,
 }
 
 /// The light in the sky: the way it travels (world y down), its colour, and whether it is the moon.
@@ -72,6 +74,7 @@ impl Frame {
                 let (dir, color) = if moon { (l.two[2], l.two[3]) } else { (l.two[0], l.two[1]) };
                 SunFrame { dir: dir.to_array(), color: color.to_array(), moon }
             }),
+            shade: lighting.map_or(0.0, |l| super::bloom::shade(l.actor_ambient, [0.0; 4])),
         }
     }
 }
@@ -179,7 +182,7 @@ impl SceneFx {
             r.draw(gpu, encoder, scene, depth, frame);
         }
         if let Some(b) = &self.bloom {
-            b.draw(gpu, encoder, scene, super::bloom::daylight(frame));
+            b.draw(gpu, encoder, scene, super::bloom::daylight(frame), frame.shade);
         }
         if let Some(d) = &self.dof {
             d.draw(gpu, encoder, scene, depth, frame);

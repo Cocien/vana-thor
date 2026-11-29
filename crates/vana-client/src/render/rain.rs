@@ -394,7 +394,7 @@ mod tests {
     }
 
     fn frame(c: &crate::render::Camera) -> Frame {
-        Frame { view_proj: c.view_proj(1.0), eye: c.eye, target: c.target, fog: Some(FOG), sun: Some(SUN) }
+        Frame { view_proj: c.view_proj(1.0), eye: c.eye, target: c.target, fog: Some(FOG), sun: Some(SUN), shade: 0.0 }
     }
 
     #[test]
