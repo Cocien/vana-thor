@@ -2357,6 +2357,18 @@ impl Session<'_> {
             match got {
                 Some(packets) => {
                     self.answered = true;
+                    // As the server sent them, before any mod's hook drops or rewrites one.
+                    if self.login.lsb.is_none() {
+                        for p in packets.iter().filter(|p| size_drift(p.id, p.data.len())) {
+                            log::warn!(
+                                "map: s2c 0x{:03X} is {} bytes; retail 30261102_0 sends it at {} (a retail update may \
+                                 have changed it)",
+                                p.id,
+                                p.data.len(),
+                                RETAIL_S2C_SIZES.iter().find(|e| e.0 == p.id).map_or(0, |e| e.1)
+                            );
+                        }
+                    }
                     self.stats.last_rx_ms.store(self.stats.now_ms(), Relaxed);
                     // A batch holding an id a mod hooks goes to the main thread first and comes back as Decode (and
                     // every batch after it while one is away, so the order holds).
@@ -2382,14 +2394,6 @@ impl Session<'_> {
 
     /// One s2c sub-packet into its event; a logout or zone change ends the session.
     fn decode(&mut self, p: SubPacket) -> Result<Option<Outcome>> {
-        if self.login.lsb.is_none() && size_drift(p.id, p.data.len()) {
-            log::warn!(
-                "map: s2c 0x{:03X} is {} bytes; retail 30261102_0 sends it at {} (a retail update may have changed it)",
-                p.id,
-                p.data.len(),
-                RETAIL_S2C_SIZES.iter().find(|e| e.0 == p.id).map_or(0, |e| e.1)
-            );
-        }
         match p.id {
             // A zone-in once in the session is ignored (FUN_100fa5c0: error 0x10 outside state 2).
             0x00A if self.zoned => log::info!("map: a repeated zone-in ignored"),
