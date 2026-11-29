@@ -444,6 +444,12 @@ pub fn find_events(w: &mut World, events: &[egui::Event]) -> bool {
                 c.m_row = 0;
                 took = true;
             }
+            // An open dropdown's list closes first; the next Escape clears the search.
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }
+                if c.m_find.is_some() && kit::close_dropdown() =>
+            {
+                took = true;
+            }
             egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if c.m_find.is_some() => {
                 (c.m_find, c.m_row) = (None, 0);
                 w.sounds.push(Se::Cancel as u32);

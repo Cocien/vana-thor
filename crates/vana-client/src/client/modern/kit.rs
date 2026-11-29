@@ -582,6 +582,10 @@ pub fn dropdown(ui: &mut Ui, m: &Modern, labels: &[String], shown: &str, at: usi
         DROP_OPEN.set(Some((resp.id, std::time::Instant::now())));
     } else if open {
         ui.data_mut(|d| d.remove::<u64>(open_id));
+        // Shut by the pointer: Escape is the page's again at once.
+        if DROP_OPEN.with(|o| o.get().is_some_and(|(id, _)| id == resp.id)) {
+            DROP_OPEN.set(None);
+        }
     }
     out
 }
