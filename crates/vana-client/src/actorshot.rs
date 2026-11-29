@@ -149,8 +149,6 @@ pub fn run(a: &Args) -> Result<()> {
     // Shadows above Retail are the Dynamic shadows outdoors and the Real character shadows indoors. Config 0x3a
     // (Shadows: 1 off, 2 High) as the account-wide values hold it.
     let setting = cfg.game.for_character(None).get(0x3a);
-    r.prepare_world_shadow(&gpu, eg.shadows);
-    r.prepare_sun_shadow(&gpu, eg.shadows != 0 && setting != 1, render::worldshadow::char_size(eg.shadows));
     r.char_shadows = setting != 1;
     r.prepare_ssao(&gpu, eg.ssao, [w, h]);
     r.prepare_reflections(&gpu, eg.reflections, eg.reflect_floors);
@@ -216,6 +214,11 @@ pub fn run(a: &Args) -> Result<()> {
         let right = forward.cross(Vec3::NEG_Y).normalize();
         for &hour in &hours {
             light_at(&mut r, weathers.as_ref(), &sky, &a.weather, zone, hour)?;
+            // Outdoors the Dynamic shadows, in a fixed light's room the Real character shadows (shadow_setup's).
+            let fixed = r.fixed_light();
+            r.prepare_world_shadow(&gpu, if fixed { 0 } else { eg.shadows });
+            let size = render::worldshadow::char_size(eg.shadows);
+            r.prepare_sun_shadow(&gpu, fixed && eg.shadows != 0 && setting != 1, size);
             // The clipping first: the camera list's far reach is the zone's retail distance at this hour.
             clip(&mut r, eg.draw_distance, zone);
             let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);

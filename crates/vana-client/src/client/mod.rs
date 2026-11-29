@@ -22028,8 +22028,9 @@ fn shadow_setup(
     r.prepare_ssao(&gfx.gpu, cx.cfg.ssao, bg);
     // Water reflections (ours, render/reflect.rs).
     r.prepare_reflections(&gfx.gpu, cx.cfg.reflections, cx.cfg.reflect_floors);
-    // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map.
-    r.prepare_world_shadow(&gfx.gpu, eg.shadows);
+    // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map, outdoors only
+    // (a fixed light's room keeps the Real character shadows above, and no unused maps).
+    r.prepare_world_shadow(&gfx.gpu, if r.fixed_light() { 0 } else { eg.shadows });
     // Lamp shadows (ours, render/lampshadow.rs): with Real shadows, the point lights nearest our character
     // (the zone's data lights, and with Real lamp lights the lamps) are cut behind it, one shadow each.
     // Only ours casts them (with our mount while riding); others keep their sun or retail shadow. The lights

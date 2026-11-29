@@ -5479,10 +5479,16 @@ impl ZoneRenderer {
         }
     }
 
-    /// Why the real shadows are off this frame, or how `actor` stands in their map (diagnostics, log target
-    /// "sunshadow"): the light's state, then the actor's (mips pending, too faded, not posed).
+    /// Why the real or Dynamic characters' shadows are off this frame, or how `actor` stands in their map
+    /// (diagnostics, log target "sunshadow"): the light's state, then the actor's (mips pending, too faded, not posed).
     pub fn sun_shadow_state(&self, gpu: &Gpu, target: Vec3, actor: Option<&ActorGpu>) -> String {
+        // Outdoors with the Dynamic shadows on, their characters' map stands in for the Real one.
+        let dynamic = self.world_shadow.is_some() && !self.fixed_light();
         let light = match (&self.sun_shadow, &self.pose_gpu, &self.lighting) {
+            _ if dynamic => match self.char_shadow_light(target) {
+                Some((_, st)) => format!("dynamic (strength {st:.2})"),
+                None => "dynamic, characters off (no poses, dim light or config 0x3a)".to_string(),
+            },
             (None, _, _) => "off".to_string(),
             (_, None, _) => "no poses".to_string(),
             (_, _, None) => "no zone lighting".to_string(),

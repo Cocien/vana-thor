@@ -193,8 +193,13 @@ fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     return 1.0 - wsh.chars.x * (1.0 - s) * fade * facing;
 }
 
-// The sun's direct light left at `p`: the darker of the scenery's shadows and the characters'.
-fn sun_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
+// The sun's direct light left at `p`: the darker of the scenery's shadows and the characters'. A surface in area
+// `slot` (nonzero) takes the characters' only: the cascades are the zone light's, which leaves the area's alone, while
+// a character standing there casts on it as before (the Real shadows' pass took every floor under the map).
+fn sun_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (slot != 0u) {
+        return chars_lit(p, n);
+    }
     return min(world_lit(p, n), chars_lit(p, n));
 }
 
@@ -1071,8 +1076,9 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     var direct = boost(sun_color) * max(dot(n, -sun), 0.0);
     var spec = boost(sun_color) * specular(s, v, -sun, f0);
     var d = in.range;
-    // Dynamic shadows (ours): the zone's light only (an area's own light has no map).
-    let shadowed = slot == 0u && (wsh.info.x > 0.0 || wsh.chars.x > 0.0);
+    // Dynamic shadows (ours): the cascades on the zone's light only (an area's own light has no map), the characters'
+    // on every surface (sun_lit).
+    let shadowed = (slot == 0u && wsh.info.x > 0.0) || wsh.chars.x > 0.0;
     if (u.modes.x < 0.5) {
         var two = u.two;
         if (slot != 0u && areas[slot].sun.w > 0.5) {
@@ -1085,7 +1091,7 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
         // The map is cast by one of the two (the zone's light, sun by day, moon by night): only that one's term
         // is shaded, the one whose direction lies nearer the map's (its Material Maps highlight too).
         if (shadowed) {
-            let w = sun_lit(in.world, normalize(in.normal));
+            let w = sun_lit(slot, in.world, normalize(in.normal));
             let to_map = wsh.misc.yzw;
             if (dot(normalize(two[0].xyz), to_map) >= dot(normalize(two[2].xyz), to_map)) {
                 lit_sun = lit_sun * w;
@@ -1099,7 +1105,7 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
         spec = spec_sun + spec_moon;
         d = in.depth;
     } else if (shadowed && any(direct > vec3<f32>(0.0))) {
-        let w = sun_lit(in.world, normalize(in.normal));
+        let w = sun_lit(slot, in.world, normalize(in.normal));
         direct = direct * w;
         spec = spec * w;
     }
@@ -1149,10 +1155,10 @@ fn fs_bump(in: VertexOut) -> @location(0) vec4<f32> {
         fog = select(a.fog.xy, u.fog.xy, (in.area & 0x8000u) != 0u);
     }
     let n = normalize(in.normal);
-    // World shadows (ours) take the sun's term, as lit_zone's.
+    // Dynamic shadows (ours) take the sun's term, as lit_zone's.
     var r1 = clamp(dot(t1 * 2.0 - 1.0, in.tsl * 2.0 - 1.0), 0.0, 1.0);
-    if (slot == 0u && r1 > 0.0) {
-        r1 = r1 * sun_lit(in.world, n);
+    if (r1 > 0.0) {
+        r1 = r1 * sun_lit(slot, in.world, n);
     }
     let t2 = clamp(boost(sun_color) * in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let t3 = clamp((min(boost(ambient), vec3<f32>(1.0)) * 0.5 + point_lights(in.lights, in.world, n)) * in.color.rgb + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1195,8 +1201,8 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     // and walls baked into its vertex colours, an actor has nothing of the kind, and under the actors' full ambient pale
     // hair or gear in the shade stood out as if lit.
     var shaded = 1.0;
-    if (slot == 0u) {
-        shaded = sun_lit(in.world, normalize(in.normal));
+    if (slot == 0u || wsh.chars.x > 0.0) {
+        shaded = sun_lit(slot, in.world, normalize(in.normal));
         ndl = ndl * shaded;
         spec = spec * shaded;
     }
