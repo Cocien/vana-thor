@@ -1096,6 +1096,9 @@ fn fs_bump(in: VertexOut) -> @location(0) vec4<f32> {
     return vec4<f32>(select(pow(c, vec3<f32>(2.2)), c, u.fog.z > 0.5), 1.0);
 }
 
+// The share of an actor's ambient a full world shadow takes away (ours; world_lit's strength scales it).
+const ACTOR_SHADE_AMBIENT: f32 = 0.5;
+
 // Actors: no vertex colour; material diffuse 0.5, ambient 0x80 / 128 = 1 (DAT_10346380, FUN_1002a8c0). Lit by the
 // zone, or by the area they stand in (the actor update FUN_1018b9a0 and draw FUN_1018b9e0 / FUN_1018ba20 with vtable
 // +0x188's area).
@@ -1122,11 +1125,14 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     let albedo = to_gamma(t.rgb);
     var spec = color * specular(s, normalize(u.eye.xyz - in.world), -sun, mix(vec3<f32>(0.04), albedo, s.metal));
     // World shadows (ours): an actor in the shade of the zone's scenery loses its sun term (and its Material Maps
-    // highlight) as the ground does.
-    if (slot == 0u && ndl > 0.0) {
-        let w = world_lit(in.world, normalize(in.normal));
-        ndl = ndl * w;
-        spec = spec * w;
+    // highlight) as the ground does, and part of its ambient (ACTOR_SHADE_AMBIENT): the scenery has the shade of trees
+    // and walls baked into its vertex colours, an actor has nothing of the kind, and under the actors' full ambient pale
+    // hair or gear in the shade stood out as if lit.
+    var shaded = 1.0;
+    if (slot == 0u) {
+        shaded = world_lit(in.world, normalize(in.normal));
+        ndl = ndl * shaded;
+        spec = spec * shaded;
     }
     // D3DRS_AMBIENT (ambient_rs); the target flash mixes those bytes toward 220 and scales the fog colour
     // (FUN_100c94a0).
@@ -1137,7 +1143,8 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     let cloth = in.color.g > 0.5;
     let ga = select(min(floor(amb * 255.0 * mf) / 255.0, vec3<f32>(1.0)), amb, cloth);
     let em = select(0.0, max(mf - 1.5, 0.0), cloth);
-    let lit = clamp((ga * s.sky + 0.5 * mf * (color * ndl + in.point)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
+    let occ = 1.0 - ACTOR_SHADE_AMBIENT * (1.0 - shaded);
+    let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + in.point)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal mirrors the sky (the room's ambient without one), blurred by roughness and dimmed with the
     // light the actor stands in.
     let v = normalize(u.eye.xyz - in.world);

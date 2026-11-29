@@ -6691,3 +6691,91 @@ mod limits_tests {
         assert!(super::short_limits(&super::wanted_limits(&desktop)).is_empty());
     }
 }
+
+#[cfg(test)]
+mod actor_shade_tests {
+    use super::*;
+
+    /// Windurst Woods at 7:48, clear: a fair-haired Tarutaru at Taraihi-Perunhi's spot (in the shade of the tree beside
+    /// her), World Shadows High when `shade`. The actor's pixels' luma (gamma space, sorted), told apart by a frame
+    /// without it; None without the game's DATs or a GPU.
+    fn actor_luma(shade: bool) -> Option<Vec<f32>> {
+        let cfg = crate::config::Config::load();
+        let index = crate::dat::DatIndex::open(&cfg.ffxi_dir()).ok()?;
+        let keys =
+            crate::dat::zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())).ok()?).ok()?;
+        let file = index.read(crate::dat::zone::file_id(241)).ok()?;
+        let scene = crate::dat::zone::load_scene(&keys, &file).ok()?;
+        let sky = crate::dat::weather::Sky::of_zone_file(&file);
+        let m = sky.minute(7.8 * 60.0);
+        let env = crate::dat::weather::ZoneWeather::parse(&file).ok()?.at("suny", m)?;
+        let look = crate::dat::character::Look {
+            race: 5,
+            face: 0,
+            head: 0,
+            body: 8,
+            hands: 8,
+            legs: 8,
+            feet: 8,
+            main: 0,
+            sub: 0,
+            range: 0,
+        };
+        let ch = std::sync::Arc::new(crate::dat::character::load_character(&index, &look).ok()?);
+        let gpu = Gpu::headless().ok()?;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = ZoneRenderer::new(&gpu, &scene, format);
+        r.lighting = Some(crate::dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0));
+        if shade {
+            r.prepare_world_shadow(&gpu, 2);
+        }
+        let camera = Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(97.0, -6.4, -57.0),
+            target: Vec3::new(99.6, -5.7, -60.0),
+            up: Vec3::NEG_Y,
+            fov_y: 60f32.to_radians(),
+        };
+        if let Some(c) = scene.collision.as_ref() {
+            let list = crate::client::ground::Ground::from_collision(c, &scene.light_keys).camera_list(camera.eye);
+            r.set_camera_list(&gpu, list, None);
+        }
+        let mut actor = r.new_skinned(&gpu, &ch);
+        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+        let model = Mat4::from_translation(Vec3::new(99.6, -5.0, -60.0)) * Mat4::from_rotation_y(3.94);
+        let (w, h) = (320u32, 240u32);
+        let frame = |r: &mut ZoneRenderer, actors: &[&ActorGpu]| {
+            let (tex, view) = super::scenefx::test_util::filled(&gpu, [w, h], |_, _| [0, 0, 0, 255]);
+            let depth = depth_view(&gpu.device, w, h);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.render(&gpu, &mut enc, &view, &depth, &camera, w as f32 / h as f32, actors);
+            gpu.queue.submit([enc.finish()]);
+            super::scenefx::test_util::read(&gpu, &tex)
+        };
+        r.begin_poses();
+        r.pose_actor_gpu(&mut actor, &ch, &anim::plain_layers(&ch, &idle), [0.0; 2], model, None, &[]);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r.upload_poses(&gpu, &mut enc);
+        gpu.queue.submit([enc.finish()]);
+        let with = frame(&mut r, &[&actor]);
+        let without = frame(&mut r, &[]);
+        let luma = |p: [u8; 4]| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
+        let mut px: Vec<f32> = with.iter().zip(&without).filter(|(a, b)| a != b).map(|(a, _)| luma(*a)).collect();
+        px.sort_by(f32::total_cmp);
+        Some(px)
+    }
+
+    /// In the shade of the scenery a character keeps only part of its ambient: its brightest parts (pale hair) come out
+    /// well under what the bare ambient gives them (p95 0.50 with the whole ambient kept, 0.29 now).
+    #[test]
+    fn world_shade_dims_an_actors_ambient() {
+        let Some(shaded) = actor_luma(true) else { return };
+        assert!(shaded.len() > 200, "the actor drew {} pixels", shaded.len());
+        let p95 = shaded[shaded.len() * 95 / 100];
+        assert!(p95 < 0.4, "{p95}");
+        // Without World Shadows the same actor stands in the sun.
+        let Some(lit) = actor_luma(false) else { return };
+        assert!(lit.len() > 200, "the actor drew {} pixels", lit.len());
+        assert!(lit[lit.len() * 95 / 100] > 0.5, "{}", lit[lit.len() * 95 / 100]);
+    }
+}
