@@ -986,24 +986,29 @@ impl Config {
         c
     }
 
-    /// Enhanced Graphics from the keys it replaces, once (a config written before it). Lighting and Draw Distance
-    /// start at Retail whatever was set (Lamp Lights Real was on by default, and Draw Distance's default was no
-    /// limit). Shadows takes the nearest level to the Real character shadows (their map size: 1024 Low, 2048 Medium,
-    /// 4096 High) or World Shadows (Low, High), the higher of the two. The old keys stay as they were. Whether
-    /// Shadows came out above Retail.
+    /// Enhanced Graphics from the keys it replaces, once (a config written before it). What the older defaults left
+    /// starts at Retail; what the player chose stays. Lighting: Enhanced only if Light Shading Smooth was turned on
+    /// (Lamp Lights Real was on by default, so it says nothing). Draw Distance: the old default, no limit (0), becomes
+    /// Retail (100); 1.5x, 2x and 3x stay. Shadows: the nearest level to the Real character shadows (their map size:
+    /// 1024 Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher of the two. The old keys stay as they
+    /// were. Whether any came out above Retail.
     pub fn migrate_enhanced(&mut self) -> bool {
         if self.enhanced_migrated {
             return false;
         }
         self.enhanced_migrated = true;
-        self.lighting = 0;
-        self.draw_distance = 100;
+        self.lighting = u32::from(self.smooth_lights);
+        if self.draw_distance == 0 {
+            self.draw_distance = 100;
+        }
         self.shadows = self.legacy_shadows();
         log::info!(
-            "Enhanced Graphics from the older keys: Shadows {}, Lighting and Draw Distance Retail",
-            self.shadows
+            "Enhanced Graphics from the older keys: Shadows {}, Lighting {}, Draw Distance {}",
+            self.shadows,
+            self.lighting,
+            self.draw_distance
         );
-        self.shadows != 0
+        self.shadows != 0 || self.lighting != 0 || self.draw_distance != 100
     }
 
     /// The Shadows level the older keys stand for: the nearest to the Real character shadows (their map size: 1024
@@ -1483,10 +1488,11 @@ mod tests {
             c.migrate_enhanced();
             (c.shadows, c.lighting, c.draw_distance, c.enhanced_migrated)
         };
-        // Lighting and Draw Distance start at Retail whatever was set.
+        // What the older defaults left starts at Retail; what the player chose stays.
         assert_eq!(load("{}"), (0, 0, 100, true));
-        assert_eq!(load(r#"{"lamp_lights": true, "smooth_lights": true, "draw_distance": 0}"#), (0, 0, 100, true));
-        assert_eq!(load(r#"{"draw_distance": 150}"#), (0, 0, 100, true));
+        assert_eq!(load(r#"{"lamp_lights": true, "smooth_lights": false, "draw_distance": 0}"#), (0, 0, 100, true));
+        assert_eq!(load(r#"{"smooth_lights": true}"#), (0, 1, 100, true));
+        assert_eq!(load(r#"{"draw_distance": 200}"#), (0, 0, 200, true));
         for (map, level) in [(1024, 1), (2048, 2), (4096, 3)] {
             let j = format!(r#"{{"actor_shadows": 1, "shadow_map": {map}}}"#);
             assert_eq!(load(&j), (level, 0, 100, true));
