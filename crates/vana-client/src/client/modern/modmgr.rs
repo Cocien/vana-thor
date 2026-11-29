@@ -51,7 +51,7 @@ enum Row {
 /// heading's items are left out, unless `searching`: then every heading shown has a match and is open.
 fn grouped(items: Vec<(usize, String)>, folded: impl Fn(&str) -> bool, searching: bool) -> Vec<Row> {
     let mut cats: Vec<&String> = items.iter().map(|i| &i.1).collect();
-    cats.sort_by_key(|c| (c.as_str() == OTHER, c.to_lowercase()));
+    cats.sort_by_key(|c| (c.as_str() == OTHER, c.to_lowercase(), c.as_str()));
     cats.dedup();
     let mut out = Vec::new();
     for c in cats {
@@ -1114,14 +1114,16 @@ fn get_rows(mm: &ModMgr) -> Vec<GetRow> {
     out
 }
 
-/// Get mods' cursor onto its first mod (or heading) after the search changed.
+/// Get mods' cursor onto its first mod (or heading) after the search changed; past the rows when nothing matches, so
+/// Enter presses nothing until Up / Down moves it.
 fn get_first(mm: &mut ModMgr) {
     let rows = get_rows(mm);
     let first = rows
         .iter()
         .position(|r| matches!(r, GetRow::Mod(_)))
         .or_else(|| rows.iter().position(|r| matches!(r, GetRow::Head(..) | GetRow::Offer(_))));
-    (mm.get_row, mm.get_sub) = (first.unwrap_or(0), 0);
+    let none = if mm.get_find.trim().is_empty() { 0 } else { rows.len() };
+    (mm.get_row, mm.get_sub) = (first.unwrap_or(none), 0);
 }
 
 fn save_catalogue_url(w: &mut World) {
@@ -1226,6 +1228,10 @@ fn get_key(w: &mut World, key: egui::Key, shift: bool) {
         return;
     }
     let st = get_stops(mm);
+    // A search that found nothing: no row under the cursor for Enter to press.
+    if key == egui::Key::Enter && mm.get_row >= st.len() {
+        return sound(w, Se::Error);
+    }
     let row = mm.get_row.min(st.len().saturating_sub(1));
     let sub_cap = match st.get(row) {
         Some(kit::Stop::Buttons { n, .. }) => n.saturating_sub(1),
@@ -1265,6 +1271,7 @@ fn get_press(w: &mut World, k: usize, b: usize) {
             _ => clear_catalogue_url(w),
         },
         Some(GetRow::Head(c, _, open)) => {
+            mm.catalogue_typing = false;
             if mm.get_find.trim().is_empty() {
                 mm.set_folded(true, &c, open);
                 sound(w, Se::Cursor);
@@ -2134,7 +2141,7 @@ fn apply(w: &mut World, clicks: Vec<Click>) {
             Click::CatalogueSave => save_catalogue_url(w),
             Click::GetFind => mm.catalogue_typing = false,
             Click::Head(c) => {
-                (mm.focus, mm.finding) = (Focus::List, false);
+                (mm.focus, mm.finding, mm.field) = (Focus::List, false, None);
                 if mm.find.trim().is_empty() {
                     let fold = !mm.folded(false, &c);
                     mm.set_folded(false, &c, fold);
@@ -2555,6 +2562,12 @@ mod tests {
         );
         assert_eq!(grouped(items, folded, true)[2..5], [head("Combat", 2, true), Row::Item(0), Row::Item(3)]);
         assert!(grouped(Vec::new(), folded, false).is_empty());
+        // Names differing only in case: one heading each, in a steady order.
+        let cased = vec![(0, "Combat".into()), (1, "combat".into()), (2, "Combat".into())];
+        assert_eq!(
+            grouped(cased, |_| false, false),
+            [head("Combat", 2, true), Row::Item(0), Row::Item(2), head("combat", 1, true), Row::Item(1)]
+        );
     }
 
     fn manager() -> ModMgr {
@@ -2627,6 +2640,9 @@ mod tests {
         get_first(mm);
         assert_eq!(get_rows(mm), [GetRow::File, head("Macros & Controls", 2, true), GetRow::Mod(0), GetRow::Mod(2)]);
         assert_eq!(mm.get_row, 2);
+        mm.get_find = "zzzz".into();
+        get_first(mm);
+        assert_eq!((get_rows(mm), mm.get_row), (vec![GetRow::File], 1));
         mm.get_find = "TIMERS".into();
         assert_eq!(get_rows(mm), [GetRow::File, head("Combat", 1, true), GetRow::Mod(3)]);
         mm.get_find.clear();
