@@ -235,17 +235,37 @@ pub struct Character {
     pub main_job: u8,
     pub main_level: u8,
     pub sub_job: u8,
-    pub face: u16,
     pub nation: u8,
     pub size: u8,
     pub zone: u16,
-    /// face, head, body, hands, legs, feet, main, sub
+    /// GrapIDTbl: face (race << 8 | face x 2 + hair), head, body, hands, legs, feet, main, sub. The record's face_no
+    /// (+4) is not kept: retail makes the model from these.
     pub looks: [u16; 8],
 }
 
 impl Character {
     pub fn is_empty_slot(&self) -> bool {
         self.name.trim().is_empty()
+    }
+
+    /// The look the select screen's model is made from (FUN_102442e0, 30261102, from the list copy FUN_1023f1c0 makes
+    /// of chr_info): race and GrapIDTbl[0..8], the face slot cut to its low byte (face x 2 + hair, as the zone's 0x00D /
+    /// 0x051 look). Retail never reads `face` (face_no) for the model, and the retail servers' face_no can differ from
+    /// the look's face (a character's hair showed another face's colour).
+    pub fn look(&self) -> crate::dat::character::Look {
+        let l = &self.looks;
+        crate::dat::character::Look {
+            race: self.race as u8,
+            face: l[0] & 0xFF,
+            head: l[1],
+            body: l[2],
+            hands: l[3],
+            legs: l[4],
+            feet: l[5],
+            main: l[6],
+            sub: l[7],
+            range: 0,
+        }
     }
 }
 
@@ -1212,7 +1232,6 @@ fn parse_char(b: &[u8]) -> Character {
         race: rd_u16(info, 0),
         main_job: info[2],
         sub_job: info[3],
-        face: rd_u16(info, 4),
         nation: info[6],
         size: info[9],
         zone: info[28] as u16 | ((info[35] as u16 & 1) << 8),
@@ -2021,20 +2040,21 @@ mod create_tests {
         }
         let c = parse_char(&rec);
         assert_eq!(c.looks, [0, 0x130, 0x130, 0x130, 0x130, 0x130, 0x010, 0]);
-        let l = &c.looks;
-        let look = crate::dat::character::Look {
-            race: c.race as u8,
-            face: c.face,
-            head: l[1],
-            body: l[2],
-            hands: l[3],
-            legs: l[4],
-            feet: l[5],
-            main: l[6],
-            sub: l[7],
-            range: 0,
-        };
+        let look = c.look();
         assert!(crate::dat::character::file_ids(&look).is_ok());
+    }
+
+    /// The select screen's face is GrapIDTbl[0]'s low byte (face x 2 + hair), as retail's FUN_102442e0 takes it, not
+    /// face_no.
+    #[test]
+    fn select_face_takes_the_hair() {
+        let mut rec = [0u8; CHAR_INFO_LEN];
+        let info = 44;
+        rec[info..info + 2].copy_from_slice(&5u16.to_le_bytes());
+        rec[info + 4..info + 6].copy_from_slice(&6u16.to_le_bytes());
+        rec[info + 12..info + 14].copy_from_slice(&0x0507u16.to_le_bytes());
+        let look = parse_char(&rec).look();
+        assert_eq!((look.race, look.face), (5, 7));
     }
 
     /// The committed list parses, has no checksum twice, and holds the builds the client was made against.

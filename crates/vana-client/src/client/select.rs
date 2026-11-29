@@ -1330,7 +1330,6 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
             main_job: (i % 22) as u8 + 1,
             main_level: 1 + (i as u8 * 7) % 99,
             sub_job: 0,
-            face: 0,
             nation: 0,
             size: 1,
             zone: shot.zone,
@@ -1348,34 +1347,13 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
         main_job: 0,
         main_level: 0,
         sub_job: 0,
-        face: 0,
         nation: 0,
         size: 0,
         zone: 0,
         looks: [0; 8],
     }));
     let list = List::new(&chars);
-    let looks: Vec<Option<(Look, u8)>> = (0..SLOTS)
-        .map(|i| {
-            list.get(&chars, i).map(|c| {
-                (
-                    Look {
-                        race: c.race as u8,
-                        face: c.face,
-                        head: c.looks[1],
-                        body: c.looks[2],
-                        hands: c.looks[3],
-                        legs: c.looks[4],
-                        feet: c.looks[5],
-                        main: c.looks[6],
-                        sub: c.looks[7],
-                        range: 0,
-                    },
-                    c.size,
-                )
-            })
-        })
-        .collect();
+    let looks: Vec<Option<(Look, u8)>> = (0..SLOTS).map(|i| list.get(&chars, i).map(|c| (c.look(), c.size))).collect();
     let mut data = SelectData::load(&index, &keys, &looks)?;
     data.lighting = ZoneWeather::parse(&index.read(zone::file_id(ZONE))?)
         .ok()
@@ -1508,7 +1486,6 @@ mod tests {
             main_job: 1,
             main_level: 1,
             sub_job: 0,
-            face: 0,
             nation: 0,
             size: 0,
             zone: 0,

@@ -33,6 +33,10 @@ xiloader (`~/ffxi/lab/xiloader`, ceb79a0), Ghidra on the installer. Decompiled o
   {07,14,1F,21,22,24,28,2B}, +1 per reply {03,0B,20,23}, +1 per error reply to {22,24,28,2B}.
   Verified: zone server decrypts our traffic.
 - chr_info_sub2 is 140 bytes; TC_OPERATION_MAKE GrapIDTbl @12, zone_no @28, mjob_level @29, zone_no2 @35.
+- (2026-11-29, 30261102) The select screen's models: FUN_1023f1c0 copies each chr_info into the list (+0x74 race,
+  +0x9c GrapIDTbl[0..8]) and FUN_102442e0 makes the model from race and GrapIDTbl with slot 0 cut to its low byte
+  (face x 2 + hair). face_no (@4) is never read for it; ours took face_no, and a retail character's hair showed in
+  another face's colour (blonde in game, grey on the select screen).
 - (2026-11-09) TLS from LSB 778b7429 (released with 9b6df7c7, the 3.0 version check): data and view sessions run a TLS
   server handshake first (handler_session::start) from the login port's ssl context (handler.h sslContext_), so they
   present its certificate; the messages inside are unchanged. A plain client is dropped unanswered ("wrong version
