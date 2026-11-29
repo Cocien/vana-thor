@@ -2116,7 +2116,13 @@ impl SettingsUi {
             }
             Ctl::Slider => {
                 let (n, at) = self.stops(r);
-                VCtl::Slider { n, at, shown: self.shown(r) }
+                if range(r) {
+                    VCtl::Slider { n, at, shown: self.shown(r) }
+                } else {
+                    let labels = self.stop_labels(r, n);
+                    let drop = listed(r) || labels.len() > PICK_MAX;
+                    VCtl::Choice { labels, at, shown: self.shown(r), drop }
+                }
             }
         };
         let label = if self.warns(r) { format!("{} \u{26a0}", r.label) } else { r.label.to_string() };
@@ -2198,19 +2204,77 @@ impl SettingsUi {
     }
 }
 
+/// The most options a modern page's ◀ Value ▶ picker holds; a row with more is a dropdown.
+pub const PICK_MAX: usize = 6;
+
+/// A row the modern pages draw as a slider: a real range (volumes, brightness, a size, a count), not a list of named
+/// choices.
+fn range(r: &Row) -> bool {
+    matches!(
+        r.val,
+        Val::Gamma
+            | Val::Music
+            | Val::Effects
+            | Val::ModernOpacity
+            | Val::ModernScale
+            | Val::PadDeadZone
+            | Val::Tool("0029")
+    )
+}
+
+/// A row the modern pages draw as a dropdown however few its choices: sizes, the machine's monitors and graphics
+/// cards, the upscalers, UI Setup's saved setups.
+fn listed(r: &Row) -> bool {
+    matches!(r.val, Val::Size(..) | Val::Monitor | Val::Gpu | Val::Upscaler | Val::ResetPlaces)
+}
+
+impl SettingsUi {
+    /// The name of each of `n` stops of a row set by stop (what `shown` reads at each).
+    fn stop_labels(&self, r: &Row, n: usize) -> Vec<String> {
+        let size = |[x, y]: [u32; 2]| if x == 0 || y == 0 { "Window".to_string() } else { format!("{x}x{y}") };
+        let out: Vec<String> = match r.val {
+            Val::Size(_, _, k) => self.sizes(k).into_iter().map(size).collect(),
+            Val::FrameLimit => {
+                FRAME_LIMITS.iter().map(|&f| if f == 0 { "Unlimited".into() } else { f.to_string() }).collect()
+            }
+            Val::Monitor if self.monitors.is_empty() => vec!["Default".into()],
+            Val::Monitor => self.monitors.iter().map(|m| m.0.clone()).collect(),
+            Val::Gpu => std::iter::once("Default".to_string())
+                .chain(self.gpus.iter().map(|g| g.split(" (").next().unwrap_or_default().to_string()))
+                .collect(),
+            Val::ResetPlaces => ["As Moved".to_string(), "Reset".to_string()]
+                .into_iter()
+                .chain(self.profiles.iter().map(|p| format!("From {}", super::uiconf::label(&self.profiles, p))))
+                .collect(),
+            _ => r.choices.iter().map(|c| c.1.to_string()).collect(),
+        };
+        debug_assert_eq!(out.len(), n, "{}", r.label);
+        out
+    }
+}
+
 /// A row as the modern layer draws it: its heading and controls (its help is the page's line while it has the cursor).
 pub struct VRow {
     pub label: String,
     pub ctl: VCtl,
 }
 
-/// Buttons (caption, the choice that holds), or a slider (stops, the one it is at, the value shown).
+/// Buttons (caption, the choice that holds), a slider (stops, the one it is at, the value shown), or a choice set by
+/// stop.
 pub enum VCtl {
     Buttons(Vec<(String, bool)>),
     Slider {
         n: usize,
         at: usize,
         shown: String,
+    },
+    /// A choice set by stop: the option names, the one held, what the row reads (UI Setup's pick asks), and whether
+    /// it is a dropdown (many options, or the machine's) rather than a ◀ Value ▶ picker.
+    Choice {
+        labels: Vec<String>,
+        at: usize,
+        shown: String,
+        drop: bool,
     },
     /// Buttons that do something when pressed (Neural Rendering's setup), not a choice: the cursor moves along them
     /// and Enter or a click presses one.
@@ -2928,6 +2992,60 @@ mod tests {
         assert_eq!(shown(true, false, true), [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
         // GL / GLES: FSR 1 alone.
         assert_eq!(shown(false, false, false), [0, 7, 8, 9, 10]);
+    }
+
+    /// The modern pages' controls by row: sliders only for real ranges, a dropdown for long lists and the machine's
+    /// lists, a ◀ Value ▶ picker for the rest; each choice names every stop and holds the one the row reads.
+    #[test]
+    fn modern_controls() {
+        let mut ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        ui.gpus = vec!["AMD Radeon RX 6800 XT (RADV NAVI21)".into()];
+        ui.profiles = vec![("W-Nine".into(), "WAR".into())];
+        let ctl = |ui: &SettingsUi, label: &str| ui.item(label).unwrap_or_else(|| panic!("{label}")).0.ctl;
+        let kind = |ui: &SettingsUi, label: &str| match ctl(ui, label) {
+            VCtl::Slider { .. } => "slider",
+            VCtl::Choice { drop: true, .. } => "dropdown",
+            VCtl::Choice { drop: false, .. } | VCtl::Buttons(_) => "picker",
+            VCtl::Actions(_) => "actions",
+        };
+        for l in [
+            "Music Volume",
+            "Sound Effects Volume",
+            "Gamma Base",
+            "Stick Dead Zone",
+            "Interface Size",
+            "Panel Opacity",
+            "Sound Effect Channels",
+        ] {
+            assert_eq!(kind(&ui, l), "slider", "{l}");
+        }
+        // UI Setup is a character's: in game only (where the volumes are the Gameplay page's).
+        ui.in_game = true;
+        for l in ["Resolution", "Monitor", "GPU", "Upscaling", "UI Setup", "Background", "Menu Size", "Frame Limit"] {
+            assert_eq!(kind(&ui, l), "dropdown", "{l}");
+        }
+        for l in ["Window Mode", "Draw Distance", "Anisotropic Filtering", "Mouse Camera Speed", "3D Aspect", "Sound"] {
+            assert_eq!(kind(&ui, l), "picker", "{l}");
+        }
+        // Every choice names each of its stops, and holds the one the row reads.
+        for label in SettingsUi::all_labels(true, true) {
+            let Some(r) = ui.find(label) else { continue };
+            if let VCtl::Choice { labels, at, shown, drop } = ui.vrow(&r).ctl {
+                assert_eq!((labels.len(), at), ui.stops(&r), "{label}");
+                assert!(drop || labels.len() <= PICK_MAX, "{label}");
+                if !matches!(r.val, Val::ResetPlaces) {
+                    assert_eq!(labels[at], shown, "{label}");
+                }
+            }
+        }
+        let VCtl::Choice { labels, .. } = ctl(&ui, "GPU") else { panic!("GPU") };
+        assert_eq!(labels, ["Default", "AMD Radeon RX 6800 XT"]);
+        let VCtl::Choice { labels, .. } = ctl(&ui, "UI Setup") else { panic!("UI Setup") };
+        assert_eq!(labels.len(), 3);
+        assert!(labels[2].starts_with("From "), "{labels:?}");
+        // A dropdown is set by stop, as its slider was.
+        ui.item_set("Frame Limit", 0, true);
+        assert_eq!(ui.s.frame_limit, FRAME_LIMITS[0]);
     }
 
     /// Neural Rendering's row by its state: the buttons, and the help (the engine's sentences, the DLL's three points,

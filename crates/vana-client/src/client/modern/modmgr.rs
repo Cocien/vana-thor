@@ -483,8 +483,14 @@ fn kinds(sel: &Sel, sub: usize, form: usize) -> Vec<Kind> {
     out
 }
 
+/// A mod's choice drawn as a slider: a range of numbers.
 fn slider(r: &ModRow) -> bool {
-    r.choices.len() > 8 || (r.choices.len() > 3 && r.choices.iter().all(|c| c.1.is_number()))
+    r.choices.len() > 3 && r.choices.iter().all(|c| c.1.is_number())
+}
+
+/// A mod's choice drawn as a dropdown: more names than a ◀ Value ▶ picker holds.
+fn drop(r: &ModRow) -> bool {
+    !slider(r) && r.choices.len() > crate::client::settings::PICK_MAX
 }
 
 /// The first stop of the page's body (the sub's tabs when it has none).
@@ -543,7 +549,7 @@ fn stops(mm: &ModMgr, sel: &Sel, ks: &[Kind], chips: &[Vec<String>]) -> Vec<Stop
             Kind::Row(r) => {
                 let r = &rows[r];
                 match r.edit {
-                    Edit::Choice => Stop::Value { n: r.choices.len(), at: r.at, slider: slider(r), off: 0 },
+                    Edit::Choice => Stop::Value { n: r.choices.len(), at: r.at, slider: slider(r) || drop(r), off: 0 },
                     // The value (Enter: type it, or wait for the key); a colour's Pick… beside it.
                     e => Stop::Buttons { n: if e == Edit::Colour { 2 } else { 1 }, off: 0, pair: None },
                 }
@@ -588,6 +594,10 @@ pub fn events(w: &mut World, events: &[egui::Event]) -> bool {
             egui::Event::Key { key, pressed: true, modifiers, repeat, .. } => {
                 // A held Enter repeats: only its press runs.
                 if *key == egui::Key::Enter && *repeat {
+                    continue;
+                }
+                // Escape closes an open dropdown's list, not the page.
+                if *key == egui::Key::Escape && kit::close_dropdown() {
                     continue;
                 }
                 // The pad's page modifier (Ctrl on the arrows) pages Get mods' details, as Page Up / Down do.
@@ -1634,7 +1644,13 @@ fn page(
                         } else {
                             kit::setting(ui, m, &r.label, focus, true, follow, |ui| {
                                 let labels: Vec<String> = r.choices.iter().map(|c| c.0.clone()).collect();
-                                if let Some(c) = kit::choice(ui, m, &labels, r.at, 0) {
+                                let c = if drop(r) {
+                                    let shown = labels.get(r.at).cloned().unwrap_or_default();
+                                    kit::dropdown(ui, m, &labels, &shown, r.at)
+                                } else {
+                                    kit::picker(ui, m, &labels, r.at, 0, false)
+                                };
+                                if let Some(c) = c {
                                     click.push(Click::Set(st, c));
                                 }
                                 if !r.help.is_empty() {

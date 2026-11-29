@@ -422,7 +422,8 @@ pub fn finding(w: &World) -> bool {
 /// The search's typed text, Backspace, Escape and Ctrl+R (Retail only) while the Settings window shows a topic page.
 /// True when it took them (the game then sees none).
 pub fn find_events(w: &mut World, events: &[egui::Event]) -> bool {
-    if !find_open(w) {
+    // The Controller window opened over it takes the keys (its Escape closes its own dropdown or itself).
+    if !find_open(w) || super::padwin::takes_keys(w) {
         return false;
     }
     let Some(c) = w.config.as_mut() else { return false };
@@ -442,6 +443,12 @@ pub fn find_events(w: &mut World, events: &[egui::Event]) -> bool {
                     c.m_find = None;
                 }
                 c.m_row = 0;
+                took = true;
+            }
+            // An open dropdown's list closes first; the next Escape clears the search.
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }
+                if c.m_find.is_some() && kit::close_dropdown() =>
+            {
                 took = true;
             }
             egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if c.m_find.is_some() => {
@@ -478,11 +485,42 @@ fn topic_stops(c: &ConfigUi, v: &Values, all: &[Line], sw: f32) -> Vec<Stop> {
                     Stop::Value { n: bs.len(), at: bs.iter().position(|b| b.1).unwrap_or(0), slider: false, off: 0 }
                 }
                 settings::VCtl::Slider { n, at, .. } => Stop::Value { n: *n, at: *at, slider: true, off: 0 },
+                settings::VCtl::Choice { labels, at, drop, .. } => choice_stop(labels, *at, *drop),
                 settings::VCtl::Actions(bs) => Stop::Buttons { n: bs.len(), off: 0, pair: None },
             },
             _ => Stop::Buttons { n: 1, off: 0, pair: None },
         })
         .collect()
+}
+
+/// A choice of ours set by stop: Left / Right step it, round the ends for a picker, held at them for a dropdown (a
+/// long list, Resolution's say, is not walked round).
+fn choice_stop(labels: &[String], at: usize, drop: bool) -> Stop {
+    Stop::Value { n: labels.len(), at, slider: drop, off: 0 }
+}
+
+/// A row of ours that is a choice: its heading over a ◀ Value ▶ picker or a dropdown. The option taken and the
+/// block's rect.
+#[allow(clippy::too_many_arguments)]
+fn ours_choice(
+    ui: &mut Ui,
+    m: &super::Modern,
+    label: &str,
+    labels: &[String],
+    at: usize,
+    shown: &str,
+    drop: bool,
+    focus: bool,
+    follow: bool,
+) -> (Option<usize>, Rect) {
+    kit::setting(ui, m, label, focus, true, follow, |ui| {
+        if drop { kit::dropdown(ui, m, labels, shown, at) } else { kit::picker(ui, m, labels, at, 0, false) }
+    })
+}
+
+/// Buttons rows of ours as a picker's options: their captions and the one held.
+fn held(bs: &[(String, bool)]) -> (Vec<String>, usize) {
+    (bs.iter().map(|b| b.0.clone()).collect(), bs.iter().position(|b| b.1).unwrap_or(0))
 }
 
 /// What the mouse or a key did on a topic page: stop `k`'s option or slider stop `x` (`click`: by the pointer, so a
@@ -615,18 +653,22 @@ fn topic_page(
             }
             (_, Some((row, _)), _) => match &row.ctl {
                 settings::VCtl::Buttons(bs) => {
-                    kit::setting(ui, m, &row.label, on, true, follow, |ui| {
-                        let labels: Vec<String> = bs.iter().map(|b| b.0.clone()).collect();
-                        if let Some(x) =
-                            kit::choice(ui, m, &labels, bs.iter().position(|b| b.1).unwrap_or(usize::MAX), 0)
-                        {
-                            *pick = Some(Pick::Set(k, x, false));
-                        }
-                    })
-                    .1
+                    let (labels, at) = held(bs);
+                    let (x, r) = ours_choice(ui, m, &row.label, &labels, at, "", false, on, follow);
+                    if let Some(x) = x {
+                        *pick = Some(Pick::Set(k, x, false));
+                    }
+                    r
                 }
                 settings::VCtl::Slider { n, at, shown } => {
                     let (x, r) = kit::slider_setting(ui, m, &row.label, on, follow, *n, *at, shown);
+                    if let Some(x) = x {
+                        *pick = Some(Pick::Set(k, x, true));
+                    }
+                    r
+                }
+                settings::VCtl::Choice { labels, at, shown, drop } => {
+                    let (x, r) = ours_choice(ui, m, &row.label, labels, *at, shown, *drop, on, follow);
                     if let Some(x) = x {
                         *pick = Some(Pick::Set(k, x, true));
                     }
@@ -1019,7 +1061,8 @@ fn native_stops(c: &ConfigUi, v: &Values, all: &[Shape], sw: f32) -> Vec<Stop> {
                 Stop::Value {
                     n: ((hi - lo) / step) as usize + 1,
                     at: ((v.get_i(id).clamp(lo, hi) - lo) / step) as usize,
-                    slider: true,
+                    // The aspect ratios are a picker of names (native_row): Enter steps them on, round the ends.
+                    slider: !aspect(id),
                     off: 0,
                 }
             }
@@ -1040,6 +1083,11 @@ fn native_stops(c: &ConfigUi, v: &Values, all: &[Shape], sw: f32) -> Vec<Stop> {
             _ => Stop::Buttons { n: 1, off: c.off(s.menu, s.ctls[0].0, sw) as u64, pair: None },
         })
         .collect()
+}
+
+/// Retail's 3D aspect sliders (Misc. 2 0x43, the title's 0xab): a list of named shapes, drawn as a picker.
+fn aspect(id: u16) -> bool {
+    matches!(id, 0x43 | 0xab)
 }
 
 /// A native setting's option `x` taken, or its slider set to stop `x`.
@@ -1115,6 +1163,7 @@ fn ours_stops(v: &settings::View, skip: usize) -> Vec<Stop> {
             Stop::Value { n: bs.len(), at: bs.iter().position(|b| b.1).unwrap_or(0), slider: false, off: 0 }
         }
         settings::VCtl::Slider { n, at, .. } => Stop::Value { n: *n, at: *at, slider: true, off: 0 },
+        settings::VCtl::Choice { labels, at, drop, .. } => choice_stop(labels, *at, *drop),
         settings::VCtl::Actions(bs) => Stop::Buttons { n: bs.len(), off: 0, pair: None },
     });
     tabs.into_iter().chain(rows).collect()
@@ -1367,7 +1416,7 @@ fn ours_act(s: &mut SettingsUi, v: &settings::View, act: kit::Act, at: At, skip:
             let row = r + 1 - first;
             match v.rows.get(row - 1).map(|r| &r.ctl) {
                 Some(settings::VCtl::Buttons(_)) => s.m_click(row, x),
-                Some(settings::VCtl::Slider { .. }) => s.m_slide(row, x, false),
+                Some(settings::VCtl::Slider { .. } | settings::VCtl::Choice { .. }) => s.m_slide(row, x, false),
                 Some(settings::VCtl::Actions(_)) | None => {}
             }
         }
@@ -1540,22 +1589,22 @@ fn native_row(
 ) -> (Option<Got>, Rect) {
     let mut got = None;
     let r = match (s.ctls[0].1, stop) {
+        // The aspect ratios: named shapes, not a range, so a picker of their names (retail's text under its slider).
+        (Ctl::Slider(id, ..), Stop::Value { at, .. }) if aspect(id) => {
+            let names: Vec<String> =
+                configui::ASPECTS.iter().map(|a| a.0.trim_matches(['(', ')']).to_string()).collect();
+            let (x, r) = kit::setting(ui, m, head, focus, true, follow, |ui| kit::picker(ui, m, &names, at, 0, false));
+            got = x.map(Got::Slide);
+            r
+        }
         (Ctl::Slider(id, ..), Stop::Value { n, at, .. }) => {
-            // The aspect ratios by name, as retail's text under the slider.
-            let val = v.get_i(id);
-            let shown = match id {
-                0x43 | 0xab => configui::ASPECTS
-                    .get(val.max(0) as usize)
-                    .map_or(String::new(), |a| a.0.trim_matches(['(', ')']).to_string()),
-                _ => val.to_string(),
-            };
-            let (x, r) = kit::slider_setting(ui, m, head, focus, follow, n, at, &shown);
+            let (x, r) = kit::slider_setting(ui, m, head, focus, follow, n, at, &v.get_i(id).to_string());
             got = x.map(Got::Slide);
             r
         }
         (_, Stop::Value { at, off, .. }) => {
             kit::setting(ui, m, head, focus, true, follow, |ui| {
-                got = kit::choice(ui, m, labels, at, off).map(Got::Opt);
+                got = kit::picker(ui, m, labels, at, off, false).map(Got::Opt);
                 // keylayou (Misc. 2's Compact 1): the functions the compact keyboard picture shows and their keys.
                 if s.menu == "conf6win" && s.ctls.iter().any(|(k, _)| *k == 6) && v.get(0x42) == 1 {
                     ui.add_space(4.0);
@@ -1792,13 +1841,19 @@ fn settings_page(
         let focus = open && v.row == row;
         let rect = match &r.ctl {
             settings::VCtl::Buttons(bs) => {
-                kit::setting(ui, m, &r.label, focus, true, follow, |ui| {
-                    let labels: Vec<String> = bs.iter().map(|b| b.0.clone()).collect();
-                    if let Some(c) = kit::choice(ui, m, &labels, bs.iter().position(|b| b.1).unwrap_or(usize::MAX), 0) {
-                        act.push(Do::Click(row, c));
-                    }
-                })
-                .1
+                let (labels, at) = held(bs);
+                let (c, rect) = ours_choice(ui, m, &r.label, &labels, at, "", false, focus, follow);
+                if let Some(c) = c {
+                    act.push(Do::Click(row, c));
+                }
+                rect
+            }
+            settings::VCtl::Choice { labels, at, shown, drop } => {
+                let (i, rect) = ours_choice(ui, m, &r.label, labels, *at, shown, *drop, focus, follow);
+                if let Some(i) = i {
+                    act.push(Do::Slide(row, i));
+                }
+                rect
             }
             settings::VCtl::Slider { n, at, shown } => {
                 let (i, rect) = kit::slider_setting(ui, m, &r.label, focus, follow, *n, *at, shown);
@@ -2404,6 +2459,9 @@ pub fn lobby_key(
     sw: f32,
 ) -> configui::Out {
     let mut out = configui::Out::default();
+    if key == egui::Key::Escape && kit::close_dropdown() {
+        return out;
+    }
     if !c.m_open {
         match entry_key(&mut c.m_entry, LOBBY.len(), key) {
             (_, true) => {
@@ -2926,6 +2984,10 @@ fn choose(w: &mut World, k: usize) {
 pub fn key(w: &mut World, key: egui::Key, shift: bool) -> bool {
     if !w.modern || !shown(w) {
         return false;
+    }
+    // Escape closes an open dropdown's list, not the page.
+    if key == egui::Key::Escape && kit::close_dropdown() {
+        return true;
     }
     let sw = w.ui_wh.0;
     let Some(c) = w.config.as_mut() else { return false };
