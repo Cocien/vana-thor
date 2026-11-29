@@ -1365,6 +1365,10 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
         ch.files.push(id);
         ch.part_files.push(id);
     }
+    // Then the model's own file.
+    if ch.blur.is_none() {
+        ch.blur = base.blur;
+    }
     // Motions are split by region: "xxx0" legs (skeleton file), "xxx1" upper body, "xxx2" skirt bones
     // 38-47. Client (FUN_100d0dc0 / FUN_100d0d00): upper = skeleton + 1 + sub info[5],
     // skirt = skeleton + 3 + max(body info[9] - 1, 0). NPC races keep their motions in the skeleton file.
@@ -1409,9 +1413,6 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
             }
             Err(e) => ch.log.push(format!("{what} {id}: {e}")),
         }
-    }
-    if ch.blur.is_none() {
-        ch.blur = base.blur;
     }
     Ok(ch)
 }

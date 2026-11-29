@@ -303,7 +303,9 @@ impl BlurFx {
         }
         let rec = record(blur, size[0], size[1], gamma);
         gpu.queue.put(&self.buf, off, bytemuck::cast_slice(&rec));
-        if let Some([x, y, w, h]) = copy_rect(rect, size[0], size[1]) {
+        // Cleared even with no texel to copy, so nothing of the last actor stays.
+        {
+            let rect = copy_rect(rect, size[0], size[1]);
             let group = Self::group(&gpu.device, &self.layout, &self.buf, offscreen, &self.sampler);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("blur effect copy"),
@@ -321,10 +323,12 @@ impl BlurFx {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_scissor_rect(x, y, w, h);
-            pass.set_pipeline(&self.copy_pipeline);
-            pass.set_bind_group(0, &group, &[off as u32]);
-            pass.draw(0..3, 0..1);
+            if let Some([x, y, w, h]) = rect {
+                pass.set_scissor_rect(x, y, w, h);
+                pass.set_pipeline(&self.copy_pipeline);
+                pass.set_bind_group(0, &group, &[off as u32]);
+                pass.draw(0..3, 0..1);
+            }
         }
         let n = blur.copies.len().min(MAX_COPIES) as u32;
         if n == 0 {
