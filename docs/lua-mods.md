@@ -342,6 +342,7 @@ through the main thread, only while some mod hooks that direction (an atomic fla
   - A folder may also carry DAT overlays (one mod can ship both).
 - **`mod.toml`:**
   - Identity: `id`, `name`, `version`, `api` (integer), `authors`, `description`.
+  - `category`: the Mods window heading it is listed under when no catalogue gives it one (none: Other).
   - Loading: `dependencies` (required / optional, with version ranges), `load_after`, `lobby` (the VM lives from
     process start instead of from login), `entry`.
   - `permissions`, `settings`, and localised strings.

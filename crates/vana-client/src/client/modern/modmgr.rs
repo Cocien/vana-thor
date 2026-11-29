@@ -1,8 +1,8 @@
-//! Ours (not retail): the Mods window, the modern UI's one place for mods. Installed: the Lua mods down the left (a
-//! search over them, Update All under it); the picked one's ON / OFF / Uninstall / Update, version and description, then
+//! Ours (not retail): the Mods window, the modern UI's one place for mods. Installed: the Lua mods down the left under
+//! their category headings, each folding (a search over them, Update All under it); the picked one's ON / OFF / Uninstall / Update, version and description, then
 //! its Settings (its manifest's settings), Commands (every form of its `[commands]`; the picked form's fields, pickers for typed params, the line,
-//! Run and Put in Chat Line, and what the mod printed since Run) and Permissions. Get mods: Install from File, the
-//! standard mods on GitHub, the mod archives in the Downloads folder. DATs: the DAT packs. Opened from Settings > Mods,
+//! Run and Put in Chat Line, and what the mod printed since Run) and Permissions. Get mods: Install from File, a search,
+//! the standard mods on GitHub under their category headings (folded until opened), the mod archives in the Downloads folder. DATs: the DAT packs. Opened from Settings > Mods,
 //! /lua mods and /lua settings. Tab turns the window's tabs; on the list Up / Down pick a mod, typing searches, Enter
 //! or Right opens its page; on a page the kit's keys, Escape back to the list; in a field typing fills it, Tab moves
 //! to the next, Enter or Escape leaves it. Escape on the list closes.
@@ -37,6 +37,49 @@ const SUB_SETTINGS: usize = 0;
 const SUB_COMMANDS: usize = 1;
 /// Suggestions under a picker field.
 const SUGGEST: usize = 6;
+/// The heading of mods no catalogue or mod.toml gives a category.
+const OTHER: &str = "Other";
+
+/// A row of a list under category headings: a heading (its category, how many mods under it, open), or an item.
+#[derive(Clone, Debug, PartialEq)]
+enum Row {
+    Head(String, usize, bool),
+    Item(usize),
+}
+
+/// Items `(index, category)` under their headings, A to Z with Other last, each item in the order given. A folded
+/// heading's items are left out, unless `searching`: then every heading shown has a match and is open.
+fn grouped(items: Vec<(usize, String)>, folded: impl Fn(&str) -> bool, searching: bool) -> Vec<Row> {
+    let mut cats: Vec<&String> = items.iter().map(|i| &i.1).collect();
+    cats.sort_by_key(|c| (c.as_str() == OTHER, c.to_lowercase(), c.as_str()));
+    cats.dedup();
+    let mut out = Vec::new();
+    for c in cats {
+        let mine: Vec<usize> = items.iter().filter(|i| i.1 == *c).map(|i| i.0).collect();
+        let open = searching || !folded(c);
+        out.push(Row::Head(c.clone(), mine.len(), open));
+        if open {
+            out.extend(mine.into_iter().map(Row::Item));
+        }
+    }
+    out
+}
+
+/// A heading's fold in the config's modern_folded.
+fn fold_key(get: bool, cat: &str) -> String {
+    format!("mods:{}:{cat}", if get { "get" } else { "installed" })
+}
+
+/// A catalogue entry's category (Other when it has none).
+fn category_of(e: &super::super::catalogue::Entry) -> String {
+    let c = e.category.trim();
+    if c.is_empty() { OTHER.into() } else { c.into() }
+}
+
+/// Search `q` (lowercase, trimmed) finds a mod by its name or id.
+fn finds(q: &str, name: &str, id: &str) -> bool {
+    q.is_empty() || name.to_lowercase().contains(q) || id.to_lowercase().contains(q)
+}
 
 /// Where the keys go on Installed.
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -89,6 +132,15 @@ pub struct ModMgr {
     catalogue_typing: bool,
     /// Get mods' details pages asked for by keys, for the next draw (Page Down +1).
     get_pages: std::cell::Cell<i32>,
+    /// Get mods' search, and whether typing goes to it (after a click on it; typing on Get mods starts it too).
+    get_find: String,
+    /// The Installed cursor on a category's heading (not on the picked mod).
+    head: Option<String>,
+    /// Each category heading folded or not, by `fold_key` (kept in the config's modern_folded; none: the default).
+    folds: HashMap<String, bool>,
+    /// The folds read from the config yet, and changed since stored.
+    folds_read: bool,
+    folds_changed: bool,
     pickers: gm::Pickers,
     lists_at: Option<std::time::Instant>,
 }
@@ -125,6 +177,11 @@ impl ModMgr {
             catalogue_url,
             catalogue_typing: false,
             get_pages: std::cell::Cell::new(0),
+            get_find: String::new(),
+            head: None,
+            folds: HashMap::new(),
+            folds_read: false,
+            folds_changed: false,
             pickers: gm::Pickers::default(),
             lists_at: None,
         };
@@ -156,17 +213,56 @@ impl ModMgr {
         }
     }
 
+    /// Category `cat`'s heading folded: on Get mods (`get`) folded unless opened, on Installed open unless folded.
+    fn folded(&self, get: bool, cat: &str) -> bool {
+        self.folds.get(&fold_key(get, cat)).copied().unwrap_or(get)
+    }
+
+    fn set_folded(&mut self, get: bool, cat: &str, folded: bool) {
+        self.folds.insert(fold_key(get, cat), folded);
+        self.folds_changed = true;
+    }
+
+    /// Installed mod `i`'s category: the catalogue's, else its mod.toml's, else Other.
+    fn category(&self, i: usize) -> String {
+        let id = self.s.mod_id(i).unwrap_or_default();
+        let listed = self.s.mods_state().and_then(|m| m.category_of(&id)).map(str::to_string);
+        let own = || self.s.lua_info.get(&id).map(|l| l.category.trim().to_string()).filter(|c| !c.is_empty());
+        listed.or_else(own).unwrap_or_else(|| OTHER.into())
+    }
+
+    /// Installed's rows: the mods the search lets through under their category headings.
+    fn installed_rows(&self) -> Vec<Row> {
+        let items = self.shown().into_iter().map(|i| (i, self.category(i))).collect();
+        grouped(items, |c| self.folded(false, c), !self.find.trim().is_empty())
+    }
+
+    /// Installed's cursor among `rows`: the heading it is on, else the picked mod.
+    fn list_cursor(&self, rows: &[Row]) -> Option<usize> {
+        let head = self.head.as_ref().filter(|h| rows.iter().any(|r| matches!(r, Row::Head(c, ..) if c == *h)));
+        rows.iter().position(|r| match (r, head) {
+            (Row::Head(c, ..), Some(h)) => c == h,
+            (Row::Item(i), None) => *i == self.sel,
+            _ => false,
+        })
+    }
+
+    /// Installed's cursor onto `row`.
+    fn go(&mut self, row: &Row) {
+        match row {
+            Row::Head(c, ..) => self.head = Some(c.clone()),
+            Row::Item(i) => {
+                self.head = None;
+                self.pick(*i);
+            }
+        }
+    }
+
     /// The installed mods the search lets through, by their place in the list.
     fn shown(&self) -> Vec<usize> {
         let q = self.find.trim().to_lowercase();
         let rows = self.s.mods_rows(false).0;
-        (0..rows.len())
-            .filter(|&i| {
-                q.is_empty()
-                    || rows[i].0.to_lowercase().contains(&q)
-                    || self.s.mod_id(i).is_some_and(|f| f.to_lowercase().contains(&q))
-            })
-            .collect()
+        (0..rows.len()).filter(|&i| finds(&q, &rows[i].0, &self.s.mod_id(i).unwrap_or_default())).collect()
     }
 
     /// The picked mod as the page shows it.
@@ -525,6 +621,14 @@ fn text(w: &mut World, t: &str) {
         }
         return;
     }
+    // Typing on Get mods searches its list.
+    if mm.tab == 1 && mm.s.mods_state().is_some_and(|m| m.browse.is_none()) {
+        mm.get_find.push_str(&t);
+        if mm.get_find.chars().count() > 60 {
+            mm.get_find = mm.get_find.chars().take(60).collect();
+        }
+        return get_first(mm);
+    }
     if mm.tab != 0 || mm.s.m_remove.is_some() {
         return;
     }
@@ -542,7 +646,8 @@ fn text(w: &mut World, t: &str) {
     if mm.focus == Focus::List || mm.finding {
         mm.find.push_str(&t);
         mm.finding = true;
-        if let Some(&i) = mm.shown().first() {
+        mm.head = None;
+        if let Some(Row::Item(i)) = mm.installed_rows().into_iter().find(|r| matches!(r, Row::Item(_))) {
             mm.pick(i);
         }
     }
@@ -618,40 +723,61 @@ fn flush(w: &mut World) {
 
 fn list_key(w: &mut World, key: egui::Key) {
     let Some(mm) = w.modmgr.as_mut() else { return };
-    let shown = mm.shown();
-    let at = shown.iter().position(|&i| i == mm.sel);
-    match key {
-        egui::Key::ArrowUp | egui::Key::ArrowDown if !shown.is_empty() => {
+    let rows = mm.installed_rows();
+    let at = mm.list_cursor(&rows);
+    let searching = !mm.find.trim().is_empty();
+    match (key, at.map(|k| &rows[k])) {
+        (egui::Key::ArrowUp | egui::Key::ArrowDown, _) if !rows.is_empty() => {
             let ups = mm.s.mods_state().map_or(0, |s| s.updates(true));
-            if key == egui::Key::ArrowDown && at == Some(shown.len() - 1) && ups > 0 {
+            if key == egui::Key::ArrowDown && at == Some(rows.len() - 1) && ups > 0 {
                 mm.focus = Focus::All;
                 return sound(w, Se::Cursor);
             }
             let next = match (at, key == egui::Key::ArrowDown) {
                 (None, _) => 0,
-                (Some(k), true) => (k + 1).min(shown.len() - 1),
+                (Some(k), true) => (k + 1).min(rows.len() - 1),
                 (Some(k), false) => k.saturating_sub(1),
             };
             if Some(next) != at {
-                mm.pick(shown[next]);
+                mm.go(&rows[next]);
                 sound(w, Se::Cursor);
             }
         }
-        egui::Key::Enter | egui::Key::ArrowRight if at.is_some() => {
+        // On a heading: Enter folds or opens it, Right opens it, Left folds it (not while searching: all open then).
+        (egui::Key::Enter | egui::Key::ArrowRight | egui::Key::ArrowLeft, Some(Row::Head(c, _, open))) => {
+            let fold = match key {
+                egui::Key::Enter => *open,
+                egui::Key::ArrowRight => false,
+                _ => true,
+            };
+            if !searching && fold == *open {
+                let c = c.clone();
+                mm.set_folded(false, &c, fold);
+                sound(w, Se::Cursor);
+            }
+        }
+        (egui::Key::Enter | egui::Key::ArrowRight, Some(Row::Item(_))) => {
             mm.focus = Focus::Page;
             mm.finding = false;
             mm.at = At::new(first_stop(mm), 0);
             sound(w, Se::Select);
         }
-        egui::Key::Backspace if !mm.find.is_empty() => {
+        // Left on a mod: its heading folded, the cursor on it.
+        (egui::Key::ArrowLeft, Some(Row::Item(i))) if !searching => {
+            let c = mm.category(*i);
+            mm.set_folded(false, &c, true);
+            mm.head = Some(c);
+            sound(w, Se::Cursor);
+        }
+        (egui::Key::Backspace, _) if !mm.find.is_empty() => {
             mm.find.pop();
         }
-        egui::Key::Escape if !mm.find.is_empty() => {
+        (egui::Key::Escape, _) if !mm.find.is_empty() => {
             mm.find.clear();
             mm.finding = false;
             sound(w, Se::Cancel);
         }
-        egui::Key::Escape => close(w),
+        (egui::Key::Escape, _) => close(w),
         _ => {}
     }
 }
@@ -662,8 +788,8 @@ fn all_key(w: &mut World, key: egui::Key) {
     match key {
         egui::Key::ArrowUp => {
             mm.focus = Focus::List;
-            if let Some(&i) = mm.shown().last() {
-                mm.pick(i);
+            if let Some(r) = mm.installed_rows().last() {
+                mm.go(r);
             }
             sound(w, Se::Cursor);
         }
@@ -953,8 +1079,51 @@ fn run(w: &mut World, to_chat: bool) {
     sound(w, Se::Select);
 }
 
-fn get_headers(mm: &ModMgr) -> usize {
-    1 + usize::from(mm.get_source == ListSource::Server)
+/// A Get mods row: Install from File, Add server (on Server), a category's heading, a listed mod (its place in the
+/// active list), an archive found (its place among the offers).
+#[derive(Clone, Debug, PartialEq)]
+enum GetRow {
+    File,
+    Server,
+    Head(String, usize, bool),
+    Mod(usize),
+    Offer(usize),
+}
+
+/// Get mods' rows: the buttons at the top, the active list's mods the search finds under their category headings,
+/// then the archives found.
+fn get_rows(mm: &ModMgr) -> Vec<GetRow> {
+    let server = mm.get_source == ListSource::Server;
+    let q = mm.get_find.trim().to_lowercase();
+    let mut out = vec![GetRow::File];
+    if server {
+        out.push(GetRow::Server);
+    }
+    let Some(st) = mm.s.mods_state() else { return out };
+    let list = if server { st.server_standard() } else { st.standard() };
+    let items =
+        list.iter().enumerate().filter(|(_, (e, _))| finds(&q, &e.name, &e.id)).map(|(k, (e, _))| (k, category_of(e)));
+    out.extend(grouped(items.collect(), |c| mm.folded(true, c), !q.is_empty()).into_iter().map(|r| match r {
+        Row::Head(c, n, open) => GetRow::Head(c, n, open),
+        Row::Item(k) => GetRow::Mod(k),
+    }));
+    let offers = mm.s.offers(true, server).into_iter().filter(|o| !o.all).enumerate();
+    out.extend(
+        offers.filter(|(_, o)| q.is_empty() || o.label.to_lowercase().contains(&q)).map(|(k, _)| GetRow::Offer(k)),
+    );
+    out
+}
+
+/// Get mods' cursor onto its first mod (or heading) after the search changed; past the rows when nothing matches, so
+/// Enter presses nothing until Up / Down moves it.
+fn get_first(mm: &mut ModMgr) {
+    let rows = get_rows(mm);
+    let first = rows
+        .iter()
+        .position(|r| matches!(r, GetRow::Mod(_)))
+        .or_else(|| rows.iter().position(|r| matches!(r, GetRow::Head(..) | GetRow::Offer(_))));
+    let none = if mm.get_find.trim().is_empty() { 0 } else { rows.len() };
+    (mm.get_row, mm.get_sub) = (first.unwrap_or(none), 0);
 }
 
 fn save_catalogue_url(w: &mut World) {
@@ -986,31 +1155,24 @@ fn clear_catalogue_url(w: &mut World) {
     sound(w, Se::Select);
 }
 
-/// Get mods' stops: Install from File, Add server (Server tab), the active list's mods, archives found.
+/// Get mods' stops, one a row.
 fn get_stops(mm: &ModMgr) -> Vec<Stop> {
-    let s = &mm.s;
-    let busy = s.mods_state().is_some_and(|m| m.installing().is_some());
-    let list: Vec<bool> = s.mods_state().map_or(Vec::new(), |m| {
-        let rows = if mm.get_source == ListSource::Server {
-            m.server_standard().iter().map(|(_, st)| st.is_none()).collect()
-        } else {
-            m.standard().iter().map(|(_, st)| st.is_none()).collect()
-        };
-        rows
-    });
-    let headers = std::iter::once(Stop::Buttons { n: 1, off: busy as u64, pair: None });
+    let busy = mm.s.mods_state().is_some_and(|m| m.installing().is_some());
     let server = mm.get_source == ListSource::Server;
-    let add = server.then_some(Stop::Buttons { n: 3, off: busy as u64, pair: None });
-    headers
-        .chain(add)
-        .chain(list.into_iter().map(|done| Stop::Buttons { n: 1, off: (busy || done) as u64, pair: None }))
-        .chain(
-            s.mods_state()
-                .map_or(Vec::new(), |m| m.offers(true, mm.get_source == ListSource::Server))
-                .into_iter()
-                .filter(|o| !o.all)
-                .map(|_| Stop::Buttons { n: 1, off: busy as u64, pair: None }),
-        )
+    let done: Vec<bool> = mm.s.mods_state().map_or(Vec::new(), |m| {
+        let list = if server { m.server_standard() } else { m.standard() };
+        list.iter().map(|(_, st)| st.is_none()).collect()
+    });
+    get_rows(mm)
+        .into_iter()
+        .map(|r| match r {
+            GetRow::Server => Stop::Buttons { n: 3, off: busy as u64, pair: None },
+            GetRow::Head(..) => Stop::Buttons { n: 1, off: 0, pair: None },
+            GetRow::Mod(k) => {
+                Stop::Buttons { n: 1, off: (busy || done.get(k).copied().unwrap_or(true)) as u64, pair: None }
+            }
+            GetRow::File | GetRow::Offer(_) => Stop::Buttons { n: 1, off: busy as u64, pair: None },
+        })
         .collect()
 }
 
@@ -1042,7 +1204,34 @@ fn get_key(w: &mut World, key: egui::Key, shift: bool) {
             _ => return,
         }
     }
+    match key {
+        egui::Key::Backspace if !mm.get_find.is_empty() => {
+            mm.get_find.pop();
+            return get_first(mm);
+        }
+        egui::Key::Escape if !mm.get_find.is_empty() => {
+            mm.get_find.clear();
+            get_first(mm);
+            return sound(w, Se::Cancel);
+        }
+        _ => {}
+    }
+    // On a heading: Right opens it, Left folds it (not while searching: all open then).
+    if let Some(GetRow::Head(c, _, open)) = get_rows(mm).get(mm.get_row)
+        && matches!(key, egui::Key::ArrowLeft | egui::Key::ArrowRight)
+    {
+        let fold = key == egui::Key::ArrowLeft;
+        if mm.get_find.trim().is_empty() && fold == *open {
+            mm.set_folded(true, c, fold);
+            sound(w, Se::Cursor);
+        }
+        return;
+    }
     let st = get_stops(mm);
+    // A search that found nothing: no row under the cursor for Enter to press.
+    if key == egui::Key::Enter && mm.get_row >= st.len() {
+        return sound(w, Se::Error);
+    }
     let row = mm.get_row.min(st.len().saturating_sub(1));
     let sub_cap = match st.get(row) {
         Some(kit::Stop::Buttons { n, .. }) => n.saturating_sub(1),
@@ -1059,42 +1248,48 @@ fn get_key(w: &mut World, key: egui::Key, shift: bool) {
     }
 }
 
-/// Get mods' row `k` pressed: the file picker, Add server, a standard mod installed, an archive installed.
+/// Get mods' row `k` pressed: the file picker, Add server, a heading folded or opened, a standard mod installed, an
+/// archive installed.
 fn get_press(w: &mut World, k: usize, b: usize) {
     let Some(mm) = w.modmgr.as_mut() else { return };
     mm.get_row = k;
     mm.get_sub = b;
-    let headers = get_headers(mm);
-    let n = mm.s.mods_state().map_or(0, |m| {
-        if mm.get_source == ListSource::Server { m.server_standard().len() } else { m.standard().len() }
-    });
-    if k == 0 {
-        if let Some(m) = mm.s.mods_mut() {
-            m.browse = Some(super::super::modsui::Browse::open(true));
-            m.error = None;
+    match get_rows(mm).get(k).cloned() {
+        Some(GetRow::File) => {
+            if let Some(m) = mm.s.mods_mut() {
+                m.browse = Some(super::super::modsui::Browse::open(true));
+                m.error = None;
+            }
+            sound(w, Se::Select);
         }
-        return sound(w, Se::Select);
-    }
-    if k == 1 && mm.get_source == ListSource::Server {
-        match b {
+        Some(GetRow::Server) => match b {
             0 => {
                 mm.catalogue_typing = true;
-                return sound(w, Se::Select);
+                sound(w, Se::Select);
             }
             1 => save_catalogue_url(w),
             _ => clear_catalogue_url(w),
+        },
+        Some(GetRow::Head(c, _, open)) => {
+            mm.catalogue_typing = false;
+            if mm.get_find.trim().is_empty() {
+                mm.set_folded(true, &c, open);
+                sound(w, Se::Cursor);
+            }
         }
-        return;
+        Some(GetRow::Mod(i)) => {
+            let server = mm.get_source == ListSource::Server;
+            let ok =
+                mm.s.mods_mut()
+                    .is_some_and(|m| if server { m.install_server_standard(i) } else { m.install_standard(i) });
+            sound(w, if ok { Se::Select } else { Se::Error });
+        }
+        Some(GetRow::Offer(i)) => {
+            mm.s.archive_install(i, mm.get_source == ListSource::Server);
+            flush(w);
+        }
+        None => {}
     }
-    if k < headers + n {
-        let i = k - headers;
-        let ok = mm.s.mods_mut().is_some_and(|m| {
-            if mm.get_source == ListSource::Server { m.install_server_standard(i) } else { m.install_standard(i) }
-        });
-        return sound(w, if ok { Se::Select } else { Se::Error });
-    }
-    mm.s.archive_install(k - headers - n, mm.get_source == ListSource::Server);
-    flush(w);
 }
 
 /// What a frame's clicks asked for, applied after drawing.
@@ -1113,6 +1308,10 @@ enum Click {
     Remove(bool),
     Get(usize),
     GetPoint(usize),
+    /// Get mods' search clicked.
+    GetFind,
+    /// An Installed heading clicked.
+    Head(String),
     GetSource(usize),
     CatalogueField,
     CatalogueSave,
@@ -1202,6 +1401,32 @@ fn heading(ui: &mut Ui, m: &super::Modern, s: &str) {
     ui.add_space(2.0);
 }
 
+/// A category heading in `r`: a chevron (down when open), the name in capitals in `ink`, how many mods under it.
+fn paint_head(ui: &Ui, m: &super::Modern, r: Rect, cat: &str, n: usize, open: bool, ink: Color32) {
+    let cy = r.center().y;
+    let c = pos2(r.min.x + 14.0, cy);
+    if open {
+        super::extras::chevron_v(ui.painter(), c, false, ink);
+    } else {
+        super::extras::chevron(ui.painter(), c, false, ink);
+    }
+    let font = FontId::new(m.theme.small - 1.0, FontFamily::Name(super::STRONG.into()));
+    let end = ui.painter().text(pos2(r.min.x + 28.0, cy), Align2::LEFT_CENTER, cat.to_uppercase(), font, ink).max.x;
+    let count = FontId::proportional(m.theme.small - 2.0);
+    ui.painter().text(pos2(end + 8.0, cy), Align2::LEFT_CENTER, n.to_string(), count, m.theme.color("muted"));
+}
+
+/// Get mods' heading row for category `cat` (gold under the cursor); its rect.
+fn fold_row(ui: &mut Ui, m: &super::Modern, cat: &str, n: usize, open: bool, cursor: bool, follow: bool) -> Rect {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::hover());
+    let ink = if cursor || ui.rect_contains_pointer(r) { m.theme.color("gold") } else { m.theme.color("bronze") };
+    paint_head(ui, m, r, cat, n, open, ink);
+    if cursor && follow {
+        ui.scroll_to_rect(r, None);
+    }
+    r
+}
+
 fn note(ui: &mut Ui, m: &super::Modern, s: &str, colour: &str) {
     ui.label(egui::RichText::new(s).size(m.theme.small).color(m.theme.color(colour)));
 }
@@ -1240,13 +1465,13 @@ fn list(ui: &mut Ui, m: &super::Modern, mm: &ModMgr, updates: &[bool], follow: b
         }
         ui.add_space(6.0);
         let rows = mm.s.mods_rows(false).0;
-        let shown = mm.shown();
+        let shown = mm.installed_rows();
         if rows.is_empty() {
             note(ui, m, "No mods installed yet: Get mods has ours.", "muted");
         } else if shown.is_empty() {
             note(ui, m, "No mod matches.", "muted");
         }
-        let cursor = shown.iter().position(|&i| i == mm.sel);
+        let cursor = mm.list_cursor(&shown);
         let tall = ui.ctx().content_rect().height() * 0.45;
         let font = FontId::proportional(m.theme.small);
         let out = kit::list(
@@ -1261,7 +1486,14 @@ fn list(ui: &mut Ui, m: &super::Modern, mm: &ModMgr, updates: &[bool], follow: b
             tall,
             |_| false,
             |ui, row| {
-                let i = shown[row.index];
+                let i = match &shown[row.index] {
+                    Row::Item(i) => *i,
+                    Row::Head(c, n, open) => {
+                        let on = Some(row.index) == cursor;
+                        let ink = if on { m.theme.color("gold") } else { m.theme.color("bronze") };
+                        return paint_head(ui, m, row.rect, c, *n, *open, ink);
+                    }
+                };
                 let (name, on) = &rows[i];
                 let right = pos2(row.rect.max.x - 8.0, row.rect.center().y);
                 let mut room = tag(ui, m, right, *on) + 8.0;
@@ -1270,13 +1502,16 @@ fn list(ui: &mut Ui, m: &super::Modern, mm: &ModMgr, updates: &[bool], follow: b
                     room += g.size().x + 8.0;
                     ui.painter().galley(pos2(right.x - room, right.y - g.size().y / 2.0), g, Color32::WHITE);
                 }
-                let label = kit::elide(ui, name, &font, row.rect.width() - room - 20.0);
+                let label = kit::elide(ui, name, &font, row.rect.width() - room - 38.0);
                 let ink = if Some(row.index) == cursor { m.theme.color("gold") } else { kit::ink(m, row) };
-                ui.painter().text(pos2(row.rect.min.x + 10.0, right.y), Align2::LEFT_CENTER, label, font.clone(), ink);
+                ui.painter().text(pos2(row.rect.min.x + 28.0, right.y), Align2::LEFT_CENTER, label, font.clone(), ink);
             },
         );
         if let Some(k) = out.clicked {
-            click.push(Click::Mod(shown[k]));
+            click.push(match &shown[k] {
+                Row::Head(c, ..) => Click::Head(c.clone()),
+                Row::Item(i) => Click::Mod(*i),
+            });
         }
         // Update All: every installed mod with a newer version, one after another.
         if let Some(st) = mm.s.mods_state().filter(|s| s.updates(true) > 0) {
@@ -1626,6 +1861,7 @@ fn get_mods(
     let server = mm.get_source == ListSource::Server;
     let list = if server { state.server_standard() } else { state.standard() };
     let offers: Vec<_> = s.offers(true, server).into_iter().filter(|o| !o.all).collect();
+    let rows = get_rows(mm);
     let mut hover = None;
     let tall = ui.ctx().content_rect().height() * 0.45;
     ui.horizontal_top(|ui| {
@@ -1677,6 +1913,16 @@ fn get_mods(
             if let Some(k) = kit::tab_strip(ui, m, "get mods src", &GET_SRC, server as usize, true) {
                 click.push(Click::GetSource(k));
             }
+            ui.add_space(4.0);
+            let empty = mm.get_find.is_empty();
+            let typing = !mm.catalogue_typing && !empty;
+            let font = FontId::proportional(m.theme.small);
+            let text = if empty { "Search mods" } else { &mm.get_find };
+            let r =
+                kit::field(ui, m, text, typing.then(|| mm.get_find.chars().count()), LIST_W, font, Some("icons/find"));
+            if ui.interact(r, ui.scope_id().with("get mods find"), Sense::click()).clicked() {
+                click.push(Click::GetFind);
+            }
             kit::scroll(ui, "get mods", tall, |ui| {
                 ui.add_space(4.0);
                 let title = if server { "Server mods" } else { "Standard mods" };
@@ -1699,81 +1945,97 @@ fn get_mods(
                     };
                     note(ui, m, &text, "muted");
                 }
-                let headers = get_headers(mm);
-                for (k, (e, st)) in list.iter().enumerate() {
-                    let r = k + headers;
-                    let label = match state.progress(&e.id) {
-                        Some(pm) => format!("{}%  {} {}", pm / 10, e.name, e.version),
-                        None => format!("{} {}", e.name, e.version),
+                if !list.is_empty() && !rows.iter().any(|r| matches!(r, GetRow::Head(..))) {
+                    note(ui, m, "No mod matches.", "muted");
+                }
+                let mut found_heading = false;
+                for (r, gr) in rows.iter().enumerate() {
+                    let rect = match gr {
+                        GetRow::File | GetRow::Server => continue,
+                        GetRow::Head(c, n, open) => fold_row(ui, m, c, *n, *open, row == r, follow),
+                        GetRow::Mod(k) => {
+                            let (e, st) = &list[*k];
+                            let label = match state.progress(&e.id) {
+                                Some(pm) => format!("{}%  {} {}", pm / 10, e.name, e.version),
+                                None => format!("{} {}", e.name, e.version),
+                            };
+                            kit::line(ui, m, &label, row == r, follow, |ui| {
+                                let (text, off) = match st {
+                                    Some(true) => ("Update", busy.is_some()),
+                                    Some(false) => ("Install", busy.is_some()),
+                                    None => ("Installed", true),
+                                };
+                                let b = Btn { cursor: row == r, off, ..Default::default() };
+                                if kit::clicked(&kit::button(ui, m, text, 96.0, b), b) {
+                                    click.push(Click::Get(r));
+                                }
+                            })
+                            .1
+                        }
+                        GetRow::Offer(k) => {
+                            if !found_heading {
+                                found_heading = true;
+                                ui.add_space(6.0);
+                                heading(ui, m, "Found in the Downloads folder");
+                            }
+                            let o = &offers[*k];
+                            kit::line_elided(ui, m, &o.label, row == r, follow, |ui| {
+                                let b = Btn { cursor: row == r, off: busy.is_some(), ..Default::default() };
+                                if kit::clicked(&kit::button(ui, m, o.button, 96.0, b), b) {
+                                    click.push(Click::Get(r));
+                                }
+                            })
+                            .1
+                        }
                     };
-                    let (_, rect) = kit::line(ui, m, &label, row == r, follow, |ui| {
-                        let (text, off) = match st {
-                            Some(true) => ("Update", busy.is_some()),
-                            Some(false) => ("Install", busy.is_some()),
-                            None => ("Installed", true),
-                        };
-                        let b = Btn { cursor: row == r, off, ..Default::default() };
-                        if kit::clicked(&kit::button(ui, m, text, 96.0, b), b) {
-                            click.push(Click::Get(r));
-                        }
-                    });
                     if ui.rect_contains_pointer(rect) {
                         hover = Some(r);
                     }
                     if kit::row_clicked(ui, rect) {
-                        click.push(Click::GetPoint(r));
-                    }
-                }
-                if !offers.is_empty() {
-                    ui.add_space(6.0);
-                    heading(ui, m, "Found in the Downloads folder");
-                }
-                for (k, o) in offers.iter().enumerate() {
-                    let r = headers + list.len() + k;
-                    let (_, rect) = kit::line_elided(ui, m, &o.label, row == r, follow, |ui| {
-                        let b = Btn { cursor: row == r, off: busy.is_some(), ..Default::default() };
-                        if kit::clicked(&kit::button(ui, m, o.button, 96.0, b), b) {
-                            click.push(Click::Get(r));
-                        }
-                    });
-                    if ui.rect_contains_pointer(rect) {
-                        hover = Some(r);
-                    }
-                    if kit::row_clicked(ui, rect) {
-                        click.push(Click::GetPoint(r));
+                        click.push(if matches!(gr, GetRow::Head(..)) { Click::Get(r) } else { Click::GetPoint(r) });
                     }
                 }
             });
         });
         ui.add_space(16.0);
         let at = hover.unwrap_or(row);
-        let d = match at {
-            0 => Detail {
+        let d = match rows.get(at) {
+            Some(GetRow::File) => Detail {
                 name: "Install from File".into(),
                 text: "Pick a mod's archive (zip, 7z, rar) or its folder: it is copied into the mods folder, on."
                     .into(),
                 facts: Vec::new(),
             },
-            1 if server => Detail {
+            Some(GetRow::Server) => Detail {
                 name: "Add server".into(),
                 text: "GitHub repo (owner/repo or URL) with catalogue/mods.json and catalogue/dats.json. Add saves it \
                     for this server."
                     .into(),
                 facts: Vec::new(),
             },
-            r if r >= get_headers(mm) && r < get_headers(mm) + list.len() => {
-                let (e, _) = &list[r - get_headers(mm)];
-                let mut facts = vec![("Version", e.version.clone())];
+            Some(GetRow::Head(c, n, open)) => Detail {
+                name: c.clone(),
+                text: format!(
+                    "{n} mod{} in this category. {}",
+                    if *n == 1 { "" } else { "s" },
+                    if *open { "Enter or Left folds it." } else { "Enter or Right opens it." }
+                ),
+                facts: Vec::new(),
+            },
+            Some(GetRow::Mod(k)) => {
+                let (e, _) = &list[*k];
+                let mut facts = vec![("Version", e.version.clone()), ("Category", category_of(e))];
                 if !e.authors.is_empty() {
                     facts.push(("By", e.authors.join(", ")));
                 }
                 Detail { name: e.name.clone(), text: crate::modpack::with_commands(&e.description, &e.commands), facts }
             }
-            r => offers.get(r - get_headers(mm) - list.len()).map_or_else(Detail::default, |o| Detail {
+            Some(GetRow::Offer(k)) => offers.get(*k).map_or_else(Detail::default, |o| Detail {
                 name: o.label.clone(),
                 text: o.help.clone(),
                 facts: Vec::new(),
             }),
+            None => Detail::default(),
         };
         config::details_scrolled(ui, m, &d, tall, pages);
     });
@@ -1811,7 +2073,7 @@ fn apply(w: &mut World, clicks: Vec<Click>) {
                 }
                 let Some(mm) = w.modmgr.as_mut() else { return };
                 mm.pick(i);
-                (mm.focus, mm.finding) = (Focus::List, false);
+                (mm.focus, mm.finding, mm.head) = (Focus::List, false, None);
             }
             Click::Point(st) => {
                 (mm.focus, mm.at, mm.field) = (Focus::Page, At::new(st, 0), None);
@@ -1877,6 +2139,16 @@ fn apply(w: &mut World, clicks: Vec<Click>) {
                 (mm.get_row, mm.get_sub, mm.catalogue_typing) = (1, 0, true);
             }
             Click::CatalogueSave => save_catalogue_url(w),
+            Click::GetFind => mm.catalogue_typing = false,
+            Click::Head(c) => {
+                (mm.focus, mm.finding, mm.field) = (Focus::List, false, None);
+                if mm.find.trim().is_empty() {
+                    let fold = !mm.folded(false, &c);
+                    mm.set_folded(false, &c, fold);
+                }
+                mm.head = Some(c);
+                sound(w, Se::Cursor);
+            }
             Click::CatalogueClear => clear_catalogue_url(w),
             Click::GetPoint(r) => {
                 if mm.get_row != r || mm.get_sub != 0 {
@@ -1917,6 +2189,7 @@ pub fn draw(p: &mut Panels, w: &mut World) {
         p.ctx.set_sublayer(layer(c), layer("mods"));
     }
     fill_pickers(w);
+    sync_folds(p, w);
     // Update All gone (every update done): the cursor back on the list.
     if let Some(mm) = w.modmgr.as_mut()
         && mm.focus == Focus::All
@@ -1939,6 +2212,20 @@ pub fn draw(p: &mut Panels, w: &mut World) {
     };
     let clicks = window(p, mm, sel.as_ref(), &replies);
     apply(w, clicks);
+    sync_folds(p, w);
+}
+
+/// The headings' folds read from the config's modern_folded once, and stored back as they change.
+fn sync_folds(p: &mut Panels, w: &mut World) {
+    let Some(mm) = w.modmgr.as_mut() else { return };
+    if !mm.folds_read {
+        mm.folds = p.folded.iter().filter(|(k, _)| k.starts_with("mods:")).map(|(k, v)| (k.clone(), *v)).collect();
+        mm.folds_read = true;
+    }
+    if std::mem::take(&mut mm.folds_changed) {
+        p.folded.extend(mm.folds.iter().map(|(k, v)| (k.clone(), *v)));
+        *p.changed = true;
+    }
 }
 
 /// The open form's pickers' choices: the party twice a second, the name tables once.
@@ -1968,7 +2255,12 @@ fn window(p: &mut Panels, mm: &mut ModMgr, sel: Option<&Sel>, replies: &[&str]) 
     let mut click = Vec::new();
     let follow = m.moved(
         "mods window",
-        mm.tab * 10_000_000 + mm.sel * 10_000 + mm.at.stop * 100 + mm.at.sub + mm.get_row * 1000 + mm.s.m_mods.0 * 7,
+        mm.tab * 10_000_000
+            + mm.list_cursor(&mm.installed_rows()).unwrap_or(0) * 10_000
+            + mm.at.stop * 100
+            + mm.at.sub
+            + mm.get_row * 1000
+            + mm.s.m_mods.0 * 7,
     );
     let rows = mm.s.mods_rows(false).0;
     let updates: Vec<bool> = (0..rows.len())
@@ -2023,7 +2315,8 @@ fn window(p: &mut Panels, mm: &mut ModMgr, sel: Option<&Sel>, replies: &[&str]) 
                         let mut pages = mm.get_pages.take();
                         get_mods(ui, m, mm, &mm.s, mm.get_row, follow, &mut pages, &mut click);
                         help =
-                            "Up / Down: a mod. Page Up / Down: scroll its details. Enter: install it (or update it). \
+                            "Type to search. Up / Down: a mod or a category. Enter: install the mod (or update it), or \
+                                open or fold the category (Right opens, Left folds). Page Up / Down: scroll the details. \
                                 Tab: the next tab. Escape: close."
                                 .into();
                     }
@@ -2073,7 +2366,14 @@ fn installed_help(mm: &ModMgr, sel: Option<&Sel>, ks: &[Kind]) -> String {
         return "Left / Right: Yes or No. Enter: answer. Escape: No.".into();
     }
     if mm.focus == Focus::List {
-        return "Type to search. Up / Down: a mod. Enter or Right: its page. Tab: the next tab. Escape: close.".into();
+        if mm.head.is_some() {
+            return "Type to search. Up / Down: a mod or a category. Enter: open or fold it (Right opens, Left folds). \
+                    Tab: the next tab. Escape: close."
+                .into();
+        }
+        return "Type to search. Up / Down: a mod or a category. Enter or Right: its page. Left: fold its category. Tab: \
+                the next tab. Escape: close."
+            .into();
     }
     if mm.focus == Focus::All {
         return "Enter: update every mod with a newer version, one after another; a mod that is on restarts on it. Up: \
@@ -2121,11 +2421,15 @@ fn installed_help(mm: &ModMgr, sel: Option<&Sel>, ks: &[Kind]) -> String {
     }
 }
 
-/// `modern-shot --mods`: a made-up Look Changer on Commands, its slot form filled, a reply.
+/// `modern-shot --mods`: a made-up Look Changer on Commands, its slot form filled, a reply; the mods under the
+/// committed catalogue's categories, Chat & Party folded.
 pub(super) fn sample(p: &mut Panels) {
     let mut s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
     s.in_game = true;
-    s.mods_ui = Some(super::super::modsui::Mods::empty());
+    let mut ui = super::super::modsui::Mods::empty();
+    let listed = super::super::catalogue::parse(include_str!("../../../../../catalogue/mods.json"), false);
+    ui.entries = listed.unwrap_or_default().into_iter().map(|e| (e, Some(false))).collect();
+    s.mods_ui = Some(ui);
     let mods = [
         ("auction-desk", "Auction Desk", false),
         ("chat-alerts", "Chat Alerts", true),
@@ -2141,12 +2445,16 @@ pub(super) fn sample(p: &mut Panels) {
     s.lua_info.clear();
     s.s.mods.clear();
     for (id, name, on) in mods {
+        if let Some(e) = s.mods_ui.as_mut().and_then(|m| m.entries.iter_mut().find(|e| e.0.id == id)) {
+            e.1 = None;
+        }
         s.s.mods.push(crate::config::ModRef::new(id, on));
         s.lua_names.insert(id.into());
         s.lua_info.insert(id.into(), LuaInfo { name: name.into(), ..Default::default() });
     }
     let mut mm = ModMgr::new(s, Vec::new(), None);
     mm.sel = 4;
+    mm.set_folded(false, "Chat & Party", true);
     let toml = r#"
 name = "Look Changer"
 version = "1.0.0"
@@ -2239,5 +2547,106 @@ mod tests {
         assert_eq!(chips(Some(&p), Some(&exact)), ["none", "own"]);
         assert_eq!(pick_of("key_item"), Some(Pick::KeyItem));
         assert_eq!(pick_of("text"), None);
+    }
+
+    /// Headings A to Z with Other last, each item in its given order; a folded heading keeps its count but not its
+    /// items; while searching every heading is open.
+    #[test]
+    fn grouped_rows() {
+        let items = vec![(0, "Combat".into()), (1, OTHER.into()), (2, "chat".into()), (3, "Combat".into())];
+        let folded = |c: &str| c == "Combat";
+        let head = |c: &str, n, open| Row::Head(c.into(), n, open);
+        assert_eq!(
+            grouped(items.clone(), folded, false),
+            [head("chat", 1, true), Row::Item(2), head("Combat", 2, false), head(OTHER, 1, true), Row::Item(1)]
+        );
+        assert_eq!(grouped(items, folded, true)[2..5], [head("Combat", 2, true), Row::Item(0), Row::Item(3)]);
+        assert!(grouped(Vec::new(), folded, false).is_empty());
+        // Names differing only in case: one heading each, in a steady order.
+        let cased = vec![(0, "Combat".into()), (1, "combat".into()), (2, "Combat".into())];
+        assert_eq!(
+            grouped(cased, |_| false, false),
+            [head("Combat", 2, true), Row::Item(0), Row::Item(2), head("combat", 1, true), Row::Item(1)]
+        );
+    }
+
+    fn manager() -> ModMgr {
+        let mut s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        let mut mods = super::super::super::modsui::Mods::empty();
+        let entry = |id: &str, name: &str, cat: &str| {
+            let v = serde_json::json!({"id": id, "name": name, "version": "1.0.0", "category": cat, "files": []});
+            (serde_json::from_value::<super::super::super::catalogue::Entry>(v).unwrap(), Some(false))
+        };
+        mods.entries = vec![
+            entry("hotbar", "Hotbars", "Macros & Controls"),
+            entry("pad-bars", "Pad Bars", "Macros & Controls"),
+            entry("timers", "Timers", "Combat"),
+            entry("odd", "Odd One", ""),
+        ];
+        s.mods_ui = Some(mods);
+        s.lua_names.clear();
+        s.lua_info.clear();
+        s.s.mods.clear();
+        for (id, name, cat) in [("timers", "Timers", ""), ("mine", "My Mod", "Fun"), ("loose", "Loose", "")] {
+            s.s.mods.push(crate::config::ModRef::new(id, true));
+            s.lua_names.insert(id.into());
+            s.lua_info.insert(id.into(), LuaInfo { name: name.into(), category: cat.into(), ..Default::default() });
+        }
+        ModMgr::new(s, Vec::new(), None)
+    }
+
+    /// Installed: the catalogue's category, else the mod.toml's, else Other; open unless folded, the cursor on a
+    /// heading or the picked mod; the search finds by name or id and opens what it finds.
+    #[test]
+    fn installed_under_headings() {
+        let mut mm = manager();
+        let head = |c: &str, n, open| Row::Head(c.into(), n, open);
+        assert_eq!(
+            mm.installed_rows(),
+            [
+                head("Combat", 1, true),
+                Row::Item(0),
+                head("Fun", 1, true),
+                Row::Item(1),
+                head(OTHER, 1, true),
+                Row::Item(2)
+            ]
+        );
+        mm.sel = 1;
+        assert_eq!(mm.list_cursor(&mm.installed_rows()), Some(3));
+        mm.set_folded(false, "Fun", true);
+        mm.head = Some("Fun".into());
+        assert!(mm.folds_changed);
+        assert_eq!(mm.installed_rows()[2..], [head("Fun", 1, false), head(OTHER, 1, true), Row::Item(2)]);
+        assert_eq!(mm.list_cursor(&mm.installed_rows()), Some(2));
+        mm.find = "MY".into();
+        assert_eq!(mm.installed_rows(), [head("Fun", 1, true), Row::Item(1)]);
+    }
+
+    /// Get mods: headings folded until opened; the search finds names and ids and opens the headings with a match,
+    /// the cursor on the first.
+    #[test]
+    fn get_mods_search_and_fold() {
+        let mut mm = manager();
+        let mm = &mut mm;
+        mm.tab = 1;
+        let head = |c: &str, n, open| GetRow::Head(c.into(), n, open);
+        // Standard lists by name: Hotbars, Odd One, Pad Bars, Timers.
+        assert_eq!(
+            get_rows(mm),
+            [GetRow::File, head("Combat", 1, false), head("Macros & Controls", 2, false), head(OTHER, 1, false)]
+        );
+        mm.get_find = "bar".into();
+        get_first(mm);
+        assert_eq!(get_rows(mm), [GetRow::File, head("Macros & Controls", 2, true), GetRow::Mod(0), GetRow::Mod(2)]);
+        assert_eq!(mm.get_row, 2);
+        mm.get_find = "zzzz".into();
+        get_first(mm);
+        assert_eq!((get_rows(mm), mm.get_row), (vec![GetRow::File], 1));
+        mm.get_find = "TIMERS".into();
+        assert_eq!(get_rows(mm), [GetRow::File, head("Combat", 1, true), GetRow::Mod(3)]);
+        mm.get_find.clear();
+        mm.set_folded(true, "Combat", false);
+        assert_eq!(get_rows(mm)[1..3], [head("Combat", 1, true), GetRow::Mod(3)]);
     }
 }

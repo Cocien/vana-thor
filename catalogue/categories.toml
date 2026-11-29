@@ -1,0 +1,36 @@
+# The category each standard mod (crates/vana-client/assets/mods/<id>) is listed under in the Mods window.
+# `VANA_WRITE_CATALOGUE=1 cargo test standard_mods_listed` copies it into mods.json; every standard mod needs one.
+
+"Chat & Party" = [
+    "attendance", "battle-text", "chat-alerts", "chat-filter", "chat-windows", "link-catcher", "log-files",
+    "party-tools", "tell-inbox", "timestamps", "trust-lineups", "trust-speech", "typing-helpers",
+]
+"Combat" = [
+    "cast-grid", "dps", "focus-target", "monster-alerts", "monster-notes", "pending-actions", "player-bars",
+    "range-rings", "skillchain", "steady-cast", "suggestions", "swing-timer", "target-bar", "target-debuffs",
+    "target-info", "target-lines", "target-marker", "targeting", "timers",
+]
+"Items & Crafting" = [
+    "auction-desk", "bag-manager", "casket-solver", "find", "inventory-hud", "item-details", "loot-rules",
+    "loot-tracker", "sell-hand-in", "synth-amount", "use-all",
+]
+"Jobs & Gear" = [
+    "automaton-sets", "blue-sets", "equipment-grid", "gear-stats", "gearshift", "job-gauges", "pet-status",
+    "rdm-buffs", "roll-helper",
+]
+"Macros & Controls" = [
+    "action-panel", "effect-remover", "event-rules", "hotbar", "key-commands", "macro-books", "multibox",
+    "npc-errands", "pad-bars", "quick-commands", "retail-macros",
+]
+"Maps & Travel" = [
+    "exit-markers", "map-notes", "map-overlay", "minimap", "mount-picker", "tracking", "warp-helper", "weather-watch",
+    "zone-banner",
+]
+"Progress & Logs" = [
+    "completion-log", "content-trackers", "gathering-log", "objective-sets", "regime", "skill-log", "xp-tracker",
+]
+"Screen & Client" = [
+    "auto-advance", "calculator", "camera-range", "client-tweaks", "clock", "countdowns", "cutscene-speed",
+    "dialogue-bubbles", "entity-styles", "hide-rules", "list-trimmer", "look-changer", "music-picker", "quick-play",
+    "screen-capture", "screen-notes", "visual-tweaks", "web-search", "window-placement",
+]

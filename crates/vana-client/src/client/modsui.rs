@@ -406,6 +406,15 @@ impl Mods {
         archives.chain(listed).chain(all).collect()
     }
 
+    /// The heading a catalogue lists mod `id` under: the standard list's, else a server list's (none: neither has one).
+    pub fn category_of(&self, id: &str) -> Option<&str> {
+        [&self.entries, &self.server_entries]
+            .into_iter()
+            .flat_map(|l| l.iter())
+            .find(|(e, _)| e.id.eq_ignore_ascii_case(id) && !e.category.trim().is_empty())
+            .map(|(e, _)| e.category.trim())
+    }
+
     /// The standard Lua mods by name: each entry's place in `entries`.
     fn standard_at(&self) -> Vec<usize> {
         let mut at: Vec<usize> = (0..self.entries.len()).filter(|&k| self.entries[k].0.kind == "lua").collect();
@@ -882,5 +891,22 @@ mod tests {
         assert!(m.update("a"));
         assert_eq!(m.queue, ["a"]);
         assert!(!m.update("b"));
+    }
+
+    /// A mod's category comes from the standard list, else a server list, by id in any case; a blank one is none.
+    #[test]
+    fn category_from_the_lists() {
+        let with = |id: &str, cat: &str| {
+            let mut e = entry(id, "lua");
+            e.category = cat.into();
+            (e, Some(false))
+        };
+        let mut m = Mods::empty();
+        m.entries = vec![with("hotbar", "Macros & Controls"), with("blank", " ")];
+        m.server_entries = vec![with("hotbar", "Server Pick"), with("srv", "Server Mods")];
+        assert_eq!(m.category_of("Hotbar"), Some("Macros & Controls"));
+        assert_eq!(m.category_of("srv"), Some("Server Mods"));
+        assert_eq!(m.category_of("blank"), None);
+        assert_eq!(m.category_of("none"), None);
     }
 }

@@ -84,6 +84,9 @@ pub struct Entry {
     pub authors: Vec<String>,
     #[serde(default)]
     pub description: String,
+    /// The Mods window's heading it is listed under (none: Other).
+    #[serde(default)]
+    pub category: String,
     /// A Lua mod's `[commands]`, as its mod.toml declares them.
     #[serde(default)]
     pub commands: indexmap::IndexMap<String, crate::modpack::LuaCommand>,
@@ -656,7 +659,7 @@ mod tests {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let list_path = crate_dir.join("../../catalogue/mods.json");
         let mut list: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&list_path).unwrap()).unwrap();
-        let want = standard_entries(&crate_dir.join("assets/mods"));
+        let want = standard_entries(&crate_dir.join("assets/mods"), &crate_dir.join("../../catalogue/categories.toml"));
         let lua = |l: &serde_json::Value| {
             l["mods"].as_array().unwrap().iter().filter(|e| e["kind"] == "lua").cloned().collect::<Vec<_>>()
         };
@@ -688,7 +691,23 @@ mod tests {
         );
     }
 
-    fn standard_entries(mods: &Path) -> Vec<serde_json::Value> {
+    /// The categories file's heading of each standard mod; each mod in one, every name a standard mod.
+    fn categories(path: &Path, ids: &[String]) -> std::collections::HashMap<String, String> {
+        let table: std::collections::BTreeMap<String, Vec<String>> =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut of = std::collections::HashMap::new();
+        for (cat, mods) in table {
+            for id in mods {
+                assert!(ids.contains(&id), "categories.toml names {id}, not a standard mod");
+                assert!(of.insert(id.clone(), cat.clone()).is_none(), "categories.toml lists {id} twice");
+            }
+        }
+        let missing: Vec<&String> = ids.iter().filter(|id| !of.contains_key(*id)).collect();
+        assert!(missing.is_empty(), "standard mods without a category in catalogue/categories.toml: {missing:?}");
+        of
+    }
+
+    fn standard_entries(mods: &Path, cats: &Path) -> Vec<serde_json::Value> {
         #[derive(Deserialize)]
         struct M {
             name: String,
@@ -724,6 +743,7 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         ids.sort();
+        let cat = categories(cats, &ids);
         ids.iter()
             .map(|id| {
                 let dir = mods.join(id);
@@ -739,7 +759,7 @@ mod tests {
                         serde_json::json!({"path": rel, "url": url, "sha256": sha256(&p).unwrap(), "size": std::fs::metadata(&p).unwrap().len()})
                     })
                     .collect();
-                let mut e = serde_json::json!({"id": id, "name": m.name, "kind": "lua", "version": m.version, "authors": m.authors, "description": m.description, "files": files});
+                let mut e = serde_json::json!({"id": id, "name": m.name, "kind": "lua", "version": m.version, "authors": m.authors, "description": m.description, "category": cat[id], "files": files});
                 if !m.commands.is_empty() {
                     e["commands"] = serde_json::Value::Object(m.commands);
                 }

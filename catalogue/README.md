@@ -8,6 +8,9 @@ Two lists the client reads from the `master` branch, keeping the last copy of ea
   generated: after changing a mod, raise its `version` in `mod.toml` and run
   `VANA_WRITE_CATALOGUE=1 cargo test standard_mods_listed` (the same test fails while the list is out of date, and
   refuses a mod whose files changed under the same version: installed copies would never be offered the update).
+- `categories.toml`: the heading each standard mod is listed under in the Mods window (its Installed and Get mods
+  lists). The same test copies it into `mods.json`, and fails while a standard mod has no category. Changing a category
+  needs no version bump.
 
 To list a mod, open a pull request that adds an entry. Each entry pins one version: to publish a new version, change
 its `version` and `files`.
@@ -23,6 +26,7 @@ its `version` and `files`.
       "version": "1.2.0",
       "authors": ["Your Name"],
       "description": "One or two sentences: what it does.",
+      "category": "Chat & Party",
       "homepage": "https://github.com/you/greeter",
       "files": [
         {
@@ -43,6 +47,7 @@ its `version` and `files`.
 | `kind` | `lua` (a Lua mod, the default), `pack` (a DAT pack: game files in XIPivot's layout, `ROM*/<dir>/<file>.DAT`) or `materials` (the material pack for Settings' Material Maps: `index.bin` and `maps/<2 hex>/<key>.vmat`, id `materials`, installed as the data folder's `materials`; listed with the DAT packs, and left out by clients older than the kind). |
 | `version` | Compared with the installed copy's: a newer one is offered as Update. For a Lua mod, keep it the same as `mod.toml`'s. |
 | `authors`, `description` | Shown in the help line. |
+| `category` | The heading the Mods window lists it under (for example `Combat`); none: Other. |
 | `homepage` | Where to read more (for people reading the list; the client does not show it). |
 | `files` | The archives (zip, 7z or rar), downloaded and unpacked in order into the one folder; a later archive's files replace an earlier one's. Each needs its `url` (on github.com), its `sha256` and its `size` in bytes. A standard mod lists its files instead, each with a `path` in its folder. |
 

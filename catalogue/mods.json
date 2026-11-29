@@ -3,6 +3,7 @@
   "mods": [
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "actions": {
           "args": "",
@@ -31,6 +32,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "commands": {
         "attend": {
           "args": "[note]",
@@ -59,6 +61,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "ahbuy": {
           "args": "<item> <price> [stack]",
@@ -129,6 +132,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "Event messages that wait for a key move on by themselves after a few seconds (the text auto-advance add-ons).",
       "files": [
         {
@@ -151,6 +155,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "commands": {
         "automaton": {
           "args": "<name>",
@@ -193,6 +198,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "stow": {
           "forms": [
@@ -264,6 +270,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "description": "Battle lines in a short form, names coloured by who they are, and others' readies lines hidden (the battle log add-ons).",
       "files": [
         {
@@ -286,6 +293,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "commands": {
         "blu": {
           "args": "<name>",
@@ -338,6 +346,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "calc": {
           "args": "",
@@ -372,6 +381,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "Sets how far the camera stands from you, in and out of battle, and how fast it pans (the camera add-ons).",
       "files": [
         {
@@ -394,6 +404,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "description": "Works out a treasure casket's two-digit combination from its hints and tells you what is left and what to try (the casket solver add-ons).",
       "files": [
         {
@@ -416,6 +427,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "A grid of buttons over the party list: a row per member, a column per spell you choose; a click casts it on them (the click-to-cast add-ons).",
       "files": [
         {
@@ -438,6 +450,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "description": "A call sound when you get a tell, someone says your name or a word you chose, invites you or checks you (the chat monitor add-ons).",
       "files": [
         {
@@ -460,6 +473,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "description": "Hides chat from chosen players, lines with chosen words, shouts or yells, and repeated lines (the chat filter add-ons).",
       "files": [
         {
@@ -482,6 +496,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "commands": {
         "chatfind": {
           "args": "<words>",
@@ -530,6 +545,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "Switches for the game's built-in waits and a few display choices (the config and delay add-ons).",
       "files": [
         {
@@ -552,6 +568,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "Earth time, the moon phase and the next Vana'diel day beside the game's clock (the clock add-ons).",
       "files": [
         {
@@ -574,6 +591,7 @@
     },
     {
       "authors": [],
+      "category": "Progress & Logs",
       "commands": {
         "left": {
           "args": "",
@@ -618,6 +636,7 @@
     },
     {
       "authors": [],
+      "category": "Progress & Logs",
       "commands": {
         "pops": {
           "args": "[NM]",
@@ -698,6 +717,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "timer": {
           "args": "<time> <name>",
@@ -736,6 +756,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "Plays cutscenes and other events faster (the fast-cutscene add-ons).",
       "files": [
         {
@@ -758,6 +779,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "NPC talk in a speech bubble with the speaker's face and name, its tail pointing at them, over the speaker or at the bottom of the screen (the balloon add-ons).",
       "files": [
         {
@@ -782,6 +804,7 @@
       "authors": [
         "vana-client"
       ],
+      "category": "Combat",
       "commands": {
         "dps": {
           "args": "",
@@ -816,6 +839,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "cancel": {
           "args": "<effect>[, <effect>...]",
@@ -844,6 +868,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "rename": {
           "args": "<name> as <new name>",
@@ -882,6 +907,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "description": "What you wear as a grid of item icons, as the equipment menu lays it out, with the ammo count (the equipment viewer add-ons).",
       "files": [
         {
@@ -904,6 +930,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "rules": {
           "args": "",
@@ -938,6 +965,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "description": "The zone lines around you outlined on the ground, so you can see where a zone ends (the zone line add-ons).",
       "files": [
         {
@@ -960,6 +988,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "find": {
           "args": "<words>",
@@ -988,6 +1017,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "The modern UI's focus panel on the target panel: the focus target and the last target, each with its HP; a click targets it.",
       "files": [
         {
@@ -1010,6 +1040,7 @@
     },
     {
       "authors": [],
+      "category": "Progress & Logs",
       "commands": {
         "gather": {
           "args": "reset",
@@ -1038,6 +1069,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "commands": {
         "gearstats": {
           "args": "",
@@ -1066,6 +1098,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "commands": {
         "ac": {
           "args": "<command>",
@@ -1244,6 +1277,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "Hides chosen parts of the interface in the Mog House, in town zones you name, while fighting or in cutscenes (the hide-the-HUD add-ons).",
       "files": [
         {
@@ -1268,6 +1302,7 @@
       "authors": [
         "Arusia"
       ],
+      "category": "Macros & Controls",
       "commands": {
         "hb": {
           "args": "",
@@ -1466,6 +1501,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "bags": {
           "forms": [
@@ -1523,6 +1559,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "trials": {
           "args": "",
@@ -1557,6 +1594,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "description": "Charges and counters your jobs use: stratagems, Ready and Quick Draw charges, Ninja shadows and tools, maneuvers (the job gauge add-ons).",
       "files": [
         {
@@ -1579,6 +1617,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "alias": {
           "args": "<name> <line>",
@@ -1627,6 +1666,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "commands": {
         "links": {
           "args": "",
@@ -1661,6 +1701,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "trim": {
           "args": "<spell, ability or mount>",
@@ -1699,6 +1740,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "description": "Writes the chat log to a file a day per character, as plain text (the logger add-ons).",
       "files": [
         {
@@ -1721,6 +1763,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "look": {
           "forms": [
@@ -1869,6 +1912,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "loot": {
           "args": "[lot | pass | drop] [add | remove] <item>",
@@ -1926,6 +1970,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "lootlog": {
           "args": "reset",
@@ -1954,6 +1999,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "macros": {
           "forms": [
@@ -1995,6 +2041,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "commands": {
         "mapnote": {
           "forms": [
@@ -2044,6 +2091,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "description": "Ctrl or Alt + O shows the zone map over the game (the map add-ons): pan it with a drag, zoom it with the wheel.",
       "files": [
         {
@@ -2066,6 +2114,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "description": "A small map in a corner that follows you and shows what is nearby (the minimap add-ons).",
       "files": [
         {
@@ -2088,6 +2137,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "A box on screen with what nearby monsters ready or start casting, a sound for the moves you watch, and an alert when a monster you watch for comes near (the monster alert add-ons).",
       "files": [
         {
@@ -2110,6 +2160,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "commands": {
         "mobnote": {
           "args": "",
@@ -2148,6 +2199,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "commands": {
         "ride": {
           "args": "",
@@ -2186,6 +2238,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "focus": {
           "args": "<name>",
@@ -2242,6 +2295,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "music": {
           "args": "<track number>",
@@ -2282,6 +2336,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "errand": {
           "args": "<name>",
@@ -2332,6 +2387,7 @@
     },
     {
       "authors": [],
+      "category": "Progress & Logs",
       "commands": {
         "roeset": {
           "args": "<name>",
@@ -2378,6 +2434,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "padbars": {
           "args": "",
@@ -2418,6 +2475,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "description": "Accepts party invites from the players you list and invites players who send you a chosen word in a tell (the auto-invite and auto-join add-ons).",
       "files": [
         {
@@ -2440,6 +2498,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "The modern UI's chip over the cast bar: the spell, weapon skill, ability or item asked for while the server has not answered, its refusal in the server's words, or that no answer came.",
       "files": [
         {
@@ -2462,6 +2521,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "description": "Your pet's HP, MP and TP, what it is fighting and your pet commands' recasts, in a window on a screen edge (the pet status add-ons).",
       "files": [
         {
@@ -2484,6 +2544,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "Your HP, MP and TP as large bars near the middle of the screen (the player bar add-ons).",
       "files": [
         {
@@ -2506,6 +2567,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "description": "Type a spell or ability you have as a command, in short: /cure3 me, /provoke, /utsusemiichi (the shortcut add-ons).",
       "files": [
         {
@@ -2528,6 +2590,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "Plays the character you choose as soon as the character list shows, once per start (the auto-login add-ons).",
       "files": [
         {
@@ -2550,6 +2613,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "Rings on the ground around you at the distances you choose, such as how far your area spells and songs reach (the range display add-ons).",
       "files": [
         {
@@ -2572,6 +2636,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "commands": {
         "buffs": {
           "args": "",
@@ -2610,6 +2675,7 @@
     },
     {
       "authors": [],
+      "category": "Progress & Logs",
       "description": "The Fields or Grounds of Valor regime in force and your kills, in a window beside the timers.",
       "files": [
         {
@@ -2632,6 +2698,7 @@
     },
     {
       "authors": [],
+      "category": "Macros & Controls",
       "commands": {
         "retailmacros": {
           "args": "",
@@ -2672,6 +2739,7 @@
     },
     {
       "authors": [],
+      "category": "Jobs & Gear",
       "description": "Says your Corsair roll's number, whether it is lucky or unlucky and its power, and can hold back a Double-Up on a lucky roll (the roll tracker add-ons).",
       "files": [
         {
@@ -2694,6 +2762,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "record": {
           "args": "",
@@ -2732,6 +2801,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "note": {
           "args": "<name> <text>",
@@ -2770,6 +2840,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "sell": {
           "args": "<item> [all]",
@@ -2815,6 +2886,7 @@
     },
     {
       "authors": [],
+      "category": "Progress & Logs",
       "commands": {
         "skills": {
           "args": "",
@@ -2843,6 +2915,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "In a party, the skillchains your party can make together; on your target, an open skillchain, what closes it, and when to magic burst (the skillchain add-ons).",
       "files": [
         {
@@ -2883,6 +2956,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "Holds a spell, item or ranged shot you start while moving until you stand still, so moving doesn't interrupt it (castdelay).",
       "files": [
         {
@@ -2911,6 +2985,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "Rows at the top of the modern battle menu naming a spell, ability or weapon skill worth using now, and why.",
       "files": [
         {
@@ -2951,6 +3026,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "A small bar filling toward your next auto-attack while you fight, from your weapon's delay (the swing timer add-ons).",
       "files": [
         {
@@ -2973,6 +3049,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "description": "After Synthesize, asks how many to make and crafts them one after another (the crafting add-ons).",
       "files": [
         {
@@ -2995,6 +3072,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "A large HP bar for your target near the top of the screen, with what it is readying or casting (the enemy bar add-ons).",
       "files": [
         {
@@ -3017,6 +3095,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "The effects anyone has put on your target, as icons under the target window (the debuff tracker add-ons).",
       "files": [
         {
@@ -3039,6 +3118,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "Your target's distance and HP percent in the target window (the distance and target-info add-ons).",
       "files": [
         {
@@ -3061,6 +3141,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "commands": {
         "targetlines": {
           "args": "",
@@ -3127,6 +3208,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "A ring on the ground under your target, in a colour you choose (the target marker add-ons).",
       "files": [
         {
@@ -3149,6 +3231,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "commands": {
         "face": {
           "args": "",
@@ -3187,6 +3270,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "commands": {
         "r": {
           "args": "<message>",
@@ -3219,6 +3303,7 @@
     },
     {
       "authors": [],
+      "category": "Combat",
       "description": "Recasts, your effects and the ones you put on others and on monsters, in windows that slide in and out (the timers add-ons).",
       "files": [
         {
@@ -3295,6 +3380,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "description": "The time on every chat log line, not only chat (the timestamp add-ons).",
       "files": [
         {
@@ -3317,6 +3403,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "commands": {
         "seek": {
           "args": "<name>",
@@ -3355,6 +3442,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "commands": {
         "trusts": {
           "args": "<lineup>",
@@ -3397,6 +3485,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "description": "Shows or hides what your trusts say in the chat log (the trust chatter filters).",
       "files": [
         {
@@ -3419,6 +3508,7 @@
     },
     {
       "authors": [],
+      "category": "Chat & Party",
       "description": "[[words]] in a chat line become the auto-translate phrase, and <tags> such as <star> or <note> become the game's symbols (the translate and chars add-ons).",
       "files": [
         {
@@ -3441,6 +3531,7 @@
     },
     {
       "authors": [],
+      "category": "Items & Crafting",
       "commands": {
         "useall": {
           "args": "<item>",
@@ -3481,6 +3572,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "description": "Changes how the world looks: brightness, colour, a cel-shaded look, a painted look, outlines, or wireframe (the render tweak add-ons). The menus are not changed.",
       "files": [
         {
@@ -3503,6 +3595,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "commands": {
         "warp": {
           "args": "[hp | sg | wp] <zone> [number or place]",
@@ -3573,6 +3666,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "commands": {
         "weather": {
           "args": "",
@@ -3601,6 +3695,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "ah": {
           "args": "[words]",
@@ -3633,6 +3728,7 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
       "commands": {
         "winpos": {
           "forms": [
@@ -3670,6 +3766,7 @@
     },
     {
       "authors": [],
+      "category": "Progress & Logs",
       "commands": {
         "xp": {
           "args": "reset",
@@ -3698,6 +3795,7 @@
     },
     {
       "authors": [],
+      "category": "Maps & Travel",
       "description": "The zone's name across the screen for a few seconds as you arrive (the zone name add-ons).",
       "files": [
         {
