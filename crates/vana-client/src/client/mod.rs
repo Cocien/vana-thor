@@ -19295,28 +19295,8 @@ impl App {
             {
                 // Ring slot i holds list entry i (named characters only, FUN_102333b0).
                 let list = select::List::new(chars);
-                let looks: Vec<Option<(Look, u8)>> = (0..select::SLOTS)
-                    .map(|i| {
-                        list.get(chars, i).map(|c| {
-                            let l = &c.looks;
-                            (
-                                Look {
-                                    race: c.race as u8,
-                                    face: c.face,
-                                    head: l[1],
-                                    body: l[2],
-                                    hands: l[3],
-                                    legs: l[4],
-                                    feet: l[5],
-                                    main: l[6],
-                                    sub: l[7],
-                                    range: 0,
-                                },
-                                c.size,
-                            )
-                        })
-                    })
-                    .collect();
+                let looks: Vec<Option<(Look, u8)>> =
+                    (0..select::SLOTS).map(|i| list.get(chars, i).map(|c| (c.look(), c.size))).collect();
                 if let Ok((index, keys)) = self.game_data() {
                     self.select_state = LoadState::Loading;
                     let tx = self.tasks_tx.clone();
