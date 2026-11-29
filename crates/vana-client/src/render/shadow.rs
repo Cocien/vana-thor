@@ -121,7 +121,7 @@ fn prep(@builtin(global_invocation_id) gid: vec3<u32>) {
             l0 = d;
         }
     }
-    let by_sun = best == 0.0 && pr.sun.w > 0.5 && !down && (c.info.w & 4u) == 0u;
+    let by_sun = best == 0.0 && pr.sun.w > 0.5 && !down;
     if (by_sun) { l0 = -pr.sun.xyz; }
     // FUN_10033080: below the horizon a fixed light; the raw and final directions eased at 0.04 a tick; lights under
     // 60 degrees held at sin(pi / 3) of the level length.
@@ -132,7 +132,8 @@ fn prep(@builtin(global_invocation_id) gid: vec3<u32>) {
     var lf = state[2u * si + 1u].xyz;
     // How much the shadow is the sun's (ours): 1 cast by the directional light, 0 by a point light, eased as the light.
     var sw = state[2u * si].w;
-    let sw_to = select(0.0, 1.0, by_sun);
+    // An area with its own light (info.w bit 2) has no world shadows: its shadows count as none of the sun's.
+    let sw_to = select(0.0, 1.0, by_sun && (c.info.w & 4u) == 0u);
     if ((c.info.w & 1u) != 0u) {
         r = l0;
         lf = normalize(l0);
