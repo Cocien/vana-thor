@@ -23,9 +23,9 @@ const LEVELS: usize = 6;
 const SMALLEST: u32 = 4;
 
 /// (ratio, floor, ceiling, intensity, knee) for Subtle (1) and Strong (2): the threshold is the local mean luma times
-/// the ratio, held within floor..ceiling (gamma-space luma 0..1; the floor raised by daylight, see `daylight`, and kept
-/// a knee over `shade`), eased in over the knee; the intensity scales the chain's sum (all levels added) as it goes
-/// onto the scene.
+/// the ratio, held within floor..ceiling (gamma-space luma 0..1; the floor raised by daylight, see `daylight`, and the
+/// floor and the ceiling kept a knee over `shade`), eased in over the knee; the intensity scales the chain's sum (all
+/// levels added) as it goes onto the scene.
 pub fn params(strength: u32) -> [f32; 5] {
     match strength {
         2 => [1.8, 0.28, 0.78, 1.4, 0.12],
@@ -98,10 +98,11 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
 @fragment fn fs_prefilter(i: VOut) -> @location(0) vec4<f32> {
     var s = taps13(i.uv);
     // By day the floor rises to the ceiling: a dark neighbourhood is shade there, not night (see daylight()). Day or
-    // night it stays a knee over what the actors' ambient alone lights (see shade()).
+    // night it stays a knee over what the actors' ambient alone lights (see shade()), the ceiling with it when that
+    // ambient is bright.
     let m = luma(textureSampleLevel(mean, samp, i.uv, 0.0).rgb);
-    let lo = min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), p.ceiling);
-    let t = clamp(m * p.ratio, lo, p.ceiling);
+    let hi = max(p.ceiling, p.shade + p.knee);
+    let t = clamp(m * p.ratio, max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi);
     for (var k = 0; k < 13; k++) { s[k] = bright(s[k], t); }
     let inner = karis(s[3], s[4], s[8], s[9]) * 0.5;
     let tl = karis(s[0], s[1], s[5], s[6]) * 0.125;
@@ -432,6 +433,8 @@ mod tests {
             assert!(glow(&b, hair, 0.0) > 12, "strength {strength}: without the shade floor");
             assert_eq!(glow(&b, hair, shade), 12, "strength {strength}: hair in shade");
             assert!(glow(&b, 250, shade) > 30, "strength {strength}: a lamp");
+            // A bright ambient (a white actor under it at 0.85, over the ceiling) lifts the ceiling too.
+            assert_eq!(glow(&b, 217, 0.85), 12, "strength {strength}: bright ambient");
         }
     }
 
