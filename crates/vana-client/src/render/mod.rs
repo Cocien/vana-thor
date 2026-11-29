@@ -6751,7 +6751,7 @@ mod actor_shade_tests {
         let luma = |p: [u8; 4]| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
         let mut px: Vec<f32> = with.iter().zip(&without).filter(|(a, b)| a != b).map(|(a, _)| luma(*a)).collect();
         px.sort_by(f32::total_cmp);
-        (px.len() > 200).then_some(px)
+        Some(px)
     }
 
     /// In the shade of the scenery a character keeps only part of its ambient: its brightest parts (pale hair) come out
@@ -6759,10 +6759,12 @@ mod actor_shade_tests {
     #[test]
     fn world_shade_dims_an_actors_ambient() {
         let Some(shaded) = actor_luma(true) else { return };
+        assert!(shaded.len() > 200, "the actor drew {} pixels", shaded.len());
         let p95 = shaded[shaded.len() * 95 / 100];
         assert!(p95 < 0.4, "{p95}");
         // Without World Shadows the same actor stands in the sun.
         let Some(lit) = actor_luma(false) else { return };
+        assert!(lit.len() > 200, "the actor drew {} pixels", lit.len());
         assert!(lit[lit.len() * 95 / 100] > 0.5, "{}", lit[lit.len() * 95 / 100]);
     }
 }
