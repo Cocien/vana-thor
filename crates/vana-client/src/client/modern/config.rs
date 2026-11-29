@@ -422,7 +422,8 @@ pub fn finding(w: &World) -> bool {
 /// The search's typed text, Backspace, Escape and Ctrl+R (Retail only) while the Settings window shows a topic page.
 /// True when it took them (the game then sees none).
 pub fn find_events(w: &mut World, events: &[egui::Event]) -> bool {
-    if !find_open(w) {
+    // The Controller window opened over it takes the keys (its Escape closes its own dropdown or itself).
+    if !find_open(w) || super::padwin::takes_keys(w) {
         return false;
     }
     let Some(c) = w.config.as_mut() else { return false };
