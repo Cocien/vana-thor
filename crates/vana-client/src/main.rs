@@ -10,6 +10,7 @@ mod config;
 mod creatorshot;
 mod dat;
 mod dialogshot;
+mod enhanced;
 mod event_vm;
 mod eventdump;
 mod flashshot;

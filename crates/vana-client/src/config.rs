@@ -481,6 +481,18 @@ pub struct Config {
     /// Wet ground while it rains: the ground outdoors darkens and shines, with rain ripples and puddles
     /// (render/rain.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub wet_ground: u32,
+    /// Enhanced Graphics' Shadows (ours, crate::enhanced): 0 Retail (retail's blob / silhouette shadows), 1 Low,
+    /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces
+    /// `actor_shadows`, `shadow_map` and `world_shadows`, which are kept only for the migration. The renderer reads
+    /// it through enhanced::Enhanced::effective. Not a retail option.
+    pub shadows: u32,
+    /// Enhanced Graphics' Lighting (ours, crate::enhanced): 0 Retail, 1 Enhanced (real lamp lights and per-pixel
+    /// smooth lights). Replaces `lamp_lights` and `smooth_lights`, kept only for the migration. Not a retail option.
+    pub lighting: u32,
+    /// `shadows` and `lighting` were set from the older keys (migrate_enhanced). Missing in a config written before
+    /// them (false: it migrates once); a new config has nothing to migrate.
+    #[serde(default)]
+    pub enhanced_migrated: bool,
     /// The Game Master window (ours, client/gm.rs): its request (c2s 0x1F0) goes out at a zone-in only while this is
     /// on and only to a private server. No Settings row: only a server with its GM extension can use it, so it is set
     /// in config.json by hand.
@@ -862,6 +874,9 @@ impl Default for Config {
             world_shadows: 0,
             dof: 0,
             wet_ground: 0,
+            shadows: 0,
+            lighting: 0,
+            enhanced_migrated: true,
             timers_dock: 0,
             timers_out: true,
             timers_folded: 0,
@@ -961,12 +976,39 @@ impl Config {
             c.remember_login();
         }
         c.modern_modes.split_timers();
+        c.migrate_enhanced();
         c.follow_applied_version();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
         }
         c
+    }
+
+    /// Enhanced Graphics' Shadows and Lighting from the keys they replace, once (a config written before them):
+    /// Lighting Enhanced if Lamp Lights Real or Light Shading Smooth was on; Shadows the nearest level to the Real
+    /// character shadows (their map size: 1024 Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher
+    /// of the two. The old keys stay as they were. Whether anything moved.
+    pub fn migrate_enhanced(&mut self) -> bool {
+        if self.enhanced_migrated {
+            return false;
+        }
+        self.enhanced_migrated = true;
+        self.lighting = u32::from(self.lamp_lights || self.smooth_lights);
+        let real = match (self.actor_shadows, self.shadow_map) {
+            (0, _) => 0,
+            (_, ..=1024) => 1,
+            (_, ..=2048) => 2,
+            _ => 3,
+        };
+        let world = match self.world_shadows {
+            0 => 0,
+            1 => 1,
+            _ => 3,
+        };
+        self.shadows = real.max(world);
+        log::info!("Enhanced Graphics from the older keys: Shadows {}, Lighting {}", self.shadows, self.lighting);
+        self.shadows != 0 || self.lighting != 0
     }
 
     /// `language` as the client's (an unknown value is English).
@@ -1418,6 +1460,41 @@ mod tests {
         c.forget_login("CATSEYE.example", Some("u"));
         assert!(c.server_game_dirs.is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A config from before Enhanced Graphics takes Shadows and Lighting from the keys they replace, once; a new one
+    /// and one already moved keep theirs.
+    #[test]
+    fn enhanced_from_older_keys() {
+        let load = |json: &str| {
+            let mut c: Config = serde_json::from_str(json).unwrap();
+            c.migrate_enhanced();
+            (c.shadows, c.lighting, c.enhanced_migrated)
+        };
+        // Lamp Lights defaulted on, so a config that never touched it comes out Enhanced.
+        assert_eq!(load("{}"), (0, 1, true));
+        assert_eq!(load(r#"{"lamp_lights": false}"#), (0, 0, true));
+        assert_eq!(load(r#"{"lamp_lights": false, "smooth_lights": true}"#), (0, 1, true));
+        for (map, level) in [(1024, 1), (2048, 2), (4096, 3)] {
+            let j = format!(r#"{{"lamp_lights": false, "actor_shadows": 1, "shadow_map": {map}}}"#);
+            assert_eq!(load(&j), (level, 0, true));
+        }
+        assert_eq!(load(r#"{"lamp_lights": false, "actor_shadows": 0, "shadow_map": 4096}"#), (0, 0, true));
+        assert_eq!(load(r#"{"lamp_lights": false, "world_shadows": 1}"#), (1, 0, true));
+        assert_eq!(load(r#"{"lamp_lights": false, "world_shadows": 2}"#), (3, 0, true));
+        // The higher of the two.
+        assert_eq!(
+            load(r#"{"lamp_lights": false, "actor_shadows": 1, "shadow_map": 2048, "world_shadows": 1}"#),
+            (2, 0, true)
+        );
+        // Moved already: the new keys win, whatever the old ones say.
+        assert_eq!(
+            load(r#"{"enhanced_migrated": true, "world_shadows": 2, "shadows": 0, "lighting": 0}"#),
+            (0, 0, true)
+        );
+        let mut fresh = Config::default();
+        assert!(!fresh.migrate_enhanced());
+        assert_eq!((fresh.shadows, fresh.lighting), (0, 0));
     }
 
     /// The real config (when there is one) loses nothing through a load and a save (read only).
