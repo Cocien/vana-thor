@@ -145,17 +145,11 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(t) = shadows::kage_texture(&index) {
         r.set_shadow_texture(&gpu, &t, format);
     }
-    // Today's passes behind each row (the Dynamic shadows and the Lighting row replace them as they land).
-    // Config 0x3a (Shadows: 1 off, 2 High) as the account-wide values hold it.
+    // The passes behind each row as the client's shadow_setup sets them (the Lighting row replaces today's as it lands):
+    // Shadows above Retail are the Dynamic shadows outdoors and the Real character shadows indoors. Config 0x3a
+    // (Shadows: 1 off, 2 High) as the account-wide values hold it.
     let setting = cfg.game.for_character(None).get(0x3a);
-    let (world_level, map) = match eg.shadows {
-        0 => (0, 0),
-        1 => (1, 1024),
-        2 => (2, 2048),
-        _ => (2, 4096),
-    };
-    r.prepare_world_shadow(&gpu, world_level);
-    r.prepare_sun_shadow(&gpu, map != 0 && setting != 1, map);
+    r.char_shadows = setting != 1;
     r.prepare_ssao(&gpu, eg.ssao, [w, h]);
     r.prepare_reflections(&gpu, eg.reflections, eg.reflect_floors);
     r.smooth_lights = eg.lighting != 0;
@@ -220,6 +214,11 @@ pub fn run(a: &Args) -> Result<()> {
         let right = forward.cross(Vec3::NEG_Y).normalize();
         for &hour in &hours {
             light_at(&mut r, weathers.as_ref(), &sky, &a.weather, zone, hour)?;
+            // Outdoors the Dynamic shadows, in a fixed light's room the Real character shadows (shadow_setup's).
+            let fixed = r.fixed_light();
+            r.prepare_world_shadow(&gpu, if fixed { 0 } else { eg.shadows });
+            let size = render::worldshadow::char_size(eg.shadows);
+            r.prepare_sun_shadow(&gpu, fixed && eg.shadows != 0 && setting != 1, size);
             // The clipping first: the camera list's far reach is the zone's retail distance at this hour.
             clip(&mut r, eg.draw_distance, zone);
             let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
@@ -324,8 +323,8 @@ fn clip(r: &mut render::ZoneRenderer, draw_distance: u32, zone: u32) {
     r.retail_reach = d;
 }
 
-/// Retail's ground shadow for the one actor (client/shadows.rs, render/shadow.rs), unless the real shadows' map
-/// covers it (client/mod.rs shadow_setup).
+/// Retail's ground shadow for the one actor (client/shadows.rs, render/shadow.rs), unless the Dynamic or Real
+/// shadows' map covers it (client/mod.rs shadow_setup).
 #[allow(clippy::too_many_arguments)]
 fn retail_shadow(
     r: &mut render::ZoneRenderer,
@@ -350,9 +349,11 @@ fn retail_shadow(
         corners: cs.map(|c| model.transform_point3(c)),
         depth: cs.iter().map(|c| -view_m.transform_point3(model.transform_point3(*c)).z).fold(f32::MIN, f32::max),
     };
-    if let Some((m, _, _)) = r.sun_shadow_light(camera.target) {
+    if let Some(m) = r.shadow_cover(camera.target) {
         let radius = seen_one.corners.iter().map(|c| c.distance(seen_one.pos)).fold(0.0, f32::max);
-        if actor.casts_shadow(gpu.mips_done()) && render::sunshadow::covers(m, seen_one.pos, radius) {
+        let dynamic = r.char_shadow_light(camera.target).is_some();
+        let cast = actor.casts_shadow(gpu.mips_done()) && !(dynamic && r.area_lit(actor.area));
+        if cast && render::sunshadow::covers(m, seen_one.pos, radius) {
             return;
         }
     }

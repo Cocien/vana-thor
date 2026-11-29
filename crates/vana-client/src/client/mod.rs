@@ -22046,15 +22046,21 @@ fn shadow_setup(
     let WorldFrame { camera, seen, .. } = wf;
     let has = |id: u32| w.actors.contains_key(&id);
     let flags = |id: u32| w.actors.get(&id).map_or((false, false), |a| (a.shadow_off, a.noblob));
-    // Real character shadows (ours, render/sunshadow.rs), unless config 0x3a turns shadows off. The actors their
-    // map covers this frame take no retail shadow (nor its casters or layers).
-    r.prepare_sun_shadow(&gfx.gpu, cx.cfg.actor_shadows != 0 && w.game.get(0x3a) != 1, cx.cfg.shadow_map);
+    // Enhanced Graphics' Shadows (ours; Retail on an adapter that can't run them, crate::enhanced): above Retail,
+    // the Dynamic shadows (render/worldshadow.rs) outdoors, and indoors the Real character shadows (render/sunshadow.rs)
+    // at the level's map size. Characters cast unless config 0x3a turns shadows off. The actors a map covers this frame
+    // take no retail shadow (nor its casters or layers).
+    let eg = crate::enhanced::Enhanced::effective(cx.cfg, crate::enhanced::Caps::detect(&gfx.gpu.adapter.get_info()));
+    let actor_shadows = eg.shadows != 0 && w.game.get(0x3a) != 1;
+    r.prepare_sun_shadow(&gfx.gpu, actor_shadows && r.fixed_light(), crate::render::worldshadow::char_size(eg.shadows));
+    r.char_shadows = w.game.get(0x3a) != 1;
     // Ambient occlusion on the scenery (ours, render/ssao.rs), at the scene's size.
     r.prepare_ssao(&gfx.gpu, cx.cfg.ssao, bg);
     // Water reflections (ours, render/reflect.rs).
     r.prepare_reflections(&gfx.gpu, cx.cfg.reflections, cx.cfg.reflect_floors);
-    // World sun shadows (ours, render/worldshadow.rs).
-    r.prepare_world_shadow(&gfx.gpu, cx.cfg.world_shadows);
+    // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map, outdoors only
+    // (a fixed light's room keeps the Real character shadows above, and no unused maps).
+    r.prepare_world_shadow(&gfx.gpu, if r.fixed_light() { 0 } else { eg.shadows });
     // Lamp shadows (ours, render/lampshadow.rs): with Real shadows, the point lights nearest our character
     // (the zone's data lights, and with Real lamp lights the lamps) are cut behind it, one shadow each.
     // Only ours casts them (with our mount while riding); others keep their sun or retail shadow. The lights
@@ -22073,9 +22079,7 @@ fn shadow_setup(
         .filter(|(_, s)| lit.contains(&((s + 1) as u8)))
         .collect();
     r.lamp_shadows = match my_feet {
-        Some(f) if cx.cfg.actor_shadows != 0 && w.game.get(0x3a) != 1 => {
-            crate::render::lampshadow::pick(&lights, &feet, f)
-        }
+        Some(f) if actor_shadows => crate::render::lampshadow::pick(&lights, &feet, f),
         _ => Vec::new(),
     };
     // The shadowed lights' positions: our character (or mount), casting from one, takes no retail shadow either.
@@ -22086,10 +22090,10 @@ fn shadow_setup(
     });
 
     // Diagnostics (log target "sunshadow"): the real shadows' state and ours on each change.
-    if cx.cfg.actor_shadows != 0 && log::log_enabled!(target: "sunshadow", log::Level::Debug) {
-        let light = r.sun_shadow_light(camera.target);
+    if actor_shadows && log::log_enabled!(target: "sunshadow", log::Level::Debug) {
+        let light = r.shadow_cover(camera.target);
         let mine = seen.get(&w.my_id).map(|s| {
-            light.is_some_and(|(m, _, _)| {
+            light.is_some_and(|m| {
                 crate::render::sunshadow::covers(
                     m,
                     s.pos,
@@ -22109,9 +22113,16 @@ fn shadow_setup(
         }
     }
     // Only the actors drawn into the map lose retail's: the rest (fading, refracting, latched off) keep it.
-    if let Some((m, _, _)) = r.sun_shadow_light(camera.target) {
+    if let Some(m) = r.shadow_cover(camera.target) {
         let done = gfx.gpu.mips_done();
-        let casts = |id: &u32| w.actors.get(id).and_then(|a| a.gpu.as_ref()).is_some_and(|g| g.casts_shadow(done));
+        // Not those standing in an area with a light of its own (a shop in a town): the Dynamic shadows leave it.
+        let dynamic = r.char_shadow_light(camera.target).is_some();
+        let casts = |id: &u32| {
+            w.actors
+                .get(id)
+                .and_then(|a| a.gpu.as_ref())
+                .is_some_and(|g| g.casts_shadow(done) && !(dynamic && r.area_lit(g.area)))
+        };
         seen.retain(|id, s| {
             !casts(id)
                 || !crate::render::sunshadow::covers(
