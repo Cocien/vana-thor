@@ -99,10 +99,10 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     var s = taps13(i.uv);
     // By day the floor rises to the ceiling: a dark neighbourhood is shade there, not night (see daylight()). Day or
     // night it stays a knee over what the actors' ambient alone lights (see shade()), the ceiling with it when that
-    // ambient is bright.
+    // ambient is bright, though never so high that white itself can't glow (a mod's full-white ambient).
     let m = luma(textureSampleLevel(mean, samp, i.uv, 0.0).rgb);
-    let hi = max(p.ceiling, p.shade + p.knee);
-    let t = clamp(m * p.ratio, max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi);
+    let hi = max(p.ceiling, min(p.shade + p.knee, 1.0));
+    let t = clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi);
     for (var k = 0; k < 13; k++) { s[k] = bright(s[k], t); }
     let inner = karis(s[3], s[4], s[8], s[9]) * 0.5;
     let tl = karis(s[0], s[1], s[5], s[6]) * 0.125;
@@ -435,6 +435,8 @@ mod tests {
             assert!(glow(&b, 250, shade) > 30, "strength {strength}: a lamp");
             // A bright ambient (a white actor under it at 0.85, over the ceiling) lifts the ceiling too.
             assert_eq!(glow(&b, 217, 0.85), 12, "strength {strength}: bright ambient");
+            // Under a full-white ambient (a mod's) white still glows.
+            assert!(glow(&b, 255, 1.0) > 12, "strength {strength}: full-white ambient");
         }
     }
 
