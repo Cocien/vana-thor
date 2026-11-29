@@ -54,6 +54,7 @@ Every key is optional:
 | `api` | The API version it was written for. A mod asking for a newer API than the client has is not loaded. | `1` |
 | `authors` | A list of names. | none |
 | `description` | One line about it. | none |
+| `category` | The heading the Mods window lists it under, such as `Combat` or `Chat & Party` (a catalogue's category comes first). | Other |
 | `entry` | The file that runs at load. | `init.lua` |
 | `permissions` | What it asks to do (see [Permissions](#permissions)). | none |
 | `lobby` | `true` to run before login, from the login screen on (see [below](#mods-that-run-before-login)). | `false` |

@@ -891,7 +891,7 @@ const TAB_W: f32 = 40.0;
 const TAB_H: f32 = 56.0;
 
 /// A chevron at `c` pointing left or right.
-fn chevron(p: &egui::Painter, c: Pos2, left: bool, col: Color32) {
+pub(super) fn chevron(p: &egui::Painter, c: Pos2, left: bool, col: Color32) {
     let pts = if left {
         vec![pos2(c.x + 3.5, c.y - 6.0), pos2(c.x + 3.5, c.y + 6.0), pos2(c.x - 3.5, c.y)]
     } else {
@@ -901,7 +901,7 @@ fn chevron(p: &egui::Painter, c: Pos2, left: bool, col: Color32) {
 }
 
 /// A chevron at `c` pointing up or down.
-fn chevron_v(p: &egui::Painter, c: Pos2, up: bool, col: Color32) {
+pub(super) fn chevron_v(p: &egui::Painter, c: Pos2, up: bool, col: Color32) {
     let pts = if up {
         vec![pos2(c.x - 6.0, c.y + 3.5), pos2(c.x + 6.0, c.y + 3.5), pos2(c.x, c.y - 3.5)]
     } else {

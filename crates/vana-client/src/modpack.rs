@@ -60,6 +60,9 @@ pub struct LuaInfo {
     pub description: String,
     #[serde(default)]
     pub version: String,
+    /// The Mods window's heading for it when no catalogue lists it (none: Other).
+    #[serde(default)]
+    pub category: String,
     /// Its `[commands.<name>]` (client/lua/manifest.rs Command).
     #[serde(default)]
     pub commands: indexmap::IndexMap<String, LuaCommand>,
