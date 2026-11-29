@@ -34,6 +34,8 @@ pub struct Caster<'a> {
     pub fresh: bool,
     /// The light straight down whatever the zone's (FUN_100cbde0: the actor class's +0x404, the mannequin's).
     pub down: bool,
+    /// The area 4cc it stands in (ActorGpu::area, 0 = the zone's): an area with its own light has no world shadows.
+    pub area: u32,
     /// The 3 x 3 cells around it (x0, x1, z0, z1), for modes 0 / 1.
     pub cells: Option<(usize, usize, usize, usize)>,
     /// Mode 1: the actor (its skin and pose region) and its silhouette layer.
@@ -47,7 +49,7 @@ struct CasterGpu {
     corners: [[f32; 4]; 8],
     /// xyz, mode.
     pos: [f32; 4],
-    /// Light slots (4 bytes), state slot, layer, bit 0 fresh, bit 1 straight down.
+    /// Light slots (4 bytes), state slot, layer, bit 0 fresh, bit 1 straight down, bit 2 an area's own light.
     info: [u32; 4],
 }
 
@@ -119,7 +121,8 @@ fn prep(@builtin(global_invocation_id) gid: vec3<u32>) {
             l0 = d;
         }
     }
-    if (best == 0.0 && pr.sun.w > 0.5 && !down) { l0 = -pr.sun.xyz; }
+    let by_sun = best == 0.0 && pr.sun.w > 0.5 && !down;
+    if (by_sun) { l0 = -pr.sun.xyz; }
     // FUN_10033080: below the horizon a fixed light; the raw and final directions eased at 0.04 a tick; lights under
     // 60 degrees held at sin(pi / 3) of the level length.
     if (l0.y > 0.0) { l0 = vec3<f32>(0.45, -0.9, 0.0); }
@@ -127,10 +130,16 @@ fn prep(@builtin(global_invocation_id) gid: vec3<u32>) {
     let si = c.info.y;
     var r = state[2u * si].xyz;
     var lf = state[2u * si + 1u].xyz;
+    // How much the shadow is the sun's (ours): 1 cast by the directional light, 0 by a point light, eased as the light.
+    var sw = state[2u * si].w;
+    // An area with its own light (info.w bit 2) has no world shadows: its shadows count as none of the sun's.
+    let sw_to = select(0.0, 1.0, by_sun && (c.info.w & 4u) == 0u);
     if ((c.info.w & 1u) != 0u) {
         r = l0;
         lf = normalize(l0);
+        sw = sw_to;
     }
+    sw = sw + (sw_to - sw) * t;
     r = r + (l0 - r) * t;
     var l = normalize(r);
     let h = sqrt(l.x * l.x + l.z * l.z);
@@ -143,7 +152,7 @@ fn prep(@builtin(global_invocation_id) gid: vec3<u32>) {
     lf = lf + (l - lf) * t;
     if (abs(lf.x) < 0.01 && abs(lf.z) < 0.01) { lf.x = 0.01; }
     lf = normalize(lf);
-    state[2u * si] = vec4<f32>(r, 0.0);
+    state[2u * si] = vec4<f32>(r, sw);
     state[2u * si + 1u] = vec4<f32>(lf, 0.0);
     // The size: the box seen from the light, the larger side (5 / 9 of it for blobs).
     let v = look_at(pos - lf, pos, vec3<f32>(0.0, -1.0, 0.0));
@@ -165,7 +174,7 @@ fn prep(@builtin(global_invocation_id) gid: vec3<u32>) {
     outs[o + 2u] = vp[2];
     outs[o + 3u] = vp[3];
     outs[o + 4u] = vec4<f32>(pos, f32(mode));
-    outs[o + 5u] = vec4<f32>(lf, 0.0);
+    outs[o + 5u] = vec4<f32>(lf, sw);
     outs[o + 6u] = vec4<f32>(size / 3.0, size * 2.4, f32(c.info.z), 0.0);
 }
 
@@ -180,13 +189,43 @@ struct U {
 @group(1) @binding(1) var samp: sampler;
 @group(2) @binding(0) var<storage, read> douts: array<vec4<f32>>;
 @group(2) @binding(1) var<storage, read> inst: array<u32>;
+// The world shadows (ours, render/worldshadow.rs; the globals' bindings 6..9, zone.wgsl's).
+@group(0) @binding(6) var<uniform> wsh: WorldShadowU;
+@group(0) @binding(7) var wsh_map0: texture_depth_2d;
+@group(0) @binding(8) var wsh_map1: texture_depth_2d;
+@group(0) @binding(9) var wsh_cmp: sampler_comparison;
 
 struct VOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) c: f32,
     @location(2) @interpolate(flat) layer: u32,
+    // The point shaded (world space), and how much the caster's light is the sun (prep's outs w).
+    @location(3) wp: vec3<f32>,
+    @location(4) @interpolate(flat) sun: f32,
 };
+
+// The face's normal (derivatives: before any branch), toward the world shadows' light (against its travel), so the
+// cover test's normal offset leaves the surface on the lit side.
+fn face_normal(wp: vec3<f32>) -> vec3<f32> {
+    var n = cross(dpdx(wp), dpdy(wp));
+    let nl = length(n);
+    n = select(vec3<f32>(0.0, -1.0, 0.0), n / max(nl, 1e-12), nl > 1e-12);
+    return select(n, -n, dot(n, wsh.misc.yzw) > 0.0);
+}
+
+// The darkness `dark` a shadow keeps where the world shadows already shade the ground (ours): a character in a
+// building's or tree's shade has lost the sun it would block, as the real character shadows rule
+// (render/sunshadow.rs), so retail's beyond their map cast none there either. Only the sun's part of the shadow goes
+// (point-light shadows stay), and only as much as the world shadows darken at their strength (faint by moonlight,
+// easing out at dawn and dusk as the scenery's shade does). Texels with no darkness skip the map taps.
+fn sun_kept(i: VOut, n: vec3<f32>, dark: vec3<f32>) -> vec3<f32> {
+    let part = i.sun * clamp(wsh.info.x / WS_STRENGTH, 0.0, 1.0);
+    if (part <= 0.0 || all(dark <= vec3<f32>(0.0))) {
+        return dark;
+    }
+    return dark * (1.0 - part * world_cover(i.wp, n));
+}
 
 // ZBIAS 15: as the effects' (MODLOG "D3DRS_ZBIAS 15").
 fn to_clip(p: vec3<f32>) -> vec4<f32> {
@@ -207,6 +246,8 @@ fn vs_blob(@location(0) p: vec3<f32>, @builtin(instance_index) ii: u32) -> VOut 
     out.uv = d.xz / sb + 0.5;
     out.c = max(0.0, 96.0 - trunc(48.0 * abs(d.y))) / 255.0;
     out.layer = 0u;
+    out.wp = p;
+    out.sun = douts[o + 5u].w;
     return out;
 }
 
@@ -215,7 +256,7 @@ fn vs_blob(@location(0) p: vec3<f32>, @builtin(instance_index) ii: u32) -> VOut 
 fn vs_ground(@location(0) p: vec3<f32>, @builtin(instance_index) ii: u32) -> VOut {
     let o = 16u * inst[ii];
     let pos = douts[o + 4u].xyz;
-    let l = douts[o + 5u].xyz;
+    let l = douts[o + 5u];
     let s = douts[o + 6u];
     let hl = max(length(l.xz), 1e-6);
     let d = p - pos;
@@ -224,6 +265,8 @@ fn vs_ground(@location(0) p: vec3<f32>, @builtin(instance_index) ii: u32) -> VOu
     out.uv = vec2<f32>(dot(d, vec3<f32>(l.z, 0.0, -l.x) / hl), dot(d, vec3<f32>(l.x, 0.0, l.z) / hl)) / s.y + 0.5;
     out.c = max(0.0, 64.0 - trunc(32.0 * abs(d.y))) / 255.0;
     out.layer = u32(s.z);
+    out.wp = p;
+    out.sun = l.w;
     return out;
 }
 
@@ -236,26 +279,35 @@ fn vs_quad(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> 
     let x = select(-1.0, 1.0, (vi & 1u) != 0u);
     let z = select(1.0, -1.0, (vi & 2u) != 0u);
     var out: VOut;
-    out.clip = to_clip(pos + vec3<f32>(x * sb, -0.001, z * sb));
+    out.wp = pos + vec3<f32>(x * sb, -0.001, z * sb);
+    out.clip = to_clip(out.wp);
     out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - z * 0.5);
     out.c = 96.0 / 255.0;
     out.layer = 0u;
+    out.sun = douts[o + 5u].w;
     return out;
 }
 
 // MODULATE2X(texture, diffuse) into ZERO / INVSRCCOLOR.
 @fragment
 fn fs_blob(i: VOut) -> @location(0) vec4<f32> {
+    let n = face_normal(i.wp);
     let t = textureSample(kage, samp, i.uv).rgb;
-    return vec4<f32>(clamp(t * i.c * 2.0, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    return vec4<f32>(sun_kept(i, n, clamp(t * i.c * 2.0, vec3<f32>(0.0), vec3<f32>(1.0))), 1.0);
 }
 
 @fragment
 fn fs_ground(i: VOut) -> @location(0) vec4<f32> {
+    let n = face_normal(i.wp);
     let t = textureSample(sil, samp, i.uv, i.layer).r;
-    return vec4<f32>(vec3<f32>(clamp(t * i.c * 2.0, 0.0, 1.0)), 1.0);
+    return vec4<f32>(sun_kept(i, n, vec3<f32>(clamp(t * i.c * 2.0, 0.0, 1.0))), 1.0);
 }
 "#;
+
+/// The shader: WGSL with the world shadows' cover test.
+fn source() -> String {
+    format!("{WGSL}{}\nconst WS_STRENGTH: f32 = {:?};\n", super::worldshadow::COVER_WGSL, super::worldshadow::STRENGTH)
+}
 
 pub struct Shadows {
     prep: wgpu::ComputePipeline,
@@ -304,7 +356,7 @@ impl Shadows {
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("shadows"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(source().into()),
         });
         let buf_entry = |binding, read_only, vis| wgpu::BindGroupLayoutEntry {
             binding,
@@ -651,13 +703,24 @@ impl ZoneRenderer {
                 gpu.queue.put(&s.vbuf.as_ref().unwrap().0, 0, bytes);
             }
         }
-        // The casters and their light, size and matrix (prep).
+        // The casters and their light, size and matrix (prep). An actor in an area with its own light (lit_actor's
+        // slot != 0) stands where the world shadows don't reach.
+        let (keys, area_lights) = (&self.area_keys, &self.area_lights);
+        let own_light = |area: u32| {
+            area != 0
+                && keys.iter().position(|&k| k == area).is_some_and(|s| area_lights.get(s).is_some_and(|l| l.is_some()))
+        };
         let input: Vec<CasterGpu> = casters
             .iter()
             .map(|c| CasterGpu {
                 corners: c.corners.map(|v| [v.x, v.y, v.z, 1.0]),
                 pos: [c.pos.x, c.pos.y, c.pos.z, c.mode as f32],
-                info: [u32::from_le_bytes(c.lights), c.state, c.layer, c.fresh as u32 | (c.down as u32) << 1],
+                info: [
+                    u32::from_le_bytes(c.lights),
+                    c.state,
+                    c.layer,
+                    c.fresh as u32 | (c.down as u32) << 1 | (own_light(c.area) as u32) << 2,
+                ],
             })
             .collect();
         gpu.queue.put(&s.casters, 0, bytemuck::cast_slice(&input));
@@ -806,9 +869,110 @@ mod tests {
     /// The shadow shader (the mannequin's straight-down light included) parses and validates.
     #[test]
     fn shadow_shader_is_valid() {
-        let m = wgpu::naga::front::wgsl::parse_str(super::WGSL).expect("parse");
+        let m = wgpu::naga::front::wgsl::parse_str(&super::source()).expect("parse");
         wgpu::naga::valid::Validator::new(Default::default(), wgpu::naga::valid::Capabilities::all())
             .validate(&m)
             .expect("valid");
+    }
+
+    /// Windurst Woods at 7:48, clear, World Shadows High when `shade`: how much retail's quad shadow (mode 2) under a
+    /// caster at Taraihi-Perunhi's spot (in the shade of the tree beside her) darkens the frame, summed over the pixels
+    /// (gamma luma); `down` casts it from the mannequin's straight-down light instead of the sun; `area` stands the
+    /// caster in an area with its own light (the zone's first area key, given the zone's lighting). None without the
+    /// game's DATs or a GPU.
+    fn darkening(shade: bool, down: bool, area: bool) -> Option<f32> {
+        use crate::render::{Camera, Gpu, ZoneRenderer, depth_view, scenefx::test_util};
+        use glam::Vec3;
+        let cfg = crate::config::Config::load();
+        let index = crate::dat::DatIndex::open(&cfg.ffxi_dir()).ok()?;
+        let keys =
+            crate::dat::zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())).ok()?).ok()?;
+        let file = index.read(crate::dat::zone::file_id(241)).ok()?;
+        let scene = crate::dat::zone::load_scene(&keys, &file).ok()?;
+        let sky = crate::dat::weather::Sky::of_zone_file(&file);
+        let m = sky.minute(7.8 * 60.0);
+        let env = crate::dat::weather::ZoneWeather::parse(&file).ok()?.at("suny", m)?;
+        let kage = crate::client::shadows::kage_texture(&index)?;
+        let ground = crate::client::ground::Ground::from_collision(scene.collision.as_ref()?, &scene.light_keys);
+        let gpu = Gpu::headless().ok()?;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = ZoneRenderer::new(&gpu, &scene, format);
+        let light = crate::dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0);
+        r.lighting = Some(light);
+        if shade {
+            r.prepare_world_shadow(&gpu, 2);
+        }
+        r.set_shadow_texture(&gpu, &kage, format);
+        let area = if area {
+            let key = *r.area_keys.first()?;
+            r.set_area_lights(vec![Some(light)]);
+            key
+        } else {
+            0
+        };
+        let camera = Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(97.0, -6.4, -57.0),
+            target: Vec3::new(99.6, -5.7, -60.0),
+            up: Vec3::NEG_Y,
+            fov_y: 60f32.to_radians(),
+        };
+        r.set_camera_list(&gpu, ground.camera_list(camera.eye), None);
+        let feet = Vec3::new(99.6, ground.floor(99.6, -60.0, -5.0, 2.0)?, -60.0);
+        let corners = std::array::from_fn(|k| {
+            feet + Vec3::new(
+                if k & 1 == 0 { -0.6 } else { 0.6 },
+                if k & 2 == 0 { 0.0 } else { -2.0 },
+                if k & 4 == 0 { -0.6 } else { 0.6 },
+            )
+        });
+        let sun = [light.actor_dir.x, light.actor_dir.y, light.actor_dir.z, 1.0];
+        let (w, h) = (320u32, 240u32);
+        let frame = |r: &mut ZoneRenderer, cast: bool| {
+            let (tex, view) = test_util::filled(&gpu, [w, h], |_, _| [0, 0, 0, 255]);
+            let depth = depth_view(&gpu.device, w, h);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.render(&gpu, &mut enc, &view, &depth, &camera, w as f32 / h as f32, &[]);
+            if cast {
+                let c = super::Caster {
+                    mode: 2,
+                    pos: feet,
+                    corners,
+                    lights: [0; 4],
+                    state: 0,
+                    fresh: true,
+                    down,
+                    area,
+                    cells: None,
+                    actor: None,
+                    layer: 0,
+                };
+                r.draw_shadows(&gpu, &mut enc, &view, &depth, [w, h], &ground, &[c], sun, 1.0);
+            }
+            gpu.queue.submit([enc.finish()]);
+            test_util::read(&gpu, &tex)
+        };
+        let plain = frame(&mut r, false);
+        let cast = frame(&mut r, true);
+        let luma = |p: [u8; 4]| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
+        Some(plain.iter().zip(&cast).map(|(a, b)| (luma(*a) - luma(*b)).max(0.0)).sum())
+    }
+
+    /// Beyond the real character shadows' map retail's shadow stands in, and in the world shadows' shade it casts none
+    /// from the sun (the character has lost the sun it would block), as the real shadows rule; a light other than the
+    /// sun (here the mannequin's straight-down one) still casts it.
+    #[test]
+    fn world_shade_takes_retail_sun_shadow() {
+        let Some(lit) = darkening(false, false, false) else { return };
+        assert!(lit > 5.0, "without world shadows the shadow darkens {lit}");
+        let shaded = darkening(true, false, false).unwrap();
+        assert!(shaded < 0.1 * lit, "in world shade the sun's shadow darkens {shaded} (lit {lit})");
+        // The shade darkens the ground under it, and with it what a shadow takes off.
+        let down_lit = darkening(false, true, false).unwrap();
+        let down = darkening(true, true, false).unwrap();
+        assert!(down > 0.3 * down_lit, "a straight-down light's shadow darkens {down} in shade ({down_lit} lit)");
+        // An area with its own light has no world shadows: its sun shadow stays whatever the map says.
+        let Some(area) = darkening(true, false, true) else { return };
+        assert!(area > 0.3 * lit, "an area-lit caster's shadow darkens {area} (lit {lit})");
     }
 }

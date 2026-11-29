@@ -158,6 +158,7 @@ pub fn casters<'a>(
                 state,
                 fresh,
                 down: down(id),
+                area: actors.get(&id).map_or(0, |a| a.area),
                 cells: (m != 2).then(|| ground.decal_range(s.pos)).flatten(),
                 actor: if m == 1 { actors.get(&id).copied() } else { None },
                 layer,

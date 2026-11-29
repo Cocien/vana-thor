@@ -80,19 +80,13 @@ struct U {
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var scene_depth: texture_2d<f32>;
 @group(0) @binding(2) var map: texture_2d<f32>;
-@group(0) @binding(3) var cmp: sampler_comparison;
+@group(0) @binding(3) var wsh_cmp: sampler_comparison;
 @group(0) @binding(4) var feet: texture_2d<f32>;
-// The world shadows' (render/worldshadow.rs, zone.wgsl WorldShadowU): ground already in a building's or a tree's
-// shade has lost the sun a character's shadow would take, so it is not darkened twice.
-struct World {
-    vp0: mat4x4<f32>,
-    vp1: mat4x4<f32>,
-    info: vec4<f32>,
-    misc: vec4<f32>,
-};
-@group(0) @binding(5) var world0: texture_depth_2d;
-@group(0) @binding(6) var world1: texture_depth_2d;
-@group(0) @binding(7) var<uniform> wsu: World;
+// The world shadows' (render/worldshadow.rs COVER_WGSL): ground already in a building's or a tree's shade has lost
+// the sun a character's shadow would take, so it is not darkened twice.
+@group(0) @binding(5) var wsh_map0: texture_depth_2d;
+@group(0) @binding(6) var wsh_map1: texture_depth_2d;
+@group(0) @binding(7) var<uniform> wsh: WorldShadowU;
 // The zone's point lights (zone.wgsl plights): per slot (position, range), (colour, intensity).
 @group(0) @binding(8) var<storage, read> plights: array<vec4<f32>>;
 
@@ -124,56 +118,6 @@ fn points(p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         sum = sum + boost(c.rgb) * c.w * max(dot(n, l * inverseSqrt(d2)), 0.0) * win / at;
     }
     return sum;
-}
-
-// How much of the point the world shadows cover (zone.wgsl world_lit's taps, cascade blend and edge fade, without
-// its strength): 0 lit (or the world shadows off), 1 wholly in a building's or tree's shade. The world shadows have
-// already taken that much of the sun there, so a character's shadow takes only the rest (`fs`).
-fn world_pcf0(lp: vec3<f32>) -> f32 {
-    let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
-    let t = 0.75 * wsu.misc.x;
-    return 0.25 * (textureSampleCompareLevel(world0, cmp, uv + vec2<f32>(-t, -t), lp.z)
-        + textureSampleCompareLevel(world0, cmp, uv + vec2<f32>(t, -t), lp.z)
-        + textureSampleCompareLevel(world0, cmp, uv + vec2<f32>(-t, t), lp.z)
-        + textureSampleCompareLevel(world0, cmp, uv + vec2<f32>(t, t), lp.z));
-}
-
-fn world_pcf1(lp: vec3<f32>) -> f32 {
-    let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
-    let t = 0.75 * wsu.misc.x;
-    return 0.25 * (textureSampleCompareLevel(world1, cmp, uv + vec2<f32>(-t, -t), lp.z)
-        + textureSampleCompareLevel(world1, cmp, uv + vec2<f32>(t, -t), lp.z)
-        + textureSampleCompareLevel(world1, cmp, uv + vec2<f32>(-t, t), lp.z)
-        + textureSampleCompareLevel(world1, cmp, uv + vec2<f32>(t, t), lp.z));
-}
-
-fn world_shade(p: vec3<f32>, n: vec3<f32>) -> f32 {
-    if (wsu.info.x <= 0.0) {
-        return 0.0;
-    }
-    let l0 = wsu.vp0 * vec4<f32>(p + n * wsu.info.z, 1.0);
-    let m0 = max(abs(l0.x), abs(l0.y));
-    var s = 1.0;
-    var fade = 1.0;
-    if (wsu.info.y < 1.5) {
-        if (m0 >= 1.0 || l0.z <= 0.0 || l0.z >= 1.0) {
-            return 0.0;
-        }
-        s = world_pcf0(l0.xyz);
-        fade = 1.0 - smoothstep(0.8, 0.98, m0);
-    } else {
-        let l1 = wsu.vp1 * vec4<f32>(p + n * wsu.info.w, 1.0);
-        let m1 = max(abs(l1.x), abs(l1.y));
-        let far = select(1.0, world_pcf1(l1.xyz), m1 < 1.0 && l1.z > 0.0 && l1.z < 1.0);
-        let k = smoothstep(0.85, 0.98, m0);
-        var near = far;
-        if (k < 1.0 && l0.z > 0.0 && l0.z < 1.0) {
-            near = world_pcf0(l0.xyz);
-        }
-        s = mix(near, far, k);
-        fade = 1.0 - smoothstep(0.8, 0.98, m1);
-    }
-    return (1.0 - s) * fade;
 }
 
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
@@ -239,9 +183,9 @@ struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
         let key = u.key_color.rgb * max(dot(n, -u.key.xyz), 0.0);
         let fill = u.fill_color.rgb * max(dot(n, -u.fill.xyz), 0.0);
         let part = key / max(u.ambient.rgb + key + fill + points(world, n), vec3<f32>(1e-4));
-        let ws = world_shade(world, n);
+        let ws = world_cover(world, n);
         let both = max(cover, ws);
-        keep = (1.0 - u.sun.w * part * both) / max(1.0 - max(wsu.info.x, 0.0) * part * ws, vec3<f32>(1e-4));
+        keep = (1.0 - u.sun.w * part * both) / max(1.0 - max(wsh.info.x, 0.0) * part * ws, vec3<f32>(1e-4));
     }
     keep = clamp(keep, vec3<f32>(0.0), vec3<f32>(1.0));
     // An sRGB target blends in linear light: the gamma-space part to keep, raised as the scenery's output is.
@@ -501,7 +445,7 @@ impl SunShadow {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sun shadow receive"),
-            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(format!("{WGSL}{}", super::worldshadow::COVER_WGSL).into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sun shadow receive"),
