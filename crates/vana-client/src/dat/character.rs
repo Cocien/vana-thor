@@ -809,7 +809,36 @@ pub struct CharFile {
     pub moun: Option<[u8; 16]>,
     /// Type-0x07 schedulers (name, data): attack, damage and death scripts (dat::sched).
     pub schedulers: Vec<(String, Vec<u8>)>,
+    /// The first kind 0x5e chunk: the blur effect.
+    pub blur: Option<Blur>,
     pub warnings: Vec<String>,
+}
+
+/// A model's kind 0x5e chunk, the blur effect (avatars, Lion II and the other glowing trusts). FUN_10071270 case 0x5e
+/// copies the chunk whole into its resource (header at +0x20, so byte 0 is +0x30); FUN_100d6d30 takes the actor's
+/// first (vtable +0x1ec, kind 0x5e, any name) into +0x85c and +0x714. Read only while config 0xc8 (blureffect) is on,
+/// through FUN_10039410, except by the near-camera fade (FUN_100cd040).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blur {
+    /// Byte 0: bit 1 keeps the floor's point lights (FUN_100cb4e0). Bits 0 and 3 have no reader.
+    pub flags: u8,
+    /// (r, colour R G B A) per copy, byte 1 of them from byte 0xc in 8-byte steps (FUN_10038e10). Bytes 2..0xc and the
+    /// rest have no reader.
+    pub copies: Vec<(f32, [u8; 4])>,
+}
+
+impl Blur {
+    pub fn parse(d: &[u8]) -> Option<Blur> {
+        let (&flags, &n) = (d.first()?, d.get(1)?);
+        let copies = (0..n as usize)
+            .map_while(|i| {
+                let o = 0xc + 8 * i;
+                let r = f32::from_le_bytes(d.get(o..o + 4)?.try_into().ok()?);
+                Some((r, d.get(o + 4..o + 8)?.try_into().ok()?))
+            })
+            .collect();
+        Some(Blur { flags, copies })
+    }
 }
 
 pub fn load_file(file: &[u8]) -> Result<CharFile> {
@@ -822,6 +851,10 @@ pub fn load_file(file: &[u8]) -> Result<CharFile> {
             0x20 => parse_img(c.data).map(|t| out.textures.push(t)),
             0x07 => {
                 out.schedulers.push((c.name(), c.data.to_vec()));
+                Ok(())
+            }
+            0x5e if out.blur.is_none() => {
+                out.blur = Blur::parse(c.data);
                 Ok(())
             }
             0x45 if c.data.len() >= 16 && c.name() == "moun" => {
@@ -1131,6 +1164,8 @@ pub struct Character {
     /// bone(point sub info[6]) on bone(point 126).
     pub grips: [Option<(u16, u16)>; 2],
     pub log: Vec<String>,
+    /// The blur effect: the first kind 0x5e chunk of the model's files.
+    pub blur: Option<Blur>,
     /// The animations as GPU words (`prepare`), else packed when first posed.
     pub packed: Option<std::sync::Arc<super::animpack::Packed>>,
     /// The skinned vertices for the GPU (`prepare`).
@@ -1285,6 +1320,7 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
         ranged: -1,
         init_hidden: Default::default(),
         grips: [None; 2],
+        blur: None,
     };
     ch.merge_size_info(base.info);
     let (mut body_info, mut sub_info, mut main_info) = (None, None, None);
@@ -1301,6 +1337,10 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
             f.parts.len(),
             f.textures.len()
         ));
+        // vtable +0x1ec (FUN_100ce9b0) searches the meshes' files, then the model's: the first kind 0x5e chunk.
+        if ch.blur.is_none() {
+            ch.blur = f.blur;
+        }
         ch.log.extend(f.warnings.into_iter().map(|w| format!("{slot} {id}: {w}")));
         match slot {
             "body" => body_info = f.info,
@@ -1324,6 +1364,10 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
         ch.schedulers.extend(f.schedulers);
         ch.files.push(id);
         ch.part_files.push(id);
+    }
+    // Then the model's own file.
+    if ch.blur.is_none() {
+        ch.blur = base.blur;
     }
     // Motions are split by region: "xxx0" legs (skeleton file), "xxx1" upper body, "xxx2" skirt bones
     // 38-47. Client (FUN_100d0dc0 / FUN_100d0d00): upper = skeleton + 1 + sub info[5],
