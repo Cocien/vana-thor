@@ -1975,7 +1975,8 @@ mod create_tests {
         assert_eq!((b.version.as_str(), b.known), ("30261201_0", false));
         assert!(playonline_build(b"dll", None).is_err());
         let m = unknown_build_message(&b);
-        assert!(m.contains(&format!("{:08X}", b.checksum)) && m.contains("30261201_0") && m.contains("30261102_0"));
+        let newest = known_builds().iter().map(|b| b.1).max_by_key(|v| crate::patch::version_key(v)).unwrap();
+        assert!(m.contains(&format!("{:08X}", b.checksum)) && m.contains("30261201_0") && m.contains(newest));
         // A known one sends its own version whatever the patch files say (a table holding this test's bytes).
         let table = [(ffximain_checksum(b"dll"), "30261102_0")];
         let g = build_among(&table, b"dll", Some("1_0")).unwrap();
