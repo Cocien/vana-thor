@@ -223,13 +223,11 @@ fn side(ui: &mut Ui, m: &super::Modern, p: &PadCfg, click: &mut Option<Click>) {
             None if set.padguid.is_empty() => "Not chosen (the first controller)".to_string(),
             None => "The chosen controller (not connected)".to_string(),
         };
-        egui::ComboBox::from_id_salt("controller device").selected_text(shown).width(SIDE_W - 20.0).show_ui(ui, |ui| {
-            for (guid, name) in &p.devices {
-                if ui.selectable_label(guid.eq_ignore_ascii_case(&set.padguid), name).clicked() {
-                    *click = Some(Click::Device(guid.clone()));
-                }
-            }
-        });
+        let names: Vec<String> = p.devices.iter().map(|d| d.1.clone()).collect();
+        let at = p.devices.iter().position(|d| d.0.eq_ignore_ascii_case(&set.padguid)).unwrap_or(usize::MAX);
+        if let Some(k) = kit::dropdown(ui, m, &names, &shown, at) {
+            *click = Some(Click::Device(p.devices[k].0.clone()));
+        }
         if p.devices.is_empty() {
             note(ui, m, "No game controller connected.", "muted");
         }
@@ -237,7 +235,7 @@ fn side(ui: &mut Ui, m: &super::Modern, p: &PadCfg, click: &mut Option<Click>) {
         for (k, label) in ["Use XInput", "Use sliders", "Use hat switch"].into_iter().enumerate() {
             ui.label(egui::RichText::new(label).size(m.theme.small).color(m.theme.color("text")));
             let at = [set.xinput, set.sliders, set.hat][k];
-            if let Some(v) = kit::choice(ui, m, &onoff, at as usize, 0) {
+            if let Some(v) = kit::picker(ui, m, &onoff, at as usize, 0, false) {
                 *click = Some(Click::Flag(k, v == 1));
             }
             // Retail keeps the XInput DLL's pad (+0xc9a) once it loaded, until the game starts again.
@@ -247,7 +245,7 @@ fn side(ui: &mut Ui, m: &super::Modern, p: &PadCfg, click: &mut Option<Click>) {
         }
         heading(ui, m, "Gamepad Options", false);
         ui.label(egui::RichText::new("Enable Gamepad").size(m.theme.small).color(m.theme.color("text")));
-        if let Some(k) = kit::choice(ui, m, &onoff, set.on as usize, 0) {
+        if let Some(k) = kit::picker(ui, m, &onoff, set.on as usize, 0, false) {
             *click = Some(Click::Options(k == 1, set.background, p.dead));
         }
         ui.label(
@@ -255,11 +253,11 @@ fn side(ui: &mut Ui, m: &super::Modern, p: &PadCfg, click: &mut Option<Click>) {
                 .size(m.theme.small)
                 .color(m.theme.color("text")),
         );
-        if let Some(k) = kit::choice(ui, m, &onoff, set.background as usize, 0) {
+        if let Some(k) = kit::picker(ui, m, &onoff, set.background as usize, 0, false) {
             *click = Some(Click::Options(set.on, k == 1, p.dead));
         }
         ui.label(egui::RichText::new("Enable Force Feedback").size(m.theme.small).color(m.theme.color("text")));
-        if let Some(k) = kit::choice(ui, m, &onoff, set.rumble as usize, 0) {
+        if let Some(k) = kit::picker(ui, m, &onoff, set.rumble as usize, 0, false) {
             *click = Some(Click::Rumble(k == 1));
         }
         let at = (p.dead / 5).min(12) as usize;
