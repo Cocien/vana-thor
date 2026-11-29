@@ -41,11 +41,10 @@ const OFFSET_TEXELS: f32 = 1.5;
 pub const CHAR_HALF: f32 = super::sunshadow::HALF_EXTENT;
 const CHAR_BACK: f32 = 150.0;
 const CHAR_DEPTH: f32 = 300.0;
-/// The characters' map's least normal offset and its taps' least spread from the centre, in world units: a body's
-/// mesh is a few sides to a limb, so at High's 0.8 cm texels a texel-sized offset shaded its own faces in facets
-/// (steps and streaks under a Galka's shoulder plate, a hard-edged patch about a Hume's mouth).
-const CHAR_MIN_OFFSET: f32 = 0.04;
-const CHAR_MIN_SPREAD: f32 = 0.015;
+/// The characters' map's least normal offset, in world units: a body's mesh is a few sides to a limb, so at High's
+/// 0.8 cm texels a texel-sized offset shaded its own faces in facets (steps and streaks under a Galka's shoulder plate,
+/// a hard-edged patch about a Hume's mouth); 4 cm hid a hat brim's shadow on the face.
+const CHAR_MIN_OFFSET: f32 = 0.02;
 /// The matrix buffer's slot (256 bytes each) for the characters' map: after the two cascades'.
 const CHAR_SLOT: u64 = 2;
 
@@ -251,8 +250,7 @@ impl Params {
                 let size = size.max(1) as f32;
                 let texel = 2.0 * CHAR_HALF / size;
                 let offset = (OFFSET_TEXELS * texel).max(CHAR_MIN_OFFSET);
-                let spread = (0.75 * texel).max(CHAR_MIN_SPREAD) / (2.0 * CHAR_HALF);
-                (m, [st, offset, 1.0 / size, spread])
+                (m, [st, offset, 1.0 / size, 0.75 / size])
             }
             None => (Mat4::IDENTITY, [0.0; 4]),
         };
@@ -561,9 +559,11 @@ mod tests {
         let on = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 2048, 0.6)));
         assert_eq!(on.cvp, m.to_cols_array_2d());
         assert_eq!((on.chars[0], on.chars[2]), (0.6, 1.0 / 2048.0));
-        // At least CHAR_MIN_OFFSET / CHAR_MIN_SPREAD however fine the map; Low's coarse texels go past them.
+        // At least CHAR_MIN_OFFSET however fine the map; Low's coarse texels go past it.
         assert_eq!(on.chars[1], CHAR_MIN_OFFSET);
-        assert!((on.chars[3] - CHAR_MIN_SPREAD / (2.0 * CHAR_HALF)).abs() < 1e-7);
+        assert!((on.chars[3] - 0.75 / 2048.0).abs() < 1e-7);
+        let high = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 4096, 0.6)));
+        assert_eq!(high.chars[1], CHAR_MIN_OFFSET);
         let low = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 1024, 0.6)));
         assert!((low.chars[1] - OFFSET_TEXELS * 2.0 * CHAR_HALF / 1024.0).abs() < 1e-6);
         assert!((low.chars[3] - 0.75 / 1024.0).abs() < 1e-7);

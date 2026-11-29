@@ -171,8 +171,8 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
 // 1 lit (or off), down to 1 - strength. Surfaces turning away from the sun are left alone (their direct term is gone
 // already, and a character's few-sided mesh would shade its own smooth-lit side in facets), and the map fades out
 // toward its edge, where the client hands its actors back to retail's shadows (sunshadow::covers). The normal offset
-// grows toward grazing light (twice the base at edge-on), and the four taps spread at least SPREAD (chars.w), so a
-// face or an arm under a shoulder plate takes a soft shadow rather than steps.
+// grows toward grazing light (half as much again at edge-on), and nine bilinear taps three quarters of a texel apart
+// (chars.w) soften the edge over about two texels without the stepped outlines wider-spread taps leave.
 fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (wsh.chars.x <= 0.0) {
         return 1.0;
@@ -182,17 +182,20 @@ fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (facing <= 0.0) {
         return 1.0;
     }
-    let l = wsh.cvp * vec4<f32>(p + n * wsh.chars.y * (2.0 - clamp(nl, 0.0, 1.0)), 1.0);
+    let l = wsh.cvp * vec4<f32>(p + n * wsh.chars.y * (1.5 - 0.5 * clamp(nl, 0.0, 1.0)), 1.0);
     let m = max(abs(l.x), abs(l.y));
     if (m >= 1.0 || l.z <= 0.0 || l.z >= 1.0) {
         return 1.0;
     }
     let uv = vec2<f32>(l.x * 0.5 + 0.5, 0.5 - l.y * 0.5);
     let t = wsh.chars.w;
-    let s = 0.25 * (textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(-t, -t), l.z)
-        + textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(t, -t), l.z)
-        + textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(-t, t), l.z)
-        + textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(t, t), l.z));
+    var s = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            s += textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(f32(x), f32(y)) * t, l.z);
+        }
+    }
+    s = s / 9.0;
     let fade = 1.0 - smoothstep(0.8, 0.98, m);
     return 1.0 - wsh.chars.x * (1.0 - s) * fade * facing;
 }
