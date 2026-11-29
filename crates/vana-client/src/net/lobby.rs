@@ -71,8 +71,23 @@ pub fn fetched_builds_path() -> std::path::PathBuf {
     crate::config::data_dir().join("known-builds.txt")
 }
 
-/// Fetches KNOWN_BUILDS_URL and keeps it when it parses (a bad or partial answer leaves the last copy). Runs with the
-/// PlayOnline update checks (updater::start_viewer), so a sign-in after them sees the builds merged since the release.
+/// The fetched copy's text (none in tests, which see only the built-in list).
+fn fetched_text() -> Option<String> {
+    if cfg!(test) { None } else { std::fs::read_to_string(fetched_builds_path()).ok() }
+}
+
+/// A fetched file that can replace the copy: it parses and holds every built-in build. The file on develop only grows
+/// past any release's, so one missing a built-in entry is a cut or wrong answer, not a newer list.
+fn fetched_ok(text: &str) -> Result<usize> {
+    let list = parse_known_builds(text)?;
+    if let Some(b) = known_builds().iter().find(|b| !list.contains(b)) {
+        bail!("the fetched list lacks the built-in {:08X} {}; kept the last copy", b.0, b.1);
+    }
+    Ok(list.len())
+}
+
+/// Fetches KNOWN_BUILDS_URL and keeps it when `fetched_ok` (otherwise the last copy stays). Runs with the PlayOnline
+/// update checks (updater::start_viewer), and again before a sign-in refuses a build the copy doesn't have.
 pub fn refresh_known_builds() {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .user_agent(concat!("vana-client/", env!("CARGO_PKG_VERSION")))
@@ -85,12 +100,14 @@ pub fn refresh_known_builds() {
         .map_err(anyhow::Error::from)
         .and_then(|mut r| Ok(r.body_mut().with_config().limit(64 * 1024).read_to_string()?));
     let kept = text.and_then(|t| {
-        let n = parse_known_builds(&t)?.len();
+        let n = fetched_ok(&t)?;
         let path = fetched_builds_path();
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("txt.tmp");
+        // A staging file of this call's own: two clients (or the start-up and sign-in fetches) never share one.
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
         std::fs::write(&tmp, &t)?;
         std::fs::rename(&tmp, &path)?;
         Ok(n)
@@ -150,7 +167,7 @@ pub struct GameBuild {
 /// unknown one whose version no patch file confirms (`patched`: what they record for these bytes), rather than pair it
 /// with a version from somewhere else.
 pub fn playonline_build(dll: &[u8], patched: Option<&str>) -> Result<GameBuild> {
-    let fetched = std::fs::read_to_string(fetched_builds_path()).ok();
+    let fetched = fetched_text();
     let known = all_known(fetched.as_deref());
     let refs: Vec<(u32, &str)> = known.iter().map(|b| (b.0, b.1.as_str())).collect();
     build_among(&refs, dll, patched)
@@ -158,8 +175,7 @@ pub fn playonline_build(dll: &[u8], patched: Option<&str>) -> Result<GameBuild> 
 
 /// Why a PlayOnline sign-in stops for a game build this client does not know.
 pub fn unknown_build_message(build: &GameBuild) -> String {
-    let fetched = std::fs::read_to_string(fetched_builds_path()).ok();
-    let known = all_known(fetched.as_deref());
+    let known = all_known(fetched_text().as_deref());
     let newest =
         known.iter().map(|b| b.1.as_str()).max_by_key(|v| crate::patch::version_key(v)).unwrap_or("none").to_string();
     format!(
@@ -169,6 +185,22 @@ pub fn unknown_build_message(build: &GameBuild) -> String {
          vana-client later, or update it, then sign in again.",
         build.checksum, build.version
     )
+}
+
+/// The installed build for a PlayOnline sign-in, off the UI thread: one the lists don't have is looked up on develop
+/// first (a build merged since the last fetch, or a first PlayOnline sign-in with no copy yet), then refused.
+pub fn known_playonline_build(dll: &[u8], patched: Option<&str>) -> Result<GameBuild> {
+    let build = playonline_build(dll, patched)?;
+    if build.known {
+        return Ok(build);
+    }
+    refresh_known_builds();
+    let build = playonline_build(dll, patched)?;
+    if !build.known {
+        log::warn!("PlayOnline: FFXiMain.dll {:08X} ({}) is not a known build; refused", build.checksum, build.version);
+        bail!("{}", unknown_build_message(&build));
+    }
+    Ok(build)
 }
 
 fn build_among(known: &[(u32, &str)], dll: &[u8], patched: Option<&str>) -> Result<GameBuild> {
@@ -2037,6 +2069,10 @@ mod create_tests {
         let all = all_known(Some("74F0058F 30261215_0\n0000000B 30261215_0"));
         assert!(all.contains(&(0x74F0_058F, "30261102_0".into())) && all.contains(&(11, "30261215_0".into())));
         assert_eq!(all_known(Some("junk")).len(), known_builds().len());
+        // A fetched file replaces the copy only when it holds every built-in build.
+        assert_eq!(fetched_ok(KNOWN_BUILDS).unwrap(), known_builds().len());
+        assert!(fetched_ok(&format!("{KNOWN_BUILDS}\n0000000B 30261215_0")).is_ok());
+        assert!(fetched_ok("# nothing").is_err() && fetched_ok("74F0058F 30261102_0").is_err());
         let m = unknown_build_message(&b);
         let newest = known_builds().iter().map(|b| b.1).max_by_key(|v| crate::patch::version_key(v)).unwrap();
         assert!(

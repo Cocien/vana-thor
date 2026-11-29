@@ -10792,8 +10792,9 @@ impl App {
         }
         // PlayOnline's game files are game_dir's.
         self.cfg.login_game_dir = None;
-        // The game's own build before anything goes to PlayOnline: one this client does not know is refused, as its
-        // packet layouts have not been checked against this client's.
+        // The game's own build before anything goes to PlayOnline: one this client does not know is refused (in the
+        // sign-in's thread, after a look at develop's list), as its packet layouts have not been checked against this
+        // client's.
         let (root, path) = (self.cfg.ffxi_dir(), crate::dat::ffximain(&self.cfg.ffxi_dir()));
         let dll = std::fs::read(&path).unwrap_or_default();
         let patched = crate::patch::ffximain_version(&root, &path, &dll);
@@ -10804,15 +10805,6 @@ impl App {
                 return;
             }
         };
-        if !build.known {
-            log::warn!(
-                "PlayOnline: FFXiMain.dll {:08X} ({}) is not a known build; refused",
-                build.checksum,
-                build.version
-            );
-            self.login_error = Some(crate::net::lobby::unknown_build_message(&build));
-            return;
-        }
         let cfg = self.cfg.clone();
         if self.drive.login.is_none() {
             let _ = self.cfg.save();
@@ -10825,6 +10817,12 @@ impl App {
         let watch = replies.clone();
         self.spawn(move || {
             let result = (|| {
+                // A build the lists don't have: develop's list first, then refused (the error's OK window).
+                let build = if build.known {
+                    build
+                } else {
+                    crate::net::lobby::known_playonline_build(&dll, patched.as_deref())?
+                };
                 // The Viewer's start-up check comes before its sign-in: no sign-in while it is out of date.
                 crate::net::pol::viewer_check(&crate::config::viewer_dir())?;
                 let creds = crate::net::pol::Credentials {
