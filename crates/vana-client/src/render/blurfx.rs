@@ -5,7 +5,8 @@
 //!
 //! - FUN_10038a80 draws the offscreen target into a 256 x 256 texture (DAT_1047cb08, made once by FUN_10038930), one
 //!   quad, LINEAR, colour the texel, alpha MODULATE2X(0x80, the texel's), z off, blending off and the alpha test on
-//!   (GREATER 0x60). That texture is never cleared, so where the actor is not now its old texels stay: the trail.
+//!   (GREATER 0x60), as traced; that would never clear it. Retail footage shows no trail, so ours clears it and copies
+//!   without the test *(inf)*.
 //!   One texture for every such actor, each drawing all of it.
 //! - FUN_10038e10 draws that texture over the viewport n times (n = the chunk's byte 1), quad i shifted by
 //!   (sin a, cos a) x r / 16 pixels, a = (360 i / n + phase) degrees: copies 0..n - 2 colour MODULATE2X(TEX, the
@@ -114,11 +115,7 @@ fn from_gamma(c: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_copy(in: V) -> @location(0) vec4<f32> {
     let t = textureSampleLevel(src, samp, floor(in.clip.xy) / 256.0, 0.0);
-    let a = min(t.a * 256.0 / 255.0, 1.0);
-    if (a <= 96.0 / 255.0) {
-        discard;
-    }
-    return vec4<f32>(t.rgb, a);
+    return vec4<f32>(t.rgb, min(t.a * 256.0 / 255.0, 1.0));
 }
 
 // FUN_10038e10, copies 0..n - 2: the 256 x 256 texture over the viewport shifted by offs[i]; colour 2 x TEX x the
@@ -131,7 +128,9 @@ fn fs_halo(in: V) -> @location(0) vec4<f32> {
     }
     let t = textureSampleLevel(src, samp, uv, 0.0);
     let d = b.cols[in.i];
-    let a = clamp(4.0 * d.a * t.a, 0.0, 1.0);
+    // Retail's offscreen alpha is 0x80 where the model is (TFACTOR, fs_actor_solid's note), ours 1: MODULATE4X on
+    // half of ours.
+    let a = clamp(2.0 * d.a * t.a, 0.0, 1.0);
     if (a <= 0.0) {
         discard;
     }
@@ -312,7 +311,10 @@ impl BlurFx {
                     view: &self.view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,

@@ -1320,8 +1320,7 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
         ranged: -1,
         init_hidden: Default::default(),
         grips: [None; 2],
-        // vtable +0x1ec searches the model's files, then the part files: the first kind 0x5e chunk.
-        blur: base.blur,
+        blur: None,
     };
     ch.merge_size_info(base.info);
     let (mut body_info, mut sub_info, mut main_info) = (None, None, None);
@@ -1338,6 +1337,7 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
             f.parts.len(),
             f.textures.len()
         ));
+        // vtable +0x1ec (FUN_100ce9b0) searches the meshes' files, then the model's: the first kind 0x5e chunk.
         if ch.blur.is_none() {
             ch.blur = f.blur;
         }
@@ -1409,6 +1409,9 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
             }
             Err(e) => ch.log.push(format!("{what} {id}: {e}")),
         }
+    }
+    if ch.blur.is_none() {
+        ch.blur = base.blur;
     }
     Ok(ch)
 }
