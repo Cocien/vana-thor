@@ -762,7 +762,7 @@ mod tests {
             let lamp: [f32; 8] = [0.0, -100.0, 0.0, 1000.0, 0.4, 0.4, 0.4, 10_000.0];
             crate::render::Put::put(&gpu.queue, &lights, 0, bytemuck::cast_slice(&lamp));
             let run_with = |map_depth: f32, feet_y: f32, shaded: f32, tone: &Tone, strength: f32| {
-                let params = crate::render::worldshadow::Params::new(&[(wl, 16.0)], shaded, sun);
+                let params = crate::render::worldshadow::Params::new(&[(wl, 16.0)], shaded, sun, None);
                 crate::render::Put::put(&gpu.queue, &ws.uniform, 0, bytemuck::bytes_of(&params));
                 let mut enc = gpu.device.create_command_encoder(&Default::default());
                 {

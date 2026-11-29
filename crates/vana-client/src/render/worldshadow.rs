@@ -1,11 +1,14 @@
-//! World sun shadows (ours, not retail; Settings > Scene > World Shadows, config `world_shadows`): the zone's scenery
-//! drawn into a depth map from the zone's sun, around the camera's target, and read back by the scenery and actor
-//! shaders (zone.wgsl `world_lit`), which darken only the sun's direct term: FFXI paints its shade into the vertex
-//! colours, which the ambient term keeps, so nothing is darkened twice.
+//! Dynamic shadows outdoors (ours, not retail; Enhanced Graphics > Shadows, config `shadows`: 1 Low, 2 Medium,
+//! 3 High): the zone's scenery drawn into cached depth maps from the zone's sun, around the camera's target, and the
+//! characters into one more map drawn every frame from the same direction. The scenery and actor shaders (zone.wgsl
+//! `sun_lit`) take the darker of the two, and darken only the sun's direct term: FFXI paints its shade into the vertex
+//! colours, which the ambient term keeps, so nothing is darkened twice. So a character shades itself (a hat's brim
+//! over its face), other characters and the ground, and the scenery shades the characters.
 //!
-//! The maps are cached: the scenery barely moves, so a cascade is drawn again only when the camera's target has moved
-//! a part of its side away, the sun has turned by a small step, or what is shown changed (a sub-area, a hidden link);
-//! a voyage's moving world is drawn each frame. Low is one map; High a sharp near cascade inside a wide one. Off, at
+//! The scenery's maps are cached: the scenery barely moves, so a cascade is drawn again only when the camera's target
+//! has moved a part of its side away, the sun has turned by a small step, or what is shown changed (a sub-area, a
+//! hidden link); a voyage's moving world is drawn each frame. Low is one cascade; Medium and High a sharp near cascade
+//! inside a wide one. The characters' map covers CHAR_HALF around the target, at a size by level (char_size). At
 //! night's change-over and indoors (a fixed light) the shaders' strength is 0 and every term is retail's.
 
 use super::Gpu;
@@ -32,8 +35,25 @@ const EYE_STEP: f32 = 4.0;
 pub const STRENGTH: f32 = 0.85;
 /// Each normal offset against acne, in map texels.
 const OFFSET_TEXELS: f32 = 1.5;
+/// The characters' map: half its side in world units (32 x 32 around the camera's target, as the Real character
+/// shadows' map, sunshadow::HALF_EXTENT, whose `covers` the client asks), and how far the light's eye sits back from
+/// the target and the depth range it covers.
+pub const CHAR_HALF: f32 = super::sunshadow::HALF_EXTENT;
+const CHAR_BACK: f32 = 150.0;
+const CHAR_DEPTH: f32 = 300.0;
+/// The matrix buffer's slot (256 bytes each) for the characters' map: after the two cascades'.
+const CHAR_SLOT: u64 = 2;
 
-/// The cascades' half sides in world units at a level (config `world_shadows`: 0 off, 1 Low, 2 High).
+/// The characters' map size in texels at a level: 1024 Low (3.1 cm a texel), 2048 Medium, 4096 High (0.8 cm).
+pub fn char_size(level: u32) -> u32 {
+    match level {
+        0 | 1 => 1024,
+        2 => 2048,
+        _ => 4096,
+    }
+}
+
+/// The cascades' half sides in world units at a level (config `shadows`: 0 Retail, 1 Low, 2 Medium, 3 High).
 pub fn halves(level: u32) -> &'static [f32] {
     match level {
         0 => &[],
@@ -70,12 +90,22 @@ fn light_view(d: Vec3) -> Mat4 {
 /// whole texels of a `half`-side map, and that centre in light space (x, y). Snapping keeps the edges from shimmering
 /// when the map is drawn again elsewhere.
 pub fn matrix(d: Vec3, target: Vec3, half: f32) -> (Mat4, Vec2) {
+    ortho(d, target, half, SIZE, BACK, DEPTH)
+}
+
+/// The characters' map's view-projection for light direction `d` (direction()'s, the cascades'), around `target`,
+/// snapped to whole texels of a `size` map.
+pub fn char_matrix(d: Vec3, target: Vec3, size: u32) -> Mat4 {
+    ortho(d, target, CHAR_HALF, size, CHAR_BACK, CHAR_DEPTH).0
+}
+
+fn ortho(d: Vec3, target: Vec3, half: f32, size: u32, back: f32, depth: f32) -> (Mat4, Vec2) {
     let view = light_view(d);
-    let texel = 2.0 * half / SIZE as f32;
+    let texel = 2.0 * half / size.max(1) as f32;
     let t = view.transform_point3(target);
     let c = Vec2::new((t.x / texel).round() * texel, (t.y / texel).round() * texel);
     let (l, r, b, tp) = (c.x - half, c.x + half, c.y - half, c.y + half);
-    let (zn, zf) = (-(t.z + BACK), -(t.z + BACK) + DEPTH);
+    let (zn, zf) = (-(t.z + back), -(t.z + back) + depth);
     let proj = Mat4::from_cols(
         Vec4::new(2.0 / (r - l), 0.0, 0.0, 0.0),
         Vec4::new(0.0, 2.0 / (tp - b), 0.0, 0.0),
@@ -139,6 +169,8 @@ struct WorldShadowU {
     vp1: mat4x4<f32>,
     info: vec4<f32>,
     misc: vec4<f32>,
+    cvp: mat4x4<f32>,
+    chars: vec4<f32>,
 };
 
 fn world_pcf0(lp: vec3<f32>) -> f32 {
@@ -197,26 +229,38 @@ pub struct Params {
     vp1: [[f32; 4]; 4],
     info: [f32; 4],
     misc: [f32; 4],
+    cvp: [[f32; 4]; 4],
+    chars: [f32; 4],
 }
 
 impl Params {
-    /// The cascades' matrices and half sides at `strength` (0 = off), cast by a light travelling along `dir`.
-    pub fn new(cascades: &[(Mat4, f32)], strength: f32, dir: Vec3) -> Self {
+    /// The cascades' matrices and half sides at `strength` (0 = off), cast by a light travelling along `dir`, and the
+    /// characters' map (its matrix, size and strength; None = off).
+    pub fn new(cascades: &[(Mat4, f32)], strength: f32, dir: Vec3, chars: Option<(Mat4, u32, f32)>) -> Self {
         let dir = dir.normalize_or_zero();
         let vp = |k: usize| cascades.get(k).map_or(Mat4::IDENTITY, |c| c.0).to_cols_array_2d();
         let off = |k: usize| cascades.get(k).map_or(0.0, |c| OFFSET_TEXELS * 2.0 * c.1 / SIZE as f32);
         let on = !cascades.is_empty() && strength > 0.0;
+        let (cvp, chars) = match chars.filter(|c| c.2 > 0.0) {
+            Some((m, size, st)) => {
+                let size = size.max(1) as f32;
+                (m, [st, OFFSET_TEXELS * 2.0 * CHAR_HALF / size, 1.0 / size, 0.0])
+            }
+            None => (Mat4::IDENTITY, [0.0; 4]),
+        };
         Self {
             vp0: vp(0),
             vp1: vp(1),
             info: [if on { strength } else { 0.0 }, cascades.len() as f32, off(0), off(1)],
             misc: [1.0 / SIZE as f32, dir.x, dir.y, dir.z],
+            cvp: cvp.to_cols_array_2d(),
+            chars,
         }
     }
 }
 
-/// The globals' world shadow bindings (zone.wgsl bindings 6..9) as they stand when the shadows are off: a zero
-/// uniform and a 1 x 1 map for both cascades. The scenery's own depth pass binds these too (its map can't be bound
+/// The globals' world shadow bindings (zone.wgsl bindings 6..9 and 11) as they stand when the shadows are off: a zero
+/// uniform and a 1 x 1 map for both cascades and the characters. The scenery's own depth pass binds these too (its map can't be bound
 /// while drawn into).
 pub struct Off {
     pub uniform: wgpu::Buffer,
@@ -239,8 +283,8 @@ impl Off {
     }
 }
 
-/// The globals layout's world shadow entries (bindings 6..9).
-pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
+/// The globals layout's world shadow entries (bindings 6..9, and 11 the characters' map).
+pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
     let depth = |binding| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -270,6 +314,7 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 4] {
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
             count: None,
         },
+        depth(11),
     ]
 }
 
@@ -301,11 +346,15 @@ fn compare_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     })
 }
 
-/// The world shadows at a level: the cascades' maps, the shaders' uniform, the depth pass's matrices (group 3 of the
-/// silhouette layout, 256 bytes a cascade) and the cache (behind a lock: the renderer draws through `&self`).
+/// The Dynamic shadows at a level: the cascades' maps, the characters' map, the shaders' uniform, the depth passes'
+/// matrices (group 3 of the silhouette layout, 256 bytes a map: the cascades', then the characters' at CHAR_SLOT) and
+/// the cache (behind a lock: the renderer draws through `&self`).
 pub struct WorldShadow {
     pub level: u32,
     pub maps: Vec<wgpu::TextureView>,
+    /// The characters' map, drawn every frame (char_size(level) a side).
+    pub chars: wgpu::TextureView,
+    pub char_size: u32,
     pub uniform: wgpu::Buffer,
     pub matrix: wgpu::Buffer,
     pub matrix_group: wgpu::BindGroup,
@@ -322,6 +371,8 @@ struct State {
     /// The last frame's strength and how many cascades it drew (the diagnostics and the benchmark).
     strength: f32,
     redrawn: usize,
+    /// This frame's characters' map (matrix, strength), set before `set` writes the uniform.
+    chars: Option<(Mat4, f32)>,
 }
 
 impl WorldShadow {
@@ -330,6 +381,8 @@ impl WorldShadow {
         let n = halves(level).len();
         let maps =
             (0..n).map(|k| map(device, SIZE, if k == 0 { "world shadow near" } else { "world shadow far" })).collect();
+        let char_size = char_size(level).min(gpu.max_texture_2d);
+        let chars = map(device, char_size, "character shadow");
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world shadow"),
             size: std::mem::size_of::<Params>() as u64,
@@ -339,7 +392,7 @@ impl WorldShadow {
         uniform.unmap();
         let matrix = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world shadow matrices"),
-            size: 256 * n.max(1) as u64,
+            size: 256 * (CHAR_SLOT + 1),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -356,7 +409,7 @@ impl WorldShadow {
             }],
         });
         let state = State { drawn: vec![None; n], ..Default::default() };
-        Self { level, maps, uniform, matrix, matrix_group, state: std::sync::Mutex::new(state) }
+        Self { level, maps, chars, char_size, uniform, matrix, matrix_group, state: std::sync::Mutex::new(state) }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -402,7 +455,27 @@ impl WorldShadow {
         self.state().drawn.iter().all(Option::is_some)
     }
 
-    /// Writes the shaders' uniform for this frame at `strength` (0 = off), the light travelling along `dir`.
+    /// The characters' map for this frame: its matrix written for the depth pass (at `char_offset`), and with its
+    /// strength, for `set`'s uniform; None leaves it off.
+    pub fn set_chars(&self, gpu: &Gpu, chars: Option<(Mat4, f32)>) {
+        if let Some((m, _)) = chars {
+            super::Put::put(
+                &gpu.queue,
+                &self.matrix,
+                Self::char_offset() as u64,
+                bytemuck::cast_slice(&m.to_cols_array()),
+            );
+        }
+        self.state().chars = chars;
+    }
+
+    /// The characters' map's dynamic offset into the matrices' group.
+    pub fn char_offset() -> u32 {
+        (256 * CHAR_SLOT) as u32
+    }
+
+    /// Writes the shaders' uniform for this frame at `strength` (0 = off), the light travelling along `dir`, with the
+    /// characters' map `set_chars` left.
     pub fn set(&self, gpu: &Gpu, strength: f32, dir: Vec3) {
         let mut s = self.state();
         let cascades: Vec<(Mat4, f32)> =
@@ -412,7 +485,13 @@ impl WorldShadow {
             s.redrawn = 0;
         }
         s.strength = strength;
-        super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&Params::new(&cascades, strength, dir)));
+        let chars = s.chars.map(|(m, st)| (m, self.char_size, st));
+        super::Put::put(
+            &gpu.queue,
+            &self.uniform,
+            0,
+            bytemuck::bytes_of(&Params::new(&cascades, strength, dir, chars)),
+        );
     }
 
     /// This frame's strength and the cascades it drew.
@@ -450,6 +529,33 @@ mod tests {
         // 40 units across the light lands at the map's edge.
         let side = light_view(d).inverse().transform_vector3(Vec3::X);
         assert!((vp.project_point3(target + side * 40.0).x - 1.0).abs() < 0.01);
+    }
+
+    /// The characters' map: the level's size, centred on the target and CHAR_HALF to its edge across the light, the
+    /// same light view as the cascades' (so both fall the same way), and its uniform part on only with a strength.
+    #[test]
+    fn char_map_frames_the_target() {
+        assert_eq!([0, 1, 2, 3, 9].map(char_size), [1024, 1024, 2048, 4096, 4096]);
+        let d = direction(Vec3::new(0.4, 1.0, -0.2)).unwrap();
+        let target = Vec3::new(-120.0, 8.0, 300.0);
+        let m = char_matrix(d, target, 2048);
+        let c = m.project_point3(target);
+        assert!(c.x.abs() < 0.01 && c.y.abs() < 0.01 && c.z > 0.0 && c.z < 1.0, "{c}");
+        // A caster a body's height above the target, toward the light, is nearer the light.
+        assert!(m.project_point3(target - d * 2.0).z < c.z);
+        let side = light_view(d).inverse().transform_vector3(Vec3::X);
+        assert!((m.project_point3(target + side * CHAR_HALF).x - 1.0).abs() < 0.01);
+        // The cascades' light view: a point off the target lands on the same side in both.
+        let (w, _) = matrix(d, target, 40.0);
+        let p = target + side * 4.0 + Vec3::Z * 3.0;
+        let (a, b) = (m.project_point3(p), w.project_point3(p));
+        assert!(a.x.signum() == b.x.signum() && a.y.signum() == b.y.signum(), "{a} {b}");
+        let on = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 2048, 0.6)));
+        assert_eq!(on.cvp, m.to_cols_array_2d());
+        assert_eq!((on.chars[0], on.chars[2]), (0.6, 1.0 / 2048.0));
+        assert!((on.chars[1] - OFFSET_TEXELS * 2.0 * CHAR_HALF / 2048.0).abs() < 1e-6);
+        // Off: zeros, which zone.wgsl chars_lit reads as lit.
+        assert_eq!(Params::new(&[(w, 40.0)], 0.85, d, None).chars, [0.0; 4]);
     }
 
     #[test]
@@ -526,9 +632,12 @@ mod tests {
         assert_eq!(strength(Vec3::ONE, 0.0), 0.0);
         assert_eq!(strength(Vec3::ZERO, 1.0), 0.0);
         assert!((strength(Vec3::ONE, 1.0) - STRENGTH).abs() < 1e-6);
-        let p = Params::new(&[], 1.0, Vec3::Y);
+        let p = Params::new(&[], 1.0, Vec3::Y, None);
         assert_eq!(p.info[0], 0.0);
-        let p = Params::new(&[(Mat4::IDENTITY, 40.0)], 0.5, Vec3::new(0.0, 2.0, 0.0));
+        assert_eq!(p.chars, [0.0; 4]);
+        let p =
+            Params::new(&[(Mat4::IDENTITY, 40.0)], 0.5, Vec3::new(0.0, 2.0, 0.0), Some((Mat4::IDENTITY, 2048, 0.0)));
+        assert_eq!(p.chars, [0.0; 4]);
         assert_eq!(p.misc[1..], [0.0, 1.0, 0.0]);
         assert_eq!((p.info[0], p.info[1]), (0.5, 1.0));
         assert!((p.info[2] - 1.5 * 80.0 / SIZE as f32).abs() < 1e-6);
