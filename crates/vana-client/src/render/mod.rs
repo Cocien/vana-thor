@@ -2,6 +2,7 @@
 
 pub mod anim;
 pub mod bloom;
+pub mod blurfx;
 pub mod character;
 pub mod cloth;
 pub mod cull;
@@ -727,6 +728,8 @@ pub struct ZoneRenderer {
     faded_buf: wgpu::Buffer,
     faded_group: wgpu::BindGroup,
     faded_rt: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
+    /// The blur effect's copy texture and passes (between a blur actor's offscreen pass and its composite).
+    blurfx: blurfx::BlurFx,
     color_format: wgpu::TextureFormat,
     /// Shine images by (effect file, IMG node).
     shine_tex: HashMap<(u32, usize), wgpu::BindGroup>,
@@ -1202,6 +1205,10 @@ pub struct ActorGpu {
     pub area: u32,
     /// Model +0xa8 != 0 (event op 0x59 7 / 8, scheduler op 0xc1): lit by the scenery's lights, not the actors'.
     pub bg_lit: bool,
+    /// The blur effect this frame (the model's kind 0x5e chunk while config 0xc8 is on): drawn through the offscreen
+    /// target whatever its alpha, with its halo (render/blurfx.rs), and lit by the fixed ambient 0x707070
+    /// (FUN_100cb4e0; the floor's point lights are the caller's to drop).
+    pub blur: Option<blurfx::BlurDraw>,
     /// Cloth particles written from the CPU (only cloth-shot does: the game's step on the GPU, render/cloth.rs), two
     /// vec4s each in model space: position (w 1 = set) and normal (w 1 = set), in SkinMesh's order; missing ones
     /// draw skinned.
@@ -3310,6 +3317,7 @@ impl ZoneRenderer {
             faded_buf,
             faded_group,
             faded_rt: None,
+            blurfx: blurfx::BlurFx::new(device, p.color_format, SHINE_SLOTS),
             color_format: p.color_format,
             shine_tex: HashMap::new(),
             pose_layout: p.pose_layout,
@@ -4243,6 +4251,7 @@ impl ZoneRenderer {
                 lights: [0; 4],
                 area: 0,
                 bg_lit: false,
+                blur: None,
                 cloth: Vec::new(),
                 cloth_state: Default::default(),
                 mips: 0,
@@ -4294,7 +4303,8 @@ impl ZoneRenderer {
         let area = match self.area_keys.iter().position(|&k| k == actor.area) {
             Some(s) if actor.area != 0 => (s + 1) as f32,
             _ => 0.0,
-        } + if actor.bg_lit { 65536.0 } else { 0.0 };
+        } + if actor.bg_lit { 65536.0 } else { 0.0 }
+            + if actor.blur.is_some() { 131072.0 } else { 0.0 };
         actor.origin = model.w_axis.truncate();
         let Some(skin) = actor.skin.as_mut() else { return };
         while !self.poses.len().is_multiple_of(16) {
@@ -4557,6 +4567,7 @@ impl ZoneRenderer {
             lights: [0; 4],
             area: 0,
             bg_lit: false,
+            blur: None,
             cloth: Vec::new(),
             cloth_state: Default::default(),
             mips,
@@ -5039,7 +5050,7 @@ impl ZoneRenderer {
                 .filter(|(_, a)| {
                     a.mips <= done
                         && a.refract.is_none()
-                        && a.alpha < 1.0
+                        && (a.alpha < 1.0 || a.blur.is_some())
                         && a.skin.as_ref().is_some_and(|s| s.frame == self.pose_frame)
                 })
                 .map(|(i, _)| i)
@@ -5314,6 +5325,11 @@ impl ZoneRenderer {
                     }
                     *shine_slot += 1;
                 }
+            }
+            // FUN_1002b6e0 between the two: the blur effect's copy and halo (FUN_10038a80, FUN_10038e10).
+            if let Some(b) = &a.blur {
+                let wh = [size.width, size.height];
+                self.blurfx.draw(gpu, encoder, color, rt, [sx, sy, sw, sh], wh, b, k, self.encode_gamma);
             }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("faded actor composite"),

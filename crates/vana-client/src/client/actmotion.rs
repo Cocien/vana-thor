@@ -1429,6 +1429,7 @@ mod tests {
             mount: None,
             init_hidden: Default::default(),
             grips: [None; 2],
+            blur: None,
             log: Vec::new(),
             packed: None,
             skin: None,

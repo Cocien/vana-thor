@@ -503,8 +503,8 @@ fn scenery(v: VertexIn) -> VertexOut {
     return out;
 }
 
-// Skinned actors (ZoneRenderer::pose_actor): model matrix, (alpha, flash ambient, flash fog, lamp lights), (area slot,
-// model colour r, g, b), then (quat, translation) per bone.
+// Skinned actors (ZoneRenderer::pose_actor): model matrix, (alpha, flash ambient, flash fog, lamp lights), (area slot
+// + 0x10000 scenery-lit + 0x20000 blur effect, model colour r, g, b), then (quat, translation) per bone.
 @group(2) @binding(0) var<storage, read> pose: array<vec4<f32>>;
 
 struct SkinIn {
@@ -1136,7 +1136,9 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     }
     // D3DRS_AMBIENT (ambient_rs); the target flash mixes those bytes toward 220 and scales the fog colour
     // (FUN_100c94a0).
-    let amb = floor(mix(ambient_rs(ambient), vec3<f32>(220.0), in.flash.x)) / 255.0;
+    // The blur effect (area bit 0x20000, FUN_100cb4e0): D3DRS_AMBIENT 0x707070 in place of the env's.
+    let rs = select(ambient_rs(ambient), vec3<f32>(112.0), (in.area & 0x20000u) != 0u);
+    let amb = floor(mix(rs, vec3<f32>(220.0), in.flash.x)) / 255.0;
     // The material's light factor f (red, 0x80 = 1.0): body meshes scale the ambient bytes (clamped) and the lights by it
     // (FUN_1002cdf0), cloth ones the lights and add emissive max(f - 1.5, 0) (FUN_100216a0).
     let mf = in.color.r * 255.0 / 128.0;

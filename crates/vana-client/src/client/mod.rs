@@ -6759,6 +6759,9 @@ struct Actor {
     rate_scale: f32,
     /// The load fade (+0x59c): 0 for a new actor, up 1/32 a tick once its model (and a rider's animal) is in.
     appear: f32,
+    /// The blur effect's phase in degrees (blur object +8, skeleton +0x9c; render/blurfx.rs): FUN_10038e10 adds the
+    /// frame ticks each time it draws the actor.
+    blur_phase: f32,
     /// The face motion a spoken line plays (entity +0x168, FUN_100846b0: 'mou4', event op 0xae 3 'kut4').
     mouth_name: &'static str,
     /// The ground tilt state (client/tilt.rs) and this frame's tilted rotation (None: the plain Euler one).
@@ -6926,6 +6929,7 @@ impl Actor {
             cloth: None,
             axes: None,
             appear: 0.0,
+            blur_phase: 0.0,
             mouth_name: "mou4",
             ground_tilt: Default::default(),
             feet: None,
@@ -6993,17 +6997,24 @@ fn near_fade_tail(f: f32, led: bool, fishing: Option<f32>, half: bool) -> f32 {
     if half { 0.5 } else { f.min(1.0) }
 }
 
-/// FUN_100cd040 with R 0.5 / r 0.2 (the 0x5e-chunk radii of a few large models are not kept): the eye's horizontal
-/// distance h from point `p`; 0 within 0.2, linear to 1 at 0.5; no fade with the eye more than 0.5 above the point.
-fn near_camera_fade(p: Vec3, eye: Vec3) -> f32 {
+/// FUN_100cd040's radii (R, r): (0.5, 0.2), or (size, size - 0.4) for a model with a kind 0x5e chunk (+0x85c, the
+/// blur effect's; config 0xc8 does not matter here) whose size, FUN_100aaef0 x 1.2, is above 0.5.
+fn near_fade_radii(a: &Actor, blur: bool) -> (f32, f32) {
+    let size = bump::radius(a) * 1.2;
+    if size > 0.5 && blur { (size, size - 0.4) } else { (0.5, 0.2) }
+}
+
+/// FUN_100cd040: the eye's horizontal distance h from point `p`; 0 within r, linear to 1 at R (`radii`); no fade with
+/// the eye more than 0.5 above the point.
+fn near_camera_fade(p: Vec3, eye: Vec3, (big, small): (f32, f32)) -> f32 {
     let dy = if p.y < eye.y { 0.0 } else { p.y - eye.y };
     let h = Vec3::new(p.x - eye.x, 0.0, p.z - eye.z).length();
-    if h >= 0.5 || dy > 0.5 {
+    if h >= big || dy > 0.5 {
         1.0
-    } else if h < 0.2 {
+    } else if h < small {
         0.0
     } else {
-        (h - 0.2) / 0.3
+        (h - small) / (big - small)
     }
 }
 
@@ -21776,12 +21787,13 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
                 model.transform_point3(bones.get(b12 as usize).map_or(Vec3::ZERO, |x| x.at(off12)))
             };
             let rest = at(&a.rest);
-            if Vec3::new(rest.x - eye.x, 0.0, rest.z - eye.z).length() > 0.5 + 2.0 * a.scale {
+            let radii = near_fade_radii(a, ch.blur.is_some());
+            if Vec3::new(rest.x - eye.x, 0.0, rest.z - eye.z).length() > (0.5 + 2.0 * a.scale).max(radii.0) {
                 1.0
             } else if a.bones.is_empty() {
-                near_camera_fade(at(&pose_now()), eye)
+                near_camera_fade(at(&pose_now()), eye, radii)
             } else {
-                near_camera_fade(at(&a.bones), eye)
+                near_camera_fade(at(&a.bones), eye, radii)
             }
         };
         let cam_fade = if w.entities.get(id).is_some_and(|e| e.no_near_fade) {
@@ -21898,6 +21910,24 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         lamps::offer(&w.lamps.list, pos, &mut g.lights);
         g.area = actor_area(w.entities.get(id), w.ground.as_ref().and_then(|gr| gr.area(pos))).unwrap_or(0);
         g.bg_lit = a.bg_lit;
+        // The blur effect: FUN_10039410 hands out the model's kind 0x5e chunk only while config 0xc8 is on. FUN_100cb4e0
+        // then lights the actor by the fixed ambient 0x707070 (render), without the floor's point lights unless the
+        // chunk's byte 0 has bit 1; FUN_10038e10 draws the halo at the phase, then adds the frame ticks (whole, at least
+        // 1: retail's 1 or 2 a frame; ours stay fractional above 60 fps, so the halo turns at retail's 60 degrees a
+        // second).
+        g.blur = match ch.blur.as_ref().filter(|_| w.game.get(0xc8) != 0) {
+            Some(b) => {
+                if b.flags & 2 == 0 {
+                    g.lights = [0; 4];
+                }
+                let phase = a.blur_phase as i32;
+                if drawn && visible.contains(id) {
+                    a.blur_phase += dt * 60.0;
+                }
+                Some(crate::render::blurfx::BlurDraw { copies: b.copies.clone(), phase })
+            }
+            None => None,
+        };
         // The cloth (stepped on the GPU from the pose, render/cloth.rs; client/cloth.rs the reference): a step
         // on each tick of the 30 Hz clock, on screen simulated (FUN_10023290), off screen carried along
         // (FUN_100231f0). A frame Misc. 2's animation frame rate skips never reaches FUN_10023290, so the
@@ -23891,13 +23921,18 @@ mod tests {
     #[test]
     fn near_camera_fade_cylinder() {
         let p = Vec3::new(0.0, -1.5, 0.0);
-        let at = |x: f32, y: f32| near_camera_fade(p, Vec3::new(x, y, 0.0));
+        let at = |x: f32, y: f32| near_camera_fade(p, Vec3::new(x, y, 0.0), (0.5, 0.2));
         assert_eq!(at(0.1, -1.5), 0.0);
         assert!((at(0.35, -1.5) - 0.5).abs() < 1e-5);
         assert_eq!(at(0.6, -1.5), 1.0);
         assert_eq!(at(0.1, -2.1), 1.0);
         assert_eq!(at(0.1, -1.9), 0.0);
         assert_eq!(at(0.1, 5.0), 0.0);
+        // A model with a kind 0x5e chunk and size 1.8: 0 within 1.4, linear to 1.8.
+        let big = |x: f32| near_camera_fade(p, Vec3::new(x, -1.5, 0.0), (1.8, 1.4));
+        assert_eq!(big(1.3), 0.0);
+        assert!((big(1.6) - 0.5).abs() < 1e-5);
+        assert_eq!(big(1.9), 1.0);
     }
 
     /// s2c 0x017 lines and modes (LAB_100e37a0): GM tag, yell zone, system header, dropped kinds.
