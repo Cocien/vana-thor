@@ -67,6 +67,23 @@ fn cache_url_path(cache_file: &Path) -> PathBuf {
     cache_file.with_file_name(name)
 }
 
+/// The category this client was built with for standard mod `id` (catalogue/categories.toml), for a catalogue that
+/// lists none: the live list is read from the release repository, which may not have them yet.
+pub fn builtin_category(id: &str) -> Option<&'static str> {
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<String, &'static str>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let file: std::collections::BTreeMap<String, Vec<String>> =
+            toml::from_str(include_str!("../../../../catalogue/categories.toml")).unwrap_or_default();
+        let mut out = std::collections::HashMap::new();
+        for (cat, ids) in file {
+            let cat: &'static str = Box::leak(cat.into_boxed_str());
+            out.extend(ids.into_iter().map(|id| (id.to_lowercase(), cat)));
+        }
+        out
+    });
+    table.get(&id.to_lowercase()).copied()
+}
+
 /// Hosts an archive may come from (VANA_MOD_CATALOGUE lifts this for test lists).
 const HOSTS: [&str; 3] = ["https://github.com/", "https://raw.githubusercontent.com/", "https://codeload.github.com/"];
 
@@ -802,5 +819,13 @@ mod tests {
         assert_eq!(parse_source_tag("standard"), Some(Source::Standard));
         assert_eq!(parse_source_tag("server"), Some(Source::Server));
         assert!(parse_source_tag("other").is_none());
+    }
+
+    /// The built-in table knows every standard mod, in any case; others have none.
+    #[test]
+    fn builtin_categories() {
+        assert_eq!(builtin_category("Hotbar"), Some("Macros & Controls"));
+        assert_eq!(builtin_category("timers"), Some("Combat"));
+        assert_eq!(builtin_category("not-a-mod"), None);
     }
 }

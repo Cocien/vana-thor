@@ -70,10 +70,11 @@ fn fold_key(get: bool, cat: &str) -> String {
     format!("mods:{}:{cat}", if get { "get" } else { "installed" })
 }
 
-/// A catalogue entry's category (Other when it has none).
+/// A catalogue entry's category: its own, else the built-in one, else Other.
 fn category_of(e: &super::super::catalogue::Entry) -> String {
     let c = e.category.trim();
-    if c.is_empty() { OTHER.into() } else { c.into() }
+    let c = if c.is_empty() { super::super::catalogue::builtin_category(&e.id).unwrap_or(OTHER) } else { c };
+    c.into()
 }
 
 /// Search `q` (lowercase, trimmed) finds a mod by its name or id.
