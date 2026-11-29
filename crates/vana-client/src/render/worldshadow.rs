@@ -559,8 +559,8 @@ mod tests {
         let on = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 2048, 0.6)));
         assert_eq!(on.cvp, m.to_cols_array_2d());
         assert_eq!((on.chars[0], on.chars[2]), (0.6, 1.0 / 2048.0));
-        // At least CHAR_MIN_OFFSET however fine the map; Low's coarse texels go past it.
-        assert_eq!(on.chars[1], CHAR_MIN_OFFSET);
+        // At least CHAR_MIN_OFFSET however fine the map (High's); Medium's and Low's texels go past it.
+        assert!((on.chars[1] - OFFSET_TEXELS * 2.0 * CHAR_HALF / 2048.0).abs() < 1e-6);
         assert!((on.chars[3] - 0.75 / 2048.0).abs() < 1e-7);
         let high = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 4096, 0.6)));
         assert_eq!(high.chars[1], CHAR_MIN_OFFSET);
