@@ -18,8 +18,12 @@
 use super::Gpu;
 use super::scenefx::{Frame, pipeline};
 
-/// The weather tags it rains in (dat::weather::WEATHER_TAGS): rain, squall, thunder, thunderstorm.
-pub const RAIN_TAGS: [&str; 4] = ["rain", "squl", "thdr", "bolt"];
+/// The weather tags it rains in (dat::weather::WEATHER_TAGS): rain, squall and thunderstorm, the ones retail's
+/// footsteps take as rain (FUN_100d4bc0, 0x100d4dc0..0x100d4ded: the newest weather object's tag is `rain`, `squl` or
+/// `bolt` -> the wet set `fser`). Thunder (`thdr`) is left out: retail's own check leaves it out, and the zones' `thdr`
+/// folders bring clouds and lightning but, in all but two zones, no falling rain (Qufim's has none), so wet ground
+/// there showed ripples with no rain falling.
+pub const RAIN_TAGS: [&str; 3] = ["rain", "squl", "bolt"];
 
 /// Whether weather `number` (0x057's, or an event's) wets the ground.
 pub fn rains(number: u16) -> bool {
@@ -359,8 +363,8 @@ mod tests {
     #[test]
     fn rain_weathers() {
         let tag = |t: &str| crate::dat::weather::WEATHER_TAGS.iter().position(|x| *x == t).unwrap() as u16;
-        assert!(["rain", "squl", "thdr", "bolt"].iter().all(|t| rains(tag(t))));
-        assert!(["fine", "suny", "clod", "snow", "bliz", "fogd"].iter().all(|t| !rains(tag(t))));
+        assert!(["rain", "squl", "bolt"].iter().all(|t| rains(tag(t))));
+        assert!(["fine", "suny", "clod", "thdr", "snow", "bliz", "fogd"].iter().all(|t| !rains(tag(t))));
     }
 
     #[test]
