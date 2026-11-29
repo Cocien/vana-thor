@@ -5425,6 +5425,18 @@ impl ZoneRenderer {
         self.lighting.as_ref().is_some_and(|l| l.fixed)
     }
 
+    /// Whether area `area` (a 4cc, 0 the zone's) lights what stands in it with a light of its own this frame (a
+    /// shop's fixed light in a town): the Dynamic shadows, cast by the zone's light, leave it alone (zone.wgsl sun_lit).
+    pub fn area_lit(&self, area: u32) -> bool {
+        area != 0
+            && self
+                .area_keys
+                .iter()
+                .position(|k| *k == area)
+                .and_then(|i| self.area_lights.get(i))
+                .is_some_and(Option::is_some)
+    }
+
     /// The map whose actors take no retail shadow this frame around `target` (the client asks sunshadow::covers): the
     /// Dynamic shadows' characters' map, else the Real character shadows' (indoors); None draws retail's for all.
     pub fn shadow_cover(&self, target: Vec3) -> Option<Mat4> {
@@ -6790,6 +6802,15 @@ mod dynamic_shadow_tests {
             let err = pollster::block_on(scope.pop());
             assert!(err.is_none(), "level {level}: {err:?}");
         }
+        // An area with a light of its own (a shop in a town) is left to retail's shadows; one without, and the
+        // zone's, take the Dynamic ones.
+        let shop = u32::from_le_bytes(*b"shop");
+        assert!(!r.area_lit(0) && !r.area_lit(shop));
+        r.area_keys = vec![shop];
+        r.set_area_lights(vec![None]);
+        assert!(!r.area_lit(shop));
+        r.set_area_lights(vec![Some(light(true))]);
+        assert!(r.area_lit(shop) && !r.area_lit(0));
         r.prepare_world_shadow(&gpu, 2);
         // Config 0x3a off: the scenery still casts, the characters don't.
         r.char_shadows = false;

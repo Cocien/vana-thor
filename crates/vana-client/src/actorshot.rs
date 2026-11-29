@@ -351,7 +351,9 @@ fn retail_shadow(
     };
     if let Some(m) = r.shadow_cover(camera.target) {
         let radius = seen_one.corners.iter().map(|c| c.distance(seen_one.pos)).fold(0.0, f32::max);
-        if actor.casts_shadow(gpu.mips_done()) && render::sunshadow::covers(m, seen_one.pos, radius) {
+        let dynamic = r.char_shadow_light(camera.target).is_some();
+        let cast = actor.casts_shadow(gpu.mips_done()) && !(dynamic && r.area_lit(actor.area));
+        if cast && render::sunshadow::covers(m, seen_one.pos, radius) {
             return;
         }
     }

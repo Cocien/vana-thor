@@ -106,7 +106,8 @@ struct WorldShadowU {
     info: vec4<f32>,
     // x: one map texel in uv; yzw: the direction the map's light travels.
     misc: vec4<f32>,
-    // The characters' map: its matrix; x its strength (0 = off), y its normal offset in world units, z one texel in uv.
+    // The characters' map: its matrix; x its strength (0 = off), y its normal offset in world units, z one texel in uv,
+    // w its taps' spread in uv.
     cvp: mat4x4<f32>,
     chars: vec4<f32>,
 };
@@ -168,23 +169,26 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
 
 // How much of the sun's direct light the characters leave world point `p` with normal `n` (a geometric normal):
 // 1 lit (or off), down to 1 - strength. Surfaces turning away from the sun are left alone (their direct term is gone
-// already; an actor's side away from the sun would otherwise lose its ambient to its own front), and the map fades
-// out toward its edge, where the client hands its actors back to retail's shadows (sunshadow::covers).
+// already, and a character's few-sided mesh would shade its own smooth-lit side in facets), and the map fades out
+// toward its edge, where the client hands its actors back to retail's shadows (sunshadow::covers). The normal offset
+// grows toward grazing light (twice the base at edge-on), and the four taps spread at least SPREAD (chars.w), so a
+// face or an arm under a shoulder plate takes a soft shadow rather than steps.
 fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (wsh.chars.x <= 0.0) {
         return 1.0;
     }
-    let facing = smoothstep(0.0, 0.25, dot(n, -normalize(wsh.misc.yzw)));
+    let nl = dot(n, -normalize(wsh.misc.yzw));
+    let facing = smoothstep(0.0, 0.25, nl);
     if (facing <= 0.0) {
         return 1.0;
     }
-    let l = wsh.cvp * vec4<f32>(p + n * wsh.chars.y, 1.0);
+    let l = wsh.cvp * vec4<f32>(p + n * wsh.chars.y * (2.0 - clamp(nl, 0.0, 1.0)), 1.0);
     let m = max(abs(l.x), abs(l.y));
     if (m >= 1.0 || l.z <= 0.0 || l.z >= 1.0) {
         return 1.0;
     }
     let uv = vec2<f32>(l.x * 0.5 + 0.5, 0.5 - l.y * 0.5);
-    let t = 0.75 * wsh.chars.z;
+    let t = wsh.chars.w;
     let s = 0.25 * (textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(-t, -t), l.z)
         + textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(t, -t), l.z)
         + textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(-t, t), l.z)
@@ -193,12 +197,13 @@ fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     return 1.0 - wsh.chars.x * (1.0 - s) * fade * facing;
 }
 
-// The sun's direct light left at `p`: the darker of the scenery's shadows and the characters'. A surface in area
-// `slot` (nonzero) takes the characters' only: the cascades are the zone light's, which leaves the area's alone, while
-// a character standing there casts on it as before (the Real shadows' pass took every floor under the map).
+// The sun's direct light left at `p`: the darker of the scenery's shadows and the characters'. Both are cast by the
+// zone's light, so a surface in area `slot` with a light of its own (a shop's fixed light in a town) keeps all of its
+// own; an area without one is lit by the zone's and shaded as the zone is. The client hands the characters standing
+// in an area of their own light back to retail's shadows (ZoneRenderer::area_lit).
 fn sun_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
-    if (slot != 0u) {
-        return chars_lit(p, n);
+    if (slot != 0u && areas[slot].sun.w > 0.5) {
+        return 1.0;
     }
     return min(world_lit(p, n), chars_lit(p, n));
 }
@@ -1076,9 +1081,8 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     var direct = boost(sun_color) * max(dot(n, -sun), 0.0);
     var spec = boost(sun_color) * specular(s, v, -sun, f0);
     var d = in.range;
-    // Dynamic shadows (ours): the cascades on the zone's light only (an area's own light has no map), the characters'
-    // on every surface (sun_lit).
-    let shadowed = (slot == 0u && wsh.info.x > 0.0) || wsh.chars.x > 0.0;
+    // Dynamic shadows (ours): the zone's light only (an area's own light has no map; sun_lit).
+    let shadowed = wsh.info.x > 0.0 || wsh.chars.x > 0.0;
     if (u.modes.x < 0.5) {
         var two = u.two;
         if (slot != 0u && areas[slot].sun.w > 0.5) {
@@ -1196,13 +1200,18 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     var ndl = max(dot(s.nl, -sun), 0.0);
     let albedo = to_gamma(t.rgb);
     var spec = color * specular(s, normalize(u.eye.xyz - in.world), -sun, mix(vec3<f32>(0.04), albedo, s.metal));
-    // World shadows (ours): an actor in the shade of the zone's scenery loses its sun term (and its Material Maps
-    // highlight) as the ground does, and part of its ambient (ACTOR_SHADE_AMBIENT): the scenery has the shade of trees
-    // and walls baked into its vertex colours, an actor has nothing of the kind, and under the actors' full ambient pale
-    // hair or gear in the shade stood out as if lit.
+    // Dynamic shadows (ours): an actor in the shade of the zone's scenery or of a character (itself included) loses
+    // its sun term (and its Material Maps highlight) as the ground does. The scenery's shade also takes part of its
+    // ambient (ACTOR_SHADE_AMBIENT): the scenery has the shade of trees and walls baked into its vertex colours, an
+    // actor has nothing of the kind, and under the actors' full ambient pale hair or gear in the shade stood out as if
+    // lit. A character's shadow takes none of it: a collar under the chin would go dark below a face that, turned
+    // edge-on to a high sun, had no sun term to lose.
     var shaded = 1.0;
-    if (slot == 0u || wsh.chars.x > 0.0) {
-        shaded = sun_lit(slot, in.world, normalize(in.normal));
+    var shade = 1.0;
+    if ((wsh.info.x > 0.0 || wsh.chars.x > 0.0) && !(slot != 0u && areas[slot].sun.w > 0.5)) {
+        let gn = normalize(in.normal);
+        shade = world_lit(in.world, gn);
+        shaded = min(shade, chars_lit(in.world, gn));
         ndl = ndl * shaded;
         spec = spec * shaded;
     }
@@ -1215,7 +1224,7 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     let cloth = in.color.g > 0.5;
     let ga = select(min(floor(amb * 255.0 * mf) / 255.0, vec3<f32>(1.0)), amb, cloth);
     let em = select(0.0, max(mf - 1.5, 0.0), cloth);
-    let occ = 1.0 - ACTOR_SHADE_AMBIENT * (1.0 - shaded);
+    let occ = 1.0 - ACTOR_SHADE_AMBIENT * (1.0 - shade);
     let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + in.point)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal mirrors the sky (the room's ambient without one), blurred by roughness and dimmed with the
     // light the actor stands in.

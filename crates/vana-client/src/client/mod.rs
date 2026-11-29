@@ -22085,7 +22085,14 @@ fn shadow_setup(
     // Only the actors drawn into the map lose retail's: the rest (fading, refracting, latched off) keep it.
     if let Some(m) = r.shadow_cover(camera.target) {
         let done = gfx.gpu.mips_done();
-        let casts = |id: &u32| w.actors.get(id).and_then(|a| a.gpu.as_ref()).is_some_and(|g| g.casts_shadow(done));
+        // Not those standing in an area with a light of its own (a shop in a town): the Dynamic shadows leave it.
+        let dynamic = r.char_shadow_light(camera.target).is_some();
+        let casts = |id: &u32| {
+            w.actors
+                .get(id)
+                .and_then(|a| a.gpu.as_ref())
+                .is_some_and(|g| g.casts_shadow(done) && !(dynamic && r.area_lit(g.area)))
+        };
         seen.retain(|id, s| {
             !casts(id)
                 || !crate::render::sunshadow::covers(
