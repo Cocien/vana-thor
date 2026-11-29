@@ -406,15 +406,13 @@ impl Mods {
         archives.chain(listed).chain(all).collect()
     }
 
-    /// The heading mod `id` is listed under: the standard list's, else a server list's, else the one built in (none:
-    /// none of them has one).
+    /// The heading a catalogue lists mod `id` under: the standard list's, else a server list's (none: neither has one).
     pub fn category_of(&self, id: &str) -> Option<&str> {
         [&self.entries, &self.server_entries]
             .into_iter()
             .flat_map(|l| l.iter())
             .find(|(e, _)| e.id.eq_ignore_ascii_case(id) && !e.category.trim().is_empty())
             .map(|(e, _)| e.category.trim())
-            .or_else(|| catalogue::builtin_category(id))
     }
 
     /// The standard Lua mods by name: each entry's place in `entries`.
@@ -910,8 +908,7 @@ mod tests {
         assert_eq!(m.category_of("srv"), Some("Server Mods"));
         assert_eq!(m.category_of("blank"), None);
         assert_eq!(m.category_of("none"), None);
-        // A standard mod the lists give no category: the built-in one.
         m.entries.push((entry("timers", "lua"), Some(false)));
-        assert_eq!(m.category_of("timers"), Some("Combat"));
+        assert_eq!(m.category_of("timers"), None);
     }
 }

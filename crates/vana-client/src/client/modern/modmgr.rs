@@ -224,12 +224,14 @@ impl ModMgr {
         self.folds_changed = true;
     }
 
-    /// Installed mod `i`'s category: the catalogue's, else its mod.toml's, else Other.
+    /// Installed mod `i`'s category: the catalogue's, else its mod.toml's, else the one built in for a standard
+    /// mod, else Other.
     fn category(&self, i: usize) -> String {
         let id = self.s.mod_id(i).unwrap_or_default();
         let listed = self.s.mods_state().and_then(|m| m.category_of(&id)).map(str::to_string);
         let own = || self.s.lua_info.get(&id).map(|l| l.category.trim().to_string()).filter(|c| !c.is_empty());
-        listed.or_else(own).unwrap_or_else(|| OTHER.into())
+        let builtin = || super::super::catalogue::builtin_category(&id).map(str::to_string);
+        listed.or_else(own).or_else(builtin).unwrap_or_else(|| OTHER.into())
     }
 
     /// Installed's rows: the mods the search lets through under their category headings.
@@ -2622,6 +2624,18 @@ mod tests {
         assert_eq!(mm.list_cursor(&mm.installed_rows()), Some(2));
         mm.find = "MY".into();
         assert_eq!(mm.installed_rows(), [head("Fun", 1, true), Row::Item(1)]);
+    }
+
+    /// A standard mod no catalogue gives a category: its mod.toml's first, else the built-in one.
+    #[test]
+    fn installed_builtin_fallback() {
+        let mut mm = manager();
+        for (id, cat) in [("dps", ""), ("clock", "Mine")] {
+            mm.s.s.mods.push(crate::config::ModRef::new(id, true));
+            mm.s.lua_names.insert(id.into());
+            mm.s.lua_info.insert(id.into(), LuaInfo { name: id.into(), category: cat.into(), ..Default::default() });
+        }
+        assert_eq!((mm.category(3), mm.category(4)), ("Combat".into(), "Mine".into()));
     }
 
     /// Get mods: headings folded until opened; the search finds names and ids and opens the headings with a match,
