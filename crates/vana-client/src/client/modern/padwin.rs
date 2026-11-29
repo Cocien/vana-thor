@@ -47,6 +47,7 @@ pub fn events(w: &mut World, events: &[egui::Event]) -> bool {
         let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { continue };
         let p = &mut w.padcfg;
         let sound = match key {
+            egui::Key::Escape if kit::close_dropdown() => continue,
             egui::Key::Escape if p.listening.is_some() => {
                 (p.listening, p.note) = (None, "Left as it was.".into());
                 Se::Cancel

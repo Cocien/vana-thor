@@ -596,6 +596,10 @@ pub fn events(w: &mut World, events: &[egui::Event]) -> bool {
                 if *key == egui::Key::Enter && *repeat {
                     continue;
                 }
+                // Escape closes an open dropdown's list, not the page.
+                if *key == egui::Key::Escape && kit::close_dropdown() {
+                    continue;
+                }
                 // The pad's page modifier (Ctrl on the arrows) pages Get mods' details, as Page Up / Down do.
                 let key = match key {
                     egui::Key::ArrowUp if modifiers.ctrl && on_get_mods(w) => egui::Key::PageUp,

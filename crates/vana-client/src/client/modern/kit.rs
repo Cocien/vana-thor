@@ -517,15 +517,40 @@ pub fn picker(ui: &mut Ui, m: &Modern, labels: &[String], at: usize, off: u64, c
     out
 }
 
-/// A dropdown: `shown` in a field with the combo arrow; a click opens `labels` under it (over it when there is more
-/// room there), the held option `at` lit, and a click on one takes it; a click anywhere else closes it. The keys step
-/// the value in place (the page's Left / Right). The option taken.
+thread_local! {
+    /// The dropdown drawn open last (its id) and when: the page's keys ask it before their own Escape.
+    static DROP_OPEN: std::cell::Cell<Option<(egui::Id, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    /// A dropdown the keys closed (Escape), shut when it is next drawn.
+    static DROP_CLOSE: std::cell::Cell<Option<egui::Id>> = const { std::cell::Cell::new(None) };
+}
+
+/// Escape while a dropdown's list is open: the list closes (on its next frame) and the key is taken, so the page or
+/// window under it stays. False when none is open (one drawn open within the last quarter second: a list whose window
+/// stopped drawing it no longer counts).
+pub fn close_dropdown() -> bool {
+    let Some((id, at)) = DROP_OPEN.take() else { return false };
+    if at.elapsed() > std::time::Duration::from_millis(250) {
+        return false;
+    }
+    DROP_CLOSE.set(Some(id));
+    true
+}
+
+/// A dropdown: `shown` in a field with a chevron; a click opens `labels` under it (over it when there is more room
+/// there), the option `shown` names lit, and a click on one takes it; a click anywhere else or Escape
+/// (`close_dropdown`) closes it, as does its window no longer drawing it. The keys step the value in place (the page's
+/// Left / Right). The option taken.
 pub fn dropdown(ui: &mut Ui, m: &Modern, labels: &[String], shown: &str, at: usize) -> Option<usize> {
     let font = FontId::proportional(m.theme.small);
     let w = ui.available_width().min(CHOICE_W);
     let (r, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
-    let open_id = resp.id.with("open");
-    let open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
+    // Open while it was drawn open the frame before: a list left open in a window since closed starts shut.
+    let (open_id, pass) = (resp.id.with("open"), ui.ctx().cumulative_pass_nr());
+    let mut open = ui.data(|d| d.get_temp::<u64>(open_id)).is_some_and(|p| p + 1 >= pass);
+    if DROP_CLOSE.with(|c| c.get() == Some(resp.id)) {
+        DROP_CLOSE.set(None);
+        open = false;
+    }
     let sprite = if open || resp.hovered() { "controls/input_focused" } else { "controls/input_normal" };
     if let Some(s) = m.art.sprite(sprite).or_else(|| m.art.sprite("controls/input_focused")) {
         ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
@@ -538,20 +563,25 @@ pub fn dropdown(ui: &mut Ui, m: &Modern, labels: &[String], shown: &str, at: usi
     ui.painter().line_segment([o + vec2(0.0, 2.5), o + vec2(5.0, -2.5)], st);
     let mut now = (open ^ resp.clicked()) && !labels.is_empty();
     let mut out = None;
+    // The option the field reads: a saved value no option names (a size from another window) lights none.
+    let held = labels.get(at).filter(|l| *l == shown).map_or(usize::MAX, |_| at);
     if now {
         // The row under the pointer lit (as last frame found it), else the one held.
         let hover_id = resp.id.with("hover");
-        let lit = if open { ui.data(|d| d.get_temp::<usize>(hover_id)).unwrap_or(at) } else { at };
+        let lit = if open { ui.data(|d| d.get_temp::<usize>(hover_id)).unwrap_or(held) } else { held };
         let picked = combo_list(ui.ctx(), m, resp.id.with("list"), r, labels, lit, !open, font);
-        ui.data_mut(|d| d.insert_temp(hover_id, picked.hovered.unwrap_or(at)));
+        ui.data_mut(|d| d.insert_temp(hover_id, picked.hovered.unwrap_or(held)));
         if let Some(k) = picked.picked {
-            out = (k != at).then_some(k);
+            out = (k != held).then_some(k);
             now = false;
         }
         now &= !picked.away;
     }
-    if now != open {
-        ui.data_mut(|d| d.insert_temp(open_id, now));
+    if now {
+        ui.data_mut(|d| d.insert_temp(open_id, pass));
+        DROP_OPEN.set(Some((resp.id, std::time::Instant::now())));
+    } else if open {
+        ui.data_mut(|d| d.remove::<u64>(open_id));
     }
     out
 }

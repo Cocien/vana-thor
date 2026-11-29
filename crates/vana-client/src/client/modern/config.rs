@@ -1054,7 +1054,8 @@ fn native_stops(c: &ConfigUi, v: &Values, all: &[Shape], sw: f32) -> Vec<Stop> {
                 Stop::Value {
                     n: ((hi - lo) / step) as usize + 1,
                     at: ((v.get_i(id).clamp(lo, hi) - lo) / step) as usize,
-                    slider: true,
+                    // The aspect ratios are a picker of names (native_row): Enter steps them on, round the ends.
+                    slider: !aspect(id),
                     off: 0,
                 }
             }
@@ -1075,6 +1076,11 @@ fn native_stops(c: &ConfigUi, v: &Values, all: &[Shape], sw: f32) -> Vec<Stop> {
             _ => Stop::Buttons { n: 1, off: c.off(s.menu, s.ctls[0].0, sw) as u64, pair: None },
         })
         .collect()
+}
+
+/// Retail's 3D aspect sliders (Misc. 2 0x43, the title's 0xab): a list of named shapes, drawn as a picker.
+fn aspect(id: u16) -> bool {
+    matches!(id, 0x43 | 0xab)
 }
 
 /// A native setting's option `x` taken, or its slider set to stop `x`.
@@ -1577,10 +1583,10 @@ fn native_row(
     let mut got = None;
     let r = match (s.ctls[0].1, stop) {
         // The aspect ratios: named shapes, not a range, so a picker of their names (retail's text under its slider).
-        (Ctl::Slider(0x43 | 0xab, ..), Stop::Value { at, .. }) => {
+        (Ctl::Slider(id, ..), Stop::Value { at, .. }) if aspect(id) => {
             let names: Vec<String> =
                 configui::ASPECTS.iter().map(|a| a.0.trim_matches(['(', ')']).to_string()).collect();
-            let (x, r) = kit::setting(ui, m, head, focus, true, follow, |ui| kit::picker(ui, m, &names, at, 0, true));
+            let (x, r) = kit::setting(ui, m, head, focus, true, follow, |ui| kit::picker(ui, m, &names, at, 0, false));
             got = x.map(Got::Slide);
             r
         }
@@ -2446,6 +2452,9 @@ pub fn lobby_key(
     sw: f32,
 ) -> configui::Out {
     let mut out = configui::Out::default();
+    if key == egui::Key::Escape && kit::close_dropdown() {
+        return out;
+    }
     if !c.m_open {
         match entry_key(&mut c.m_entry, LOBBY.len(), key) {
             (_, true) => {
@@ -2968,6 +2977,10 @@ fn choose(w: &mut World, k: usize) {
 pub fn key(w: &mut World, key: egui::Key, shift: bool) -> bool {
     if !w.modern || !shown(w) {
         return false;
+    }
+    // Escape closes an open dropdown's list, not the page.
+    if key == egui::Key::Escape && kit::close_dropdown() {
+        return true;
     }
     let sw = w.ui_wh.0;
     let Some(c) = w.config.as_mut() else { return false };
