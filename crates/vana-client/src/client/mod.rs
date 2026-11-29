@@ -8079,7 +8079,7 @@ fn box_depth(view: glam::Mat4, model: glam::Mat4, corners: &[Vec3; 8]) -> f32 {
 }
 
 /// A skeleton box's corners in FUN_100c63d0's order (b0 / b1 and b2 / b3 one apart when equal).
-fn box_corners(b: [f32; 6]) -> [Vec3; 8] {
+pub(crate) fn box_corners(b: [f32; 6]) -> [Vec3; 8] {
     let [mut b0, mut b1, mut b2, mut b3, b4, b5] = b;
     if b0 == b1 {
         (b0, b1) = (b0 - 1.0, b1 + 1.0);

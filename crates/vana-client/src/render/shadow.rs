@@ -792,7 +792,9 @@ impl ZoneRenderer {
         let quads: Vec<u32> = (0..casters.len() as u32).filter(|&i| casters[i as usize].mode == 2).collect();
         let quad_range = 0..quads.len() as u32;
         inst.extend(quads);
-        let mut per_cell: HashMap<(usize, usize, bool), Vec<u32>> = HashMap::new();
+        // In cell order: a HashMap's order changes from map to map, and with it which of two faces over the same
+        // ground blends last (a 1-level difference from frame to frame and run to run).
+        let mut per_cell: std::collections::BTreeMap<(usize, usize, bool), Vec<u32>> = Default::default();
         for (i, c) in casters.iter().enumerate() {
             let (Some(cells), 0 | 1) = (c.cells, c.mode) else { continue };
             for z in cells.2..=cells.3 {
