@@ -82,6 +82,8 @@ pub type Shared = Arc<Mutex<Status>>;
 /// The PlayOnline Viewer's check in the background, into `s` (a player who picks PlayOnline after start gets its
 /// row without the other checks running again).
 pub fn start_viewer(s: &Shared) {
+    // The retail builds merged since this release (a PlayOnline sign-in refuses one it doesn't know).
+    std::thread::spawn(crate::net::lobby::refresh_known_builds);
     s.locked().viewer = Some(Game::Checking);
     let v = s.clone();
     std::thread::spawn(move || {
