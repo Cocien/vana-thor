@@ -125,6 +125,8 @@ impl Settings {
     }
 
     pub fn store(&self, c: &mut Config) {
+        let shadows_before = (c.actor_shadows, c.shadow_map, c.world_shadows);
+        let lights_before = (c.lamp_lights, c.smooth_lights);
         c.monitor = self.monitor.clone();
         c.gpu = self.gpu.clone();
         c.tool = self.tool.clone();
@@ -170,6 +172,14 @@ impl Settings {
         c.gamepad = self.gamepad;
         c.gamepad_deadzone = self.gamepad_dead as f32 / 100.0;
         c.mouse_camera_speed = self.mouse_camera_speed;
+        // Until the Enhanced Graphics rows take their place, a change to the older rows carries over to the keys that
+        // replace them (as config migrate_enhanced moves them).
+        if (c.actor_shadows, c.shadow_map, c.world_shadows) != shadows_before {
+            c.shadows = c.legacy_shadows();
+        }
+        if (c.lamp_lights, c.smooth_lights) != lights_before {
+            c.lighting = u32::from(c.lamp_lights || c.smooth_lights);
+        }
     }
 }
 
@@ -3438,5 +3448,25 @@ mod tests {
         assert_eq!(ui.s.mods.len(), 1);
         ui.goto(MODS, 1);
         assert_eq!((ui.material_at(), ui.mods_rows(false).0.len()), (None, 0));
+    }
+
+    /// After the move, a change on the older Settings rows still reaches the keys that replace them; an untouched row
+    /// leaves them as they are.
+    #[test]
+    fn older_rows_carry_over() {
+        let mut c = crate::config::Config::default();
+        let mut s = Settings::of(&c);
+        s.actor_shadows = 1;
+        s.shadow_map = 2048;
+        s.store(&mut c);
+        assert_eq!((c.shadows, c.lighting), (2, 0));
+        let mut s = Settings::of(&c);
+        s.smooth_lights = true;
+        s.store(&mut c);
+        assert_eq!((c.shadows, c.lighting), (2, 1));
+        // Lamp Lights' default on is not a change: Lighting stays where the player left it.
+        c.lighting = 0;
+        Settings::of(&c).store(&mut c);
+        assert_eq!((c.shadows, c.lighting), (2, 0));
     }
 }

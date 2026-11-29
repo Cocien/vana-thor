@@ -98,20 +98,6 @@ pub fn run(a: &Args) -> Result<()> {
     std::fs::create_dir_all(&a.out_dir)?;
 
     let cfg = config::Config::load();
-    let index = dat::DatIndex::open(&cfg.ffxi_dir())?;
-    let keys = dat::zone::Keys::from_ffximain(&std::fs::read(dat::ffximain(&cfg.ffxi_dir()))?)?;
-    let zone = place.zone;
-    let file = index.read(dat::zone::file_id(zone))?;
-    let mut scene = dat::zone::load_scene(&keys, &file)?;
-    // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zone 182.
-    let bump = cfg.tool("0017") != 0 && zone != 182;
-    if bump {
-        scene.bumps = dat::bump::parse(&index.read(dat::bump::file_id(zone)).unwrap_or_default());
-    }
-    let sky = dat::weather::Sky::of_zone_file(&file);
-    let weathers = dat::weather::ZoneWeather::parse(&file).ok();
-    let ground = scene.collision.as_ref().map(|c| Ground::from_collision(c, &scene.light_keys));
-
     let gpu = render::Gpu::headless()?;
     let info = gpu.adapter.get_info();
     let caps = Caps::detect(&info);
@@ -126,6 +112,23 @@ pub fn run(a: &Args) -> Result<()> {
         ""
     };
     println!("Enhanced Graphics values: {eg:?}{note}");
+    // Material Maps attach to textures as the scene and models decode: the pack opens first (the device has set
+    // whether it can sample them), as Settings opens it in play.
+    crate::material::set_enabled(eg.material_maps != 0);
+    let index = dat::DatIndex::open(&cfg.ffxi_dir())?;
+    let keys = dat::zone::Keys::from_ffximain(&std::fs::read(dat::ffximain(&cfg.ffxi_dir()))?)?;
+    let zone = place.zone;
+    let file = index.read(dat::zone::file_id(zone))?;
+    let mut scene = dat::zone::load_scene(&keys, &file)?;
+    // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zone 182.
+    let bump = cfg.tool("0017") != 0 && zone != 182;
+    if bump {
+        scene.bumps = dat::bump::parse(&index.read(dat::bump::file_id(zone)).unwrap_or_default());
+    }
+    let sky = dat::weather::Sky::of_zone_file(&file);
+    let weathers = dat::weather::ZoneWeather::parse(&file).ok();
+    let ground = scene.collision.as_ref().map(|c| Ground::from_collision(c, &scene.light_keys));
+
     if eg.lighting != 0 {
         println!("Lighting Enhanced: smooth lights only (no lamps in this tool)");
     }
@@ -217,10 +220,9 @@ pub fn run(a: &Args) -> Result<()> {
         let right = forward.cross(Vec3::NEG_Y).normalize();
         for &hour in &hours {
             light_at(&mut r, weathers.as_ref(), &sky, &a.weather, zone, hour)?;
-            let list = ground.as_ref().map_or(0, |g| g.camera_list(feet));
-            let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
+            // The clipping first: the camera list's far reach is the zone's retail distance at this hour.
             clip(&mut r, eg.draw_distance, zone);
-            r.set_camera_list(&gpu, list, far);
+            let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
             for (cam, off, look_at) in &cameras {
                 let at = feet + Vec3::NEG_Y * tall * look_at;
                 let eye = feet + (forward * off[0] + right * off[1] + Vec3::NEG_Y * off[2]) * tall.max(1.2);
@@ -232,6 +234,9 @@ pub fn run(a: &Args) -> Result<()> {
                     fov_y: 40f32.to_radians(),
                 };
                 let aspect = w as f32 / h as f32;
+                // FUN_10179390: the camera list under the eye, as the client's draw_scene picks it.
+                let list = ground.as_ref().map_or(0, |g| g.camera_list(eye));
+                r.set_camera_list(&gpu, list, far);
                 r.update_leak(&gpu, &camera, aspect);
                 r.begin_poses();
                 r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], model, None, &[]);

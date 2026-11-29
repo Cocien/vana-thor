@@ -183,11 +183,10 @@ mod tests {
         assert_eq!((c.shadows, c.lighting), (3, 1));
     }
 
-    /// A new config's values are retail's, Draw Distance apart (its default is no limit).
+    /// A new config's values are retail's.
     #[test]
-    fn new_config_is_retail_but_distance() {
-        let e = Enhanced::saved(&Config::default());
-        assert_eq!(Enhanced { draw_distance: 100, ..e }, Enhanced::RETAIL);
+    fn new_config_is_retail() {
+        assert!(Enhanced::saved(&Config::default()).is_retail());
     }
 
     #[test]

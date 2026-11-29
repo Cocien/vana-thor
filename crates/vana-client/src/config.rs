@@ -420,7 +420,8 @@ pub struct Config {
     /// any Upscaling, Off included. Not a retail option.
     pub neural: bool,
     /// How far scenery, actors and effects draw, in percent of retail's distance (the zone's, scaled by the
-    /// Clipping setting); 0 = no limit. Not a retail option.
+    /// Clipping setting); 0 = no limit. Not a retail option: it starts at retail's (100), as every Enhanced Graphics
+    /// row does.
     pub draw_distance: u32,
     /// Milliseconds between the datagrams sent to a private server's zone server (50..400; 400 is the game's, which a
     /// PlayOnline sign-in always keeps). The server answers each one, so its updates come sooner. Not a retail option.
@@ -849,7 +850,7 @@ impl Default for Config {
             upscale_sharpness: 50,
             upscale_debug: 0,
             neural: false,
-            draw_distance: 0,
+            draw_distance: 100,
             send_interval: 400,
             playonline_automation: false,
             move_rate: crate::client::ground::MOVE_RATE_GAME,
@@ -985,16 +986,29 @@ impl Config {
         c
     }
 
-    /// Enhanced Graphics' Shadows and Lighting from the keys they replace, once (a config written before them):
-    /// Lighting Enhanced if Lamp Lights Real or Light Shading Smooth was on; Shadows the nearest level to the Real
-    /// character shadows (their map size: 1024 Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher
-    /// of the two. The old keys stay as they were. Whether anything moved.
+    /// Enhanced Graphics from the keys it replaces, once (a config written before it). Lighting and Draw Distance
+    /// start at Retail whatever was set (Lamp Lights Real was on by default, and Draw Distance's default was no
+    /// limit). Shadows takes the nearest level to the Real character shadows (their map size: 1024 Low, 2048 Medium,
+    /// 4096 High) or World Shadows (Low, High), the higher of the two. The old keys stay as they were. Whether
+    /// Shadows came out above Retail.
     pub fn migrate_enhanced(&mut self) -> bool {
         if self.enhanced_migrated {
             return false;
         }
         self.enhanced_migrated = true;
-        self.lighting = u32::from(self.lamp_lights || self.smooth_lights);
+        self.lighting = 0;
+        self.draw_distance = 100;
+        self.shadows = self.legacy_shadows();
+        log::info!(
+            "Enhanced Graphics from the older keys: Shadows {}, Lighting and Draw Distance Retail",
+            self.shadows
+        );
+        self.shadows != 0
+    }
+
+    /// The Shadows level the older keys stand for: the nearest to the Real character shadows (their map size: 1024
+    /// Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher of the two.
+    pub fn legacy_shadows(&self) -> u32 {
         let real = match (self.actor_shadows, self.shadow_map) {
             (0, _) => 0,
             (_, ..=1024) => 1,
@@ -1006,9 +1020,7 @@ impl Config {
             1 => 1,
             _ => 3,
         };
-        self.shadows = real.max(world);
-        log::info!("Enhanced Graphics from the older keys: Shadows {}, Lighting {}", self.shadows, self.lighting);
-        self.shadows != 0 || self.lighting != 0
+        real.max(world)
     }
 
     /// `language` as the client's (an unknown value is English).
@@ -1469,32 +1481,29 @@ mod tests {
         let load = |json: &str| {
             let mut c: Config = serde_json::from_str(json).unwrap();
             c.migrate_enhanced();
-            (c.shadows, c.lighting, c.enhanced_migrated)
+            (c.shadows, c.lighting, c.draw_distance, c.enhanced_migrated)
         };
-        // Lamp Lights defaulted on, so a config that never touched it comes out Enhanced.
-        assert_eq!(load("{}"), (0, 1, true));
-        assert_eq!(load(r#"{"lamp_lights": false}"#), (0, 0, true));
-        assert_eq!(load(r#"{"lamp_lights": false, "smooth_lights": true}"#), (0, 1, true));
+        // Lighting and Draw Distance start at Retail whatever was set.
+        assert_eq!(load("{}"), (0, 0, 100, true));
+        assert_eq!(load(r#"{"lamp_lights": true, "smooth_lights": true, "draw_distance": 0}"#), (0, 0, 100, true));
+        assert_eq!(load(r#"{"draw_distance": 150}"#), (0, 0, 100, true));
         for (map, level) in [(1024, 1), (2048, 2), (4096, 3)] {
-            let j = format!(r#"{{"lamp_lights": false, "actor_shadows": 1, "shadow_map": {map}}}"#);
-            assert_eq!(load(&j), (level, 0, true));
+            let j = format!(r#"{{"actor_shadows": 1, "shadow_map": {map}}}"#);
+            assert_eq!(load(&j), (level, 0, 100, true));
         }
-        assert_eq!(load(r#"{"lamp_lights": false, "actor_shadows": 0, "shadow_map": 4096}"#), (0, 0, true));
-        assert_eq!(load(r#"{"lamp_lights": false, "world_shadows": 1}"#), (1, 0, true));
-        assert_eq!(load(r#"{"lamp_lights": false, "world_shadows": 2}"#), (3, 0, true));
+        assert_eq!(load(r#"{"actor_shadows": 0, "shadow_map": 4096}"#), (0, 0, 100, true));
+        assert_eq!(load(r#"{"world_shadows": 1}"#), (1, 0, 100, true));
+        assert_eq!(load(r#"{"world_shadows": 2}"#), (3, 0, 100, true));
         // The higher of the two.
+        assert_eq!(load(r#"{"actor_shadows": 1, "shadow_map": 2048, "world_shadows": 1}"#), (2, 0, 100, true));
+        // Moved already: the keys keep what the player set since.
         assert_eq!(
-            load(r#"{"lamp_lights": false, "actor_shadows": 1, "shadow_map": 2048, "world_shadows": 1}"#),
-            (2, 0, true)
-        );
-        // Moved already: the new keys win, whatever the old ones say.
-        assert_eq!(
-            load(r#"{"enhanced_migrated": true, "world_shadows": 2, "shadows": 0, "lighting": 0}"#),
-            (0, 0, true)
+            load(r#"{"enhanced_migrated": true, "world_shadows": 2, "shadows": 0, "lighting": 1, "draw_distance": 0}"#),
+            (0, 1, 0, true)
         );
         let mut fresh = Config::default();
         assert!(!fresh.migrate_enhanced());
-        assert_eq!((fresh.shadows, fresh.lighting), (0, 0));
+        assert_eq!((fresh.shadows, fresh.lighting, fresh.draw_distance), (0, 0, 100));
     }
 
     /// The real config (when there is one) loses nothing through a load and a save (read only).
