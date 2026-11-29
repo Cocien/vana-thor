@@ -128,6 +128,67 @@ pub fn strength(diffuse: Vec3, level: f32) -> f32 {
     STRENGTH * ((lum - 0.05) / 0.25).clamp(0.0, 1.0) * level.clamp(0.0, 1.0)
 }
 
+/// How much of a point the world shadows cover, for the passes laid over the frame after the scenery (the character
+/// shadows, render/sunshadow.rs, and retail's, render/shadow.rs): zone.wgsl world_lit's taps, cascade blend and edge
+/// fade without its strength, 0 lit (or the shadows off) to 1 wholly in a building's or tree's shade. The includer
+/// declares `wsh: WorldShadowU`, `wsh_map0`, `wsh_map1` (texture_depth_2d) and `wsh_cmp` (sampler_comparison) at
+/// its own bindings.
+pub const COVER_WGSL: &str = r#"
+struct WorldShadowU {
+    vp0: mat4x4<f32>,
+    vp1: mat4x4<f32>,
+    info: vec4<f32>,
+    misc: vec4<f32>,
+};
+
+fn world_pcf0(lp: vec3<f32>) -> f32 {
+    let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    let t = 0.75 * wsh.misc.x;
+    return 0.25 * (textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, -t), lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, -t), lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, t), lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, t), lp.z));
+}
+
+fn world_pcf1(lp: vec3<f32>) -> f32 {
+    let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    let t = 0.75 * wsh.misc.x;
+    return 0.25 * (textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, -t), lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, -t), lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, t), lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, t), lp.z));
+}
+
+fn world_cover(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (wsh.info.x <= 0.0) {
+        return 0.0;
+    }
+    let l0 = wsh.vp0 * vec4<f32>(p + n * wsh.info.z, 1.0);
+    let m0 = max(abs(l0.x), abs(l0.y));
+    var s = 1.0;
+    var fade = 1.0;
+    if (wsh.info.y < 1.5) {
+        if (m0 >= 1.0 || l0.z <= 0.0 || l0.z >= 1.0) {
+            return 0.0;
+        }
+        s = world_pcf0(l0.xyz);
+        fade = 1.0 - smoothstep(0.8, 0.98, m0);
+    } else {
+        let l1 = wsh.vp1 * vec4<f32>(p + n * wsh.info.w, 1.0);
+        let m1 = max(abs(l1.x), abs(l1.y));
+        let far = select(1.0, world_pcf1(l1.xyz), m1 < 1.0 && l1.z > 0.0 && l1.z < 1.0);
+        let k = smoothstep(0.85, 0.98, m0);
+        var near = far;
+        if (k < 1.0 && l0.z > 0.0 && l0.z < 1.0) {
+            near = world_pcf0(l0.xyz);
+        }
+        s = mix(near, far, k);
+        fade = 1.0 - smoothstep(0.8, 0.98, m1);
+    }
+    return (1.0 - s) * fade;
+}
+"#;
+
 /// zone.wgsl's WorldShadowU.
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]

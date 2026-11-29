@@ -89,7 +89,7 @@ mod portrait;
 pub mod script;
 pub mod select;
 mod settings;
-mod shadows;
+pub(crate) mod shadows;
 mod ships;
 mod skillchain;
 mod subarea;
