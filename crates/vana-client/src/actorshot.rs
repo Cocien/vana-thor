@@ -259,6 +259,14 @@ pub fn run(a: &Args) -> Result<()> {
         let stamps = stamps(&hours);
         for (&hour, stamp) in hours.iter().zip(&stamps) {
             light_at(&mut r, weathers.as_ref(), &sky, &a.weather, zone, hour)?;
+            // Indirect Light: baked once (the first hour), its strength at each hour's daylight.
+            if eg.indirect_light {
+                let g = ground.as_ref();
+                let t = std::time::Instant::now();
+                let tris = || g.map(|g| g.occluders()).unwrap_or_default();
+                r.update_probes(&gpu, g.is_some(), Some(feet), g.map_or(0, |g| g.occluder_key()), tris, true);
+                println!("Indirect Light: probes ready in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
             // The clipping first: the camera list's far reach is the zone's retail distance at this hour.
             clip(&mut r, eg.draw_distance, zone);
             let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
@@ -379,6 +387,7 @@ fn light_at(
     let l = dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0);
     r.lighting = Some(l);
     r.shadow_level = render::worldshadow::twilight(m);
+    r.daylight = render::probes::daylight(m);
     let lights = r
         .area_keys()
         .iter()

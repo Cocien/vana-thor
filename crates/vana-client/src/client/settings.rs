@@ -32,6 +32,7 @@ pub struct Settings {
     pub material_maps_last: u32,
     pub shadows: u32,
     pub ssao: bool,
+    pub indirect_light: bool,
     pub reflections: bool,
     pub reflect_floors: bool,
     pub bloom: u32,
@@ -88,6 +89,7 @@ impl Settings {
             material_maps_last: c.material_maps_last,
             shadows: c.shadows,
             ssao: c.ssao,
+            indirect_light: c.indirect_light,
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
             bloom: c.bloom,
@@ -141,6 +143,7 @@ impl Settings {
         c.material_maps_last = if self.material_maps > 0 { self.material_maps } else { self.material_maps_last };
         c.shadows = self.shadows;
         c.ssao = self.ssao;
+        c.indirect_light = self.indirect_light;
         c.reflections = self.reflections;
         c.reflect_floors = self.reflect_floors;
         c.bloom = self.bloom;
@@ -206,6 +209,8 @@ enum Val {
     /// Enhanced Graphics' Shadows (config `shadows`).
     Shadows,
     Ssao,
+    /// Enhanced Graphics' Indirect Light (config `indirect_light`).
+    IndirectLight,
     Reflections,
     Bloom,
     HeightFog,
@@ -753,6 +758,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Retail keeps the lamplight painted onto the walls and lights the world from the corners of its triangles. Enhanced makes the lamps give off real light and lights every pixel, fading each light's edge out (not retail).",
             Lighting,
             &[(0, "Retail"), (1, "Enhanced")],
+            Now,
+        ),
+        row(
+            "Indirect Light",
+            "Characters under arches and roofs and in narrow alleys lose the part of the sky's light the walls around them hide, as the world has it painted on, so they no longer glow in the shade. Out in the open nothing changes (not retail).",
+            IndirectLight,
+            OFF_ON,
             Now,
         ),
         row(
@@ -1317,6 +1329,7 @@ impl SettingsUi {
             Val::MaterialMaps => self.s.material_maps,
             Val::Shadows => self.s.shadows,
             Val::Ssao => self.s.ssao as u32,
+            Val::IndirectLight => self.s.indirect_light as u32,
             Val::Reflections => self.s.reflections as u32 + (self.s.reflections && self.s.reflect_floors) as u32,
             Val::Bloom => self.s.bloom,
             Val::HeightFog => self.s.height_fog,
@@ -1406,6 +1419,7 @@ impl SettingsUi {
             Val::MaterialMaps => self.s.material_maps = x,
             Val::Shadows => self.s.shadows = x,
             Val::Ssao => self.s.ssao = x != 0,
+            Val::IndirectLight => self.s.indirect_light = x != 0,
             Val::Reflections => (self.s.reflections, self.s.reflect_floors) = (x != 0, x >= 2),
             Val::Bloom => self.s.bloom = x,
             Val::HeightFog => self.s.height_fog = x,
@@ -3601,8 +3615,8 @@ mod tests {
         let mut on = SettingsUi::open(&c, [1280, 800]);
         assert!(names(&on).contains(&"Enhanced World".to_string()) && on.find("Shadows").is_some());
         on.goto(ENHANCED[0], 1);
-        assert_eq!(on.rows()[1].label, "Shadows");
-        assert_eq!(on.stops(&on.rows()[1]), (4, 3));
+        assert_eq!(on.rows()[2].label, "Shadows");
+        assert_eq!(on.stops(&on.rows()[2]), (4, 3));
         assert!(!on.item("GPU").unwrap().1.contains(NO_ENHANCED));
         let mut off = SettingsUi::open(&c, [1280, 800]);
         off.enhanced = false;
