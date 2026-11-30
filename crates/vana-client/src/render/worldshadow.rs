@@ -1140,6 +1140,38 @@ mod tests {
         assert_eq!((n(eye, 7, false), n(eye, 7, false)), (2, 0));
     }
 
+    /// The fade is none at 6:00 and 18:00, full 45 minutes either side and beyond, and halfway between, wrapping
+    /// round midnight.
+    #[test]
+    fn twilight_fades_at_the_change() {
+        for m in [360.0, 1080.0, 360.0 + 1440.0, 1080.0 - 1440.0] {
+            assert!(twilight(m).abs() < 1e-6, "{m}");
+        }
+        for m in [720.0, 0.0, 1439.0, 360.0 + 45.0, 1080.0 - 45.0] {
+            assert!((twilight(m) - 1.0).abs() < 1e-6, "{m}");
+        }
+        assert!((twilight(360.0 - 22.5) - 0.5).abs() < 1e-6);
+        assert!((twilight(1080.0 + 22.5) - 0.5).abs() < 1e-6);
+    }
+
+    /// The characters' map covers an actor wholly inside its square around the target, not one past its edge (or
+    /// straddling it), and the room light's direction keeps retail's 60 degree rule.
+    #[test]
+    fn covers_inside_the_char_map() {
+        let target = Vec3::new(-120.0, 8.0, 300.0);
+        let d = direction(Vec3::new(0.0, 1.0, 0.0)).unwrap();
+        let m = char_matrix(d, target, char_size(2));
+        assert!(covers(m, target, 1.0));
+        assert!(covers(m, target + Vec3::new(CHAR_HALF - 2.0, 0.0, 0.0), 1.0));
+        assert!(!covers(m, target + Vec3::new(CHAR_HALF - 0.5, 0.0, 0.0), 1.0));
+        assert!(!covers(m, target + Vec3::new(0.0, 0.0, CHAR_HALF + 1.0), 0.5));
+        let low = sun_direction(Vec3::new(1.0, 0.1, 0.0)).unwrap();
+        assert!((low.y.atan2(low.x).to_degrees() - 40.893).abs() < 0.01, "{low}");
+        let high = Vec3::new(0.2, 1.0, 0.1).normalize();
+        assert!((sun_direction(high).unwrap() - high).length() < 1e-6);
+        assert_eq!(sun_direction(Vec3::new(0.0, -1.0, 0.0)), Some(Vec3::Y));
+    }
+
     #[test]
     fn strength_off_when_dim_or_at_the_change() {
         assert_eq!(strength(Vec3::ONE, 0.0), 0.0);
