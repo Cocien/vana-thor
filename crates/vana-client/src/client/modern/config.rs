@@ -2806,7 +2806,8 @@ pub fn sample(p: &mut Panels, s: &SettingsUi) {
     // FFXI_SHOT_FIND: another search; FFXI_SHOT_PAGE: a page by name instead (Display, Effects); FFXI_SHOT_NR: Neural
     // Rendering's row asking for NVIDIA's DLL.
     c.m_find = Some(std::env::var("FFXI_SHOT_FIND").unwrap_or_else(|_| "shadow".into()));
-    if let Some(k) = std::env::var("FFXI_SHOT_PAGE").ok().and_then(|n| PAGES.iter().position(|p| p.1 == n)) {
+    let shown = &PAGES[..pages_shown(Some(s))];
+    if let Some(k) = std::env::var("FFXI_SHOT_PAGE").ok().and_then(|n| shown.iter().position(|p| p.1 == n)) {
         (c.m_find, c.m_entry) = (None, k);
     }
     if std::env::var_os("FFXI_SHOT_NR").is_some() {

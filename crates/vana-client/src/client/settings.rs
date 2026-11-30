@@ -1142,7 +1142,8 @@ impl SettingsUi {
         };
         s.col = s.marked_col();
         // Not in tests: it loads the engine in the data folder.
-        if kind == Kind::Settings && !cfg!(test) {
+        // Nor where Enhanced Graphics (Neural Rendering with it) can't run.
+        if kind == Kind::Settings && !cfg!(test) && s.enhanced {
             super::neural::refresh(c.neural);
         }
         s
@@ -2468,13 +2469,18 @@ impl SettingsUi {
 
     /// The material pack's row is on: Settings' Material Maps is (and the GPU can show it).
     fn material_on(&self) -> bool {
-        self.s.material_maps > 0 && crate::material::gpu_supported()
+        self.s.material_maps > 0 && self.material_runs()
+    }
+
+    /// Material Maps can draw here: the GPU has BC compression and runs Enhanced Graphics (its row is that menu's).
+    fn material_runs(&self) -> bool {
+        self.enhanced && crate::material::gpu_supported()
     }
 
     /// The material pack's row on or off: Material Maps back to its last strength, or off. False where the GPU can't
-    /// show them (the setting is Unavailable).
+    /// show them (the setting is Unavailable, or left out with Enhanced Graphics).
     fn set_material(&mut self, on: bool) -> bool {
-        if !crate::material::gpu_supported() {
+        if !self.material_runs() {
             return false;
         }
         if self.s.material_maps > 0 {
@@ -3652,5 +3658,9 @@ mod tests {
         off.s.store(&mut back);
         assert_eq!((back.shadows, back.bloom, back.neural), (3, 2, true));
         assert!(!off.warns(&off.find("Background").unwrap()));
+        // The DAT Packs page's material pack switch can't turn Material Maps on either; the strength stays.
+        off.s.material_maps = 3;
+        assert!(!off.material_on() && !off.set_material(false));
+        assert_eq!(off.s.material_maps, 3);
     }
 }
