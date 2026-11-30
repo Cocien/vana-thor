@@ -1640,12 +1640,13 @@ struct GrassIn {
 };
 
 // The wind at a tuft (`pos`, its hash `h`) at clock `now` (60 ticks a second), about -1.2..1.2: one wave rolling over
-// the field, swelling and easing in slow gusts, and a light flutter of the tuft's own. The flutter's speed stays well
-// under the wave's (0.15 x 3.1 against 0.8 x 1.7), so a blade turns back only at the ends of its swing, never twitching
-// back and forth along it.
+// the field, swelling and easing in slow gusts (0.7..1.0), and a light flutter of the tuft's own. Where the wave's
+// speed passes zero, its pull back (at least 0.7 x 1.7^2 = 2.0) beats the flutter's (at most 0.15 x 3.1^2 = 1.4), so a
+// blade turns back only at the ends of its swing, never twitching back and forth along it. A stronger flutter or a
+// deeper gust breaks that.
 fn grass_wind(pos: vec3<f32>, h: f32, now: f32) -> f32 {
     let t = now / 60.0;
-    let gust = 0.8 + 0.2 * sin(t * 0.37 + pos.x * 0.05 - pos.z * 0.04);
+    let gust = 0.85 + 0.15 * sin(t * 0.37 + pos.x * 0.05 - pos.z * 0.04);
     let wave = sin(t * 1.7 + pos.x * 0.31 + pos.z * 0.17);
     let flutter = sin(t * 3.1 + pos.z * 0.83 + h * 0.6);
     return gust * wave + 0.15 * flutter;
