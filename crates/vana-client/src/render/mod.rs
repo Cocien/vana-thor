@@ -6678,7 +6678,7 @@ mod dynamic_shadow_tests {
 
     /// Our character casting into its near map (needs the game's DATs): drawn and looked up without validation errors
     /// at Medium and High, changing part of the frame but not its overall light, and none of it without a caster of
-    /// ours, at Low, or with a focus too large.
+    /// ours, at Low, or with a focus too large. Another character still shades ours.
     #[test]
     fn near_map_draws_our_character() {
         let Ok(gpu) = super::Gpu::headless() else { return };
@@ -6713,7 +6713,10 @@ mod dynamic_shadow_tests {
         let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
         let layers = super::anim::plain_layers(&ch, &idle);
         let depth = super::depth_view(&gpu.device, 256, 256);
-        let mut frame = |r: &mut super::ZoneRenderer, level: u32, ours: bool, radius: f32| {
+        // Another, toward the light: the same body in the light's view, so its shadow covers ours.
+        let mut other = r.new_skinned(&gpu, &ch);
+        let up = super::worldshadow::direction(light(false).dir).unwrap() * -8.0;
+        let mut frame = |r: &mut super::ZoneRenderer, level: u32, ours: bool, radius: f32, two: bool| {
             r.prepare_world_shadow(&gpu, level);
             r.near_focus = Some((Vec3::new(0.0, -1.0, 0.0), radius));
             actor.near_caster = ours;
@@ -6722,8 +6725,11 @@ mod dynamic_shadow_tests {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             r.begin_poses();
             r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], glam::Mat4::IDENTITY, None, &[]);
+            let at = glam::Mat4::from_translation(up);
+            r.pose_actor_gpu(&mut other, &ch, &layers, [0.0; 2], at, None, &[]);
             r.upload_poses(&gpu, &mut enc);
-            r.render(&gpu, &mut enc, &view, &depth, &camera, 1.0, &[&actor]);
+            let both = [&actor, &other];
+            r.render(&gpu, &mut enc, &view, &depth, &camera, 1.0, if two { &both } else { &both[..1] });
             gpu.queue.submit([enc.finish()]);
             let err = pollster::block_on(scope.pop());
             assert!(err.is_none(), "level {level}: {err:?}");
@@ -6731,17 +6737,20 @@ mod dynamic_shadow_tests {
         };
         let sum = |px: &[[u8; 4]]| px.iter().map(|p| p[0] as f32 + p[1] as f32 + p[2] as f32).sum::<f32>();
         // The first frame's mips: warm up.
-        frame(&mut r, 3, true, 1.2);
+        frame(&mut r, 3, true, 1.2, false);
         gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         for level in [2, 3] {
-            let (far, near) = (frame(&mut r, level, false, 1.2), frame(&mut r, level, true, 1.2));
+            let (far, near) = (frame(&mut r, level, false, 1.2, false), frame(&mut r, level, true, 1.2, false));
             let changed = far.iter().zip(&near).filter(|(a, b)| a != b).count();
             assert!(changed > 100, "level {level}: {changed} pixels changed");
             let (a, b) = (sum(&far), sum(&near));
             assert!((a - b).abs() < 0.05 * a, "level {level}: {a} then {b}");
-            assert!(frame(&mut r, level, true, 100.0) == far, "level {level}: too large a body");
+            // The other's shadow stays where ours was erased: all of ours in the shade.
+            let shaded = sum(&frame(&mut r, level, true, 1.2, true));
+            assert!(shaded < 0.95 * b, "level {level}: {b} then {shaded} under another's shadow");
+            assert!(frame(&mut r, level, true, 100.0, false) == far, "level {level}: too large a body");
         }
-        assert!(frame(&mut r, 1, true, 1.2) == frame(&mut r, 1, false, 1.2), "Low has no near map");
+        assert!(frame(&mut r, 1, true, 1.2, false) == frame(&mut r, 1, false, 1.2, false), "Low has no near map");
     }
 
     /// An empty zone renders at every Shadows level, the characters' map drawn and bound, without validation errors;
