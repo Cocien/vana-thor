@@ -1602,3 +1602,87 @@ fn cs_cull_compact(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
         cull_args[o + 4u] = run.out_start;
     }
 }
+
+// ---- Grass (ours, render/grass.rs; Enhanced Graphics' Grass, Off by default) ----
+// Blades standing on the ground, lit as the ground under them is (its normal, its baked light, the zone's lights,
+// shadows and fog): lit_zone with a colour in place of a texture's.
+
+struct GrassU {
+    // x: density, y: range, z: height, w: sway (0 still).
+    info: vec4<f32>,
+};
+@group(2) @binding(0) var<uniform> grass_u: GrassU;
+
+// The share of the places grown at distance d (render/grass.rs keep).
+fn grass_keep(d: f32) -> f32 {
+    let r = grass_u.info.y;
+    return grass_u.info.x * (1.0 - 0.75 * smoothstep(0.3 * r, 0.9 * r, d));
+}
+
+fn grass_hash(p: vec2<f32>) -> vec4<f32> {
+    var q = fract(vec4<f32>(p.xyxy) * vec4<f32>(0.1031, 0.1030, 0.0973, 0.1099));
+    q = q + dot(q, q.wzxy + 33.33);
+    return fract((q.xxyz + q.yzzw) * q.zywx);
+}
+
+@vertex
+fn vs_grass(
+    @builtin(vertex_index) vi: u32,
+    @location(0) pos: vec3<f32>,
+    @location(1) shape: vec4<f32>,
+    @location(2) ground: vec4<f32>,
+    @location(3) light: vec4<f32>,
+) -> VertexOut {
+    let blade = vi / 5u;
+    let corner = vi % 5u;
+    let h = grass_hash(pos.xz * 7.3 + vec2<f32>(f32(blade) * 17.1, f32(blade) * 5.7));
+    let d = distance(pos.xz, u.eye.xz);
+    let keep = grass_keep(d);
+    let reach = 1.0 - smoothstep(0.8 * grass_u.info.y, grass_u.info.y, d);
+    // Eased in over the last of the ranks grown, so a tuft shrinks away instead of popping.
+    let grown = clamp((keep - shape.w) / 0.06, 0.0, 1.0) * reach;
+    let tall = grass_u.info.z * shape.z * (0.6 + 0.8 * h.x) * grown;
+    // Fewer tufts far off stand wider, so a field stays as full.
+    let wide = 0.02 * (0.8 + 0.5 * h.y) * min(sqrt(grass_u.info.x / max(keep, 0.01)), 2.0) * (0.4 + 0.6 * grown);
+    let a = h.z * 6.2832;
+    let side = vec3<f32>(cos(a), 0.0, sin(a));
+    let lean_a = h.w * 6.2832;
+    let lean = vec3<f32>(cos(lean_a), 0.0, sin(lean_a)) * (0.15 + 0.3 * h.x);
+    // The wind: two waves over the field, 60 ticks a second.
+    let t = u.area_info.y / 60.0;
+    let wave = sin(t * 1.7 + pos.x * 0.31 + pos.z * 0.17) + 0.5 * sin(t * 3.1 + pos.z * 0.83 + h.y * 2.0);
+    let sway = vec3<f32>(0.8, 0.0, 0.6) * wave * 0.12 * grass_u.info.w;
+    // Up the blade: corners 0 1 at the root, 2 3 half way, 4 the tip.
+    let k = f32(corner / 2u) * 0.5;
+    let sign = select(1.0, -1.0, corner % 2u == 1u);
+    let half = select(wide * (1.0 - 0.4 * k), 0.0, corner == 4u);
+    let spread = vec3<f32>(h.y - 0.5, 0.0, h.w - 0.5) * 0.4;
+    var world = pos + spread + side * sign * half + (lean + sway) * (tall * k * k);
+    world.y = world.y - tall * k + 0.02;
+    var out: VertexOut;
+    out.world = world;
+    out.clip = u.view_proj * vec4<f32>(world, 1.0);
+    if (grown <= 0.0) {
+        out.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    // The colour of the ground, darker at the root and lighter toward the tip.
+    out.color = light;
+    out.tint = ground.rgb * mix(0.7, 1.25, k) * mix(vec3<f32>(1.0), vec3<f32>(0.95, 1.06, 0.85), k * h.x);
+    let nxz = shape.xy * 2.0 - 1.0;
+    out.normal = normalize(vec3<f32>(nxz.x, -sqrt(max(1.0 - dot(nxz, nxz), 0.01)), nxz.y));
+    out.nscale = 1.0;
+    out.range = distance(world, u.eye.xyz);
+    out.depth = out.clip.w;
+    out.flash = vec2<f32>(0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_grass(in: VertexOut) -> @location(0) vec4<f32> {
+    // The texture's linear colour, as lit_zone and the placeholder shading take it.
+    let t = vec4<f32>(pow(max(in.tint, vec3<f32>(0.0)), vec3<f32>(2.2)), 1.0);
+    if (u.sun.w > 0.5) {
+        return lit_zone(in, t);
+    }
+    return shade(in, t * in.color * 2.0);
+}

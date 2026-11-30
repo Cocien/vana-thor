@@ -58,6 +58,8 @@ pub struct Enhanced {
     pub shadows: u32,
     pub ssao: bool,
     pub indirect_light: bool,
+    /// 0 Off, 1 Low, 2 Medium, 3 High.
+    pub grass: u32,
     pub reflections: bool,
     pub reflect_floors: bool,
     pub material_maps: u32,
@@ -80,6 +82,7 @@ impl Enhanced {
         shadows: 0,
         ssao: false,
         indirect_light: false,
+        grass: 0,
         reflections: false,
         reflect_floors: false,
         material_maps: 0,
@@ -101,6 +104,7 @@ impl Enhanced {
             shadows: c.shadows,
             ssao: c.ssao,
             indirect_light: c.indirect_light,
+            grass: c.grass,
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
             material_maps: c.material_maps,
@@ -150,6 +154,7 @@ impl Enhanced {
         num("SHADOWS", &mut e.shadows)?;
         flag("SSAO", &mut e.ssao)?;
         flag("INDIRECT_LIGHT", &mut e.indirect_light)?;
+        num("GRASS", &mut e.grass)?;
         flag("REFLECTIONS", &mut e.reflections)?;
         flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
         num("MATERIAL_MAPS", &mut e.material_maps)?;

@@ -363,6 +363,14 @@ impl Field {
         out
     }
 
+    /// Scene `zone`'s field from the game's files (a whole scene is read, and dropped again).
+    pub fn read(index: &crate::dat::DatIndex, zone: u32) -> anyhow::Result<Self> {
+        use crate::dat::zone;
+        let keys = zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(index.root()))?)?;
+        let scene = zone::load_scene(&keys, &index.read(zone::file_id(zone))?)?;
+        Ok(Self::build(&scene, colours_of(zone)))
+    }
+
     fn push(&mut self, t: Tri) {
         let Some((lo, hi)) = span(&t.p) else { return };
         let m = Vec3::splat((MARGIN + 1) as f32 * SQUARE / CELLS as f32);

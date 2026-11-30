@@ -33,6 +33,7 @@ pub struct Settings {
     pub shadows: u32,
     pub ssao: bool,
     pub indirect_light: bool,
+    pub grass: u32,
     pub reflections: bool,
     pub reflect_floors: bool,
     pub bloom: u32,
@@ -90,6 +91,7 @@ impl Settings {
             shadows: c.shadows,
             ssao: c.ssao,
             indirect_light: c.indirect_light,
+            grass: c.grass,
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
             bloom: c.bloom,
@@ -144,6 +146,7 @@ impl Settings {
         c.shadows = self.shadows;
         c.ssao = self.ssao;
         c.indirect_light = self.indirect_light;
+        c.grass = self.grass;
         c.reflections = self.reflections;
         c.reflect_floors = self.reflect_floors;
         c.bloom = self.bloom;
@@ -211,6 +214,8 @@ enum Val {
     Ssao,
     /// Enhanced Graphics' Indirect Light (config `indirect_light`).
     IndirectLight,
+    /// Enhanced Graphics' Grass (config `grass`).
+    Grass,
     Reflections,
     Bloom,
     HeightFog,
@@ -481,7 +486,7 @@ const fn row(
     SRow { label, help, val, choices, when }
 }
 
-const TABS: [&str; 13] = [
+const TABS: [&str; 14] = [
     "General",
     "Screen",
     "Textures",
@@ -492,15 +497,16 @@ const TABS: [&str; 13] = [
     "Controls",
     "Enhanced World",
     "Enhanced Effects",
+    "Enhanced Scenery",
     "Upscaling",
     "DAT Packs",
     "Mods",
 ];
 /// Enhanced Graphics' pages (crate::enhanced): left out on an adapter that can't run it.
-const ENHANCED: [usize; 2] = [8, 9];
+const ENHANCED: [usize; 3] = [8, 9, 10];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
-const PACKS: usize = 11;
-const MODS: usize = 12;
+const PACKS: usize = 12;
+const MODS: usize = 13;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
@@ -795,6 +801,16 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")],
             NextZone,
         ),
+    ];
+    // How much of the world there is to see.
+    const ENHANCED_SCENERY: &[SRow] = &[
+        row(
+            "Grass",
+            "Grows grass on the ground around you, where the ground is painted as grass, coloured and lit as it is. Higher is thicker, reaches farther and costs more speed (not retail).",
+            Grass,
+            &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")],
+            Now,
+        ),
         row(
             "Draw Distance",
             "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
@@ -970,8 +986,9 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             GAMEPAD,
             ENHANCED_WORLD,
             ENHANCED_EFFECTS,
+            ENHANCED_SCENERY,
             UPSCALING,
-        ][tab.min(10)],
+        ][tab.min(11)],
     }
 }
 
@@ -1330,6 +1347,7 @@ impl SettingsUi {
             Val::Shadows => self.s.shadows,
             Val::Ssao => self.s.ssao as u32,
             Val::IndirectLight => self.s.indirect_light as u32,
+            Val::Grass => self.s.grass,
             Val::Reflections => self.s.reflections as u32 + (self.s.reflections && self.s.reflect_floors) as u32,
             Val::Bloom => self.s.bloom,
             Val::HeightFog => self.s.height_fog,
@@ -1420,6 +1438,7 @@ impl SettingsUi {
             Val::Shadows => self.s.shadows = x,
             Val::Ssao => self.s.ssao = x != 0,
             Val::IndirectLight => self.s.indirect_light = x != 0,
+            Val::Grass => self.s.grass = x,
             Val::Reflections => (self.s.reflections, self.s.reflect_floors) = (x != 0, x >= 2),
             Val::Bloom => self.s.bloom = x,
             Val::HeightFog => self.s.height_fog = x,
@@ -3606,7 +3625,7 @@ mod tests {
         assert_eq!((back.lighting, old("lamp_lights"), old("smooth_lights")), (1, Some(true), Some(false)));
     }
 
-    /// Where the adapter can't run Enhanced Graphics its two pages and Neural Rendering are left out (the saved values
+    /// Where the adapter can't run Enhanced Graphics its pages and Neural Rendering are left out (the saved values
     /// kept), the pages after them turn as before, and the GPU row says why in plain words.
     #[test]
     fn enhanced_pages_by_adapter() {
@@ -3622,13 +3641,20 @@ mod tests {
         off.enhanced = false;
         assert_eq!(names(&off).len(), TABS.len() - ENHANCED.len());
         assert!(!names(&off).iter().any(|t| t.starts_with("Enhanced")));
-        for label in
-            ["Lighting", "Shadows", "Bloom", "Draw Distance", "Material Maps", "Anti-aliasing", "Neural Rendering"]
-        {
+        for label in [
+            "Lighting",
+            "Shadows",
+            "Bloom",
+            "Draw Distance",
+            "Grass",
+            "Material Maps",
+            "Anti-aliasing",
+            "Neural Rendering",
+        ] {
             assert!(off.item(label).is_none(), "{label}");
         }
         // Upscaling keeps its other rows; the Mods pages are where they were.
-        off.goto(10, 1);
+        off.goto(PACKS - 1, 1);
         assert_eq!(off.tabs()[off.tab], "Upscaling");
         assert!(off.rows().iter().all(|r| !matches!(r.val, Val::Neural)) && !off.rows().is_empty());
         off.goto(MODS, 1);

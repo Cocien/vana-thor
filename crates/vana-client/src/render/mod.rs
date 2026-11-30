@@ -13,6 +13,7 @@ pub mod fog;
 pub mod fsr1;
 pub mod godrays;
 pub mod gputime;
+pub mod grass;
 pub mod invwin;
 pub mod lampshadow;
 pub mod leak;
@@ -70,6 +71,8 @@ pub struct PipeCache {
     anim: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     cloth: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     zone: std::sync::Mutex<HashMap<wgpu::TextureFormat, ZonePipes>>,
+    /// Grass (render/grass.rs), made at its first use.
+    grass: std::sync::Mutex<HashMap<wgpu::TextureFormat, (wgpu::BindGroupLayout, wgpu::RenderPipeline)>>,
     /// The material maps of a texture without any: a flat normal, roughness 1, metal 0.
     flat_material: std::sync::OnceLock<(wgpu::TextureView, wgpu::TextureView)>,
 }
@@ -90,6 +93,14 @@ impl PipeCache {
     pub fn zone(&self, format: wgpu::TextureFormat) -> ZonePipes {
         let mut z = self.zone.lock().unwrap_or_else(|e| e.into_inner());
         z.entry(format).or_insert_with(|| ZonePipes::new(&self.device, format)).clone()
+    }
+
+    pub fn grass(&self, format: wgpu::TextureFormat) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+        let zone = self.zone(format);
+        let mut g = self.grass.lock().unwrap_or_else(|e| e.into_inner());
+        g.entry(format)
+            .or_insert_with(|| grass::pipeline(&self.device, &zone.globals_layout, &zone.texture_layout, format))
+            .clone()
     }
 }
 
@@ -326,6 +337,7 @@ impl Gpu {
             anim: Default::default(),
             cloth: Default::default(),
             zone: Default::default(),
+            grass: Default::default(),
             flat_material: Default::default(),
         });
         let max_texture_2d = device.limits().max_texture_dimension_2d;
@@ -700,6 +712,8 @@ pub struct ZoneRenderer {
     list_mask: Option<(Vec<bool>, Vec<bool>, f32)>,
     /// Ambient occlusion on the scenery (render/ssao.rs; prepare_ssao).
     ssao: Option<ssao::Ssao>,
+    /// Grass (ours, render/grass.rs; prepare_grass).
+    grass: Option<grass::Grass>,
     /// Water reflections (ours, render/reflect.rs): the zone's water faces, and the pass while the option is on.
     water: std::sync::Arc<reflect::WaterSurface>,
     floors: std::sync::Arc<reflect::WaterSurface>,
@@ -3360,6 +3374,7 @@ impl ZoneRenderer {
             shadow_cull: Default::default(),
             list_mask: None,
             ssao: None,
+            grass: None,
             water: geo.water.clone(),
             floors: geo.floors.clone(),
             levels: geo.levels.clone(),
@@ -4927,10 +4942,24 @@ impl ZoneRenderer {
             let ssao_now = mode == 2 && self.ssao.is_some();
             // The upscaler's snapshots: after the opaque scenery (and its occlusion), and after the blended.
             let snap_now = (mode == 2 || mode == 4) && self.snaps.is_some();
-            if ssao_now || snap_now {
+            // Grass: on the opaque scenery, after its occlusion (which is the ground's, not the blades').
+            let grass_now = self.grass.as_ref().filter(|_| mode == 2);
+            if ssao_now || snap_now || grass_now.is_some() {
                 drop(pass);
                 if let Some(a) = self.ssao.as_ref().filter(|_| ssao_now) {
                     a.draw(gpu, encoder, color, depth, vp, camera.eye);
+                }
+                if let Some(g) = grass_now {
+                    let target = [Some(wgpu::RenderPassColorAttachment {
+                        view: color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })];
+                    let mut pass = encoder.begin_render_pass(&grass::pass_over(&target, depth));
+                    pass.set_bind_group(0, &self.globals, &[]);
+                    pass.set_bind_group(1, &self.textures[0], &[]);
+                    g.draw(&mut pass, vp, camera.eye);
                 }
                 if let Some((scene, s)) = self.snaps.as_ref().filter(|_| snap_now) {
                     upscale::snap(encoder, scene, &s[if mode == 2 { 0 } else { 1 }]);
@@ -5708,6 +5737,38 @@ impl ZoneRenderer {
         }
         let format = self.color_format;
         self.ssao.get_or_insert_with(|| ssao::Ssao::new(gpu, format)).resize(gpu, size);
+    }
+
+    /// Grass (ours) at config `grass` around the camera in scene `scene`, or off; `load` builds the scene's ground on a
+    /// worker. `sway`: 0 still to 1. `wait`: until all in reach is there (the shot tools).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_grass(
+        &mut self,
+        gpu: &Gpu,
+        setting: u32,
+        scene: u16,
+        eye: Vec3,
+        sway: f32,
+        wait: bool,
+        load: impl FnOnce() -> Result<crate::grass::Field> + Send + 'static,
+    ) {
+        let Some(level) = grass::level(setting).map(|l| l.within(self.clip[0])) else {
+            self.grass = None;
+            return;
+        };
+        if self.grass.as_ref().is_none_or(|g| !g.matches(scene)) {
+            let pipe = gpu.pipes.grass(self.color_format);
+            self.grass = Some(grass::Grass::new(gpu, pipe, scene, level, load));
+        }
+        if let Some(g) = &mut self.grass {
+            g.set_level(level);
+            g.update(gpu, eye, sway, wait);
+        }
+    }
+
+    /// The grass's squares and tufts held, and the tufts drawn (diagnostics).
+    pub fn grass_stats(&self, camera: &Camera, aspect: f32) -> Option<(usize, usize, u32)> {
+        self.grass.as_ref().map(|g| g.stats(camera.view_proj(aspect), camera.eye))
     }
 
     /// Water reflections (ours) on or off; made at the first use in a zone with water.
