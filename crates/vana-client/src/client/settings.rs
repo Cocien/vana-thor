@@ -34,6 +34,8 @@ pub struct Settings {
     pub ssao: bool,
     pub indirect_light: bool,
     pub grass: u32,
+    pub grass_height: u32,
+    pub grass_width: u32,
     pub reflections: bool,
     pub reflect_floors: bool,
     pub bloom: u32,
@@ -92,6 +94,8 @@ impl Settings {
             ssao: c.ssao,
             indirect_light: c.indirect_light,
             grass: c.grass,
+            grass_height: c.grass_height,
+            grass_width: c.grass_width,
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
             bloom: c.bloom,
@@ -147,6 +151,8 @@ impl Settings {
         c.ssao = self.ssao;
         c.indirect_light = self.indirect_light;
         c.grass = self.grass;
+        c.grass_height = self.grass_height;
+        c.grass_width = self.grass_width;
         c.reflections = self.reflections;
         c.reflect_floors = self.reflect_floors;
         c.bloom = self.bloom;
@@ -216,6 +222,9 @@ enum Val {
     IndirectLight,
     /// Enhanced Graphics' Grass (config `grass`).
     Grass,
+    /// Its blades' size (config `grass_height`, `grass_width`).
+    GrassHeight,
+    GrassWidth,
     Reflections,
     Bloom,
     HeightFog,
@@ -485,6 +494,18 @@ const fn row(
 ) -> SRow {
     SRow { label, help, val, choices, when }
 }
+
+/// Grass Height and Width.
+const GRASS_SIZES: &[(u32, &str)] = &[
+    (50, "50%"),
+    (75, "75%"),
+    (100, "100%"),
+    (125, "125%"),
+    (150, "150%"),
+    (200, "200%"),
+    (250, "250%"),
+    (300, "300%"),
+];
 
 const TABS: [&str; 14] = [
     "General",
@@ -811,6 +832,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")],
             Now,
         ),
+        row(
+            "Grass Height",
+            "How tall the grass of the Grass setting stands (not retail).",
+            GrassHeight,
+            GRASS_SIZES,
+            Now,
+        ),
+        row("Grass Width", "How wide the blades of the Grass setting are (not retail).", GrassWidth, GRASS_SIZES, Now),
         row(
             "Draw Distance",
             "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
@@ -1348,6 +1377,8 @@ impl SettingsUi {
             Val::Ssao => self.s.ssao as u32,
             Val::IndirectLight => self.s.indirect_light as u32,
             Val::Grass => self.s.grass,
+            Val::GrassHeight => self.s.grass_height,
+            Val::GrassWidth => self.s.grass_width,
             Val::Reflections => self.s.reflections as u32 + (self.s.reflections && self.s.reflect_floors) as u32,
             Val::Bloom => self.s.bloom,
             Val::HeightFog => self.s.height_fog,
@@ -1439,6 +1470,8 @@ impl SettingsUi {
             Val::Ssao => self.s.ssao = x != 0,
             Val::IndirectLight => self.s.indirect_light = x != 0,
             Val::Grass => self.s.grass = x,
+            Val::GrassHeight => self.s.grass_height = x,
+            Val::GrassWidth => self.s.grass_width = x,
             Val::Reflections => (self.s.reflections, self.s.reflect_floors) = (x != 0, x >= 2),
             Val::Bloom => self.s.bloom = x,
             Val::HeightFog => self.s.height_fog = x,

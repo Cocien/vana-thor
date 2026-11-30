@@ -456,6 +456,9 @@ pub struct Config {
     pub indirect_light: bool,
     /// Grass on the ground around the camera (render/grass.rs): 0 Off, 1 Low, 2 Medium, 3 High. Not a retail option.
     pub grass: u32,
+    /// With `grass`: the blades' height and width, percent (100 as made).
+    pub grass_height: u32,
+    pub grass_width: u32,
     /// Reflections on water (render/reflect.rs). Not a retail option.
     pub reflections: bool,
     /// With `reflections`, polished floors reflect too (render/reflect.rs). Not a retail option.
@@ -857,6 +860,8 @@ impl Default for Config {
             ssao: false,
             indirect_light: false,
             grass: 0,
+            grass_height: 100,
+            grass_width: 100,
             reflections: false,
             reflect_floors: false,
             bloom: 0,

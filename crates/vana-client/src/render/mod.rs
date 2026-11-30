@@ -72,7 +72,7 @@ pub struct PipeCache {
     cloth: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     zone: std::sync::Mutex<HashMap<wgpu::TextureFormat, ZonePipes>>,
     /// Grass (render/grass.rs), made at its first use.
-    grass: std::sync::Mutex<HashMap<wgpu::TextureFormat, (wgpu::BindGroupLayout, wgpu::RenderPipeline)>>,
+    grass: std::sync::Mutex<HashMap<wgpu::TextureFormat, grass::Pipes>>,
     /// The material maps of a texture without any: a flat normal, roughness 1, metal 0.
     flat_material: std::sync::OnceLock<(wgpu::TextureView, wgpu::TextureView)>,
 }
@@ -95,11 +95,11 @@ impl PipeCache {
         z.entry(format).or_insert_with(|| ZonePipes::new(&self.device, format)).clone()
     }
 
-    pub fn grass(&self, format: wgpu::TextureFormat) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+    pub fn grass(&self, format: wgpu::TextureFormat) -> grass::Pipes {
         let zone = self.zone(format);
         let mut g = self.grass.lock().unwrap_or_else(|e| e.into_inner());
         g.entry(format)
-            .or_insert_with(|| grass::pipeline(&self.device, &zone.globals_layout, &zone.texture_layout, format))
+            .or_insert_with(|| grass::pipes(&self.device, &zone.globals_layout, &zone.texture_layout, format))
             .clone()
     }
 }
@@ -2541,7 +2541,7 @@ impl ZonePipes {
 pub const LIGHTS: usize = 256;
 /// Ours: how far past an instance's bounding sphere a lamp's light is offered to it (set_lamps; the light's range
 /// cuts it in the shader).
-const LAMP_REACH: f32 = 16.0;
+pub(crate) const LAMP_REACH: f32 = 16.0;
 
 /// A scenery instance: the placement matrix and its four point lights (table slot + 1, 0 = none).
 #[repr(C)]
@@ -4527,6 +4527,7 @@ impl ZoneRenderer {
         actors: &[&ActorGpu],
         done: u64,
         zone: (&wgpu::Buffer, Option<Culled>),
+        (vp, eye): (Mat4, Vec3),
     ) {
         let Some(t) = &self.motion_target else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4549,6 +4550,11 @@ impl ZoneRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        // The grass's sway needs no actor posed.
+        if let Some(g) = &self.grass {
+            pass.set_bind_group(0, &self.globals, &[]);
+            g.draw_motion(gpu, &mut pass, t, self.now, (vp, eye));
+        }
         let (Some((pose, group, _)), Some(m)) = (&self.pose_gpu, &self.motion_prev) else { return };
         let prev_ok = self.motion_copied.get().wrapping_add(1) == self.pose_frame;
         let (last_now, last_voyage) = if prev_ok { self.motion_last.get() } else { (self.now, self.voyage) };
@@ -5134,7 +5140,7 @@ impl ZoneRenderer {
             }
         }
         drop(pass);
-        self.draw_motion(gpu, encoder, depth, actors, done, (zone_inst, zone_args));
+        self.draw_motion(gpu, encoder, depth, actors, done, (zone_inst, zone_args), (vp, camera.eye));
         if self.defer_faded {
             self.faded_slot.set(slot);
             return;
@@ -5740,7 +5746,7 @@ impl ZoneRenderer {
     }
 
     /// Grass (ours) at config `grass` around the camera in scene `scene`, or off; `load` builds the scene's ground on a
-    /// worker. `sway`: 0 still to 1. `wait`: until all in reach is there (the shot tools).
+    /// worker. `wait`: until all in reach is there (the shot tools).
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_grass(
         &mut self,
@@ -5748,7 +5754,7 @@ impl ZoneRenderer {
         setting: u32,
         scene: u16,
         eye: Vec3,
-        sway: f32,
+        shape: grass::Shape,
         wait: bool,
         load: impl FnOnce() -> Result<crate::grass::Field> + Send + 'static,
     ) {
@@ -5762,7 +5768,9 @@ impl ZoneRenderer {
         }
         if let Some(g) = &mut self.grass {
             g.set_level(level);
-            g.update(gpu, eye, sway, wait);
+            // The lamps Lighting Enhanced lit, as the ground's instances have them (apply_lamps).
+            g.set_lamps(&self.lamps_last);
+            g.update(gpu, eye, shape, wait);
         }
     }
 
@@ -6790,6 +6798,77 @@ mod faded_tests {
             packed: None,
             skin: None,
         }
+    }
+
+    /// Grass around the camera draws, and its sway into the upscaler's motion, without validation errors; off, nothing
+    /// is kept.
+    #[test]
+    fn zone_renders_with_grass() {
+        let Ok(gpu) = super::Gpu::headless() else { return };
+        let scene = crate::dat::zone::ZoneScene {
+            regions: vec![],
+            collision: None,
+            placements: vec![],
+            meshes: vec![],
+            textures: vec![],
+            warnings: vec![],
+            light_keys: vec![],
+            paths: Default::default(),
+            camera_lists: Default::default(),
+            list_base: 0,
+            sway: Default::default(),
+            bumps: vec![],
+            floors: vec![],
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = super::ZoneRenderer::new(&gpu, &scene, format);
+        let target = |format| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let tex = target(format);
+        let depth = super::depth_view(&gpu.device, 64, 64);
+        let camera = super::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: glam::Vec3::new(8.0, -2.0, 2.0),
+            target: glam::Vec3::new(8.0, 0.0, 10.0),
+            up: glam::Vec3::NEG_Y,
+            fov_y: 1.0,
+        };
+        let shape = super::grass::Shape::of(100, 100, 1.0, 1.0);
+        for setting in [3, 1, 0] {
+            let field = crate::grass::test_meadow();
+            r.prepare_grass(&gpu, setting, 1, camera.eye, shape, true, move || Ok(field));
+            let drawn = r.grass_stats(&camera, 1.0).map(|s| s.2);
+            assert_eq!(drawn.is_some_and(|n| n > 0), setting != 0, "{setting}: {drawn:?}");
+            r.motion_target = Some(super::upscale::MotionTarget {
+                view: target(super::upscale::OBJECT_MOTION_FORMAT).create_view(&Default::default()),
+                vp: camera.view_proj(1.0),
+                prev_vp: camera.view_proj(1.0),
+                size: [64, 64],
+            });
+            // Nobody posed: the sway's motion does not wait for an actor.
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            for now in [100.0, 101.0] {
+                r.now = now;
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
+                gpu.queue.submit([enc.finish()]);
+            }
+            assert!(r.motion_prev.is_none());
+            assert_eq!(r.grass.as_ref().map(|g| g.motion_from()), (setting != 0).then_some(Some(100.0)));
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "{setting}: {err:?}");
+        }
+        assert!(r.grass.is_none());
     }
 
     /// An empty zone renders at every Shadows level with a character drawn into a lamp's shadow map, the maps made,

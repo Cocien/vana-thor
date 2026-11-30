@@ -1610,6 +1610,8 @@ fn cs_cull_compact(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
 struct GrassU {
     // x: density, y: range, z: height, w: sway (0 still).
     info: vec4<f32>,
+    // x: the blades' width (1 as made); y: the light they keep (less on wet ground).
+    more: vec4<f32>,
 };
 @group(2) @binding(0) var<uniform> grass_u: GrassU;
 
@@ -1625,55 +1627,93 @@ fn grass_hash(p: vec2<f32>) -> vec4<f32> {
     return fract((q.xxyz + q.yzzw) * q.zywx);
 }
 
-@vertex
-fn vs_grass(
+struct GrassIn {
     @builtin(vertex_index) vi: u32,
     @location(0) pos: vec3<f32>,
     @location(1) shape: vec4<f32>,
     @location(2) ground: vec4<f32>,
+    // rgb: the ground's baked light; a: its area slot / 255.
     @location(3) light: vec4<f32>,
-) -> VertexOut {
-    let blade = vi / 5u;
-    let corner = vi % 5u;
-    let h = grass_hash(pos.xz * 7.3 + vec2<f32>(f32(blade) * 17.1, f32(blade) * 5.7));
-    let d = distance(pos.xz, u.eye.xz);
+    @location(4) lights: vec4<u32>,
+};
+
+// A blade's corner in the world, at clock `now` (60 ticks a second); w: how far the tuft has grown (0 none).
+fn grass_corner(v: GrassIn, now: f32) -> vec4<f32> {
+    let blade = v.vi / 5u;
+    let corner = v.vi % 5u;
+    let h = grass_hash(v.pos.xz * 7.3 + vec2<f32>(f32(blade) * 17.1, f32(blade) * 5.7));
+    let d = distance(v.pos.xz, u.eye.xz);
     let keep = grass_keep(d);
     let reach = 1.0 - smoothstep(0.8 * grass_u.info.y, grass_u.info.y, d);
     // Eased in over the last of the ranks grown, so a tuft shrinks away instead of popping.
-    let grown = clamp((keep - shape.w) / 0.06, 0.0, 1.0) * reach;
-    let tall = grass_u.info.z * shape.z * (0.6 + 0.8 * h.x) * grown;
+    let grown = clamp((keep - v.shape.w) / 0.06, 0.0, 1.0) * reach;
+    let tall = grass_u.info.z * v.shape.z * (0.6 + 0.8 * h.x) * grown;
     // Fewer tufts far off stand wider, so a field stays as full.
-    let wide = 0.02 * (0.8 + 0.5 * h.y) * min(sqrt(grass_u.info.x / max(keep, 0.01)), 2.0) * (0.4 + 0.6 * grown);
+    let wide = 0.02 * grass_u.more.x * (0.8 + 0.5 * h.y) * min(sqrt(grass_u.info.x / max(keep, 0.01)), 2.0)
+        * (0.4 + 0.6 * grown);
     let a = h.z * 6.2832;
     let side = vec3<f32>(cos(a), 0.0, sin(a));
     let lean_a = h.w * 6.2832;
     let lean = vec3<f32>(cos(lean_a), 0.0, sin(lean_a)) * (0.15 + 0.3 * h.x);
-    // The wind: two waves over the field, 60 ticks a second.
-    let t = u.area_info.y / 60.0;
-    let wave = sin(t * 1.7 + pos.x * 0.31 + pos.z * 0.17) + 0.5 * sin(t * 3.1 + pos.z * 0.83 + h.y * 2.0);
+    // The wind: two waves over the field.
+    let t = now / 60.0;
+    let wave = sin(t * 1.7 + v.pos.x * 0.31 + v.pos.z * 0.17) + 0.5 * sin(t * 3.1 + v.pos.z * 0.83 + h.y * 2.0);
     let sway = vec3<f32>(0.8, 0.0, 0.6) * wave * 0.12 * grass_u.info.w;
     // Up the blade: corners 0 1 at the root, 2 3 half way, 4 the tip.
-    let k = f32(corner / 2u) * 0.5;
+    let k = grass_up(corner);
     let sign = select(1.0, -1.0, corner % 2u == 1u);
     let half = select(wide * (1.0 - 0.4 * k), 0.0, corner == 4u);
     let spread = vec3<f32>(h.y - 0.5, 0.0, h.w - 0.5) * 0.4;
-    var world = pos + spread + side * sign * half + (lean + sway) * (tall * k * k);
+    var world = v.pos + spread + side * sign * half + (lean + sway) * (tall * k * k);
     world.y = world.y - tall * k + 0.02;
+    return vec4<f32>(world, grown);
+}
+
+fn grass_up(corner: u32) -> f32 {
+    return f32(corner / 2u) * 0.5;
+}
+
+@vertex
+fn vs_grass(v: GrassIn) -> VertexOut {
+    let c = grass_corner(v, u.area_info.y);
+    let k = grass_up(v.vi % 5u);
+    let hue = grass_hash(v.pos.xz * 7.3 + vec2<f32>(f32(v.vi / 5u) * 17.1, f32(v.vi / 5u) * 5.7)).x;
     var out: VertexOut;
-    out.world = world;
-    out.clip = u.view_proj * vec4<f32>(world, 1.0);
-    if (grown <= 0.0) {
+    out.world = c.xyz;
+    out.clip = u.view_proj * vec4<f32>(c.xyz, 1.0);
+    if (c.w <= 0.0) {
         out.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     // The colour of the ground, darker at the root and lighter toward the tip.
-    out.color = light;
-    out.tint = ground.rgb * mix(0.7, 1.25, k) * mix(vec3<f32>(1.0), vec3<f32>(0.95, 1.06, 0.85), k * h.x);
-    let nxz = shape.xy * 2.0 - 1.0;
+    out.color = vec4<f32>(v.light.rgb, 1.0);
+    out.tint = v.ground.rgb * mix(0.7, 1.25, k) * mix(vec3<f32>(1.0), vec3<f32>(0.95, 1.06, 0.85), k * hue) * grass_u.more.y;
+    let nxz = v.shape.xy * 2.0 - 1.0;
     out.normal = normalize(vec3<f32>(nxz.x, -sqrt(max(1.0 - dot(nxz, nxz), 0.01)), nxz.y));
     out.nscale = 1.0;
-    out.range = distance(world, u.eye.xyz);
+    // The ground's lamps as its scenery has them: per vertex in retail's lighting, else per pixel from `lights`.
+    out.lights = v.lights;
+    if (u.modes.y < 0.5 && any(v.lights != vec4<u32>(0u))) {
+        out.point = clamp(v.light.rgb * ff_points(v.lights, c.xyz, out.normal), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    out.area = u32(v.light.a * 255.0 + 0.5);
+    out.range = distance(c.xyz, u.eye.xyz);
     out.depth = out.clip.w;
     out.flash = vec2<f32>(0.0, 1.0);
+    return out;
+}
+
+// The upscaler's motion of the sway: the blade now and at last frame's clock.
+@vertex
+fn vs_grass_motion(v: GrassIn) -> MotionOut {
+    let c = grass_corner(v, u.area_info.y);
+    let p = grass_corner(v, motion_u.size.z);
+    var out: MotionOut;
+    out.clip = u.view_proj * vec4<f32>(c.xyz, 1.0);
+    if (c.w <= 0.0) {
+        out.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    out.cur = motion_u.vp * vec4<f32>(c.xyz, 1.0);
+    out.prev = motion_u.prev_vp * vec4<f32>(p.xyz, 1.0);
     return out;
 }
 

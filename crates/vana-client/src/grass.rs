@@ -79,6 +79,10 @@ pub struct Tuft {
     /// The ground texture's colour there, and its baked vertex light (RGB, 0x80 neutral as the game's).
     pub ground: [u8; 3],
     pub light: [u8; 3],
+    /// The ground's point lights (slot + 1 in the zone's table, 0 none) and its area's slot (0 the zone's), as
+    /// render/mod.rs gives its placement.
+    pub lights: [u8; 4],
+    pub area: u8,
 }
 
 /// A ground texture's small copy, RGBA (a solid layer's alpha is not coverage and is not read).
@@ -152,6 +156,8 @@ struct Tri {
     light: [[u8; 4]; 3],
     normal: [Vec3; 3],
     picture: u32,
+    lights: [u8; 4],
+    area: u8,
     /// A layer blended over the ground by its texture's and its vertices' alpha.
     blended: bool,
 }
@@ -180,6 +186,8 @@ struct Layer {
     pos: Vec3,
     normal: Vec3,
     light: [u8; 3],
+    lights: [u8; 4],
+    area: u8,
     colour: [f32; 3],
     /// How much of a blended layer shows; none for a solid one.
     alpha: Option<f32>,
@@ -246,6 +254,24 @@ fn draws(x: i32, z: i32) -> [f32; 4] {
     })
 }
 
+/// The zone's area slots, in the order its scenery's are given (render::ZoneGeometry::area_keys).
+fn area_keys(scene: &ZoneScene) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for p in scene.placements.iter().filter(|p| p.drawn() && p.area != 0) {
+        if !out.contains(&p.area) && out.len() + 1 < crate::render::AREAS {
+            out.push(p.area);
+        }
+    }
+    out
+}
+
+/// A placement's light key as its slot + 1 in the zone's table (those that fit a byte); 0 none, nor for the keys the
+/// scenery pass skips ('c', FUN_10175ac0).
+fn light_slot(keys: &[u32], key: u32) -> u8 {
+    let known = keys.iter().take(255).position(|&k| k == key);
+    known.filter(|_| key != 0 && key as u8 != b'c').map_or(0, |i| i as u8 + 1)
+}
+
 /// Where a cell's candidate stands (x, z).
 fn candidate(x: i32, z: i32) -> [f32; 2] {
     let (d, side) = (draws(x, z), SQUARE / CELLS as f32);
@@ -307,7 +333,10 @@ impl Field {
         let meshes: HashMap<&str, &crate::dat::zone::Mmb> = scene.meshes.iter().map(|m| (m.name.as_str(), m)).collect();
         let mut pictures: HashMap<&str, Option<u32>> = HashMap::new();
         // Doors and lifts move, a voyage's world sails, a stand-in goes when its sub-area loads: none of them is ground.
+        let areas = area_keys(scene);
         for p in scene.placements.iter().filter(|p| p.id == 0 && !p.world && p.link == 0) {
+            let area = areas.iter().position(|&k| k == p.area).map_or(0, |i| i as u8 + 1);
+            let lights = p.lights.map(|k| light_slot(&scene.light_keys, k));
             let high = &p.lod_names(|n| meshes.contains_key(n))[2];
             let Some(mesh) = meshes.get(high.as_ref()) else { continue };
             // `_` meshes are the alpha-tested ones, animated ones sway: plants.
@@ -350,6 +379,8 @@ impl Field {
                         }),
                         normal,
                         picture,
+                        lights,
+                        area,
                         blended: model.blending & 0x8000 != 0,
                     });
                 }
@@ -419,6 +450,8 @@ impl Field {
                         normal: (t.normal[0] * w[0] + t.normal[1] * w[1] + t.normal[2] * w[2])
                             .normalize_or(Vec3::NEG_Y),
                         light: std::array::from_fn(|k| mix(&|j| t.light[j][k] as f32) as u8),
+                        lights: t.lights,
+                        area: t.area,
                         colour: [r, g, b].map(|v| v as f32),
                         alpha: t.blended.then(|| (a as f32 * va * 2.0 / (255.0 * 255.0)).min(1.0)),
                     });
@@ -438,7 +471,16 @@ impl Field {
                 let rank = draws(cell.0, cell.1)[2];
                 let slope = ((-top.normal.y - MIN_UP) / (0.94 - MIN_UP)).clamp(0.0, 1.0);
                 let size = 0.4 + 0.6 * slope;
-                let tuft = Tuft { pos: top.pos, normal: top.normal, rank, size, ground, light: top.light };
+                let tuft = Tuft {
+                    pos: top.pos,
+                    normal: top.normal,
+                    rank,
+                    size,
+                    ground,
+                    light: top.light,
+                    lights: top.lights,
+                    area: top.area,
+                };
                 by_cell.entry(cell).or_default().push(spots.len() as u32);
                 spots.push(Spot { cell, tuft });
             }
@@ -471,6 +513,12 @@ fn spread(s: &Spot, spots: &[Spot], by_cell: &HashMap<(i32, i32), Vec<u32>>) -> 
         })
     };
     RING.iter().filter(|&&d| grows(d)).count() as u32
+}
+
+/// A flat green field over x / z 0..32 (the renderer's tests).
+#[cfg(test)]
+pub fn test_meadow() -> Field {
+    tests::meadow_field()
 }
 
 #[cfg(test)]
@@ -564,6 +612,11 @@ mod tests {
     fn meadow(floors: &[(f32, u8, u32)]) -> Vec<Tuft> {
         let s = scene(vec![quad("g", "t", 0, 0x80, |_, _| 0.0)], vec![plain("t", GREEN)], floors);
         Field::build(&s, Colours::Green).square(0, 0)
+    }
+
+    pub fn meadow_field() -> Field {
+        let s = scene(vec![quad("g", "t", 0, 0x80, |_, _| 0.0)], vec![plain("t", GREEN)], &[]);
+        Field::build(&s, Colours::Green)
     }
 
     #[test]
@@ -671,6 +724,8 @@ mod tests {
             pos: Vec3::new(0.0, y, 0.0),
             normal: Vec3::NEG_Y,
             light: [0x80; 3],
+            lights: [0; 4],
+            area: 0,
             colour,
             alpha: Some(alpha),
         };
@@ -710,6 +765,20 @@ mod tests {
         assert_eq!(grow(flat("g"), &|p| p.world = true), 0);
         assert_eq!(grow(flat("g"), &|p| p.link = 7), 0);
         assert_eq!(grow(flat("g"), &|p| p.scale[1] = 0.0), 0);
+    }
+
+    /// The ground's lights and area come from its placement, in the slots the scenery's geometry gives them.
+    #[test]
+    fn lights_and_areas() {
+        let c = u32::from_le_bytes(*b"c001");
+        let mut s = scene(vec![quad("g", "t", 0, 0x80, |_, _| 0.0)], vec![plain("t", GREEN)], &[]);
+        s.light_keys = vec![5, 6, c];
+        s.placements[0].lights = [6, 0, c, 9];
+        s.placements[0].area = 77;
+        s.placements.insert(0, Placement { area: 11, ..placement("none") });
+        let t = Field::build(&s, Colours::Green).square(0, 0);
+        assert!(!t.is_empty() && t.iter().all(|t| t.lights == [2, 0, 0, 0] && t.area == 2));
+        assert_eq!(area_keys(&s), crate::render::ZoneGeometry::build(&s).area_keys);
     }
 
     /// A triangle too long or not finite is left out, of the ground and of the floors.
