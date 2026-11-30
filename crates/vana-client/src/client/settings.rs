@@ -1612,6 +1612,8 @@ impl SettingsUi {
             Val::ResetPlaces => (self.profiles.len() + 2, self.ui_pick),
             Val::Music => (21, (self.s.music / 5) as usize),
             Val::Effects => (21, (self.s.effects / 5) as usize),
+            // The nearest stop: a config may hold any share.
+            Val::GrassPlant(_) => (r.choices.len(), ((self.get(r.val) as usize + 5) / 10).min(r.choices.len() - 1)),
             Val::ModernOpacity => (19, (self.s.modern_opacity.clamp(10, 100) / 5 - 2) as usize),
             v => {
                 let list: Vec<u32> = r.choices.iter().map(|c| c.0).collect();
@@ -2281,7 +2283,10 @@ impl SettingsUi {
                 self.sounds.push(Se::Select);
             }
             Ctl::Slider => {
-                if self.stops(&r).1 != x {
+                // A share between two stops moves to the one it is shown at too.
+                let between =
+                    matches!(r.val, Val::GrassPlant(_)) && r.choices.get(x).is_some_and(|c| c.0 != self.get(r.val));
+                if between || self.stops(&r).1 != x {
                     self.set_stop(&r, x);
                     if !click {
                         self.sounds.push(Se::Cursor);
@@ -3752,6 +3757,14 @@ mod tests {
         ui.item_set("Grass Range", 4, true);
         ui.s.store(&mut back);
         assert_eq!((shares(&back.grass_plants), back.grass_plants.len(), back.grass_range), (DEFAULT, 0, 96));
+        // A hand-set share between stops shows by the nearest, and every stop can be reached from it.
+        for (x, want) in [(4, 40), (0, 0), (3, 30)] {
+            ui.s.grass_plants.insert("riverne".into(), 35);
+            let r = ui.find("Riverne Grass").unwrap();
+            assert_eq!((ui.stops(&r), ui.shown(&r)), ((11, 4), "35".to_string()));
+            ui.item_set("Riverne Grass", x, true);
+            assert_eq!(shares(&ui.s.grass_plants)[6], want);
+        }
     }
 
     /// Where the adapter can't run Enhanced Graphics its pages and Neural Rendering are left out (the saved values

@@ -104,7 +104,7 @@ impl Level {
 /// A blade's height at size 1, world units.
 const HEIGHT: f32 = 0.42;
 /// What a plant at size 1 stays within, up and aside (the largest it is drawn, zone.wgsl plant_corner).
-const PLANT_REACH: f32 = 1.6;
+const PLANT_REACH: f32 = 1.75;
 /// Squares asked of the worker and not back yet, at most; and taken up in a frame.
 const IN_FLIGHT: usize = 12;
 const UPLOADS: usize = 4;
@@ -1115,13 +1115,14 @@ mod tests {
         assert!(list.iter().zip(&tufts).all(|(a, b)| bytemuck::bytes_of(a) == bytemuck::bytes_of(&b.tuft)));
     }
 
-    /// Every plant stays within what the squares' boxes allow for, and every layer has a size the shader's array holds.
+    /// Every plant stays within what the squares' boxes allow for (its height and its foot's lift along the steepest
+    /// slope that grows it whole; aside it reaches less), and every layer has a size the shader's array holds.
     #[test]
     fn plants_fit() {
         assert!(
             super::plant_sizes()
                 .iter()
-                .all(|s| s[0] > 0.0 && s[1] > 0.0 && 1.3 * s[1].max(0.5 * s[0] + 0.15) <= PLANT_REACH)
+                .all(|s| s[0] > 0.0 && s[1] > 0.0 && 1.25 * (s[1] + 0.5 * s[0] * 0.37 + 0.02) <= PLANT_REACH)
         );
         let wgsl = include_str!("zone.wgsl");
         assert!(wgsl.contains(&format!("sizes: array<vec4<f32>, {LAYERS}>")), "{LAYERS} layers");

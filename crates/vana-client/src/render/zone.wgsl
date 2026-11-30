@@ -1768,13 +1768,14 @@ fn vs_plant(v: GrassIn) -> VertexOut {
     out.uv = c.uv;
     // Darker at the root, among the others, and on dark ground (a plant of a bright zone would glow in a dark one).
     let ground = clamp(0.35 + 1.6 * dot(v.ground.rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.45, 1.15);
-    out.color = vec4<f32>(v.light.rgb * (mix(0.65, 1.0, c.up) * ground * grass_u.more.y), 1.0);
+    let light = v.light.rgb * (mix(0.65, 1.0, c.up) * ground * grass_u.more.y);
+    out.color = vec4<f32>(light, 1.0);
     let nxz = v.shape.xy * 2.0 - 1.0;
     out.normal = normalize(vec3<f32>(nxz.x, -sqrt(max(1.0 - dot(nxz, nxz), 0.01)), nxz.y));
     out.nscale = 1.0;
     out.lights = v.lights;
     if (u.modes.y < 0.5 && any(v.lights != vec4<u32>(0u))) {
-        out.point = clamp(v.light.rgb * ff_points(v.lights, c.world, out.normal), vec3<f32>(0.0), vec3<f32>(1.0));
+        out.point = clamp(light * ff_points(v.lights, c.world, out.normal), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     out.area = u32(v.light.a * 255.0 + 0.5);
     out.range = distance(c.world, u.eye.xyz);
