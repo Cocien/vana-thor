@@ -348,6 +348,7 @@ impl Gpu {
             max_texture_2d,
         };
         upscale::set_status(upscale::supported(&gpu));
+        crate::enhanced::Caps::set_running(&gpu.adapter.get_info());
         Ok(gpu)
     }
 
@@ -4945,7 +4946,7 @@ impl ZoneRenderer {
                 if let Some((s, m, d, st, _)) = sun.as_ref().filter(|_| sun_now) {
                     let world = match &self.world_shadow {
                         Some(w) => (&w.uniform, &w.maps[0], w.far()),
-                        None => (&self.world_off.uniform, &self.world_off.map, &self.world_off.map),
+                        None => (&self.world_off.uniform, &self.world_off.maps, &self.world_off.maps),
                     };
                     let tone = self.sun_shadow_tone(actors, done);
                     s.receive(
@@ -5654,7 +5655,7 @@ impl ZoneRenderer {
         let force = self.voyage != Mat4::IDENTITY || std::env::var_os("FFXI_WS_REDRAW").is_some();
         // Door and lift parts moving (move_part): drawn each frame they move, and once more as they stop.
         let moving = self.now <= self.parts_busy;
-        for (k, vp) in ws.stale(gpu, d, camera.target, camera.eye, force, self.shown_key(), moving) {
+        for (k, j, vp) in ws.stale(gpu, d, camera.target, camera.eye, force, self.shown_key(), moving) {
             let view = cull::View { view_proj: vp, eye: camera.eye, voyage: self.voyage, clip: self.clip };
             fn culled<'a>(
                 gpu: &Gpu,
@@ -5693,7 +5694,7 @@ impl ZoneRenderer {
                 label: Some("world shadow depth"),
                 color_attachments: &[],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &ws.maps[k],
+                    view: &ws.layers[k][j],
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
                     stencil_ops: None,
                 }),
@@ -5703,7 +5704,7 @@ impl ZoneRenderer {
             });
             pass.set_bind_group(0, &self.globals_plain, &[]);
             pass.set_bind_group(1, &self.textures[0], &[]);
-            pass.set_bind_group(3, &ws.matrix_group, &[256 * k as u32]);
+            pass.set_bind_group(3, &ws.matrix_group, &[worldshadow::WorldShadow::slot(k, j)]);
             let geos = [
                 Some((&self.vertices, &self.indices, &self.instances, &self.draws, zone)),
                 sub.map(|(s, c)| (&s.vertices, &s.indices, &s.instances, &s.draws, c)),
@@ -6232,7 +6233,7 @@ fn globals_group(
 ) -> wgpu::BindGroup {
     let (uniform, near, far, chars) = match world {
         Some(w) => (&w.uniform, &w.maps[0], w.far(), &w.chars),
-        None => (&off.uniform, &off.map, &off.map, &off.map),
+        None => (&off.uniform, &off.maps, &off.maps, &off.map),
     };
     let mut entries: Vec<wgpu::BindGroupEntry> = buffers
         .iter()

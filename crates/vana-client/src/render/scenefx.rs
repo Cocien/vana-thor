@@ -80,8 +80,9 @@ impl Frame {
 }
 
 impl Want {
-    pub fn from_config(c: &crate::config::Config) -> Self {
-        Self { bloom: c.bloom, fog: c.height_fog, rays: c.god_rays, dof: c.dof, wet: c.wet_ground }
+    /// Enhanced Graphics' Bloom, Fog, Light Shafts, Depth of Field and Wet Ground as the frame draws them.
+    pub fn of(e: &crate::enhanced::Enhanced) -> Self {
+        Self { bloom: e.bloom, fog: e.height_fog, rays: e.god_rays, dof: e.dof, wet: e.wet_ground }
     }
 
     /// zone-shot's switches: FFXI_BLOOM=1|2, FFXI_HEIGHT_FOG=1|2, FFXI_GOD_RAYS=1|2, FFXI_DOF=1|2, FFXI_WET_GROUND=1|2

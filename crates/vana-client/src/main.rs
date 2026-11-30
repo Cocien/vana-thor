@@ -524,7 +524,8 @@ enum Cmd {
     },
     /// A posed character in a zone at an hour from camera presets, one PNG each (actorshot.rs): the Enhanced
     /// Graphics before / after renders. FFXI_EG_<KEY>=N sets a value (FFXI_EG_SHADOWS=2), gated by the adapter as in
-    /// the client; FFXI_EG_GATED gates any adapter. Files are CASE_PLACE_HHMM_CAMERA.png.
+    /// the client; FFXI_EG_GATED gates any adapter. Files are CASE_PLACE_HHMM_CAMERA.png (HHMMSS for the whole run
+    /// when any hour lies between whole minutes, -N on hours that would share a name).
     ActorShot {
         /// Cases, comma separated: hume-hat, galka-sword, mithra-hair, or all.
         #[arg(long, value_delimiter = ',', default_value = "all")]
@@ -720,7 +721,8 @@ enum Cmd {
         /// The UI Modes editor (the mode presets).
         #[arg(long)]
         modes: bool,
-        /// The Settings window searching "shadow" (our settings; retail's need the game's layouts).
+        /// The Settings window searching "shadow" (our settings; retail's need the game's layouts). FFXI_SHOT_PAGE=<name>
+        /// shows a page instead; FFXI_EG_GATED as on an adapter without Enhanced Graphics.
         #[arg(long)]
         settings: bool,
         /// Ours: the GM window with a level 5 GM's sample commands.

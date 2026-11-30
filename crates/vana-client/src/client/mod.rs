@@ -10167,7 +10167,7 @@ impl App {
     /// The background resolution is read every frame.
     fn apply_settings(&mut self) {
         // Scene effects all turned off: their targets go now, not at the next world frame (the lobby draws none).
-        if !crate::render::scenefx::Want::from_config(&self.cfg).any() {
+        if !crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(&self.cfg)).any() {
             self.scene_fx = None;
         }
         self.frame_limit = self.cfg.frame_limit();
@@ -19426,7 +19426,7 @@ impl App {
             }
         }
         // Material Maps: the pack follows the setting before any load starts, so the first zone's textures get maps.
-        crate::material::set_enabled(self.cfg.material_maps != 0);
+        crate::material::set_enabled(crate::enhanced::Enhanced::of(&self.cfg).material_maps != 0);
         while let Ok(t) = self.tasks.try_recv() {
             let name = t.name();
             perf::timed(|| format!("task {name}"), || self.handle_task(t));
@@ -20001,20 +20001,22 @@ impl App {
         // The world always draws offscreen: through the plain view, in gamma space.
         let world_phase = matches!(self.phase, Phase::World(_));
         // Anti-aliasing (not retail) runs in the scaling pass, so it sends the title and lobby scenes offscreen too.
+        // Enhanced Graphics as drawn (retail's values on an adapter that can't run it).
+        let eg = crate::enhanced::Enhanced::of(&self.cfg);
         let scaled = bg != size
             || gamma.iter().any(|g| (g - 1.0).abs() > 1e-3)
             || world_phase
             || lcd
-            || self.cfg.antialias != 0
-            || self.cfg.grading != 0
+            || eg.antialias != 0
+            || eg.grading != 0
             // Reflections read a copy of the scene, which the window's own surface may not allow.
-            || self.cfg.reflections;
+            || eg.reflections;
         // The upscaler (not retail): the world draws at the render size with a jitter and the upscaler takes it to the
         // window's size (a Background above it would only be upscaled to be shrunk again). The frame's bg is then the
         // render size: the effects and screen passes size themselves by the scene target.
         // Neural rendering (config `neural`) runs in the same frame, with Upscaling off too.
         // FSR 1 is not the temporal upscaler: neural rendering is left out with it.
-        let neural = self.cfg.neural && !fsr1 && crate::render::upscale::neural_status().is_ok();
+        let neural = eg.neural && !fsr1 && crate::render::upscale::neural_status().is_ok();
         let upscaling = world_phase
             && !lcd
             && !fsr1
@@ -20156,7 +20158,7 @@ impl App {
                         fly.restart();
                     }
                     let alive = self.audio.as_ref().map(|a| a.alive());
-                    fly.draw_distance = self.cfg.draw_distance;
+                    fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
                     fly.render(
                         &gfx.gpu,
                         gfx.config.format,
@@ -20201,7 +20203,7 @@ impl App {
                 fly.restart();
             }
             let alive = self.audio.as_ref().map(|a| a.alive());
-            fly.draw_distance = self.cfg.draw_distance;
+            fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
             fly.render(
                 &gfx.gpu,
                 gfx.config.format,
@@ -20243,7 +20245,7 @@ impl App {
         {
             fly.advance(dt);
             let alive = self.audio.as_ref().map(|a| a.alive());
-            fly.draw_distance = self.cfg.draw_distance;
+            fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
             g.drew_world = fly.render(
                 &gfx.gpu,
                 gfx.config.format,
@@ -20269,6 +20271,8 @@ impl App {
     }
 
     fn finish_scene(&mut self, gfx: &Gfx, g: &mut FrameGpu, size: [u32; 2]) -> (f32, f32) {
+        // Enhanced Graphics as drawn (retail's values on an adapter that can't run it).
+        let eg = crate::enhanced::Enhanced::of(&self.cfg);
         let (bg, gamma, lcd, scaled) = (g.bg, g.gamma, g.lcd, g.scaled);
         let (scene_view, view) = (g.scene_view.clone(), g.view.clone());
         let encoder = &mut g.encoder;
@@ -20308,7 +20312,7 @@ impl App {
                     self.cfg.upscaler,
                     self.cfg.upscale_sharpness,
                     self.cfg.upscale_debug,
-                    self.cfg.neural,
+                    eg.neural,
                 );
                 if let Some(t) = g.gpu_time.as_mut() {
                     t.mark(encoder, "upscale");
@@ -20328,8 +20332,8 @@ impl App {
                 size,
                 gamma,
                 lcd.then_some((LCD_SHIFT, self.lcd_frame % 2 == 1)),
-                self.cfg.antialias != 0,
-                self.cfg.grading,
+                eg.antialias != 0,
+                eg.grading,
                 g.fsr1.then_some(self.cfg.upscale_sharpness),
                 upscaled.as_ref().map(|(v, s)| (v, *s)),
             );
@@ -21168,7 +21172,7 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
         };
         // FUN_1018b8f0: 100 before the env is up. Settings' Draw Distance scales it, or lifts it (0).
         let (d, k) = crate::dat::weather::clipping(r.lighting.map_or(100.0, |l| l.draw_dist), x, zone);
-        let scale = cx.cfg.draw_distance as f32 / 100.0;
+        let scale = crate::enhanced::Enhanced::of(cx.cfg).draw_distance as f32 / 100.0;
         // Unlimited lifts the zone's distance only: a placement's distance still holds (Ru'Aun's 1-unit
         // helper strips), as far as at the largest step (3x).
         r.clip = if scale > 0.0 { [d * scale, k * scale * scale] } else { [0.0, k * 9.0] };
@@ -21239,7 +21243,7 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
                 );
             }
             // The scene effects on it as on the frames around it, so they fade out with the shot.
-            let want = crate::render::scenefx::Want::from_config(cx.cfg);
+            let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
             if want.any() {
                 let sfx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
                 sfx.prepare(&gfx.gpu, want, bg);
@@ -22049,13 +22053,13 @@ fn shadow_setup(
     // Enhanced Graphics' Shadows (ours; Retail on an adapter that can't run them, crate::enhanced): above Retail,
     // the Dynamic shadows (render/worldshadow.rs), outdoors and indoors. Characters cast unless config 0x3a turns
     // shadows off. The actors a map covers this frame take no retail shadow (nor its casters or layers).
-    let eg = crate::enhanced::Enhanced::effective(cx.cfg, crate::enhanced::Caps::detect(&gfx.gpu.adapter.get_info()));
+    let eg = crate::enhanced::Enhanced::of(cx.cfg);
     let actor_shadows = eg.shadows != 0 && w.game.get(0x3a) != 1;
     r.char_shadows = w.game.get(0x3a) != 1;
     // Ambient occlusion on the scenery (ours, render/ssao.rs), at the scene's size.
-    r.prepare_ssao(&gfx.gpu, cx.cfg.ssao, bg);
+    r.prepare_ssao(&gfx.gpu, eg.ssao, bg);
     // Water reflections (ours, render/reflect.rs).
-    r.prepare_reflections(&gfx.gpu, cx.cfg.reflections, cx.cfg.reflect_floors);
+    r.prepare_reflections(&gfx.gpu, eg.reflections, eg.reflect_floors);
     // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map; in a fixed
     // light's room the characters' map alone, from the room's light.
     r.prepare_world_shadow(&gfx.gpu, eg.shadows);
@@ -22216,15 +22220,16 @@ fn draw_scene(
     // FUN_10179390: the camera list under the eye (render/cull.rs); past Retail it holds within retail's
     // distance and the rest draws beyond it.
     let list = w.ground.as_ref().map_or(0, |g| g.camera_list(camera.eye));
-    let far = (cx.cfg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
+    let eg = crate::enhanced::Enhanced::of(cx.cfg);
+    let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
     r.set_camera_list(&gfx.gpu, list, far);
     // Config 0017: bump mapping's lighting (one eased light, vertex fog) or the two-light model; never in 182.
     r.bump_mode = cx.cfg.tool("0017") != 0 && w.zone != Some(182);
     // Light Shading (ours): Smooth lights the scenery's lamps per pixel, Retail per vertex.
     r.smooth_lights = cx.cfg.smooth_lights;
     // Material Maps (ours): the pack (App::frame_updates) gives maps to textures loaded while it is open.
-    r.material_maps = cx.cfg.material_maps != 0 && crate::material::available();
-    r.material_strength = cx.cfg.material_maps as f32;
+    r.material_maps = eg.material_maps != 0 && crate::material::available();
+    r.material_strength = eg.material_maps as f32;
     // Windowed (0034 != 0, no gamma ramp): lights boosted by the channels' ramps (render::light_boost),
     // gamma base 0028 + 1 + Gameplay R / G / B / 100 (FUN_101aa650).
     r.light_boost = if cx.cfg.window_mode() != 0 {
@@ -22560,7 +22565,7 @@ fn world_overlays(
     // The ground soaks while it rains on us (render/rain.rs) and dries off after; a new zone starts as its weather.
     // Followed with the effect off too, so turning it on after a shower finds the ground as wet as it is.
     w.wetness.step(crate::render::rain::rains(event::weather(w)), wf.dt, w.zone);
-    let want = crate::render::scenefx::Want::from_config(cx.cfg);
+    let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
     if want.any() {
         let fx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
         fx.prepare(&gfx.gpu, want, bg);
