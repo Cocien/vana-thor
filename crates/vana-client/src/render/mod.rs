@@ -348,6 +348,7 @@ impl Gpu {
             max_texture_2d,
         };
         upscale::set_status(upscale::supported(&gpu));
+        crate::enhanced::Caps::set_running(&gpu.adapter.get_info());
         Ok(gpu)
     }
 

@@ -720,7 +720,8 @@ enum Cmd {
         /// The UI Modes editor (the mode presets).
         #[arg(long)]
         modes: bool,
-        /// The Settings window searching "shadow" (our settings; retail's need the game's layouts).
+        /// The Settings window searching "shadow" (our settings; retail's need the game's layouts). FFXI_SHOT_PAGE=<name>
+        /// shows a page instead; FFXI_EG_GATED as on an adapter without Enhanced Graphics.
         #[arg(long)]
         settings: bool,
         /// Ours: the GM window with a level 5 GM's sample commands.

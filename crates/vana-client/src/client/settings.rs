@@ -31,15 +31,13 @@ pub struct Settings {
     pub smooth_lights: bool,
     pub material_maps: u32,
     pub material_maps_last: u32,
-    pub actor_shadows: u32,
-    pub shadow_map: u32,
+    pub shadows: u32,
     pub ssao: bool,
     pub reflections: bool,
     pub reflect_floors: bool,
     pub bloom: u32,
     pub height_fog: u32,
     pub god_rays: u32,
-    pub world_shadows: u32,
     pub dof: u32,
     pub wet_ground: u32,
     pub timers_dock: u32,
@@ -90,15 +88,13 @@ impl Settings {
             smooth_lights: c.smooth_lights,
             material_maps: c.material_maps,
             material_maps_last: c.material_maps_last,
-            actor_shadows: c.actor_shadows,
-            shadow_map: c.shadow_map,
+            shadows: c.shadows,
             ssao: c.ssao,
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
             bloom: c.bloom,
             height_fog: c.height_fog,
             god_rays: c.god_rays,
-            world_shadows: c.world_shadows,
             dof: c.dof,
             wet_ground: c.wet_ground,
             timers_dock: c.timers_dock,
@@ -125,7 +121,6 @@ impl Settings {
     }
 
     pub fn store(&self, c: &mut Config) {
-        let shadows_before = (c.actor_shadows, c.shadow_map, c.world_shadows);
         let lights_before = (c.lamp_lights, c.smooth_lights);
         c.monitor = self.monitor.clone();
         c.gpu = self.gpu.clone();
@@ -148,15 +143,13 @@ impl Settings {
         c.material_maps = self.material_maps;
         // The last strength on: the one on now, else the one kept.
         c.material_maps_last = if self.material_maps > 0 { self.material_maps } else { self.material_maps_last };
-        c.actor_shadows = self.actor_shadows;
-        c.shadow_map = self.shadow_map;
+        c.shadows = self.shadows;
         c.ssao = self.ssao;
         c.reflections = self.reflections;
         c.reflect_floors = self.reflect_floors;
         c.bloom = self.bloom;
         c.height_fog = self.height_fog;
         c.god_rays = self.god_rays;
-        c.world_shadows = self.world_shadows;
         c.dof = self.dof;
         c.wet_ground = self.wet_ground;
         c.timers_dock = self.timers_dock;
@@ -172,12 +165,8 @@ impl Settings {
         c.gamepad = self.gamepad;
         c.gamepad_deadzone = self.gamepad_dead as f32 / 100.0;
         c.mouse_camera_speed = self.mouse_camera_speed;
-        // Until the Enhanced Graphics rows take their place, a change to the older rows carries over to the keys that
-        // replace them (as config migrate_enhanced moves them).
-        if (c.actor_shadows, c.shadow_map, c.world_shadows) != shadows_before {
-            c.shadows = c.legacy_shadows();
-        }
-        // Lighting follows the row just changed (Lamp Lights Real on by default says nothing, as in the move).
+        // Until Enhanced Graphics' Lighting row takes their place, a change to Lamp Lights or Light Shading carries over
+        // to the key that replaces them (as config migrate_enhanced moves them). Lighting follows the row just changed (Lamp Lights Real on by default says nothing, as in the move).
         if c.smooth_lights != lights_before.1 {
             c.lighting = u32::from(c.smooth_lights);
         } else if c.lamp_lights != lights_before.0 {
@@ -225,14 +214,13 @@ enum Val {
     LampLights,
     SmoothLights,
     MaterialMaps,
-    ActorShadows,
-    ShadowMap,
+    /// Enhanced Graphics' Shadows (config `shadows`).
+    Shadows,
     Ssao,
     Reflections,
     Bloom,
     HeightFog,
     GodRays,
-    WorldShadows,
     Dof,
     WetGround,
     TimersDock,
@@ -508,12 +496,14 @@ const TABS: [&str; 13] = [
     "Misc.",
     "Client",
     "Controls",
-    "Graphics",
-    "Scene",
+    "Enhanced World",
+    "Enhanced Effects",
     "Upscaling",
     "DAT Packs",
     "Mods",
 ];
+/// Enhanced Graphics' pages (crate::enhanced): left out on an adapter that can't run it.
+const ENHANCED: [usize; 2] = [8, 9];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
 const PACKS: usize = 11;
 const MODS: usize = 12;
@@ -585,13 +575,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             &[(0, "Window"), (1, "Config")],
             Now,
         ),
-        row(
-            "Draw Distance",
-            "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
-            DrawDistance,
-            &[(100, "Retail"), (150, "1.5x"), (200, "2x"), (300, "3x"), (0, "Unlimited")],
-            Now,
-        ),
     ];
     const TEXTURES: &[SRow] = &[
         row(
@@ -614,13 +597,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Tool("0036"),
             &[(0, "Compressed"), (1, "Full"), (2, "High")],
             Restart,
-        ),
-        row(
-            "Material Maps",
-            "Gives textures bumps and shine from a material pack (installed beside the game as materials), lit by the sun, the moon and lamps. Higher makes the bumps deeper. Not retail.",
-            MaterialMaps,
-            &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")],
-            NextZone,
         ),
     ];
     const EFFECTS: &[SRow] = &[
@@ -794,20 +770,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
     ];
-    // Ours: the graphics options retail has no page for (a page holds 7 rows).
-    const GRAPHICS: &[SRow] = &[
+    // Enhanced Graphics (ours, crate::enhanced): the looks retail never had, each Retail or Off unless chosen, on an
+    // adapter that can run them (a page holds 7 rows).
+    const ENHANCED_WORLD: &[SRow] = &[
         row(
-            "Character Shadows",
-            "Retail gives characters the game's simple shadows. Real makes characters cast proper shadows from the sun and moon, and from lamps when Lamp Lights is Real (not retail).",
-            ActorShadows,
-            &[(0, "Retail"), (1, "Real")],
-            Now,
-        ),
-        row(
-            "Shadow Quality",
-            "How sharp Real shadows are. Higher is sharper and uses more video memory (not retail).",
-            ShadowMap,
-            &[(1024, "Low"), (2048, "Medium"), (4096, "High")],
+            "Shadows",
+            "Retail keeps the game's simple shadows. Low, Medium and High let the sun and moon cast real shadows from buildings, trees and characters onto the world and onto each other, and characters cast shadows from lamps. Higher is sharper and reaches farther, and costs more speed and video memory. The game's painted shade is kept (not retail).",
+            Shadows,
+            &[(0, "Retail"), (1, "Low"), (2, "Medium"), (3, "High")],
             Now,
         ),
         row(
@@ -825,22 +795,22 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
-            "Colour Grading",
-            "Gives the 3D world a colour tint. Menus and text keep their colours (not retail).",
-            Grading,
-            &[(0, "Off"), (1, "Vivid"), (2, "Warm"), (3, "Cool"), (4, "Film")],
-            Now,
+            "Material Maps",
+            "Gives textures bumps and shine from a material pack (installed beside the game as materials), lit by the sun, the moon and lamps. Higher makes the bumps deeper. Not retail.",
+            MaterialMaps,
+            &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")],
+            NextZone,
         ),
         row(
-            "Anti-aliasing",
-            "Smooths jagged edges in the 3D world. Menus and text are left alone (not retail). For even smoother edges, set Background higher than the window.",
-            Antialias,
-            &[(0, "Off"), (1, "SMAA")],
+            "Draw Distance",
+            "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
+            DrawDistance,
+            &[(100, "Retail"), (150, "1.5x"), (200, "2x"), (300, "3x"), (0, "Unlimited")],
             Now,
         ),
     ];
-    // Ours: full-screen effects over the 3D world (render/scenefx.rs), each off (retail) unless turned on.
-    const SCENE: &[SRow] = &[
+    // Enhanced Graphics' effects over the 3D world (render/scenefx.rs, the screen pass).
+    const ENHANCED_EFFECTS: &[SRow] = &[
         row(
             "Bloom",
             "Bright parts of the world, such as lamps, fires and sunlit clouds, glow softly. Menus and text are left alone (not retail).",
@@ -863,13 +833,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
-            "World Shadows",
-            "Buildings, trees and cliffs cast shadows from the sun onto the ground, the scenery and characters, which only lose the direct sunlight (the game's painted shade is kept). Low covers the area around you; High adds sharper shadows close by and reaches farther. Outdoors only, and faint by moonlight (not retail).",
-            WorldShadows,
-            &[(0, "Off"), (1, "Low"), (2, "High")],
-            Now,
-        ),
-        row(
             "Depth of Field",
             "What the camera looks at, usually your character, stays sharp and the scenery behind it softens with distance, like a camera lens. Strong softens sooner and more (not retail).",
             Dof,
@@ -881,6 +844,20 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "While it rains, the ground outdoors darkens and takes a wet shine, with rain ripples and puddles near you. It dries off slowly after the rain stops. Strong is wetter, with more puddles (not retail).",
             WetGround,
             &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ),
+        row(
+            "Colour Grading",
+            "Gives the 3D world a colour tint. Menus and text keep their colours (not retail).",
+            Grading,
+            &[(0, "Off"), (1, "Vivid"), (2, "Warm"), (3, "Cool"), (4, "Film")],
+            Now,
+        ),
+        row(
+            "Anti-aliasing",
+            "Smooths jagged edges in the 3D world. Menus and text are left alone (not retail). For even smoother edges, set Background higher than the window.",
+            Antialias,
+            &[(0, "Off"), (1, "SMAA")],
             Now,
         ),
     ];
@@ -988,9 +965,19 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         Kind::Settings if tab >= PACKS => &[],
         // UI Setup (the last Linux row) is a character's: in game only.
         Kind::Settings if !in_game && tab == 6 => &CLIENT[..CLIENT.len() - 1],
-        Kind::Settings => {
-            [GENERAL, SCREEN, TEXTURES, EFFECTS, SOUND, MISC, CLIENT, GAMEPAD, GRAPHICS, SCENE, UPSCALING][tab.min(10)]
-        }
+        Kind::Settings => [
+            GENERAL,
+            SCREEN,
+            TEXTURES,
+            EFFECTS,
+            SOUND,
+            MISC,
+            CLIENT,
+            GAMEPAD,
+            ENHANCED_WORLD,
+            ENHANCED_EFFECTS,
+            UPSCALING,
+        ][tab.min(10)],
     }
 }
 
@@ -1017,7 +1004,9 @@ const RESOLUTIONS: [[u32; 2]; 17] = [
 /// The Config pages' size (conf2win and its siblings, 366 x 296 at (16, 48)).
 const W: f32 = 366.0;
 /// The Background row's warning while real shadows are on (ours).
-const WARNING: &str = "Real shadows affected. Performance will be affected.";
+const WARNING: &str = "Shadows affected. Performance will be affected.";
+/// What the GPU row adds where Enhanced Graphics can't run (its pages are left out).
+pub const NO_ENHANCED: &str = "Your graphics card can't run Enhanced Graphics, so the game keeps its original look.";
 const H: f32 = 296.0;
 /// A row's pitch: its heading, then its buttons or slider under it.
 const PITCH: f32 = 34.0;
@@ -1054,8 +1043,11 @@ pub struct SettingsUi {
     window: [u32; 2],
     /// Drawn where the in-game Config pages are (else centred, over the lobby).
     pub in_game: bool,
-    /// The page (Settings).
+    /// The page: its place among those shown (`tabs`; Settings leaves out Enhanced Graphics' where it can't run).
     tab: usize,
+    /// The adapter runs Enhanced Graphics (crate::enhanced::Caps): else its pages and rows are left out, and the GPU
+    /// row says why.
+    pub enhanced: bool,
     /// The cursor's row: 0 the page name (paged pages), then the rows from 1; the column within it.
     row: usize,
     col: usize,
@@ -1123,6 +1115,8 @@ impl SettingsUi {
             window,
             in_game: false,
             tab: 0,
+            // Tests see every page, as on an adapter that runs it.
+            enhanced: cfg!(test) || crate::enhanced::Caps::running().enhanced,
             row: 0,
             col: 0,
             top: std::cell::Cell::new(0),
@@ -1158,7 +1152,20 @@ impl SettingsUi {
         if self.kind == Kind::Extras {
             EXTRA_TABS.iter().map(|t| t.to_string()).chain(self.mod_pages.iter().map(|p| p.name.clone())).collect()
         } else {
-            TABS.iter().map(|t| t.to_string()).collect()
+            self.pages().into_iter().map(|t| TABS[t].to_string()).collect()
+        }
+    }
+
+    /// Settings' pages shown, as indexes of TABS: all but Enhanced Graphics' where the adapter can't run it.
+    fn pages(&self) -> Vec<usize> {
+        (0..TABS.len()).filter(|t| self.enhanced || !ENHANCED.contains(t)).collect()
+    }
+
+    /// The page on screen as an index of TABS (Settings) or of the Extras pages.
+    fn page(&self) -> usize {
+        match self.kind {
+            Kind::Settings => self.pages().get(self.tab).copied().unwrap_or(0),
+            Kind::Extras => self.tab,
         }
     }
 
@@ -1220,7 +1227,7 @@ impl SettingsUi {
                 .collect();
         }
         let mut out: Vec<Row> =
-            rows(self.kind, self.tab, self.in_game, self.s.modern_ui).iter().map(Row::from).collect();
+            rows(self.kind, self.page(), self.in_game, self.s.modern_ui).iter().map(Row::from).collect();
         // Mods' settings on this Extras tab, at their places.
         if self.kind == Kind::Extras
             && let Some(tab) = EXTRA_TABS.get(self.tab)
@@ -1242,6 +1249,8 @@ impl SettingsUi {
                 out.insert(place.min(out.len()), r);
             }
         }
+        // Neural Rendering is Enhanced Graphics' too, on the Upscaling page it works with.
+        out.retain(|r| self.enhanced || !matches!(r.val, Val::Neural));
         for r in out.iter_mut().filter(|r| matches!(r.val, Val::Neural)) {
             neural_row(r, self.s.modern_ui);
         }
@@ -1324,14 +1333,12 @@ impl SettingsUi {
             Val::SmoothLights => self.s.smooth_lights as u32,
             Val::MaterialMaps if !crate::material::gpu_supported() => 0,
             Val::MaterialMaps => self.s.material_maps,
-            Val::ActorShadows => self.s.actor_shadows,
-            Val::ShadowMap => self.s.shadow_map,
+            Val::Shadows => self.s.shadows,
             Val::Ssao => self.s.ssao as u32,
             Val::Reflections => self.s.reflections as u32 + (self.s.reflections && self.s.reflect_floors) as u32,
             Val::Bloom => self.s.bloom,
             Val::HeightFog => self.s.height_fog,
             Val::GodRays => self.s.god_rays,
-            Val::WorldShadows => self.s.world_shadows,
             Val::Dof => self.s.dof,
             Val::WetGround => self.s.wet_ground,
             Val::TimersDock => self.s.timers_dock,
@@ -1416,14 +1423,12 @@ impl SettingsUi {
             Val::SmoothLights => self.s.smooth_lights = x != 0,
             Val::MaterialMaps if !crate::material::gpu_supported() => {}
             Val::MaterialMaps => self.s.material_maps = x,
-            Val::ActorShadows => self.s.actor_shadows = x,
-            Val::ShadowMap => self.s.shadow_map = x,
+            Val::Shadows => self.s.shadows = x,
             Val::Ssao => self.s.ssao = x != 0,
             Val::Reflections => (self.s.reflections, self.s.reflect_floors) = (x != 0, x >= 2),
             Val::Bloom => self.s.bloom = x,
             Val::HeightFog => self.s.height_fog = x,
             Val::GodRays => self.s.god_rays = x,
-            Val::WorldShadows => self.s.world_shadows = x,
             Val::Dof => self.s.dof = x,
             Val::WetGround => self.s.wet_ground = x,
             Val::TimersDock => self.s.timers_dock = x,
@@ -2008,9 +2013,13 @@ impl SettingsUi {
         moved
     }
 
-    /// Puts the cursor on a page and row (offscreen shots; 0 the page name).
+    /// Puts the cursor on a page (an index of TABS for Settings; one left out here is the first) and row (offscreen
+    /// shots; 0 the page name).
     pub fn goto(&mut self, tab: usize, row: usize) {
-        self.tab = tab.min(self.tabs().len() - 1);
+        self.tab = match self.kind {
+            Kind::Settings => self.pages().iter().position(|t| *t == tab).unwrap_or(0),
+            Kind::Extras => tab.min(self.tabs().len() - 1),
+        };
         if self.on_mods() {
             let keys = self.catalogue_keys.clone();
             let m = self.mods_ui.get_or_insert_with(|| super::modsui::Mods::open(keys));
@@ -2021,7 +2030,8 @@ impl SettingsUi {
         self.col = self.marked_col();
         self.top.set(0);
         self.drawn.set(None);
-        if let Some(m) = self.mods_ui.as_mut().filter(|_| self.kind == Kind::Settings && self.tab >= PACKS) {
+        let mods = self.kind == Kind::Settings && self.page() >= PACKS;
+        if let Some(m) = self.mods_ui.as_mut().filter(|_| mods) {
             m.top = 0;
             m.follow(self.row);
         }
@@ -2037,7 +2047,7 @@ impl SettingsUi {
     /// Ours, not retail: the Background row carries a warning while real character shadows are on (their full-screen
     /// receive pass runs at the Background size, so a larger one costs more).
     fn warns(&self, r: &Row) -> bool {
-        matches!(r.val, Val::Size(_, _, Sizes::Background)) && self.s.actor_shadows != 0
+        matches!(r.val, Val::Size(_, _, Sizes::Background)) && self.enhanced && self.s.shadows != 0
     }
 
     /// The help bar's text for the cursor's row, with when a change shows.
@@ -2059,6 +2069,7 @@ impl SettingsUi {
         };
         let warn = if self.warns(r) { format!("{WARNING} ") } else { String::new() };
         let why = match r.val {
+            Val::Gpu if !self.enhanced => format!(" {NO_ENHANCED}"),
             Val::MaterialMaps if !crate::material::gpu_supported() => {
                 " Unavailable here: the GPU (or the OpenGL backend) has no BC texture compression.".to_string()
             }
@@ -2093,10 +2104,13 @@ impl SettingsUi {
 /// page this state is on. A row left out here (in game, or with the modern interface) is None.
 impl SettingsUi {
     fn find(&self, label: &str) -> Option<Row> {
-        let pages = (0..PACKS).map(|t| (Kind::Settings, t)).chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
+        let pages = (0..PACKS)
+            .filter(|t| self.enhanced || !ENHANCED.contains(t))
+            .map(|t| (Kind::Settings, t))
+            .chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
         let ours = pages
             .flat_map(|(k, t)| rows(k, t, self.in_game, self.s.modern_ui).iter())
-            .find(|r| r.label == label)
+            .find(|r| r.label == label && (self.enhanced || !matches!(r.val, Val::Neural)))
             .map(Row::from)
             .map(|mut r| {
                 if matches!(r.val, Val::Neural) {
@@ -2397,12 +2411,12 @@ const MATERIAL_TOGGLE_HELP: &str = "The material pack (not a DAT pack): ON / OFF
 /// then the offers of that kind (Install / Update).
 impl SettingsUi {
     fn on_mods(&self) -> bool {
-        self.kind == Kind::Settings && (self.tab == PACKS || self.tab == MODS)
+        self.kind == Kind::Settings && (self.page() == PACKS || self.page() == MODS)
     }
 
     /// The Mods page (Lua mods), not DAT Packs.
     pub fn lua_page(&self) -> bool {
-        self.tab == MODS
+        self.kind == Kind::Settings && self.page() == MODS
     }
 
     /// The indexes in `s.mods` of the page's kind, in order.
@@ -3332,10 +3346,10 @@ mod tests {
 
     /// The Background row warns (help and modern label) only while real character shadows are on.
     #[test]
-    fn background_warns_with_real_shadows() {
+    fn background_warns_with_shadows() {
         let mut c = Config::default();
         for shadows in [0, 1] {
-            c.actor_shadows = shadows;
+            c.shadows = shadows;
             let mut ui = SettingsUi::open(&c, [1280, 800]);
             let (tab, i) = (0..TABS.len())
                 .find_map(|t| {
@@ -3571,14 +3585,13 @@ mod tests {
         assert_eq!((ui.material_at(), ui.mods_rows(false).0.len()), (None, 0));
     }
 
-    /// After the move, a change on the older Settings rows still reaches the keys that replace them; an untouched row
-    /// leaves them as they are.
+    /// Until the Lighting row takes their place, a change on Lamp Lights or Light Shading still reaches the key that
+    /// replaces them; an untouched row leaves it as it is. Shadows is its own row.
     #[test]
     fn older_rows_carry_over() {
         let mut c = crate::config::Config::default();
         let mut s = Settings::of(&c);
-        s.actor_shadows = 1;
-        s.shadow_map = 2048;
+        s.shadows = 2;
         s.store(&mut c);
         assert_eq!((c.shadows, c.lighting), (2, 0));
         let mut s = Settings::of(&c);
@@ -3600,5 +3613,44 @@ mod tests {
         c.lighting = 0;
         Settings::of(&c).store(&mut c);
         assert_eq!((c.shadows, c.lighting), (2, 0));
+    }
+
+    /// Where the adapter can't run Enhanced Graphics its two pages and Neural Rendering are left out (the saved values
+    /// kept), the pages after them turn as before, and the GPU row says why in plain words.
+    #[test]
+    fn enhanced_pages_by_adapter() {
+        let c = Config { shadows: 3, bloom: 2, neural: true, ..Config::default() };
+        let names = |ui: &SettingsUi| ui.tabs();
+        let mut on = SettingsUi::open(&c, [1280, 800]);
+        assert!(names(&on).contains(&"Enhanced World".to_string()) && on.find("Shadows").is_some());
+        on.goto(ENHANCED[0], 1);
+        assert_eq!(on.rows()[0].label, "Shadows");
+        assert_eq!(on.stops(&on.rows()[0]), (4, 3));
+        assert!(!on.item("GPU").unwrap().1.contains(NO_ENHANCED));
+        let mut off = SettingsUi::open(&c, [1280, 800]);
+        off.enhanced = false;
+        assert_eq!(names(&off).len(), TABS.len() - ENHANCED.len());
+        assert!(!names(&off).iter().any(|t| t.starts_with("Enhanced")));
+        for label in ["Shadows", "Bloom", "Draw Distance", "Material Maps", "Anti-aliasing", "Neural Rendering"] {
+            assert!(off.item(label).is_none(), "{label}");
+        }
+        // Upscaling keeps its other rows; the Mods pages are where they were.
+        off.goto(10, 1);
+        assert_eq!(off.tabs()[off.tab], "Upscaling");
+        assert!(off.rows().iter().all(|r| !matches!(r.val, Val::Neural)) && !off.rows().is_empty());
+        off.goto(MODS, 1);
+        assert!(off.lua_page() && off.on_mods());
+        off.goto(ENHANCED[0], 1);
+        assert_eq!(off.tab, 0);
+        // Turning from Controls goes straight on to Upscaling.
+        off.goto(7, 0);
+        off.key(egui::Key::Tab);
+        assert_eq!(off.tabs()[off.tab], "Upscaling");
+        assert!(off.item("GPU").unwrap().1.ends_with(NO_ENHANCED));
+        // Nothing is lost: storing keeps the saved values for an adapter that can.
+        let mut back = c.clone();
+        off.s.store(&mut back);
+        assert_eq!((back.shadows, back.bloom, back.neural), (3, 2, true));
+        assert!(!off.warns(&off.find("Background").unwrap()));
     }
 }

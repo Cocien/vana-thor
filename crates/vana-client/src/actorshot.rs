@@ -155,13 +155,7 @@ pub fn run(a: &Args) -> Result<()> {
     r.smooth_lights = eg.lighting != 0;
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;
-    let want = render::scenefx::Want {
-        bloom: eg.bloom,
-        fog: eg.height_fog,
-        rays: eg.god_rays,
-        dof: eg.dof,
-        wet: eg.wet_ground,
-    };
+    let want = render::scenefx::Want::of(&eg);
     let mut fx = want.any().then(|| render::scenefx::SceneFx::new(format));
     if let Some(fx) = fx.as_mut() {
         fx.prepare(&gpu, want, [w, h]);
