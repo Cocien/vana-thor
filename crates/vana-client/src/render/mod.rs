@@ -5444,11 +5444,6 @@ impl ZoneRenderer {
         Some((worldshadow::near_matrix(self.char_light()?.0, centre, half, *size), half))
     }
 
-    /// Whether the zone's light is a fixed (indoor) one.
-    pub fn fixed_light(&self) -> bool {
-        self.lighting.as_ref().is_some_and(|l| l.fixed)
-    }
-
     /// Whether area `area` (a 4cc, 0 the zone's) lights what stands in it with a light of its own this frame (a
     /// shop's fixed light in a town): the Dynamic shadows, cast by the zone's light, leave it alone (zone.wgsl sun_lit).
     pub fn area_lit(&self, area: u32) -> bool {
@@ -7162,7 +7157,6 @@ mod dynamic_shadow_tests {
         room.diffuse = Vec3::ZERO;
         r.lighting = Some(room);
         r.shadow_level = 0.0;
-        assert!(r.fixed_light());
         for level in [1, 2, 3] {
             r.prepare_world_shadow(&gpu, level);
             let (m, st, indoors) = r.char_shadow_light(camera.target).expect("room light casts");
