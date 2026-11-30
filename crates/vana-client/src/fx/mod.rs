@@ -2425,6 +2425,7 @@ impl Effects {
                 frame: None,
                 src: self.insts.get(c.inst).and_then(|x| x.as_ref()).map(|x| x.src),
                 light: (r[back::STATUS] & back::LIGHT != 0).then(|| [f(back::L_INT), f(back::L_RANGE)]),
+                lit: [f(back::LIT_INT), f(back::LIT_RANGE)],
                 slots: (r[back::STATUS] & back::SLOTS != 0)
                     .then(|| (0x3e + ((r[back::STATUS] >> 8) & 3) as u8, [r[back::SLOT_A], r[back::SLOT_B]])),
             });
@@ -2981,6 +2982,7 @@ impl Effects {
             frame: None,
             src: self.insts[inst].as_ref().map(|x| x.src),
             light: (elem.0[w::KIND] == elem::dk::LIGHT).then(|| [elem.f(w::L_INT), elem.f(w::L_RANGE)]),
+            lit: [0.0; 2],
             slots: None,
         };
         cpu.back = Some(parent);
@@ -3704,10 +3706,8 @@ impl Effects {
                 Draw::None if inst.streams[1].first().is_some_and(|o| o.code == 0x01 && o.byte(0x21) == 0x47) => {
                     let key = u32::from_le_bytes(inst.name);
                     if let Some(s) = self.reg.light_keys.iter().position(|&k| k == key) {
-                        let [int, range] = c.back.and_then(|b| b.light).unwrap_or_default();
-                        let [iscale, rscale] = c.light_scale.unwrap_or([1.0; 2]);
-                        let power = int.max(0.0) * iscale.max(0.0) * brightness(colour);
-                        scan.lights.push(DataLight { pos, slot: s as u32, range: range * rscale, power });
+                        let [int, range] = c.back.map_or([0.0; 2], |b| b.lit);
+                        scan.lights.push(DataLight { pos, slot: s as u32, range, power: int * brightness(colour) });
                     }
                 }
                 _ => {}

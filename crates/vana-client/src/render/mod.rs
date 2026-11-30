@@ -4280,7 +4280,10 @@ impl ZoneRenderer {
         actor.pose_key = pose_key(ch, layers, over, model, look, grips, actor.hidden_weps);
         if let Some(skin) = &actor.skin {
             let out = skin.offset / 16 + POSE_HEAD as u32;
-            self.anim.job(ch, layers, over, out, look, grips);
+            // A pose still waiting for a motion file is never the same twice.
+            if !self.anim.job(ch, layers, over, out, look, grips) {
+                actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
+            }
         }
     }
 
@@ -6538,8 +6541,60 @@ mod faded_tests {
         }
     }
 
-    /// An empty zone renders at every Shadows level with a lamp shadowed, its maps made, bound and dropped again,
-    /// without validation errors.
+    /// A one-bone character of one untextured quad, a yalm wide and two tall.
+    fn quad() -> crate::dat::character::Character {
+        use crate::dat::character::{Bone, Corner, Group, Influence, MeshPart, Skeleton};
+        let v = |x: f32, y: f32| {
+            vec![Influence { bone: 0, pos: glam::Vec3::new(x, y, 0.0), normal: glam::Vec3::Z, weight: 1.0 }]
+        };
+        let c = |vertex: u16| Corner { vertex, uv: [0.5; 2] };
+        let group = Group {
+            texture: String::new(),
+            triangles: vec![[c(0), c(1), c(2)], [c(0), c(2), c(3)]],
+            light: 1.0,
+            part: 0,
+        };
+        crate::dat::character::Character {
+            skeleton: Skeleton {
+                name: String::new(),
+                bones: vec![Bone { parent: 0, term: 0, rot: glam::Quat::IDENTITY, pos: glam::Vec3::ZERO }],
+                points: Vec::new(),
+                point_rots: Vec::new(),
+                look_limits: [[0.0; 3]; 2],
+                boxes: Vec::new(),
+                spheres: Vec::new(),
+            },
+            parts: vec![MeshPart {
+                name: String::new(),
+                mirrored: false,
+                vertices: vec![v(-0.5, 0.0), v(0.5, 0.0), v(0.5, -2.0), v(-0.5, -2.0)],
+                groups: vec![group],
+                cloth: false,
+                sim: None,
+                hides: 0,
+            }],
+            textures: Vec::new(),
+            animations: Vec::new(),
+            size_info: [0xFF; 4],
+            motions: Default::default(),
+            schedulers: Vec::new(),
+            files: Vec::new(),
+            part_files: Vec::new(),
+            cib: [-1; 3],
+            ranged: -1,
+            pc: None,
+            mount: None,
+            init_hidden: Default::default(),
+            grips: [None; 2],
+            blur: None,
+            log: Vec::new(),
+            packed: None,
+            skin: None,
+        }
+    }
+
+    /// An empty zone renders at every Shadows level with a character drawn into a lamp's shadow map, the maps made,
+    /// bound and dropped again, without validation errors.
     #[test]
     fn zone_renders_with_lamp_shadows() {
         let Ok(gpu) = super::Gpu::headless() else { return };
@@ -6581,16 +6636,23 @@ mod faded_tests {
         let light = super::lampshadow::Light { slot: 3, pos: glam::Vec3::new(1.0, -3.0, 0.0), range: 8.0, power: 10.0 };
         let caster =
             super::lampshadow::Caster { id: 1, centre: glam::Vec3::NEG_Y, radius: 1.2, lights: [4, 0, 0, 0], pose: 1 };
+        let mut actor = r.new_skinned(&gpu, &quad());
         for level in [1, 2, 3, 0] {
             r.prepare_lamp_shadows(&gpu, level);
+            r.begin_poses();
+            r.pose_actor(&mut actor, &[crate::dat::character::BoneXf::IDENTITY], glam::Mat4::IDENTITY);
+            actor.lamp_mask = 0;
             assert_eq!(r.lamp_shadow.as_ref().map_or(0, |l| l.slots()), super::lampshadow::slots(level));
             if let Some(l) = &mut r.lamp_shadow {
                 l.atlas.update(&[light], &[caster], camera.eye, camera.view_proj(1.0), 1.0);
-                assert_eq!(l.atlas.mask(1), 1);
+                actor.lamp_mask = l.atlas.mask(1);
+                assert_eq!(actor.lamp_mask, 1);
             }
             let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
+            r.upload_poses(&gpu, &mut enc);
+            assert!(actor.casts_shadow(u64::MAX) && r.pose_gpu.is_some());
+            r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[&actor]);
             gpu.queue.submit([enc.finish()]);
             let err = pollster::block_on(scope.pop());
             assert!(err.is_none(), "level {level}: {err:?}");

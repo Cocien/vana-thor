@@ -4,7 +4,7 @@
 //! no FFXI_EG_* set (or on a gated adapter) a frame is retail's look and must not change from one build to the next.
 //!
 //! The frame follows the client's (client/mod.rs shadow_setup and draw_scene) for what a still scene has: the zone's
-//! lighting and its areas at the hour, the camera list and clipping, retail's blob / silhouette shadow (config 0x3a),
+//! lighting and its areas at the hour, the camera list and clipping, retail's blob / silhouette shadows (config 0x3a),
 //! today's passes behind each Enhanced Graphics row, and lamps given by hand. Not drawn: zone effects (its own lamps) and
 //! the post chain (Anti-aliasing, Colour Grading, Neural Rendering, the upscalers).
 
@@ -222,7 +222,9 @@ pub fn run(a: &Args) -> Result<()> {
             0 => feet,
             _ => {
                 let t = k as f32 * 2.4;
-                feet + (forward * t.cos() + right * t.sin()) * 1.6
+                let at = feet + (forward * t.cos() + right * t.sin()) * 1.6;
+                let y = ground.as_ref().and_then(|g| g.nearest(at.x, at.z, at.y, 2.0));
+                Vec3::new(at.x, y.unwrap_or(at.y), at.z)
             }
         })
         .collect();
@@ -286,14 +288,14 @@ pub fn run(a: &Args) -> Result<()> {
                 if let Some(ls) = &mut r.lamp_shadow {
                     let mut all: Vec<_> =
                         std::iter::once(&mut actor).chain(others.iter_mut().map(|o| &mut o.0)).collect();
-                    let casters: Vec<_> = (0u32..)
+                    let casters: Vec<_> = (1u32..)
                         .zip(&all)
                         .zip(&corners)
                         .filter(|((_, g), _)| setting != 1 && g.casts_shadow(u64::MAX))
                         .map(|((id, g), c)| render::lampshadow::Caster::new(id, c, g.lights, g.pose_key))
                         .collect();
                     ls.atlas.update(&lamps, &casters, eye, camera.view_proj(aspect), 1.0);
-                    for (id, g) in (0u32..).zip(&mut all) {
+                    for (id, g) in (1u32..).zip(&mut all) {
                         g.lamp_mask = ls.atlas.mask(id);
                     }
                 }
@@ -302,22 +304,9 @@ pub fn run(a: &Args) -> Result<()> {
                 let drawn: Vec<&render::ActorGpu> =
                     std::iter::once(&actor).chain(others.iter().map(|o| &o.0)).collect();
                 r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &drawn);
-                let lamp_cast = r.lamp_shadow.as_ref().is_some_and(|ls| ls.atlas.covers(0));
-                if let Some(g) = ground.as_ref().filter(|_| !lamp_cast) {
-                    retail_shadow(
-                        &mut r,
-                        &gpu,
-                        &mut enc,
-                        (&view, &depth),
-                        [w, h],
-                        g,
-                        &actor,
-                        &ch,
-                        model,
-                        &camera,
-                        setting,
-                        zone,
-                    );
+                if let Some(g) = ground.as_ref() {
+                    let stood: Vec<_> = drawn.iter().copied().zip(corners.iter().copied()).zip(&spots).collect();
+                    retail_shadows(&mut r, &gpu, &mut enc, (&view, &depth), [w, h], g, &stood, &camera, setting, zone);
                 }
                 r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &drawn);
                 if let Some(fx) = &fx {
@@ -412,42 +401,39 @@ fn clip(r: &mut render::ZoneRenderer, draw_distance: u32, zone: u32) {
     r.retail_reach = d;
 }
 
-/// Retail's ground shadow for the one actor (client/shadows.rs, render/shadow.rs), unless the Dynamic shadows'
-/// characters' map covers it (client/mod.rs shadow_setup).
+/// Retail's ground shadows for the actors (each with its box's corners and where it stands; the first is ours), except
+/// those the Dynamic shadows' characters' map or a lamp's covers (client/mod.rs shadow_setup).
 #[allow(clippy::too_many_arguments)]
-fn retail_shadow(
+fn retail_shadows(
     r: &mut render::ZoneRenderer,
     gpu: &render::Gpu,
     enc: &mut wgpu::CommandEncoder,
     (view, depth): (&wgpu::TextureView, &wgpu::TextureView),
     size: [u32; 2],
     g: &Ground,
-    actor: &render::ActorGpu,
-    ch: &dat::character::Character,
-    model: Mat4,
+    actors: &[((&render::ActorGpu, [Vec3; 8]), &Vec3)],
     camera: &render::Camera,
     setting: u32,
     zone: u32,
 ) {
     const ME: u32 = 1;
-    let Some(b) = ch.skeleton.boxes.first().copied() else { return };
-    let cs = crate::client::box_corners(b);
     let view_m = camera.view();
-    let seen_one = shadows::Seen {
-        pos: model.w_axis.truncate(),
-        corners: cs.map(|c| model.transform_point3(c)),
-        depth: cs.iter().map(|c| -view_m.transform_point3(model.transform_point3(*c)).z).fold(f32::MIN, f32::max),
-    };
-    if let Some(m) = r.shadow_cover(camera.target) {
-        let radius = seen_one.corners.iter().map(|c| c.distance(seen_one.pos)).fold(0.0, f32::max);
-        let dynamic = r.char_shadow_light(camera.target).is_some();
+    let cover = r.shadow_cover(camera.target);
+    let dynamic = r.char_shadow_light(camera.target).is_some();
+    let (mut seen, mut drawn) = (HashMap::new(), HashMap::new());
+    for (id, &((actor, corners), &pos)) in (ME..).zip(actors) {
+        let radius = corners.iter().map(|c| c.distance(pos)).fold(0.0, f32::max);
         let cast = actor.casts_shadow(gpu.mips_done()) && !(dynamic && r.area_lit(actor.area));
-        if cast && render::worldshadow::covers(m, seen_one.pos, radius) {
-            return;
+        if cover.is_some_and(|m| cast && render::worldshadow::covers(m, pos, radius))
+            || r.lamp_shadow.as_ref().is_some_and(|l| l.atlas.covers(id))
+        {
+            continue;
         }
+        let depth = corners.iter().map(|c| -view_m.transform_point3(*c).z).fold(f32::MIN, f32::max);
+        seen.insert(id, shadows::Seen { pos, corners, depth });
+        drawn.insert(id, actor);
     }
-    let seen = HashMap::from([(ME, seen_one)]);
-    let has = |id: u32| id == ME;
+    let has = |id: u32| drawn.contains_key(&id);
     let flags = |_: u32| (false, false);
     let ctx = shadows::Ctx {
         ground: g,
@@ -459,7 +445,6 @@ fn retail_shadow(
         layers: r.shadow_layers(size),
     };
     let modes = shadows::modes(&ctx, &seen, camera.eye);
-    let drawn = HashMap::from([(ME, actor)]);
     let mut slots = shadows::Slots::default();
     let casters = shadows::casters(&mut slots, g, modes, &drawn, &|_| false);
     let sun = r.lighting.map_or([0.0; 4], |l| [l.actor_dir.x, l.actor_dir.y, l.actor_dir.z, 1.0]);
