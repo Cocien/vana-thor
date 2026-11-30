@@ -6,8 +6,8 @@
 //! ceiling (soft knee). The mean stands in for how much light there is only at night: in daylight a dark neighbourhood
 //! is shade, and a character standing in it (lit by the ambient light alone, still well over the dark ground and walls
 //! around it) would glow as if it were a lamp. So the floor rises toward the ceiling with the sun (`daylight`), and by
-//! day only what is bright outright glows, and only by more than a knee over its neighbourhood: a sunlit white floor
-//! filling the view would otherwise glow onto itself and wash out to a flat white. At night the mean stands for the light too, but a character in shade is
+//! day only what is bright outright glows, and only by more than a knee over the brightest neighbourhood around it: a
+//! sunlit white floor filling the view would otherwise glow onto itself and wash out to a flat white. At night the mean stands for the light too, but a character in shade is
 //! still lit by the actors' ambient, which is far brighter than the dark scenery around it: blonde or white hair under
 //! it alone stood out of the floor and glowed. So the floor is also kept over the brightest an actor lit by that
 //! ambient alone can be (`shade`, plus the knee): it takes a lamp, a fire or an effect to glow. Then the bright part is
@@ -103,10 +103,18 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     // ambient is bright, though never so high that white itself can't glow (a mod's full-white ambient).
     let m = luma(textureSampleLevel(mean, samp, i.uv, 0.0).rgb);
     let hi = max(p.ceiling, min(p.shade + p.knee, 1.0));
-    // By day the threshold also stays a knee over the local mean: a sunlit white floor or snowfield is as bright as
-    // its neighbourhood, and its glow would only fall back onto itself, an even white veil that wipes its pattern
-    // out (the chain's levels all add up). Brighter than its neighbourhood, or at an edge into shade, still glows.
-    let t = max(clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi), (m + p.knee) * p.day);
+    // By day the threshold also stays a knee over the brightest local mean around: a sunlit white floor or snowfield
+    // is as bright as its neighbourhood, and its glow would only fall back onto itself, an even white veil that wipes
+    // its pattern out (the chain's levels all add up). The brightest of the 3 x 3 means, not this one: a character or a
+    // patch of shade lowers the mean around it, and the floor beside it glowed again, a white halo veiling it.
+    let mt = 1.0 / vec2<f32>(textureDimensions(mean));
+    var lit = m;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            lit = max(lit, luma(textureSampleLevel(mean, samp, i.uv + mt * vec2<f32>(f32(x), f32(y)), 0.0).rgb));
+        }
+    }
+    let t = max(clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi), (lit + p.knee) * p.day);
     for (var k = 0; k < 13; k++) { s[k] = bright(s[k], t); }
     let inner = karis(s[3], s[4], s[8], s[9]) * 0.5;
     let tl = karis(s[0], s[1], s[5], s[6]) * 0.125;
@@ -428,6 +436,16 @@ mod tests {
                 read(&gpu, &tex)
             };
             assert!(floor(&b, 1.0).iter().all(|p| *p == [235, 230, 220, 255]), "strength {strength}: day");
+            // A dark figure on it lowers the mean around it: the floor beside it still doesn't glow onto it.
+            let fig = |x: u32, y: u32| (28..36).contains(&x) && (20..44).contains(&y);
+            let (tex, view) =
+                filled(&gpu, size, |x, y| if fig(x, y) { [60, 60, 60, 255] } else { [235, 230, 220, 255] });
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            b.draw(&gpu, &mut enc, &view, 1.0, 0.0);
+            gpu.queue.submit([enc.finish()]);
+            let px = read(&gpu, &tex);
+            assert_eq!(px[(32 * size[0] + 32) as usize][0], 60, "strength {strength}: figure veiled");
+            assert_eq!(px[(32 * size[0] + 38) as usize][0], 235, "strength {strength}: halo");
             assert!(floor(&b, 0.0)[(32 * size[0] + 32) as usize][0] > 235, "strength {strength}: night");
         }
     }
