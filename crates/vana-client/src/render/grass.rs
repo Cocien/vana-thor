@@ -57,6 +57,14 @@ pub fn level(setting: u32) -> Option<Level> {
     }
 }
 
+impl Level {
+    /// Kept within the zone's draw distance (0 none): no blades where the ground itself is not drawn.
+    pub fn within(self, draw_distance: f32) -> Self {
+        let far = if draw_distance > 0.0 { draw_distance } else { f32::MAX };
+        Self { range: self.range.min(far), ..self }
+    }
+}
+
 /// A blade's height at size 1, world units.
 const HEIGHT: f32 = 0.42;
 /// Squares asked of the worker and not back yet, at most; and taken up in a frame.
@@ -409,7 +417,9 @@ impl Grass {
                 break;
             }
         }
-        for (k, s) in self.squares.iter_mut().filter(|(_, s)| s.lamps_due) {
+        // Lamps coming on or going out reach a few squares a frame.
+        let due = if wait { usize::MAX } else { UPLOADS };
+        for (k, s) in self.squares.iter_mut().filter(|(_, s)| s.lamps_due).take(due) {
             s.take_lamps(gpu, near_lamps(*k, &self.lamps));
         }
         let info = [self.level.density, self.level.range, HEIGHT * shape.height, shape.sway];
@@ -552,6 +562,9 @@ fn near_lamps(k: Key, lamps: &[(Vec3, u32)]) -> Vec<Lamp> {
 /// `own` with its free places filled with the lamps nearest the tuft at `at` (the ones it has not already), as
 /// render/mod.rs lamp_slots fills the ground's placements.
 fn with_lamps(own: [u8; 4], at: Vec3, lamps: &[Lamp]) -> [u8; 4] {
+    if lamps.is_empty() || !own.contains(&0) {
+        return own;
+    }
     let mut near: Vec<(f32, u8)> =
         lamps.iter().filter(|l| !own.contains(&l.1)).map(|l| (l.0.distance(at), l.1)).collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -589,6 +602,13 @@ mod tests {
         assert_eq!(level(0), None);
         let all: Vec<_> = (1..=3).filter_map(level).collect();
         assert!(all.windows(2).all(|w| w[0].density < w[1].density && w[0].range < w[1].range));
+    }
+
+    /// A short draw distance (the Clipping option) holds the range; none or a longer one leaves it.
+    #[test]
+    fn range_within_draw_distance() {
+        assert_eq!(L.within(43.0), Level { range: 43.0, ..L });
+        assert_eq!((L.within(0.0), L.within(302.0)), (L, L));
     }
 
     #[test]

@@ -5758,7 +5758,7 @@ impl ZoneRenderer {
         wait: bool,
         load: impl FnOnce() -> Result<crate::grass::Field> + Send + 'static,
     ) {
-        let Some(level) = grass::level(setting) else {
+        let Some(level) = grass::level(setting).map(|l| l.within(self.clip[0])) else {
             self.grass = None;
             return;
         };
