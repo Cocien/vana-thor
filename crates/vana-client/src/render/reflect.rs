@@ -549,6 +549,14 @@ pub struct Params {
     /// The water levels: height, 1 when exact (`Level`); x of `counts` is how many.
     pub levels: [[f32; 4]; MAX_LEVELS],
     pub counts: [f32; 4],
+    /// Enhanced Graphics' Water: x 1 for the surface's own look (`Reflections::surface`), y 1 for the reflections
+    /// (`Reflections::reflect`), z how much rain is falling (render/rain.rs Wetness `fall`), w the rain's clock.
+    pub water: [f32; 4],
+    /// The way to the sun or moon (unit, y down), w how strongly it glints (0: none).
+    pub sun: [f32; 4],
+    /// The sun's or moon's colour, and the ambient light's (rgb).
+    pub sun_color: [f32; 4],
+    pub ambient: [f32; 4],
 }
 
 impl Params {
@@ -635,6 +643,10 @@ pub struct Reflections {
     pub levels: std::sync::Arc<Vec<Level>>,
     /// Floors are drawn too (the option's "Water and Floors").
     pub floors: bool,
+    /// The reflections are on (Settings' Reflections); without them only Water's surface draws.
+    pub reflect: bool,
+    /// Enhanced Graphics' Water: the surface's own look (highlight, refraction, clarity, foam, rain rings).
+    pub surface: bool,
     /// The frame copy (same size and format as the scene) and the view its pixels are read through.
     copy: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// This frame's copy was taken (else rays take the sky).
@@ -652,13 +664,14 @@ pub struct Reflections {
     linear: wgpu::Sampler,
 }
 
-/// The colour target: the reflection over the frame by the weight in alpha; the frame's alpha kept.
+/// The colour target: the shader's colour, premultiplied by its weight in alpha, over the frame (a highlight adds
+/// colour with no weight); the frame's alpha kept.
 fn target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     wgpu::ColorTargetState {
         format,
         blend: Some(wgpu::BlendState {
             color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::SrcAlpha,
+                src_factor: wgpu::BlendFactor::One,
                 dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
                 operation: wgpu::BlendOperation::Add,
             },
@@ -837,6 +850,8 @@ impl Reflections {
             surfaces: [(water, wb), (floors, fb)],
             levels,
             floors: false,
+            reflect: true,
+            surface: false,
             copy: None,
             copied: false,
             mirrored: None,
@@ -1139,6 +1154,10 @@ mod tests {
             mirror_heights: [NO_PLANE; 4],
             levels: [[0.0; 4]; MAX_LEVELS],
             counts: [0.0; 4],
+            water: [0.0, 1.0, 0.0, 0.0],
+            sun: [0.0, -1.0, 0.0, 0.0],
+            sun_color: [0.0; 4],
+            ambient: [0.0; 4],
         }
     }
 
@@ -1374,6 +1393,102 @@ mod tests {
         assert!(centre[0][0] > 20 && centre[0][1] == 0 && centre[0][2] == 0, "open water: {:?}", centre[0]);
         assert_eq!(centre[1], [0, 0, 0], "behind scenery");
         assert!(centre[2][0] * 4 < centre[0][0], "shallow water at the shore: {:?}", centre[2]);
+    }
+
+    /// One frame of a pond under the camera (`gpu_sky_on_open_water_none_behind_scenery`'s), the frame black and the
+    /// depth cleared to `d`: the colour at the pixel checked (the lower middle).
+    fn pond_frame(gpu: &Gpu, r: &mut Reflections, params: Params, d: f32, n: u32) -> [u8; 3] {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let depth = crate::render::depth_view(&gpu.device, n, n);
+        let color = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = color.create_view(&Default::default());
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(d), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        r.draw(gpu, &mut enc, &view, None, &depth, params, true, None);
+        gpu.queue.submit([enc.finish()]);
+        let px = read(gpu, &color, n, n);
+        let at = ((n * 3 / 4) * n + n / 2) as usize * 4;
+        [px[at], px[at + 1], px[at + 2]]
+    }
+
+    /// Water's surface alone (Reflections off): open water shows the sun's highlight only where the sun lies along the
+    /// reflected view, and none at night; the shallows at a shore take foam; with Water off too nothing draws.
+    #[test]
+    fn gpu_water_surface_without_reflections() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let pond = [Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 0.0, -500.0), Vec3::new(0.0, 0.0, 500.0)];
+        let water = WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = Reflections::new(&gpu, format, std::sync::Arc::new(water), Default::default(), Default::default());
+        r.reflect = false;
+        let n = 32u32;
+        let cam = crate::render::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(0.0, -3.0, -20.0),
+            target: Vec3::new(0.0, 0.0, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 0.8,
+        };
+        // The pixel checked looks at the surface here; the sun along the view mirrored in it.
+        let vp = cam.view_proj(1.0);
+        let ndc = glam::Vec2::new(0.0 + 1.0 / n as f32, -0.5 - 1.0 / n as f32);
+        let (a, b) = (vp.inverse().project_point3(ndc.extend(0.0)), vp.inverse().project_point3(ndc.extend(1.0)));
+        let on = a + (b - a) * ((0.0 - a.y) / (b.y - a.y));
+        let v = (on - cam.eye).normalize();
+        let mirrored = Vec3::new(v.x, -v.y, v.z);
+        let ground = a + (b - a) * ((0.2 - a.y) / (b.y - a.y));
+        let shallow = vp.project_point3(ground).z;
+        let mut params = params(&cam, [0.0, 0.0, 0.0, 1.0]);
+        params.water = [1.0, 0.0, 0.0, 0.0];
+        params.sun = mirrored.extend(1.0).to_array();
+        params.sun_color = [1.0, 0.9, 0.8, 1.0];
+        params.ambient = [0.5, 0.5, 0.5, 1.0];
+        // Open water (nothing under it in reach): the depth's own colour, plus the highlight.
+        let glint = pond_frame(&gpu, &mut r, params, 1.0, n);
+        let mut away = params;
+        away.sun = Vec3::new(-mirrored.x, mirrored.y, -mirrored.z).normalize().extend(1.0).to_array();
+        let off_path = pond_frame(&gpu, &mut r, away, 1.0, n);
+        assert!(
+            glint[0] > off_path[0] + 8 && glint[0] > glint[2],
+            "the sun's warm highlight: {glint:?} against {off_path:?}"
+        );
+        let mut night = params;
+        night.sun[3] = 0.0;
+        let dark = pond_frame(&gpu, &mut r, night, 1.0, n);
+        assert!(dark.iter().zip(off_path).all(|(a, b)| a.abs_diff(b) < 4), "no glint: {dark:?} {off_path:?}");
+        let mut foam = night;
+        foam.info[2] = 0.0;
+        let shore = pond_frame(&gpu, &mut r, foam, shallow, n);
+        let mut none = foam;
+        none.water = [0.0; 4];
+        assert_eq!(pond_frame(&gpu, &mut r, none, shallow, n), [0, 0, 0], "Water and Reflections off");
+        // Foam, lit by the ambient light and the sun's colour.
+        assert!(shore[0] > 40 && shore[0] >= shore[2], "foam at the shore: {shore:?}");
     }
 
     #[test]

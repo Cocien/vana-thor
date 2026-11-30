@@ -719,6 +719,8 @@ pub struct ZoneRenderer {
     floors: std::sync::Arc<reflect::WaterSurface>,
     levels: std::sync::Arc<Vec<reflect::Level>>,
     reflections: Option<reflect::Reflections>,
+    /// The rain on the water this frame for Water's rain rings (render/rain.rs Wetness `fall`, `clock`).
+    pub water_rain: [f32; 2],
     /// Lamp shadows (render/lampshadow.rs; prepare_lamp_shadows), and their uniform in place while they are off.
     pub lamp_shadow: Option<lampshadow::LampShadows>,
     lamp_off: wgpu::Buffer,
@@ -3379,6 +3381,7 @@ impl ZoneRenderer {
             floors: geo.floors.clone(),
             levels: geo.levels.clone(),
             reflections: None,
+            water_rain: [0.0; 2],
             lamp_shadow: None,
             lamp_off,
             clamp_sampler,
@@ -5773,9 +5776,14 @@ impl ZoneRenderer {
         self.grass.as_ref().map(|g| g.stats(camera.view_proj(aspect), camera.eye))
     }
 
-    /// Water reflections (ours) on or off; made at the first use in a zone with water.
-    pub fn prepare_reflections(&mut self, gpu: &Gpu, on: bool, floors: bool) {
-        if !on || (self.water.is_empty() && self.levels.is_empty() && (!floors || self.floors.is_empty())) {
+    /// Water reflections and Enhanced Graphics' Water (ours, render/reflect.rs), each on or off; the pass is made at
+    /// the first use in a zone with water. `on`: reflections; `floors`: polished floors too; `water`: Water's level
+    /// (0 Retail, 1 Enhanced: the surface's own look, with or without the reflections).
+    pub fn prepare_reflections(&mut self, gpu: &Gpu, on: bool, floors: bool, water: u32) {
+        let floors = on && floors;
+        let surface = water >= 1;
+        if !(on || surface) || (self.water.is_empty() && self.levels.is_empty() && (!floors || self.floors.is_empty()))
+        {
             self.reflections = None;
             return;
         }
@@ -5789,6 +5797,8 @@ impl ZoneRenderer {
             )
         });
         r.floors = floors;
+        r.reflect = on;
+        r.surface = surface;
     }
 
     /// Water reflections over `color` (the scene, after the actors; `color_tex` its texture when it can be copied).
@@ -5805,8 +5815,10 @@ impl ZoneRenderer {
         actors: &[&ActorGpu],
     ) {
         let Some(mut r) = self.reflections.take() else { return };
-        let mirrored = self.mirror_actors(gpu, encoder, &mut r, color_tex, camera, aspect, actors);
+        let mirrored =
+            if r.reflect { self.mirror_actors(gpu, encoder, &mut r, color_tex, camera, aspect, actors) } else { None };
         let (u, _) = self.frame_uniforms(camera, aspect);
+        let (sun, sun_color, ambient) = self.water_light();
         let params = reflect::Params {
             view_proj: u.view_proj,
             proj: camera.proj(aspect).to_cols_array_2d(),
@@ -5822,9 +5834,29 @@ impl ZoneRenderer {
             mirror_heights: [reflect::NO_PLANE; 4],
             levels: [[0.0; 4]; reflect::MAX_LEVELS],
             counts: [0.0; 4],
+            water: [r.surface as u32 as f32, r.reflect as u32 as f32, self.water_rain[0], self.water_rain[1]],
+            sun,
+            sun_color,
+            ambient,
         };
         r.draw(gpu, encoder, color, color_tex, depth, params, self.encode_gamma, mirrored);
         self.reflections = Some(r);
+    }
+
+    /// The light on Water's surface (render/reflect.rs Params): the way to the sun or moon with how strongly it
+    /// glints (none below the horizon, in a room's fixed light, or at the 6:00 / 18:00 change, worldshadow::twilight),
+    /// the light's colour, and the ambient light's (foam is lit by both).
+    fn water_light(&self) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        let Some(l) = self.lighting.as_ref() else { return ([0.0, -1.0, 0.0, 0.0], [0.0; 4], [1.0; 4]) };
+        let glint = match l.dir.try_normalize() {
+            Some(d) if !l.fixed && d.y > 0.0 => {
+                let lum = l.diffuse.dot(Vec3::new(0.299, 0.587, 0.114));
+                (lum / 0.3).clamp(0.0, 1.0) * self.shadow_level.clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        };
+        let to_light = l.dir.try_normalize().map_or(Vec3::NEG_Y, |d| -d);
+        (to_light.extend(glint).to_array(), l.diffuse.extend(1.0).to_array(), l.ambient.extend(1.0).to_array())
     }
 
     /// The effect water for this frame's effects draw (after render_reflections; render/reflect.rs FxWater), handed

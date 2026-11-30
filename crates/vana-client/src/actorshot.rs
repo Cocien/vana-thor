@@ -158,7 +158,7 @@ pub fn run(a: &Args) -> Result<()> {
     r.prepare_world_shadow(&gpu, eg.shadows);
     r.prepare_lamp_shadows(&gpu, eg.shadows);
     r.prepare_ssao(&gpu, eg.ssao, [w, h]);
-    r.prepare_reflections(&gpu, eg.reflections, eg.reflect_floors);
+    r.prepare_reflections(&gpu, eg.reflections, eg.reflect_floors, eg.water);
     r.smooth_lights = eg.lighting != 0;
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;

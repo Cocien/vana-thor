@@ -68,6 +68,8 @@ pub struct Enhanced {
     pub grass_plants: crate::grasslib::Shares,
     pub reflections: bool,
     pub reflect_floors: bool,
+    /// 0 Retail, 1 Enhanced.
+    pub water: u32,
     pub material_maps: u32,
     pub bloom: u32,
     pub height_fog: u32,
@@ -95,6 +97,7 @@ impl Enhanced {
         grass_plants: crate::grasslib::DEFAULT,
         reflections: false,
         reflect_floors: false,
+        water: 0,
         material_maps: 0,
         bloom: 0,
         height_fog: 0,
@@ -121,6 +124,7 @@ impl Enhanced {
             grass_plants: crate::grasslib::shares(&c.grass_plants),
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
+            water: c.water,
             material_maps: c.material_maps,
             bloom: c.bloom,
             height_fog: c.height_fog,
@@ -187,6 +191,7 @@ impl Enhanced {
         }
         flag("REFLECTIONS", &mut e.reflections)?;
         flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
+        num("WATER", &mut e.water)?;
         num("MATERIAL_MAPS", &mut e.material_maps)?;
         num("BLOOM", &mut e.bloom)?;
         num("HEIGHT_FOG", &mut e.height_fog)?;

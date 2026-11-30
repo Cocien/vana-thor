@@ -22052,8 +22052,10 @@ fn shadow_setup(
     r.char_shadows = w.game.get(0x3a) != 1;
     // Ambient occlusion on the scenery (ours, render/ssao.rs), at the scene's size.
     r.prepare_ssao(&gfx.gpu, eg.ssao, bg);
-    // Water reflections (ours, render/reflect.rs).
-    r.prepare_reflections(&gfx.gpu, eg.reflections, eg.reflect_floors);
+    // Water reflections and Enhanced Graphics' Water (ours, render/reflect.rs); the rain on the water as the ground
+    // has it (render/rain.rs, last frame's).
+    r.water_rain = [w.wetness.fall, w.wetness.clock];
+    r.prepare_reflections(&gfx.gpu, eg.reflections, eg.reflect_floors, eg.water);
     // Grass (ours, render/grass.rs), swaying unless Environment Animation (config 0011) is off.
     if let Some((index, scene)) = w.index.clone().zip(w.area.shown.or(w.scene)) {
         let sway = if cx.cfg.tool("0011") == 0 { 0.0 } else { 1.0 };
