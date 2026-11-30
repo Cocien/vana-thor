@@ -124,7 +124,7 @@ struct WorldShadowU {
 @group(0) @binding(11) var wsh_chars: texture_depth_2d;
 
 // Indirect Light (ours, render/probes.rs): the grid's texel (0, 0) outer corner (x, z) and 1 / its side; on, the
-// ratio's K and its floor; what a probe over open ground holds. A texel: the share of the sky seen, twice the mean seen direction.
+// ratio's K, its floor (the ratio 0..1 maps onto it..1) and the strength (lower at night); what a probe over open ground holds. A texel: the share of the sky seen, twice the mean seen direction.
 struct ProbeU {
     grid: vec4<f32>,
     info: vec4<f32>,
@@ -140,7 +140,8 @@ fn probe_ambient(p: vec3<f32>, n: vec3<f32>) -> f32 {
     let seen = t.x + dot(t.yzw * 2.0 - 1.0, n);
     let open = probe_u.open.x + dot(probe_u.open.yzw * 2.0 - 1.0, n);
     let k = probe_u.info.y;
-    return clamp((seen + k) / (open + k), probe_u.info.z, 1.0);
+    let r = clamp((seen + k) / (open + k), 0.0, 1.0);
+    return mix(1.0, mix(probe_u.info.z, 1.0, r), probe_u.info.w);
 }
 
 // Four bilinear comparisons around the point (a 3 x 3 texel footprint) in one keyframe's layer: 1 lit, 0 shadowed.

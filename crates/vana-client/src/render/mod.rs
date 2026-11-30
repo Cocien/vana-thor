@@ -5623,7 +5623,7 @@ impl ZoneRenderer {
     ) {
         let room = self.lighting.is_some_and(|l| l.fixed);
         match feet.filter(|_| on && !room) {
-            Some(f) => self.probes.update(gpu, f, key, tris, wait),
+            Some(f) => self.probes.update(gpu, f, self.shadow_level, key, tris, wait),
             None => self.probes.off(gpu),
         }
     }

@@ -34,9 +34,12 @@ const CLIMB: f32 = 3.0;
 const INSIDE: f32 = 0.5;
 /// Passes that spread seen probes into empty columns (walls, no floor).
 const FILL: usize = 3;
-/// The least share of its ambient a character keeps (the shader's floor on the ratio): under a roof at night
-/// anything less left only a silhouette.
+/// The least share of its ambient a character keeps: the shader maps the ratio 0..1 onto FLOOR..1, so the shade
+/// keeps its direction (a hard clamp made every normal under an arch alike) and never leaves a silhouette.
 pub const FLOOR: f32 = 0.55;
+/// The probes' strength at night (by day 1): with the sun gone the scenery's own shade under a roof hardly
+/// darkens, and the whole ratio left characters well under the floor around them.
+const NIGHT: f32 = 0.5;
 /// The collision mesh's cells (as client/ground.rs).
 const CELL: f32 = 4.0;
 /// The shader's ratio: (seen + K) / (open + K), so a normal facing the floor (which sees no sky in the open
@@ -263,7 +266,7 @@ impl Baker {
 struct ProbeU {
     /// Texel (0, 0)'s outer corner (x, z), 1 / the grid's side.
     grid: [f32; 4],
-    /// On, the ratio's K, its floor.
+    /// On, the ratio's K, its floor, the strength (NIGHT..1 by daylight).
     info: [f32; 4],
     /// What a probe over open ground sees (as a texel, 0..1).
     open: [f32; 4],
@@ -280,6 +283,8 @@ pub struct Probes {
     key: Option<usize>,
     /// Where the grid shown was baked about; None while the probes are off.
     shown: Option<Vec3>,
+    /// The uniform as last written.
+    u: ProbeU,
 }
 
 impl Probes {
@@ -302,44 +307,54 @@ impl Probes {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let p = Self { tex, view, uniform, baker: None, job: None, key: None, shown: None };
-        p.write(gpu, &Grid { base: [0; 2], at: Vec3::ZERO, texels: vec![open(); (SIZE * SIZE) as usize] }, false);
+        let u = ProbeU { grid: [0.0; 4], info: [0.0; 4], open: [0.0; 4] };
+        let mut p = Self { tex, view, uniform, baker: None, job: None, key: None, shown: None, u };
+        let open = Grid { base: [0; 2], at: Vec3::ZERO, texels: vec![open(); (SIZE * SIZE) as usize] };
+        p.write(gpu, &open, false, 1.0);
         p
     }
 
-    fn write(&self, gpu: &super::Gpu, g: &Grid, on: bool) {
+    fn write(&mut self, gpu: &super::Gpu, g: &Grid, on: bool, strength: f32) {
         gpu.queue.write_texture(
             self.tex.as_image_copy(),
             bytemuck::cast_slice(&g.texels),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIZE * 4), rows_per_image: Some(SIZE) },
             wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: 1 },
         );
-        let u = ProbeU {
+        self.u = ProbeU {
             grid: g.place(),
-            info: [if on { 1.0 } else { 0.0 }, K, FLOOR, 0.0],
+            info: [if on { 1.0 } else { 0.0 }, K, FLOOR, strength],
             open: open().map(|v| v as f32 / 255.0),
         };
-        super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&u));
+        super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&self.u));
     }
 
     /// Turns the probes off (the ambient retail's again); the baked columns are kept.
     pub fn off(&mut self, gpu: &super::Gpu) {
         if self.shown.take().is_some() {
-            let u = ProbeU { grid: [0.0; 4], info: [0.0; 4], open: [0.0; 4] };
-            super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&u));
+            self.u.info[0] = 0.0;
+            super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&self.u));
         }
     }
 
-    /// On, around `feet`: the occluders made from `tris` (when `key` differs from theirs), a finished bake shown, a
-    /// new one started when the character has moved on. `wait` bakes in place (the shot tools).
+    /// On, around `feet`, at `day` (sunshadow::twilight: 1 by day, 0 by night): the occluders made from `tris`
+    /// (when `key` differs from theirs), a finished bake shown, a new one started when the character has moved on.
+    /// `wait` bakes in place (the shot tools).
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         gpu: &super::Gpu,
         feet: Vec3,
+        day: f32,
         key: usize,
         tris: impl FnOnce() -> Vec<[Vec3; 3]>,
         wait: bool,
     ) {
+        let strength = NIGHT + (1.0 - NIGHT) * day.clamp(0.0, 1.0);
+        if self.shown.is_some() && (self.u.info[3] - strength).abs() > 0.01 {
+            self.u.info[3] = strength;
+            super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&self.u));
+        }
         if self.key != Some(key) {
             // A bake from the old occluders is dropped as it ends.
             self.key = Some(key);
@@ -350,7 +365,7 @@ impl Probes {
         if self.job.as_ref().is_some_and(|j| wait || j.is_finished())
             && let Some(Ok((baker, grid))) = self.job.take().map(|j| j.join())
         {
-            self.write(gpu, &grid, true);
+            self.write(gpu, &grid, true, strength);
             self.shown = Some(grid.at);
             self.baker = Some(baker);
         }
@@ -363,7 +378,7 @@ impl Probes {
         let Some(mut baker) = self.baker.take() else { return };
         if wait {
             let grid = baker.bake(feet);
-            self.write(gpu, &grid, true);
+            self.write(gpu, &grid, true, strength);
             self.shown = Some(grid.at);
             self.baker = Some(baker);
         } else {
