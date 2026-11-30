@@ -100,18 +100,25 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     var s = taps13(i.uv);
     // By day the floor rises to the ceiling: a dark neighbourhood is shade there, not night (see daylight()). Day or
     // night it stays a knee over what the actors' ambient alone lights (see shade()), the ceiling with it when that
-    // ambient is bright, though never so high that white itself can't glow (a mod's full-white ambient).
+    // ambient is bright, though never so high that white itself can't glow (a mod's full-white ambient). By day the
+    // neighbourhood can still lift it past that, below.
     let m = luma(textureSampleLevel(mean, samp, i.uv, 0.0).rgb);
     let hi = max(p.ceiling, min(p.shade + p.knee, 1.0));
     // By day the threshold also stays a knee over the brightest local mean around: a sunlit white floor or snowfield
     // is as bright as its neighbourhood, and its glow would only fall back onto itself, an even white veil that wipes
-    // its pattern out (the chain's levels all add up). The brightest of the 3 x 3 means, not this one: a character or a
-    // patch of shade lowers the mean around it, and the floor beside it glowed again, a white halo veiling it.
-    let mt = 1.0 / vec2<f32>(textureDimensions(mean));
+    // its pattern out (the chain's levels all add up). The brightest of the means sampled a mean texel around, not
+    // this one: a character or a patch of shade lowers the mean around it, and the floor beside it glowed again, a
+    // white halo veiling it. So in a sunlit white place a glint or a white spell hardly glows either: its glow would
+    // land on white. Not at night (day 0), where the term is 0.
     var lit = m;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            lit = max(lit, luma(textureSampleLevel(mean, samp, i.uv + mt * vec2<f32>(f32(x), f32(y)), 0.0).rgb));
+    if (p.day > 0.0) {
+        let mt = 1.0 / vec2<f32>(textureDimensions(mean));
+        for (var k = 0; k < 8; k++) {
+            let o = array<vec2<f32>, 8>(
+                vec2<f32>(-1.0, -1.0), vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 0.0),
+                vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 1.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0),
+            )[k];
+            lit = max(lit, luma(textureSampleLevel(mean, samp, i.uv + mt * o, 0.0).rgb));
         }
     }
     let t0 = clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi);

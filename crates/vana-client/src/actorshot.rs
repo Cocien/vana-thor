@@ -346,7 +346,8 @@ pub fn run(a: &Args) -> Result<()> {
                     println!("bench: {} {stamp} {cam}: {:.3} ms a frame over {n} at {w}x{h}", case.name, run(n)?);
                 }
                 let enc = scene(&mut r);
-                let name = format!("{}_{}_{stamp}_{cam}.png", case.name, place.name);
+                let at = a.zone.map_or(place.name.to_string(), |z| format!("zone{z}"));
+                let name = format!("{}_{at}_{stamp}_{cam}.png", case.name);
                 write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                 println!("wrote {name}");
             }

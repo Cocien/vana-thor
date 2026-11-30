@@ -550,7 +550,7 @@ enum Cmd {
         /// markets (Bastok Markets) or mog (Bastok's Mog House).
         #[arg(long, default_value = "markets")]
         place: String,
-        /// The scene (zone number) in place of the place's, with --pos.
+        /// The scene (zone number) in place of the place's; needs --pos. Files are named zoneN in place of the place.
         #[arg(long)]
         zone: Option<u32>,
         /// Vana'diel hours, comma separated (default: the place's: markets 9, 12, 16.5).
@@ -2651,6 +2651,7 @@ fn main() -> Result<()> {
                 }
                 None => None,
             };
+            anyhow::ensure!(zone.is_none() || feet.is_some(), "--zone wants --pos");
             actorshot::run(&actorshot::Args {
                 cases: case,
                 place,
