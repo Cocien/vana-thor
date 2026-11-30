@@ -1066,13 +1066,29 @@ impl Registry {
     }
 }
 
-/// Effects::lamp_scan's findings: glow positions, data lights (position, table slot), shells found.
+/// Effects::lamp_scan's findings: glow positions, data lights, shells found.
 #[derive(Default, Debug)]
 pub struct LampScan {
     /// The glows' positions and colours (BGRA, 0x80 = 1.0).
     pub glows: Vec<(Vec3, u32)>,
-    pub lights: Vec<(Vec3, u32)>,
+    pub lights: Vec<DataLight>,
     pub shells: usize,
+}
+
+/// A zone's data light (a kind 0x47 element) as last read back: where it is, its table slot, its range, and its
+/// intensity x its colour's brightness (0 = unlit).
+#[derive(Clone, Copy, Debug)]
+pub struct DataLight {
+    pub pos: Vec3,
+    pub slot: u32,
+    pub range: f32,
+    pub power: f32,
+}
+
+/// A colour's brightness (BGRA, 0x80 = 1.0).
+pub fn brightness(colour: u32) -> f32 {
+    let [b, g, r, _] = colour.to_le_bytes().map(|c| c as f32 / 128.0);
+    0.299 * r + 0.587 * g + 0.114 * b
 }
 
 /// Every running generator and live element.
@@ -3688,7 +3704,10 @@ impl Effects {
                 Draw::None if inst.streams[1].first().is_some_and(|o| o.code == 0x01 && o.byte(0x21) == 0x47) => {
                     let key = u32::from_le_bytes(inst.name);
                     if let Some(s) = self.reg.light_keys.iter().position(|&k| k == key) {
-                        scan.lights.push((pos, s as u32));
+                        let [int, range] = c.back.and_then(|b| b.light).unwrap_or_default();
+                        let [iscale, rscale] = c.light_scale.unwrap_or([1.0; 2]);
+                        let power = int.max(0.0) * iscale.max(0.0) * brightness(colour);
+                        scan.lights.push(DataLight { pos, slot: s as u32, range: range * rscale, power });
                     }
                 }
                 _ => {}

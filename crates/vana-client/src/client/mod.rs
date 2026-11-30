@@ -72,7 +72,7 @@ mod input;
 mod iteminfo;
 mod items;
 mod keepawake;
-mod lamps;
+pub mod lamps;
 mod lifts;
 mod listsearch;
 mod logwin;
@@ -21896,7 +21896,6 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             g.tint = [g.tint[0] * t[0], g.tint[1] * t[1], g.tint[2] * t[2]];
         }
         g.hidden_weps = wepfx::mask(&a.wep_hide);
-        g.lamp_caster = *id == w.my_id || *id == w.my_id | ride::ANIMAL;
         g.shine = shines.get(id).copied();
         // FUN_100d6d30: TFACTOR alpha (0x80 - model colour alpha) & 0xff; an opaque model adds nothing.
         let r8 = crate::render::Refract::tf_alpha(a.alpha.clamp(0.0, 255.0) as u32);
@@ -22041,9 +22040,8 @@ fn shadow_setup(
     wf: &mut WorldFrame,
 ) -> Vec<(u32, u8, shadows::Seen)> {
     let bg = fg.bg;
-    let WorldFrame { camera, seen, .. } = wf;
-    let has = |id: u32| w.actors.contains_key(&id);
-    let flags = |id: u32| w.actors.get(&id).map_or((false, false), |a| (a.shadow_off, a.noblob));
+    let WorldFrame { camera, seen, far_out, dt, .. } = wf;
+    let dt = *dt;
     // Enhanced Graphics' Shadows (ours; Retail on an adapter that can't run them, crate::enhanced): above Retail,
     // the Dynamic shadows (render/worldshadow.rs), outdoors and indoors. Characters cast unless config 0x3a turns
     // shadows off. The actors a map covers this frame take no retail shadow (nor its casters or layers).
@@ -22057,33 +22055,24 @@ fn shadow_setup(
     // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map; in a fixed
     // light's room the characters' map alone, from the room's light.
     r.prepare_world_shadow(&gfx.gpu, eg.shadows);
-    // Lamp shadows (ours, render/lampshadow.rs): with Dynamic shadows, the point lights nearest our character
-    // (the zone's data lights, and with Lighting Enhanced the lamps) are cut behind it, one shadow each.
-    // Only ours casts them (with our mount while riding); others keep their sun or retail shadow. The lights
-    // are those lighting our character this frame (its floor's data lights and the lamps offered it), the
-    // ones retail's shadow eases toward.
-    let casters = [w.my_id, w.my_id | ride::ANIMAL];
-    let my_feet = seen.get(&w.my_id).map(|s| s.pos);
-    let feet: Vec<Vec3> = casters.iter().filter_map(|id| seen.get(id).map(|s| s.pos)).collect();
-    let lit: [u8; 4] = w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref()).map_or([0; 4], |g| g.lights);
-    let lights: Vec<(Vec3, u32)> = w
-        .lamps
-        .list
-        .iter()
-        .map(|l| (l.pos, l.slot))
-        .chain(w.lamps.data.iter().copied())
-        .filter(|(_, s)| lit.contains(&((s + 1) as u8)))
-        .collect();
-    r.lamp_shadows = match my_feet {
-        Some(f) if actor_shadows => crate::render::lampshadow::pick(&lights, &feet, f),
-        _ => Vec::new(),
-    };
-    // The shadowed lights' positions: our character (or mount), casting from one, takes no retail shadow either.
-    let lamp_cast: Vec<(Vec3, glam::Mat4)> = r.lamp_shadows.iter().map(|(_, m, p)| (*p, *m)).collect();
-    // Which casters a lamp casts, from `seen` before the filters below take them out of it.
-    let lamp_lit = casters.map(|id| {
-        seen.get(&id).is_some_and(|s| lamp_cast.iter().any(|(l, m)| crate::render::lampshadow::casts(*l, *m, s.pos)))
-    });
+    // Lamp shadows (ours, render/lampshadow.rs): the characters drawn this frame cast from the point lights their floors
+    // take (the zone's data lights, and with Lighting Enhanced the lamps).
+    r.prepare_lamp_shadows(&gfx.gpu, eg.shadows);
+    if let Some(ls) = &mut r.lamp_shadow {
+        let done = gfx.gpu.mips_done();
+        let caster = |(id, s): (&u32, &shadows::Seen)| {
+            let g = w.actors.get(id)?.gpu.as_ref().filter(|g| g.casts_shadow(done))?;
+            let drawn = (*id == w.my_id || w.visible.contains(id)) && !far_out.contains(id);
+            drawn.then(|| crate::render::lampshadow::Caster::new(*id, &s.corners, g.lights, g.pose_key))
+        };
+        let casters: Vec<_> = if actor_shadows { seen.iter().filter_map(caster).collect() } else { Vec::new() };
+        ls.atlas.update(&w.lamps.shadow_lights(), &casters, camera.eye, camera.view_proj(fg.aspect), dt);
+        for (id, a) in &mut w.actors {
+            if let Some(g) = a.gpu.as_mut() {
+                g.lamp_mask = ls.atlas.mask(*id);
+            }
+        }
+    }
 
     // Diagnostics (log target "sunshadow"): the characters' shadows' state and ours on each change.
     if actor_shadows && log::log_enabled!(target: "sunshadow", log::Level::Debug) {
@@ -22098,10 +22087,13 @@ fn shadow_setup(
             })
         });
         let state = format!(
-            "{}; ours seen {:?} (covered: {:?})",
+            "{}; ours seen {:?} (covered: {:?}); lamp slots {}, ours in {:#b} (covered: {})",
             r.char_shadow_state(&gfx.gpu, camera.target, w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref())),
             mine.is_some(),
-            mine
+            mine,
+            r.lamp_shadow.as_ref().map_or(0, |l| l.atlas.used()),
+            r.lamp_shadow.as_ref().map_or(0, |l| l.atlas.mask(w.my_id)),
+            r.lamp_shadow.as_ref().is_some_and(|l| l.atlas.covers(w.my_id))
         );
         if w.sunshadow_diag != state {
             log::debug!(target: "sunshadow", "{state}");
@@ -22128,16 +22120,13 @@ fn shadow_setup(
                 )
         });
     }
-    if !lamp_cast.is_empty() {
-        let done = gfx.gpu.mips_done();
-        let casts = |id: &u32| w.actors.get(id).and_then(|a| a.gpu.as_ref()).is_some_and(|g| g.casts_shadow(done));
-        seen.retain(|id, s| {
-            !casters.contains(id)
-                || !casts(id)
-                || !lamp_cast.iter().any(|(l, m)| crate::render::lampshadow::casts(*l, *m, s.pos))
-        });
+    // Nor those whose shadow is a lamp's.
+    if let Some(ls) = &r.lamp_shadow {
+        seen.retain(|id, _| !ls.atlas.covers(*id));
     }
-    let shadow_modes = match w.ground.as_ref() {
+    let has = |id: u32| w.actors.contains_key(&id);
+    let flags = |id: u32| w.actors.get(&id).map_or((false, false), |a| (a.shadow_off, a.noblob));
+    match w.ground.as_ref() {
         Some(g) => shadows::modes(
             &shadows::Ctx {
                 ground: g,
@@ -22152,14 +22141,7 @@ fn shadow_setup(
             camera.eye,
         ),
         None => Vec::new(),
-    };
-    // A lamp casting ours takes over its main shadow: the characters' map leaves it out (back past the lamp's reach).
-    for (id, lit) in casters.into_iter().zip(lamp_lit) {
-        if let Some(g) = w.actors.get_mut(&id).and_then(|a| a.gpu.as_mut()) {
-            g.lamp_lit = lit;
-        }
     }
-    shadow_modes
 }
 
 /// The drawn actors, mips, the camera list and sway, then the scene, the portraits, ground shadows, refraction and

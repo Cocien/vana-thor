@@ -547,6 +547,12 @@ enum Cmd {
         yaw: Option<f32>,
         #[arg(long, default_value = "suny")]
         weather: String,
+        /// A lamp, forward,right,up of the feet in yalms (repeat for more).
+        #[arg(long, allow_hyphen_values = true)]
+        lamp: Vec<String>,
+        /// The other cases stand around the one drawn.
+        #[arg(long)]
+        group: bool,
         #[arg(long)]
         out_dir: PathBuf,
         #[arg(long, default_value_t = 1600)]
@@ -2582,7 +2588,14 @@ fn main() -> Result<()> {
             anyhow::ensure!(v.len() == 3, "--pos wants x,y,z");
             clothshot::run(file, zone, hour, [v[0], v[1], v[2]], steps, &out_dir)
         }
-        Cmd::ActorShot { case, place, hour, camera, pos, yaw, weather, out_dir, width, height } => {
+        Cmd::ActorShot { case, place, hour, camera, pos, yaw, weather, lamp, group, out_dir, width, height } => {
+            let lamps = lamp
+                .iter()
+                .map(|l| {
+                    let v: Vec<f32> = l.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                    <[f32; 3]>::try_from(v).map_err(|_| anyhow::anyhow!("--lamp wants forward,right,up"))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let feet = match pos {
                 Some(v) => {
                     anyhow::ensure!(v.len() == 3, "--pos wants x,y,z");
@@ -2598,6 +2611,8 @@ fn main() -> Result<()> {
                 feet,
                 yaw,
                 weather,
+                lamps,
+                group,
                 out_dir,
                 width,
                 height,

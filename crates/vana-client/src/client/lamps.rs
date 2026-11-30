@@ -6,7 +6,8 @@
 //! In a zone with no data light at all a lamp takes its glow's colour at the gate tunnel lights' range and intensity.
 
 use super::ground::Ground;
-use crate::fx::Effects;
+use crate::fx::{DataLight, Effects};
+use crate::render::lampshadow::Light;
 use glam::Vec3;
 use std::time::Instant;
 
@@ -26,8 +27,8 @@ pub const OWN: u32 = 0xffff;
 #[derive(Default)]
 pub struct Lamps {
     pub list: Vec<Lamp>,
-    /// The zone's data lights (position, table slot) from the last scan: lamp shadows fall from these too.
-    pub data: Vec<(Vec3, u32)>,
+    /// The zone's data lights from the last scan: lamp shadows fall from these too.
+    pub data: Vec<DataLight>,
     at: Option<Instant>,
     /// The last scan's glows, data lights and shells (logged when they change).
     counts: (usize, usize, usize),
@@ -53,10 +54,9 @@ impl Lamps {
         }
         self.at = Some(Instant::now());
         let scan = fx.lamp_scan(on);
-        self.data = scan.lights.clone();
+        let lights: Vec<(Vec3, u32)> = scan.lights.iter().map(|l| (l.pos, l.slot)).collect();
         let first = fx.reg.light_keys.len() as u32;
-        let mut list =
-            if on { build(&scan.glows, &scan.lights, first, |a, b| ground?.raycast(a, b)) } else { Vec::new() };
+        let mut list = if on { build(&scan.glows, &lights, first, |a, b| ground?.raycast(a, b)) } else { Vec::new() };
         // A lamp keeps the colour it was first given (glows pulse; the list changes only when the lamps do).
         for l in &mut list {
             if let Some(old) = self.list.iter().find(|o| o.slot == l.slot && o.pos == l.pos && o.template == l.template)
@@ -65,7 +65,8 @@ impl Lamps {
             }
         }
         // Logged when the lamps change, and once at the first scan that finds anything (zones whose glows are all lit).
-        let counts = (scan.glows.len(), scan.lights.len(), scan.shells);
+        let counts = (scan.glows.len(), lights.len(), scan.shells);
+        self.data = scan.lights;
         let first_seen = self.counts == (0, 0, 0) && counts != (0, 0, 0);
         self.counts = counts;
         if list == self.list && !first_seen {
@@ -83,6 +84,20 @@ impl Lamps {
         }
         self.list = list.clone();
         Some(list)
+    }
+
+    /// The lights a lamp shadow may fall from: the data lights, and each lamp at its template's range and power (an OWN
+    /// one at LAMP_WGSL's).
+    pub fn shadow_lights(&self) -> Vec<Light> {
+        let data = |l: &DataLight| Light { slot: l.slot, pos: l.pos, range: l.range, power: l.power };
+        let lamp = |l: &Lamp| {
+            let (range, power) = match self.data.iter().find(|d| d.slot == l.template) {
+                Some(d) => (d.range, d.power),
+                None => (8.0, 20.0 * crate::fx::brightness(l.colour)),
+            };
+            Light { slot: l.slot, pos: l.pos, range, power }
+        };
+        self.data.iter().map(data).chain(self.list.iter().map(lamp)).collect()
     }
 }
 
@@ -137,12 +152,19 @@ fn off_wall(c: Vec3, ray: &impl Fn(Vec3, Vec3) -> Option<f32>) -> Vec3 {
 
 /// An actor's floor lights with the nearest lamps in their free places (slot + 1, as the floor's).
 pub fn offer(lamps: &[Lamp], pos: Vec3, lights: &mut [u8; 4]) {
-    if lamps.is_empty() {
-        return;
+    if !lamps.is_empty() {
+        fill(lamps.iter().map(|l| (l.pos, l.slot)), pos, lights);
     }
+}
+
+/// As `offer`, from lamps as (position, table slot).
+pub fn offer_at(lamps: &[(Vec3, u32)], pos: Vec3, lights: &mut [u8; 4]) {
+    fill(lamps.iter().copied(), pos, lights);
+}
+
+fn fill(lamps: impl Iterator<Item = (Vec3, u32)>, pos: Vec3, lights: &mut [u8; 4]) {
     let mut near: Vec<(f32, u32)> = lamps
-        .iter()
-        .map(|l| (l.pos.distance(pos), l.slot))
+        .map(|(p, slot)| (p.distance(pos), slot))
         .filter(|(d, s)| *d < REACH && !lights.contains(&((s + 1) as u8)))
         .collect();
     near.sort_by(|a, b| a.0.total_cmp(&b.0));

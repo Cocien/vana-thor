@@ -672,16 +672,14 @@ pub struct ZoneRenderer {
     sil_layout: wgpu::BindGroupLayout,
     sil_pipeline: wgpu::RenderPipeline,
     shadows: Option<shadow::Shadows>,
-    /// Lamp shadows' depth pipeline (render/lampshadow.rs).
-    lamp_depth_pipeline: wgpu::RenderPipeline,
     /// World sun shadows (render/worldshadow.rs; prepare_world_shadow): their depth pipelines, their maps and cache,
     /// the bindings in their place while they are off, and the globals with those (the depth pass's: its map can't
     /// be bound while drawn into; `globals` is these too while they are off).
     world_depth: [wgpu::RenderPipeline; 2],
     world_shadow: Option<worldshadow::WorldShadow>,
-    /// Dynamic shadows: the characters' map's depth pipelines (plain, lamp lit), and whether the characters cast into
-    /// it (the client clears it with config 0x3a's shadows off; the scenery's cascades still draw).
-    char_depth: [wgpu::RenderPipeline; 2],
+    /// Dynamic shadows: the characters' depth pipeline (their map's and the lamps'), and whether the characters cast into
+    /// their map (the client clears it with config 0x3a's shadows off; the scenery's cascades still draw).
+    char_depth: wgpu::RenderPipeline,
     pub char_shadows: bool,
     world_off: worldshadow::Off,
     globals_plain: wgpu::BindGroup,
@@ -698,12 +696,11 @@ pub struct ZoneRenderer {
     floors: std::sync::Arc<reflect::WaterSurface>,
     levels: std::sync::Arc<Vec<reflect::Level>>,
     reflections: Option<reflect::Reflections>,
-    /// Lamp shadows (render/lampshadow.rs): the maps (always made) and this frame's lamps (light slot, matrix,
-    /// position; empty = none), which the client sets.
-    lamp_shadow: lampshadow::LampShadows,
+    /// Lamp shadows (render/lampshadow.rs; prepare_lamp_shadows), and their uniform in place while they are off.
+    pub lamp_shadow: Option<lampshadow::LampShadows>,
+    lamp_off: wgpu::Buffer,
     /// '#' placements' sampler (globals binding 10).
     clamp_sampler: wgpu::Sampler,
-    pub lamp_shadows: Vec<(u32, Mat4, Vec3)>,
     /// The Dynamic shadows' level from the Vana'diel clock (worldshadow::twilight; 0 at the sun / moon change).
     pub shadow_level: f32,
     refract_buf: wgpu::Buffer,
@@ -1155,12 +1152,10 @@ fn upload_material(gpu: &Gpu, m: &crate::material::Material) -> (wgpu::TextureVi
 /// Which shadow depth pass draw_actor_depth draws.
 #[derive(Clone, Copy)]
 enum Depth {
-    /// The characters' map's: all but the lamp-lit (ActorGpu::lamp_lit).
+    /// The characters' map's.
     Sun,
-    /// The characters' map's, the lamp-lit, through the pipeline that leaves them out near a lit lamp.
-    SunLamped,
-    /// A lamp's: only the lamp casters (ActorGpu::lamp_caster).
-    Lamp,
+    /// A lamp slot's: its casters (ActorGpu::lamp_mask).
+    Lamp(usize),
 }
 
 /// A character's GPU side: its textures, and either a vertex buffer re-filled with a CPU-posed mesh
@@ -1213,11 +1208,11 @@ pub struct ActorGpu {
     /// Its box's screen rect this frame (NDC x0, y0, x1, y1; FUN_100c63d0's), so a faded actor's passes cover only
     /// it; none: the whole screen.
     pub screen: Option<[f32; 4]>,
-    /// Casts lamp shadows this frame (ours: only our character does; render/lampshadow.rs).
-    pub lamp_caster: bool,
-    /// A lamp map takes this actor in this frame (render/lampshadow.rs): the characters' map leaves it out while
-    /// one of those lamps is lit and near (zone.wgsl vs_skinned_char_lamped).
-    pub lamp_lit: bool,
+    /// The lamp shadow slots it casts in this frame (bit per slot; render/lampshadow.rs).
+    pub lamp_mask: u16,
+    /// Stands for what it was posed from this frame: the same from one frame to the next while nothing moved (a lamp
+    /// shadow's map is then kept).
+    pub pose_key: u64,
 }
 
 impl ActorGpu {
@@ -1477,12 +1472,10 @@ pub struct ZonePipes {
     /// The shadow silhouette pass (render/shadow.rs): its group 3 layout and pipeline.
     sil_layout: wgpu::BindGroupLayout,
     sil_pipeline: wgpu::RenderPipeline,
-    /// Lamp shadows (render/lampshadow.rs): the actors' depth from a lamp.
-    lamp_depth_pipeline: wgpu::RenderPipeline,
     /// World sun shadows (render/worldshadow.rs): the scenery's depth, opaque and cut out.
     world_depth: [wgpu::RenderPipeline; 2],
-    /// Dynamic shadows' characters' map (render/worldshadow.rs): plain and lamp lit.
-    char_depth: [wgpu::RenderPipeline; 2],
+    /// Dynamic shadows' characters' depth (render/worldshadow.rs, render/lampshadow.rs).
+    char_depth: wgpu::RenderPipeline,
     /// The scenery's frustum culling (render/cull.rs): its group 3 layout, the visibility and compaction passes; None
     /// where it can't run (cull::on_gpu: GLES, or too few storage buffers), which culls on the CPU instead.
     cull: Option<(wgpu::BindGroupLayout, [wgpu::ComputePipeline; 2])>,
@@ -1548,7 +1541,7 @@ impl ZonePipes {
                     },
                     count: None,
                 },
-                // Lamp shadows (render/lampshadow.rs): their uniform (the sun's depth pass reads which lamps take over).
+                // Lamp shadows (render/lampshadow.rs): their uniform (the maps are 12).
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -1573,6 +1566,17 @@ impl ZonePipes {
                 },
                 // Dynamic shadows' characters' map (render/worldshadow.rs).
                 ws11,
+                // Lamp shadows' maps (render/lampshadow.rs).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2029,13 +2033,9 @@ impl ZonePipes {
                 cache: None,
             })
         };
-        let lamp_depth_pipeline = shadow_depth("lamp shadow depth", "vs_skinned_silhouette", None);
-        // Dynamic shadows (render/worldshadow.rs): the characters' map, cut out by the actors' alpha test; the
-        // lamp-lit through the variant that leaves them out near a lit lamp.
-        let char_depth = [
-            shadow_depth("character shadow depth", "vs_skinned_silhouette", Some("fs_char_cut")),
-            shadow_depth("character shadow depth (lamp lit)", "vs_skinned_char_lamped", Some("fs_char_cut")),
-        ];
+        // Dynamic shadows (render/worldshadow.rs, render/lampshadow.rs): the characters' depth from the sun or a lamp, cut
+        // out by the actors' alpha test.
+        let char_depth = shadow_depth("character shadow depth", "vs_skinned_silhouette", Some("fs_char_cut"));
         // World sun shadows (render/worldshadow.rs): the scenery's depth through the cascade's matrix at group 3, both
         // sides (single-sided walls and roofs still cast), the opaque without a fragment stage and the cut-outs with
         // their alpha test.
@@ -2446,7 +2446,6 @@ impl ZonePipes {
             skin_solid_pipeline,
             faded_pipeline,
             faded_clear_pipeline,
-            lamp_depth_pipeline,
             world_depth,
             char_depth,
             color_format,
@@ -3112,14 +3111,15 @@ impl ZoneRenderer {
         if !geo.deltas.is_empty() {
             gpu.queue.put(&deltas, 0, bytemuck::cast_slice(&geo.deltas));
         }
-        let lamp_shadow = lampshadow::LampShadows::new(gpu, &p.sil_layout, color_format);
+        let lamp_off = lampshadow::uniform(device);
         let clamp_sampler = clamp_sampler(device);
         let world_off = worldshadow::Off::new(gpu);
         let globals = globals_group(
             device,
             &p.globals_layout,
-            [&uniforms, &lights, &areas, &parts_gpu, &deltas, &lamp_shadow.uniform],
+            [&uniforms, &lights, &areas, &parts_gpu, &deltas],
             None,
+            (None, &lamp_off),
             &world_off,
             &clamp_sampler,
         );
@@ -3278,7 +3278,6 @@ impl ZoneRenderer {
             sil_layout: p.sil_layout,
             sil_pipeline: p.sil_pipeline,
             shadows: None,
-            lamp_depth_pipeline: p.lamp_depth_pipeline,
             world_depth: p.world_depth,
             char_depth: p.char_depth,
             char_shadows: false,
@@ -3293,9 +3292,9 @@ impl ZoneRenderer {
             floors: geo.floors.clone(),
             levels: geo.levels.clone(),
             reflections: None,
-            lamp_shadow,
+            lamp_shadow: None,
+            lamp_off,
             clamp_sampler,
-            lamp_shadows: Vec::new(),
             shadow_level: 1.0,
             refract_buf,
             refract_group,
@@ -4246,8 +4245,8 @@ impl ZoneRenderer {
                 mips: 0,
                 origin: Vec3::ZERO,
                 screen: None,
-                lamp_caster: false,
-                lamp_lit: false,
+                lamp_mask: 0,
+                pose_key: 0,
             };
             self.builds
                 .push((key, Build { ch: ch.clone(), mesh, actor, registered: false, vert_at: 0, tex: 0, cur: None }));
@@ -4278,6 +4277,7 @@ impl ZoneRenderer {
             return;
         }
         self.pose_actor(actor, &[], model);
+        actor.pose_key = pose_key(ch, layers, over, model, look, grips, actor.hidden_weps);
         if let Some(skin) = &actor.skin {
             let out = skin.offset / 16 + POSE_HEAD as u32;
             self.anim.job(ch, layers, over, out, look, grips);
@@ -4325,6 +4325,8 @@ impl ZoneRenderer {
     pub fn cloth(&mut self, actor: &mut ActorGpu, tick: cloth::Tick, drawn: Option<(Mat4, Vec3)>) -> bool {
         let Some(skin) = actor.skin.as_ref() else { return false };
         let Some(sim) = skin.sim.clone() else { return false };
+        // Simulated cloth moves on its own: never twice the same pose.
+        actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
         let region = (skin.frame == self.pose_frame).then_some((skin.offset / 16, skin.bones as u32));
         self.cloth.job(&mut actor.cloth_state, &sim, tick, region, drawn)
     }
@@ -4563,8 +4565,8 @@ impl ZoneRenderer {
             mips,
             origin: Vec3::ZERO,
             screen: None,
-            lamp_caster: false,
-            lamp_lit: false,
+            lamp_mask: 0,
+            pose_key: 0,
         }
     }
 
@@ -4784,31 +4786,15 @@ impl ZoneRenderer {
         // Dynamic shadows (render/worldshadow.rs): the stale cascades drawn again, the characters' map, the shaders'
         // strength.
         self.world_shadow_pass(gpu, encoder, camera, actors, done);
-        // Lamp shadows (render/lampshadow.rs): each shadowed lamp's characters into its layer; its receive pass reads them.
-        let lamps: &[(u32, Mat4, Vec3)] = if self.pose_gpu.is_some() { &self.lamp_shadows } else { &[] };
-        self.lamp_shadow.set(gpu, lamps);
-        if let Some((_, group, _)) = &self.pose_gpu {
-            for (k, _) in lamps.iter().enumerate().take(lampshadow::LAYERS) {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("lamp shadow depth"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.lamp_shadow.layers[k],
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.lamp_depth_pipeline);
-                pass.set_bind_group(0, &self.globals, &[]);
-                pass.set_bind_group(3, &self.lamp_shadow.matrix_group, &[256 * k as u32]);
-                self.draw_actor_depth(&mut pass, actors, group, done, Depth::Lamp);
-            }
+        // Lamp shadows (render/lampshadow.rs): each slot's characters into its map, when they or its view moved (the
+        // globals without the maps, as the sun's).
+        if let Some(l) = &self.lamp_shadow {
+            l.draw(gpu, encoder, |pass, k| {
+                let Some((_, group, _)) = &self.pose_gpu else { return };
+                pass.set_pipeline(&self.char_depth);
+                pass.set_bind_group(0, &self.globals_plain, &[]);
+                self.draw_actor_depth(pass, actors, group, done, Depth::Lamp(k));
+            });
         }
         let [r, g, b] = clear;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4859,24 +4845,17 @@ impl ZoneRenderer {
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
         // Mode 4 is no scenery: the point after the blended scenery, before the actors.
         for mode in 0..5u8 {
-            // The ambient occlusion goes on the opaque and cut-out scenery (mode 2). The lamp shadows wait until the
-            // blended scenery is down too (mode 4): many ground pieces are blended layers laid over the terrain, which
-            // would otherwise cover the shadow and cut it off along their edges. They write no depth, so the pass
-            // reads the ground under them. Then the pass resumes.
+            // The ambient occlusion goes on the opaque and cut-out scenery (mode 2); then the pass resumes.
             let ssao_now = mode == 2 && self.ssao.is_some();
-            let sun_now = mode == 4 && !lamps.is_empty();
             // The upscaler's snapshots: after the opaque scenery (and its occlusion), and after the blended.
             let snap_now = (mode == 2 || mode == 4) && self.snaps.is_some();
-            if ssao_now || sun_now || snap_now {
+            if ssao_now || snap_now {
                 drop(pass);
                 if let Some(a) = self.ssao.as_ref().filter(|_| ssao_now) {
                     a.draw(gpu, encoder, color, depth, vp, camera.eye);
                 }
                 if let Some((scene, s)) = self.snaps.as_ref().filter(|_| snap_now) {
                     upscale::snap(encoder, scene, &s[if mode == 2 { 0 } else { 1 }]);
-                }
-                if sun_now {
-                    self.lamp_shadow.receive(gpu, encoder, color, depth, vp, lamps, camera.eye, &self.lights);
                 }
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("zone (after shadows)"),
@@ -5118,8 +5097,9 @@ impl ZoneRenderer {
             let group = globals_group(
                 &gpu.device,
                 &self.globals_layout,
-                [&buf, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu, &self.lamp_shadow.uniform],
+                [&buf, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu],
                 None,
+                (None, &self.lamp_off),
                 &self.world_off,
                 &self.clamp_sampler,
             );
@@ -5298,9 +5278,8 @@ impl ZoneRenderer {
         which: Depth,
     ) {
         let pick = |a: &ActorGpu| match which {
-            Depth::Sun => !a.lamp_lit,
-            Depth::SunLamped => a.lamp_lit,
-            Depth::Lamp => a.lamp_caster,
+            Depth::Sun => true,
+            Depth::Lamp(k) => a.lamp_mask & (1 << k) != 0,
         };
         for a in actors.iter().filter(|a| a.casts_shadow(done) && pick(a)) {
             let Some(skin) = a.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { continue };
@@ -5398,11 +5377,28 @@ impl ZoneRenderer {
                 s.shadow_cull = Default::default();
             }
         }
+        self.bind_globals(gpu);
+    }
+
+    /// Lamp shadows (ours) at `level` (config `shadows`, as prepare_world_shadow): made at the first use or a level
+    /// change, dropped at Retail. The client gives them the lights and casters each frame (lampshadow::Atlas::update).
+    pub fn prepare_lamp_shadows(&mut self, gpu: &Gpu, level: u32) {
+        let n = lampshadow::slots(level);
+        if self.lamp_shadow.as_ref().map_or(0, |l| l.slots()) == n {
+            return;
+        }
+        self.lamp_shadow = (n > 0).then(|| lampshadow::LampShadows::new(gpu, &self.sil_layout, level));
+        self.bind_globals(gpu);
+    }
+
+    /// The globals' bindings again, after the shadows' maps were made or dropped.
+    fn bind_globals(&mut self, gpu: &Gpu) {
         self.globals = globals_group(
             &gpu.device,
             &self.globals_layout,
-            [&self.uniforms, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu, &self.lamp_shadow.uniform],
+            [&self.uniforms, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu],
             self.world_shadow.as_ref(),
+            (self.lamp_shadow.as_ref(), &self.lamp_off),
             &self.world_off,
             &self.clamp_sampler,
         );
@@ -5461,10 +5457,8 @@ impl ZoneRenderer {
             });
             pass.set_bind_group(0, &self.globals_plain, &[]);
             pass.set_bind_group(3, &ws.matrix_group, &[worldshadow::WorldShadow::char_offset()]);
-            pass.set_pipeline(&self.char_depth[0]);
+            pass.set_pipeline(&self.char_depth);
             self.draw_actor_depth(&mut pass, actors, group, done, Depth::Sun);
-            pass.set_pipeline(&self.char_depth[1]);
-            self.draw_actor_depth(&mut pass, actors, group, done, Depth::SunLamped);
         }
         let light = self.lighting.as_ref().filter(|l| !l.fixed).and_then(|l| {
             let st = worldshadow::strength(l.diffuse, self.shadow_level);
@@ -5704,8 +5698,9 @@ impl ZoneRenderer {
             let group = globals_group(
                 &gpu.device,
                 &self.globals_layout,
-                [&buf, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu, &self.lamp_shadow.uniform],
+                [&buf, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu],
                 None,
+                (None, &self.lamp_off),
                 &self.world_off,
                 &self.clamp_sampler,
             );
@@ -6042,11 +6037,45 @@ fn neural_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Opti
 
 /// The zone shader's group 0 (zone.wgsl): uniforms, point lights, areas, door parts, sway deltas, lamp shadows, then
 /// the Dynamic shadows' uniform, maps and comparison and the characters' map (`world`'s, or `off`'s in their place).
+/// ActorGpu::pose_key: everything a GPU pose is made from.
+fn pose_key(
+    ch: &std::sync::Arc<crate::dat::character::Character>,
+    layers: &[anim::JobLayer],
+    over: [f32; 2],
+    model: Mat4,
+    look: Option<anim::HeadLook>,
+    grips: &[(u16, u16)],
+    hidden_weps: u16,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    let mut floats = |v: &[f32]| v.iter().for_each(|f| f.to_bits().hash(&mut h));
+    floats(&model.to_cols_array());
+    floats(&over);
+    for l in layers {
+        floats(&[l.frame, l.weight]);
+    }
+    if let Some(k) = look {
+        floats(&[k.weight, k.drop]);
+        [k.point, k.p3, k.p4.1].iter().for_each(|p| floats(&p.to_array()));
+    }
+    for l in layers {
+        match l.src {
+            anim::AnimSrc::Model(i) => (0usize, i).hash(&mut h),
+            anim::AnimSrc::File(f, i) => (std::sync::Arc::as_ptr(f) as usize, i).hash(&mut h),
+        }
+        (l.start, l.over).hash(&mut h);
+    }
+    (std::sync::Arc::as_ptr(ch) as usize, look.map(|k| (k.bones, k.two)), grips, hidden_weps).hash(&mut h);
+    h.finish()
+}
+
 fn globals_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
-    buffers: [&wgpu::Buffer; 6],
+    buffers: [&wgpu::Buffer; 5],
     world: Option<&worldshadow::WorldShadow>,
+    (lamps, lamp_off): (Option<&lampshadow::LampShadows>, &wgpu::Buffer),
     off: &worldshadow::Off,
     clamp: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
@@ -6054,12 +6083,14 @@ fn globals_group(
         Some(w) => (&w.uniform, &w.maps[0], w.far(), &w.chars),
         None => (&off.uniform, &off.maps, &off.maps, &off.map),
     };
+    let (lamp_uniform, lamp_maps) = lamps.map_or((lamp_off, &off.maps), |l| (&l.uniform, &l.array));
     let mut entries: Vec<wgpu::BindGroupEntry> = buffers
         .iter()
         .enumerate()
         .map(|(k, b)| wgpu::BindGroupEntry { binding: k as u32, resource: b.as_entire_binding() })
         .collect();
     entries.extend([
+        wgpu::BindGroupEntry { binding: 5, resource: lamp_uniform.as_entire_binding() },
         wgpu::BindGroupEntry { binding: 6, resource: uniform.as_entire_binding() },
         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(near) },
         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(far) },
@@ -6067,6 +6098,7 @@ fn globals_group(
         // '#' placements' stage 0: the scenery sampler clamped.
         wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(clamp) },
         wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(chars) },
+        wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(lamp_maps) },
     ]);
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
 }
@@ -6506,8 +6538,8 @@ mod faded_tests {
         }
     }
 
-    /// An empty zone builds its globals (the lamp shadow maps bound in them) and renders a frame with a lamp shadow
-    /// set, without validation errors.
+    /// An empty zone renders at every Shadows level with a lamp shadowed, its maps made, bound and dropped again,
+    /// without validation errors.
     #[test]
     fn zone_renders_with_lamp_shadows() {
         let Ok(gpu) = super::Gpu::headless() else { return };
@@ -6528,7 +6560,6 @@ mod faded_tests {
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut r = super::ZoneRenderer::new(&gpu, &scene, format);
-        r.lamp_shadows = vec![(0, glam::Mat4::IDENTITY, glam::Vec3::ZERO)];
         let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
@@ -6547,12 +6578,23 @@ mod faded_tests {
             up: glam::Vec3::NEG_Y,
             fov_y: 1.0,
         };
-        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
-        gpu.queue.submit([enc.finish()]);
-        let err = pollster::block_on(scope.pop());
-        assert!(err.is_none(), "{err:?}");
+        let light = super::lampshadow::Light { slot: 3, pos: glam::Vec3::new(1.0, -3.0, 0.0), range: 8.0, power: 10.0 };
+        let caster =
+            super::lampshadow::Caster { id: 1, centre: glam::Vec3::NEG_Y, radius: 1.2, lights: [4, 0, 0, 0], pose: 1 };
+        for level in [1, 2, 3, 0] {
+            r.prepare_lamp_shadows(&gpu, level);
+            assert_eq!(r.lamp_shadow.as_ref().map_or(0, |l| l.slots()), super::lampshadow::slots(level));
+            if let Some(l) = &mut r.lamp_shadow {
+                l.atlas.update(&[light], &[caster], camera.eye, camera.view_proj(1.0), 1.0);
+                assert_eq!(l.atlas.mask(1), 1);
+            }
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
+            gpu.queue.submit([enc.finish()]);
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "level {level}: {err:?}");
+        }
     }
 }
 
@@ -6867,6 +6909,104 @@ mod actor_shade_tests {
         let mut px: Vec<f32> = with.iter().zip(&without).filter(|(a, b)| a != b).map(|(a, _)| luma(*a)).collect();
         px.sort_by(f32::total_cmp);
         Some(px)
+    }
+
+    /// Bastok Markets at night, a lamp beside a Hume: with lamp shadows the frame only loses light (the shadow on the
+    /// ground behind, the character's own), and a lamp on the other side takes none of the first's. The luma lost at
+    /// each pixel; None without the game's DATs or a GPU that runs Enhanced Graphics.
+    fn lamp_lost(side: f32) -> Option<Vec<f32>> {
+        let cfg = crate::config::Config::load();
+        let index = crate::dat::DatIndex::open(&cfg.ffxi_dir()).ok()?;
+        let keys =
+            crate::dat::zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())).ok()?).ok()?;
+        let file = index.read(crate::dat::zone::file_id(235)).ok()?;
+        let scene = crate::dat::zone::load_scene(&keys, &file).ok()?;
+        let sky = crate::dat::weather::Sky::of_zone_file(&file);
+        let m = sky.minute(22.0 * 60.0);
+        let env = crate::dat::weather::ZoneWeather::parse(&file).ok()?.at("suny", m)?;
+        let look = crate::dat::character::Look {
+            race: 1,
+            face: 2,
+            head: 0,
+            body: 8,
+            hands: 8,
+            legs: 8,
+            feet: 8,
+            main: 0,
+            sub: 0,
+            range: 0,
+        };
+        let ch = std::sync::Arc::new(crate::dat::character::load_character(&index, &look).ok()?);
+        let gpu = Gpu::headless().ok()?;
+        // Enhanced Graphics' adapters only.
+        if !crate::enhanced::Caps::of(&gpu.adapter.get_info()).enhanced {
+            return None;
+        }
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = ZoneRenderer::new(&gpu, &scene, format);
+        r.lighting = Some(crate::dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0));
+        r.smooth_lights = true;
+        let feet = Vec3::new(-198.0, -6.0, -69.0);
+        let camera = Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: feet + Vec3::new(4.0, -4.4, -1.5),
+            target: feet + Vec3::new(0.0, -0.5, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 60f32.to_radians(),
+        };
+        if let Some(c) = scene.collision.as_ref() {
+            let list = crate::client::ground::Ground::from_collision(c, &scene.light_keys).camera_list(camera.eye);
+            r.set_camera_list(&gpu, list, None);
+        }
+        let slot = r.light_keys.len() as u32;
+        let light = lampshadow::Light { slot, pos: feet + Vec3::new(0.0, -2.5, side), range: 8.0, power: 20.0 };
+        let p = light.pos;
+        gpu.queue.write_buffer(
+            &r.lights,
+            slot as u64 * 32,
+            bytemuck::cast_slice(&[p.x, p.y, p.z, 8.0, 1.0, 1.0, 1.0, 20.0]),
+        );
+        r.set_lamps(&gpu, &[(p, slot)]);
+        let mut actor = r.new_skinned(&gpu, &ch);
+        actor.lights = [slot as u8 + 1, 0, 0, 0];
+        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+        let model = Mat4::from_translation(feet);
+        let (w, h) = (320u32, 240u32);
+        let mut frame = |level: u32| {
+            r.prepare_lamp_shadows(&gpu, level);
+            r.begin_poses();
+            r.pose_actor_gpu(&mut actor, &ch, &anim::plain_layers(&ch, &idle), [0.0; 2], model, None, &[]);
+            let aspect = w as f32 / h as f32;
+            if let Some(l) = &mut r.lamp_shadow {
+                let b = crate::client::box_corners(ch.skeleton.boxes[0]).map(|c| model.transform_point3(c));
+                let c = lampshadow::Caster::new(1, &b, actor.lights, actor.pose_key);
+                l.atlas.update(&[light], &[c], camera.eye, camera.view_proj(aspect), 1.0);
+                actor.lamp_mask = l.atlas.mask(1);
+            }
+            let (tex, view) = super::scenefx::test_util::filled(&gpu, [w, h], |_, _| [0, 0, 0, 255]);
+            let depth = depth_view(&gpu.device, w, h);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.upload_poses(&gpu, &mut enc);
+            r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &[&actor]);
+            gpu.queue.submit([enc.finish()]);
+            super::scenefx::test_util::read(&gpu, &tex)
+        };
+        let luma = |p: &[u8; 4]| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
+        let (off, on) = (frame(0), frame(3));
+        Some(off.iter().zip(&on).map(|(a, b)| luma(a) - luma(b)).collect())
+    }
+
+    #[test]
+    fn lamp_shadow_falls_away_from_its_lamp() {
+        let (Some(left), Some(right)) = (lamp_lost(-2.5), lamp_lost(2.5)) else { return };
+        for lost in [&left, &right] {
+            assert!(lost.iter().all(|l| *l > -0.01), "brighter: {}", lost.iter().copied().fold(0.0, f32::min));
+            let dark = lost.iter().filter(|l| **l > 0.08).count();
+            assert!(dark > 200, "{dark} pixels in shadow");
+        }
+        let both = left.iter().zip(&right).filter(|(a, b)| **a > 0.08 && **b > 0.08).count();
+        let least = left.iter().filter(|l| **l > 0.08).count().min(right.iter().filter(|l| **l > 0.08).count());
+        assert!(both * 2 < least, "{both} of {least} pixels dark either way");
     }
 
     /// In the shade of the scenery a character keeps only part of its ambient: its brightest parts (pale hair) come out
