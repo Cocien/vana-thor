@@ -975,7 +975,7 @@ impl Config {
         }
         c.modern_modes.split_timers();
         c.migrate_enhanced();
-        c.material_maps = c.material_maps.min(1);
+        c.migrate_material_maps();
         c.follow_applied_version();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
@@ -1007,6 +1007,11 @@ impl Config {
             self.draw_distance
         );
         self.shadows != 0 || self.lighting != 0 || self.draw_distance != 100
+    }
+
+    /// Material Maps from before its strengths were dropped: Medium (2) and High (3) are On (1), Low's strength.
+    pub fn migrate_material_maps(&mut self) {
+        self.material_maps = self.material_maps.min(1);
     }
 
     /// The Shadows level the older keys stand for: the nearest to the Real character shadows (`actor_shadows` on, by
@@ -1481,6 +1486,18 @@ mod tests {
 
     /// A config from before Enhanced Graphics takes Shadows and Lighting from the keys they replace, once; a new one
     /// and one already moved keep theirs.
+    /// An older config's Material Maps strengths load as On; its last-strength key is kept as it was.
+    #[test]
+    fn material_maps_from_older_strengths() {
+        for (old, now) in [(0, 0), (1, 1), (2, 1), (3, 1)] {
+            let mut c: Config =
+                serde_json::from_str(&format!(r#"{{"material_maps": {old}, "material_maps_last": 2}}"#)).unwrap();
+            c.migrate_material_maps();
+            assert_eq!(c.material_maps, now, "{old}");
+            assert_eq!(c.unknown.get("material_maps_last"), Some(&serde_json::json!(2)));
+        }
+    }
+
     #[test]
     fn enhanced_from_older_keys() {
         let load = |json: &str| {
