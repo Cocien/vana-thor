@@ -116,12 +116,16 @@ struct WorldShadowU {
     vp0b: mat4x4<f32>,
     vp1b: mat4x4<f32>,
     keys: vec4<f32>,
+    // Our own character's near map: its matrix; x 1 = on, y its normal offset in world units, w its taps' spread in uv.
+    nvp: mat4x4<f32>,
+    near: vec4<f32>,
 };
 @group(0) @binding(6) var<uniform> wsh: WorldShadowU;
 @group(0) @binding(7) var wsh_map0: texture_depth_2d_array;
 @group(0) @binding(8) var wsh_map1: texture_depth_2d_array;
 @group(0) @binding(9) var wsh_cmp: sampler_comparison;
 @group(0) @binding(11) var wsh_chars: texture_depth_2d;
+@group(0) @binding(12) var wsh_near_char: texture_depth_2d;
 
 // Four bilinear comparisons around the point (a 3 x 3 texel footprint) in one keyframe's layer: 1 lit, 0 shadowed.
 fn wsh_pcf0(lp: vec3<f32>, layer: i32) -> f32 {
@@ -224,7 +228,8 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
 // toward its edge, where the client hands its actors back to retail's shadows (worldshadow::covers). The normal offset
 // grows toward grazing light (twice the base edge-on, where an arm turning from the sun took acne), and nine
 // bilinear taps three quarters of a texel apart (chars.w) soften the edge over about two texels without the stepped
-// outlines wider-spread taps leave.
+// outlines wider-spread taps leave. Our own character lies in its near map (wsh.near) instead, looked up the same way;
+// the darker of the two counts.
 fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (wsh.chars.x <= 0.0) {
         return 1.0;
@@ -248,6 +253,19 @@ fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
         }
     }
     s = s / 9.0;
+    if (wsh.near.x > 0.0) {
+        let q = wsh.nvp * vec4<f32>(p + n * wsh.near.y * (2.0 - clamp(nl, 0.0, 1.0)), 1.0);
+        if (max(abs(q.x), abs(q.y)) < 1.0 && q.z > 0.0 && q.z < 1.0) {
+            let nuv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+            var ns = 0.0;
+            for (var y = -1; y <= 1; y++) {
+                for (var x = -1; x <= 1; x++) {
+                    ns += textureSampleCompareLevel(wsh_near_char, wsh_cmp, nuv + vec2<f32>(f32(x), f32(y)) * wsh.near.w, q.z);
+                }
+            }
+            s = min(s, ns / 9.0);
+        }
+    }
     let fade = 1.0 - smoothstep(0.8, 0.98, m);
     return 1.0 - wsh.chars.x * (1.0 - s) * fade * facing;
 }
