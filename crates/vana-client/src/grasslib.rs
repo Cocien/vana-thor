@@ -146,7 +146,8 @@ pub fn read(index: &DatIndex, i: usize) -> Result<Vec<Picture>> {
     let mut found = None;
     // The zone's last texture of the name, as its scenery takes it; the others are not decoded.
     for c in chunks(&file)?.into_iter().filter(|c| c.kind == 0x20 && zone::img_name(c.data) == p.texture) {
-        found = Some(zone::parse_img(c.data)?);
+        // One that can't be read is left out, as the scenery leaves it out.
+        found = zone::parse_img(c.data).ok().or(found);
     }
     let t = found.with_context(|| format!("{}: no texture {} in zone {}", p.name, p.texture, p.zone))?;
     p.pictures.iter().map(|r| picture(&t, *r)).collect()
@@ -224,12 +225,19 @@ fn halved(level: &[Texel], side: usize) -> Vec<Texel> {
     (0..half * half).map(|i| quad(i % half, i / half)).collect()
 }
 
-/// What a level's alpha is raised by so `shown` of it shows, as of the full picture (a thin blade's would fade out).
+/// What a level's alpha is scaled by so about `shown` of it shows, as of the full picture (a thin blade's would fade
+/// out, a thick one's grow).
 fn alpha_scale(level: &[Texel], shown: f32) -> f32 {
     let mut alphas: Vec<f32> = level.iter().map(|t| t[3]).collect();
     alphas.sort_by(|a, b| b.total_cmp(a));
     let k = ((shown * alphas.len() as f32).round() as usize).clamp(1, alphas.len()) - 1;
-    (SHOWS * 1.02 / alphas[k].max(0.02)).clamp(1.0, 8.0)
+    // Texels alike show or hide together: whichever comes nearer.
+    let v = alphas[k].max(0.02);
+    let (over, with) =
+        (alphas.partition_point(|&a| a > v * 1.03), alphas.partition_point(|&a| a >= v * 0.97).max(k + 1));
+    let near = |n: usize| n.abs_diff(k + 1);
+    let keep = over == 0 || near(with) <= near(over);
+    (SHOWS * if keep { 1.04 } else { 0.98 } / v).clamp(0.25, 8.0)
 }
 
 /// A texel as RGBA8; a clear one takes the picture's mean colour, so nothing dark filters into an edge.
@@ -287,7 +295,7 @@ mod tests {
         assert!((0.15..0.4).contains(&first), "{first}");
         for (k, l) in p.iter().enumerate() {
             assert_eq!(l.len(), ((SIDE >> k) * (SIDE >> k) * 4) as usize);
-            assert!(shown(l) >= 0.8 * first, "level {k}: {} of {first}", shown(l));
+            assert!((0.7 * first..=1.35 * first).contains(&shown(l)), "level {k}: {} of {first}", shown(l));
             // Green through and through, the clear texels too.
             assert!(l.as_chunks::<4>().0.iter().all(|p| p[1] > 150 && p[0] < 40), "level {k}");
         }

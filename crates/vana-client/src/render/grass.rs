@@ -17,7 +17,7 @@ use crate::grass::{Field, SQUARE, Tuft};
 use crate::grasslib::{self, COUNT, LAYERS, MIPS, PLANTS, Picture, SIDE, Shares};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc;
 
 /// How a frame's grass looks past its level: the blades' height and width against as made, the sway (0 still, 1) and
@@ -465,7 +465,21 @@ fn work(source: Source, ask: mpsc::Receiver<Ask>, made: mpsc::Sender<Made>) {
             Field::default()
         }
     };
-    while let Ok(a) = ask.recv() {
+    // The squares go before the plants: blades stand while those are read.
+    let (mut squares, mut plants) = (VecDeque::new(), VecDeque::new());
+    loop {
+        let idle = squares.is_empty() && plants.is_empty();
+        let first = if idle { ask.recv().ok() } else { None };
+        if idle && first.is_none() {
+            return;
+        }
+        for a in first.into_iter().chain(ask.try_iter()) {
+            match a {
+                Ask::Square(_) => squares.push_back(a),
+                Ask::Plant(_) => plants.push_back(a),
+            }
+        }
+        let Some(a) = squares.pop_front().or_else(|| plants.pop_front()) else { continue };
         let done = match a {
             Ask::Square(key) => Made::Square(key, field.square(key.0, key.1).iter().map(Placed::of).collect()),
             Ask::Plant(i) => {
@@ -1007,6 +1021,22 @@ mod tests {
         assert_eq!(indices().len() as u16, BLADES * BLADE.len() as u16 + PLANT.len() as u16);
         let p = Placed::of(&t);
         assert_eq!((p.pick, p.own), (0x8000, 0x4000));
+    }
+
+    /// Squares asked for after plants are made first.
+    #[test]
+    fn squares_before_plants() {
+        let (ask, asks) = mpsc::channel();
+        let (send, made) = mpsc::channel();
+        for a in [Ask::Plant(1), Ask::Plant(2), Ask::Square((0, 0)), Ask::Square((1, 0))] {
+            ask.send(a).unwrap();
+        }
+        drop(ask);
+        let source =
+            Source { field: Box::new(|| Ok(Field::default())), plant: Box::new(|_| anyhow::bail!("no plant")) };
+        work(source, asks, send);
+        let got: Vec<_> = made.iter().map(|m| matches!(m, Made::Square(..))).collect();
+        assert_eq!(got, [true, true, false, false]);
     }
 
     fn placed(pick: f32, own: f32, rank: u8) -> Placed {
