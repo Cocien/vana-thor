@@ -32,7 +32,6 @@ pub mod screens;
 pub mod shadow;
 pub mod smaa;
 pub mod ssao;
-pub mod sunshadow;
 pub mod sway;
 pub mod ui;
 pub mod upload;
@@ -70,8 +69,6 @@ pub struct PipeCache {
     anim: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     cloth: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     zone: std::sync::Mutex<HashMap<wgpu::TextureFormat, ZonePipes>>,
-    /// The sun shadow's feet target format here (sunshadow::feet_format; None: no character shadows).
-    feet: Option<wgpu::TextureFormat>,
     /// The material maps of a texture without any: a flat normal, roughness 1, metal 0.
     flat_material: std::sync::OnceLock<(wgpu::TextureView, wgpu::TextureView)>,
 }
@@ -91,7 +88,7 @@ impl PipeCache {
 
     pub fn zone(&self, format: wgpu::TextureFormat) -> ZonePipes {
         let mut z = self.zone.lock().unwrap_or_else(|e| e.into_inner());
-        z.entry(format).or_insert_with(|| ZonePipes::new(&self.device, format, self.feet)).clone()
+        z.entry(format).or_insert_with(|| ZonePipes::new(&self.device, format)).clone()
     }
 }
 
@@ -328,14 +325,8 @@ impl Gpu {
             anim: Default::default(),
             cloth: Default::default(),
             zone: Default::default(),
-            feet: sunshadow::feet_format(&adapter),
             flat_material: Default::default(),
         });
-        if pipes.feet.is_none() {
-            log::warn!(
-                "no renderable float format for the sun shadow map: no sun or moon shadows on this GPU (lamp shadows, depth only, still draw)"
-            );
-        }
         let max_texture_2d = device.limits().max_texture_dimension_2d;
         let gpu = Self {
             instance,
@@ -681,11 +672,8 @@ pub struct ZoneRenderer {
     sil_layout: wgpu::BindGroupLayout,
     sil_pipeline: wgpu::RenderPipeline,
     shadows: Option<shadow::Shadows>,
-    /// Real character shadows (render/sunshadow.rs; prepare_sun_shadow), and whether render drew them this frame
-    /// (the client then leaves retail's out). Their depth pipelines: ZonePipes::sun_depth.
-    sun_depth: Option<[wgpu::RenderPipeline; 2]>,
+    /// Lamp shadows' depth pipeline (render/lampshadow.rs).
     lamp_depth_pipeline: wgpu::RenderPipeline,
-    sun_shadow: Option<sunshadow::SunShadow>,
     /// World sun shadows (render/worldshadow.rs; prepare_world_shadow): their depth pipelines, their maps and cache,
     /// the bindings in their place while they are off, and the globals with those (the depth pass's: its map can't
     /// be bound while drawn into; `globals` is these too while they are off).
@@ -716,10 +704,8 @@ pub struct ZoneRenderer {
     /// '#' placements' sampler (globals binding 10).
     clamp_sampler: wgpu::Sampler,
     pub lamp_shadows: Vec<(u32, Mat4, Vec3)>,
-    /// The real shadows' level from the Vana'diel clock (sunshadow::twilight; 0 at the sun / moon change) and their PCF
-    /// spacing (softer by the moon).
+    /// The Dynamic shadows' level from the Vana'diel clock (worldshadow::twilight; 0 at the sun / moon change).
     pub shadow_level: f32,
-    pub shadow_soft: f32,
     refract_buf: wgpu::Buffer,
     refract_group: wgpu::BindGroup,
     /// The refraction pass's scene copy (DAT_10456e6c: scene size, one per frame per refracting actor).
@@ -1169,9 +1155,9 @@ fn upload_material(gpu: &Gpu, m: &crate::material::Material) -> (wgpu::TextureVi
 /// Which shadow depth pass draw_actor_depth draws.
 #[derive(Clone, Copy)]
 enum Depth {
-    /// The sun's: all but the lamp-lit (ActorGpu::lamp_lit).
+    /// The characters' map's: all but the lamp-lit (ActorGpu::lamp_lit).
     Sun,
-    /// The sun's, the lamp-lit, through the pipeline that leaves them out near a lit lamp.
+    /// The characters' map's, the lamp-lit, through the pipeline that leaves them out near a lit lamp.
     SunLamped,
     /// A lamp's: only the lamp casters (ActorGpu::lamp_caster).
     Lamp,
@@ -1229,13 +1215,13 @@ pub struct ActorGpu {
     pub screen: Option<[f32; 4]>,
     /// Casts lamp shadows this frame (ours: only our character does; render/lampshadow.rs).
     pub lamp_caster: bool,
-    /// A lamp map takes this actor in this frame (render/lampshadow.rs): the sun's map leaves it out while one of
-    /// those lamps is lit and near (zone.wgsl vs_skinned_sun_lamped).
+    /// A lamp map takes this actor in this frame (render/lampshadow.rs): the characters' map leaves it out while
+    /// one of those lamps is lit and near (zone.wgsl vs_skinned_char_lamped).
     pub lamp_lit: bool,
 }
 
 impl ActorGpu {
-    /// Drawn into the real shadows' depth maps this frame (its mips in, opaque enough, skinned, no refraction, no
+    /// Drawn into the characters' shadow depth maps this frame (its mips in, opaque enough, skinned, no refraction, no
     /// no-shadow latch); `done` the mips finished. The others keep retail's shadow.
     pub fn casts_shadow(&self, done: u64) -> bool {
         self.mips <= done && self.refract.is_none() && self.alpha >= 0.5 && !self.shadow_off && self.skin.is_some()
@@ -1491,9 +1477,7 @@ pub struct ZonePipes {
     /// The shadow silhouette pass (render/shadow.rs): its group 3 layout and pipeline.
     sil_layout: wgpu::BindGroupLayout,
     sil_pipeline: wgpu::RenderPipeline,
-    /// Real character shadows (render/sunshadow.rs, render/lampshadow.rs): the actors' depth from the sun (with
-    /// their feet heights, in PipeCache::feet; plain and lamp lit; None where no feet format renders) and from a lamp.
-    sun_depth: Option<[wgpu::RenderPipeline; 2]>,
+    /// Lamp shadows (render/lampshadow.rs): the actors' depth from a lamp.
     lamp_depth_pipeline: wgpu::RenderPipeline,
     /// World sun shadows (render/worldshadow.rs): the scenery's depth, opaque and cut out.
     world_depth: [wgpu::RenderPipeline; 2],
@@ -1505,7 +1489,7 @@ pub struct ZonePipes {
 }
 
 impl ZonePipes {
-    fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, feet: Option<wgpu::TextureFormat>) -> Self {
+    fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zone"),
             source: wgpu::ShaderSource::Wgsl(include_str!("zone.wgsl").into()),
@@ -2005,12 +1989,9 @@ impl ZonePipes {
             multiview_mask: None,
             cache: None,
         });
-        // Real character shadows (ours): the actors' depth from the sun or a lamp through the light matrix at group 3,
-        // both sides, textures ignored as the silhouette's. The sun's also writes each caster's feet height
-        // (sunshadow::feet_format), which its shadow fades against.
-        let shadow_depth = |label: &str, feet: Option<wgpu::TextureFormat>, entry: &str, cut: Option<&str>| {
-            let targets =
-                [feet.map(|format| wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+        // The actors' depth from a lamp or the characters' map's light through the light matrix at group 3, both sides;
+        // the lamps' ignores textures as the silhouette's, the characters' map keeps actor_colour's alpha test (`cut`).
+        let shadow_depth = |label: &str, entry: &str, cut: Option<&str>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2038,28 +2019,22 @@ impl ZonePipes {
                     bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
                 }),
                 multisample: Default::default(),
-                fragment: (feet.is_some() || cut.is_some()).then(|| wgpu::FragmentState {
+                fragment: cut.map(|cut| wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some(cut.unwrap_or("fs_sun_feet")),
+                    entry_point: Some(cut),
                     compilation_options: Default::default(),
-                    targets: if feet.is_some() { &targets } else { &[] },
+                    targets: &[],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let sun_depth = feet.map(|f| {
-            [
-                shadow_depth("sun shadow depth", Some(f), "vs_skinned_sun", None),
-                shadow_depth("sun shadow depth (lamp lit)", Some(f), "vs_skinned_sun_lamped", None),
-            ]
-        });
-        let lamp_depth_pipeline = shadow_depth("lamp shadow depth", None, "vs_skinned_silhouette", None);
+        let lamp_depth_pipeline = shadow_depth("lamp shadow depth", "vs_skinned_silhouette", None);
         // Dynamic shadows (render/worldshadow.rs): the characters' map, cut out by the actors' alpha test; the
         // lamp-lit through the variant that leaves them out near a lit lamp.
         let char_depth = [
-            shadow_depth("character shadow depth", None, "vs_skinned_silhouette", Some("fs_char_cut")),
-            shadow_depth("character shadow depth (lamp lit)", None, "vs_skinned_char_lamped", Some("fs_char_cut")),
+            shadow_depth("character shadow depth", "vs_skinned_silhouette", Some("fs_char_cut")),
+            shadow_depth("character shadow depth (lamp lit)", "vs_skinned_char_lamped", Some("fs_char_cut")),
         ];
         // World sun shadows (render/worldshadow.rs): the scenery's depth through the cascade's matrix at group 3, both
         // sides (single-sided walls and roofs still cast), the opaque without a fragment stage and the cut-outs with
@@ -2471,7 +2446,6 @@ impl ZonePipes {
             skin_solid_pipeline,
             faded_pipeline,
             faded_clear_pipeline,
-            sun_depth,
             lamp_depth_pipeline,
             world_depth,
             char_depth,
@@ -3304,7 +3278,6 @@ impl ZoneRenderer {
             sil_layout: p.sil_layout,
             sil_pipeline: p.sil_pipeline,
             shadows: None,
-            sun_depth: p.sun_depth,
             lamp_depth_pipeline: p.lamp_depth_pipeline,
             world_depth: p.world_depth,
             char_depth: p.char_depth,
@@ -3315,7 +3288,6 @@ impl ZoneRenderer {
             shadow_src: Some(Box::new((geo.cull.clone(), geo.parts()[2].to_vec()))),
             shadow_cull: Default::default(),
             list_mask: None,
-            sun_shadow: None,
             ssao: None,
             water: geo.water.clone(),
             floors: geo.floors.clone(),
@@ -3325,7 +3297,6 @@ impl ZoneRenderer {
             clamp_sampler,
             lamp_shadows: Vec::new(),
             shadow_level: 1.0,
-            shadow_soft: 1.0,
             refract_buf,
             refract_group,
             refract_copy: None,
@@ -4813,45 +4784,6 @@ impl ZoneRenderer {
         // Dynamic shadows (render/worldshadow.rs): the stale cascades drawn again, the characters' map, the shaders'
         // strength.
         self.world_shadow_pass(gpu, encoder, camera, actors, done);
-        // Real character shadows (render/sunshadow.rs): the actors' depth from the zone's sun, laid on the scenery
-        // below after all the scenery (the blended too) and before the actors.
-        let sun = match (&self.sun_shadow, self.sun_shadow_light(camera.target), &self.pose_gpu) {
-            (Some(s), Some((m, d, st)), Some((_, group, _))) => Some((s, m, d, st, group)),
-            _ => None,
-        };
-        // sun_shadow is only made with the depth pipelines (prepare_sun_shadow).
-        if let Some((s, m, _, _, group)) = &sun
-            && let Some([sun_pipe, lamped_pipe]) = &self.sun_depth
-        {
-            s.set_light(gpu, *m);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sun shadow depth"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &s.feet,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &s.map,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(sun_pipe);
-            pass.set_bind_group(0, &self.globals, &[]);
-            pass.set_bind_group(3, &s.matrix_group, &[0]);
-            self.draw_actor_depth(&mut pass, actors, group, done, Depth::Sun);
-            // Those a lamp map takes in leave the sun's map on the GPU, where the lights' live state is.
-            pass.set_pipeline(lamped_pipe);
-            self.draw_actor_depth(&mut pass, actors, group, done, Depth::SunLamped);
-        }
         // Lamp shadows (render/lampshadow.rs): each shadowed lamp's characters into its layer; its receive pass reads them.
         let lamps: &[(u32, Mat4, Vec3)] = if self.pose_gpu.is_some() { &self.lamp_shadows } else { &[] };
         self.lamp_shadow.set(gpu, lamps);
@@ -4927,12 +4859,12 @@ impl ZoneRenderer {
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
         // Mode 4 is no scenery: the point after the blended scenery, before the actors.
         for mode in 0..5u8 {
-            // The ambient occlusion goes on the opaque and cut-out scenery (mode 2). The real shadows wait until the
+            // The ambient occlusion goes on the opaque and cut-out scenery (mode 2). The lamp shadows wait until the
             // blended scenery is down too (mode 4): many ground pieces are blended layers laid over the terrain, which
             // would otherwise cover the shadow and cut it off along their edges. They write no depth, so the pass
             // reads the ground under them. Then the pass resumes.
             let ssao_now = mode == 2 && self.ssao.is_some();
-            let sun_now = mode == 4 && (sun.is_some() || !lamps.is_empty());
+            let sun_now = mode == 4 && !lamps.is_empty();
             // The upscaler's snapshots: after the opaque scenery (and its occlusion), and after the blended.
             let snap_now = (mode == 2 || mode == 4) && self.snaps.is_some();
             if ssao_now || sun_now || snap_now {
@@ -4942,28 +4874,6 @@ impl ZoneRenderer {
                 }
                 if let Some((scene, s)) = self.snaps.as_ref().filter(|_| snap_now) {
                     upscale::snap(encoder, scene, &s[if mode == 2 { 0 } else { 1 }]);
-                }
-                if let Some((s, m, d, st, _)) = sun.as_ref().filter(|_| sun_now) {
-                    let world = match &self.world_shadow {
-                        Some(w) => (&w.uniform, &w.maps[0], w.far()),
-                        None => (&self.world_off.uniform, &self.world_off.maps, &self.world_off.maps),
-                    };
-                    let tone = self.sun_shadow_tone(actors, done);
-                    s.receive(
-                        gpu,
-                        encoder,
-                        color,
-                        depth,
-                        vp,
-                        *m,
-                        *d,
-                        *st,
-                        camera.eye,
-                        self.shadow_soft,
-                        &tone,
-                        world,
-                        &self.lights,
-                    );
                 }
                 if sun_now {
                     self.lamp_shadow.receive(gpu, encoder, color, depth, vp, lamps, camera.eye, &self.lights);
@@ -5406,25 +5316,6 @@ impl ZoneRenderer {
         }
     }
 
-    /// The real shadows' light this frame around `target` (the camera's): matrix, sun direction, strength. None when
-    /// they are off, there is no lit sun or moon (no zone lighting, a dim outdoor light) or no poses; indoors the room's
-    /// fixed light casts. By night `lighting` carries the moon, whose dimmer colour gives fainter shadows.
-    pub fn sun_shadow_light(&self, target: Vec3) -> Option<(Mat4, Vec3, f32)> {
-        let s = self.sun_shadow.as_ref().filter(|_| self.pose_gpu.is_some())?;
-        let l = self.lighting.as_ref()?;
-        // With the Dynamic shadows on, their characters' map casts instead (char_shadow_light), indoors too.
-        if self.world_shadow.is_some() {
-            return None;
-        }
-        // A light too dim to cast, or the dawn / dusk fade near zero, falls back to retail's (sunshadow::HANDOFF).
-        // Indoors (no sun or moon) a dark room light still casts, from its data direction at a fixed strength.
-        let base = sunshadow::strength(l.diffuse);
-        let st = if l.fixed { sunshadow::INDOOR_STRENGTH } else { base * self.shadow_level.clamp(0.0, 1.0) };
-        // A fixed light always casts, at the flat indoor strength whatever its colour.
-        (l.fixed || st >= sunshadow::HANDOFF).then_some(())?;
-        Some((sunshadow::light_matrix(l.dir, target, s.size)?, sunshadow::sun_direction(l.dir)?, st))
-    }
-
     /// The Dynamic shadows' characters' map this frame around `target` (the camera's): its matrix, strength and
     /// whether a room's fixed light casts it. None while they are off, the characters cast none (char_shadows) or
     /// there are no poses, or without a light to cast them (char_light).
@@ -5436,17 +5327,16 @@ impl ZoneRenderer {
 
     /// The light the characters' map is cast by this frame: the direction it travels, its strength, and whether it is
     /// a room's fixed light. Outdoors the sun or moon, the cascades' direction (worldshadow::direction) so both shadows
-    /// fall alike; None below sunshadow::HANDOFF (dawn and dusk, a dim light), where retail's shadows draw instead.
+    /// fall alike; None below worldshadow::HANDOFF (dawn and dusk, a dim light), where retail's shadows draw instead.
     /// Indoors (a fixed light, dark in every Mog House) the room's light always casts, from its data direction under
-    /// retail's silhouette rule (sunshadow::sun_direction, as the Real character shadows did) at the flat indoor
-    /// strength.
+    /// retail's silhouette rule (worldshadow::sun_direction) at the flat indoor strength.
     fn char_light(&self) -> Option<(Vec3, f32, bool)> {
         let l = self.lighting.as_ref()?;
         if l.fixed {
-            return Some((sunshadow::sun_direction(l.dir)?, sunshadow::INDOOR_STRENGTH, true));
+            return Some((worldshadow::sun_direction(l.dir)?, worldshadow::INDOOR_STRENGTH, true));
         }
         let st = worldshadow::strength(l.diffuse, self.shadow_level);
-        (st >= sunshadow::HANDOFF).then_some(())?;
+        (st >= worldshadow::HANDOFF).then_some(())?;
         Some((worldshadow::direction(l.dir)?, st, false))
     }
 
@@ -5467,77 +5357,19 @@ impl ZoneRenderer {
                 .is_some_and(Option::is_some)
     }
 
-    /// The map whose actors take no retail shadow this frame around `target` (the client asks sunshadow::covers): the
-    /// Dynamic shadows' characters' map, else the Real character shadows'; None draws retail's for all.
+    /// The map whose actors take no retail shadow this frame around `target` (the client asks worldshadow::covers):
+    /// the Dynamic shadows' characters' map; None draws retail's for all.
     pub fn shadow_cover(&self, target: Vec3) -> Option<Mat4> {
-        self.char_shadow_light(target).map(|c| c.0).or_else(|| self.sun_shadow_light(target).map(|s| s.0))
+        self.char_shadow_light(target).map(|c| c.0)
     }
 
-    /// The scenery's light terms the real shadows are weighed by (sunshadow::Tone), as frame_uniforms hands them to
-    /// lit_zone: one eased light (config 0017 on), or the sun and the moon with the shadow taking the one nearer the
-    /// shadows' light, which casts the world shadows too.
-    /// The point lights are the casters' floors' (ActorGpu::lights): the shadows fall on the ground about them.
-    fn sun_shadow_tone(&self, actors: &[&ActorGpu], done: u64) -> sunshadow::Tone {
-        let Some(l) = &self.lighting else {
-            return sunshadow::Tone { flat: true, gamma: self.encode_gamma, ..Default::default() };
-        };
-        let mut points = [0u32; sunshadow::POINTS];
-        let mut n = 0;
-        'casters: for a in actors.iter().filter(|a| a.casts_shadow(done)) {
-            for &k in a.lights.iter().filter(|&&k| k != 0) {
-                if !points[..n].contains(&(k as u32)) {
-                    points[n] = k as u32;
-                    n += 1;
-                    if n == points.len() {
-                        break 'casters;
-                    }
-                }
-            }
-        }
-        let b = |c: Vec3| boosted(c, self.light_boost);
-        let ambient = self.mod_ambient.map_or(l.ambient, Vec3::from);
-        let ambient = (b(ambient).min(Vec3::ONE) * 128.0).floor() / 255.0;
-        let (key, fill) = if self.bump_mode {
-            ((l.dir, b(l.diffuse)), (Vec3::Y, Vec3::ZERO))
-        } else {
-            let sun = (l.two[0], b(l.two[1]));
-            let moon = (l.two[2], b(l.two[3]));
-            let to = l.dir.normalize_or_zero();
-            if l.two[0].normalize_or_zero().dot(to) >= l.two[2].normalize_or_zero().dot(to) {
-                (sun, moon)
-            } else {
-                (moon, sun)
-            }
-        };
-        sunshadow::Tone {
-            key,
-            fill,
-            ambient,
-            points,
-            boost: self.light_boost,
-            smooth: self.smooth_lights,
-            flat: l.fixed,
-            gamma: self.encode_gamma,
-        }
-    }
-
-    /// Why the real or Dynamic characters' shadows are off this frame, or how `actor` stands in their map
-    /// (diagnostics, log target "sunshadow"): the light's state, then the actor's (mips pending, too faded, not posed).
-    pub fn sun_shadow_state(&self, gpu: &Gpu, target: Vec3, actor: Option<&ActorGpu>) -> String {
-        // With the Dynamic shadows on, their characters' map stands in for the Real one.
-        let dynamic = self.world_shadow.is_some();
-        let light = match (&self.sun_shadow, &self.pose_gpu, &self.lighting) {
-            _ if dynamic => match self.char_shadow_light(target) {
-                Some((_, st, room)) => format!("dynamic{} (strength {st:.2})", if room { ", room light" } else { "" }),
-                None => "dynamic, characters off (no poses, dim light or config 0x3a)".to_string(),
-            },
-            (None, _, _) => "off".to_string(),
-            (_, None, _) => "no poses".to_string(),
-            (_, _, None) => "no zone lighting".to_string(),
-            (_, _, Some(l)) => match self.sun_shadow_light(target) {
-                Some((_, _, st)) => format!("on (strength {st:.2})"),
-                None => format!("dim light (diffuse {:.3}, strength {:.2})", l.diffuse, sunshadow::strength(l.diffuse)),
-            },
+    /// Why the Dynamic characters' shadows are off this frame, or how `actor` stands in their map (diagnostics, log
+    /// target "sunshadow"): the light's state, then the actor's (mips pending, too faded, not posed).
+    pub fn char_shadow_state(&self, gpu: &Gpu, target: Vec3, actor: Option<&ActorGpu>) -> String {
+        let light = match (&self.world_shadow, self.char_shadow_light(target)) {
+            (None, _) => "off".to_string(),
+            (_, Some((_, st, room))) => format!("dynamic{} (strength {st:.2})", if room { ", room light" } else { "" }),
+            (_, None) => "dynamic, characters off (no poses, dim light or config 0x3a)".to_string(),
         };
         let Some(a) = actor else { return format!("{light}; no actor") };
         let done = gpu.mips_done();
@@ -5925,19 +5757,6 @@ impl ZoneRenderer {
             }
         }
         Some(heights)
-    }
-
-    /// Real character shadows (ours) on or off with a `size` map; made at the first use or a size change. render draws
-    /// them only with a lit sun or moon.
-    pub fn prepare_sun_shadow(&mut self, gpu: &Gpu, on: bool, size: u32) {
-        let size = if sunshadow::MAP_SIZES.contains(&size) { size } else { sunshadow::MAP_SIZE };
-        let Some(feet) = gpu.pipes.feet.filter(|_| on && self.sun_depth.is_some()) else {
-            self.sun_shadow = None;
-            return;
-        };
-        if self.sun_shadow.as_ref().is_none_or(|s| s.size != size) {
-            self.sun_shadow = Some(sunshadow::SunShadow::new(gpu, &self.sil_layout, self.color_format, feet, size));
-        }
     }
 
     /// The faded actors' offscreen target at the scene target's size (`scene`: the texture render draws into), in the
@@ -6782,8 +6601,7 @@ mod dynamic_shadow_tests {
     }
 
     /// An empty zone renders at every Shadows level, the characters' map drawn and bound, without validation errors;
-    /// the characters' map is offered outdoors only while the characters cast (config 0x3a) and poses are up, and
-    /// with it the Real character shadows stand aside outdoors.
+    /// the characters' map is offered outdoors only while the characters cast (config 0x3a) and poses are up.
     #[test]
     fn levels_render_and_hand_over() {
         let Ok(gpu) = super::Gpu::headless() else { return };
@@ -6825,7 +6643,7 @@ mod dynamic_shadow_tests {
             let lit = r.char_shadow_light(camera.target);
             assert_eq!(lit.is_some(), level > 0, "level {level}");
             if let Some((m, st, room)) = lit {
-                assert!(st >= super::sunshadow::HANDOFF && !room);
+                assert!(st >= super::worldshadow::HANDOFF && !room);
                 assert_eq!(r.shadow_cover(camera.target), Some(m));
                 // The same map the depth pass draws: the level's size around the target.
                 let size = super::worldshadow::char_size(level);
@@ -6859,10 +6677,7 @@ mod dynamic_shadow_tests {
         r.shadow_level = 1.0;
         // Indoors (a fixed light) the room's light casts the characters' map at every level, whatever its colour and
         // the hour, from its direction under retail's silhouette rule at the flat indoor strength; the scenery casts
-        // nothing. The Real character shadows stand aside indoors and out; at Retail they keep the room light.
-        r.prepare_sun_shadow(&gpu, true, 2048);
-        let real = r.sun_shadow.is_some();
-        assert!(r.sun_shadow_light(camera.target).is_none());
+        // nothing.
         let mut room = light(true);
         room.diffuse = Vec3::ZERO;
         r.lighting = Some(room);
@@ -6871,12 +6686,11 @@ mod dynamic_shadow_tests {
         for level in [1, 2, 3] {
             r.prepare_world_shadow(&gpu, level);
             let (m, st, indoors) = r.char_shadow_light(camera.target).expect("room light casts");
-            assert!(indoors && st == super::sunshadow::INDOOR_STRENGTH, "level {level}");
-            let d = super::sunshadow::sun_direction(room.dir).unwrap();
+            assert!(indoors && st == super::worldshadow::INDOOR_STRENGTH, "level {level}");
+            let d = super::worldshadow::sun_direction(room.dir).unwrap();
             let size = super::worldshadow::char_size(level);
             assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, size));
             assert_eq!(r.shadow_cover(camera.target), Some(m));
-            assert!(r.sun_shadow_light(camera.target).is_none());
             let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
@@ -6891,9 +6705,6 @@ mod dynamic_shadow_tests {
         r.char_shadows = true;
         r.prepare_world_shadow(&gpu, 0);
         assert!(r.char_shadow_light(camera.target).is_none());
-        if real {
-            assert!(r.sun_shadow_light(camera.target).is_some());
-        }
     }
 }
 

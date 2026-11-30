@@ -440,26 +440,15 @@ pub struct Config {
     /// ("mod:<mod>:<window>") or a mod's HUD window ("hud:<mod>:<window>"). It wins over a mod's.
     #[serde(default)]
     pub window_opacity: std::collections::BTreeMap<String, f32>,
-    /// The old Lamp Lights row (real point lights at the zones' lamps, client/lamps.rs), kept only for the move to
-    /// `lighting` (migrate_enhanced); nothing reads it after.
-    pub lamp_lights: bool,
     /// Auto-target picks the closest monster fighting our side (in front first, else behind) and keeps us engaged;
     /// not retail (the server picks in a front cone, or lets us go), and never on a PlayOnline login, where it would
     /// send target switches the game does not (client/target.rs `closest_on`).
     pub closest_auto_target: bool,
-    /// The old Light Shading row (Smooth: the scenery's point lights per pixel), kept only for the move to `lighting`
-    /// (migrate_enhanced); nothing reads it after.
-    pub smooth_lights: bool,
     /// Not retail (Settings' Material Maps): normal / roughness / metal maps from the material pack (material.rs); 0
     /// off, 1..3 Low / Medium / High, their strength.
     pub material_maps: u32,
     /// The last Material Maps strength on (1..3; 0 none yet): where the DATs page's material pack row turns it back on.
     pub material_maps_last: u32,
-    /// Character shadows: 0 retail's (blob / silhouette), 1 real (a shadow map from the sun, render/sunshadow.rs,
-    /// retail's where there is no sun). Not a retail option.
-    pub actor_shadows: u32,
-    /// The real shadows' map size in texels (1024, 2048 or 4096; render/sunshadow.rs). Not a retail option.
-    pub shadow_map: u32,
     /// Ambient occlusion on the scenery (render/ssao.rs). Not a retail option.
     pub ssao: bool,
     /// Reflections on water (render/reflect.rs). Not a retail option.
@@ -473,9 +462,6 @@ pub struct Config {
     /// Light shafts from the sun through gaps in the scenery (render/godrays.rs): 0 off (retail), 1 Subtle, 2 Strong.
     /// Not a retail option.
     pub god_rays: u32,
-    /// World sun shadows: the scenery's shadows from the zone's sun on the scenery and characters
-    /// (render/worldshadow.rs): 0 off (retail), 1 Low (one map), 2 High (two cascades). Not a retail option.
-    pub world_shadows: u32,
     /// Depth of field: the scenery behind what the camera looks at softened (render/dof.rs): 0 off (retail), 1 Subtle,
     /// 2 Strong. Not a retail option.
     pub dof: u32,
@@ -483,12 +469,12 @@ pub struct Config {
     /// (render/rain.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub wet_ground: u32,
     /// Enhanced Graphics' Shadows (ours, crate::enhanced): 0 Retail (retail's blob / silhouette shadows), 1 Low,
-    /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces
-    /// `actor_shadows`, `shadow_map` and `world_shadows`, which are kept only for the migration. The renderer reads
-    /// it through enhanced::Enhanced::effective. Not a retail option.
+    /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces the
+    /// older `actor_shadows`, `shadow_map` and `world_shadows` (migrate_enhanced). The renderer reads it through
+    /// enhanced::Enhanced::effective. Not a retail option.
     pub shadows: u32,
     /// Enhanced Graphics' Lighting (ours, crate::enhanced): 0 Retail, 1 Enhanced (real lamp lights and per-pixel
-    /// smooth lights). Replaces `lamp_lights` and `smooth_lights`, kept only for the migration. Not a retail option.
+    /// smooth lights). Replaces the older `lamp_lights` and `smooth_lights` (migrate_enhanced). Not a retail option.
     pub lighting: u32,
     /// `shadows` and `lighting` were set from the older keys (migrate_enhanced). Missing in a config written before
     /// them (false: it migrates once); a new config has nothing to migrate.
@@ -612,7 +598,8 @@ pub struct Config {
     pub gamepad_hat: Option<bool>,
     /// LAN voice chat (ours, hidden: Ctrl+Alt+Shift+V).
     pub voice: crate::voice::Settings,
-    /// Fields a newer client wrote, kept and saved back as they are: an older client drops nothing it doesn't know.
+    /// Fields a newer client wrote, kept and saved back as they are: an older client drops nothing it doesn't know. An
+    /// older client's keys since dropped land here too (migrate_enhanced reads them).
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
@@ -859,20 +846,15 @@ impl Default for Config {
             gm_window: false,
             language: "en".into(),
             notes_seen: env!("CARGO_PKG_VERSION").into(),
-            lamp_lights: true,
             closest_auto_target: true,
-            smooth_lights: false,
             material_maps: 0,
             material_maps_last: 0,
-            actor_shadows: 0,
-            shadow_map: 2048,
             ssao: false,
             reflections: false,
             reflect_floors: false,
             bloom: 0,
             height_fog: 0,
             god_rays: 0,
-            world_shadows: 0,
             dof: 0,
             wet_ground: 0,
             shadows: 0,
@@ -990,14 +972,14 @@ impl Config {
     /// starts at Retail; what the player chose stays. Lighting: Enhanced only if Light Shading Smooth was turned on
     /// (Lamp Lights Real was on by default, so it says nothing). Draw Distance: the old default, no limit (0), becomes
     /// Retail (100); 1.5x, 2x and 3x stay. Shadows: the nearest level to the Real character shadows (their map size:
-    /// 1024 Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher of the two. The old keys stay as they
-    /// were. Whether any came out above Retail.
+    /// 1024 Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher of the two. The older keys are no
+    /// longer fields: they are read from `unknown`, where they stay as they were. Whether any came out above Retail.
     pub fn migrate_enhanced(&mut self) -> bool {
         if self.enhanced_migrated {
             return false;
         }
         self.enhanced_migrated = true;
-        self.lighting = u32::from(self.smooth_lights);
+        self.lighting = u32::from(self.unknown.get("smooth_lights").and_then(|v| v.as_bool()).unwrap_or(false));
         if self.draw_distance == 0 {
             self.draw_distance = 100;
         }
@@ -1011,16 +993,18 @@ impl Config {
         self.shadows != 0 || self.lighting != 0 || self.draw_distance != 100
     }
 
-    /// The Shadows level the older keys stand for: the nearest to the Real character shadows (their map size: 1024
-    /// Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher of the two.
-    pub fn legacy_shadows(&self) -> u32 {
-        let real = match (self.actor_shadows, self.shadow_map) {
+    /// The Shadows level the older keys stand for: the nearest to the Real character shadows (`actor_shadows` on, by
+    /// their map size `shadow_map`: 1024 Low, 2048 Medium (its default), 4096 High) or World Shadows (`world_shadows`
+    /// 1 Low, 2 High), the higher of the two.
+    fn legacy_shadows(&self) -> u32 {
+        let old = |k: &str, default: u64| self.unknown.get(k).and_then(|v| v.as_u64()).unwrap_or(default);
+        let real = match (old("actor_shadows", 0), old("shadow_map", 2048)) {
             (0, _) => 0,
             (_, ..=1024) => 1,
             (_, ..=2048) => 2,
             _ => 3,
         };
-        let world = match self.world_shadows {
+        let world = match old("world_shadows", 0) {
             0 => 0,
             1 => 1,
             _ => 3,
@@ -1510,6 +1494,18 @@ mod tests {
         let mut fresh = Config::default();
         assert!(!fresh.migrate_enhanced());
         assert_eq!((fresh.shadows, fresh.lighting, fresh.draw_distance), (0, 0, 100));
+        // The older keys are no longer written by a new config; an old one's are saved back as they were.
+        let out = written(&fresh);
+        for k in ["lamp_lights", "smooth_lights", "actor_shadows", "shadow_map", "world_shadows"] {
+            assert!(out.get(k).is_none(), "{k}: {out}");
+        }
+        let mut old: Config = serde_json::from_str(r#"{"actor_shadows": 1, "world_shadows": 2}"#).unwrap();
+        old.migrate_enhanced();
+        let out = written(&old);
+        assert_eq!(
+            (out["actor_shadows"].as_u64(), out["world_shadows"].as_u64(), out["shadows"].as_u64()),
+            (Some(1), Some(2), Some(3))
+        );
     }
 
     /// The real config (when there is one) loses nothing through a load and a save (read only).

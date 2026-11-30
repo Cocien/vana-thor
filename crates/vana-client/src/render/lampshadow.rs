@@ -1,8 +1,8 @@
-//! Lamp shadows (ours, not retail): with Real character shadows, the few point lights nearest our character (the
-//! zone's data lights, and the lamps of Real lamp lights, client/lamps.rs) each get a small perspective depth map of
+//! Lamp shadows (ours, not retail): with Dynamic shadows, the few point lights nearest our character (the zone's data
+//! lights, and with Lighting Enhanced the lamps, client/lamps.rs) each get a small perspective depth map of
 //! it, seen from the light, so standing between two lights casts two shadows. Each map darkens the scenery behind the
 //! character as the sun's does (a pass after all the scenery, before the actors), as dark as the sun's shadow and
-//! fading out toward the light's reach. While a lamp casts our character's shadow, the sun's map leaves it out
+//! fading out toward the light's reach. While a lamp casts our character's shadow, the characters' map leaves it out
 //! (ActorGpu::lamp_lit): the main shadow turns to the lamp, and back to the sun past its reach. Other characters cast
 //! none (ActorGpu::lamp_caster).
 
@@ -16,15 +16,15 @@ pub const LAYERS: usize = 4;
 pub const SIZE: u32 = 512;
 /// A character this close to a lamp casts from it (client/lamps.rs REACH, the floor lamp's reach).
 pub const REACH: f32 = 16.0;
-/// How much a full lamp shadow darkens a surface: the indoor sun shadow's (sunshadow::INDOOR_STRENGTH), so both look
-/// alike.
-pub const STRENGTH: f32 = super::sunshadow::INDOOR_STRENGTH;
+/// How much a full lamp shadow darkens a surface: the indoor characters' shadow's (worldshadow::INDOOR_STRENGTH), so
+/// both look alike.
+pub const STRENGTH: f32 = super::worldshadow::INDOOR_STRENGTH;
 /// The shadow fades out between these distances of the surface from the lamp (as fractions of its light's range,
 /// at most REACH).
 const FADE_START: f32 = 0.6;
 const FADE_END: f32 = 1.0;
 /// Within this fraction of a lit lamp's range our character's main shadow is the lamp's (zone.wgsl
-/// vs_skinned_sun_lamped); further out the sun's comes back, as the lamp's fades.
+/// vs_skinned_char_lamped); further out the sun's comes back, as the lamp's fades.
 const TAKEOVER: f32 = 0.8;
 /// A character as a sphere: its centre this far above the feet (FFXI's y points down), this radius.
 const CENTRE: f32 = 0.9;
@@ -35,7 +35,7 @@ const MAX_HALF: f32 = 60.0 * std::f32::consts::PI / 180.0;
 const MIN_HALF: f32 = 5.0 * std::f32::consts::PI / 180.0;
 
 /// The zone shader's view (group 0 binding 5): per layer the lamp's light slot + 1 (0 = unused) and its matrix;
-/// misc = (0, 0, REACH, TAKEOVER), for the sun's depth pass (zone.wgsl vs_skinned_sun_lamped).
+/// misc = (0, 0, REACH, TAKEOVER), for the characters' map's depth pass (zone.wgsl vs_skinned_char_lamped).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct LampShadowU {
