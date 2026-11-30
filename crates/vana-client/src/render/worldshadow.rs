@@ -569,7 +569,7 @@ impl Params {
     }
 }
 
-/// The globals' world shadow bindings (zone.wgsl bindings 6..9, 11 and 12) as they stand when the shadows are off: a
+/// The globals' world shadow bindings (zone.wgsl bindings 6..9, 11 and 14) as they stand when the shadows are off: a
 /// zero uniform, a 1 x 1 map of two layers for both cascades and a 1 x 1 map for the characters' and the near one. The scenery's own depth
 /// pass binds these too (its map can't be bound while drawn into).
 pub struct Off {
@@ -595,7 +595,7 @@ impl Off {
     }
 }
 
-/// The globals layout's world shadow entries (bindings 6..9, 11 the characters' map and 12 the near one).
+/// The globals layout's world shadow entries (bindings 6..9, 11 the characters' map and 14 the near one).
 pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     let depth = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
         binding,
@@ -628,7 +628,7 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
             count: None,
         },
         depth(11, wgpu::TextureViewDimension::D2),
-        depth(12, wgpu::TextureViewDimension::D2),
+        depth(14, wgpu::TextureViewDimension::D2),
     ]
 }
 
