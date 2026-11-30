@@ -190,6 +190,13 @@ pub fn run(a: &Args) -> Result<()> {
     let yaw = a.yaw.map_or(place.yaw, f32::to_radians);
     let model = Mat4::from_translation(feet) * Mat4::from_rotation_y(yaw);
     println!("zone {zone}, feet {feet} (asked {feet0}), facing {:.1} deg", yaw.to_degrees());
+    if eg.indirect_light {
+        let g = ground.as_ref();
+        let t = std::time::Instant::now();
+        let tris = || g.map(|g| g.occluders()).unwrap_or_default();
+        r.update_probes(&gpu, g.is_some(), Some(feet), g.map_or(0, |g| g.occluder_key()), tris, true);
+        println!("Indirect Light: probes baked in {:.0} ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
 
     for case in cases {
         let ch = std::sync::Arc::new(

@@ -22060,6 +22060,11 @@ fn shadow_setup(
     r.prepare_ssao(&gfx.gpu, eg.ssao, bg);
     // Water reflections (ours, render/reflect.rs).
     r.prepare_reflections(&gfx.gpu, eg.reflections, eg.reflect_floors);
+    // Indirect Light (ours, render/probes.rs): probes around our character, baked from the ground's collision.
+    let ground = w.ground.as_ref();
+    let key = ground.map_or(0, |g| g.occluder_key());
+    let tris = || ground.map(|g| g.occluders()).unwrap_or_default();
+    r.update_probes(&gfx.gpu, eg.indirect_light && ground.is_some(), Some(w.pos), key, tris, false);
     // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map; in a fixed
     // light's room the characters' map alone, from the room's light.
     r.prepare_world_shadow(&gfx.gpu, eg.shadows);

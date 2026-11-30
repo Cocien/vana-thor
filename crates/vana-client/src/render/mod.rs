@@ -23,6 +23,7 @@ pub mod occlusion;
 pub mod points;
 pub mod portrait;
 pub mod postfx;
+pub mod probes;
 pub mod rain;
 pub mod reflect;
 pub mod scale;
@@ -696,6 +697,10 @@ pub struct ZoneRenderer {
     char_depth: [wgpu::RenderPipeline; 2],
     pub char_shadows: bool,
     world_off: worldshadow::Off,
+    /// Indirect Light (render/probes.rs; update_probes): the probes the frame's globals hold, and an unlit set for
+    /// portraits and mirrored actors.
+    probes: probes::Probes,
+    probes_off: probes::Probes,
     globals_plain: wgpu::BindGroup,
     /// The scenery's culling data and instances as built, from which the world shadows' own CPU culling is made at
     /// their first use (shadow_cull; dropped with them).
@@ -1589,6 +1594,27 @@ impl ZonePipes {
                 },
                 // Dynamic shadows' characters' map (render/worldshadow.rs).
                 ws11,
+                // Indirect Light's probes (render/probes.rs): their uniform and grid.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3141,6 +3167,8 @@ impl ZoneRenderer {
         let lamp_shadow = lampshadow::LampShadows::new(gpu, &p.sil_layout, color_format);
         let clamp_sampler = clamp_sampler(device);
         let world_off = worldshadow::Off::new(gpu);
+        let probes = probes::Probes::new(gpu);
+        let probes_off = probes::Probes::new(gpu);
         let globals = globals_group(
             device,
             &p.globals_layout,
@@ -3148,6 +3176,7 @@ impl ZoneRenderer {
             None,
             &world_off,
             &clamp_sampler,
+            &probes,
         );
         let sampler = mip_sampler(device);
         // Slot 0 is plain white for models whose texture lives elsewhere; the others fill in as they go up.
@@ -3312,6 +3341,8 @@ impl ZoneRenderer {
             globals_plain: globals.clone(),
             world_shadow: None,
             world_off,
+            probes,
+            probes_off,
             shadow_src: Some(Box::new((geo.cull.clone(), geo.parts()[2].to_vec()))),
             shadow_cull: Default::default(),
             list_mask: None,
@@ -5212,6 +5243,7 @@ impl ZoneRenderer {
                 None,
                 &self.world_off,
                 &self.clamp_sampler,
+                &self.probes_off,
             );
             self.portrait_globals.push((buf, group));
         }
@@ -5573,7 +5605,27 @@ impl ZoneRenderer {
             self.world_shadow.as_ref(),
             &self.world_off,
             &self.clamp_sampler,
+            &self.probes,
         );
+    }
+
+    /// Indirect Light (ours, render/probes.rs): on around `feet`, from the collision triangles `tris` gives (made
+    /// again when `key`, the ground's, changes); off without feet and in a fixed light's room (its ambient is the
+    /// room's, every probe in it would be shut in). `wait` bakes in place (the shot tools).
+    pub fn update_probes(
+        &mut self,
+        gpu: &Gpu,
+        on: bool,
+        feet: Option<Vec3>,
+        key: usize,
+        tris: impl FnOnce() -> Vec<[Vec3; 3]>,
+        wait: bool,
+    ) {
+        let room = self.lighting.is_some_and(|l| l.fixed);
+        match feet.filter(|_| on && !room) {
+            Some(f) => self.probes.update(gpu, f, key, tris, wait),
+            None => self.probes.off(gpu),
+        }
     }
 
     /// The world shadows' strength this frame and how many cascades render drew again (diagnostics, the benchmark);
@@ -5876,6 +5928,7 @@ impl ZoneRenderer {
                 None,
                 &self.world_off,
                 &self.clamp_sampler,
+                &self.probes_off,
             );
             self.mirror_globals.push((buf, group));
         }
@@ -6222,7 +6275,8 @@ fn neural_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Opti
 }
 
 /// The zone shader's group 0 (zone.wgsl): uniforms, point lights, areas, door parts, sway deltas, lamp shadows, then
-/// the Dynamic shadows' uniform, maps and comparison and the characters' map (`world`'s, or `off`'s in their place).
+/// the Dynamic shadows' uniform, maps and comparison and the characters' map (`world`'s, or `off`'s in their place),
+/// then the Indirect Light's probes.
 fn globals_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -6230,6 +6284,7 @@ fn globals_group(
     world: Option<&worldshadow::WorldShadow>,
     off: &worldshadow::Off,
     clamp: &wgpu::Sampler,
+    probes: &probes::Probes,
 ) -> wgpu::BindGroup {
     let (uniform, near, far, chars) = match world {
         Some(w) => (&w.uniform, &w.maps[0], w.far(), &w.chars),
@@ -6248,6 +6303,8 @@ fn globals_group(
         // '#' placements' stage 0: the scenery sampler clamped.
         wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(clamp) },
         wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(chars) },
+        wgpu::BindGroupEntry { binding: 12, resource: probes.uniform.as_entire_binding() },
+        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&probes.view) },
     ]);
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
 }

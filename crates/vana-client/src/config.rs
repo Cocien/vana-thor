@@ -462,6 +462,9 @@ pub struct Config {
     pub shadow_map: u32,
     /// Ambient occlusion on the scenery (render/ssao.rs). Not a retail option.
     pub ssao: bool,
+    /// Indirect Light: characters lose the part of their ambient the walls and roofs around them hide
+    /// (render/probes.rs). Not a retail option.
+    pub indirect_light: bool,
     /// Reflections on water (render/reflect.rs). Not a retail option.
     pub reflections: bool,
     /// With `reflections`, polished floors reflect too (render/reflect.rs). Not a retail option.
@@ -867,6 +870,7 @@ impl Default for Config {
             actor_shadows: 0,
             shadow_map: 2048,
             ssao: false,
+            indirect_light: false,
             reflections: false,
             reflect_floors: false,
             bloom: 0,
