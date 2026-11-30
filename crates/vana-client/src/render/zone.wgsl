@@ -123,6 +123,27 @@ struct WorldShadowU {
 @group(0) @binding(9) var wsh_cmp: sampler_comparison;
 @group(0) @binding(11) var wsh_chars: texture_depth_2d;
 
+// Indirect Light (ours, render/probes.rs): the grid's texel (0, 0) outer corner (x, z) and 1 / its side; on, the
+// ratio's K, its floor (the ratio 0..1 maps onto it..1) and the strength (lower at night); what a probe over open ground holds. A texel: the share of the sky seen, twice the mean seen direction.
+struct ProbeU {
+    grid: vec4<f32>,
+    info: vec4<f32>,
+    open: vec4<f32>,
+};
+@group(0) @binding(12) var<uniform> probe_u: ProbeU;
+@group(0) @binding(13) var probe_map: texture_2d<f32>;
+
+// The share of an actor's ambient left at `p` facing `n`: the sky its probes see around n against what open ground
+// sees (1 in the open, and past the grid, whose outer ring is the open's).
+fn probe_ambient(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let t = textureSampleLevel(probe_map, samp_clamp, (p.xz - probe_u.grid.xy) * probe_u.grid.z, 0.0);
+    let seen = t.x + dot(t.yzw * 2.0 - 1.0, n);
+    let open = probe_u.open.x + dot(probe_u.open.yzw * 2.0 - 1.0, n);
+    let k = probe_u.info.y;
+    let r = clamp((seen + k) / (open + k), 0.0, 1.0);
+    return mix(1.0, mix(probe_u.info.z, 1.0, r), probe_u.info.w);
+}
+
 // Four bilinear comparisons around the point (a 3 x 3 texel footprint) in one keyframe's layer: 1 lit, 0 shadowed.
 fn wsh_pcf0(lp: vec3<f32>, layer: i32) -> f32 {
     let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
@@ -1266,7 +1287,13 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     let cloth = in.color.g > 0.5;
     let ga = select(min(floor(amb * 255.0 * mf) / 255.0, vec3<f32>(1.0)), amb, cloth);
     let em = select(0.0, max(mf - 1.5, 0.0), cloth);
-    let occ = 1.0 - ACTOR_SHADE_AMBIENT * (1.0 - shade);
+    var occ = 1.0 - ACTOR_SHADE_AMBIENT * (1.0 - shade);
+    // Indirect Light (ours): the sky the walls and roofs around hide takes its part of the ambient, outdoors (an area
+    // with its own light is a room), not for those lit as the scenery. The scenery's shade above stands for the same
+    // hidden sky, so the darker of the two counts, not both (together they left a silhouette under an arch).
+    if (probe_u.info.x > 0.5 && !bg && !(slot != 0u && areas[slot].sun.w > 0.5)) {
+        occ = min(occ, probe_ambient(in.world, s.nl));
+    }
     let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + in.point)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal mirrors the sky (the room's ambient without one), blurred by roughness and dimmed with the
     // light the actor stands in.

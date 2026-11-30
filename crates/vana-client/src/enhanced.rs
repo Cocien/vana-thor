@@ -57,6 +57,7 @@ pub struct Enhanced {
     /// 0 Retail, 1 Low, 2 Medium, 3 High.
     pub shadows: u32,
     pub ssao: bool,
+    pub indirect_light: bool,
     pub reflections: bool,
     pub reflect_floors: bool,
     pub material_maps: u32,
@@ -78,6 +79,7 @@ impl Enhanced {
         lighting: 0,
         shadows: 0,
         ssao: false,
+        indirect_light: false,
         reflections: false,
         reflect_floors: false,
         material_maps: 0,
@@ -98,6 +100,7 @@ impl Enhanced {
             lighting: c.lighting,
             shadows: c.shadows,
             ssao: c.ssao,
+            indirect_light: c.indirect_light,
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
             material_maps: c.material_maps,
@@ -146,6 +149,7 @@ impl Enhanced {
         num("LIGHTING", &mut e.lighting)?;
         num("SHADOWS", &mut e.shadows)?;
         flag("SSAO", &mut e.ssao)?;
+        flag("INDIRECT_LIGHT", &mut e.indirect_light)?;
         flag("REFLECTIONS", &mut e.reflections)?;
         flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
         num("MATERIAL_MAPS", &mut e.material_maps)?;

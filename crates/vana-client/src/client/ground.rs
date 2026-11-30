@@ -591,6 +591,23 @@ impl Ground {
         self.tris.iter().enumerate().filter(|&(i, _)| self.live(i) && !self.degenerate[i]).map(|(_, t)| t)
     }
 
+    /// The triangles that hide the sky (render/probes.rs): every live one but those the camera passes.
+    pub fn occluders(&self) -> Vec<[Vec3; 3]> {
+        (0..self.tris.len())
+            .filter(|&i| self.live(i) && !self.degenerate[i] && !self.cam_pass.get(i).copied().unwrap_or(false))
+            .map(|i| self.tris[i])
+            .collect()
+    }
+
+    /// Tells one set of occluders from another for the probes' cache: the mesh (a sub-area's ground replaces the
+    /// zone's) and the doors open in it.
+    pub fn occluder_key(&self) -> usize {
+        let corner = self.tris.first().map_or(0, |t| t[0].x.to_bits() as usize ^ (t[0].z.to_bits() as usize) << 1);
+        let doors =
+            self.open.borrow().iter().fold(0usize, |h, &d| h ^ (d as usize).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        self.tris.len() ^ corner.rotate_left(20) ^ doors
+    }
+
     /// Triangle `i` counts: not the box of an open door.
     fn live(&self, i: usize) -> bool {
         match self.doors.get(i) {
