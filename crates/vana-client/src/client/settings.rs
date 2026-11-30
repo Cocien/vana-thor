@@ -1349,6 +1349,7 @@ impl SettingsUi {
         for r in out.iter_mut().filter(|r| matches!(r.val, Val::Neural)) {
             neural_row(r, self.s.modern_ui);
         }
+        out.iter_mut().for_each(|r| self.own_stop(r));
         out
     }
 
@@ -1612,8 +1613,6 @@ impl SettingsUi {
             Val::ResetPlaces => (self.profiles.len() + 2, self.ui_pick),
             Val::Music => (21, (self.s.music / 5) as usize),
             Val::Effects => (21, (self.s.effects / 5) as usize),
-            // The nearest stop: a config may hold any share.
-            Val::GrassPlant(_) => (r.choices.len(), ((self.get(r.val) as usize + 5) / 10).min(r.choices.len() - 1)),
             Val::ModernOpacity => (19, (self.s.modern_opacity.clamp(10, 100) / 5 - 2) as usize),
             v => {
                 let list: Vec<u32> = r.choices.iter().map(|c| c.0).collect();
@@ -2218,6 +2217,16 @@ impl SettingsUi {
 /// The Settings window's pages (client/modern/config.rs): any row of ours, Settings' or Extras', by its label, whatever
 /// page this state is on. A row left out here (in game, or with the modern interface) is None.
 impl SettingsUi {
+    /// A plant's share the config holds between the stops is a stop of its own while it is kept.
+    fn own_stop(&self, r: &mut Row) {
+        if matches!(r.val, Val::GrassPlant(_)) {
+            let x = self.get(r.val);
+            if let Err(i) = r.choices.binary_search_by_key(&x, |c| c.0) {
+                r.choices.insert(i, (x, x.to_string()));
+            }
+        }
+    }
+
     fn find(&self, label: &str) -> Option<Row> {
         let pages = (0..PACKS)
             .filter(|t| self.enhanced || !ENHANCED.contains(t))
@@ -2231,6 +2240,7 @@ impl SettingsUi {
                 if matches!(r.val, Val::Neural) {
                     neural_row(&mut r, self.s.modern_ui);
                 }
+                self.own_stop(&mut r);
                 r
             });
         // Else a bundled mod's, in its extra's place.
@@ -2283,10 +2293,7 @@ impl SettingsUi {
                 self.sounds.push(Se::Select);
             }
             Ctl::Slider => {
-                // A share between two stops moves to the one it is shown at too.
-                let between =
-                    matches!(r.val, Val::GrassPlant(_)) && r.choices.get(x).is_some_and(|c| c.0 != self.get(r.val));
-                if between || self.stops(&r).1 != x {
+                if self.stops(&r).1 != x {
                     self.set_stop(&r, x);
                     if !click {
                         self.sounds.push(Se::Cursor);
@@ -3757,14 +3764,30 @@ mod tests {
         ui.item_set("Grass Range", 4, true);
         ui.s.store(&mut back);
         assert_eq!((shares(&back.grass_plants), back.grass_plants.len(), back.grass_range), (DEFAULT, 0, 96));
-        // A hand-set share between stops shows by the nearest, and every stop can be reached from it.
-        for (x, want) in [(4, 40), (0, 0), (3, 30)] {
-            ui.s.grass_plants.insert("riverne".into(), 35);
-            let r = ui.find("Riverne Grass").unwrap();
-            assert_eq!((ui.stops(&r), ui.shown(&r)), ((11, 4), "35".to_string()));
-            ui.item_set("Riverne Grass", x, true);
-            assert_eq!(shares(&ui.s.grass_plants)[6], want);
+        // A hand-set share between the stops is one of its own, so a step either way and every stop is one move off,
+        // by the classic page's keys and the modern pages' stops.
+        for (own, left, right) in [(35, 30, 40), (3, 0, 10), (97, 90, 100)] {
+            for (key, want) in [(egui::Key::ArrowLeft, left), (egui::Key::ArrowRight, right)] {
+                ui.s.grass_plants.insert("riverne".into(), own);
+                let r = ui.find("Riverne Grass").unwrap();
+                assert_eq!((ui.stops(&r).0, ui.shown(&r)), (12, own.to_string()));
+                ui.goto(11, 7);
+                assert_eq!(ui.rows()[6].label, "Riverne Grass");
+                ui.key(egui::Key::Enter);
+                ui.key(key);
+                ui.key(egui::Key::Enter);
+                assert_eq!(shares(&ui.s.grass_plants)[6] as u32, want, "{own} {key:?}");
+            }
+            for x in 0..12 {
+                ui.s.grass_plants.insert("riverne".into(), own);
+                let r = ui.find("Riverne Grass").unwrap();
+                ui.item_set("Riverne Grass", x, true);
+                assert_eq!(shares(&ui.s.grass_plants)[6] as u32, r.choices[x].0);
+            }
         }
+        // On a stop again: the list is the plain one.
+        ui.item_set("Riverne Grass", 0, true);
+        assert_eq!(ui.stops(&ui.find("Riverne Grass").unwrap()), (11, 0));
     }
 
     /// Where the adapter can't run Enhanced Graphics its pages and Neural Rendering are left out (the saved values
