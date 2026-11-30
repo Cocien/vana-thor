@@ -1548,7 +1548,7 @@ impl ZonePipes {
                     },
                     count: None,
                 },
-                // Lamp shadows (render/lampshadow.rs): their uniform (the maps are 12).
+                // Lamp shadows (render/lampshadow.rs): their uniform (the maps are 15).
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -1596,7 +1596,7 @@ impl ZonePipes {
                 },
                 // Lamp shadows' maps (render/lampshadow.rs).
                 wgpu::BindGroupLayoutEntry {
-                    binding: 14,
+                    binding: 15,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Depth,
@@ -6162,7 +6162,7 @@ fn globals_group(
         wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(chars) },
         wgpu::BindGroupEntry { binding: 12, resource: probes.uniform.as_entire_binding() },
         wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&probes.view) },
-        wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(lamp_maps) },
+        wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(lamp_maps) },
     ]);
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
 }

@@ -92,7 +92,7 @@ struct LampShadowU {
     misc: vec4<f32>,
 };
 @group(0) @binding(5) var<uniform> lamp_sh: LampShadowU;
-@group(0) @binding(14) var lamp_maps: texture_depth_2d_array;
+@group(0) @binding(15) var lamp_maps: texture_depth_2d_array;
 // Config 0011: the animated meshes' vertex deltas (vertex flags >> 8, minus 1); the instance's sway is area.y.
 @group(0) @binding(4) var<storage, read> deltas: array<vec4<f32>>;
 // '#' placements' stage 0: the scenery sampler with CLAMP addressing.
