@@ -212,7 +212,8 @@ pub fn run(a: &Args) -> Result<()> {
         let tall = (-render::character::skinned_top(&ch, &bones)).max(0.5);
         let forward = model.transform_vector3(Vec3::X).normalize();
         let right = forward.cross(Vec3::NEG_Y).normalize();
-        for &hour in &hours {
+        let stamps = stamps(&hours);
+        for (&hour, stamp) in hours.iter().zip(&stamps) {
             light_at(&mut r, weathers.as_ref(), &sky, &a.weather, zone, hour)?;
             // Outdoors the Dynamic shadows, in a fixed light's room the Real character shadows (shadow_setup's).
             let fixed = r.fixed_light();
@@ -262,17 +263,34 @@ pub fn run(a: &Args) -> Result<()> {
                 if let Some(fx) = &fx {
                     fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
                 }
-                // HHMM, and SS after it for an hour between whole minutes (a time-lapse's frames).
-                let secs = (hour * 3600.0).round() as u32;
-                let ss = if secs.is_multiple_of(60) { String::new() } else { format!("{:02}", secs % 60) };
-                let name =
-                    format!("{}_{}_{:02}{:02}{ss}_{cam}.png", case.name, place.name, secs / 3600, secs / 60 % 60);
+                let name = format!("{}_{}_{stamp}_{cam}.png", case.name, place.name);
                 write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                 println!("wrote {name}");
             }
         }
     }
     Ok(())
+}
+
+/// Each hour's part of the file names: HHMM, or HHMMSS for every hour when any lies between whole minutes (a
+/// time-lapse's frames, so they sort in order), with `-N` (its place in the list) on one that would repeat another's.
+fn stamps(hours: &[f32]) -> Vec<String> {
+    let secs: Vec<u32> = hours.iter().map(|h| (h * 3600.0).round() as u32).collect();
+    let ss = secs.iter().any(|s| !s.is_multiple_of(60));
+    let mut seen = std::collections::HashSet::new();
+    secs.iter()
+        .enumerate()
+        .map(|(k, &s)| {
+            let mut t = format!("{:02}{:02}", s / 3600, s / 60 % 60);
+            if ss {
+                t += &format!("{:02}", s % 60);
+            }
+            if !seen.insert(t.clone()) {
+                t += &format!("-{k}");
+            }
+            t
+        })
+        .collect()
 }
 
 /// The zone's lighting at `hour` (and its areas'), with the real shadows' level and softness, as the client sets them.
@@ -404,4 +422,16 @@ fn write_png(
     let px: Vec<u8> = (0..h).flat_map(|y| data[(y * row) as usize..(y * row + w * 4) as usize].to_vec()).collect();
     drop(data);
     render::ui::write_png(path, w, h, &px)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stamps_name_every_hour_apart_and_in_order() {
+        assert_eq!(super::stamps(&[9.0, 12.0, 16.5]), ["0900", "1200", "1630"]);
+        assert_eq!(super::stamps(&[11.9999, 12.0]), ["1200", "1200-1"]);
+        let lapse = super::stamps(&[12.0, 12.006944, 12.013889, 12.166667]);
+        assert_eq!(lapse, ["120000", "120025", "120050", "121000"]);
+        assert!(lapse.windows(2).all(|w| w[0] < w[1]));
+    }
 }
