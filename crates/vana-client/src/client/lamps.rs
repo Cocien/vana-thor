@@ -1,4 +1,4 @@
-//! Ours (not retail; Settings' Lamp Lights): real point lights at the zone's lamps in place of their baked lamplight.
+//! Ours (not retail; Enhanced Graphics' Lighting): real point lights at the zone's lamps in place of their baked lamplight.
 //! A lamp is a zone glow mesh textured "light..." (San d'Oria's 'ltla'); one within 4 yalms of a data light (kind 0x47)
 //! is lit already. Each other lamp gets a free slot of the light table, filled each frame from the nearest data light
 //! (its colour, range and live intensity, so dusk and fades follow the data) at a point 0.7 yalm out from the lamp's

@@ -3652,7 +3652,7 @@ impl Effects {
         out
     }
 
-    /// Ours (the Lamp Lights setting): the zone's lamp glows (meshes textured "light..."), its data lights (kind 0x47
+    /// Ours (Enhanced Graphics' Lighting): the zone's lamp glows (meshes textured "light..."), its data lights (kind 0x47
     /// elements with a table slot) by position, and the untextured mesh shells in a glow's folder, which are hidden
     /// while `hide` (the baked lamplight the real lights stand in for).
     pub fn lamp_scan(&mut self, hide: bool) -> LampScan {

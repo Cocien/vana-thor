@@ -8868,7 +8868,7 @@ struct World {
     stamp_all_lines: bool,
     /// The skillchain helper's resonances and seen skills (client/skillchain.rs).
     skillchain: skillchain::Tracker,
-    /// The lamps' lights (client/lamps.rs, Settings' Lamp Lights).
+    /// The lamps' lights (client/lamps.rs, Enhanced Graphics' Lighting).
     lamps: lamps::Lamps,
     /// The actor shadows' light-state slots (client/shadows.rs).
     shadow_slots: shadows::Slots,
@@ -8944,7 +8944,7 @@ struct World {
     /// Scheduler tasks, cutscene camera and screen fades (they outlive the event), and the camera drawn last.
     screen: event::Screen,
     last_camera: Option<Camera>,
-    /// The real shadows' last logged state (log target "sunshadow").
+    /// The characters' shadows' last logged state (log target "sunshadow").
     sunshadow_diag: String,
     /// DAT_10346088 (event op 0x46): the free camera runs unless an event turned it off; reset at zone-in.
     cam_free: bool,
@@ -21050,7 +21050,8 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         r.show_link999(&gfx.gpu, ceiling);
     }
     let new_lamps = if w.renderer.as_ref().is_some_and(|r| r.ready(&gfx.gpu)) {
-        w.lamps.update(&mut w.effects, w.ground.as_ref(), cx.cfg.lamp_lights)
+        // Enhanced Graphics' Lighting: Enhanced gives the lamps real light, Retail keeps the baked lamplight.
+        w.lamps.update(&mut w.effects, w.ground.as_ref(), crate::enhanced::Enhanced::of(cx.cfg).lighting != 0)
     } else {
         None
     };
@@ -21160,16 +21161,9 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
         let static_env = w.static_env;
         let env = crate::dat::weather::Env::scene(zw.and_then(|zw| mix(&|t| zw.at(t, minute))), static_env);
         r.lighting = Some(step(&mut w.light_ease, &env));
-        // Real character shadows (render/sunshadow.rs): cast by the sun, or by the moon at night (fainter by its
-        // colour, softer), faded out around the change at 6:00 and 18:00. Indoors the room light keeps day's edges.
-        r.shadow_level = crate::render::sunshadow::twilight(minute);
-        r.shadow_soft = if r.lighting.is_some_and(|l| l.fixed)
-            || crate::dat::weather::sun_moon_tilted(minute, sky.tilt).0.y >= 0.0
-        {
-            1.0
-        } else {
-            2.0
-        };
+        // Dynamic shadows (render/worldshadow.rs): cast by the sun, or by the moon at night (fainter by its colour),
+        // faded out around the change at 6:00 and 18:00.
+        r.shadow_level = crate::render::worldshadow::twilight(minute);
         // FUN_1018b8f0: 100 before the env is up. Settings' Draw Distance scales it, or lifts it (0).
         let (d, k) = crate::dat::weather::clipping(r.lighting.map_or(100.0, |l| l.draw_dist), x, zone);
         let scale = crate::enhanced::Enhanced::of(cx.cfg).draw_distance as f32 / 100.0;
@@ -22068,8 +22062,8 @@ fn shadow_setup(
     // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map; in a fixed
     // light's room the characters' map alone, from the room's light.
     r.prepare_world_shadow(&gfx.gpu, eg.shadows);
-    // Lamp shadows (ours, render/lampshadow.rs): with Real shadows, the point lights nearest our character
-    // (the zone's data lights, and with Real lamp lights the lamps) are cut behind it, one shadow each.
+    // Lamp shadows (ours, render/lampshadow.rs): with Dynamic shadows, the point lights nearest our character
+    // (the zone's data lights, and with Lighting Enhanced the lamps) are cut behind it, one shadow each.
     // Only ours casts them (with our mount while riding); others keep their sun or retail shadow. The lights
     // are those lighting our character this frame (its floor's data lights and the lamps offered it), the
     // ones retail's shadow eases toward.
@@ -22096,12 +22090,12 @@ fn shadow_setup(
         seen.get(&id).is_some_and(|s| lamp_cast.iter().any(|(l, m)| crate::render::lampshadow::casts(*l, *m, s.pos)))
     });
 
-    // Diagnostics (log target "sunshadow"): the real shadows' state and ours on each change.
+    // Diagnostics (log target "sunshadow"): the characters' shadows' state and ours on each change.
     if actor_shadows && log::log_enabled!(target: "sunshadow", log::Level::Debug) {
         let light = r.shadow_cover(camera.target);
         let mine = seen.get(&w.my_id).map(|s| {
             light.is_some_and(|m| {
-                crate::render::sunshadow::covers(
+                crate::render::worldshadow::covers(
                     m,
                     s.pos,
                     s.corners.iter().map(|c| c.distance(s.pos)).fold(0.0, f32::max),
@@ -22110,7 +22104,7 @@ fn shadow_setup(
         });
         let state = format!(
             "{}; ours seen {:?} (covered: {:?})",
-            r.sun_shadow_state(&gfx.gpu, camera.target, w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref())),
+            r.char_shadow_state(&gfx.gpu, camera.target, w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref())),
             mine.is_some(),
             mine
         );
@@ -22132,7 +22126,7 @@ fn shadow_setup(
         };
         seen.retain(|id, s| {
             !casts(id)
-                || !crate::render::sunshadow::covers(
+                || !crate::render::worldshadow::covers(
                     m,
                     s.pos,
                     s.corners.iter().map(|c| c.distance(s.pos)).fold(0.0, f32::max),
@@ -22164,7 +22158,7 @@ fn shadow_setup(
         ),
         None => Vec::new(),
     };
-    // A lamp casting ours takes over its main shadow: the sun's map leaves it out (back past the lamp's reach).
+    // A lamp casting ours takes over its main shadow: the characters' map leaves it out (back past the lamp's reach).
     for (id, lit) in casters.into_iter().zip(lamp_lit) {
         if let Some(g) = w.actors.get_mut(&id).and_then(|a| a.gpu.as_mut()) {
             g.lamp_lit = lit;
@@ -22230,8 +22224,8 @@ fn draw_scene(
     r.set_camera_list(&gfx.gpu, list, far);
     // Config 0017: bump mapping's lighting (one eased light, vertex fog) or the two-light model; never in 182.
     r.bump_mode = cx.cfg.tool("0017") != 0 && w.zone != Some(182);
-    // Light Shading (ours): Smooth lights the scenery's lamps per pixel, Retail per vertex.
-    r.smooth_lights = cx.cfg.smooth_lights;
+    // Enhanced Graphics' Lighting: Enhanced lights the scenery's lamps per pixel, Retail per vertex.
+    r.smooth_lights = eg.lighting != 0;
     // Material Maps (ours): the pack (App::frame_updates) gives maps to textures loaded while it is open.
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;

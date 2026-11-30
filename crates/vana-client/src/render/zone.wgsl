@@ -83,7 +83,7 @@ struct Part {
 
 // Lamp shadows (ours, render/lampshadow.rs; its receive pass darkens the scenery): per layer the lamp's light slot + 1
 // (0 = unused) and its matrix; misc.z REACH, misc.w the fraction of a light's range within which a lamp takes over the
-// main shadow (vs_skinned_sun_lamped).
+// main shadow (vs_skinned_char_lamped).
 struct LampShadowU {
     slots: vec4<u32>,
     vp: array<mat4x4<f32>, 4>,
@@ -242,7 +242,7 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
 // How much of the sun's direct light the characters leave world point `p` with normal `n` (a geometric normal):
 // 1 lit (or off), down to 1 - strength. Surfaces turning away from the sun are left alone (their direct term is gone
 // already, and a character's few-sided mesh would shade its own smooth-lit side in facets), and the map fades out
-// toward its edge, where the client hands its actors back to retail's shadows (sunshadow::covers). The normal offset
+// toward its edge, where the client hands its actors back to retail's shadows (worldshadow::covers). The normal offset
 // grows toward grazing light (twice the base edge-on, where an arm turning from the sun took acne), and nine
 // bilinear taps three quarters of a texel apart (chars.w) soften the edge over about two texels without the stepped
 // outlines wider-spread taps leave.
@@ -290,8 +290,8 @@ fn sun_shadowed() -> bool {
 }
 
 // Indoors (a fixed light, chars.z 1): the room's light gives no direct term to take, so the characters' shadows take a
-// flat part (chars.x, sunshadow::INDOOR_STRENGTH) of the surface's whole light, as the Real character shadows did: the
-// part of the colour left at `p` in area `slot`, 1 outdoors or off. An area with a light of its own keeps all of it,
+// flat part (chars.x, worldshadow::INDOOR_STRENGTH) of the surface's whole light: the part of the colour left at `p`
+// in area `slot`, 1 outdoors or off. An area with a light of its own keeps all of it,
 // as sun_lit's.
 fn room_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (wsh.chars.z < 0.5 || (slot != 0u && areas[slot].sun.w > 0.5)) {
@@ -813,38 +813,7 @@ fn vs_skinned_silhouette(v: SkinIn) -> VertexOut {
     return out;
 }
 
-// Real shadows from the sun (render/sunshadow.rs): the actor's depth through the light matrix, and its feet height
-// (its origin's y) for the shadow's height fade.
-struct SunOut {
-    @builtin(position) clip: vec4<f32>,
-    @location(0) @interpolate(flat) feet: f32,
-};
-
-@vertex
-fn vs_skinned_sun(v: SkinIn) -> SunOut {
-    let s = skin(v);
-    var out: SunOut;
-    out.clip = sil_vp * vec4<f32>(s.world, 1.0);
-    out.feet = pose[3].y;
-    return out;
-}
-
-// The sun's depth for our character (or mount) while a lamp map takes it in (ActorGpu::lamp_lit): left out, so the
-// lamp's shadow is its main one, while one of those lamps is lit and its live range (at most REACH) reaches the
-// character well inside its fade (lampshadow::receive); otherwise drawn as vs_skinned_sun.
-@vertex
-fn vs_skinned_sun_lamped(v: SkinIn) -> SunOut {
-    let sk = skin(v);
-    var out: SunOut;
-    out.clip = sil_vp * vec4<f32>(sk.world, 1.0);
-    out.feet = pose[3].y;
-    if (lamp_takes()) {
-        out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
-    }
-    return out;
-}
-
-// Whether a shadowed lamp takes the posed character in (vs_skinned_sun_lamped): one of its lamps lit, its live range
+// Whether a shadowed lamp takes the posed character in (vs_skinned_char_lamped): one of its lamps lit, its live range
 // (at most REACH) reaching the character well inside its fade, and the character inside that lamp's map.
 fn lamp_takes() -> bool {
     let centre = pose[3].xyz - vec3<f32>(0.0, 0.9, 0.0);
@@ -867,7 +836,9 @@ fn lamp_takes() -> bool {
 
 // Dynamic shadows (render/worldshadow.rs): a character into the characters' map, as the silhouette through the map's
 // matrix at group 3, cut out by actor_colour's alpha test (hair cards, fringes and lace cast their cut shape).
-// The lamp-lit (ActorGpu::lamp_lit) through vs_skinned_char_lamped, left out as vs_skinned_sun_lamped leaves them.
+// The lamp-lit (ActorGpu::lamp_lit) through vs_skinned_char_lamped: left out, so the lamp's shadow is its main one,
+// while one of those lamps is lit and its live range (at most REACH) reaches the character well inside its fade
+// (lampshadow::receive).
 @vertex
 fn vs_skinned_char_lamped(v: SkinIn) -> VertexOut {
     var out = skin(v);
@@ -883,11 +854,6 @@ fn fs_char_cut(in: VertexOut) {
     if (textureSampleBias(tex, samp, in.uv, u.lod.x).a < 0.3) {
         discard;
     }
-}
-
-@fragment
-fn fs_sun_feet(i: SunOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(i.feet, 0.0, 0.0, 1.0);
 }
 
 // World sun shadows (render/worldshadow.rs): the scenery's depth through the cascade's matrix at group 3, its LOD

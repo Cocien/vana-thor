@@ -1877,7 +1877,7 @@ fn main() -> Result<()> {
                     dat::zone::SWAY_TAGS.iter().position(|t| *t == weather),
                 );
                 r.bump_mode = bump;
-                // FFXI_SMOOTH_LIGHTS: Settings' Light Shading Smooth (ours) in place of retail's per-vertex lights.
+                // FFXI_SMOOTH_LIGHTS: Enhanced Graphics' per-pixel lights (Lighting Enhanced, ours) in place of retail's per-vertex lights.
                 r.smooth_lights = std::env::var_os("FFXI_SMOOTH_LIGHTS").is_some();
                 r.material_maps = crate::material::available();
                 r.material_strength = crate::material::env_strength();

@@ -27,8 +27,7 @@ pub struct Settings {
     pub playonline_automation: bool,
     pub move_rate: u32,
     pub party_tp: bool,
-    pub lamp_lights: bool,
-    pub smooth_lights: bool,
+    pub lighting: u32,
     pub material_maps: u32,
     pub material_maps_last: u32,
     pub shadows: u32,
@@ -84,8 +83,7 @@ impl Settings {
             playonline_automation: c.playonline_automation,
             move_rate: c.move_rate,
             party_tp: c.party_tp,
-            lamp_lights: c.lamp_lights,
-            smooth_lights: c.smooth_lights,
+            lighting: c.lighting,
             material_maps: c.material_maps,
             material_maps_last: c.material_maps_last,
             shadows: c.shadows,
@@ -121,7 +119,6 @@ impl Settings {
     }
 
     pub fn store(&self, c: &mut Config) {
-        let lights_before = (c.lamp_lights, c.smooth_lights);
         c.monitor = self.monitor.clone();
         c.gpu = self.gpu.clone();
         c.tool = self.tool.clone();
@@ -138,8 +135,7 @@ impl Settings {
         c.playonline_automation = self.playonline_automation;
         c.move_rate = self.move_rate;
         c.party_tp = self.party_tp;
-        c.lamp_lights = self.lamp_lights;
-        c.smooth_lights = self.smooth_lights;
+        c.lighting = self.lighting;
         c.material_maps = self.material_maps;
         // The last strength on: the one on now, else the one kept.
         c.material_maps_last = if self.material_maps > 0 { self.material_maps } else { self.material_maps_last };
@@ -165,13 +161,6 @@ impl Settings {
         c.gamepad = self.gamepad;
         c.gamepad_deadzone = self.gamepad_dead as f32 / 100.0;
         c.mouse_camera_speed = self.mouse_camera_speed;
-        // Until Enhanced Graphics' Lighting row takes their place, a change to Lamp Lights or Light Shading carries over
-        // to the key that replaces them (as config migrate_enhanced moves them). Lighting follows the row just changed (Lamp Lights Real on by default says nothing, as in the move).
-        if c.smooth_lights != lights_before.1 {
-            c.lighting = u32::from(c.smooth_lights);
-        } else if c.lamp_lights != lights_before.0 {
-            c.lighting = u32::from(c.lamp_lights);
-        }
     }
 }
 
@@ -211,9 +200,9 @@ enum Val {
     PlayOnlineAutomation,
     MoveRate,
     PartyTp,
-    LampLights,
-    SmoothLights,
     MaterialMaps,
+    /// Enhanced Graphics' Lighting (config `lighting`).
+    Lighting,
     /// Enhanced Graphics' Shadows (config `shadows`).
     Shadows,
     Ssao,
@@ -601,20 +590,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
     ];
     const EFFECTS: &[SRow] = &[
         row(
-            "Lamp Lights",
-            "Baked keeps the lamplight painted onto the walls, as retail. Real makes the lamps give off light (not retail).",
-            LampLights,
-            &[(0, "Baked"), (1, "Real")],
-            Now,
-        ),
-        row(
-            "Light Shading",
-            "Retail lights the world from lamps at the corners of its triangles, cut off sharply at a light's reach. Smooth lights every pixel and fades the edge out (not retail).",
-            SmoothLights,
-            &[(0, "Retail"), (1, "Smooth")],
-            Now,
-        ),
-        row(
             "Environment Animation",
             "Makes grass, trees and other plants sway. Smooth sways them more smoothly than Normal.",
             Tool("0011"),
@@ -773,6 +748,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
     // Enhanced Graphics (ours, crate::enhanced): the looks retail never had, each Retail or Off unless chosen, on an
     // adapter that can run them (a page holds 7 rows).
     const ENHANCED_WORLD: &[SRow] = &[
+        row(
+            "Lighting",
+            "Retail keeps the lamplight painted onto the walls and lights the world from the corners of its triangles. Enhanced makes the lamps give off real light and lights every pixel, fading each light's edge out (not retail).",
+            Lighting,
+            &[(0, "Retail"), (1, "Enhanced")],
+            Now,
+        ),
         row(
             "Shadows",
             "Retail keeps the game's simple shadows. Low, Medium and High let the sun and moon cast real shadows from buildings, trees and characters onto the world and onto each other, and characters cast shadows from lamps. Higher is sharper and reaches farther, and costs more speed and video memory. The game's painted shade is kept (not retail).",
@@ -1330,8 +1312,7 @@ impl SettingsUi {
             Val::Gamepad => self.s.gamepad as u32,
             Val::PadDeadZone => self.s.gamepad_dead,
             Val::MouseCamSpeed => self.s.mouse_camera_speed,
-            Val::LampLights => self.s.lamp_lights as u32,
-            Val::SmoothLights => self.s.smooth_lights as u32,
+            Val::Lighting => self.s.lighting,
             Val::MaterialMaps if !crate::material::gpu_supported() => 0,
             Val::MaterialMaps => self.s.material_maps,
             Val::Shadows => self.s.shadows,
@@ -1420,8 +1401,7 @@ impl SettingsUi {
             Val::Gamepad => self.s.gamepad = x != 0,
             Val::PadDeadZone => self.s.gamepad_dead = x,
             Val::MouseCamSpeed => self.s.mouse_camera_speed = x,
-            Val::LampLights => self.s.lamp_lights = x != 0,
-            Val::SmoothLights => self.s.smooth_lights = x != 0,
+            Val::Lighting => self.s.lighting = x,
             Val::MaterialMaps if !crate::material::gpu_supported() => {}
             Val::MaterialMaps => self.s.material_maps = x,
             Val::Shadows => self.s.shadows = x,
@@ -3591,34 +3571,25 @@ mod tests {
         assert_eq!((ui.material_at(), ui.mods_rows(false).0.len()), (None, 0));
     }
 
-    /// Until the Lighting row takes their place, a change on Lamp Lights or Light Shading still reaches the key that
-    /// replaces them; an untouched row leaves it as it is. Shadows is its own row.
+    /// Lighting is Enhanced World's first row and stores the `lighting` key alone; Lamp Lights and Light Shading are
+    /// gone from the pages, an older config's keys kept as they were (config migrate_enhanced reads them).
     #[test]
-    fn older_rows_carry_over() {
-        let mut c = crate::config::Config::default();
-        let mut s = Settings::of(&c);
-        s.shadows = 2;
-        s.store(&mut c);
-        assert_eq!((c.shadows, c.lighting), (2, 0));
-        let mut s = Settings::of(&c);
-        s.smooth_lights = true;
-        s.store(&mut c);
-        assert_eq!((c.shadows, c.lighting), (2, 1));
-        // Smooth back off with Lamp Lights still on (their default): Retail, as the move gives.
-        let mut s = Settings::of(&c);
-        s.smooth_lights = false;
-        s.store(&mut c);
-        assert_eq!((c.shadows, c.lighting), (2, 0));
-        // Lamp Lights turned on: Enhanced.
-        c.lamp_lights = false;
-        let mut s = Settings::of(&c);
-        s.lamp_lights = true;
-        s.store(&mut c);
-        assert_eq!(c.lighting, 1);
-        // Lamp Lights' default on is not a change: Lighting stays where the player left it.
-        c.lighting = 0;
-        Settings::of(&c).store(&mut c);
-        assert_eq!((c.shadows, c.lighting), (2, 0));
+    fn lighting_row() {
+        let c: Config = serde_json::from_str(r#"{"lamp_lights": true, "smooth_lights": false}"#).unwrap();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        assert!(ui.find("Lamp Lights").is_none() && ui.find("Light Shading").is_none());
+        ui.goto(ENHANCED[0], 1);
+        let row = ui.rows()[0].clone();
+        assert_eq!(row.label, "Lighting");
+        assert_eq!(ui.stops(&row), (2, 0));
+        // Enhanced picked on the row, as a player does.
+        ui.key(egui::Key::ArrowRight);
+        ui.key(egui::Key::Enter);
+        assert!(ui.dirty && ui.s.lighting == 1);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        let old = |k: &str| back.unknown.get(k).and_then(|v| v.as_bool());
+        assert_eq!((back.lighting, old("lamp_lights"), old("smooth_lights")), (1, Some(true), Some(false)));
     }
 
     /// Where the adapter can't run Enhanced Graphics its two pages and Neural Rendering are left out (the saved values
@@ -3630,14 +3601,16 @@ mod tests {
         let mut on = SettingsUi::open(&c, [1280, 800]);
         assert!(names(&on).contains(&"Enhanced World".to_string()) && on.find("Shadows").is_some());
         on.goto(ENHANCED[0], 1);
-        assert_eq!(on.rows()[0].label, "Shadows");
-        assert_eq!(on.stops(&on.rows()[0]), (4, 3));
+        assert_eq!(on.rows()[1].label, "Shadows");
+        assert_eq!(on.stops(&on.rows()[1]), (4, 3));
         assert!(!on.item("GPU").unwrap().1.contains(NO_ENHANCED));
         let mut off = SettingsUi::open(&c, [1280, 800]);
         off.enhanced = false;
         assert_eq!(names(&off).len(), TABS.len() - ENHANCED.len());
         assert!(!names(&off).iter().any(|t| t.starts_with("Enhanced")));
-        for label in ["Shadows", "Bloom", "Draw Distance", "Material Maps", "Anti-aliasing", "Neural Rendering"] {
+        for label in
+            ["Lighting", "Shadows", "Bloom", "Draw Distance", "Material Maps", "Anti-aliasing", "Neural Rendering"]
+        {
             assert!(off.item(label).is_none(), "{label}");
         }
         // Upscaling keeps its other rows; the Mods pages are where they were.

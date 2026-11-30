@@ -570,7 +570,7 @@ pub struct EffectsGpu {
     /// without one.
     depth: Option<(wgpu::TextureView, Mat4)>,
     no_depth: wgpu::TextureView,
-    /// Ours (the Lamp Lights setting, client/lamps.rs): each lamp's slot of the light table copied from its template
+    /// Ours (Enhanced Graphics' Lighting, client/lamps.rs): each lamp's slot of the light table copied from its template
     /// light after the update, at the lamp's position. The lamps (count, then position + slot | template << 16),
     /// the pass's layout and its bind group (gone when the table changes).
     lamp_pipe: wgpu::ComputePipeline,
@@ -649,11 +649,11 @@ pub struct EffectsGpu {
     /// The same with gamma output off, for the ground projections' images; their bind group.
     draw_u_rt: wgpu::Buffer,
     draw_group_rt: Option<wgpu::BindGroup>,
-    /// Ours (Settings' Lamp Lights): the scene depth copied before the elements draw, which glows (flag 27) fade
+    /// Ours (Enhanced Graphics' Lighting): the scene depth copied before the elements draw, which glows (flag 27) fade
     /// against; a 1 x 1 stand-in until there is one.
     depth_copy: Option<(wgpu::Texture, wgpu::TextureView)>,
     depth_dummy: wgpu::TextureView,
-    /// Soften glows against the scenery (the Lamp Lights setting).
+    /// Soften glows against the scenery (ours).
     pub soft: bool,
     gp_rt_pipes: HashMap<(usize, bool), wgpu::RenderPipeline>,
     gp_decal_pipes: HashMap<(usize, bool), wgpu::RenderPipeline>,

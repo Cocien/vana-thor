@@ -147,18 +147,7 @@ const PAGES: [(&str, &str, &[Item]); 15] = [
             Ours("Graphics Stabilization"),
         ],
     ),
-    (
-        "Graphics",
-        "Lighting",
-        &[
-            Head("Lights"),
-            Ours("Lamp Lights"),
-            Ours("Light Shading"),
-            Ours("Bump Mapping"),
-            Head("Shadows"),
-            Retail("conf3win", 6),
-        ],
-    ),
+    ("Graphics", "Lighting", &[Head("Lights"), Ours("Bump Mapping"), Head("Shadows"), Retail("conf3win", 6)]),
     (
         "Graphics",
         "Characters & World",
@@ -247,6 +236,8 @@ const PAGES: [(&str, &str, &[Item]); 15] = [
         ENHANCED,
         "Lighting & Shadows",
         &[
+            Head("Lights"),
+            Ours("Lighting"),
             Head("Shadows"),
             Ours("Shadows"),
             Ours("Ambient Occlusion"),
@@ -3199,7 +3190,10 @@ mod tests {
             assert!(items.contains(&it), "{it:?}");
         }
         assert!(!items.contains(&Ours("Lamp Lights")));
-        // A word of the help: Lamp Lights says "lamplight", Gamma Base "brightness".
+        // A word of the help: Lighting says "lamplight", Gamma Base "brightness".
+        c.m_find = Some("lamplight".into());
+        refresh_hits(None, &mut c, &v, Some(&s));
+        assert!(view_items(&c).contains(&Ours("Lighting")));
         c.m_find = Some("brightness".into());
         refresh_hits(None, &mut c, &v, Some(&s));
         assert!(view_items(&c).contains(&Ours("Gamma Base")));
@@ -3222,9 +3216,8 @@ mod tests {
         c.m_retail = true;
         let lines = view(&c, Some(&s));
         assert!(lines.iter().any(|l| l.item == Retail("conf3win", 6)));
-        // Of ours, only the rows that hold a retail setting stay (Lamp Lights does not).
+        // Of ours, only the rows that hold a retail setting stay.
         assert!(lines.iter().all(|l| !matches!(l.item, Ours(_)) || l.retail));
-        assert!(!lines.iter().any(|l| l.item == Ours("Lamp Lights")));
         c.m_entry = PAGES.iter().position(|p| p.1 == "Mouse & Cursor").unwrap();
         let lines = view(&c, Some(&s));
         assert!(
