@@ -22057,8 +22057,14 @@ fn shadow_setup(
     // Grass (ours, render/grass.rs), swaying unless Environment Animation (config 0011) is off.
     if let Some((index, scene)) = w.index.clone().zip(w.area.shown.or(w.scene)) {
         let sway = if cx.cfg.tool("0011") == 0 { 0.0 } else { 1.0 };
+        let shape = crate::render::grass::Shape::of(
+            eg.grass_height,
+            eg.grass_width,
+            sway,
+            crate::render::rain::grass_light(eg.wet_ground, w.wetness.wet),
+        );
         let load = move || crate::grass::Field::read(&index, scene as u32);
-        r.prepare_grass(&gfx.gpu, eg.grass, scene, camera.eye, sway, false, load);
+        r.prepare_grass(&gfx.gpu, eg.grass, scene, camera.eye, shape, false, load);
     }
     // Indirect Light (ours, render/probes.rs): probes around our character, baked from the ground's collision.
     let ground = w.ground.as_ref();

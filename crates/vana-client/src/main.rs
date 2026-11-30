@@ -1903,10 +1903,13 @@ fn main() -> Result<()> {
                 r.smooth_lights = std::env::var_os("FFXI_SMOOTH_LIGHTS").is_some();
                 // FFXI_EG_GRASS=1..3: Enhanced Graphics' Grass, all in reach built first.
                 let caps = enhanced::Caps::detect(&gpu.adapter.get_info());
-                let grass = enhanced::Enhanced::from_env().map_or(0, |e| e.gated(caps).grass);
+                let eg = enhanced::Enhanced::from_env().map(|e| e.gated(caps)).unwrap_or(enhanced::Enhanced::RETAIL);
+                // FFXI_WET_GROUND's frames are soaked.
+                let wet = render::rain::grass_light(render::scenefx::Want::from_env().wet, 1.0);
+                let (grass, shape) = (eg.grass, render::grass::Shape::of(eg.grass_height, eg.grass_width, 1.0, wet));
                 if grass != 0 {
                     let field = grass::Field::build(&scene, grass::colours_of(zone));
-                    r.prepare_grass(gpu, grass, zone as u16, camera.eye, 1.0, true, move || Ok(field));
+                    r.prepare_grass(gpu, grass, zone as u16, camera.eye, shape, true, move || Ok(field));
                     println!("grass: squares, tufts held, tufts drawn {:?}", r.grass_stats(&camera, 16.0 / 9.0));
                 }
                 r.material_maps = crate::material::available();

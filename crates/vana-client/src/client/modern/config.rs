@@ -263,6 +263,8 @@ const PAGES: [(&str, &str, &[Item]); 15] = [
             Ours("Neural Rendering"),
             Head("World"),
             Ours("Grass"),
+            Ours("Grass Height"),
+            Ours("Grass Width"),
             Ours("Draw Distance"),
         ],
     ),

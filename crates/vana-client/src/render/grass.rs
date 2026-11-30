@@ -14,6 +14,27 @@ use glam::{Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::sync::mpsc;
 
+/// How a frame's grass looks past its level: the blades' height and width against as made, the sway (0 still, 1) and
+/// the light it keeps (1; less on wet ground, rain::grass_light).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    pub height: f32,
+    pub width: f32,
+    pub sway: f32,
+    pub light: f32,
+}
+
+impl Shape {
+    /// From the config's percents.
+    pub fn of(height: u32, width: u32, sway: f32, light: f32) -> Self {
+        let part = |v: u32| (v as f32 / 100.0).clamp(MIN_SIZE, MAX_SIZE);
+        Self { height: part(height), width: part(width), sway, light }
+    }
+}
+
+const MIN_SIZE: f32 = 0.25;
+pub const MAX_SIZE: f32 = 3.0;
+
 /// A level's look: the share of the places grown near by, and how far it reaches.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Level {
@@ -47,7 +68,9 @@ pub struct Instance {
     /// The ground's normal x, z and (both unorm, 0.5 = 0), the size, the rank.
     shape: [u8; 4],
     ground: [u8; 4],
+    /// RGB, and the area slot.
     light: [u8; 4],
+    lights: [u8; 4],
 }
 
 impl Instance {
@@ -60,7 +83,8 @@ impl Instance {
             pos: t.pos.into(),
             shape: [s(t.normal.x), s(t.normal.z), u(t.size), u(t.rank)],
             ground: [r, g, b, 255],
-            light: [lr, lg, lb, 255],
+            light: [lr, lg, lb, t.area],
+            lights: t.lights,
         }
     }
 }
@@ -81,6 +105,8 @@ fn prefix(ranks: &[u8], k: f32) -> u32 {
 struct Uniform {
     /// Density, range, height, sway (0 still).
     info: [f32; 4],
+    /// The blades' width (1 as made), the light they keep, the rest unused.
+    more: [f32; 4],
 }
 
 type Key = (i32, i32);
@@ -103,10 +129,11 @@ struct Worker {
 pub struct Grass {
     scene: u16,
     level: Level,
+    sway: f32,
     worker: Worker,
     asked: HashMap<Key, ()>,
     squares: HashMap<Key, Square>,
-    pipeline: wgpu::RenderPipeline,
+    pipes: Pipes,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
     indices: wgpu::Buffer,
@@ -128,55 +155,82 @@ fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// The grass's group 2 layout and its pipeline over the scene's globals and texture groups (zone.wgsl fs_grass).
-pub fn pipeline(
+/// The grass's group 2 layout, its pipeline over the scene's globals and texture groups (zone.wgsl fs_grass), and the
+/// upscaler's motion of its sway (vs_grass_motion).
+#[derive(Clone)]
+pub struct Pipes {
+    layout: wgpu::BindGroupLayout,
+    draw: wgpu::RenderPipeline,
+    motion: wgpu::RenderPipeline,
+}
+
+const ATTRIBUTES: [wgpu::VertexAttribute; 5] =
+    wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Unorm8x4, 4 => Uint8x4];
+
+/// `motion`: the group 3 layout of the upscaler's motion pass.
+pub fn pipes(
     device: &wgpu::Device,
     globals: &wgpu::BindGroupLayout,
     texture: &wgpu::BindGroupLayout,
+    motion: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
-) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+) -> Pipes {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("grass"),
         source: wgpu::ShaderSource::Wgsl(include_str!("zone.wgsl").into()),
     });
     let own = layout(device);
-    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("grass"),
-        bind_group_layouts: &[Some(globals), Some(texture), Some(&own)],
-        immediate_size: 0,
-    });
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("grass"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_grass"),
-            compilation_options: Default::default(),
-            buffers: &[Some(wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Instance>() as u64,
-                step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Unorm8x4],
-            })],
-        },
-        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: super::DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Less),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_grass"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
-    (own, pipeline)
+    let make = |name: &str, layouts: &[Option<&wgpu::BindGroupLayout>], entry: [&str; 2], format, motion: bool| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some(name),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(name),
+                bind_group_layouts: layouts,
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some(entry[0]),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Instance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &ATTRIBUTES,
+                })],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: super::DEPTH_FORMAT,
+                depth_write_enabled: Some(!motion),
+                depth_compare: Some(if motion {
+                    wgpu::CompareFunction::LessEqual
+                } else {
+                    wgpu::CompareFunction::Less
+                }),
+                stencil: Default::default(),
+                // As the moving scenery's: over its own depth.
+                bias: if motion {
+                    wgpu::DepthBiasState { constant: -16, slope_scale: -0.5, clamp: 0.0 }
+                } else {
+                    Default::default()
+                },
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some(entry[1]),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let draw = make("grass", &[Some(globals), Some(texture), Some(&own)], ["vs_grass", "fs_grass"], format, false);
+    let layouts = [Some(globals), None, Some(&own), Some(motion)];
+    let motion =
+        make("grass motion", &layouts, ["vs_grass_motion", "fs_motion"], super::upscale::OBJECT_MOTION_FORMAT, true);
+    Pipes { layout: own, draw, motion }
 }
 
 /// The pass the grass draws in, over the opaque scenery. It borrows the views only.
@@ -227,7 +281,7 @@ impl Grass {
     /// For scene `scene`; `load` builds its field on the worker.
     pub fn new(
         gpu: &Gpu,
-        (layout, pipeline): (wgpu::BindGroupLayout, wgpu::RenderPipeline),
+        pipes: Pipes,
         scene: u16,
         level: Level,
         load: impl FnOnce() -> anyhow::Result<Field> + Send + 'static,
@@ -243,7 +297,7 @@ impl Grass {
         });
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("grass"),
-            layout: &layout,
+            layout: &pipes.layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
         let list = indices();
@@ -257,7 +311,18 @@ impl Grass {
         bytes.resize(bytes.len().next_multiple_of(4), 0);
         gpu.queue.write_buffer(&indices, 0, &bytes);
         let worker = Worker { ask, made };
-        Self { scene, level, worker, asked: HashMap::new(), squares: HashMap::new(), pipeline, uniform, group, indices }
+        Self {
+            scene,
+            level,
+            sway: 0.0,
+            worker,
+            asked: HashMap::new(),
+            squares: HashMap::new(),
+            pipes,
+            uniform,
+            group,
+            indices,
+        }
     }
 
     /// Made for this scene and level (a level change keeps the squares: they hold every rank).
@@ -283,8 +348,9 @@ impl Grass {
     }
 
     /// A frame: squares made come up (`UPLOADS` of them), missing ones are asked for, far ones let go. `wait`: until
-    /// all in reach are there (the shot tools). `sway` 0 (still) to 1.
-    pub fn update(&mut self, gpu: &Gpu, eye: Vec3, sway: f32, wait: bool) {
+    /// all in reach are there (the shot tools).
+    pub fn update(&mut self, gpu: &Gpu, eye: Vec3, shape: Shape, wait: bool) {
+        self.sway = shape.sway;
         let want = self.reach(eye);
         self.squares.retain(|k, _| distance(*k, eye) < self.level.range + KEEP);
         let (mut asking, mut taken) = (want.iter().map(|w| w.1), 0);
@@ -310,8 +376,9 @@ impl Grass {
                 break;
             }
         }
-        let info = [self.level.density, self.level.range, HEIGHT, sway];
-        gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&Uniform { info }));
+        let info = [self.level.density, self.level.range, HEIGHT * shape.height, shape.sway];
+        let more = [shape.width, shape.light, 0.0, 0.0];
+        gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&Uniform { info, more }));
     }
 
     /// The squares in view, with how many of their tufts draw.
@@ -330,7 +397,19 @@ impl Grass {
 
     /// Draws into a pass with the globals in group 0 and a plain white texture in group 1.
     pub fn draw(&self, pass: &mut wgpu::RenderPass, view_proj: Mat4, eye: Vec3) {
-        pass.set_pipeline(&self.pipeline);
+        self.draw_with(pass, &self.pipes.draw, view_proj, eye);
+    }
+
+    /// The upscaler's motion of the swaying blades, into a pass with the globals in group 0 and the motion pass's
+    /// group 3 set; none while they stand still.
+    pub fn draw_motion(&self, pass: &mut wgpu::RenderPass, view_proj: Mat4, eye: Vec3) {
+        if self.sway > 0.0 {
+            self.draw_with(pass, &self.pipes.motion, view_proj, eye);
+        }
+    }
+
+    fn draw_with(&self, pass: &mut wgpu::RenderPass, pipeline: &wgpu::RenderPipeline, view_proj: Mat4, eye: Vec3) {
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(2, &self.group, &[]);
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
         for (s, n) in self.shown(view_proj, eye) {
@@ -360,7 +439,7 @@ impl Square {
             buf
         });
         // A blade reaches its height up (y points down) and leans about as far aside.
-        let margin = Vec3::splat(2.0 * HEIGHT);
+        let margin = Vec3::splat(2.0 * HEIGHT * MAX_SIZE);
         let points = || tufts.iter().map(|t| Vec3::from(t.pos));
         let lo = points().fold(Vec3::splat(f32::MAX), Vec3::min) - margin;
         let hi = points().fold(Vec3::splat(f32::MIN), Vec3::max) + margin;
@@ -398,6 +477,13 @@ mod tests {
         assert_eq!(level(0), None);
         let all: Vec<_> = (1..=3).filter_map(level).collect();
         assert!(all.windows(2).all(|w| w[0].density < w[1].density && w[0].range < w[1].range));
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(Shape::of(100, 100, 1.0, 0.5), Shape { height: 1.0, width: 1.0, sway: 1.0, light: 0.5 });
+        // A config out of range is held to what the squares' boxes allow for.
+        assert_eq!(Shape::of(9999, 0, 0.0, 1.0), Shape { height: MAX_SIZE, width: MIN_SIZE, sway: 0.0, light: 1.0 });
     }
 
     #[test]
@@ -441,10 +527,19 @@ mod tests {
 
     #[test]
     fn instance_packs() {
-        let t = Tuft { pos: Vec3::ONE, normal: Vec3::NEG_Y, rank: 1.0, size: 0.5, ground: [1, 2, 3], light: [4, 5, 6] };
+        let t = Tuft {
+            pos: Vec3::ONE,
+            normal: Vec3::NEG_Y,
+            rank: 1.0,
+            size: 0.5,
+            ground: [1, 2, 3],
+            light: [4, 5, 6],
+            lights: [7, 0, 0, 1],
+            area: 9,
+        };
         let i = Instance::of(&t);
-        assert_eq!((i.shape, i.ground, i.light), ([128, 128, 127, 255], [1, 2, 3, 255], [4, 5, 6, 255]));
-        assert_eq!(std::mem::size_of::<Instance>(), 24);
+        assert_eq!((i.shape, i.ground, i.light), ([128, 128, 127, 255], [1, 2, 3, 255], [4, 5, 6, 9]));
+        assert_eq!((i.lights, std::mem::size_of::<Instance>()), ([7, 0, 0, 1], 28));
         assert_eq!(indices().len() as u16, BLADES * BLADE.len() as u16);
     }
 }

@@ -258,6 +258,16 @@ pub fn uniform(frame: &Frame, strength: u32, state: &Wetness) -> Option<[f32; 36
     Some(u)
 }
 
+/// How much of its light grass (render/grass.rs) keeps at `strength` on ground this wet: the pass darkens its upright
+/// blades by less than half of what it takes off the level ground, the rest is taken here.
+pub fn grass_light(strength: u32, wet: f32) -> f32 {
+    if strength == 0 {
+        return 1.0;
+    }
+    let keep = 1.0 + (params(strength)[0] - 1.0) * wet.clamp(0.0, 1.0);
+    keep.powf(0.6)
+}
+
 impl Rain {
     /// `scene`: the scene target's format.
     pub fn new(gpu: &Gpu, scene: wgpu::TextureFormat) -> Self {
@@ -460,6 +470,13 @@ mod tests {
         rain.draw(gpu, &mut enc, &view, &depth, &f, &Wetness { wet, ..Wetness::soaked(1.0) });
         gpu.queue.submit([enc.finish()]);
         read(gpu, &tex)
+    }
+
+    #[test]
+    fn grass_darkens_with_the_ground() {
+        assert_eq!((grass_light(0, 1.0), grass_light(2, 0.0)), (1.0, 1.0));
+        assert!(grass_light(2, 1.0) < grass_light(1, 1.0) && grass_light(1, 1.0) < grass_light(1, 0.5));
+        assert!(grass_light(2, 1.0) > params(2)[0]);
     }
 
     #[test]
