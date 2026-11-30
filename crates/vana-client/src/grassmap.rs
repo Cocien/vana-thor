@@ -27,11 +27,13 @@ pub fn run(zones: &[u32], density: f32, dry: bool, out_dir: &Path) -> Result<()>
     let index = crate::dat::DatIndex::open(&cfg.ffxi_dir())?;
     let keys = zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir()))?)?;
     std::fs::create_dir_all(out_dir)?;
+    let mut failed = Vec::new();
     for &id in zones {
         let scene = match index.read(zone::file_id(id)).and_then(|f| zone::load_scene(&keys, &f)) {
             Ok(s) => s,
             Err(e) => {
                 println!("zone {id}: {e:#}");
+                failed.push(id);
                 continue;
             }
         };
@@ -62,11 +64,16 @@ pub fn run(zones: &[u32], density: f32, dry: bool, out_dir: &Path) -> Result<()>
         let points = || squares.iter().flatten().map(|t| t.pos);
         let floors = scene.collision.as_ref();
         let corners = || floors.iter().flat_map(|c| c.tris.iter().flatten().copied());
-        let Some(lo) = corners().chain(points()).reduce(|a, b| a.min(b)) else { continue };
+        let Some(lo) = corners().chain(points()).reduce(|a, b| a.min(b)) else {
+            println!("zone {id}: nothing to draw");
+            failed.push(id);
+            continue;
+        };
         let hi = corners().chain(points()).reduce(|a, b| a.max(b)).unwrap_or(lo);
         let (w, h) = (((hi.x - lo.x) / STEP) as usize + 1, ((hi.z - lo.z) / STEP) as usize + 1);
         if w * h > 64 << 20 {
             println!("zone {id}: {w} x {h} is too large to draw");
+            failed.push(id);
             continue;
         }
         // North up (z grows north).
@@ -75,6 +82,8 @@ pub fn run(zones: &[u32], density: f32, dry: bool, out_dir: &Path) -> Result<()>
             pz.min(h - 1) * w + px.min(w - 1)
         };
         let mut px = vec![[12u8; 3]; w * h];
+        // The highest floor's tint (y points down).
+        let mut top = vec![f32::MAX; w * h];
         for (i, t) in floors.iter().flat_map(|c| c.tris.iter().enumerate()) {
             let Some(c) = floors.filter(|c| c.normals[i].y < -0.2) else { continue };
             let tint = TINTS[c.kinds[i].min(9) as usize];
@@ -83,8 +92,10 @@ pub fn run(zones: &[u32], density: f32, dry: bool, out_dir: &Path) -> Result<()>
             for k in 0..=steps(a.z, b.z) {
                 for j in 0..=steps(a.x, b.x) {
                     let (x, z) = (a.x + j as f32 * STEP, a.z + k as f32 * STEP);
-                    if crate::grass::inside(t, x, z).is_some() {
-                        px[at(x, z)] = tint;
+                    let Some(k) = crate::grass::inside(t, x, z) else { continue };
+                    let (y, p) = (t[0].y * k[0] + t[1].y * k[1] + t[2].y * k[2], at(x, z));
+                    if y < top[p] {
+                        (top[p], px[p]) = (y, tint);
                     }
                 }
             }
@@ -100,5 +111,6 @@ pub fn run(zones: &[u32], density: f32, dry: bool, out_dir: &Path) -> Result<()>
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header()?.write_image_data(px.as_flattened())?;
     }
+    anyhow::ensure!(failed.is_empty(), "no map written for zones {failed:?}");
     Ok(())
 }

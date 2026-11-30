@@ -32,6 +32,8 @@ const MIN_SPREAD: u32 = 3;
 const MIN_UP: f32 = 0.766;
 /// Two candidates of a cell this close in height are one (layers of ground laid over each other).
 const SAME: f32 = 0.5;
+/// A blended layer this little under the solid ground still shows on it (laid on it, from other triangles).
+const LAID: f32 = 0.05;
 /// A collision floor this near the drawn ground, above or below, is its floor.
 const FLOOR_NEAR: f32 = 1.5;
 /// A collision floor this far over the ground covers it (a building's floor, a bridge).
@@ -183,20 +185,24 @@ struct Layer {
     alpha: Option<f32>,
 }
 
-/// What layers at one place come out as: the highest solid one (or, with none, the blended ones where they show enough)
-/// with the blended ones over it, and the one a tuft stands on. Highest first.
+/// What layers at one place (highest first) come out as, and the one a tuft stands on: the highest solid one with the
+/// blended ones on or over it drawn over it in turn; with no solid one, the blended ones where they show enough together.
 fn compose(run: &[Layer]) -> Option<(&Layer, [u8; 3])> {
     let base = run.iter().find(|l| l.alpha.is_none());
-    let mut colour = base.map(|l| l.colour);
-    let mut shown = if base.is_some() { 1.0 } else { 0.0 };
+    // Premultiplied, over nothing.
+    let (mut colour, mut shown) = base.map_or(([0.0; 3], 0.0), |l| (l.colour, 1.0));
     for l in run.iter().rev() {
         let Some(a) = l.alpha else { continue };
-        let under = colour.unwrap_or(l.colour);
-        colour = Some(std::array::from_fn(|k| under[k] + (l.colour[k] - under[k]) * a));
-        shown = f32::max(shown, a);
+        // y points down: one under the solid ground is hidden by it.
+        if base.is_some_and(|b| l.pos.y - b.pos.y > LAID) {
+            continue;
+        }
+        colour = std::array::from_fn(|k| l.colour[k] * a + colour[k] * (1.0 - a));
+        shown = a + shown * (1.0 - a);
     }
-    let top = base.or_else(|| run.iter().max_by(|a, b| a.alpha.unwrap_or(0.0).total_cmp(&b.alpha.unwrap_or(0.0))))?;
-    (shown >= MIN_ALPHA).then(|| (top, colour.unwrap_or_default().map(|v| v as u8)))
+    let alpha = |l: &Layer| l.alpha.unwrap_or(1.0);
+    let top = base.or_else(|| run.iter().max_by(|a, b| alpha(a).total_cmp(&alpha(b))))?;
+    (shown >= MIN_ALPHA).then(|| (top, colour.map(|v| (v / shown + 0.5) as u8)))
 }
 
 /// A candidate: its cell and the tuft it would be.
@@ -638,6 +644,32 @@ mod tests {
         };
         assert!(alone(0x60) > 1500);
         assert_eq!(alone(0x20), 0);
+        // A layer under the solid ground is hidden by it, whichever is the grass; one just under it is laid on it.
+        let pair = |base: &str, over: &str, y: f32| {
+            let m = vec![quad("a", base, 0, 0x80, |_, _| 0.0), quad("b", over, 0x8000, 0x80, move |_, _| y)];
+            let t = vec![texture("dirt", |_, _| [DIRT[0], DIRT[1], DIRT[2], 255]), tex().remove(1)];
+            Field::build(&scene(m, t, &[(0.0, 2, 0)]), Colours::Green).square(0, 0).len()
+        };
+        assert_eq!(pair("dirt", "grass", 0.4), 0);
+        assert!(pair("grass", "dirt", 0.4) > 1500);
+        assert!(pair("dirt", "grass", 0.02) > 1500);
+        assert_eq!(pair("grass", "dirt", 0.0), 0);
+    }
+
+    /// With no solid ground: an invisible layer gives no colour, and layers show together.
+    #[test]
+    fn blended_alone() {
+        let l = |colour: [f32; 3], alpha: f32, y: f32| Layer {
+            pos: Vec3::new(0.0, y, 0.0),
+            normal: Vec3::NEG_Y,
+            light: [0x80; 3],
+            colour,
+            alpha: Some(alpha),
+        };
+        let (green, red) = ([70.0, 110.0, 50.0], [200.0, 0.0, 0.0]);
+        assert_eq!(compose(&[l(green, 0.6, 0.0), l(red, 0.0, 0.1)]).unwrap().1, GREEN);
+        assert_eq!(compose(&[l(green, 0.4, 0.0), l(green, 0.4, 0.1)]).unwrap().1, GREEN);
+        assert!(compose(&[l(green, 0.4, 0.0)]).is_none());
     }
 
     /// Too steep grows nothing; a ceiling's underside neither.
