@@ -4,6 +4,10 @@
 //! when the game runs on a GPU that can. The renderer reads `Enhanced::effective`, never the config's fields.
 
 use crate::config::Config;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The running device's `Caps` (Caps::set_running, when the device is made); none before it.
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// What the adapter can run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +31,21 @@ impl Caps {
     pub fn detect(info: &wgpu::AdapterInfo) -> Self {
         let gated = std::env::var_os("FFXI_EG_GATED").is_some();
         Self { enhanced: Self::of(info).enhanced && !gated }
+    }
+
+    /// The device the game draws with is made: what it can run, for the menu and every frame.
+    pub fn set_running(info: &wgpu::AdapterInfo) {
+        let caps = Self::detect(info);
+        RUNNING.store(caps.enhanced, Ordering::Relaxed);
+        log::info!(
+            "Enhanced Graphics: {}",
+            if caps.enhanced { "available" } else { "not on this adapter (retail look)" }
+        );
+    }
+
+    /// The running device's (gated before it is made).
+    pub fn running() -> Self {
+        Self { enhanced: RUNNING.load(Ordering::Relaxed) }
     }
 }
 
@@ -74,7 +93,6 @@ impl Enhanced {
     };
 
     /// The values as saved, whatever the adapter.
-    #[allow(dead_code)] // The client's frame reads `effective` once the menu is in.
     pub fn saved(c: &Config) -> Self {
         Self {
             lighting: c.lighting,
@@ -96,9 +114,13 @@ impl Enhanced {
     }
 
     /// What the renderer draws with: the saved values, or retail's on an adapter without Enhanced Graphics.
-    #[allow(dead_code)] // The client's frame reads it once the menu is in.
     pub fn effective(c: &Config, caps: Caps) -> Self {
         if caps.enhanced { Self::saved(c) } else { Self::RETAIL }
+    }
+
+    /// `effective` on the running device: what the client's frame reads.
+    pub fn of(c: &Config) -> Self {
+        Self::effective(c, Caps::running())
     }
 
     /// Retail's values with any FFXI_EG_<KEY> set (KEY as the field, upper case: FFXI_EG_SHADOWS=2,

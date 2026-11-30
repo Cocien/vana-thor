@@ -734,7 +734,9 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         super::modmgr::sample(&mut p);
     }
     if opts.settings {
-        let s = super::super::settings::SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        let mut s = super::super::settings::SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        // Enhanced Graphics' group shows unless FFXI_EG_GATED (the shot's adapter is not the player's).
+        s.enhanced = std::env::var_os("FFXI_EG_GATED").is_none();
         super::config::sample(&mut p, &s);
     }
     if opts.menus {

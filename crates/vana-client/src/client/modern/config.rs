@@ -42,19 +42,24 @@ const SUB_COLOURS: usize = 2;
 pub(super) const DATS_HELP: &str = "DAT packs: textures and other game files laid over the game's. Installed: turn each on or off, order them (the higher wins), uninstall. Available: the packs found in the Downloads folder and in the catalogue.";
 
 /// A topic page's line: a small heading, retail's setting (its Config page and first control), ours (its row's
-/// label in client/settings.rs), or a button opening a page of SUBS.
+/// label in client/settings.rs), a button opening a page of SUBS, or a line of text shown only where the adapter can't
+/// run Enhanced Graphics.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Item {
     Head(&'static str),
     Retail(&'static str, u16),
     Ours(&'static str),
     Open(usize),
+    NoEnhanced,
 }
-use Item::{Head, Open, Ours, Retail};
+use Item::{Head, NoEnhanced, Open, Ours, Retail};
+
+/// Enhanced Graphics' group: the last pages of PAGES, left out where the adapter can't run it (crate::enhanced).
+const ENHANCED: &str = "Enhanced Graphics";
 
 /// The topic pages: (group, name, lines). Every retail setting of the old list and every row of ours has one place
 /// (the test `every_setting_has_a_page`).
-const PAGES: [(&str, &str, &[Item]); 14] = [
+const PAGES: [(&str, &str, &[Item]); 15] = [
     (
         "Game",
         "Gameplay",
@@ -106,6 +111,7 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
         "Graphics",
         "Display",
         &[
+            NoEnhanced,
             Head("Window"),
             Ours("Window Mode"),
             Ours("Resolution"),
@@ -133,31 +139,24 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Ours("Textures"),
             Ours("2-D Mapping"),
             Ours("Fonts"),
-            Ours("Material Maps"),
             Ours("MIP Mapping"),
             Ours("Anisotropic Filtering"),
-            Head("Edges & Stability"),
-            Ours("Anti-aliasing"),
+            Head("Scaling & Stability"),
             Ours("Upscaling"),
             Ours("Upscaling Sharpness"),
-            Ours("Neural Rendering"),
             Ours("Graphics Stabilization"),
         ],
     ),
     (
         "Graphics",
-        "Lighting & Shadows",
+        "Lighting",
         &[
             Head("Lights"),
             Ours("Lamp Lights"),
             Ours("Light Shading"),
             Ours("Bump Mapping"),
             Head("Shadows"),
-            Ours("Character Shadows"),
             Retail("conf3win", 6),
-            Ours("Shadow Quality"),
-            Ours("Ambient Occlusion"),
-            Ours("Reflections"),
         ],
     ),
     (
@@ -170,26 +169,10 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Retail("conf6win", 4),
             Retail("conf6win", 2),
             Head("World"),
-            Ours("Draw Distance"),
             Retail("conf6win", 1),
             Retail("conf3win", 9),
             Retail("conf12wi", 13),
-        ],
-    ),
-    (
-        "Graphics",
-        "Effects & Colour",
-        &[
-            Head("World"),
             Ours("Environment Animation"),
-            Ours("Colour Grading"),
-            Head("Scene"),
-            Ours("Bloom"),
-            Ours("Fog"),
-            Ours("Light Shafts"),
-            Ours("World Shadows"),
-            Ours("Depth of Field"),
-            Ours("Wet Ground"),
             Head("Effects"),
             Retail("conf12wi", 1),
             Open(SUB_EFFECTS),
@@ -260,7 +243,44 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
         ],
     ),
     ("System", "Mods", &[]),
+    (
+        ENHANCED,
+        "Lighting & Shadows",
+        &[
+            Head("Shadows"),
+            Ours("Shadows"),
+            Ours("Ambient Occlusion"),
+            Head("Surfaces"),
+            Ours("Reflections"),
+            Ours("Material Maps"),
+        ],
+    ),
+    (
+        ENHANCED,
+        "Effects",
+        &[
+            Head("Scene"),
+            Ours("Bloom"),
+            Ours("Fog"),
+            Ours("Light Shafts"),
+            Ours("Depth of Field"),
+            Ours("Wet Ground"),
+            Head("Picture"),
+            Ours("Colour Grading"),
+            Ours("Anti-aliasing"),
+            Ours("Neural Rendering"),
+            Head("World"),
+            Ours("Draw Distance"),
+        ],
+    ),
 ];
+
+/// How many of PAGES the list shows: Enhanced Graphics' only on an adapter that runs it (the open Settings' word, else
+/// the running device's).
+fn pages_shown(s: Option<&SettingsUi>) -> usize {
+    let enhanced = s.map_or_else(|| crate::enhanced::Caps::running().enhanced, |s| s.enhanced);
+    if enhanced { PAGES.len() } else { PAGES.iter().take_while(|p| p.0 != ENHANCED).count() }
+}
 
 /// The entry that opens the Controller window (modern/padwin.rs) rather than a page; its lines stay for the search.
 const CONTROLLER: &str = "Controller";
@@ -316,6 +336,7 @@ fn lines_of(items: &[Item], s: Option<&SettingsUi>) -> Vec<Line> {
                 Some(o) => Line { item, shape: None, ours: Some(o), retail: s.is_some_and(|s| s.retail(label)) },
                 None => continue,
             },
+            NoEnhanced if s.is_none_or(|s| s.enhanced) => continue,
             _ => Line { item, shape: None, ours: None, retail: matches!(item, Open(_)) },
         };
         if matches!(item, Head(_)) && out.last().is_some_and(|l| matches!(l.item, Head(_))) {
@@ -376,7 +397,7 @@ fn matches(q: &str, name: &str, help: &str) -> bool {
 /// heading that does. Retail's words need the game's layouts (`gu`; none offscreen).
 fn find_hits(gu: Option<&GameUi>, c: &ConfigUi, v: &Values, s: Option<&SettingsUi>, q: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    for (p, page) in PAGES.iter().enumerate() {
+    for (p, page) in PAGES.iter().enumerate().take(pages_shown(s)) {
         let mut head = false;
         for (i, &item) in page.2.iter().enumerate() {
             let hit = match item {
@@ -393,6 +414,7 @@ fn find_hits(gu: Option<&GameUi>, c: &ConfigUi, v: &Values, s: Option<&SettingsU
                 },
                 Ours(label) => s.and_then(|s| s.item(label)).is_some_and(|(_, help)| matches(q, label, &help)),
                 Open(sub) => matches(q, SUBS[sub].0, SUBS[sub].2),
+                NoEnhanced => continue,
             };
             if hit || head {
                 out.push((p, i));
@@ -471,7 +493,7 @@ pub fn find_events(w: &mut World, events: &[egui::Event]) -> bool {
 
 /// The lines the cursor stops on (all but the headings).
 fn stop_lines(all: &[Line]) -> Vec<&Line> {
-    all.iter().filter(|l| !matches!(l.item, Head(_))).collect()
+    all.iter().filter(|l| !matches!(l.item, Head(_) | NoEnhanced)).collect()
 }
 
 /// A topic page's stops: retail's as its page had them, ours as our page, a button for a page opened from here.
@@ -637,6 +659,11 @@ fn topic_page(
             group_head(ui, m, h, i == 0);
             continue;
         }
+        if l.item == NoEnhanced {
+            ui.label(egui::RichText::new(settings::NO_ENHANCED).size(m.theme.small).color(m.theme.color("muted")));
+            ui.add_space(4.0);
+            continue;
+        }
         let on = focus == Some(k);
         let r = match (&l.shape, &l.ours, l.item) {
             (Some(sh), ..) => {
@@ -742,6 +769,7 @@ fn topic_detail(gu: Option<&GameUi>, c: &ConfigUi, v: &Values, all: &[Line], k: 
     for l in all {
         match l.item {
             Head(h) => page = h,
+            NoEnhanced => {}
             _ if n == k => {
                 let retail = l.retail;
                 let name = match (&l.shape, &l.ours, l.item) {
@@ -2538,7 +2566,8 @@ pub fn draw(p: &mut Panels, w: &mut World) {
         refresh_hits(Some(gu), c, &w.game, w.settings.as_ref());
     }
     let Some(c) = w.config.as_ref() else { return };
-    let entry = c.m_entry.min(PAGES.len() - 1);
+    let shown = pages_shown(w.settings.as_ref());
+    let entry = c.m_entry.min(shown - 1);
     let page = current(c);
     let m = p.m;
     let sw = w.ui_wh.0;
@@ -2580,7 +2609,7 @@ pub fn draw(p: &mut Panels, w: &mut World) {
     p.panel("window", Some(Title { icon: Some("icons/config"), text: "Settings", note: None, name: false }), NAV_W + 32.0 + page_w + 16.0 + DETAIL_W, |ui| {
         ui.horizontal_top(|ui| {
             // No page is lit while the hits of every page show.
-            nav_list(ui, m, if find.is_some() { usize::MAX } else { entry }, open && c.m_sub.is_none(), &mut click);
+            nav_list(ui, m, shown, if find.is_some() { usize::MAX } else { entry }, open && c.m_sub.is_none(), &mut click);
             ui.add_space(16.0);
             ui.vertical(|ui| {
             ui.set_width(page_w);
@@ -2774,8 +2803,13 @@ pub fn draw(p: &mut Panels, w: &mut World) {
 pub fn sample(p: &mut Panels, s: &SettingsUi) {
     let m = p.m;
     let (mut c, v) = (ConfigUi::default(), Values::default());
-    // FFXI_SHOT_FIND: another search; FFXI_SHOT_NR: Neural Rendering's row asking for NVIDIA's DLL.
+    // FFXI_SHOT_FIND: another search; FFXI_SHOT_PAGE: a page by name instead (Display, Effects); FFXI_SHOT_NR: Neural
+    // Rendering's row asking for NVIDIA's DLL.
     c.m_find = Some(std::env::var("FFXI_SHOT_FIND").unwrap_or_else(|_| "shadow".into()));
+    let shown = &PAGES[..pages_shown(Some(s))];
+    if let Some(k) = std::env::var("FFXI_SHOT_PAGE").ok().and_then(|n| shown.iter().position(|p| p.1 == n)) {
+        (c.m_find, c.m_entry) = (None, k);
+    }
     if std::env::var_os("FFXI_SHOT_NR").is_some() {
         let found = crate::client::neural::Found {
             path: "nvngx_dlssnr.dll".into(),
@@ -2792,7 +2826,8 @@ pub fn sample(p: &mut Panels, s: &SettingsUi) {
         NAV_W + 32.0 + PAGE_W + 16.0 + DETAIL_W,
         |ui| {
             ui.horizontal_top(|ui| {
-                nav_list(ui, m, usize::MAX, true, &mut None);
+                let entry = if c.m_find.is_some() { usize::MAX } else { c.m_entry };
+                nav_list(ui, m, pages_shown(Some(s)), entry, true, &mut None);
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.set_width(PAGE_W);
@@ -2832,11 +2867,11 @@ fn mods_summary(s: Option<&SettingsUi>) -> Vec<(&'static str, String)> {
 const NAV_W: f32 = 170.0;
 
 /// The pages down the left by group: the chosen one lit, a click choosing one.
-fn nav_list(ui: &mut Ui, m: &super::Modern, entry: usize, open: bool, click: &mut Option<Click>) {
+fn nav_list(ui: &mut Ui, m: &super::Modern, n: usize, entry: usize, open: bool, click: &mut Option<Click>) {
     ui.vertical(|ui| {
         ui.set_width(NAV_W);
         let mut group = "";
-        for (k, (g, label, _)) in PAGES.iter().enumerate() {
+        for (k, (g, label, _)) in PAGES.iter().enumerate().take(n) {
             if *g != group {
                 group_head(ui, m, g, k == 0);
                 group = g;
@@ -2991,7 +3026,7 @@ pub fn key(w: &mut World, key: egui::Key, shift: bool) -> bool {
     }
     let sw = w.ui_wh.0;
     let Some(c) = w.config.as_mut() else { return false };
-    let n = PAGES.len();
+    let n = pages_shown(w.settings.as_ref());
     if !c.m_open {
         match entry_key(&mut c.m_entry, n, key) {
             (_, true) => {
@@ -3159,9 +3194,8 @@ mod tests {
         c.m_find = Some("shadow".into());
         refresh_hits(None, &mut c, &v, Some(&s));
         let items = view_items(&c);
-        assert_eq!(items[0], Head("Lighting & Shadows"));
-        for it in [Ours("Character Shadows"), Ours("Shadow Quality"), Ours("Ambient Occlusion"), Retail("conf3win", 6)]
-        {
+        assert_eq!(items[0], Head("Lighting"));
+        for it in [Retail("conf3win", 6), Head("Lighting & Shadows"), Ours("Shadows"), Ours("Ambient Occlusion")] {
             assert!(items.contains(&it), "{it:?}");
         }
         assert!(!items.contains(&Ours("Lamp Lights")));
@@ -3184,7 +3218,7 @@ mod tests {
         );
         c.m_find = None;
         refresh_hits(None, &mut c, &v, Some(&s));
-        c.m_entry = PAGES.iter().position(|p| p.1 == "Lighting & Shadows").unwrap();
+        c.m_entry = PAGES.iter().position(|p| p.1 == "Lighting").unwrap();
         c.m_retail = true;
         let lines = view(&c, Some(&s));
         assert!(lines.iter().any(|l| l.item == Retail("conf3win", 6)));
@@ -3249,5 +3283,31 @@ mod tests {
         assert!(matches!(all[0].item, Head("Targeting")));
         assert!(!matches!(all.last().unwrap().item, Head(_)));
         assert!(all.iter().all(|l| !matches!(l.item, Ours(_))));
+    }
+
+    /// Enhanced Graphics is the list's last group; where the adapter can't run it the list stops before it, its rows
+    /// leave the search, and the Display page says why in plain words.
+    #[test]
+    fn enhanced_group_by_adapter() {
+        let first = PAGES.iter().position(|p| p.0 == ENHANCED).unwrap();
+        assert!(PAGES[first..].iter().all(|p| p.0 == ENHANCED));
+        let display = PAGES.iter().position(|p| p.1 == "Display").unwrap();
+        let mut s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        assert_eq!(pages_shown(Some(&s)), PAGES.len());
+        assert!(!lines(display, Some(&s)).iter().any(|l| l.item == NoEnhanced));
+        let (mut c, v) = (ConfigUi::default(), Values::default());
+        c.m_find = Some("bloom".into());
+        refresh_hits(None, &mut c, &v, Some(&s));
+        assert!(view_items(&c).contains(&Ours("Bloom")));
+        s.enhanced = false;
+        assert_eq!(pages_shown(Some(&s)), first);
+        refresh_hits(None, &mut c, &v, Some(&s));
+        c.m_hits.0.clear();
+        refresh_hits(None, &mut c, &v, Some(&s));
+        assert!(view(&c, Some(&s)).is_empty(), "{:?}", view_items(&c));
+        let all = lines(display, Some(&s));
+        assert_eq!(all[0].item, NoEnhanced);
+        // The note is no stop: the cursor's first is still Window Mode.
+        assert_eq!(stop_lines(&all)[0].item, Ours("Window Mode"));
     }
 }
