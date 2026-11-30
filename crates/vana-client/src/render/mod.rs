@@ -6416,6 +6416,9 @@ pub fn render_pngs_post(
     // upscaler in its place at that quality (config `upscaler`: 2 the external engine, 4 DLSS).
     let fsr3_q = std::env::var("FFXI_FSR3").ok().and_then(|v| v.parse::<u32>().ok()).filter(|q| *q <= 4);
     let fsr3_frames = std::env::var("FFXI_FSR3_FRAMES").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(32).max(1);
+    // FFXI_SWAY_STEP=T: the clock (FFXI_SWAY_TICKS) moves T ticks a frame through FSR 3.1's frames, so the written
+    // frame is the last of a swaying run (one run a frame makes a sequence: FFXI_FSR3_FRAMES N, N + 1, ...).
+    let sway_step = std::env::var("FFXI_SWAY_STEP").ok().and_then(|v| v.parse::<f32>().ok());
     let up_kind = std::env::var("FFXI_UPSCALER")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
@@ -6589,7 +6592,11 @@ pub fn render_pngs_post(
         // FSR 3.1: the frames before the written one, each jittered, accumulated into the upscaler's history.
         let mut jittered = **camera;
         if let (Some(f), Some(q)) = (fsr3.as_mut(), fsr3_q) {
+            let start = renderer.now;
             for k in 0..fsr3_frames {
+                if let Some(s) = sway_step {
+                    renderer.now = start + k as f32 * s;
+                }
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 let (_, jitter) = f.begin(&gpu, out_size, q, format, true);
                 jittered.jitter = jitter;
