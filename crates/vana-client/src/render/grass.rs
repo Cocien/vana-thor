@@ -31,6 +31,14 @@ pub fn level(setting: u32) -> Option<Level> {
     }
 }
 
+impl Level {
+    /// Kept within the zone's draw distance (0 none): no blades where the ground itself is not drawn.
+    pub fn within(self, draw_distance: f32) -> Self {
+        let far = if draw_distance > 0.0 { draw_distance } else { f32::MAX };
+        Self { range: self.range.min(far), ..self }
+    }
+}
+
 /// A blade's height at size 1, world units.
 const HEIGHT: f32 = 0.42;
 /// Squares asked of the worker and not back yet, at most; and taken up in a frame.
@@ -398,6 +406,13 @@ mod tests {
         assert_eq!(level(0), None);
         let all: Vec<_> = (1..=3).filter_map(level).collect();
         assert!(all.windows(2).all(|w| w[0].density < w[1].density && w[0].range < w[1].range));
+    }
+
+    /// A short draw distance (the Clipping option) holds the range; none or a longer one leaves it.
+    #[test]
+    fn range_within_draw_distance() {
+        assert_eq!(L.within(43.0), Level { range: 43.0, ..L });
+        assert_eq!((L.within(0.0), L.within(302.0)), (L, L));
     }
 
     #[test]

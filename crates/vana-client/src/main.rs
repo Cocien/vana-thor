@@ -1901,14 +1901,6 @@ fn main() -> Result<()> {
                 r.bump_mode = bump;
                 // FFXI_SMOOTH_LIGHTS: Enhanced Graphics' per-pixel lights (Lighting Enhanced, ours) in place of retail's per-vertex lights.
                 r.smooth_lights = std::env::var_os("FFXI_SMOOTH_LIGHTS").is_some();
-                // FFXI_EG_GRASS=1..3: Enhanced Graphics' Grass, all in reach built first.
-                let caps = enhanced::Caps::detect(&gpu.adapter.get_info());
-                let grass = enhanced::Enhanced::from_env().map_or(0, |e| e.gated(caps).grass);
-                if grass != 0 {
-                    let field = grass::Field::build(&scene, grass::colours_of(zone));
-                    r.prepare_grass(gpu, grass, zone as u16, camera.eye, 1.0, true, move || Ok(field));
-                    println!("grass: squares, tufts held, tufts drawn {:?}", r.grass_stats(&camera, 16.0 / 9.0));
-                }
                 r.material_maps = crate::material::available();
                 r.material_strength = crate::material::env_strength();
                 if let Some(v) = voyage_v {
@@ -1929,6 +1921,17 @@ fn main() -> Result<()> {
                         scene.camera_lists.get(&list).map_or(0, |l| l.len())
                     );
                     r.set_camera_list(gpu, list, unlimited.then_some(d));
+                }
+                // FFXI_EG_GRASS=1..3: Enhanced Graphics' Grass, all in reach built first.
+                let caps = enhanced::Caps::detect(&gpu.adapter.get_info());
+                let grass = enhanced::Enhanced::from_env().map_or(0, |e| e.gated(caps).grass);
+                if grass != 0 {
+                    // As the client: still with Environment Animation off; FFXI_SWAY_TICKS is its clock too.
+                    let sway = if cfg.tool("0011") == 0 { 0.0 } else { 1.0 };
+                    r.now = sway_t;
+                    let field = grass::Field::build(&scene, grass::colours_of(zone));
+                    r.prepare_grass(gpu, grass, zone as u16, camera.eye, sway, true, move || Ok(field));
+                    println!("grass: squares, tufts held, tufts drawn {:?}", r.grass_stats(&camera, 16.0 / 9.0));
                 }
                 if let Some((id, s)) = &sub_scene {
                     let mut all = scene.light_keys.clone();
