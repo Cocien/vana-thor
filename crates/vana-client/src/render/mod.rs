@@ -683,7 +683,11 @@ pub struct ZoneRenderer {
     /// Dynamic shadows: the characters' map's depth pipelines (plain, lamp lit), and whether the characters cast into
     /// it (the client clears it with config 0x3a's shadows off; the scenery's cascades still draw).
     char_depth: [wgpu::RenderPipeline; 2],
+    /// The near map's square erased from the characters' map.
+    char_erase: wgpu::RenderPipeline,
     pub char_shadows: bool,
+    /// Our own character's (and mount's) centre and radius this frame, for its near map (worldshadow::focus).
+    pub near_focus: Option<(Vec3, f32)>,
     world_off: worldshadow::Off,
     /// Indirect Light (render/probes.rs; update_probes): the probes the frame's globals hold, and an unlit set for
     /// portraits and mirrored actors.
@@ -1225,6 +1229,8 @@ pub struct ActorGpu {
     /// A lamp map takes this actor in this frame (render/lampshadow.rs): the characters' map leaves it out while
     /// one of those lamps is lit and near (zone.wgsl vs_skinned_char_lamped).
     pub lamp_lit: bool,
+    /// Our own character or its mount: drawn into the near shadow map where there is one (render/worldshadow.rs).
+    pub near_caster: bool,
 }
 
 impl ActorGpu {
@@ -1490,6 +1496,7 @@ pub struct ZonePipes {
     world_depth: [wgpu::RenderPipeline; 2],
     /// Dynamic shadows' characters' map (render/worldshadow.rs): plain and lamp lit.
     char_depth: [wgpu::RenderPipeline; 2],
+    char_erase: wgpu::RenderPipeline,
     /// The scenery's frustum culling (render/cull.rs): its group 3 layout, the visibility and compaction passes; None
     /// where it can't run (cull::on_gpu: GLES, or too few storage buffers), which culls on the CPU instead.
     cull: Option<(wgpu::BindGroupLayout, [wgpu::ComputePipeline; 2])>,
@@ -1501,7 +1508,7 @@ impl ZonePipes {
             label: Some("zone"),
             source: wgpu::ShaderSource::Wgsl(include_str!("zone.wgsl").into()),
         });
-        let [ws6, ws7, ws8, ws9, ws11] = worldshadow::layout_entries();
+        let [ws6, ws7, ws8, ws9, ws11, ws14] = worldshadow::layout_entries();
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &[
@@ -1601,6 +1608,8 @@ impl ZonePipes {
                     },
                     count: None,
                 },
+                // Our own character's near shadow map (render/worldshadow.rs).
+                ws14,
             ],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2064,6 +2073,33 @@ impl ZonePipes {
             shadow_depth("character shadow depth", "vs_skinned_silhouette", Some("fs_char_cut")),
             shadow_depth("character shadow depth (lamp lit)", "vs_skinned_char_lamped", Some("fs_char_cut")),
         ];
+        // Our own character's near map (render/worldshadow.rs): its square erased from the characters' map.
+        let char_erase = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("character shadow erase"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("character shadow erase"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_char_erase"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
         // World sun shadows (render/worldshadow.rs): the scenery's depth through the cascade's matrix at group 3, both
         // sides (single-sided walls and roofs still cast), the opaque without a fragment stage and the cut-outs with
         // their alpha test.
@@ -2477,6 +2513,7 @@ impl ZonePipes {
             lamp_depth_pipeline,
             world_depth,
             char_depth,
+            char_erase,
             color_format,
             line_pipeline,
             world_pipelines,
@@ -3312,7 +3349,9 @@ impl ZoneRenderer {
             lamp_depth_pipeline: p.lamp_depth_pipeline,
             world_depth: p.world_depth,
             char_depth: p.char_depth,
+            char_erase: p.char_erase,
             char_shadows: false,
+            near_focus: None,
             globals_plain: globals.clone(),
             world_shadow: None,
             world_off,
@@ -4282,6 +4321,7 @@ impl ZoneRenderer {
                 screen: None,
                 lamp_caster: false,
                 lamp_lit: false,
+                near_caster: false,
             };
             self.builds
                 .push((key, Build { ch: ch.clone(), mesh, actor, registered: false, vert_at: 0, tex: 0, cur: None }));
@@ -4599,6 +4639,7 @@ impl ZoneRenderer {
             screen: None,
             lamp_caster: false,
             lamp_lit: false,
+            near_caster: false,
         }
     }
 
@@ -5375,6 +5416,17 @@ impl ZoneRenderer {
         Some((worldshadow::direction(l.dir)?, st, false))
     }
 
+    /// Our own character's near map this frame (its matrix and half side): where the characters' map is drawn, at a
+    /// level that has one, while the character casts. `actors` the map's casters, `done` the mips finished.
+    fn near_map(&self, ws: &worldshadow::WorldShadow, actors: &[&ActorGpu], done: u64) -> Option<(Mat4, f32)> {
+        let (_, size) = ws.near.as_ref()?;
+        let (centre, radius) = self.near_focus?;
+        let half = worldshadow::near_half(radius)?;
+        let posed = |a: &&ActorGpu| a.skin.as_ref().is_some_and(|s| s.frame == self.pose_frame);
+        actors.iter().any(|a| a.near_caster && a.casts_shadow(done) && posed(a)).then_some(())?;
+        Some((worldshadow::near_matrix(self.char_light()?.0, centre, half, *size), half))
+    }
+
     /// Whether the zone's light is a fixed (indoor) one.
     pub fn fixed_light(&self) -> bool {
         self.lighting.as_ref().is_some_and(|l| l.fixed)
@@ -5495,31 +5547,55 @@ impl ZoneRenderer {
         // can't be bound while drawn into).
         let chars = self.char_shadow_light(camera.target).zip(self.pose_gpu.as_ref());
         ws.set_chars(gpu, chars.map(|(c, _)| c));
+        ws.set_near(gpu, None);
         // Indoors the shaders' facing test goes by the room light's direction, the map's.
         let room = self.char_light().filter(|l| l.2 && chars.is_some()).map(|l| l.0);
-        if let Some((_, (_, group, _))) = chars {
+        if let Some(((m, _, _), (_, group, _))) = chars {
             // Not those standing in an area with a light of its own (a shop by a sunlit street): it casts nothing of
             // the zone's sun, and the client gives them retail's shadow (area_lit).
             let actors: Vec<&ActorGpu> = actors.iter().copied().filter(|a| !self.area_lit(a.area)).collect();
-            let actors = actors.as_slice();
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("character shadow depth"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &ws.chars,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_bind_group(0, &self.globals_plain, &[]);
-            pass.set_bind_group(3, &ws.matrix_group, &[worldshadow::WorldShadow::char_offset()]);
-            pass.set_pipeline(&self.char_depth[0]);
-            self.draw_actor_depth(&mut pass, actors, group, done, Depth::Sun);
-            pass.set_pipeline(&self.char_depth[1]);
-            self.draw_actor_depth(&mut pass, actors, group, done, Depth::SunLamped);
+            let near = self.near_map(ws, &actors, done);
+            ws.set_near(gpu, near);
+            // Our own go into their near map; of the characters' map they keep what reaches past it (drawn first and
+            // the near map's square erased, worldshadow::near_square).
+            let (own, others): (Vec<&ActorGpu>, Vec<&ActorGpu>) =
+                actors.into_iter().partition(|a| near.is_some() && a.near_caster);
+            let erase = near.and_then(|(n, _)| worldshadow::near_square(m, n, ws.char_size));
+            let mut depth = |view, offset, sets: [&[&ActorGpu]; 2], erase: Option<[u32; 4]>| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("character shadow depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                for (k, actors) in sets.into_iter().enumerate() {
+                    if let Some([x, y, w, h]) = erase.filter(|_| k == 1) {
+                        pass.set_pipeline(&self.char_erase);
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.draw(0..3, 0..1);
+                        pass.set_scissor_rect(0, 0, ws.char_size, ws.char_size);
+                    }
+                    pass.set_bind_group(0, &self.globals_plain, &[]);
+                    pass.set_bind_group(3, &ws.matrix_group, &[offset]);
+                    pass.set_pipeline(&self.char_depth[0]);
+                    self.draw_actor_depth(&mut pass, actors, group, done, Depth::Sun);
+                    pass.set_pipeline(&self.char_depth[1]);
+                    self.draw_actor_depth(&mut pass, actors, group, done, Depth::SunLamped);
+                }
+            };
+            depth(&ws.chars, worldshadow::WorldShadow::char_offset(), [&own, &others], erase);
+            if let Some((view, _)) = ws.near.as_ref().filter(|_| near.is_some()) {
+                depth(view, worldshadow::WorldShadow::near_offset(), [&own, &[]], None);
+            }
         }
         let light = self.lighting.as_ref().filter(|l| !l.fixed).and_then(|l| {
             let st = worldshadow::strength(l.diffuse, self.shadow_level);
@@ -6098,7 +6174,7 @@ fn neural_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Opti
 
 /// The zone shader's group 0 (zone.wgsl): uniforms, point lights, areas, door parts, sway deltas, lamp shadows, then
 /// the Dynamic shadows' uniform, maps and comparison and the characters' map (`world`'s, or `off`'s in their place),
-/// then the Indirect Light's probes.
+/// then the Indirect Light's probes and the Dynamic shadows' near map.
 fn globals_group(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
@@ -6108,9 +6184,9 @@ fn globals_group(
     clamp: &wgpu::Sampler,
     probes: &probes::Probes,
 ) -> wgpu::BindGroup {
-    let (uniform, near, far, chars) = match world {
-        Some(w) => (&w.uniform, &w.maps[0], w.far(), &w.chars),
-        None => (&off.uniform, &off.maps, &off.maps, &off.map),
+    let (uniform, near, far, chars, own) = match world {
+        Some(w) => (&w.uniform, &w.maps[0], w.far(), &w.chars, w.near.as_ref().map_or(&off.map, |n| &n.0)),
+        None => (&off.uniform, &off.maps, &off.maps, &off.map, &off.map),
     };
     let mut entries: Vec<wgpu::BindGroupEntry> = buffers
         .iter()
@@ -6127,6 +6203,7 @@ fn globals_group(
         wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(chars) },
         wgpu::BindGroupEntry { binding: 12, resource: probes.uniform.as_entire_binding() },
         wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&probes.view) },
+        wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(own) },
     ]);
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
 }
@@ -6660,6 +6737,83 @@ mod dynamic_shadow_tests {
         }
     }
 
+    /// Our character casting into its near map (needs the game's DATs): drawn and looked up without validation errors
+    /// at Medium and High, changing part of the frame but not its overall light, and none of it without a caster of
+    /// ours, at Low, or with a focus too large. Another character still shades ours.
+    #[test]
+    fn near_map_draws_our_character() {
+        let Ok(gpu) = super::Gpu::headless() else { return };
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let look = crate::dat::character::Look {
+            race: 1,
+            face: 2,
+            head: 18,
+            body: 21,
+            hands: 1,
+            legs: 1,
+            feet: 1,
+            main: 0,
+            sub: 0,
+            range: 0,
+        };
+        let Ok(ch) = crate::dat::character::load_character(&index, &look) else { return };
+        let ch = std::sync::Arc::new(ch);
+        let mut r = super::ZoneRenderer::new(&gpu, &empty_scene(), wgpu::TextureFormat::Rgba8Unorm);
+        r.lighting = Some(light(false));
+        r.shadow_level = 1.0;
+        r.char_shadows = true;
+        let camera = super::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(1.5, -1.6, 0.6),
+            target: Vec3::new(0.0, -1.2, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 1.0,
+        };
+        let mut actor = r.new_skinned(&gpu, &ch);
+        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+        let layers = super::anim::plain_layers(&ch, &idle);
+        let depth = super::depth_view(&gpu.device, 256, 256);
+        // Another, toward the light: the same body in the light's view, so its shadow covers ours.
+        let mut other = r.new_skinned(&gpu, &ch);
+        let up = super::worldshadow::direction(light(false).dir).unwrap() * -8.0;
+        let mut frame = |r: &mut super::ZoneRenderer, level: u32, ours: bool, radius: f32, two: bool| {
+            r.prepare_world_shadow(&gpu, level);
+            r.near_focus = Some((Vec3::new(0.0, -1.0, 0.0), radius));
+            actor.near_caster = ours;
+            let (tex, view) = super::scenefx::test_util::filled(&gpu, [256, 256], |_, _| [0, 0, 0, 255]);
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.begin_poses();
+            r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], glam::Mat4::IDENTITY, None, &[]);
+            let at = glam::Mat4::from_translation(up);
+            r.pose_actor_gpu(&mut other, &ch, &layers, [0.0; 2], at, None, &[]);
+            r.upload_poses(&gpu, &mut enc);
+            let both = [&actor, &other];
+            r.render(&gpu, &mut enc, &view, &depth, &camera, 1.0, if two { &both } else { &both[..1] });
+            gpu.queue.submit([enc.finish()]);
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "level {level}: {err:?}");
+            super::scenefx::test_util::read(&gpu, &tex)
+        };
+        let sum = |px: &[[u8; 4]]| px.iter().map(|p| p[0] as f32 + p[1] as f32 + p[2] as f32).sum::<f32>();
+        // The first frame's mips: warm up.
+        frame(&mut r, 3, true, 1.2, false);
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        for level in [2, 3] {
+            let (far, near) = (frame(&mut r, level, false, 1.2, false), frame(&mut r, level, true, 1.2, false));
+            let changed = far.iter().zip(&near).filter(|(a, b)| a != b).count();
+            assert!(changed > 100, "level {level}: {changed} pixels changed");
+            let (a, b) = (sum(&far), sum(&near));
+            assert!((a - b).abs() < 0.05 * a, "level {level}: {a} then {b}");
+            // The other's shadow stays where ours was erased: all of ours in the shade.
+            let shaded = sum(&frame(&mut r, level, true, 1.2, true));
+            assert!(shaded < 0.95 * b, "level {level}: {b} then {shaded} under another's shadow");
+            assert!(frame(&mut r, level, true, 100.0, false) == far, "level {level}: too large a body");
+        }
+        assert!(frame(&mut r, 1, true, 1.2, false) == frame(&mut r, 1, false, 1.2, false), "Low has no near map");
+    }
+
     /// An empty zone renders at every Shadows level, the characters' map drawn and bound, without validation errors;
     /// the characters' map is offered outdoors only while the characters cast (config 0x3a) and poses are up.
     #[test]
@@ -6716,6 +6870,15 @@ mod dynamic_shadow_tests {
             gpu.queue.submit([enc.finish()]);
             let err = pollster::block_on(scope.pop());
             assert!(err.is_none(), "level {level}: {err:?}");
+        }
+        // The near map: at Medium and High only, around our own character while it casts.
+        r.near_focus = Some((Vec3::ZERO, 1.2));
+        for level in [1, 2, 3] {
+            r.prepare_world_shadow(&gpu, level);
+            let ws = r.world_shadow.as_ref().unwrap();
+            assert_eq!(ws.near.as_ref().map_or(0, |n| n.1), super::worldshadow::near_size(level));
+            // No caster of ours among the actors: none.
+            assert!(r.near_map(ws, &[], 0).is_none());
         }
         // An area with a light of its own (a shop in a town) is left to retail's shadows; one without, and the
         // zone's, take the Dynamic ones.

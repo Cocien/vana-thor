@@ -2,6 +2,7 @@
 //! one PNG each, with the Enhanced Graphics values from FFXI_EG_* (enhanced::Enhanced::from_env) gated by the
 //! adapter as the client gates them. The before / after renders of the Enhanced Graphics work come from here: with
 //! no FFXI_EG_* set (or on a gated adapter) a frame is retail's look and must not change from one build to the next.
+//! FFXI_BENCH=N also draws each shot N more times (after a warm-up) and prints its time a frame, GPU-bound.
 //!
 //! The frame follows the client's (client/mod.rs shadow_setup and draw_scene) for what a still scene has: the zone's
 //! lighting and its areas at the hour, the camera list and clipping, retail's blob / silhouette shadow (config 0x3a),
@@ -191,11 +192,17 @@ pub fn run(a: &Args) -> Result<()> {
     let model = Mat4::from_translation(feet) * Mat4::from_rotation_y(yaw);
     println!("zone {zone}, feet {feet} (asked {feet0}), facing {:.1} deg", yaw.to_degrees());
 
+    let bench = std::env::var("FFXI_BENCH").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0);
     for case in cases {
         let ch = std::sync::Arc::new(
             dat::character::load_character(&index, &case.look).with_context(|| format!("loading {}", case.name))?,
         );
         let mut actor = r.new_skinned(&gpu, &ch);
+        // Ours, as the client's: Dynamic shadows' near map takes it.
+        actor.near_caster = true;
+        let boxed = ch.skeleton.boxes.first().map(|b| crate::client::box_corners(*b));
+        r.near_focus =
+            boxed.and_then(|cs| render::worldshadow::focus(cs.into_iter().map(|c| model.transform_point3(c))));
         if let Some(g) = ground.as_ref() {
             actor.lights = g.lights(feet);
             actor.area = g.area(feet).unwrap_or(0);
@@ -236,31 +243,48 @@ pub fn run(a: &Args) -> Result<()> {
                 let list = ground.as_ref().map_or(0, |g| g.camera_list(eye));
                 r.set_camera_list(&gpu, list, far);
                 r.update_leak(&gpu, &camera, aspect);
-                r.begin_poses();
-                r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], model, None, &[]);
-                let mut enc = gpu.device.create_command_encoder(&Default::default());
-                r.upload_poses(&gpu, &mut enc);
-                r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &[&actor]);
-                if let Some(g) = ground.as_ref() {
-                    retail_shadow(
-                        &mut r,
-                        &gpu,
-                        &mut enc,
-                        (&view, &depth),
-                        [w, h],
-                        g,
-                        &actor,
-                        &ch,
-                        model,
-                        &camera,
-                        setting,
-                        zone,
-                    );
+                let mut scene = |r: &mut render::ZoneRenderer| {
+                    r.begin_poses();
+                    r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], model, None, &[]);
+                    let mut enc = gpu.device.create_command_encoder(&Default::default());
+                    r.upload_poses(&gpu, &mut enc);
+                    r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &[&actor]);
+                    if let Some(g) = ground.as_ref() {
+                        retail_shadow(
+                            r,
+                            &gpu,
+                            &mut enc,
+                            (&view, &depth),
+                            [w, h],
+                            g,
+                            &actor,
+                            &ch,
+                            model,
+                            &camera,
+                            setting,
+                            zone,
+                        );
+                    }
+                    r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &[&actor]);
+                    if let Some(fx) = &fx {
+                        fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
+                    }
+                    enc
+                };
+                if let Some(n) = bench {
+                    let mut run = |k: u32| -> Result<f32> {
+                        let t = std::time::Instant::now();
+                        for _ in 0..k {
+                            let enc = scene(&mut r);
+                            gpu.queue.submit([enc.finish()]);
+                        }
+                        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
+                        Ok(t.elapsed().as_secs_f32() * 1000.0 / k as f32)
+                    };
+                    run(20)?;
+                    println!("bench: {} {stamp} {cam}: {:.3} ms a frame over {n} at {w}x{h}", case.name, run(n)?);
                 }
-                r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &[&actor]);
-                if let Some(fx) = &fx {
-                    fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
-                }
+                let enc = scene(&mut r);
                 let name = format!("{}_{}_{stamp}_{cam}.png", case.name, place.name);
                 write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                 println!("wrote {name}");

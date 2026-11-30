@@ -22091,6 +22091,11 @@ fn shadow_setup(
         seen.get(&id).is_some_and(|s| lamp_cast.iter().any(|(l, m)| crate::render::lampshadow::casts(*l, *m, s.pos)))
     });
 
+    // Our character's near map (Dynamic shadows at Medium and High) frames it and its mount.
+    r.near_focus = crate::render::worldshadow::focus(
+        casters.iter().filter_map(|id| seen.get(id)).flat_map(|s| s.corners.iter().copied()),
+    );
+
     // Diagnostics (log target "sunshadow"): the characters' shadows' state and ours on each change.
     if actor_shadows && log::log_enabled!(target: "sunshadow", log::Level::Debug) {
         let light = r.shadow_cover(camera.target);
@@ -22163,6 +22168,7 @@ fn shadow_setup(
     for (id, lit) in casters.into_iter().zip(lamp_lit) {
         if let Some(g) = w.actors.get_mut(&id).and_then(|a| a.gpu.as_mut()) {
             g.lamp_lit = lit;
+            g.near_caster = true;
         }
     }
     shadow_modes

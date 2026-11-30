@@ -116,12 +116,16 @@ struct WorldShadowU {
     vp0b: mat4x4<f32>,
     vp1b: mat4x4<f32>,
     keys: vec4<f32>,
+    // Our own character's near map: its matrix; x 1 = on, y its normal offset in world units, w its taps' spread in uv.
+    nvp: mat4x4<f32>,
+    near: vec4<f32>,
 };
 @group(0) @binding(6) var<uniform> wsh: WorldShadowU;
 @group(0) @binding(7) var wsh_map0: texture_depth_2d_array;
 @group(0) @binding(8) var wsh_map1: texture_depth_2d_array;
 @group(0) @binding(9) var wsh_cmp: sampler_comparison;
 @group(0) @binding(11) var wsh_chars: texture_depth_2d;
+@group(0) @binding(14) var wsh_near_char: texture_depth_2d;
 
 // Indirect Light (ours, render/probes.rs): the grid's texel (0, 0) outer corner (x, z) and 1 / its side; on, the
 // ratio's K, its floor (the ratio 0..1 maps onto it..1) and the strength (lower at night); what a probe over open ground holds. A texel: the share of the sky seen, twice the mean seen direction.
@@ -242,10 +246,11 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
 // How much of the sun's direct light the characters leave world point `p` with normal `n` (a geometric normal):
 // 1 lit (or off), down to 1 - strength. Surfaces turning away from the sun are left alone (their direct term is gone
 // already, and a character's few-sided mesh would shade its own smooth-lit side in facets), and the map fades out
-// toward its edge, where the client hands its actors back to retail's shadows (worldshadow::covers). The normal offset
+// toward its edge, where the client hands its actors back to retail's shadows (worldshadow::covers), our own too. The normal offset
 // grows toward grazing light (twice the base edge-on, where an arm turning from the sun took acne), and nine
 // bilinear taps three quarters of a texel apart (chars.w) soften the edge over about two texels without the stepped
-// outlines wider-spread taps leave.
+// outlines wider-spread taps leave. Our own character lies in its near map (wsh.near) instead, looked up the same way;
+// the darker of the two counts.
 fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (wsh.chars.x <= 0.0) {
         return 1.0;
@@ -269,6 +274,19 @@ fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
         }
     }
     s = s / 9.0;
+    if (wsh.near.x > 0.0) {
+        let q = wsh.nvp * vec4<f32>(p + n * wsh.near.y * (2.0 - clamp(nl, 0.0, 1.0)), 1.0);
+        if (max(abs(q.x), abs(q.y)) < 1.0 && q.z > 0.0 && q.z < 1.0) {
+            let nuv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
+            var ns = 0.0;
+            for (var y = -1; y <= 1; y++) {
+                for (var x = -1; x <= 1; x++) {
+                    ns += textureSampleCompareLevel(wsh_near_char, wsh_cmp, nuv + vec2<f32>(f32(x), f32(y)) * wsh.near.w, q.z);
+                }
+            }
+            s = min(s, ns / 9.0);
+        }
+    }
     let fade = 1.0 - smoothstep(0.8, 0.98, m);
     return 1.0 - wsh.chars.x * (1.0 - s) * fade * facing;
 }
@@ -847,6 +865,12 @@ fn vs_skinned_char_lamped(v: SkinIn) -> VertexOut {
         out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
     }
     return out;
+}
+
+// The near map's square erased from the characters' map (worldshadow::near_square, through a scissor): the far plane.
+@vertex
+fn vs_char_erase(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 1.0, 1.0);
 }
 
 @fragment
