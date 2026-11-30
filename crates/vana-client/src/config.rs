@@ -474,9 +474,10 @@ pub struct Config {
     /// Light shafts from the sun through gaps in the scenery (render/godrays.rs): 0 off (retail), 1 Subtle, 2 Strong.
     /// Not a retail option.
     pub god_rays: u32,
-    /// Depth of field: the scenery behind what the camera looks at softened (render/dof.rs): 0 off (retail), 1 Subtle,
-    /// 2 Strong. Not a retail option.
-    pub dof: u32,
+    /// Depth of field: the scenery behind what the camera looks at softened (render/dof.rs), how much in percent of
+    /// the most (the widest blur), 0 off (retail). Replaces the older `dof` (1 Subtle, 2 Strong; migrate_dof), whose
+    /// Subtle is 100. Not a retail option.
+    pub depth_of_field: u32,
     /// Wet ground while it rains: the ground outdoors darkens and shines, with rain ripples and puddles
     /// (render/rain.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub wet_ground: u32,
@@ -873,7 +874,7 @@ impl Default for Config {
             bloom: 0,
             height_fog: 0,
             god_rays: 0,
-            dof: 0,
+            depth_of_field: 0,
             wet_ground: 0,
             shadows: 0,
             lighting: 0,
@@ -978,6 +979,8 @@ impl Config {
         }
         c.modern_modes.split_timers();
         c.migrate_enhanced();
+        c.migrate_dof();
+        c.depth_of_field = c.depth_of_field.min(100);
         c.follow_applied_version();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
@@ -1009,6 +1012,18 @@ impl Config {
             self.draw_distance
         );
         self.shadows != 0 || self.lighting != 0 || self.draw_distance != 100
+    }
+
+    /// Depth of Field from the older `dof` key (0 off, 1 Subtle, 2 Strong), once: Subtle and Strong both become 100,
+    /// the most there is now (Subtle's blur; Strong's was dropped). An older key left with nothing set here moves over;
+    /// it is taken out of `unknown` so a later Off stays off. Whether it moved one.
+    pub fn migrate_dof(&mut self) -> bool {
+        let Some(old) = self.unknown.remove("dof") else { return false };
+        if self.depth_of_field == 0 && old.as_u64().is_some_and(|v| v > 0) {
+            self.depth_of_field = 100;
+            return true;
+        }
+        false
     }
 
     /// The Shadows level the older keys stand for: the nearest to the Real character shadows (`actor_shadows` on, by
@@ -1483,6 +1498,29 @@ mod tests {
 
     /// A config from before Enhanced Graphics takes Shadows and Lighting from the keys they replace, once; a new one
     /// and one already moved keep theirs.
+    /// The older Depth of Field levels (Subtle, Strong) both become the most there is now, once; Off and a value set
+    /// since stay.
+    #[test]
+    fn dof_from_older_key() {
+        let load = |json: &str| {
+            let mut c: Config = serde_json::from_str(json).unwrap();
+            let moved = c.migrate_dof();
+            (c.depth_of_field, moved, c.unknown.contains_key("dof"))
+        };
+        assert_eq!(load("{}"), (0, false, false));
+        assert_eq!(load(r#"{"dof": 0}"#), (0, false, false));
+        assert_eq!(load(r#"{"dof": 1}"#), (100, true, false));
+        assert_eq!(load(r#"{"dof": 2}"#), (100, true, false));
+        assert_eq!(load(r#"{"dof": 2, "depth_of_field": 40}"#), (40, false, false));
+        // Saved without the older key: an Off set since stays off at the next load.
+        let mut c: Config = serde_json::from_str(r#"{"dof": 1}"#).unwrap();
+        c.migrate_dof();
+        c.depth_of_field = 0;
+        let mut again: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(!again.migrate_dof());
+        assert_eq!(again.depth_of_field, 0);
+    }
+
     #[test]
     fn enhanced_from_older_keys() {
         let load = |json: &str| {

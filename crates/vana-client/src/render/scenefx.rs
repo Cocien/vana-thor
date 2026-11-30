@@ -85,7 +85,8 @@ impl Want {
         Self { bloom: e.bloom, fog: e.height_fog, rays: e.god_rays, dof: e.dof, wet: e.wet_ground }
     }
 
-    /// zone-shot's switches: FFXI_BLOOM=1|2, FFXI_HEIGHT_FOG=1|2, FFXI_GOD_RAYS=1|2, FFXI_DOF=1|2, FFXI_WET_GROUND=1|2
+    /// zone-shot's switches: FFXI_BLOOM=1|2, FFXI_HEIGHT_FOG=1|2, FFXI_GOD_RAYS=1|2, FFXI_DOF=1..100 (percent),
+    /// FFXI_WET_GROUND=1|2
     /// (drawn soaked, whatever the weather).
     pub fn from_env() -> Self {
         let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0);

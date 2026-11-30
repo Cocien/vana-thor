@@ -72,6 +72,7 @@ pub struct Enhanced {
     pub bloom: u32,
     pub height_fog: u32,
     pub god_rays: u32,
+    /// Depth of Field in percent of the most, 0 off.
     pub dof: u32,
     pub wet_ground: u32,
     pub grading: u32,
@@ -125,7 +126,7 @@ impl Enhanced {
             bloom: c.bloom,
             height_fog: c.height_fog,
             god_rays: c.god_rays,
-            dof: c.dof,
+            dof: c.depth_of_field,
             wet_ground: c.wet_ground,
             grading: c.grading,
             antialias: c.antialias,
