@@ -225,7 +225,7 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
 // How much of the sun's direct light the characters leave world point `p` with normal `n` (a geometric normal):
 // 1 lit (or off), down to 1 - strength. Surfaces turning away from the sun are left alone (their direct term is gone
 // already, and a character's few-sided mesh would shade its own smooth-lit side in facets), and the map fades out
-// toward its edge, where the client hands its actors back to retail's shadows (worldshadow::covers). The normal offset
+// toward its edge, where the client hands its actors back to retail's shadows (worldshadow::covers), our own too. The normal offset
 // grows toward grazing light (twice the base edge-on, where an arm turning from the sun took acne), and nine
 // bilinear taps three quarters of a texel apart (chars.w) soften the edge over about two texels without the stepped
 // outlines wider-spread taps leave. Our own character lies in its near map (wsh.near) instead, looked up the same way;
@@ -844,6 +844,12 @@ fn vs_skinned_char_lamped(v: SkinIn) -> VertexOut {
         out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
     }
     return out;
+}
+
+// The near map's square erased from the characters' map (worldshadow::near_square, through a scissor): the far plane.
+@vertex
+fn vs_char_erase(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 1.0, 1.0);
 }
 
 @fragment

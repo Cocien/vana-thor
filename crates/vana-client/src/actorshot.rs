@@ -241,6 +241,26 @@ pub fn run(a: &Args) -> Result<()> {
                     let mut enc = gpu.device.create_command_encoder(&Default::default());
                     r.upload_poses(&gpu, &mut enc);
                     r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &[&actor]);
+                    if let Some(g) = ground.as_ref() {
+                        retail_shadow(
+                            r,
+                            &gpu,
+                            &mut enc,
+                            (&view, &depth),
+                            [w, h],
+                            g,
+                            &actor,
+                            &ch,
+                            model,
+                            &camera,
+                            setting,
+                            zone,
+                        );
+                    }
+                    r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &[&actor]);
+                    if let Some(fx) = &fx {
+                        fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
+                    }
                     enc
                 };
                 if let Some(n) = bench {
@@ -256,27 +276,7 @@ pub fn run(a: &Args) -> Result<()> {
                     run(20)?;
                     println!("bench: {} {stamp} {cam}: {:.3} ms a frame over {n} at {w}x{h}", case.name, run(n)?);
                 }
-                let mut enc = scene(&mut r);
-                if let Some(g) = ground.as_ref() {
-                    retail_shadow(
-                        &mut r,
-                        &gpu,
-                        &mut enc,
-                        (&view, &depth),
-                        [w, h],
-                        g,
-                        &actor,
-                        &ch,
-                        model,
-                        &camera,
-                        setting,
-                        zone,
-                    );
-                }
-                r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &[&actor]);
-                if let Some(fx) = &fx {
-                    fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
-                }
+                let enc = scene(&mut r);
                 let name = format!("{}_{}_{stamp}_{cam}.png", case.name, place.name);
                 write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                 println!("wrote {name}");

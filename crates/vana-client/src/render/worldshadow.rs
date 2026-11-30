@@ -14,7 +14,7 @@
 //! step as before. Low is one cascade; Medium and High a sharp near cascade inside a wide one. The characters' map
 //! covers CHAR_HALF around the target, at a size by level (char_size). At Medium and High our own character (and its
 //! mount) is drawn into a small map of its own instead (near_size), a few times finer, for its self-shadow close up; the
-//! characters' map then holds only what of it reaches past that map (outside_near), and the shaders take the darker
+//! characters' map then holds only what of it reaches past that map (near_square), and the shaders take the darker
 //! of the two. At night's change-over the shaders' strength is
 //! 0 and every term is retail's.
 //!
@@ -164,22 +164,17 @@ pub fn near_matrix(d: Vec3, centre: Vec3, half: f32, size: u32) -> Mat4 {
     ortho(d, centre, half, size, CHAR_BACK, CHAR_DEPTH).0
 }
 
-/// The parts of the characters' map (`size` a side, matrix `chars`) outside the near map's square (`near`, the same
-/// light's) as scissor rects (x, y, width, height): the near casters' own draws there, so what they reach past the near
-/// map still casts while inside it only the sharper map holds them.
-pub fn outside_near(chars: Mat4, near: Mat4, size: u32) -> Vec<[u32; 4]> {
+/// The near map's square (`near`, the same light's) in the characters' map (`size` a side, matrix `chars`) as a scissor
+/// rect (x, y, width, height), NEAR_OVERLAP inside its edge: the near casters are erased there, so what they reach past
+/// the near map still casts while inside it only the sharper map holds them. None where the two don't meet.
+pub fn near_square(chars: Mat4, near: Mat4, size: u32) -> Option<[u32; 4]> {
     let m = chars * near.inverse();
     let (a, b) = (m.project_point3(Vec3::new(-1.0, 1.0, 0.0)), m.project_point3(Vec3::new(1.0, -1.0, 0.0)));
     let px = |v: f32| (v * 0.5 + 0.5) * size as f32;
     let low = |v: f32| (v + NEAR_OVERLAP).ceil().clamp(0.0, size as f32) as u32;
     let high = |v: f32| (v - NEAR_OVERLAP).floor().clamp(0.0, size as f32) as u32;
     let (x0, y0, x1, y1) = (low(px(a.x)), low(px(-a.y)), high(px(b.x)), high(px(-b.y)));
-    if x0 >= x1 || y0 >= y1 {
-        return vec![[0, 0, size, size]];
-    }
-    let mut out = vec![[0, 0, size, y0], [0, y1, size, size - y1], [0, y0, x0, y1 - y0], [x1, y0, size - x1, y1 - y0]];
-    out.retain(|r| r[2] > 0 && r[3] > 0);
-    out
+    (x0 < x1 && y0 < y1).then(|| [x0, y0, x1 - x0, y1 - y0])
 }
 
 fn ortho(d: Vec3, target: Vec3, half: f32, size: u32, back: f32, depth: f32) -> (Mat4, Vec2) {
@@ -996,40 +991,33 @@ mod tests {
         assert_eq!(Params::new(&[], 0.0, d, None).with_near(Some((near, 2.0, 1024))).near, [0.0; 4]);
     }
 
-    /// The characters' map holds the near casters only outside the near map: the rects cover every texel outside its
-    /// square once, none well inside it, and the whole map where the two don't meet.
+    /// The characters' map keeps the near casters outside the near map alone: the erased square holds every texel well
+    /// inside it and none outside, and there is none where the two don't meet.
     #[test]
-    fn near_casters_split_between_the_maps() {
+    fn near_square_lies_inside_the_near_map() {
         let d = direction(Vec3::new(0.4, 1.0, -0.2)).unwrap();
         let (target, size) = (Vec3::new(-120.0, 8.0, 300.0), 256u32);
         let big = char_matrix(d, target, size);
         let side = light_view(d).inverse().transform_vector3(Vec3::X);
         let inv = big.inverse();
-        // Centred, off centre, over the edge, outside.
-        for off in [0.0, 7.0, CHAR_HALF, 40.0] {
+        // Centred, off centre, over the edge.
+        for off in [0.0, 7.0, CHAR_HALF] {
             let near = near_matrix(d, target + side * off, 2.5, 1024);
-            let rects = outside_near(big, near, size);
+            let [rx, ry, w, h] = near_square(big, near, size).expect("the two meet");
             let texel = 2.0 / size as f32;
             for y in 0..size {
                 for x in 0..size {
-                    let held =
-                        rects.iter().filter(|r| x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).count();
+                    let erased = x >= rx && x < rx + w && y >= ry && y < ry + h;
                     let ndc = Vec3::new((x as f32 + 0.5) * texel - 1.0, 1.0 - (y as f32 + 0.5) * texel, 0.5);
                     let n = near.project_point3(inv.project_point3(ndc));
                     let reach = n.x.abs().max(n.y.abs());
                     // The near map's side is 40 of this map's texels: its inner four fifths is past the overlap.
-                    if reach > 1.0 {
-                        assert_eq!(held, 1, "off {off}: {x}, {y}");
-                    } else if reach < 0.8 {
-                        assert_eq!(held, 0, "off {off}: {x}, {y}");
-                    } else {
-                        assert!(held <= 1);
-                    }
+                    assert!(reach <= 1.0 || !erased, "off {off}: {x}, {y}");
+                    assert!(reach >= 0.8 || erased, "off {off}: {x}, {y}");
                 }
             }
         }
-        let far = near_matrix(d, target + side * 40.0, 2.5, 1024);
-        assert_eq!(outside_near(big, far, size), vec![[0, 0, size, size]]);
+        assert_eq!(near_square(big, near_matrix(d, target + side * 40.0, 2.5, 1024), size), None);
     }
 
     /// The cascades each draw when theirs is stale: the target past a quarter of its half side, the eye past its step.
