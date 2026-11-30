@@ -5412,8 +5412,8 @@ impl ZoneRenderer {
     pub fn sun_shadow_light(&self, target: Vec3) -> Option<(Mat4, Vec3, f32)> {
         let s = self.sun_shadow.as_ref().filter(|_| self.pose_gpu.is_some())?;
         let l = self.lighting.as_ref()?;
-        // With the Dynamic shadows on, the characters' map casts outdoors (char_shadow_light); these stay indoors.
-        if self.world_shadow.is_some() && !l.fixed {
+        // With the Dynamic shadows on, their characters' map casts instead (char_shadow_light), indoors too.
+        if self.world_shadow.is_some() {
             return None;
         }
         // A light too dim to cast, or the dawn / dusk fade near zero, falls back to retail's (sunshadow::HANDOFF).
@@ -5425,20 +5425,32 @@ impl ZoneRenderer {
         Some((sunshadow::light_matrix(l.dir, target, s.size)?, sunshadow::sun_direction(l.dir)?, st))
     }
 
-    /// The Dynamic shadows' characters' map this frame around `target` (the camera's): its matrix and strength. None
-    /// while they are off, the characters cast none (char_shadows), there are no poses, or there is no outdoor sun or
-    /// moon strong enough: below sunshadow::HANDOFF (dawn and dusk, a dim light) retail's shadows draw instead, as for
-    /// the Real character shadows. The cascades' direction (worldshadow::direction), so both shadows fall alike.
-    pub fn char_shadow_light(&self, target: Vec3) -> Option<(Mat4, f32)> {
+    /// The Dynamic shadows' characters' map this frame around `target` (the camera's): its matrix, strength and
+    /// whether a room's fixed light casts it. None while they are off, the characters cast none (char_shadows) or
+    /// there are no poses, or without a light to cast them (char_light).
+    pub fn char_shadow_light(&self, target: Vec3) -> Option<(Mat4, f32, bool)> {
         let ws = self.world_shadow.as_ref().filter(|_| self.char_shadows && self.pose_gpu.is_some())?;
-        let l = self.lighting.as_ref().filter(|l| !l.fixed)?;
-        let st = worldshadow::strength(l.diffuse, self.shadow_level);
-        (st >= sunshadow::HANDOFF).then_some(())?;
-        Some((worldshadow::char_matrix(worldshadow::direction(l.dir)?, target, ws.char_size), st))
+        let (d, st, room) = self.char_light()?;
+        Some((worldshadow::char_matrix(d, target, ws.char_size), st, room))
     }
 
-    /// Whether the zone's light is a fixed (indoor) one, which casts no Dynamic shadows yet: the Real character
-    /// shadows' room light does.
+    /// The light the characters' map is cast by this frame: the direction it travels, its strength, and whether it is
+    /// a room's fixed light. Outdoors the sun or moon, the cascades' direction (worldshadow::direction) so both shadows
+    /// fall alike; None below sunshadow::HANDOFF (dawn and dusk, a dim light), where retail's shadows draw instead.
+    /// Indoors (a fixed light, dark in every Mog House) the room's light always casts, from its data direction under
+    /// retail's silhouette rule (sunshadow::sun_direction, as the Real character shadows did) at the flat indoor
+    /// strength.
+    fn char_light(&self) -> Option<(Vec3, f32, bool)> {
+        let l = self.lighting.as_ref()?;
+        if l.fixed {
+            return Some((sunshadow::sun_direction(l.dir)?, sunshadow::INDOOR_STRENGTH, true));
+        }
+        let st = worldshadow::strength(l.diffuse, self.shadow_level);
+        (st >= sunshadow::HANDOFF).then_some(())?;
+        Some((worldshadow::direction(l.dir)?, st, false))
+    }
+
+    /// Whether the zone's light is a fixed (indoor) one.
     pub fn fixed_light(&self) -> bool {
         self.lighting.as_ref().is_some_and(|l| l.fixed)
     }
@@ -5456,7 +5468,7 @@ impl ZoneRenderer {
     }
 
     /// The map whose actors take no retail shadow this frame around `target` (the client asks sunshadow::covers): the
-    /// Dynamic shadows' characters' map, else the Real character shadows' (indoors); None draws retail's for all.
+    /// Dynamic shadows' characters' map, else the Real character shadows'; None draws retail's for all.
     pub fn shadow_cover(&self, target: Vec3) -> Option<Mat4> {
         self.char_shadow_light(target).map(|c| c.0).or_else(|| self.sun_shadow_light(target).map(|s| s.0))
     }
@@ -5512,11 +5524,11 @@ impl ZoneRenderer {
     /// Why the real or Dynamic characters' shadows are off this frame, or how `actor` stands in their map
     /// (diagnostics, log target "sunshadow"): the light's state, then the actor's (mips pending, too faded, not posed).
     pub fn sun_shadow_state(&self, gpu: &Gpu, target: Vec3, actor: Option<&ActorGpu>) -> String {
-        // Outdoors with the Dynamic shadows on, their characters' map stands in for the Real one.
-        let dynamic = self.world_shadow.is_some() && !self.fixed_light();
+        // With the Dynamic shadows on, their characters' map stands in for the Real one.
+        let dynamic = self.world_shadow.is_some();
         let light = match (&self.sun_shadow, &self.pose_gpu, &self.lighting) {
             _ if dynamic => match self.char_shadow_light(target) {
-                Some((_, st)) => format!("dynamic (strength {st:.2})"),
+                Some((_, st, room)) => format!("dynamic{} (strength {st:.2})", if room { ", room light" } else { "" }),
                 None => "dynamic, characters off (no poses, dim light or config 0x3a)".to_string(),
             },
             (None, _, _) => "off".to_string(),
@@ -5540,7 +5552,8 @@ impl ZoneRenderer {
     }
 
     /// Dynamic shadows (ours) at `level` (config `shadows`: 0 Retail, 1 Low, 2 Medium, 3 High); made at the first use
-    /// or a level change, dropped with their culling at Retail. render draws them only with an outdoor sun or moon.
+    /// or a level change, dropped with their culling at Retail. render draws the scenery's only with an outdoor sun or
+    /// moon, the characters' indoors too.
     pub fn prepare_world_shadow(&mut self, gpu: &Gpu, level: u32) {
         let level = level.min(3);
         if self.world_shadow.as_ref().map_or(0, |w| w.level) == level {
@@ -5578,10 +5591,10 @@ impl ZoneRenderer {
         sub ^ (self.hidden as u64) << 32 ^ (self.link999_off as u64) << 63 ^ list ^ (self.pending.len() as u64) << 40
     }
 
-    /// The Dynamic shadows' frame (render/worldshadow.rs): off without an outdoor light strong enough (night's change,
-    /// dusk, a fixed indoor light); otherwise the characters' map drawn (char_shadow_light) and each stale cascade
-    /// drawn again from the scenery the light's box holds (culled on the CPU through the cascade's matrix: a cached map
-    /// is drawn rarely), a voyage's moving world every frame.
+    /// The Dynamic shadows' frame (render/worldshadow.rs): the characters' map drawn (char_shadow_light, indoors too);
+    /// the scenery's off without an outdoor light strong enough (night's change, dusk, a fixed indoor light), otherwise
+    /// each stale cascade drawn again from the scenery the light's box holds (culled on the CPU through the cascade's
+    /// matrix: a cached map is drawn rarely), a voyage's moving world every frame.
     fn world_shadow_pass(
         &self,
         gpu: &Gpu,
@@ -5595,6 +5608,8 @@ impl ZoneRenderer {
         // can't be bound while drawn into).
         let chars = self.char_shadow_light(camera.target).zip(self.pose_gpu.as_ref());
         ws.set_chars(gpu, chars.map(|(c, _)| c));
+        // Indoors the shaders' facing test goes by the room light's direction, the map's.
+        let room = self.char_light().filter(|l| l.2 && chars.is_some()).map(|l| l.0);
         if let Some((_, (_, group, _))) = chars {
             // Not those standing in an area with a light of its own (a shop by a sunlit street): it casts nothing of
             // the zone's sun, and the client gives them retail's shadow (area_lit).
@@ -5625,7 +5640,7 @@ impl ZoneRenderer {
         });
         // Not before the zone's geometry, textures and mips are all up: a map drawn from placeholders would stay.
         let Some((d, st)) = light else {
-            ws.set(gpu, 0.0, Vec3::Y);
+            ws.set(gpu, 0.0, room.unwrap_or(Vec3::Y));
             return;
         };
         let dir = self.lighting.map_or(d, |l| l.dir);
@@ -6809,8 +6824,8 @@ mod dynamic_shadow_tests {
             gpu.queue.submit([enc.finish()]);
             let lit = r.char_shadow_light(camera.target);
             assert_eq!(lit.is_some(), level > 0, "level {level}");
-            if let Some((m, st)) = lit {
-                assert!(st >= super::sunshadow::HANDOFF);
+            if let Some((m, st, room)) = lit {
+                assert!(st >= super::sunshadow::HANDOFF && !room);
                 assert_eq!(r.shadow_cover(camera.target), Some(m));
                 // The same map the depth pass draws: the level's size around the target.
                 let size = super::worldshadow::char_size(level);
@@ -6842,14 +6857,42 @@ mod dynamic_shadow_tests {
         r.shadow_level = 0.1;
         assert!(r.char_shadow_light(camera.target).is_none());
         r.shadow_level = 1.0;
-        // Indoors the Real character shadows keep the room light; outdoors they stand aside for the Dynamic ones.
+        // Indoors (a fixed light) the room's light casts the characters' map at every level, whatever its colour and
+        // the hour, from its direction under retail's silhouette rule at the flat indoor strength; the scenery casts
+        // nothing. The Real character shadows stand aside indoors and out; at Retail they keep the room light.
         r.prepare_sun_shadow(&gpu, true, 2048);
-        if r.sun_shadow.is_some() {
+        let real = r.sun_shadow.is_some();
+        assert!(r.sun_shadow_light(camera.target).is_none());
+        let mut room = light(true);
+        room.diffuse = Vec3::ZERO;
+        r.lighting = Some(room);
+        r.shadow_level = 0.0;
+        assert!(r.fixed_light());
+        for level in [1, 2, 3] {
+            r.prepare_world_shadow(&gpu, level);
+            let (m, st, indoors) = r.char_shadow_light(camera.target).expect("room light casts");
+            assert!(indoors && st == super::sunshadow::INDOOR_STRENGTH, "level {level}");
+            let d = super::sunshadow::sun_direction(room.dir).unwrap();
+            let size = super::worldshadow::char_size(level);
+            assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, size));
+            assert_eq!(r.shadow_cover(camera.target), Some(m));
             assert!(r.sun_shadow_light(camera.target).is_none());
-            r.lighting = Some(light(true));
-            assert!(r.char_shadow_light(camera.target).is_none());
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
+            gpu.queue.submit([enc.finish()]);
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "indoors, level {level}: {err:?}");
+            assert_eq!(r.world_shadow_stats().map(|s| s.0), Some(0.0), "level {level}: the scenery casts indoors");
+        }
+        // Config 0x3a off: none indoors either.
+        r.char_shadows = false;
+        assert!(r.char_shadow_light(camera.target).is_none());
+        r.char_shadows = true;
+        r.prepare_world_shadow(&gpu, 0);
+        assert!(r.char_shadow_light(camera.target).is_none());
+        if real {
             assert!(r.sun_shadow_light(camera.target).is_some());
-            assert!(r.fixed_light());
         }
     }
 }

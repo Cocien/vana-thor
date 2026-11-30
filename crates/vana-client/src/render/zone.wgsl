@@ -98,7 +98,8 @@ struct LampShadowU {
 // Dynamic shadows (ours, render/worldshadow.rs; Enhanced Graphics' Shadows, Retail by default): the scenery's depth
 // from the zone's sun in one or two cached cascades, and the characters' depth from the same sun drawn every frame.
 // Only the sun's direct term is darkened (lit_zone, fs_bump, lit_actor through sun_lit), so the painted vertex shade
-// is not doubled. info.x and chars.x 0 (Retail, night, indoors) leave every term as retail's.
+// is not doubled. Indoors (a fixed light) only the characters' map, from the room's light, taking a flat part of the
+// surface's light (room_lit). info.x and chars.x 0 (Retail, night) leave every term as retail's.
 struct WorldShadowU {
     vp0: mat4x4<f32>,
     vp1: mat4x4<f32>,
@@ -106,8 +107,8 @@ struct WorldShadowU {
     info: vec4<f32>,
     // x: one map texel in uv; yzw: the direction the map's light travels.
     misc: vec4<f32>,
-    // The characters' map: its matrix; x its strength (0 = off), y its normal offset in world units, z one texel in uv,
-    // w its taps' spread in uv.
+    // The characters' map: its matrix; x its strength (0 = off), y its normal offset in world units, z 1 when a room's
+    // fixed light casts it (indoors: room_lit, not sun_lit), w its taps' spread in uv.
     cvp: mat4x4<f32>,
     chars: vec4<f32>,
     // Each cascade's second keyframe (vp0 / vp1 are the first's), drawn from the sun a small turn on; x, y the sun's
@@ -260,6 +261,22 @@ fn sun_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
         return 1.0;
     }
     return min(world_lit(p, n), chars_lit(p, n));
+}
+
+// Whether the sun's direct term takes the Dynamic shadows this frame (sun_lit): outdoors, with either map on.
+fn sun_shadowed() -> bool {
+    return (wsh.info.x > 0.0 || wsh.chars.x > 0.0) && wsh.chars.z < 0.5;
+}
+
+// Indoors (a fixed light, chars.z 1): the room's light gives no direct term to take, so the characters' shadows take a
+// flat part (chars.x, sunshadow::INDOOR_STRENGTH) of the surface's whole light, as the Real character shadows did: the
+// part of the colour left at `p` in area `slot`, 1 outdoors or off. An area with a light of its own keeps all of it,
+// as sun_lit's.
+fn room_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+    if (wsh.chars.z < 0.5 || (slot != 0u && areas[slot].sun.w > 0.5)) {
+        return 1.0;
+    }
+    return chars_lit(p, n);
 }
 
 fn part_k(time: vec4<f32>, now: f32) -> f32 {
@@ -1136,7 +1153,7 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     var spec = boost(sun_color) * specular(s, v, -sun, f0);
     var d = in.range;
     // Dynamic shadows (ours): the zone's light only (an area's own light has no map; sun_lit).
-    let shadowed = wsh.info.x > 0.0 || wsh.chars.x > 0.0;
+    let shadowed = sun_shadowed();
     if (u.modes.x < 0.5) {
         var two = u.two;
         if (slot != 0u && areas[slot].sun.w > 0.5) {
@@ -1179,7 +1196,9 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     let lit = clamp(in.color.rgb * relief * (ambient_rs(ambient) / 255.0 * s.sky + in.nscale * (direct + point_lights(in.lights, in.world, n))) + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal takes half the diffuse (no reflections to stand in), specular under the baked vertex light.
     let shadow = clamp(in.color.rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0)) * in.nscale;
-    let rgb = clamp(albedo * lit * 2.0 * (1.0 - 0.5 * s.metal) + spec * shadow, vec3<f32>(0.0), vec3<f32>(1.0));
+    // Indoors the characters' shadows take a flat part of it all (room_lit).
+    let room = room_lit(slot, in.world, normalize(in.normal));
+    let rgb = clamp(albedo * lit * 2.0 * (1.0 - 0.5 * s.metal) + spec * shadow, vec3<f32>(0.0), vec3<f32>(1.0)) * room;
     let f = clamp((fog.y - d) / (fog.y - fog.x), 0.0, 1.0);
     let c = mix(fog_color, rgb, f);
     return vec4<f32>(select(pow(c, vec3<f32>(2.2)), c, u.fog.z > 0.5), 1.0);
@@ -1213,14 +1232,14 @@ fn fs_bump(in: VertexOut) -> @location(0) vec4<f32> {
         fog = select(a.fog.xy, u.fog.xy, (in.area & 0x8000u) != 0u);
     }
     let n = normalize(in.normal);
-    // Dynamic shadows (ours) take the sun's term, as lit_zone's.
+    // Dynamic shadows (ours) take the sun's term, as lit_zone's; indoors a flat part of it all (room_lit).
     var r1 = clamp(dot(t1 * 2.0 - 1.0, in.tsl * 2.0 - 1.0), 0.0, 1.0);
-    if (r1 > 0.0) {
+    if (r1 > 0.0 && sun_shadowed()) {
         r1 = r1 * sun_lit(slot, in.world, n);
     }
     let t2 = clamp(boost(sun_color) * in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     let t3 = clamp((min(boost(ambient), vec3<f32>(1.0)) * 0.5 + point_lights(in.lights, in.world, n)) * in.color.rgb + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
-    let rgb = clamp(2.0 * (r1 * t2 + t3) * to_gamma(t0.rgb), vec3<f32>(0.0), vec3<f32>(1.0));
+    let rgb = clamp(2.0 * (r1 * t2 + t3) * to_gamma(t0.rgb), vec3<f32>(0.0), vec3<f32>(1.0)) * room_lit(slot, in.world, n);
     let f = clamp((fog.y - in.depth) / (fog.y - fog.x), 0.0, 1.0);
     let c = mix(fog_color, rgb, f);
     return vec4<f32>(select(pow(c, vec3<f32>(2.2)), c, u.fog.z > 0.5), 1.0);
@@ -1259,10 +1278,11 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     // ambient (ACTOR_SHADE_AMBIENT): the scenery has the shade of trees and walls baked into its vertex colours, an
     // actor has nothing of the kind, and under the actors' full ambient pale hair or gear in the shade stood out as if
     // lit. A character's shadow takes none of it: a collar under the chin would go dark below a face that, turned
-    // edge-on to a high sun, had no sun term to lose.
+    // edge-on to a high sun, had no sun term to lose. Indoors the characters' shadows take a flat part of it all
+    // (room_lit), as the scenery's.
     var shaded = 1.0;
     var shade = 1.0;
-    if ((wsh.info.x > 0.0 || wsh.chars.x > 0.0) && !(slot != 0u && areas[slot].sun.w > 0.5)) {
+    if (sun_shadowed() && !(slot != 0u && areas[slot].sun.w > 0.5)) {
         let gn = normalize(in.normal);
         shade = world_lit(in.world, gn);
         shaded = min(shade, chars_lit(in.world, gn));
@@ -1292,7 +1312,8 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     let f90 = max(1.0 - s.rough, s.metal * 0.5);
     let fe = mix(albedo, vec3<f32>(f90), pow(1.0 - max(dot(s.n, v), 0.0), 5.0));
     let mirror = env * fe * s.metal * min(dot(lit, vec3<f32>(0.667)), 1.0) * in.tint;
-    let rgb = clamp(albedo * lit * 2.0 * (1.0 - 0.75 * s.metal) + spec * in.tint + mirror, vec3<f32>(0.0), vec3<f32>(1.0));
+    let room = room_lit(slot, in.world, normalize(in.normal));
+    let rgb = clamp(albedo * lit * 2.0 * (1.0 - 0.75 * s.metal) + spec * in.tint + mirror, vec3<f32>(0.0), vec3<f32>(1.0)) * room;
     let f = clamp((fog.y - in.depth) / (fog.y - fog.x), 0.0, 1.0);
     let c = mix(fog_color * in.flash.y, rgb, f);
     return vec4<f32>(select(pow(c, vec3<f32>(2.2)), c, u.fog.z > 0.5), 1.0);

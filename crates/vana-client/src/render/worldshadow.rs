@@ -1,5 +1,5 @@
-//! Dynamic shadows outdoors (ours, not retail; Enhanced Graphics > Shadows, config `shadows`: 1 Low, 2 Medium,
-//! 3 High): the zone's scenery drawn into cached depth maps from the zone's sun, around the camera's target, and the
+//! Dynamic shadows (ours, not retail; Enhanced Graphics > Shadows, config `shadows`: 1 Low, 2 Medium, 3 High): the
+//! zone's scenery drawn into cached depth maps from the zone's sun, around the camera's target, and the
 //! characters into one more map drawn every frame from the same direction. The scenery and actor shaders (zone.wgsl
 //! `sun_lit`) take the darker of the two, and darken only the sun's direct term: FFXI paints its shade into the vertex
 //! colours, which the ambient term keeps, so nothing is darkened twice. So a character shades itself (a hat's brim
@@ -12,8 +12,13 @@
 //! shaders mix the two by how far the sun has come between them (`follow`); when it reaches the second, the first is
 //! drawn again a turn further on. So a shadow creeps with the sun instead of stepping every few seconds, at one map a
 //! step as before. Low is one cascade; Medium and High a sharp near cascade inside a wide one. The characters' map
-//! covers CHAR_HALF around the target, at a size by level (char_size). At night's change-over and indoors (a fixed
-//! light) the shaders' strength is 0 and every term is retail's.
+//! covers CHAR_HALF around the target, at a size by level (char_size). At night's change-over the shaders' strength is
+//! 0 and every term is retail's.
+//!
+//! Indoors (a fixed light, as in every Mog House) the room's light gives no direct term to take and the scenery casts
+//! nothing (its shade is all painted in): only the characters' map is drawn, from the room light's direction, and it
+//! takes a flat part of the surface's light instead (zone.wgsl `room_lit`, sunshadow::INDOOR_STRENGTH), as the Real
+//! character shadows did there.
 
 use super::Gpu;
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -398,18 +403,18 @@ pub struct Params {
 
 impl Params {
     /// The cascades' matrices and half sides at `strength` (0 = off), cast by a light travelling along `dir`, and the
-    /// characters' map (its matrix, size and strength; None = off).
-    pub fn new(cascades: &[(Mat4, f32)], strength: f32, dir: Vec3, chars: Option<(Mat4, u32, f32)>) -> Self {
+    /// characters' map (its matrix, size, strength and whether a room's fixed light casts it; None = off).
+    pub fn new(cascades: &[(Mat4, f32)], strength: f32, dir: Vec3, chars: Option<(Mat4, u32, f32, bool)>) -> Self {
         let dir = dir.normalize_or_zero();
         let vp = |k: usize| cascades.get(k).map_or(Mat4::IDENTITY, |c| c.0).to_cols_array_2d();
         let off = |k: usize| cascades.get(k).map_or(0.0, |c| OFFSET_TEXELS * 2.0 * c.1 / SIZE as f32);
         let on = !cascades.is_empty() && strength > 0.0;
         let (cvp, chars) = match chars.filter(|c| c.2 > 0.0) {
-            Some((m, size, st)) => {
+            Some((m, size, st, room)) => {
                 let size = size.max(1) as f32;
                 let texel = 2.0 * CHAR_HALF / size;
                 let offset = (OFFSET_TEXELS * texel).max(CHAR_MIN_OFFSET);
-                (m, [st, offset, 1.0 / size, 0.75 / size])
+                (m, [st, offset, if room { 1.0 } else { 0.0 }, 0.75 / size])
             }
             None => (Mat4::IDENTITY, [0.0; 4]),
         };
@@ -588,8 +593,9 @@ struct State {
     /// The last frame's strength and how many cascades it drew (the diagnostics and the benchmark).
     strength: f32,
     redrawn: usize,
-    /// This frame's characters' map (matrix, strength), set before `set` writes the uniform.
-    chars: Option<(Mat4, f32)>,
+    /// This frame's characters' map (matrix, strength, cast by a room's fixed light), set before `set` writes the
+    /// uniform.
+    chars: Option<(Mat4, f32, bool)>,
 }
 
 impl WorldShadow {
@@ -676,9 +682,9 @@ impl WorldShadow {
     }
 
     /// The characters' map for this frame: its matrix written for the depth pass (at `char_offset`), and with its
-    /// strength, for `set`'s uniform; None leaves it off.
-    pub fn set_chars(&self, gpu: &Gpu, chars: Option<(Mat4, f32)>) {
-        if let Some((m, _)) = chars {
+    /// strength and whether a room's fixed light casts it, for `set`'s uniform; None leaves it off.
+    pub fn set_chars(&self, gpu: &Gpu, chars: Option<(Mat4, f32, bool)>) {
+        if let Some((m, _, _)) = chars {
             super::Put::put(
                 &gpu.queue,
                 &self.matrix,
@@ -720,7 +726,7 @@ impl WorldShadow {
             s.redrawn = 0;
         }
         s.strength = strength;
-        let chars = s.chars.map(|(m, st)| (m, self.char_size, st));
+        let chars = s.chars.map(|(m, st, room)| (m, self.char_size, st, room));
         super::Put::put(
             &gpu.queue,
             &self.uniform,
@@ -785,15 +791,19 @@ mod tests {
         let p = target + side * 4.0 + Vec3::Z * 3.0;
         let (a, b) = (m.project_point3(p), w.project_point3(p));
         assert!(a.x.signum() == b.x.signum() && a.y.signum() == b.y.signum(), "{a} {b}");
-        let on = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 2048, 0.6)));
+        let on = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 2048, 0.6, false)));
         assert_eq!(on.cvp, m.to_cols_array_2d());
-        assert_eq!((on.chars[0], on.chars[2]), (0.6, 1.0 / 2048.0));
+        assert_eq!((on.chars[0], on.chars[2]), (0.6, 0.0));
+        // Cast by a room's fixed light: the shaders' flat indoor part (zone.wgsl room_lit), the rest alike.
+        let room = Params::new(&[], 0.0, d, Some((m, 2048, 0.6, true)));
+        assert_eq!((room.info[0], room.chars[0], room.chars[2]), (0.0, 0.6, 1.0));
+        assert_eq!((room.chars[1], room.chars[3]), (on.chars[1], on.chars[3]));
         // At least CHAR_MIN_OFFSET however fine the map (High's); Medium's and Low's texels go past it.
         assert!((on.chars[1] - OFFSET_TEXELS * 2.0 * CHAR_HALF / 2048.0).abs() < 1e-6);
         assert!((on.chars[3] - 0.75 / 2048.0).abs() < 1e-7);
-        let high = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 4096, 0.6)));
+        let high = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 4096, 0.6, false)));
         assert_eq!(high.chars[1], CHAR_MIN_OFFSET);
-        let low = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 1024, 0.6)));
+        let low = Params::new(&[(w, 40.0)], 0.85, d, Some((m, 1024, 0.6, false)));
         assert!((low.chars[1] - OFFSET_TEXELS * 2.0 * CHAR_HALF / 1024.0).abs() < 1e-6);
         assert!((low.chars[3] - 0.75 / 1024.0).abs() < 1e-7);
         // Off: zeros, which zone.wgsl chars_lit reads as lit.
@@ -1092,8 +1102,12 @@ mod tests {
         let p = Params::new(&[], 1.0, Vec3::Y, None);
         assert_eq!(p.info[0], 0.0);
         assert_eq!(p.chars, [0.0; 4]);
-        let p =
-            Params::new(&[(Mat4::IDENTITY, 40.0)], 0.5, Vec3::new(0.0, 2.0, 0.0), Some((Mat4::IDENTITY, 2048, 0.0)));
+        let p = Params::new(
+            &[(Mat4::IDENTITY, 40.0)],
+            0.5,
+            Vec3::new(0.0, 2.0, 0.0),
+            Some((Mat4::IDENTITY, 2048, 0.0, true)),
+        );
         assert_eq!(p.chars, [0.0; 4]);
         assert_eq!(p.misc[1..], [0.0, 1.0, 0.0]);
         assert_eq!((p.info[0], p.info[1]), (0.5, 1.0));

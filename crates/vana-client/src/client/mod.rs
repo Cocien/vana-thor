@@ -22051,20 +22051,18 @@ fn shadow_setup(
     let has = |id: u32| w.actors.contains_key(&id);
     let flags = |id: u32| w.actors.get(&id).map_or((false, false), |a| (a.shadow_off, a.noblob));
     // Enhanced Graphics' Shadows (ours; Retail on an adapter that can't run them, crate::enhanced): above Retail,
-    // the Dynamic shadows (render/worldshadow.rs) outdoors, and indoors the Real character shadows (render/sunshadow.rs)
-    // at the level's map size. Characters cast unless config 0x3a turns shadows off. The actors a map covers this frame
-    // take no retail shadow (nor its casters or layers).
+    // the Dynamic shadows (render/worldshadow.rs), outdoors and indoors. Characters cast unless config 0x3a turns
+    // shadows off. The actors a map covers this frame take no retail shadow (nor its casters or layers).
     let eg = crate::enhanced::Enhanced::of(cx.cfg);
     let actor_shadows = eg.shadows != 0 && w.game.get(0x3a) != 1;
-    r.prepare_sun_shadow(&gfx.gpu, actor_shadows && r.fixed_light(), crate::render::worldshadow::char_size(eg.shadows));
     r.char_shadows = w.game.get(0x3a) != 1;
     // Ambient occlusion on the scenery (ours, render/ssao.rs), at the scene's size.
     r.prepare_ssao(&gfx.gpu, eg.ssao, bg);
     // Water reflections (ours, render/reflect.rs).
     r.prepare_reflections(&gfx.gpu, eg.reflections, eg.reflect_floors);
-    // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map, outdoors only
-    // (a fixed light's room keeps the Real character shadows above, and no unused maps).
-    r.prepare_world_shadow(&gfx.gpu, if r.fixed_light() { 0 } else { eg.shadows });
+    // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map; in a fixed
+    // light's room the characters' map alone, from the room's light.
+    r.prepare_world_shadow(&gfx.gpu, eg.shadows);
     // Lamp shadows (ours, render/lampshadow.rs): with Real shadows, the point lights nearest our character
     // (the zone's data lights, and with Real lamp lights the lamps) are cut behind it, one shadow each.
     // Only ours casts them (with our mount while riding); others keep their sun or retail shadow. The lights
