@@ -113,12 +113,12 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     var lit = m;
     if (p.day > 0.0) {
         let mt = 1.0 / vec2<f32>(textureDimensions(mean));
+        var o = array<vec2<f32>, 8>(
+            vec2<f32>(-1.0, -1.0), vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 0.0),
+            vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 1.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0),
+        );
         for (var k = 0; k < 8; k++) {
-            let o = array<vec2<f32>, 8>(
-                vec2<f32>(-1.0, -1.0), vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 0.0),
-                vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 1.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0),
-            )[k];
-            lit = max(lit, luma(textureSampleLevel(mean, samp, i.uv + mt * o, 0.0).rgb));
+            lit = max(lit, luma(textureSampleLevel(mean, samp, i.uv + mt * o[k], 0.0).rgb));
         }
     }
     let t0 = clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi);
