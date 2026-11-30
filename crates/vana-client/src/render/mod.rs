@@ -4551,7 +4551,7 @@ impl ZoneRenderer {
             multiview_mask: None,
         });
         // The grass's sway needs no actor posed.
-        if let Some(g) = &self.grass {
+        if let Some(g) = self.grass.as_ref().filter(|_| std::env::var_os("FFXI_GRASS_NO_MOTION").is_none()) {
             pass.set_bind_group(0, &self.globals, &[]);
             g.draw_motion(gpu, &mut pass, t, self.now, (vp, eye));
         }
