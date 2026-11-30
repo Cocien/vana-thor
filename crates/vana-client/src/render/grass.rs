@@ -123,7 +123,7 @@ struct Square {
     ranks: Vec<u8>,
     /// The tufts as their ground has them, for the lamps put into their free light places.
     tufts: Vec<Instance>,
-    lamps: Vec<u8>,
+    lamps: Vec<Lamp>,
     lamps_due: bool,
     lo: Vec3,
     hi: Vec3,
@@ -518,13 +518,16 @@ impl Square {
     }
 
     /// The lamps near it into its tufts' free light places.
-    fn take_lamps(&mut self, gpu: &Gpu, lamps: Vec<u8>) {
+    fn take_lamps(&mut self, gpu: &Gpu, lamps: Vec<Lamp>) {
         self.lamps_due = false;
         if lamps == self.lamps {
             return;
         }
-        let lit: Vec<Instance> =
-            self.tufts.iter().map(|t| Instance { lights: with_lamps(t.lights, &lamps), ..*t }).collect();
+        let lit: Vec<Instance> = self
+            .tufts
+            .iter()
+            .map(|t| Instance { lights: with_lamps(t.lights, Vec3::from(t.pos), &lamps), ..*t })
+            .collect();
         if let Some(b) = &self.buf {
             gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&lit));
         }
@@ -532,22 +535,28 @@ impl Square {
     }
 }
 
-/// The lamps within reach of a square as their light slots (+ 1), nearest first (as render/mod.rs lamp_slots for the
-/// ground's placements); those a byte holds.
-fn near_lamps(k: Key, lamps: &[(Vec3, u32)]) -> Vec<u8> {
-    let mut near: Vec<(f32, u8)> = lamps
+/// A lit lamp: where, and its light slot (+ 1).
+type Lamp = (Vec3, u8);
+
+/// The lamps within reach of a square (those whose slot a byte holds), in slot order.
+fn near_lamps(k: Key, lamps: &[(Vec3, u32)]) -> Vec<Lamp> {
+    let mut near: Vec<Lamp> = lamps
         .iter()
-        .filter_map(|(p, slot)| Some((distance(k, *p), u8::try_from(slot + 1).ok()?)))
-        .filter(|(d, _)| *d < super::LAMP_REACH)
+        .filter(|(p, _)| distance(k, *p) < super::LAMP_REACH)
+        .filter_map(|(p, slot)| Some((*p, u8::try_from(slot + 1).ok()?)))
         .collect();
-    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    near.into_iter().map(|n| n.1).collect()
+    near.sort_by_key(|l| l.1);
+    near
 }
 
-/// `own` with its free places filled from `lamps` (the ones it has not already).
-fn with_lamps(own: [u8; 4], lamps: &[u8]) -> [u8; 4] {
-    let mut more = lamps.iter().filter(|l| !own.contains(l));
-    own.map(|l| if l == 0 { more.next().copied().unwrap_or(0) } else { l })
+/// `own` with its free places filled with the lamps nearest the tuft at `at` (the ones it has not already), as
+/// render/mod.rs lamp_slots fills the ground's placements.
+fn with_lamps(own: [u8; 4], at: Vec3, lamps: &[Lamp]) -> [u8; 4] {
+    let mut near: Vec<(f32, u8)> =
+        lamps.iter().filter(|l| !own.contains(&l.1)).map(|l| (l.0.distance(at), l.1)).collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    let mut more = near.into_iter();
+    own.map(|l| if l == 0 { more.next().map_or(0, |n| n.1) } else { l })
 }
 
 /// From the eye to a square's nearest point, over the ground.
@@ -589,15 +598,17 @@ mod tests {
         assert_eq!(Shape::of(9999, 0, 0.0, 1.0), Shape { height: MAX_SIZE, width: MIN_SIZE, sway: 0.0, light: 1.0 });
     }
 
-    /// Lamps fill the free light places, nearest first, as the ground's do.
+    /// Lamps fill the free light places, the tuft's nearest first; out of the square's reach none.
     #[test]
     fn lamps_fill_free_places() {
-        let at = |x: f32, slot| (Vec3::new(x, 0.0, 8.0), slot);
-        let lamps = [at(30.0, 5), at(17.0, 6), at(40.0, 7), at(18.0, 400)];
-        assert_eq!(near_lamps((0, 0), &lamps), [7, 6]);
-        assert_eq!(with_lamps([3, 0, 7, 0], &[7, 6]), [3, 6, 7, 0]);
-        assert_eq!(with_lamps([1, 2, 3, 4], &[7]), [1, 2, 3, 4]);
-        assert_eq!(with_lamps([0; 4], &[]), [0; 4]);
+        let at = |x: f32| Vec3::new(x, 0.0, 8.0);
+        let lamps = near_lamps((0, 0), &[(at(30.0), 5), (at(1.0), 6), (at(40.0), 7), (at(14.0), 8), (at(18.0), 400)]);
+        assert_eq!(lamps.iter().map(|l| l.1).collect::<Vec<_>>(), [6, 7, 9]);
+        assert_eq!(with_lamps([1, 2, 3, 0], at(14.0), &lamps), [1, 2, 3, 9]);
+        assert_eq!(with_lamps([1, 2, 3, 0], at(2.0), &lamps), [1, 2, 3, 7]);
+        assert_eq!(with_lamps([9, 0, 0, 0], at(14.0), &lamps), [9, 7, 6, 0]);
+        assert_eq!(with_lamps([1, 2, 3, 4], at(1.0), &lamps), [1, 2, 3, 4]);
+        assert_eq!(with_lamps([0; 4], at(1.0), &[]), [0; 4]);
     }
 
     #[test]
