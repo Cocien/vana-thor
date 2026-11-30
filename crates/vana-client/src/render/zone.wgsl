@@ -180,6 +180,18 @@ fn wsh_key1(q: vec3<f32>, out: f32) -> vec2<f32> {
     return r;
 }
 
+// One near keyframe's lookup of `q`, handing over to the far cascade's `far` over its own outer edge (each keyframe
+// by its own bounds, so the hand-over moves smoothly as the second keyframe takes over).
+fn wsh_near(vp: mat4x4<f32>, layer: i32, q: vec3<f32>, far: f32) -> f32 {
+    let a = vp * vec4<f32>(q, 1.0);
+    let k = smoothstep(0.85, 0.98, max(abs(a.x), abs(a.y)));
+    var near = far;
+    if (k < 1.0 && a.z > 0.0 && a.z < 1.0) {
+        near = wsh_pcf0(a.xyz, layer);
+    }
+    return mix(near, far, k);
+}
+
 // How much of the sun's direct light reaches world point `p` with normal `n`: 1 lit (or off), down to 1 - strength.
 // The near cascade hands over to the far one over its outer edge; the last one fades out over its own.
 fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
@@ -195,13 +207,11 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
         fade = 1.0 - smoothstep(0.8, 0.98, r0.y);
     } else {
         let r1 = wsh_key1(p + n * wsh.info.w, 1.0);
-        let a = wsh.vp0 * vec4<f32>(q0, 1.0);
-        let k = smoothstep(0.85, 0.98, max(abs(a.x), abs(a.y)));
-        var near = r1.x;
-        if (k < 1.0) {
-            near = wsh_key0(q0, r1.x).x;
+        let layer = i32(wsh.keys.z);
+        s = wsh_near(wsh.vp0, layer, q0, r1.x);
+        if (wsh.keys.x > 0.0) {
+            s = mix(s, wsh_near(wsh.vp0b, 1 - layer, q0, r1.x), wsh.keys.x);
         }
-        s = mix(near, r1.x, k);
         fade = 1.0 - smoothstep(0.8, 0.98, r1.y);
     }
     return 1.0 - wsh.info.x * (1.0 - s) * fade;

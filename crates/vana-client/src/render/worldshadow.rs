@@ -347,6 +347,16 @@ fn world_key1(q: vec3<f32>, out: f32) -> vec2<f32> {
     return r;
 }
 
+fn world_near(vp: mat4x4<f32>, layer: i32, q: vec3<f32>, far: f32) -> f32 {
+    let a = vp * vec4<f32>(q, 1.0);
+    let k = smoothstep(0.85, 0.98, max(abs(a.x), abs(a.y)));
+    var near = far;
+    if (k < 1.0 && a.z > 0.0 && a.z < 1.0) {
+        near = world_pcf0(a.xyz, layer);
+    }
+    return mix(near, far, k);
+}
+
 fn world_cover(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (wsh.info.x <= 0.0) {
         return 0.0;
@@ -360,13 +370,11 @@ fn world_cover(p: vec3<f32>, n: vec3<f32>) -> f32 {
         fade = 1.0 - smoothstep(0.8, 0.98, r0.y);
     } else {
         let r1 = world_key1(p + n * wsh.info.w, 1.0);
-        let a = wsh.vp0 * vec4<f32>(q0, 1.0);
-        let k = smoothstep(0.85, 0.98, max(abs(a.x), abs(a.y)));
-        var near = r1.x;
-        if (k < 1.0) {
-            near = world_key0(q0, r1.x).x;
+        let layer = i32(wsh.keys.z);
+        s = world_near(wsh.vp0, layer, q0, r1.x);
+        if (wsh.keys.x > 0.0) {
+            s = mix(s, world_near(wsh.vp0b, 1 - layer, q0, r1.x), wsh.keys.x);
         }
-        s = mix(near, r1.x, k);
         fade = 1.0 - smoothstep(0.8, 0.98, r1.y);
     }
     return (1.0 - s) * fade;
@@ -919,33 +927,26 @@ mod tests {
         })
     }
 
-    /// The shaders' lookup (COVER_WGSL world_cover, zone.wgsl world_lit's) mixes a cascade's two keyframes by the
-    /// sun's progress: a point shaded in one and lit in the other is half covered half way, and each layer is read
-    /// as the first keyframe's says.
-    #[test]
-    fn cover_mixes_the_keyframes() {
-        let Ok(gpu) = Gpu::headless() else { return };
-        let ws = WorldShadow::new(&gpu, &sil_layout(&gpu), 1);
-        let d = direction(Vec3::new(0.3, 1.0, 0.0)).unwrap();
-        let (vp, _) = matrix(d, Vec3::ZERO, 16.0);
-        let at = vp.project_point3(Vec3::ZERO).z;
-        // Layer 0 holds a caster just toward the light, layer 1 nothing.
+    /// A keyframe layer cleared to one depth.
+    fn clear(gpu: &Gpu, view: &wgpu::TextureView, depth: f32) {
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        for (j, depth) in [(0, at - 0.01), (1, 1.0)] {
-            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &ws.layers[0][j],
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(depth), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
+        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(depth), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
         gpu.queue.submit([enc.finish()]);
+    }
+
+    /// COVER_WGSL world_cover at the world's origin (normal 0) through `ws`'s maps with uniform `p`, 0..255.
+    fn cover_at(gpu: &Gpu, ws: &WorldShadow, p: Params) -> i32 {
         let src = format!(
             "{COVER_WGSL}
 @group(0) @binding(6) var<uniform> wsh: WorldShadowU;
@@ -992,7 +993,7 @@ mod tests {
             multiview_mask: None,
             cache: None,
         });
-        let off = Off::new(&gpu);
+        let off = Off::new(gpu);
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
             layout: &layout,
@@ -1003,20 +1004,62 @@ mod tests {
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&off.cmp) },
             ],
         });
-        let cover = |t: f32, from: usize| {
-            let p = Params::new(&[(vp, 16.0)], 1.0, d, None).keyed(&[(vp, t, from)]);
-            super::super::Put::put(&gpu.queue, &ws.uniform, 0, bytemuck::bytes_of(&p));
-            let (tex, view) = super::super::scenefx::test_util::filled(&gpu, [1, 1], |_, _| [0; 4]);
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            super::super::scenefx::pass(&mut enc, "cover", &view, false, &pipeline, &group);
-            gpu.queue.submit([enc.finish()]);
-            super::super::scenefx::test_util::read(&gpu, &tex)[0][0] as i32
-        };
+        super::super::Put::put(&gpu.queue, &ws.uniform, 0, bytemuck::bytes_of(&p));
+        let (tex, view) = super::super::scenefx::test_util::filled(gpu, [1, 1], |_, _| [0; 4]);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        super::super::scenefx::pass(&mut enc, "cover", &view, false, &pipeline, &group);
+        gpu.queue.submit([enc.finish()]);
+        super::super::scenefx::test_util::read(gpu, &tex)[0][0] as i32
+    }
+
+    /// The shaders' lookup (COVER_WGSL world_cover, zone.wgsl world_lit's) mixes a cascade's two keyframes by the
+    /// sun's progress: a point shaded in one and lit in the other is half covered half way, and each layer is read
+    /// as the first keyframe's says.
+    #[test]
+    fn cover_mixes_the_keyframes() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let ws = WorldShadow::new(&gpu, &sil_layout(&gpu), 1);
+        let d = direction(Vec3::new(0.3, 1.0, 0.0)).unwrap();
+        let (vp, _) = matrix(d, Vec3::ZERO, 16.0);
+        let at = vp.project_point3(Vec3::ZERO).z;
+        // Layer 0 holds a caster just toward the light, layer 1 nothing.
+        clear(&gpu, &ws.layers[0][0], at - 0.01);
+        clear(&gpu, &ws.layers[0][1], 1.0);
         let cases = [(0.0, 0, 255), (0.5, 0, 128), (1.0, 0, 0), (0.0, 1, 0), (0.25, 1, 64), (1.0, 1, 255)];
         for (t, from, want) in cases {
-            let got = cover(t, from);
+            let got = cover_at(&gpu, &ws, Params::new(&[(vp, 16.0)], 1.0, d, None).keyed(&[(vp, t, from)]));
             assert!((got - want).abs() <= 2, "t {t} from layer {from}: {got}, want {want}");
         }
+    }
+
+    /// Medium / High: each near keyframe hands over to the far cascade by its own bounds, so when the second (drawn
+    /// a few steps on from a moved target) takes over, the point's shade doesn't jump: all of the second's at
+    /// progress 1 is what it gives as the first.
+    #[test]
+    fn near_hand_over_follows_each_keyframe() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let ws = WorldShadow::new(&gpu, &sil_layout(&gpu), 2);
+        let d = direction(Vec3::new(0.3, 1.0, 0.0)).unwrap();
+        let side = light_view(d).inverse().transform_vector3(Vec3::X);
+        // The first near keyframe centred 18 units off (the origin in its hand-over band), the second on it.
+        let (a, _) = matrix(d, side * 18.0, 20.0);
+        let (b, _) = matrix(d, Vec3::ZERO, 20.0);
+        let (far, _) = matrix(d, Vec3::ZERO, 80.0);
+        // Near lit in both layers, far shaded in both.
+        clear(&gpu, &ws.layers[0][0], 1.0);
+        clear(&gpu, &ws.layers[0][1], 1.0);
+        let fz = far.project_point3(Vec3::ZERO).z;
+        clear(&gpu, &ws.layers[1][0], fz - 0.01);
+        clear(&gpu, &ws.layers[1][1], fz - 0.01);
+        let params = |first: Mat4, second: Mat4, t: f32, from: usize| {
+            Params::new(&[(first, 20.0), (far, 80.0)], 1.0, d, None).keyed(&[(second, t, from), (far, 0.0, 0)])
+        };
+        let first_only = cover_at(&gpu, &ws, params(a, b, 0.0, 0));
+        let before = cover_at(&gpu, &ws, params(a, b, 1.0, 0));
+        let after = cover_at(&gpu, &ws, params(b, a, 0.0, 1));
+        assert!(first_only > 20, "the first keyframe's band takes some of the far shade: {first_only}");
+        assert!((before - after).abs() <= 2, "promotion: {before} then {after}");
+        assert!(after <= 2, "the second keyframe, centred, is all near (lit): {after}");
     }
 
     /// The cache: drawn once, kept while nothing changes, the near one drawn again when the eye orbits past its step, all when parts
