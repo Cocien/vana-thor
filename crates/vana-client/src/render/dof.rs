@@ -10,21 +10,16 @@
 use super::Gpu;
 use super::scenefx::{Frame, pass, pipeline, soft_format, target};
 
-/// The widest blur in half-size pixels, at 100 percent.
-const WIDEST: f32 = 4.5;
-
 /// (where the blur starts past the focus, the distance over which it grows to full, in world units; the widest blur
-/// in half-size pixels) at `percent` (1..100) of the most.
-pub fn params(percent: u32) -> [f32; 3] {
-    [12.0, 140.0, WIDEST * percent.min(100) as f32 / 100.0]
-}
+/// in half-size pixels): the most there is (100 percent; less blends less of it over the sharp scene, `uniform`).
+pub const PARAMS: [f32; 3] = [12.0, 140.0, 4.5];
 
 // The sky (depth at the clear value) blurs as the farthest scenery does.
 const WGSL: &str = r#"
 struct U {
     // x: the focus distance; y: blur start past it; z: the ramp to full; w: the widest blur (half-size pixels).
     f: vec4<f32>,
-    // x, y: the projection's near and far planes.
+    // x, y: the projection's near and far planes; z: how much of the blur goes over the sharp scene (the percent).
     lin: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
@@ -88,7 +83,7 @@ fn depth_at(px: vec2<i32>) -> f32 {
     let k = coc(depth_at(vec2<i32>(floor(i.pos.xy))));
     if (k <= 0.0) { discard; }
     let at = i.pos.xy * 0.5 / vec2<f32>(textureDimensions(src));
-    return vec4<f32>(textureSampleLevel(src, samp, at, 0.0).rgb, smoothstep(0.0, 1.0, k));
+    return vec4<f32>(textureSampleLevel(src, samp, at, 0.0).rgb, smoothstep(0.0, 1.0, k) * u.lin.z);
 }
 "#;
 
@@ -111,9 +106,10 @@ pub struct Dof {
 
 /// The uniform for `frame` at `strength` (percent): the focus is the eye's distance to the camera's target.
 pub fn uniform(frame: &Frame, strength: u32) -> [f32; 8] {
-    let [start, ramp, widest] = params(strength);
+    let [start, ramp, widest] = PARAMS;
     let focus = frame.eye.distance(frame.target);
-    [focus, start, ramp, widest, super::NEAR, super::FAR, 0.0, 0.0]
+    let amount = strength.min(100) as f32 / 100.0;
+    [focus, start, ramp, widest, super::NEAR, super::FAR, amount, 0.0]
 }
 
 impl Dof {
@@ -270,10 +266,10 @@ mod tests {
         let f =
             Frame { view_proj: cam.view_proj(1.0), eye: cam.eye, target: cam.target, fog: None, sun: None, shade: 0.0 };
         let u = uniform(&f, 100);
-        assert!((u[0] - 8.0).abs() < 1e-5 && u[1] == 12.0 && u[3] == WIDEST);
-        // Less is a narrower blur over the same distances; more than 100 is 100.
-        assert_eq!(uniform(&f, 50)[1..4], [12.0, 140.0, WIDEST * 0.5]);
-        assert_eq!(uniform(&f, 250)[3], WIDEST);
+        assert!((u[0] - 8.0).abs() < 1e-5 && u[1..4] == PARAMS && u[6] == 1.0);
+        // Less blends less of the same blur over the sharp scene; more than 100 is 100.
+        assert_eq!((uniform(&f, 50)[1..4].to_vec(), uniform(&f, 50)[6]), (PARAMS.to_vec(), 0.5));
+        assert_eq!(uniform(&f, 250)[6], 1.0);
     }
 
     /// Stripes at the focus stay as they are; the same stripes far behind are averaged toward grey by the gather.

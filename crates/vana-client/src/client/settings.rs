@@ -2234,7 +2234,7 @@ impl SettingsUi {
 impl SettingsUi {
     /// A plant's share the config holds between the stops is a stop of its own while it is kept.
     fn own_stop(&self, r: &mut Row) {
-        if matches!(r.val, Val::GrassPlant(_)) {
+        if matches!(r.val, Val::GrassPlant(_) | Val::Dof) {
             let x = self.get(r.val);
             if let Err(i) = r.choices.binary_search_by_key(&x, |c| c.0) {
                 r.choices.insert(i, (x, x.to_string()));
@@ -2373,6 +2373,7 @@ fn range(r: &Row) -> bool {
             | Val::ModernScale
             | Val::PadDeadZone
             | Val::GrassPlant(_)
+            | Val::Dof
             | Val::Tool("0029")
     )
 }
@@ -3686,6 +3687,24 @@ mod tests {
         assert_eq!(ui.mods_rows(false).0.iter().map(|r| r.0.as_str()).collect::<String>(), "bc");
         assert!(ui.mod_move(0, false));
         assert_eq!(names(&ui), "cab");
+    }
+
+    /// Depth of Field is a slider of percents (Off, 10% .. 100%); a hand-set percent between them is a stop of its own,
+    /// and it stores as `depth_of_field`.
+    #[test]
+    fn dof_slider() {
+        let c = Config { depth_of_field: 45, ..Config::default() };
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.enhanced = true;
+        let r = ui.find("Depth of Field").expect("row");
+        assert!(matches!(SettingsUi::ctl(&r), Ctl::Slider) && range(&r));
+        assert_eq!(r.choices.first().map(|c| c.0), Some(0));
+        assert_eq!(r.choices.last().map(|c| c.0), Some(100));
+        assert!(r.choices.iter().any(|c| c.0 == 45));
+        ui.set(Val::Dof, 70);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        assert_eq!(back.depth_of_field, 70);
     }
 
     /// The installed material pack lists after the DAT packs (not on Mods), its ON / OFF the Material Maps setting,
