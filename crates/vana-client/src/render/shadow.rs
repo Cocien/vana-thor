@@ -216,9 +216,9 @@ fn face_normal(wp: vec3<f32>) -> vec3<f32> {
 
 // The darkness `dark` a shadow keeps where the world shadows already shade the ground (ours): a character in a
 // building's or tree's shade has lost the sun it would block, so retail's beyond the characters' map cast none there
-// either. Only the sun's part of the shadow goes
-// (point-light shadows stay), and only as much as the world shadows darken at their strength (faint by moonlight,
-// easing out at dawn and dusk as the scenery's shade does). Texels with no darkness skip the map taps.
+// either. Only the sun's part of the shadow goes (point-light shadows stay), and only as much as the world shadows
+// darken at their strength (faint by moonlight, easing out at dawn and dusk as the scenery's shade does). Texels with
+// no darkness skip the map taps.
 fn sun_kept(i: VOut, n: vec3<f32>, dark: vec3<f32>) -> vec3<f32> {
     let part = i.sun * clamp(wsh.info.x / WS_STRENGTH, 0.0, 1.0);
     if (part <= 0.0 || all(dark <= vec3<f32>(0.0))) {
@@ -961,7 +961,8 @@ mod tests {
     }
 
     /// Beyond the characters' map retail's shadow stands in, and in the world shadows' shade it casts none from the
-    /// sun (the character has lost the sun it would block); a light other than the sun (here the mannequin's straight-down one) still casts it.
+    /// sun (the character has lost the sun it would block); a light other than the sun (here the mannequin's
+    /// straight-down one) still casts it.
     #[test]
     fn world_shade_takes_retail_sun_shadow() {
         let Some(lit) = darkening(false, false, false) else { return };
