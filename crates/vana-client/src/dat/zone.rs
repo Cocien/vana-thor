@@ -526,6 +526,14 @@ impl Texture {
         })
     }
 
+    /// The RGBA8 pixels without keeping a DXT image's decode (for a one-off look at them).
+    pub fn pixels(&self) -> std::borrow::Cow<'_, [u8]> {
+        match (self.rgba.get(), &self.dxt) {
+            (None, Some((dxt3, b))) => decode_dxt(b, self.width, self.height, *dxt3).into(),
+            _ => self.rgba().into(),
+        }
+    }
+
     pub fn rgba_mut(&mut self) -> &mut Vec<u8> {
         self.rgba();
         self.rgba.get_mut().expect("set by rgba()")

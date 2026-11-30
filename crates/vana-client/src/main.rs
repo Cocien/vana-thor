@@ -17,6 +17,8 @@ mod eventdump;
 mod flashshot;
 mod fx;
 mod gamecfg;
+mod grass;
+mod grassmap;
 mod install;
 mod installs;
 mod itemshot;
@@ -491,6 +493,20 @@ enum Cmd {
         width: u32,
         #[arg(long, default_value_t = 720)]
         height: u32,
+    },
+    /// Where Enhanced Graphics' grass would grow in zones (grass.rs), from above: grass-ZONE.png in --out-dir.
+    GrassMap {
+        /// Scene numbers (as zone-shot's).
+        #[arg(required = true)]
+        zones: Vec<u32>,
+        /// The share of the places shown, 0 to 1.
+        #[arg(long, default_value_t = 0.5)]
+        density: f32,
+        /// Dry grass counts too, whatever the zone.
+        #[arg(long)]
+        dry: bool,
+        #[arg(long)]
+        out_dir: PathBuf,
     },
     /// A GPU-skinned Hume in a zone at an hour with the target flash at k 0 / 0.5 / 1 (flash_k*.png in --out-dir).
     FlashShot {
@@ -2588,6 +2604,7 @@ fn main() -> Result<()> {
             anyhow::ensure!(v.len() == 3, "--pos wants x,y,z");
             clothshot::run(file, zone, hour, [v[0], v[1], v[2]], steps, &out_dir)
         }
+        Cmd::GrassMap { zones, density, dry, out_dir } => grassmap::run(&zones, density, dry, &out_dir),
         Cmd::ActorShot { case, place, hour, camera, pos, yaw, weather, lamp, group, out_dir, width, height } => {
             let lamps = lamp
                 .iter()
