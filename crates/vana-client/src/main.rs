@@ -18,6 +18,7 @@ mod flashshot;
 mod fx;
 mod gamecfg;
 mod grass;
+mod grasslib;
 mod grassmap;
 mod install;
 mod installs;
@@ -1932,8 +1933,21 @@ fn main() -> Result<()> {
                     r.now = sway_t;
                     let wet = render::rain::grass_light(render::scenefx::Want::from_env().wet, 1.0);
                     let shape = render::grass::Shape::of(eg.grass_height, eg.grass_width, sway, wet);
+                    let look = render::grass::Look {
+                        setting: eg.grass,
+                        range: eg.grass_range,
+                        shares: eg.grass_plants,
+                        shape,
+                    };
                     let field = grass::Field::build(&scene, grass::colours_of(zone));
-                    r.prepare_grass(gpu, eg.grass, zone as u16, camera.eye, shape, true, move || Ok(field));
+                    let source = || render::grass::Source {
+                        field: Box::new(move || Ok(field)),
+                        plant: {
+                            let dir = cfg.ffxi_dir();
+                            Box::new(move |i| grasslib::read(&dat::DatIndex::open(&dir)?, i))
+                        },
+                    };
+                    r.prepare_grass(gpu, &look, zone as u16, camera.eye, true, source);
                     println!("grass: squares, tufts held, tufts drawn {:?}", r.grass_stats(&camera, 16.0 / 9.0));
                 }
                 if let Some((id, s)) = &sub_scene {

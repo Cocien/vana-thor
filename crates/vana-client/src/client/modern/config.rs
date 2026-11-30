@@ -59,7 +59,7 @@ const ENHANCED: &str = "Enhanced Graphics";
 
 /// The topic pages: (group, name, lines). Every retail setting of the old list and every row of ours has one place
 /// (the test `every_setting_has_a_page`).
-const PAGES: [(&str, &str, &[Item]); 15] = [
+const PAGES: [(&str, &str, &[Item]); 16] = [
     (
         "Game",
         "Gameplay",
@@ -265,7 +265,38 @@ const PAGES: [(&str, &str, &[Item]); 15] = [
             Ours("Grass"),
             Ours("Grass Height"),
             Ours("Grass Width"),
+            Ours("Grass Range"),
             Ours("Draw Distance"),
+        ],
+    ),
+    (
+        ENHANCED,
+        "Grass Library",
+        &[
+            Head("Grass Plants"),
+            Ours("Blades"),
+            Ours("La Theine Grass"),
+            Ours("Sarutabaruta Grass"),
+            Ours("Sarutabaruta [S] Grass"),
+            Ours("Windurst Grass"),
+            Ours("Beadeaux Grass"),
+            Ours("Riverne Grass"),
+            Ours("Ghoyu's Straw"),
+            Ours("Promyvion Grass"),
+            Head("Tall Grass"),
+            Ours("Altepa Reeds"),
+            Ours("Yhoator Reeds"),
+            Ours("Aydeewa Reeds"),
+            Ours("Batallia [S] Barley"),
+            Ours("Ronfaure [S] Oats"),
+            Head("Leaves & Weeds"),
+            Ours("Yuhtunga Leaves"),
+            Ours("Giddeus Fronds"),
+            Ours("Giddeus Spears"),
+            Ours("Boyahda Sprouts"),
+            Ours("Caedarva Weeds"),
+            Ours("Teriggan Brush"),
+            Ours("Ronfaure Shoots"),
         ],
     ),
 ];

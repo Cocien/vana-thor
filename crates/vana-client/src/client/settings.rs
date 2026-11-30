@@ -36,6 +36,8 @@ pub struct Settings {
     pub grass: u32,
     pub grass_height: u32,
     pub grass_width: u32,
+    pub grass_range: u32,
+    pub grass_plants: std::collections::BTreeMap<String, u32>,
     pub reflections: bool,
     pub reflect_floors: bool,
     pub bloom: u32,
@@ -96,6 +98,8 @@ impl Settings {
             grass: c.grass,
             grass_height: c.grass_height,
             grass_width: c.grass_width,
+            grass_range: c.grass_range,
+            grass_plants: c.grass_plants.clone(),
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
             bloom: c.bloom,
@@ -153,6 +157,8 @@ impl Settings {
         c.grass = self.grass;
         c.grass_height = self.grass_height;
         c.grass_width = self.grass_width;
+        c.grass_range = self.grass_range;
+        c.grass_plants = self.grass_plants.clone();
         c.reflections = self.reflections;
         c.reflect_floors = self.reflect_floors;
         c.bloom = self.bloom;
@@ -225,6 +231,10 @@ enum Val {
     /// Its blades' size (config `grass_height`, `grass_width`).
     GrassHeight,
     GrassWidth,
+    /// How far it reaches (config `grass_range`).
+    GrassRange,
+    /// How much of it a plant of grasslib::PLANTS is (config `grass_plants`).
+    GrassPlant(usize),
     Reflections,
     Bloom,
     HeightFog,
@@ -507,7 +517,34 @@ const GRASS_SIZES: &[(u32, &str)] = &[
     (300, "300%"),
 ];
 
-const TABS: [&str; 14] = [
+/// A plant's share of the grass.
+const GRASS_SHARES: &[(u32, &str)] = &[
+    (0, "0"),
+    (10, "10"),
+    (20, "20"),
+    (30, "30"),
+    (40, "40"),
+    (50, "50"),
+    (60, "60"),
+    (70, "70"),
+    (80, "80"),
+    (90, "90"),
+    (100, "100"),
+];
+
+/// The Grass Library pages' rows, seven plants a page.
+const fn plant_rows<const N: usize>(first: usize) -> [SRow; N] {
+    let mut out = [const { row("", "", Val::Grass, GRASS_SHARES, When::Now) }; N];
+    let mut k = 0;
+    while k < N {
+        let p = &crate::grasslib::PLANTS[first + k];
+        out[k] = row(p.name, p.help, Val::GrassPlant(first + k), GRASS_SHARES, When::Now);
+        k += 1;
+    }
+    out
+}
+
+const TABS: [&str; 17] = [
     "General",
     "Screen",
     "Textures",
@@ -519,15 +556,18 @@ const TABS: [&str; 14] = [
     "Enhanced World",
     "Enhanced Effects",
     "Enhanced Scenery",
+    "Grass Library 1",
+    "Grass Library 2",
+    "Grass Library 3",
     "Upscaling",
     "DAT Packs",
     "Mods",
 ];
 /// Enhanced Graphics' pages (crate::enhanced): left out on an adapter that can't run it.
-const ENHANCED: [usize; 3] = [8, 9, 10];
+const ENHANCED: [usize; 6] = [8, 9, 10, 11, 12, 13];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
-const PACKS: usize = 12;
-const MODS: usize = 13;
+const PACKS: usize = 15;
+const MODS: usize = 16;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
@@ -841,6 +881,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row("Grass Width", "How wide the blades of the Grass setting are (not retail).", GrassWidth, GRASS_SIZES, Now),
         row(
+            "Grass Range",
+            "How far the grass of the Grass setting reaches, in yalms. Auto follows Grass: 32 at Low, 48 at Medium, 64 at High. Farther costs more speed and memory (not retail).",
+            GrassRange,
+            &[(0, "Auto"), (32, "32"), (48, "48"), (64, "64"), (96, "96"), (128, "128")],
+            Now,
+        ),
+        row(
             "Draw Distance",
             "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
             DrawDistance,
@@ -848,6 +895,10 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
     ];
+    // What the grass is (grasslib.rs), seven plants a page.
+    const GRASS_1: &[SRow] = &plant_rows::<7>(0);
+    const GRASS_2: &[SRow] = &plant_rows::<7>(7);
+    const GRASS_3: &[SRow] = &plant_rows::<{ crate::grasslib::COUNT - 14 }>(14);
     // Enhanced Graphics' effects over the 3D world (render/scenefx.rs, the screen pass).
     const ENHANCED_EFFECTS: &[SRow] = &[
         row(
@@ -1016,8 +1067,11 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             ENHANCED_WORLD,
             ENHANCED_EFFECTS,
             ENHANCED_SCENERY,
+            GRASS_1,
+            GRASS_2,
+            GRASS_3,
             UPSCALING,
-        ][tab.min(11)],
+        ][tab.min(14)],
     }
 }
 
@@ -1379,6 +1433,8 @@ impl SettingsUi {
             Val::Grass => self.s.grass,
             Val::GrassHeight => self.s.grass_height,
             Val::GrassWidth => self.s.grass_width,
+            Val::GrassRange => self.s.grass_range,
+            Val::GrassPlant(i) => crate::grasslib::shares(&self.s.grass_plants)[i].into(),
             Val::Reflections => self.s.reflections as u32 + (self.s.reflections && self.s.reflect_floors) as u32,
             Val::Bloom => self.s.bloom,
             Val::HeightFog => self.s.height_fog,
@@ -1472,6 +1528,16 @@ impl SettingsUi {
             Val::Grass => self.s.grass = x,
             Val::GrassHeight => self.s.grass_height = x,
             Val::GrassWidth => self.s.grass_width = x,
+            Val::GrassRange => self.s.grass_range = x,
+            // The default's share is not kept.
+            Val::GrassPlant(i) => {
+                let key = crate::grasslib::PLANTS[i].key;
+                if x == crate::grasslib::DEFAULT[i] as u32 {
+                    self.s.grass_plants.remove(key);
+                } else {
+                    self.s.grass_plants.insert(key.into(), x);
+                }
+            }
             Val::Reflections => (self.s.reflections, self.s.reflect_floors) = (x != 0, x >= 2),
             Val::Bloom => self.s.bloom = x,
             Val::HeightFog => self.s.height_fog = x,
@@ -2279,6 +2345,7 @@ fn range(r: &Row) -> bool {
             | Val::ModernOpacity
             | Val::ModernScale
             | Val::PadDeadZone
+            | Val::GrassPlant(_)
             | Val::Tool("0029")
     )
 }
@@ -3658,6 +3725,35 @@ mod tests {
         assert_eq!((back.lighting, old("lamp_lights"), old("smooth_lights")), (1, Some(true), Some(false)));
     }
 
+    /// The Grass Library's pages: a plant a row, its share stored by its key, the default's not.
+    #[test]
+    fn grass_library_rows() {
+        use crate::grasslib::{COUNT, DEFAULT, PLANTS, shares};
+        let c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let labels: Vec<String> = (11..14)
+            .flat_map(|t| {
+                ui.goto(t, 1);
+                assert!(ui.rows().len() <= 7);
+                ui.rows().into_iter().map(|r| r.label).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(labels, PLANTS.iter().map(|p| p.name.to_string()).collect::<Vec<_>>());
+        assert_eq!(labels.len(), COUNT);
+        ui.item_set("Riverne Grass", 4, true);
+        ui.item_set("Blades", 0, true);
+        assert!(ui.dirty);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        let s = shares(&back.grass_plants);
+        assert_eq!((s[0], s[6], back.grass_plants.len()), (0, 40, 2));
+        ui.item_set("Riverne Grass", 0, true);
+        ui.item_set("Blades", 10, true);
+        ui.item_set("Grass Range", 4, true);
+        ui.s.store(&mut back);
+        assert_eq!((shares(&back.grass_plants), back.grass_plants.len(), back.grass_range), (DEFAULT, 0, 96));
+    }
+
     /// Where the adapter can't run Enhanced Graphics its pages and Neural Rendering are left out (the saved values
     /// kept), the pages after them turn as before, and the GPU row says why in plain words.
     #[test]
@@ -3680,6 +3776,9 @@ mod tests {
             "Bloom",
             "Draw Distance",
             "Grass",
+            "Grass Range",
+            "Blades",
+            "Riverne Grass",
             "Material Maps",
             "Anti-aliasing",
             "Neural Rendering",

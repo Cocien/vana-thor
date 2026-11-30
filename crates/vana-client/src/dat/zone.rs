@@ -602,6 +602,11 @@ pub(crate) fn decode_dxt(data: &[u8], w: u32, h: u32, dxt3: bool) -> Vec<u8> {
     out
 }
 
+/// An IMG chunk's name alone.
+pub fn img_name(p: &[u8]) -> String {
+    if p.len() < 17 { String::new() } else { name_at(p, 1, 16) }
+}
+
 /// IMG chunk: 57-byte header (flag, 16-char name, then a BITMAPINFOHEADER: width @21, height @25, bit count @31),
 /// then DXT data, or rows bottom-up of 4- or 8-bit palette indices (a BGRA palette first) or 24- / 32-bit BGR(A).
 pub fn parse_img(p: &[u8]) -> Result<Texture> {

@@ -1610,8 +1610,10 @@ fn cs_cull_compact(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocati
 struct GrassU {
     // x: density, y: range, z: height, w: sway (0 still).
     info: vec4<f32>,
-    // x: the blades' width (1 as made); y: the light they keep (less on wet ground).
+    // x: the blades' width (1 as made); y: the light they keep (less on wet ground); z: the plants' height (1 as made).
     more: vec4<f32>,
+    // The plants' width and height by layer (render/grass.rs sizes).
+    sizes: array<vec4<f32>, 29>,
 };
 @group(2) @binding(0) var<uniform> grass_u: GrassU;
 
@@ -1700,6 +1702,120 @@ fn vs_grass(v: GrassIn) -> VertexOut {
     out.depth = out.clip.w;
     out.flash = vec2<f32>(0.0, 1.0);
     return out;
+}
+
+// The library's plants (grasslib.rs): a tuft is two crossed quads with the plant's picture, cut out by its alpha.
+@group(2) @binding(1) var plant_tex: texture_2d_array<f32>;
+@group(2) @binding(2) var plant_samp: sampler;
+
+struct PlantCorner {
+    world: vec3<f32>,
+    // How far the tuft has grown (0 none).
+    grown: f32,
+    // The picture's place, its layer in u (plant_uv), and how far up the plant it is.
+    uv: vec2<f32>,
+    up: f32,
+};
+
+// A corner of a plant at clock `now`: 0 1 at the root, 2 3 at the top, then the second quad's.
+fn plant_corner(v: GrassIn, now: f32) -> PlantCorner {
+    let h = grass_hash(v.pos.xz * 5.1);
+    let d = distance(v.pos.xz, u.eye.xz);
+    let reach = 1.0 - smoothstep(0.8 * grass_u.info.y, grass_u.info.y, d);
+    let grown = clamp((grass_keep(d) - v.shape.w) / 0.06, 0.0, 1.0) * reach;
+    let layer = u32(v.ground.a * 255.0 + 0.5);
+    let scale = (0.75 + 0.5 * h.x) * v.shape.z * grown;
+    let tall = grass_u.sizes[layer].y * grass_u.more.z * scale;
+    let half = 0.5 * grass_u.sizes[layer].x * grass_u.more.x * scale;
+    let corner = v.vi % 4u;
+    let k = f32(corner / 2u);
+    let sign = select(-1.0, 1.0, corner % 2u == 1u);
+    // The second quad a little off square, so no two plants line up.
+    let a = h.z * 6.2832 + f32(v.vi / 4u) * (1.2 + 0.7 * h.w);
+    let side = vec3<f32>(cos(a), 0.0, sin(a)) * (sign * half);
+    let t = now / 60.0;
+    let wave = sin(t * 1.7 + v.pos.x * 0.31 + v.pos.z * 0.17) + 0.5 * sin(t * 3.1 + v.pos.z * 0.83 + h.y * 2.0);
+    let sway = vec3<f32>(0.8, 0.0, 0.6) * (wave * 0.08 * grass_u.info.w * tall * k);
+    var world = v.pos + side + sway;
+    // Its foot lies along the ground's slope (y points down).
+    let nxz = v.shape.xy * 2.0 - 1.0;
+    let ny = sqrt(max(1.0 - dot(nxz, nxz), 0.25));
+    world.y = world.y + dot(nxz, side.xz) / ny - tall * k + 0.02;
+    var out: PlantCorner;
+    out.world = world;
+    out.grown = grown;
+    let across = select(0.0, 1.0, (sign > 0.0) == (h.w > 0.5));
+    out.uv = vec2<f32>(2.0 * f32(layer) + across, 1.0 - k);
+    out.up = k;
+    return out;
+}
+
+// The picture's texel from a plant's uv (u: twice the layer, then 0..1 across).
+fn plant_texel(uv: vec2<f32>) -> vec4<f32> {
+    let layer = floor(uv.x * 0.5 + 0.25);
+    return textureSampleBias(plant_tex, plant_samp, vec2<f32>(uv.x - 2.0 * layer, uv.y), i32(layer), u.lod.x);
+}
+
+@vertex
+fn vs_plant(v: GrassIn) -> VertexOut {
+    let c = plant_corner(v, u.area_info.y);
+    var out: VertexOut;
+    out.world = c.world;
+    out.clip = u.view_proj * vec4<f32>(c.world, 1.0);
+    if (c.grown <= 0.0) {
+        out.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    out.uv = c.uv;
+    // Darker at the root, among the others, and on dark ground (a plant of a bright zone would glow in a dark one).
+    let ground = clamp(0.35 + 1.6 * dot(v.ground.rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.45, 1.15);
+    out.color = vec4<f32>(v.light.rgb * (mix(0.65, 1.0, c.up) * ground * grass_u.more.y), 1.0);
+    let nxz = v.shape.xy * 2.0 - 1.0;
+    out.normal = normalize(vec3<f32>(nxz.x, -sqrt(max(1.0 - dot(nxz, nxz), 0.01)), nxz.y));
+    out.nscale = 1.0;
+    out.lights = v.lights;
+    if (u.modes.y < 0.5 && any(v.lights != vec4<u32>(0u))) {
+        out.point = clamp(v.light.rgb * ff_points(v.lights, c.world, out.normal), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    out.area = u32(v.light.a * 255.0 + 0.5);
+    out.range = distance(c.world, u.eye.xyz);
+    out.depth = out.clip.w;
+    out.flash = vec2<f32>(0.0, 1.0);
+    return out;
+}
+
+@fragment
+fn fs_plant(in: VertexOut) -> @location(0) vec4<f32> {
+    let t = plant_texel(in.uv);
+    if (t.a <= 96.0 / 255.0) {
+        discard;
+    }
+    if (u.sun.w > 0.5) {
+        return lit_zone(in, vec4<f32>(t.rgb, 1.0));
+    }
+    return shade(in, vec4<f32>(t.rgb, 1.0) * in.color * 2.0);
+}
+
+@vertex
+fn vs_plant_motion(v: GrassIn) -> MotionOut {
+    let c = plant_corner(v, u.area_info.y);
+    let p = plant_corner(v, motion_u.size.z);
+    var out: MotionOut;
+    out.clip = u.view_proj * vec4<f32>(c.world, 1.0);
+    if (c.grown <= 0.0) {
+        out.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    out.cur = motion_u.vp * vec4<f32>(c.world, 1.0);
+    out.prev = motion_u.prev_vp * vec4<f32>(p.world, 1.0);
+    out.uv = c.uv;
+    return out;
+}
+
+@fragment
+fn fs_plant_motion(i: MotionOut) -> @location(0) vec4<f32> {
+    if (plant_texel(i.uv).a <= 96.0 / 255.0) {
+        discard;
+    }
+    return motion_px(i);
 }
 
 // The upscaler's motion of the sway: the blade now and at last frame's clock.

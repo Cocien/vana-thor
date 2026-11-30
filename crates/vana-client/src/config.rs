@@ -459,6 +459,10 @@ pub struct Config {
     /// With `grass`: the blades' height and width, percent (100 as made).
     pub grass_height: u32,
     pub grass_width: u32,
+    /// With `grass`: how far it reaches in yalms, 0 by `grass`.
+    pub grass_range: u32,
+    /// With `grass`: how much of it each plant is, 0..100 by its key (grasslib.rs); one left out keeps the default.
+    pub grass_plants: std::collections::BTreeMap<String, u32>,
     /// Reflections on water (render/reflect.rs). Not a retail option.
     pub reflections: bool,
     /// With `reflections`, polished floors reflect too (render/reflect.rs). Not a retail option.
@@ -862,6 +866,8 @@ impl Default for Config {
             grass: 0,
             grass_height: 100,
             grass_width: 100,
+            grass_range: 0,
+            grass_plants: Default::default(),
             reflections: false,
             reflect_floors: false,
             bloom: 0,

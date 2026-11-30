@@ -5745,32 +5745,31 @@ impl ZoneRenderer {
         self.ssao.get_or_insert_with(|| ssao::Ssao::new(gpu, format)).resize(gpu, size);
     }
 
-    /// Grass (ours) at config `grass` around the camera in scene `scene`, or off; `load` builds the scene's ground on a
-    /// worker. `wait`: until all in reach is there (the shot tools).
-    #[allow(clippy::too_many_arguments)]
+    /// Grass (ours) as the config wants it around the camera in scene `scene`, or off; `source` is what a worker reads
+    /// the scene's ground and the plants from. `wait`: until all in reach is there (the shot tools).
     pub fn prepare_grass(
         &mut self,
         gpu: &Gpu,
-        setting: u32,
+        look: &grass::Look,
         scene: u16,
         eye: Vec3,
-        shape: grass::Shape,
         wait: bool,
-        load: impl FnOnce() -> Result<crate::grass::Field> + Send + 'static,
+        source: impl FnOnce() -> grass::Source,
     ) {
-        let Some(level) = grass::level(setting).map(|l| l.within(self.clip[0])) else {
+        let Some(level) = grass::level(look.setting, look.range).map(|l| l.within(self.clip[0])) else {
             self.grass = None;
             return;
         };
         if self.grass.as_ref().is_none_or(|g| !g.matches(scene)) {
             let pipe = gpu.pipes.grass(self.color_format);
-            self.grass = Some(grass::Grass::new(gpu, pipe, scene, level, load));
+            self.grass = Some(grass::Grass::new(gpu, pipe, scene, level, source()));
         }
         if let Some(g) = &mut self.grass {
             g.set_level(level);
             // The lamps Lighting Enhanced lit, as the ground's instances have them (apply_lamps).
             g.set_lamps(&self.lamps_last);
-            g.update(gpu, eye, shape, wait);
+            g.set_shares(look.shares);
+            g.update(gpu, eye, look.shape, wait);
         }
     }
 
@@ -6844,9 +6843,22 @@ mod faded_tests {
             fov_y: 1.0,
         };
         let shape = super::grass::Shape::of(100, 100, 1.0, 1.0);
-        for setting in [3, 1, 0] {
-            let field = crate::grass::test_meadow();
-            r.prepare_grass(&gpu, setting, 1, camera.eye, shape, true, move || Ok(field));
+        // The blades alone, then with two plants (one can't be read), then off.
+        let mut plants = crate::grasslib::DEFAULT;
+        (plants[6], plants[7]) = (100, 100);
+        for (setting, shares) in [(3, crate::grasslib::DEFAULT), (1, plants), (0, plants)] {
+            let look = super::grass::Look { setting, range: 0, shares, shape };
+            let source = || super::grass::Source {
+                field: Box::new(|| Ok(crate::grass::test_meadow())),
+                plant: Box::new(|i| {
+                    anyhow::ensure!(i == 6, "no plant");
+                    let mip = |k: u32| vec![200u8; ((crate::grasslib::SIDE >> k).pow(2) * 4) as usize];
+                    Ok(vec![(0..crate::grasslib::MIPS).map(mip).collect(); 2])
+                }),
+            };
+            r.prepare_grass(&gpu, &look, 1, camera.eye, true, source);
+            let there = r.grass.as_ref().map(|g| g.there());
+            assert_eq!(there, (setting != 0).then(|| if setting == 1 { vec![6] } else { vec![] }));
             let drawn = r.grass_stats(&camera, 1.0).map(|s| s.2);
             assert_eq!(drawn.is_some_and(|n| n > 0), setting != 0, "{setting}: {drawn:?}");
             r.motion_target = Some(super::upscale::MotionTarget {
