@@ -83,6 +83,10 @@ pub struct Tuft {
     /// render/mod.rs gives its placement.
     pub lights: [u8; 4],
     pub area: u8,
+    /// Which plant it is (0..1 over the plants' shares; alike within a patch for half the tufts, so plants stand in
+    /// drifts), and a draw of its own.
+    pub pick: f32,
+    pub own: f32,
 }
 
 /// A ground texture's small copy, RGBA (a solid layer's alpha is not coverage and is not read).
@@ -270,6 +274,20 @@ fn area_keys(scene: &ZoneScene) -> Vec<u32> {
 fn light_slot(keys: &[u32], key: u32) -> u8 {
     let known = keys.iter().take(255).position(|&k| k == key);
     known.filter(|_| key != 0 && key as u8 != b'c').map_or(0, |i| i as u8 + 1)
+}
+
+/// A patch's side in cells (3 units), over which the tufts of one mind pick alike.
+const PATCH: i32 = 9;
+
+/// Which plant a cell's tuft is (0..1): for half of them its own draw `d`, else its patch's, the patches' edges torn.
+fn pick(d: f32, own: f32, cell: (i32, i32)) -> f32 {
+    if d < 0.5 {
+        return 2.0 * d;
+    }
+    // The rest of `d` and `own` shift it, up to half a patch.
+    let shift = |v: f32| ((v - v.floor() - 0.5) * PATCH as f32) as i32;
+    let (x, z) = (cell.0 + shift(2.0 * d), cell.1 + shift(own * 16.0));
+    draws(x.div_euclid(PATCH) ^ 0x51_7cc1, z.div_euclid(PATCH))[0]
 }
 
 /// Where a cell's candidate stands (x, z).
@@ -468,7 +486,8 @@ impl Field {
                 if !is_grass(ground, self.colours) || !self.floors.grows(top.pos) {
                     continue;
                 }
-                let rank = draws(cell.0, cell.1)[2];
+                let d = draws(cell.0, cell.1);
+                let (rank, own) = (d[2], draws(cell.1 ^ 0x2f_6e2b, cell.0)[0]);
                 let slope = ((-top.normal.y - MIN_UP) / (0.94 - MIN_UP)).clamp(0.0, 1.0);
                 let size = 0.4 + 0.6 * slope;
                 let tuft = Tuft {
@@ -480,6 +499,8 @@ impl Field {
                     light: top.light,
                     lights: top.lights,
                     area: top.area,
+                    pick: pick(d[3], own, cell),
+                    own,
                 };
                 by_cell.entry(cell).or_default().push(spots.len() as u32);
                 spots.push(Spot { cell, tuft });
@@ -642,6 +663,25 @@ mod tests {
         // Away from the quad's edge every tuft stands whole; along it they are shorter.
         assert!(t.iter().filter(|t| t.pos.x > 2.0 && t.pos.z > 2.0).all(|t| t.size == 1.0));
         assert!(t.iter().filter(|t| t.pos.x < 0.3).all(|t| t.size < 1.0));
+    }
+
+    /// The plants' picks fill 0..1 evenly, and tufts near each other pick alike more than far ones.
+    #[test]
+    fn picks() {
+        let mut bins = [0u32; 4];
+        let (mut near, mut all) = (0, 0);
+        let at = |x: i32, z: i32| pick(draws(x, z)[3], draws(z, x)[0], (x, z));
+        for z in 0..300 {
+            for x in 0..300 {
+                let p = at(x, z);
+                assert!((0.0..1.0).contains(&p));
+                bins[(p * 4.0) as usize] += 1;
+                near += ((p - at(x + 1, z)).abs() < 0.01) as u32;
+                all += ((p - at(x + 60, z)).abs() < 0.01) as u32;
+            }
+        }
+        assert!(bins.iter().all(|&b| (b as f32 / 22500.0 - 1.0).abs() < 0.12), "{bins:?}");
+        assert!(near > 3 * all, "{near} {all}");
     }
 
     /// Neighbouring squares share no place and leave no seam: a tuft by the border knows what grows past it.

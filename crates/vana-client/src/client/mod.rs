@@ -22063,8 +22063,10 @@ fn shadow_setup(
             sway,
             crate::render::rain::grass_light(eg.wet_ground, w.wetness.wet),
         );
-        let load = move || crate::grass::Field::read(&index, scene as u32);
-        r.prepare_grass(&gfx.gpu, eg.grass, scene, camera.eye, shape, false, load);
+        let look =
+            crate::render::grass::Look { setting: eg.grass, range: eg.grass_range, shares: eg.grass_plants, shape };
+        let source = || crate::render::grass::Source::game(index, scene as u32);
+        r.prepare_grass(&gfx.gpu, &look, scene, camera.eye, false, source);
     }
     // Indirect Light (ours, render/probes.rs): probes around our character, baked from the ground's collision.
     let ground = w.ground.as_ref();

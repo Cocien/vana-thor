@@ -63,6 +63,9 @@ pub struct Enhanced {
     /// The blades' height and width in percent.
     pub grass_height: u32,
     pub grass_width: u32,
+    /// How far it reaches in yalms (0 by `grass`), and how much of it each plant is.
+    pub grass_range: u32,
+    pub grass_plants: crate::grasslib::Shares,
     pub reflections: bool,
     pub reflect_floors: bool,
     pub material_maps: u32,
@@ -88,6 +91,8 @@ impl Enhanced {
         grass: 0,
         grass_height: 100,
         grass_width: 100,
+        grass_range: 0,
+        grass_plants: crate::grasslib::DEFAULT,
         reflections: false,
         reflect_floors: false,
         material_maps: 0,
@@ -112,6 +117,8 @@ impl Enhanced {
             grass: c.grass,
             grass_height: c.grass_height,
             grass_width: c.grass_width,
+            grass_range: c.grass_range,
+            grass_plants: crate::grasslib::shares(&c.grass_plants),
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
             material_maps: c.material_maps,
@@ -164,6 +171,20 @@ impl Enhanced {
         num("GRASS", &mut e.grass)?;
         num("GRASS_HEIGHT", &mut e.grass_height)?;
         num("GRASS_WIDTH", &mut e.grass_width)?;
+        num("GRASS_RANGE", &mut e.grass_range)?;
+        // FFXI_EG_GRASS_PLANTS=blades=50,riverne=100
+        if let Some(s) = var("FFXI_EG_GRASS_PLANTS") {
+            let mut map = std::collections::BTreeMap::new();
+            for part in s.split(',') {
+                let known = |k: &str| crate::grasslib::PLANTS.iter().any(|p| p.key == k);
+                let pair = part.split_once('=').map(|(k, v)| (k.trim(), v.trim().parse::<u32>()));
+                let Some((k, Ok(v))) = pair.filter(|p| known(p.0)) else {
+                    anyhow::bail!("FFXI_EG_GRASS_PLANTS={s}: {part}");
+                };
+                map.insert(k.to_string(), v);
+            }
+            e.grass_plants = crate::grasslib::shares(&map);
+        }
         flag("REFLECTIONS", &mut e.reflections)?;
         flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
         num("MATERIAL_MAPS", &mut e.material_maps)?;
@@ -238,5 +259,10 @@ mod tests {
         let e = Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "2"), ("FFXI_EG_SSAO", "1")])).unwrap();
         assert_eq!((e.shadows, e.ssao, e.lighting), (2, true, 0));
         assert!(Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "high")])).is_err());
+        let e = Enhanced::from_vars(vars(&[("FFXI_EG_GRASS_PLANTS", "blades=20, riverne=80")])).unwrap();
+        assert_eq!((e.grass_plants[0], e.grass_plants[6]), (20, 80));
+        assert!(Enhanced::from_vars(vars(&[("FFXI_EG_GRASS_PLANTS", "nothing=1")])).is_err());
+        assert!(Enhanced::from_vars(vars(&[("FFXI_EG_GRASS_PLANTS", "riverne")])).is_err());
+        assert!(Enhanced::from_vars(vars(&[("FFXI_EG_GRASS_PLANTS", "riverne=x")])).is_err());
     }
 }
