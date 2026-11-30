@@ -212,7 +212,8 @@ pub fn run(a: &Args) -> Result<()> {
         let tall = (-render::character::skinned_top(&ch, &bones)).max(0.5);
         let forward = model.transform_vector3(Vec3::X).normalize();
         let right = forward.cross(Vec3::NEG_Y).normalize();
-        for &hour in &hours {
+        let stamps = stamps(&hours);
+        for (&hour, stamp) in hours.iter().zip(&stamps) {
             light_at(&mut r, weathers.as_ref(), &sky, &a.weather, zone, hour)?;
             // Outdoors the Dynamic shadows, in a fixed light's room the Real character shadows (shadow_setup's).
             let fixed = r.fixed_light();
@@ -262,19 +263,36 @@ pub fn run(a: &Args) -> Result<()> {
                 if let Some(fx) = &fx {
                     fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
                 }
-                let name = format!(
-                    "{}_{}_{:02}{:02}_{cam}.png",
-                    case.name,
-                    place.name,
-                    hour as u32,
-                    ((hour.fract()) * 60.0).round() as u32
-                );
+                let name = format!("{}_{}_{stamp}_{cam}.png", case.name, place.name);
                 write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                 println!("wrote {name}");
             }
         }
     }
     Ok(())
+}
+
+/// Each hour's part of the file names: HHMM, or HHMMSS for every hour when any lies between whole minutes (a
+/// time-lapse's frames, so they sort in order); hours that would share one all take `-N`, their place in the list at
+/// a fixed width, so they stay apart and in order.
+fn stamps(hours: &[f32]) -> Vec<String> {
+    let secs: Vec<u32> = hours.iter().map(|h| (h * 3600.0).round() as u32).collect();
+    let ss = secs.iter().any(|s| !s.is_multiple_of(60));
+    let base: Vec<String> = secs
+        .iter()
+        .map(|&s| {
+            let t = format!("{:02}{:02}", s / 3600, s / 60 % 60);
+            if ss { format!("{t}{:02}", s % 60) } else { t }
+        })
+        .collect();
+    let width = (hours.len().max(1) - 1).to_string().len();
+    base.iter()
+        .enumerate()
+        .map(|(k, t)| match base.iter().filter(|u| *u == t).count() {
+            1 => t.clone(),
+            _ => format!("{t}-{k:0width$}"),
+        })
+        .collect()
 }
 
 /// The zone's lighting at `hour` (and its areas'), with the real shadows' level and softness, as the client sets them.
@@ -406,4 +424,22 @@ fn write_png(
     let px: Vec<u8> = (0..h).flat_map(|y| data[(y * row) as usize..(y * row + w * 4) as usize].to_vec()).collect();
     drop(data);
     render::ui::write_png(path, w, h, &px)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stamps_name_every_hour_apart_and_in_order() {
+        assert_eq!(super::stamps(&[9.0, 12.0, 16.5]), ["0900", "1200", "1630"]);
+        assert_eq!(super::stamps(&[11.9999, 12.0]), ["1200-0", "1200-1"]);
+        // Frames sharing a second keep their order, by full file name too.
+        let mut hours = vec![12.0, 12.0001];
+        hours.extend((0..10).map(|k| 12.01 + k as f32 * 0.000_01));
+        let names: Vec<String> = super::stamps(&hours).iter().map(|t| format!("x_{t}_front.png")).collect();
+        assert_eq!(names[0], "x_120000-00_front.png");
+        assert!(names.windows(2).all(|w| w[0] < w[1]), "{names:?}");
+        let lapse = super::stamps(&[12.0, 12.006944, 12.013889, 12.166667]);
+        assert_eq!(lapse, ["120000", "120025", "120050", "121000"]);
+        assert!(lapse.windows(2).all(|w| w[0] < w[1]));
+    }
 }

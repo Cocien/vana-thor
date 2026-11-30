@@ -191,8 +191,8 @@ struct U {
 @group(2) @binding(1) var<storage, read> inst: array<u32>;
 // The world shadows (ours, render/worldshadow.rs; the globals' bindings 6..9, zone.wgsl's).
 @group(0) @binding(6) var<uniform> wsh: WorldShadowU;
-@group(0) @binding(7) var wsh_map0: texture_depth_2d;
-@group(0) @binding(8) var wsh_map1: texture_depth_2d;
+@group(0) @binding(7) var wsh_map0: texture_depth_2d_array;
+@group(0) @binding(8) var wsh_map1: texture_depth_2d_array;
 @group(0) @binding(9) var wsh_cmp: sampler_comparison;
 
 struct VOut {

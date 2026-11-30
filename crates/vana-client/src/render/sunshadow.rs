@@ -84,8 +84,8 @@ struct U {
 @group(0) @binding(4) var feet: texture_2d<f32>;
 // The world shadows' (render/worldshadow.rs COVER_WGSL): ground already in a building's or a tree's shade has lost
 // the sun a character's shadow would take, so it is not darkened twice.
-@group(0) @binding(5) var wsh_map0: texture_depth_2d;
-@group(0) @binding(6) var wsh_map1: texture_depth_2d;
+@group(0) @binding(5) var wsh_map0: texture_depth_2d_array;
+@group(0) @binding(6) var wsh_map1: texture_depth_2d_array;
 @group(0) @binding(7) var<uniform> wsh: WorldShadowU;
 // The zone's point lights (zone.wgsl plights): per slot (position, range), (colour, intensity).
 @group(0) @binding(8) var<storage, read> plights: array<vec4<f32>>;
@@ -383,7 +383,7 @@ impl SunShadow {
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Texture {
                 sample_type: wgpu::TextureSampleType::Depth,
-                view_dimension: wgpu::TextureViewDimension::D2,
+                view_dimension: wgpu::TextureViewDimension::D2Array,
                 multisampled: false,
             },
             count: None,
@@ -728,7 +728,7 @@ mod tests {
                     label: None,
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &ws.maps[0],
+                        view: &ws.layers[0][0],
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(wl.project_point3(Vec3::ZERO).z - 0.01),
                             store: wgpu::StoreOp::Store,
@@ -818,7 +818,7 @@ mod tests {
                 let world = if shaded > 0.0 {
                     (&ws.uniform, &ws.maps[0], ws.far())
                 } else {
-                    (&off.uniform, &off.map, &off.map)
+                    (&off.uniform, &off.maps, &off.maps)
                 };
                 sh.receive(&gpu, &mut enc, &cv, &depth, vp, light, sun, strength, cam.eye, 1.0, tone, world, &lights);
                 gpu.queue.submit([enc.finish()]);
