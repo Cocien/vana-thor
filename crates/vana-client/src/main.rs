@@ -550,6 +550,9 @@ enum Cmd {
         /// markets (Bastok Markets) or mog (Bastok's Mog House).
         #[arg(long, default_value = "markets")]
         place: String,
+        /// The scene (zone number) in place of the place's; needs --pos. Files are named zoneN in place of the place.
+        #[arg(long)]
+        zone: Option<u32>,
         /// Vana'diel hours, comma separated (default: the place's: markets 9, 12, 16.5).
         #[arg(long, value_delimiter = ',')]
         hour: Vec<f32>,
@@ -2633,7 +2636,7 @@ fn main() -> Result<()> {
             clothshot::run(file, zone, hour, [v[0], v[1], v[2]], steps, &out_dir)
         }
         Cmd::GrassMap { zones, density, dry, out_dir } => grassmap::run(&zones, density, dry, &out_dir),
-        Cmd::ActorShot { case, place, hour, camera, pos, yaw, weather, lamp, group, out_dir, width, height } => {
+        Cmd::ActorShot { case, place, zone, hour, camera, pos, yaw, weather, lamp, group, out_dir, width, height } => {
             let lamps = lamp
                 .iter()
                 .map(|l| {
@@ -2648,9 +2651,11 @@ fn main() -> Result<()> {
                 }
                 None => None,
             };
+            anyhow::ensure!(zone.is_none() || feet.is_some(), "--zone wants --pos");
             actorshot::run(&actorshot::Args {
                 cases: case,
                 place,
+                zone,
                 hours: hour,
                 cameras: camera,
                 feet,

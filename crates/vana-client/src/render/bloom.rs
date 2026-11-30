@@ -6,13 +6,14 @@
 //! ceiling (soft knee). The mean stands in for how much light there is only at night: in daylight a dark neighbourhood
 //! is shade, and a character standing in it (lit by the ambient light alone, still well over the dark ground and walls
 //! around it) would glow as if it were a lamp. So the floor rises toward the ceiling with the sun (`daylight`), and by
-//! day only what is bright outright glows. At night the mean stands for the light too, but a character in shade is
-//! still lit by the actors' ambient, which is far brighter than the dark scenery around it: blonde or white hair under
-//! it alone stood out of the floor and glowed. So the floor is also kept over the brightest an actor lit by that
-//! ambient alone can be (`shade`, plus the knee): it takes a lamp, a fire or an effect to glow. Then the bright part is
-//! prefiltered into the half-size level (13 taps, each box weighted down by its luma so a single bright pixel can't
-//! flicker), halved again up to five times with the same 13-tap filter, summed back up the chain with a 3 x 3 tent, and
-//! the half-size sum added to the scene.
+//! day only what is bright outright glows, and only by more than a knee over the brightest neighbourhood around it: a
+//! sunlit white floor filling the view would otherwise glow onto itself and wash out to a flat white. At night the mean
+//! stands for the light too, but a character in shade is still lit by the actors' ambient, which is far brighter than
+//! the dark scenery around it: blonde or white hair under it alone stood out of the floor and glowed. So the floor is
+//! also kept over the brightest an actor lit by that ambient alone can be (`shade`, plus the knee): it takes a lamp, a
+//! fire or an effect to glow. Then the bright part is prefiltered into the half-size level (13 taps, each box weighted
+//! down by its luma so a single bright pixel can't flicker), halved again up to five times with the same 13-tap filter,
+//! summed back up the chain with a 3 x 3 tent, and the half-size sum added to the scene.
 
 use super::Gpu;
 use super::scenefx::{ADD, pass, pipeline, soft_format, target};
@@ -99,10 +100,29 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     var s = taps13(i.uv);
     // By day the floor rises to the ceiling: a dark neighbourhood is shade there, not night (see daylight()). Day or
     // night it stays a knee over what the actors' ambient alone lights (see shade()), the ceiling with it when that
-    // ambient is bright, though never so high that white itself can't glow (a mod's full-white ambient).
+    // ambient is bright, though never so high that white itself can't glow (a mod's full-white ambient). By day the
+    // neighbourhood can still lift it past that, below.
     let m = luma(textureSampleLevel(mean, samp, i.uv, 0.0).rgb);
     let hi = max(p.ceiling, min(p.shade + p.knee, 1.0));
-    let t = clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi);
+    // By day the threshold also stays a knee over the brightest local mean around: a sunlit white floor or snowfield
+    // is as bright as its neighbourhood, and its glow would only fall back onto itself, an even white veil that wipes
+    // its pattern out (the chain's levels all add up). The brightest of the means sampled a mean texel around, not
+    // this one: a character or a patch of shade lowers the mean around it, and the floor beside it glowed again, a
+    // white halo veiling it. So in a sunlit white place a glint or a white spell hardly glows either: its glow would
+    // land on white. Not at night (day 0), where the term is 0.
+    var lit = m;
+    if (p.day > 0.0) {
+        let mt = 1.0 / vec2<f32>(textureDimensions(mean));
+        var o = array<vec2<f32>, 8>(
+            vec2<f32>(-1.0, -1.0), vec2<f32>(0.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(-1.0, 0.0),
+            vec2<f32>(1.0, 0.0), vec2<f32>(-1.0, 1.0), vec2<f32>(0.0, 1.0), vec2<f32>(1.0, 1.0),
+        );
+        for (var k = 0; k < 8; k++) {
+            lit = max(lit, luma(textureSampleLevel(mean, samp, i.uv + mt * o[k], 0.0).rgb));
+        }
+    }
+    let t0 = clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi);
+    let t = max(t0, (lit + p.knee) * p.day);
     for (var k = 0; k < 13; k++) { s[k] = bright(s[k], t); }
     let inner = karis(s[3], s[4], s[8], s[9]) * 0.5;
     let tl = karis(s[0], s[1], s[5], s[6]) * 0.125;
@@ -403,6 +423,38 @@ mod tests {
             assert!(glow(&b, 150, 0.0) > 20, "strength {strength}: night");
             assert_eq!(glow(&b, 150, 1.0), 20, "strength {strength}: day");
             assert!(glow(&b, 255, 1.0) > 30, "strength {strength}: bright by day");
+        }
+    }
+
+    /// By day a bright scene as bright as its neighbourhood (a sunlit white floor filling the view) is left as it
+    /// was; at night the same scene glows (a lit wall in a dark town), as before.
+    #[test]
+    fn daylight_keeps_bright_neighbourhoods_from_washing_out() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let size = [64u32, 64];
+        for strength in [1, 2] {
+            let mut b = Bloom::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+            b.resize(&gpu, size);
+            b.set_strength(&gpu, strength);
+            let floor = |b: &Bloom, day: f32| {
+                let (tex, view) = filled(&gpu, size, |_, _| [235, 230, 220, 255]);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                b.draw(&gpu, &mut enc, &view, day, 0.0);
+                gpu.queue.submit([enc.finish()]);
+                read(&gpu, &tex)
+            };
+            assert!(floor(&b, 1.0).iter().all(|p| *p == [235, 230, 220, 255]), "strength {strength}: day");
+            // A dark figure on it lowers the mean around it: the floor beside it still doesn't glow onto it.
+            let fig = |x: u32, y: u32| (28..36).contains(&x) && (20..44).contains(&y);
+            let (tex, view) =
+                filled(&gpu, size, |x, y| if fig(x, y) { [60, 60, 60, 255] } else { [235, 230, 220, 255] });
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            b.draw(&gpu, &mut enc, &view, 1.0, 0.0);
+            gpu.queue.submit([enc.finish()]);
+            let px = read(&gpu, &tex);
+            assert_eq!(px[(32 * size[0] + 32) as usize][0], 60, "strength {strength}: figure veiled");
+            assert_eq!(px[(32 * size[0] + 38) as usize][0], 235, "strength {strength}: halo");
+            assert!(floor(&b, 0.0)[(32 * size[0] + 32) as usize][0] > 235, "strength {strength}: night");
         }
     }
 
