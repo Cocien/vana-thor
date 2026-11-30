@@ -35,7 +35,7 @@ pub fn params(strength: u32) -> [f32; 5] {
 
 /// How far the threshold's floor is raised toward its ceiling this frame: 1 under a full sun, 0 under the moon, indoors
 /// or without zone lighting. Eased in as the sun's colour brightens (as the character shadows) and as it climbs off the
-/// horizon (its height 0..0.2, about the 45 minutes after 6:00 and before 18:00 of sunshadow::twilight), so it is 0
+/// horizon (its height 0..0.2, about the 45 minutes after 6:00 and before 18:00 of worldshadow::twilight), so it is 0
 /// already when the sun hands over to the moon and the threshold never jumps.
 pub fn daylight(frame: &super::scenefx::Frame) -> f32 {
     match frame.sun {

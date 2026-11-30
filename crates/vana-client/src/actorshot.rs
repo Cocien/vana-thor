@@ -285,7 +285,7 @@ fn stamps(hours: &[f32]) -> Vec<String> {
         .collect()
 }
 
-/// The zone's lighting at `hour` (and its areas'), with the real shadows' level and softness, as the client sets them.
+/// The zone's lighting at `hour` (and its areas'), with the Dynamic shadows' level, as the client sets them.
 fn light_at(
     r: &mut render::ZoneRenderer,
     weathers: Option<&dat::weather::ZoneWeather>,
@@ -307,8 +307,7 @@ fn light_at(
     let env = w.at(weather, m).with_context(|| format!("zone {zone} has no env"))?;
     let l = dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0);
     r.lighting = Some(l);
-    r.shadow_level = render::sunshadow::twilight(m);
-    r.shadow_soft = if l.fixed || dat::weather::sun_moon_tilted(m, sky.tilt).0.y >= 0.0 { 1.0 } else { 2.0 };
+    r.shadow_level = render::worldshadow::twilight(m);
     let lights = r
         .area_keys()
         .iter()
@@ -331,8 +330,8 @@ fn clip(r: &mut render::ZoneRenderer, draw_distance: u32, zone: u32) {
     r.retail_reach = d;
 }
 
-/// Retail's ground shadow for the one actor (client/shadows.rs, render/shadow.rs), unless the Dynamic or Real
-/// shadows' map covers it (client/mod.rs shadow_setup).
+/// Retail's ground shadow for the one actor (client/shadows.rs, render/shadow.rs), unless the Dynamic shadows'
+/// characters' map covers it (client/mod.rs shadow_setup).
 #[allow(clippy::too_many_arguments)]
 fn retail_shadow(
     r: &mut render::ZoneRenderer,
@@ -361,7 +360,7 @@ fn retail_shadow(
         let radius = seen_one.corners.iter().map(|c| c.distance(seen_one.pos)).fold(0.0, f32::max);
         let dynamic = r.char_shadow_light(camera.target).is_some();
         let cast = actor.casts_shadow(gpu.mips_done()) && !(dynamic && r.area_lit(actor.area));
-        if cast && render::sunshadow::covers(m, seen_one.pos, radius) {
+        if cast && render::worldshadow::covers(m, seen_one.pos, radius) {
             return;
         }
     }

@@ -3572,10 +3572,10 @@ mod tests {
     }
 
     /// Lighting is Enhanced World's first row and stores the `lighting` key alone; Lamp Lights and Light Shading are
-    /// gone from the pages, their keys kept as they were for the move (config migrate_enhanced).
+    /// gone from the pages, an older config's keys kept as they were (config migrate_enhanced reads them).
     #[test]
     fn lighting_row() {
-        let c = Config { lamp_lights: true, smooth_lights: false, ..Config::default() };
+        let c: Config = serde_json::from_str(r#"{"lamp_lights": true, "smooth_lights": false}"#).unwrap();
         let mut ui = SettingsUi::open(&c, [1280, 800]);
         assert!(ui.find("Lamp Lights").is_none() && ui.find("Light Shading").is_none());
         ui.goto(ENHANCED[0], 1);
@@ -3588,7 +3588,8 @@ mod tests {
         assert!(ui.dirty && ui.s.lighting == 1);
         let mut back = c.clone();
         ui.s.store(&mut back);
-        assert_eq!((back.lighting, back.lamp_lights, back.smooth_lights), (1, true, false));
+        let old = |k: &str| back.unknown.get(k).and_then(|v| v.as_bool());
+        assert_eq!((back.lighting, old("lamp_lights"), old("smooth_lights")), (1, Some(true), Some(false)));
     }
 
     /// Where the adapter can't run Enhanced Graphics its two pages and Neural Rendering are left out (the saved values

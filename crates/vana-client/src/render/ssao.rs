@@ -1,8 +1,8 @@
 //! Ambient occlusion (ours, not retail; Settings > Effects > Ambient Occlusion, config `ssao`): screen-space AO from
-//! the scene's depth, worked out after the opaque and cut-out scenery and before anything else draws (as the real
-//! shadows, render/sunshadow.rs), so it darkens creases and corners of the world but never the characters' painted
-//! light. Two passes: the occlusion into a half-size R8 target (12 samples in the hemisphere about the normal rebuilt
-//! from depth, turned per pixel), then a 4 x 4 blur of it, weighted by linear depth, that multiplies the frame.
+//! the scene's depth, worked out after the opaque and cut-out scenery and before anything else draws, so it darkens
+//! creases and corners of the world but never the characters' painted light. Two passes: the occlusion into a
+//! half-size R8 target (12 samples in the hemisphere about the normal rebuilt from depth, turned per pixel), then a
+//! 4 x 4 blur of it, weighted by linear depth, that multiplies the frame.
 
 use super::Gpu;
 use glam::{Mat4, Vec3};

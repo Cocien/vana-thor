@@ -17,8 +17,7 @@
 //!
 //! Indoors (a fixed light, as in every Mog House) the room's light gives no direct term to take and the scenery casts
 //! nothing (its shade is all painted in): only the characters' map is drawn, from the room light's direction, and it
-//! takes a flat part of the surface's light instead (zone.wgsl `room_lit`, sunshadow::INDOOR_STRENGTH), as the Real
-//! character shadows did there.
+//! takes a flat part of the surface's light instead (zone.wgsl `room_lit`, INDOOR_STRENGTH).
 
 use super::Gpu;
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -42,12 +41,20 @@ const EYE_STEP: f32 = 4.0;
 /// The most a shadow takes off the sun's direct term (a little of it is kept: the sky's light, which the game's
 /// ambient term does not carry).
 pub const STRENGTH: f32 = 0.85;
+/// Below this strength (dawn and dusk, a dim light) the characters cast no Dynamic shadow and retail's draw instead,
+/// so no character goes without one.
+pub const HANDOFF: f32 = 0.25 * STRENGTH;
+/// Indoors (a fixed-light environment whose light has no colour, as in every Mog House: straight down, black) the room
+/// gives no direct term to take, so the characters' shadows fall from the room's light direction and take this part of
+/// the surface's light (gamma space): half of retail's silhouette's (MODULATE2X of diffuse 0x40 into ZERO /
+/// INVSRCCOLOR, render/shadow.rs vs_ground, which keeps half the light), so a shadowed surface keeps three quarters of
+/// its light; the lamp shadows match it (lampshadow::STRENGTH).
+pub const INDOOR_STRENGTH: f32 = 64.0 / 255.0;
 /// Each normal offset against acne, in map texels.
 const OFFSET_TEXELS: f32 = 1.5;
-/// The characters' map: half its side in world units (32 x 32 around the camera's target, as the Real character
-/// shadows' map, sunshadow::HALF_EXTENT, whose `covers` the client asks), and how far the light's eye sits back from
-/// the target and the depth range it covers.
-pub const CHAR_HALF: f32 = super::sunshadow::HALF_EXTENT;
+/// The characters' map: half its side in world units (32 x 32 around the camera's target; characters beyond it keep
+/// retail's shadows, `covers`), and how far the light's eye sits back from the target and the depth range it covers.
+pub const CHAR_HALF: f32 = 16.0;
 const CHAR_BACK: f32 = 150.0;
 const CHAR_DEPTH: f32 = 300.0;
 /// The characters' map's least normal offset, in world units: a body's mesh is a few sides to a limb, so at High's
@@ -271,15 +278,54 @@ pub fn plan(
     out
 }
 
-/// The shaders' strength for a light of this colour at this twilight level (sunshadow::twilight): none for a dim
-/// light (night, dusk), as the character shadows.
+/// Whether an actor at `pos` with a box of `radius` lies wholly inside the characters' map `light_vp` covers
+/// (char_matrix); the client keeps retail's shadow for the others. Near the edge the map's shadow has faded before
+/// retail's comes back, so the two barely overlap.
+pub fn covers(light_vp: Mat4, pos: Vec3, radius: f32) -> bool {
+    let p = light_vp.project_point3(pos);
+    let r = radius / CHAR_HALF;
+    p.x.abs() + r < 1.0 && p.y.abs() + r < 1.0 && p.z > 0.0 && p.z < 1.0
+}
+
+/// A room light's travel direction with retail's silhouette rule (FUN_10033080, render/shadow.rs): a light under 60
+/// degrees is held at 40.9 (y = sin(pi / 3) of the level length), so shadows keep the game's length. The world's y
+/// points down (a light toward -y is above), so a light shining down travels toward +y.
+pub fn sun_direction(dir: Vec3) -> Option<Vec3> {
+    let d = dir.try_normalize()?;
+    let h = (d.x * d.x + d.z * d.z).sqrt();
+    if h < 1e-4 {
+        return Some(Vec3::Y);
+    }
+    if d.y <= 0.0 || d.y.atan2(h) < 60f32.to_radians() {
+        return Vec3::new(d.x, 0.866_025_4 * h, d.z).try_normalize();
+    }
+    Some(d)
+}
+
+/// How much of the shadow shows at Vana'diel `minute`: none at 6:00 and 18:00, when the light changes between sun
+/// and moon, rising to full over the 45 minutes either side, so the change of direction is never seen.
+pub fn twilight(minute: f32) -> f32 {
+    let m = minute.rem_euclid(1440.0);
+    let gap = |at: f32| {
+        let d = (m - at).abs();
+        d.min(1440.0 - d)
+    };
+    let f = |d: f32| {
+        let t = (d / 45.0).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    f(gap(360.0)) * f(gap(1080.0))
+}
+
+/// The shaders' strength for a light of this colour at this twilight level (`twilight`): none for a dim light
+/// (night, dusk).
 pub fn strength(diffuse: Vec3, level: f32) -> f32 {
     let lum = diffuse.dot(Vec3::new(0.299, 0.587, 0.114));
     STRENGTH * ((lum - 0.05) / 0.25).clamp(0.0, 1.0) * level.clamp(0.0, 1.0)
 }
 
-/// How much of a point the world shadows cover, for the passes laid over the frame after the scenery (the character
-/// shadows, render/sunshadow.rs, and retail's, render/shadow.rs): zone.wgsl world_lit's taps, cascade blend and edge
+/// How much of a point the world shadows cover, for the passes laid over the frame after the scenery (retail's
+/// shadows, render/shadow.rs): zone.wgsl world_lit's taps, cascade blend and edge
 /// fade without its strength, 0 lit (or the shadows off) to 1 wholly in a building's or tree's shade. The includer
 /// declares `wsh: WorldShadowU`, `wsh_map0`, `wsh_map1` (texture_depth_2d_array, a cascade's two keyframes) and
 /// `wsh_cmp` (sampler_comparison) at its own bindings.
