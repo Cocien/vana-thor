@@ -1639,6 +1639,18 @@ struct GrassIn {
     @location(4) lights: vec4<u32>,
 };
 
+// The wind at a tuft (`pos`, its hash `h`) at clock `now` (60 ticks a second), about -1.2..1.2: one wave rolling over
+// the field, swelling and easing in slow gusts, and a light flutter of the tuft's own. The flutter's speed stays well
+// under the wave's (0.15 x 3.1 against 0.8 x 1.7), so a blade turns back only at the ends of its swing, never twitching
+// back and forth along it.
+fn grass_wind(pos: vec3<f32>, h: f32, now: f32) -> f32 {
+    let t = now / 60.0;
+    let gust = 0.8 + 0.2 * sin(t * 0.37 + pos.x * 0.05 - pos.z * 0.04);
+    let wave = sin(t * 1.7 + pos.x * 0.31 + pos.z * 0.17);
+    let flutter = sin(t * 3.1 + pos.z * 0.83 + h * 0.6);
+    return gust * wave + 0.15 * flutter;
+}
+
 // A blade's corner in the world, at clock `now` (60 ticks a second); w: how far the tuft has grown (0 none).
 fn grass_corner(v: GrassIn, now: f32) -> vec4<f32> {
     let blade = v.vi / 5u;
@@ -1657,10 +1669,7 @@ fn grass_corner(v: GrassIn, now: f32) -> vec4<f32> {
     let side = vec3<f32>(cos(a), 0.0, sin(a));
     let lean_a = h.w * 6.2832;
     let lean = vec3<f32>(cos(lean_a), 0.0, sin(lean_a)) * (0.15 + 0.3 * h.x);
-    // The wind: two waves over the field.
-    let t = now / 60.0;
-    let wave = sin(t * 1.7 + v.pos.x * 0.31 + v.pos.z * 0.17) + 0.5 * sin(t * 3.1 + v.pos.z * 0.83 + h.y * 2.0);
-    let sway = vec3<f32>(0.8, 0.0, 0.6) * wave * 0.12 * grass_u.info.w;
+    let sway = vec3<f32>(0.8, 0.0, 0.6) * grass_wind(v.pos, h.y, now) * 0.12 * grass_u.info.w;
     // Up the blade: corners 0 1 at the root, 2 3 half way, 4 the tip.
     let k = grass_up(corner);
     let sign = select(1.0, -1.0, corner % 2u == 1u);
@@ -1733,9 +1742,7 @@ fn plant_corner(v: GrassIn, now: f32) -> PlantCorner {
     // The second quad a little off square, so no two plants line up.
     let a = h.z * 6.2832 + f32(v.vi / 4u) * (1.2 + 0.7 * h.w);
     let side = vec3<f32>(cos(a), 0.0, sin(a)) * (sign * half);
-    let t = now / 60.0;
-    let wave = sin(t * 1.7 + v.pos.x * 0.31 + v.pos.z * 0.17) + 0.5 * sin(t * 3.1 + v.pos.z * 0.83 + h.y * 2.0);
-    let sway = vec3<f32>(0.8, 0.0, 0.6) * (wave * 0.08 * grass_u.info.w * tall * k);
+    let sway = vec3<f32>(0.8, 0.0, 0.6) * (grass_wind(v.pos, h.y, now) * 0.08 * grass_u.info.w * tall * k);
     var world = v.pos + side + sway;
     // Its foot lies along the ground's slope (y points down).
     let nxz = v.shape.xy * 2.0 - 1.0;
