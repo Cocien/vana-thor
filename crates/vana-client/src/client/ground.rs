@@ -599,10 +599,13 @@ impl Ground {
             .collect()
     }
 
-    /// Tells one collision mesh from another (a sub-area's ground replaces the zone's) for the probes' cache.
+    /// Tells one set of occluders from another for the probes' cache: the mesh (a sub-area's ground replaces the
+    /// zone's) and the doors open in it.
     pub fn occluder_key(&self) -> usize {
         let corner = self.tris.first().map_or(0, |t| t[0].x.to_bits() as usize ^ (t[0].z.to_bits() as usize) << 1);
-        self.tris.len() ^ corner.rotate_left(20)
+        let doors =
+            self.open.borrow().iter().fold(0usize, |h, &d| h ^ (d as usize).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        self.tris.len() ^ corner.rotate_left(20) ^ doors
     }
 
     /// Triangle `i` counts: not the box of an open door.

@@ -711,6 +711,8 @@ pub struct ZoneRenderer {
     pub lamp_shadows: Vec<(u32, Mat4, Vec3)>,
     /// The Dynamic shadows' level from the Vana'diel clock (worldshadow::twilight; 0 at the sun / moon change).
     pub shadow_level: f32,
+    /// Indirect Light's daylight from the Vana'diel clock (probes::daylight; 0 by night).
+    pub daylight: f32,
     refract_buf: wgpu::Buffer,
     refract_group: wgpu::BindGroup,
     /// The refraction pass's scene copy (DAT_10456e6c: scene size, one per frame per refracting actor).
@@ -3328,6 +3330,7 @@ impl ZoneRenderer {
             clamp_sampler,
             lamp_shadows: Vec::new(),
             shadow_level: 1.0,
+            daylight: 1.0,
             refract_buf,
             refract_group,
             refract_copy: None,
@@ -5455,7 +5458,7 @@ impl ZoneRenderer {
     ) {
         let room = self.lighting.is_some_and(|l| l.fixed);
         match feet.filter(|_| on && !room) {
-            Some(f) => self.probes.update(gpu, f, self.shadow_level, key, tris, wait),
+            Some(f) => self.probes.update(gpu, f, self.daylight, key, tris, wait),
             None => self.probes.off(gpu),
         }
     }

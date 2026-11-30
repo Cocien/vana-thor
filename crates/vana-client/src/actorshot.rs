@@ -316,6 +316,7 @@ fn light_at(
     let l = dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0);
     r.lighting = Some(l);
     r.shadow_level = render::worldshadow::twilight(m);
+    r.daylight = render::probes::daylight(m);
     let lights = r
         .area_keys()
         .iter()

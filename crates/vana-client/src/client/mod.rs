@@ -21164,6 +21164,7 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
         // Dynamic shadows (render/worldshadow.rs): cast by the sun, or by the moon at night (fainter by its colour),
         // faded out around the change at 6:00 and 18:00.
         r.shadow_level = crate::render::worldshadow::twilight(minute);
+        r.daylight = crate::render::probes::daylight(minute);
         // FUN_1018b8f0: 100 before the env is up. Settings' Draw Distance scales it, or lifts it (0).
         let (d, k) = crate::dat::weather::clipping(r.lighting.map_or(100.0, |l| l.draw_dist), x, zone);
         let scale = crate::enhanced::Enhanced::of(cx.cfg).draw_distance as f32 / 100.0;

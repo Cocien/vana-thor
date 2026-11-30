@@ -277,10 +277,14 @@ pub struct Probes {
     tex: wgpu::Texture,
     pub view: wgpu::TextureView,
     pub uniform: wgpu::Buffer,
-    baker: Option<Baker>,
-    job: Option<std::thread::JoinHandle<(Baker, Grid)>>,
-    /// The occluders' source (the ground's triangle count) the baker was made from.
+    /// The baker, or the triangles its occluders are still to be made from (on the worker, not the frame).
+    source: Option<Source>,
+    /// A bake on a worker, with the key of the occluders it bakes from.
+    job: Option<(usize, std::thread::JoinHandle<(Baker, Grid)>)>,
+    /// The occluders' source (Ground::occluder_key: the mesh and its open doors).
     key: Option<usize>,
+    /// The occluders changed: bake again where the grid stands (the old grid shows till then).
+    dirty: bool,
     /// Where the grid shown was baked about; None while the probes are off.
     shown: Option<Vec3>,
     /// The uniform as last written.
@@ -308,7 +312,7 @@ impl Probes {
             mapped_at_creation: false,
         });
         let u = ProbeU { grid: [0.0; 4], info: [0.0; 4], open: [0.0; 4] };
-        let mut p = Self { tex, view, uniform, baker: None, job: None, key: None, shown: None, u };
+        let mut p = Self { tex, view, uniform, source: None, job: None, key: None, dirty: false, shown: None, u };
         let open = Grid { base: [0; 2], at: Vec3::ZERO, texels: vec![open(); (SIZE * SIZE) as usize] };
         p.write(gpu, &open, false, 1.0);
         p
@@ -337,9 +341,9 @@ impl Probes {
         }
     }
 
-    /// On, around `feet`, at `day` (sunshadow::twilight: 1 by day, 0 by night): the occluders made from `tris`
-    /// (when `key` differs from theirs), a finished bake shown, a new one started when the character has moved on.
-    /// `wait` bakes in place (the shot tools).
+    /// On, around `feet`, at `day` (daylight: 1 by day, 0 by night): the occluders made from `tris` (when `key`
+    /// differs from theirs), a finished bake shown, a new one started when the character has moved on or the
+    /// occluders changed. `wait` bakes in place (the shot tools).
     #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
@@ -356,38 +360,62 @@ impl Probes {
             super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&self.u));
         }
         if self.key != Some(key) {
-            // A bake from the old occluders is dropped as it ends.
+            // A door opened or closed, or a sub-area's ground: new occluders and an empty cache; a bake from the
+            // old ones is dropped as it ends.
             self.key = Some(key);
-            self.baker = Some(Baker::new(Occluders::new(tris())));
-            self.job = None;
-            self.shown = None;
+            self.source = Some(Source::Tris(tris()));
+            self.dirty = true;
         }
-        if self.job.as_ref().is_some_and(|j| wait || j.is_finished())
-            && let Some(Ok((baker, grid))) = self.job.take().map(|j| j.join())
+        if self.job.as_ref().is_some_and(|(_, j)| wait || j.is_finished())
+            && let Some((k, j)) = self.job.take()
+            && let Ok((baker, grid)) = j.join()
+            && Some(k) == self.key
         {
             self.write(gpu, &grid, true, strength);
             self.shown = Some(grid.at);
-            self.baker = Some(baker);
+            self.source = Some(Source::Ready(baker));
         }
-        let stale = self
+        let moved = self
             .shown
             .is_none_or(|at| (feet.x - at.x).hypot(feet.z - at.z) > RECENTRE || (feet.y - at.y).abs() > CLIMB);
-        if !stale || self.job.is_some() {
+        if !(moved || self.dirty) || self.job.is_some() {
             return;
         }
-        let Some(mut baker) = self.baker.take() else { return };
-        if wait {
+        let (Some(source), Some(key)) = (self.source.take(), self.key) else { return };
+        self.dirty = false;
+        let run = move || {
+            let mut baker = match source {
+                Source::Ready(b) => b,
+                Source::Tris(t) => Baker::new(Occluders::new(t)),
+            };
             let grid = baker.bake(feet);
+            (baker, grid)
+        };
+        if wait {
+            let (baker, grid) = run();
             self.write(gpu, &grid, true, strength);
             self.shown = Some(grid.at);
-            self.baker = Some(baker);
+            self.source = Some(Source::Ready(baker));
         } else {
-            self.job = Some(std::thread::spawn(move || {
-                let grid = baker.bake(feet);
-                (baker, grid)
-            }));
+            self.job = Some((key, std::thread::spawn(run)));
         }
     }
+}
+
+enum Source {
+    Ready(Baker),
+    Tris(Vec<[Vec3; 3]>),
+}
+
+/// The probes' daylight at Vana'diel `minute`: 1 from 6:45 to 17:15, 0 from 18:45 to 5:15, eased between (the sun's
+/// change at 6:00 and 18:00, as worldshadow::twilight's 45 minutes).
+pub fn daylight(minute: f32) -> f32 {
+    let m = minute.rem_euclid(1440.0);
+    let ease = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    ease((m - 315.0) / 90.0) * (1.0 - ease((m - 1035.0) / 90.0))
 }
 
 #[cfg(test)]
@@ -514,5 +542,14 @@ mod tests {
         // The column against the wall, the only seen neighbour, gives its value.
         assert_eq!(at(1), at(0));
         assert!(ratio(at(1), Vec3::NEG_Y) < 0.8);
+    }
+
+    #[test]
+    fn daylight_by_the_clock() {
+        assert_eq!(
+            [0.0, 300.0, 420.0, 720.0, 1020.0, 1140.0, 1439.0].map(daylight),
+            [0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0]
+        );
+        assert!((daylight(360.0) - 0.5).abs() < 1e-6 && (daylight(1080.0) - 0.5).abs() < 1e-6);
     }
 }
