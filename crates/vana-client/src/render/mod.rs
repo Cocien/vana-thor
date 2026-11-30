@@ -5579,7 +5579,8 @@ impl ZoneRenderer {
         ws.set_near(gpu, None);
         // Indoors the shaders' facing test goes by the room light's direction, the map's.
         let room = self.char_light().filter(|l| l.2 && chars.is_some()).map(|l| l.0);
-        if let Some(((m, _, _), (_, group, _))) = chars {
+        // At strength 0 (the change at 6:00 and 18:00, a light too dark to cast) the maps would be thrown away.
+        if let Some(((m, _, _), (_, group, _))) = chars.filter(|c| c.0.1 > 0.0) {
             // Not those standing in an area with a light of its own (a shop by a sunlit street): it casts nothing of
             // the zone's sun, and the client gives them retail's shadow (area_lit).
             let actors: Vec<&ActorGpu> = actors.iter().copied().filter(|a| !self.area_lit(a.area)).collect();
