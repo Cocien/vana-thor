@@ -110,30 +110,74 @@ struct WorldShadowU {
     // w its taps' spread in uv.
     cvp: mat4x4<f32>,
     chars: vec4<f32>,
+    // Each cascade's second keyframe (vp0 / vp1 are the first's), drawn from the sun a small turn on; x, y the sun's
+    // progress from each cascade's first keyframe toward its second (0 = the first alone), z, w the first's layer.
+    vp0b: mat4x4<f32>,
+    vp1b: mat4x4<f32>,
+    keys: vec4<f32>,
 };
 @group(0) @binding(6) var<uniform> wsh: WorldShadowU;
-@group(0) @binding(7) var wsh_map0: texture_depth_2d;
-@group(0) @binding(8) var wsh_map1: texture_depth_2d;
+@group(0) @binding(7) var wsh_map0: texture_depth_2d_array;
+@group(0) @binding(8) var wsh_map1: texture_depth_2d_array;
 @group(0) @binding(9) var wsh_cmp: sampler_comparison;
 @group(0) @binding(11) var wsh_chars: texture_depth_2d;
 
-// Four bilinear comparisons around the point (a 3 x 3 texel footprint): 1 lit, 0 shadowed.
-fn wsh_pcf0(lp: vec3<f32>) -> f32 {
+// Four bilinear comparisons around the point (a 3 x 3 texel footprint) in one keyframe's layer: 1 lit, 0 shadowed.
+fn wsh_pcf0(lp: vec3<f32>, layer: i32) -> f32 {
     let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
     let t = 0.75 * wsh.misc.x;
-    return 0.25 * (textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, -t), lp.z)
-        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, -t), lp.z)
-        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, t), lp.z)
-        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, t), lp.z));
+    return 0.25 * (textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, -t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, -t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, t), layer, lp.z));
 }
 
-fn wsh_pcf1(lp: vec3<f32>) -> f32 {
+fn wsh_pcf1(lp: vec3<f32>, layer: i32) -> f32 {
     let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
     let t = 0.75 * wsh.misc.x;
-    return 0.25 * (textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, -t), lp.z)
-        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, -t), lp.z)
-        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, t), lp.z)
-        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, t), lp.z));
+    return 0.25 * (textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, -t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, -t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, t), layer, lp.z));
+}
+
+// A cascade's lookup of point `q` through its two keyframes, mixed by the sun's progress between them, so a shadow
+// creeps with the sun: x the lit share (`out` where the point lies outside the map), y its reach (max |x|, |y| in the
+// map).
+fn wsh_key0(q: vec3<f32>, out: f32) -> vec2<f32> {
+    let layer = i32(wsh.keys.z);
+    let a = wsh.vp0 * vec4<f32>(q, 1.0);
+    var r = vec2<f32>(out, max(abs(a.x), abs(a.y)));
+    if (r.y < 1.0 && a.z > 0.0 && a.z < 1.0) {
+        r.x = wsh_pcf0(a.xyz, layer);
+    }
+    if (wsh.keys.x > 0.0) {
+        let b = wsh.vp0b * vec4<f32>(q, 1.0);
+        var rb = vec2<f32>(out, max(abs(b.x), abs(b.y)));
+        if (rb.y < 1.0 && b.z > 0.0 && b.z < 1.0) {
+            rb.x = wsh_pcf0(b.xyz, 1 - layer);
+        }
+        r = mix(r, rb, wsh.keys.x);
+    }
+    return r;
+}
+
+fn wsh_key1(q: vec3<f32>, out: f32) -> vec2<f32> {
+    let layer = i32(wsh.keys.w);
+    let a = wsh.vp1 * vec4<f32>(q, 1.0);
+    var r = vec2<f32>(out, max(abs(a.x), abs(a.y)));
+    if (r.y < 1.0 && a.z > 0.0 && a.z < 1.0) {
+        r.x = wsh_pcf1(a.xyz, layer);
+    }
+    if (wsh.keys.y > 0.0) {
+        let b = wsh.vp1b * vec4<f32>(q, 1.0);
+        var rb = vec2<f32>(out, max(abs(b.x), abs(b.y)));
+        if (rb.y < 1.0 && b.z > 0.0 && b.z < 1.0) {
+            rb.x = wsh_pcf1(b.xyz, 1 - layer);
+        }
+        r = mix(r, rb, wsh.keys.y);
+    }
+    return r;
 }
 
 // How much of the sun's direct light reaches world point `p` with normal `n`: 1 lit (or off), down to 1 - strength.
@@ -142,27 +186,23 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (wsh.info.x <= 0.0) {
         return 1.0;
     }
-    let l0 = wsh.vp0 * vec4<f32>(p + n * wsh.info.z, 1.0);
-    let m0 = max(abs(l0.x), abs(l0.y));
+    let q0 = p + n * wsh.info.z;
     var s = 1.0;
     var fade = 1.0;
     if (wsh.info.y < 1.5) {
-        if (m0 >= 1.0 || l0.z <= 0.0 || l0.z >= 1.0) {
-            return 1.0;
-        }
-        s = wsh_pcf0(l0.xyz);
-        fade = 1.0 - smoothstep(0.8, 0.98, m0);
+        let r0 = wsh_key0(q0, 1.0);
+        s = r0.x;
+        fade = 1.0 - smoothstep(0.8, 0.98, r0.y);
     } else {
-        let l1 = wsh.vp1 * vec4<f32>(p + n * wsh.info.w, 1.0);
-        let m1 = max(abs(l1.x), abs(l1.y));
-        let far = select(1.0, wsh_pcf1(l1.xyz), m1 < 1.0 && l1.z > 0.0 && l1.z < 1.0);
-        let k = smoothstep(0.85, 0.98, m0);
-        var near = far;
-        if (k < 1.0 && l0.z > 0.0 && l0.z < 1.0) {
-            near = wsh_pcf0(l0.xyz);
+        let r1 = wsh_key1(p + n * wsh.info.w, 1.0);
+        let a = wsh.vp0 * vec4<f32>(q0, 1.0);
+        let k = smoothstep(0.85, 0.98, max(abs(a.x), abs(a.y)));
+        var near = r1.x;
+        if (k < 1.0) {
+            near = wsh_key0(q0, r1.x).x;
         }
-        s = mix(near, far, k);
-        fade = 1.0 - smoothstep(0.8, 0.98, m1);
+        s = mix(near, r1.x, k);
+        fade = 1.0 - smoothstep(0.8, 0.98, r1.y);
     }
     return 1.0 - wsh.info.x * (1.0 - s) * fade;
 }

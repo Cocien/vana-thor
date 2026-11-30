@@ -6,10 +6,14 @@
 //! over its face), other characters and the ground, and the scenery shades the characters.
 //!
 //! The scenery's maps are cached: the scenery barely moves, so a cascade is drawn again only when the camera's target
-//! has moved a part of its side away, the sun has turned by a small step, or what is shown changed (a sub-area, a
-//! hidden link); a voyage's moving world is drawn each frame. Low is one cascade; Medium and High a sharp near cascade
-//! inside a wide one. The characters' map covers CHAR_HALF around the target, at a size by level (char_size). At
-//! night's change-over and indoors (a fixed light) the shaders' strength is 0 and every term is retail's.
+//! has moved a part of its side away or what is shown changed (a sub-area, a hidden link); a voyage's moving world is
+//! drawn each frame. The sun moves smoothly between draws: each cascade keeps two keyframe maps (two layers of one
+//! texture), one from the sun where it was and one from where it will be a small turn later, drawn ahead, and the
+//! shaders mix the two by how far the sun has come between them (`follow`); when it reaches the second, the first is
+//! drawn again a turn further on. So a shadow creeps with the sun instead of stepping every few seconds, at one map a
+//! step as before. Low is one cascade; Medium and High a sharp near cascade inside a wide one. The characters' map
+//! covers CHAR_HALF around the target, at a size by level (char_size). At night's change-over and indoors (a fixed
+//! light) the shaders' strength is 0 and every term is retail's.
 
 use super::Gpu;
 use glam::{Mat4, Vec2, Vec3, Vec4};
@@ -24,7 +28,7 @@ const DEPTH: f32 = 800.0;
 const MIN_ELEVATION: f32 = 25.0;
 /// A cascade is drawn again once the target has moved this part of its half side from the map's centre.
 const RECENTRE: f32 = 0.25;
-/// ... or the sun has turned more than this (radians; 0.2 degrees, about 2 s of game time at noon).
+/// The sun's turn between a cascade's two keyframes (radians; 0.2 degrees, about 2 s of game time at noon).
 const TURN: f32 = 0.2 * std::f32::consts::PI / 180.0;
 /// The least the camera's eye may move from where a cascade was drawn before it is drawn again (an orbit about the
 /// target: the LOD bands and the camera list's reach go by the eye); a cascade allows its recentring step if larger,
@@ -45,8 +49,9 @@ const CHAR_DEPTH: f32 = 300.0;
 /// 0.8 cm texels a texel-sized offset shaded its own faces in facets (steps and streaks under a Galka's shoulder plate,
 /// a hard-edged patch about a Hume's mouth); 4 cm hid a hat brim's shadow on the face.
 const CHAR_MIN_OFFSET: f32 = 0.02;
-/// The matrix buffer's slot (256 bytes each) for the characters' map: after the two cascades'.
-const CHAR_SLOT: u64 = 2;
+/// The matrix buffer's slot (256 bytes each) for the characters' map: after the two cascades' two keyframes each
+/// (slot 2 x cascade + layer).
+const CHAR_SLOT: u64 = 4;
 
 /// The characters' map size in texels at a level: 1024 Low (3.1 cm a texel), 2048 Medium, 4096 High (0.8 cm).
 pub fn char_size(level: u32) -> u32 {
@@ -119,37 +124,143 @@ fn ortho(d: Vec3, target: Vec3, half: f32, size: u32, back: f32, depth: f32) -> 
     (proj * view, c)
 }
 
-/// A cascade's cached state: what its map was drawn for.
+/// One keyframe map: the light's direction it was drawn from (direction()'s), its centre in that light's space and
+/// its matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Drawn {
+pub struct Key {
     pub dir: Vec3,
     pub centre: Vec2,
     pub vp: Mat4,
-    /// The camera's eye it was drawn from.
+}
+
+/// A cascade's cached state: its two keyframes by layer, `from` the layer the shaders mix from and the other the one
+/// they mix toward (None until drawn), how far the sun has come between them (`t`, 0..1), the sun's turn from one
+/// keyframe to the next (zero until it has been seen moving) and the camera's eye it was drawn from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drawn {
+    pub keys: [Option<Key>; 2],
+    pub from: usize,
+    pub t: f32,
+    pub step: Vec3,
     pub eye: Vec3,
 }
 
-/// Which cascades to draw again this frame (their indices) for light direction `d` (direction()'s) and the camera's
-/// `target` and `eye`, given what each was drawn for; `all` (a voyage, a change in what is shown) draws every one. Each
-/// one drawn takes its new state.
-pub fn plan(drawn: &mut [Option<Drawn>], halves: &[f32], d: Vec3, target: Vec3, eye: Vec3, all: bool) -> Vec<usize> {
-    let turned = drawn.iter().flatten().any(|c| c.dir.angle_between(d) > TURN);
+impl Drawn {
+    /// The keyframe the shaders mix from.
+    pub fn first(&self) -> Key {
+        self.keys[self.from].expect("a drawn cascade has its first keyframe")
+    }
+}
+
+/// What a cascade's keyframes do for light direction `d` (follow()).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Follow {
+    /// Kept, the sun `t` of the way from the first keyframe to the second.
+    Keep(f32),
+    /// The second keyframe drawn (the sun's turn now known, `step`), with the first kept.
+    Ahead(Vec3),
+    /// The sun reached the second keyframe: it becomes the first and the next is drawn a step on.
+    Next,
+    /// Drawn again from `d` (a jump, the sun turning back or off its path), keeping `step` as the turn ahead.
+    Again(Vec3),
+}
+
+/// How a cascade's keyframes follow the sun to light direction `d`. The sun's path is learnt from its own motion: once
+/// it has moved a sixteenth of a step from the first keyframe, the second is drawn a whole TURN on that way, and
+/// each next one a step beyond the last (the path bends too slowly for a step to stray from it).
+pub fn follow(c: &Drawn, d: Vec3) -> Follow {
+    let f = c.first().dir;
+    let m = d - f;
+    if c.step == Vec3::ZERO {
+        return if m.length() > TURN {
+            Follow::Again(Vec3::ZERO)
+        } else if m.length() >= TURN / 16.0 {
+            Follow::Ahead(m.normalize() * TURN)
+        } else {
+            Follow::Keep(0.0)
+        };
+    }
+    let Some(g) = c.keys[1 - c.from] else { return Follow::Ahead(c.step) };
+    let e = g.dir - f;
+    let t = m.dot(e) / e.length_squared().max(1e-12);
+    if (m - e * t).length() > TURN / 2.0 || t < -0.5 {
+        Follow::Again(Vec3::ZERO)
+    } else if t >= 2.0 {
+        Follow::Again(e)
+    } else if t >= 1.0 {
+        Follow::Next
+    } else {
+        Follow::Keep(t.max(0.0))
+    }
+}
+
+/// A keyframe's direction a step on, held as direction() holds the sun's (its least elevation).
+fn held(dir: Vec3) -> Vec3 {
+    direction(dir).unwrap_or_else(|| dir.normalize())
+}
+
+/// Which keyframe maps to draw again this frame (cascade, layer) for light direction `d` (direction()'s) and the
+/// camera's `target` and `eye`, given what each cascade was drawn for; `all` (a voyage, a change in what is shown)
+/// draws every cascade's first keyframe again from `d`, as does the target moving a part of a cascade's side or the
+/// eye its step. Otherwise a cascade follows the sun (follow): at most one map each a frame. Each one drawn takes
+/// its new state.
+pub fn plan(
+    drawn: &mut [Option<Drawn>],
+    halves: &[f32],
+    d: Vec3,
+    target: Vec3,
+    eye: Vec3,
+    all: bool,
+) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     for (k, (slot, &half)) in drawn.iter_mut().zip(halves).enumerate() {
-        let stale = match slot {
-            None => true,
-            Some(c) => {
-                let t = light_view(c.dir).transform_point3(target);
-                let step = RECENTRE * half;
-                all || turned
-                    || (Vec2::new(t.x, t.y) - c.centre).abs().max_element() > step
-                    || c.eye.distance(eye) > step.max(EYE_STEP)
-            }
+        let key = |dir: Vec3| {
+            let (vp, centre) = matrix(dir, target, half);
+            Key { dir, centre, vp }
         };
-        if stale {
-            let (vp, centre) = matrix(d, target, half);
-            *slot = Some(Drawn { dir: d, centre, vp, eye });
-            out.push(k);
+        let Some(c) = slot else {
+            *slot = Some(Drawn { keys: [Some(key(d)), None], from: 0, t: 0.0, step: Vec3::ZERO, eye });
+            out.push((k, 0));
+            continue;
+        };
+        let f = c.first();
+        let t = light_view(f.dir).transform_point3(target);
+        let step = RECENTRE * half;
+        let moved = all
+            || (Vec2::new(t.x, t.y) - f.centre).abs().max_element() > step
+            || c.eye.distance(eye) > step.max(EYE_STEP);
+        let mut ahead = |c: &mut Drawn, layer: usize, dir: Vec3| {
+            c.keys[layer] = Some(key(dir));
+            out.push((k, layer));
+        };
+        let again = if moved { Follow::Again(c.step) } else { follow(c, d) };
+        match again {
+            Follow::Keep(t) => c.t = t,
+            Follow::Ahead(s) => {
+                c.step = s;
+                ahead(c, 1 - c.from, held(f.dir + s));
+            }
+            Follow::Next => {
+                let g = c.keys[1 - c.from].expect("Next follows a second keyframe").dir;
+                let s = g - f.dir;
+                c.step = s;
+                c.from = 1 - c.from;
+                ahead(c, 1 - c.from, held(g + s));
+            }
+            Follow::Again(s) => {
+                c.step = s;
+                c.from = 1 - c.from;
+                c.keys[1 - c.from] = None;
+                c.eye = eye;
+                c.t = 0.0;
+                ahead(c, c.from, d);
+                continue;
+            }
+        }
+        if !matches!(again, Follow::Keep(_)) {
+            let (f, g) = (c.first().dir, c.keys[1 - c.from].map_or(c.first().dir, |g| g.dir));
+            let e = g - f;
+            c.t = ((d - f).dot(e) / e.length_squared().max(1e-12)).clamp(0.0, 1.0);
         }
     }
     out
@@ -165,8 +276,8 @@ pub fn strength(diffuse: Vec3, level: f32) -> f32 {
 /// How much of a point the world shadows cover, for the passes laid over the frame after the scenery (the character
 /// shadows, render/sunshadow.rs, and retail's, render/shadow.rs): zone.wgsl world_lit's taps, cascade blend and edge
 /// fade without its strength, 0 lit (or the shadows off) to 1 wholly in a building's or tree's shade. The includer
-/// declares `wsh: WorldShadowU`, `wsh_map0`, `wsh_map1` (texture_depth_2d) and `wsh_cmp` (sampler_comparison) at
-/// its own bindings.
+/// declares `wsh: WorldShadowU`, `wsh_map0`, `wsh_map1` (texture_depth_2d_array, a cascade's two keyframes) and
+/// `wsh_cmp` (sampler_comparison) at its own bindings.
 pub const COVER_WGSL: &str = r#"
 struct WorldShadowU {
     vp0: mat4x4<f32>,
@@ -175,51 +286,88 @@ struct WorldShadowU {
     misc: vec4<f32>,
     cvp: mat4x4<f32>,
     chars: vec4<f32>,
+    vp0b: mat4x4<f32>,
+    vp1b: mat4x4<f32>,
+    keys: vec4<f32>,
 };
 
-fn world_pcf0(lp: vec3<f32>) -> f32 {
+fn world_pcf0(lp: vec3<f32>, layer: i32) -> f32 {
     let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
     let t = 0.75 * wsh.misc.x;
-    return 0.25 * (textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, -t), lp.z)
-        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, -t), lp.z)
-        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, t), lp.z)
-        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, t), lp.z));
+    return 0.25 * (textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, -t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, -t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(-t, t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map0, wsh_cmp, uv + vec2<f32>(t, t), layer, lp.z));
 }
 
-fn world_pcf1(lp: vec3<f32>) -> f32 {
+fn world_pcf1(lp: vec3<f32>, layer: i32) -> f32 {
     let uv = vec2<f32>(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
     let t = 0.75 * wsh.misc.x;
-    return 0.25 * (textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, -t), lp.z)
-        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, -t), lp.z)
-        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, t), lp.z)
-        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, t), lp.z));
+    return 0.25 * (textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, -t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, -t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(-t, t), layer, lp.z)
+        + textureSampleCompareLevel(wsh_map1, wsh_cmp, uv + vec2<f32>(t, t), layer, lp.z));
+}
+
+// A cascade's lookup of point `q` through its keyframes, mixed by the sun's progress: x the lit share (`out` where
+// the point lies outside the map), y its reach (max |x|, |y| in the map).
+fn world_key0(q: vec3<f32>, out: f32) -> vec2<f32> {
+    let layer = i32(wsh.keys.z);
+    let a = wsh.vp0 * vec4<f32>(q, 1.0);
+    var r = vec2<f32>(out, max(abs(a.x), abs(a.y)));
+    if (r.y < 1.0 && a.z > 0.0 && a.z < 1.0) {
+        r.x = world_pcf0(a.xyz, layer);
+    }
+    if (wsh.keys.x > 0.0) {
+        let b = wsh.vp0b * vec4<f32>(q, 1.0);
+        var rb = vec2<f32>(out, max(abs(b.x), abs(b.y)));
+        if (rb.y < 1.0 && b.z > 0.0 && b.z < 1.0) {
+            rb.x = world_pcf0(b.xyz, 1 - layer);
+        }
+        r = mix(r, rb, wsh.keys.x);
+    }
+    return r;
+}
+
+fn world_key1(q: vec3<f32>, out: f32) -> vec2<f32> {
+    let layer = i32(wsh.keys.w);
+    let a = wsh.vp1 * vec4<f32>(q, 1.0);
+    var r = vec2<f32>(out, max(abs(a.x), abs(a.y)));
+    if (r.y < 1.0 && a.z > 0.0 && a.z < 1.0) {
+        r.x = world_pcf1(a.xyz, layer);
+    }
+    if (wsh.keys.y > 0.0) {
+        let b = wsh.vp1b * vec4<f32>(q, 1.0);
+        var rb = vec2<f32>(out, max(abs(b.x), abs(b.y)));
+        if (rb.y < 1.0 && b.z > 0.0 && b.z < 1.0) {
+            rb.x = world_pcf1(b.xyz, 1 - layer);
+        }
+        r = mix(r, rb, wsh.keys.y);
+    }
+    return r;
 }
 
 fn world_cover(p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (wsh.info.x <= 0.0) {
         return 0.0;
     }
-    let l0 = wsh.vp0 * vec4<f32>(p + n * wsh.info.z, 1.0);
-    let m0 = max(abs(l0.x), abs(l0.y));
+    let q0 = p + n * wsh.info.z;
     var s = 1.0;
     var fade = 1.0;
     if (wsh.info.y < 1.5) {
-        if (m0 >= 1.0 || l0.z <= 0.0 || l0.z >= 1.0) {
-            return 0.0;
-        }
-        s = world_pcf0(l0.xyz);
-        fade = 1.0 - smoothstep(0.8, 0.98, m0);
+        let r0 = world_key0(q0, 1.0);
+        s = r0.x;
+        fade = 1.0 - smoothstep(0.8, 0.98, r0.y);
     } else {
-        let l1 = wsh.vp1 * vec4<f32>(p + n * wsh.info.w, 1.0);
-        let m1 = max(abs(l1.x), abs(l1.y));
-        let far = select(1.0, world_pcf1(l1.xyz), m1 < 1.0 && l1.z > 0.0 && l1.z < 1.0);
-        let k = smoothstep(0.85, 0.98, m0);
-        var near = far;
-        if (k < 1.0 && l0.z > 0.0 && l0.z < 1.0) {
-            near = world_pcf0(l0.xyz);
+        let r1 = world_key1(p + n * wsh.info.w, 1.0);
+        let a = wsh.vp0 * vec4<f32>(q0, 1.0);
+        let k = smoothstep(0.85, 0.98, max(abs(a.x), abs(a.y)));
+        var near = r1.x;
+        if (k < 1.0) {
+            near = world_key0(q0, r1.x).x;
         }
-        s = mix(near, far, k);
-        fade = 1.0 - smoothstep(0.8, 0.98, m1);
+        s = mix(near, r1.x, k);
+        fade = 1.0 - smoothstep(0.8, 0.98, r1.y);
     }
     return (1.0 - s) * fade;
 }
@@ -235,6 +383,9 @@ pub struct Params {
     misc: [f32; 4],
     cvp: [[f32; 4]; 4],
     chars: [f32; 4],
+    vp0b: [[f32; 4]; 4],
+    vp1b: [[f32; 4]; 4],
+    keys: [f32; 4],
 }
 
 impl Params {
@@ -261,16 +412,36 @@ impl Params {
             misc: [1.0 / SIZE as f32, dir.x, dir.y, dir.z],
             cvp: cvp.to_cols_array_2d(),
             chars,
+            vp0b: vp(0),
+            vp1b: vp(1),
+            keys: [0.0; 4],
         }
+    }
+
+    /// Each cascade's second keyframe (its matrix), the sun's progress toward it (0 = the first alone) and the layer
+    /// of its first: zone.wgsl world_lit mixes the two.
+    pub fn keyed(mut self, keys: &[(Mat4, f32, usize)]) -> Self {
+        for (k, &(vp, t, from)) in keys.iter().enumerate().take(2) {
+            let vp = vp.to_cols_array_2d();
+            if k == 0 {
+                self.vp0b = vp;
+            } else {
+                self.vp1b = vp;
+            }
+            self.keys[k] = t;
+            self.keys[2 + k] = from as f32;
+        }
+        self
     }
 }
 
 /// The globals' world shadow bindings (zone.wgsl bindings 6..9 and 11) as they stand when the shadows are off: a zero
-/// uniform and a 1 x 1 map for both cascades and the characters. The scenery's own depth pass binds these too (its map can't be bound
-/// while drawn into).
+/// uniform, a 1 x 1 map of two layers for both cascades and a 1 x 1 map for the characters. The scenery's own depth
+/// pass binds these too (its map can't be bound while drawn into).
 pub struct Off {
     pub uniform: wgpu::Buffer,
     pub map: wgpu::TextureView,
+    pub maps: wgpu::TextureView,
     pub cmp: wgpu::Sampler,
 }
 
@@ -285,22 +456,24 @@ impl Off {
         });
         // Mapped at creation: zeroed.
         uniform.unmap();
-        Self { uniform, map: map(device, 1, "world shadow (off)"), cmp: compare_sampler(device) }
+        let maps = keyframes(device, 1, "world shadow (off)").0;
+        Self { uniform, map: map(device, 1, "world shadow (off)"), maps, cmp: compare_sampler(device) }
     }
 }
 
 /// The globals layout's world shadow entries (bindings 6..9, and 11 the characters' map).
 pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
-    let depth = |binding| wgpu::BindGroupLayoutEntry {
+    let depth = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
         ty: wgpu::BindingType::Texture {
             sample_type: wgpu::TextureSampleType::Depth,
-            view_dimension: wgpu::TextureViewDimension::D2,
+            view_dimension,
             multisampled: false,
         },
         count: None,
     };
+    let array = wgpu::TextureViewDimension::D2Array;
     [
         wgpu::BindGroupLayoutEntry {
             binding: 6,
@@ -312,15 +485,15 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
             },
             count: None,
         },
-        depth(7),
-        depth(8),
+        depth(7, array),
+        depth(8, array),
         wgpu::BindGroupLayoutEntry {
             binding: 9,
             visibility: wgpu::ShaderStages::FRAGMENT,
             ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
             count: None,
         },
-        depth(11),
+        depth(11, wgpu::TextureViewDimension::D2),
     ]
 }
 
@@ -339,6 +512,34 @@ fn map(device: &wgpu::Device, size: u32, label: &str) -> wgpu::TextureView {
         .create_view(&Default::default())
 }
 
+/// A cascade's two keyframe maps: two layers of one texture, the array view the shaders sample and each layer's view
+/// a depth pass draws into.
+fn keyframes(device: &wgpu::Device, size: u32, label: &str) -> (wgpu::TextureView, [wgpu::TextureView; 2]) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 2 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: super::DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let all = texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        ..Default::default()
+    });
+    let layer = |k| {
+        texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_array_layer: k,
+            array_layer_count: Some(1),
+            ..Default::default()
+        })
+    };
+    (all, [layer(0), layer(1)])
+}
+
 /// Lit where the point is no deeper than the map (LessEqual), filtered over the four texels.
 fn compare_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
@@ -353,11 +554,13 @@ fn compare_sampler(device: &wgpu::Device) -> wgpu::Sampler {
 }
 
 /// The Dynamic shadows at a level: the cascades' maps, the characters' map, the shaders' uniform, the depth passes'
-/// matrices (group 3 of the silhouette layout, 256 bytes a map: the cascades', then the characters' at CHAR_SLOT) and
-/// the cache (behind a lock: the renderer draws through `&self`).
+/// matrices (group 3 of the silhouette layout, 256 bytes a map: the cascades' keyframes, then the characters' at
+/// CHAR_SLOT) and the cache (behind a lock: the renderer draws through `&self`).
 pub struct WorldShadow {
     pub level: u32,
+    /// Each cascade's two keyframes as the shaders sample them, and each layer as a depth pass draws it.
     pub maps: Vec<wgpu::TextureView>,
+    pub layers: Vec<[wgpu::TextureView; 2]>,
     /// The characters' map, drawn every frame (char_size(level) a side).
     pub chars: wgpu::TextureView,
     pub char_size: u32,
@@ -385,8 +588,9 @@ impl WorldShadow {
     pub fn new(gpu: &Gpu, sil_layout: &wgpu::BindGroupLayout, level: u32) -> Self {
         let device = &gpu.device;
         let n = halves(level).len();
-        let maps =
-            (0..n).map(|k| map(device, SIZE, if k == 0 { "world shadow near" } else { "world shadow far" })).collect();
+        let (maps, layers) = (0..n)
+            .map(|k| keyframes(device, SIZE, if k == 0 { "world shadow near" } else { "world shadow far" }))
+            .unzip();
         let char_size = char_size(level).min(gpu.max_texture_2d);
         let chars = map(device, char_size, "character shadow");
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
@@ -415,7 +619,8 @@ impl WorldShadow {
             }],
         });
         let state = State { drawn: vec![None; n], ..Default::default() };
-        Self { level, maps, chars, char_size, uniform, matrix, matrix_group, state: std::sync::Mutex::new(state) }
+        let state = std::sync::Mutex::new(state);
+        Self { level, maps, layers, chars, char_size, uniform, matrix, matrix_group, state }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -427,9 +632,9 @@ impl WorldShadow {
         self.maps.last().unwrap_or(&self.maps[0])
     }
 
-    /// The cascades to draw this frame (index, matrix) for light direction `d` around `target`: plan()'s, all of
-    /// them when `all`, what is shown (`shown`) changed, door parts are `moving` or just stopped; each one
-    /// also when the `eye` has moved its step from where it was drawn (plan). Their matrices are written for the depth pass.
+    /// The keyframe maps to draw this frame (cascade, layer, matrix) for light direction `d` around `target`: plan()'s,
+    /// every cascade's when `all`, what is shown (`shown`) changed, door parts are `moving` or just stopped. Their
+    /// matrices are written for the depth pass (at `slot`).
     #[allow(clippy::too_many_arguments)]
     pub fn stale(
         &self,
@@ -440,17 +645,18 @@ impl WorldShadow {
         all: bool,
         shown: u64,
         moving: bool,
-    ) -> Vec<(usize, Mat4)> {
+    ) -> Vec<(usize, usize, Mat4)> {
         let mut s = self.state();
         let all = all || s.shown != shown || moving || s.moving;
         s.shown = shown;
         s.moving = moving;
-        let out: Vec<(usize, Mat4)> = plan(&mut s.drawn, halves(self.level), d, target, eye, all)
+        let out: Vec<(usize, usize, Mat4)> = plan(&mut s.drawn, halves(self.level), d, target, eye, all)
             .into_iter()
-            .filter_map(|k| Some((k, s.drawn[k]?.vp)))
+            .filter_map(|(k, j)| Some((k, j, s.drawn[k]?.keys[j]?.vp)))
             .collect();
-        for (k, vp) in &out {
-            super::Put::put(&gpu.queue, &self.matrix, 256 * *k as u64, bytemuck::cast_slice(&vp.to_cols_array()));
+        for &(k, j, vp) in &out {
+            let at = Self::slot(k, j) as u64;
+            super::Put::put(&gpu.queue, &self.matrix, at, bytemuck::cast_slice(&vp.to_cols_array()));
         }
         s.redrawn = out.len();
         out
@@ -475,6 +681,11 @@ impl WorldShadow {
         self.state().chars = chars;
     }
 
+    /// A keyframe map's dynamic offset into the matrices' group (cascade `k`, layer `j`).
+    pub fn slot(k: usize, j: usize) -> u32 {
+        256 * (2 * k + j) as u32
+    }
+
     /// The characters' map's dynamic offset into the matrices' group.
     pub fn char_offset() -> u32 {
         (256 * CHAR_SLOT) as u32
@@ -485,7 +696,17 @@ impl WorldShadow {
     pub fn set(&self, gpu: &Gpu, strength: f32, dir: Vec3) {
         let mut s = self.state();
         let cascades: Vec<(Mat4, f32)> =
-            s.drawn.iter().zip(halves(self.level)).map_while(|(d, &h)| d.map(|d| (d.vp, h))).collect();
+            s.drawn.iter().zip(halves(self.level)).map_while(|(d, &h)| d.map(|d| (d.first().vp, h))).collect();
+        // The second keyframe once drawn, else the first alone.
+        let keys: Vec<(Mat4, f32, usize)> = s
+            .drawn
+            .iter()
+            .flatten()
+            .map(|d| match d.keys[1 - d.from] {
+                Some(g) => (g.vp, d.t, d.from),
+                None => (d.first().vp, 0.0, d.from),
+            })
+            .collect();
         let strength = if cascades.len() == self.maps.len() { strength } else { 0.0 };
         if strength <= 0.0 {
             s.redrawn = 0;
@@ -496,7 +717,7 @@ impl WorldShadow {
             &gpu.queue,
             &self.uniform,
             0,
-            bytemuck::bytes_of(&Params::new(&cascades, strength, dir, chars)),
+            bytemuck::bytes_of(&Params::new(&cascades, strength, dir, chars).keyed(&keys)),
         );
     }
 
@@ -571,46 +792,119 @@ mod tests {
         assert_eq!(Params::new(&[(w, 40.0)], 0.85, d, None).chars, [0.0; 4]);
     }
 
+    /// The cascades each draw when theirs is stale: the target past a quarter of its half side, the eye past its step.
     #[test]
     fn plan_draws_only_when_stale() {
         let h = halves(2);
         let mut drawn = vec![None; h.len()];
         let d = direction(Vec3::new(0.3, 1.0, 0.2)).unwrap();
         let t = Vec3::new(10.0, 0.0, 10.0);
-        assert_eq!(plan(&mut drawn, h, d, t, t, false), vec![0, 1]);
-        assert!(plan(&mut drawn, h, d, t, t, false).is_empty());
+        let mut plan = |t: Vec3, eye: Vec3, all: bool| -> Vec<usize> {
+            plan(&mut drawn, h, d, t, eye, all).into_iter().map(|(k, _)| k).collect()
+        };
+        assert_eq!(plan(t, t, false), vec![0, 1]);
+        assert!(plan(t, t, false).is_empty());
         // A small step: nothing; past a quarter of the near half side (5 units), the near one only.
-        assert!(plan(&mut drawn, h, d, t + Vec3::new(2.0, 0.0, 0.0), t + Vec3::new(2.0, 0.0, 0.0), false).is_empty());
-        assert_eq!(plan(&mut drawn, h, d, t + Vec3::new(9.0, 0.0, 9.0), t + Vec3::new(9.0, 0.0, 9.0), false), vec![0]);
+        assert!(plan(t + Vec3::new(2.0, 0.0, 0.0), t + Vec3::new(2.0, 0.0, 0.0), false).is_empty());
+        assert_eq!(plan(t + Vec3::new(9.0, 0.0, 9.0), t + Vec3::new(9.0, 0.0, 9.0), false), vec![0]);
         // Past the far one's quarter (20 units) both.
-        assert_eq!(
-            plan(&mut drawn, h, d, t + Vec3::new(40.0, 0.0, 40.0), t + Vec3::new(40.0, 0.0, 40.0), false),
-            vec![0, 1]
-        );
+        assert_eq!(plan(t + Vec3::new(40.0, 0.0, 40.0), t + Vec3::new(40.0, 0.0, 40.0), false), vec![0, 1]);
         let t = t + Vec3::new(40.0, 0.0, 40.0);
-        // The sun turning a little (0.1 degree): kept; past 0.2 degrees: both.
-        let turn = |deg: f32| Mat4::from_rotation_z(deg.to_radians()).transform_vector3(d);
-        assert!(plan(&mut drawn, h, turn(0.1), t, t, false).is_empty());
-        assert_eq!(plan(&mut drawn, h, turn(0.5), t, t, false), vec![0, 1]);
-        assert_eq!(plan(&mut drawn, h, turn(0.5), t, t, true), vec![0, 1]);
+        assert_eq!(plan(t, t, true), vec![0, 1]);
         // Each cascade keeps the eye it was drawn from: a near-only redraw doesn't move the far one's, so an orbit
         // that takes the eye past the far map's step (20) from where it was drawn redraws it.
-        let eye0 = drawn[1].unwrap().eye;
-        assert_eq!(plan(&mut drawn, h, turn(0.5), t + Vec3::X * 8.0, eye0 + Vec3::X * 3.0, false), vec![0]);
-        assert_eq!(drawn[1].unwrap().eye, eye0);
-        assert!(plan(&mut drawn, h, turn(0.5), t + Vec3::X * 8.0, eye0 + Vec3::X * 7.0, false).is_empty());
-        assert_eq!(
-            plan(&mut drawn, h, turn(0.5), t + Vec3::X * 8.0, eye0 + Vec3::new(7.0, 0.0, 21.0), false),
-            vec![0, 1]
-        );
+        let eye0 = t;
+        assert_eq!(plan(t + Vec3::X * 8.0, eye0 + Vec3::X * 3.0, false), vec![0]);
+        assert!(plan(t + Vec3::X * 8.0, eye0 + Vec3::X * 7.0, false).is_empty());
+        assert_eq!(plan(t + Vec3::X * 8.0, eye0 + Vec3::new(7.0, 0.0, 21.0), false), vec![0, 1]);
     }
 
-    /// The cache: drawn once, kept while nothing changes, the near one drawn again when the eye orbits past its step, all when parts
-    /// move (and once more as they stop) or what is shown changes.
+    /// Smooth sun: the second keyframe is drawn once the sun is seen moving, the shaders' progress follows it (half way
+    /// at half a step), the second becomes the first as the sun reaches it with one map drawn ahead, and a jump or a
+    /// turn back draws the first again from the sun.
     #[test]
-    fn stale_redraws_on_orbit_parts_and_shown() {
-        let Ok(gpu) = Gpu::headless() else { return };
-        let sil = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+    fn keyframes_follow_the_sun() {
+        let h = halves(1);
+        let mut drawn = vec![None; h.len()];
+        // In the x / y plane, as the sun travels (weather.rs sun_moon): a turn about z is its path.
+        let d0 = direction(Vec3::new(0.3, 1.0, 0.0)).unwrap();
+        let turn = |deg: f32| Mat4::from_rotation_z(deg.to_radians()).transform_vector3(d0);
+        let t = Vec3::new(10.0, 0.0, 10.0);
+        let mut at = |deg: f32| {
+            let out = plan(&mut drawn, h, turn(deg), t, t, false);
+            (out, drawn[0].unwrap())
+        };
+        let step = TURN.to_degrees();
+        assert_eq!(at(0.0).0, vec![(0, 0)]);
+        // Under a sixteenth of a step: the first alone.
+        let (out, c) = at(step / 32.0);
+        assert!(out.is_empty() && c.t == 0.0 && c.keys[1].is_none());
+        // Seen moving: the second drawn a whole step on, the progress from the motion so far.
+        let (out, c) = at(step / 8.0);
+        assert_eq!(out, vec![(0, 1)]);
+        let g = c.keys[1].unwrap().dir;
+        assert!((g.angle_between(d0) - TURN).abs() < TURN * 0.02, "{}", g.angle_between(d0));
+        assert!((g.angle_between(turn(step)) < TURN * 0.02), "the second keyframe lies on the sun's path");
+        assert!((c.t - 0.125).abs() < 0.02, "{}", c.t);
+        let (out, c) = at(step / 2.0);
+        assert!(out.is_empty());
+        assert!((c.t - 0.5).abs() < 0.02, "half way: {}", c.t);
+        // The sun reaches the second: it becomes the first, the next drawn into the old first's layer.
+        let (out, c) = at(step * 1.25);
+        assert_eq!((out, c.from), (vec![(0, 0)], 1));
+        assert!((c.keys[0].unwrap().dir.angle_between(turn(step * 2.0))) < TURN * 0.05);
+        assert!((c.t - 0.25).abs() < 0.05, "{}", c.t);
+        // Many steps on, one map a step.
+        let mut maps = 0;
+        for k in 6..=40 {
+            let (out, c) = at(step * k as f32 / 4.0);
+            assert!(out.len() <= 1 && c.t >= 0.0 && c.t <= 1.0);
+            maps += out.len();
+        }
+        assert_eq!(maps, 9);
+        // A jump (the clock set, a zone's light after night): the first drawn again from the sun, nothing ahead.
+        let (out, c) = at(30.0);
+        assert_eq!(out.len(), 1);
+        assert_eq!((c.t, c.keys[1 - c.from], c.step), (0.0, None, Vec3::ZERO));
+        assert!(c.first().dir.angle_between(turn(30.0)) < 1e-6);
+        // The sun turning back is learnt as it moves.
+        assert!(at(30.0 - step / 32.0).0.is_empty());
+        let (out, c) = at(30.0 - step / 4.0);
+        assert_eq!(out.len(), 1);
+        assert!(c.keys[1 - c.from].unwrap().dir.angle_between(turn(30.0 - step)) < TURN * 0.05);
+        // Turning back past the first keyframe: drawn again from the sun.
+        let (out, c) = at(30.0 + step);
+        assert_eq!((out.len(), c.t, c.step), (1, 0.0, Vec3::ZERO));
+    }
+
+    /// A recentre draws the first keyframe again from the sun as it stands, and the next frame the second a step on
+    /// (the sun's motion kept); the shaders' progress is 0 in between, so nothing jumps.
+    #[test]
+    fn recentre_keeps_the_suns_motion() {
+        let h = halves(1);
+        let mut drawn = vec![None; h.len()];
+        // In the x / y plane, as the sun travels (weather.rs sun_moon): a turn about z is its path.
+        let d0 = direction(Vec3::new(0.3, 1.0, 0.0)).unwrap();
+        let turn = |deg: f32| Mat4::from_rotation_z(deg.to_radians()).transform_vector3(d0);
+        let step = TURN.to_degrees();
+        let t = Vec3::new(10.0, 0.0, 10.0);
+        plan(&mut drawn, h, turn(0.0), t, t, false);
+        plan(&mut drawn, h, turn(step / 4.0), t, t, false);
+        let s = drawn[0].unwrap().step;
+        assert_ne!(s, Vec3::ZERO);
+        let far = t + Vec3::X * 20.0;
+        assert_eq!(plan(&mut drawn, h, turn(step / 2.0), far, far, false).len(), 1);
+        let c = drawn[0].unwrap();
+        assert_eq!((c.t, c.keys[1 - c.from], c.step), (0.0, None, s));
+        assert_eq!(plan(&mut drawn, h, turn(step / 2.0), far, far, false).len(), 1);
+        let c = drawn[0].unwrap();
+        assert!(c.keys[1 - c.from].unwrap().dir.angle_between(turn(step * 1.5)) < TURN * 0.05);
+        assert!(c.t < 0.01, "{}", c.t);
+    }
+
+    /// The silhouette layout's group 3 (the depth passes' matrices), as WorldShadow::new takes it.
+    fn sil_layout(gpu: &Gpu) -> wgpu::BindGroupLayout {
+        gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: None,
             entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
@@ -622,8 +916,115 @@ mod tests {
                 },
                 count: None,
             }],
+        })
+    }
+
+    /// The shaders' lookup (COVER_WGSL world_cover, zone.wgsl world_lit's) mixes a cascade's two keyframes by the
+    /// sun's progress: a point shaded in one and lit in the other is half covered half way, and each layer is read
+    /// as the first keyframe's says.
+    #[test]
+    fn cover_mixes_the_keyframes() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let ws = WorldShadow::new(&gpu, &sil_layout(&gpu), 1);
+        let d = direction(Vec3::new(0.3, 1.0, 0.0)).unwrap();
+        let (vp, _) = matrix(d, Vec3::ZERO, 16.0);
+        let at = vp.project_point3(Vec3::ZERO).z;
+        // Layer 0 holds a caster just toward the light, layer 1 nothing.
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        for (j, depth) in [(0, at - 0.01), (1, 1.0)] {
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &ws.layers[0][j],
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(depth), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+        gpu.queue.submit([enc.finish()]);
+        let src = format!(
+            "{COVER_WGSL}
+@group(0) @binding(6) var<uniform> wsh: WorldShadowU;
+@group(0) @binding(7) var wsh_map0: texture_depth_2d_array;
+@group(0) @binding(8) var wsh_map1: texture_depth_2d_array;
+@group(0) @binding(9) var wsh_cmp: sampler_comparison;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+    return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}}
+@fragment fn fs() -> @location(0) vec4<f32> {{
+    return vec4<f32>(world_cover(vec3<f32>(0.0), vec3<f32>(0.0)));
+}}"
+        );
+        let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(src.into()),
         });
-        let ws = WorldShadow::new(&gpu, &sil, 2);
+        let [u, m0, m1, cmp, _] = layout_entries();
+        let layout = gpu
+            .device
+            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[u, m0, m1, cmp] });
+        let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(&gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let off = Off::new(&gpu);
+        let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 6, resource: ws.uniform.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&ws.maps[0]) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ws.far()) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&off.cmp) },
+            ],
+        });
+        let cover = |t: f32, from: usize| {
+            let p = Params::new(&[(vp, 16.0)], 1.0, d, None).keyed(&[(vp, t, from)]);
+            super::super::Put::put(&gpu.queue, &ws.uniform, 0, bytemuck::bytes_of(&p));
+            let (tex, view) = super::super::scenefx::test_util::filled(&gpu, [1, 1], |_, _| [0; 4]);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            super::super::scenefx::pass(&mut enc, "cover", &view, false, &pipeline, &group);
+            gpu.queue.submit([enc.finish()]);
+            super::super::scenefx::test_util::read(&gpu, &tex)[0][0] as i32
+        };
+        let cases = [(0.0, 0, 255), (0.5, 0, 128), (1.0, 0, 0), (0.0, 1, 0), (0.25, 1, 64), (1.0, 1, 255)];
+        for (t, from, want) in cases {
+            let got = cover(t, from);
+            assert!((got - want).abs() <= 2, "t {t} from layer {from}: {got}, want {want}");
+        }
+    }
+
+    /// The cache: drawn once, kept while nothing changes, the near one drawn again when the eye orbits past its step, all when parts
+    /// move (and once more as they stop) or what is shown changes.
+    #[test]
+    fn stale_redraws_on_orbit_parts_and_shown() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let ws = WorldShadow::new(&gpu, &sil_layout(&gpu), 2);
         let d = direction(Vec3::new(0.3, 1.0, 0.2)).unwrap();
         let t = Vec3::ZERO;
         let eye = Vec3::new(0.0, -3.0, 6.0);
@@ -654,5 +1055,10 @@ mod tests {
         assert_eq!(p.misc[1..], [0.0, 1.0, 0.0]);
         assert_eq!((p.info[0], p.info[1]), (0.5, 1.0));
         assert!((p.info[2] - 1.5 * 80.0 / SIZE as f32).abs() < 1e-6);
+        // No second keyframe: the first alone.
+        assert_eq!((p.vp0b, p.keys), (p.vp0, [0.0; 4]));
+        let b = Mat4::from_translation(Vec3::X);
+        let p = p.keyed(&[(b, 0.25, 1)]);
+        assert_eq!((p.vp0b, p.keys), (b.to_cols_array_2d(), [0.25, 0.0, 1.0, 0.0]));
     }
 }
