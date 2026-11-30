@@ -8868,7 +8868,7 @@ struct World {
     stamp_all_lines: bool,
     /// The skillchain helper's resonances and seen skills (client/skillchain.rs).
     skillchain: skillchain::Tracker,
-    /// The lamps' lights (client/lamps.rs, Settings' Lamp Lights).
+    /// The lamps' lights (client/lamps.rs, Enhanced Graphics' Lighting).
     lamps: lamps::Lamps,
     /// The actor shadows' light-state slots (client/shadows.rs).
     shadow_slots: shadows::Slots,
@@ -21050,7 +21050,8 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         r.show_link999(&gfx.gpu, ceiling);
     }
     let new_lamps = if w.renderer.as_ref().is_some_and(|r| r.ready(&gfx.gpu)) {
-        w.lamps.update(&mut w.effects, w.ground.as_ref(), cx.cfg.lamp_lights)
+        // Enhanced Graphics' Lighting: Enhanced gives the lamps real light, Retail keeps the baked lamplight.
+        w.lamps.update(&mut w.effects, w.ground.as_ref(), crate::enhanced::Enhanced::of(cx.cfg).lighting != 0)
     } else {
         None
     };
@@ -22225,8 +22226,8 @@ fn draw_scene(
     r.set_camera_list(&gfx.gpu, list, far);
     // Config 0017: bump mapping's lighting (one eased light, vertex fog) or the two-light model; never in 182.
     r.bump_mode = cx.cfg.tool("0017") != 0 && w.zone != Some(182);
-    // Light Shading (ours): Smooth lights the scenery's lamps per pixel, Retail per vertex.
-    r.smooth_lights = cx.cfg.smooth_lights;
+    // Enhanced Graphics' Lighting: Enhanced lights the scenery's lamps per pixel, Retail per vertex.
+    r.smooth_lights = eg.lighting != 0;
     // Material Maps (ours): the pack (App::frame_updates) gives maps to textures loaded while it is open.
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;

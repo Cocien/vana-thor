@@ -440,15 +440,15 @@ pub struct Config {
     /// ("mod:<mod>:<window>") or a mod's HUD window ("hud:<mod>:<window>"). It wins over a mod's.
     #[serde(default)]
     pub window_opacity: std::collections::BTreeMap<String, f32>,
-    /// Not retail (Settings' Lamp Lights): real point lights at the zones' lamps in place of their baked lamplight
-    /// (client/lamps.rs).
+    /// The old Lamp Lights row (real point lights at the zones' lamps, client/lamps.rs), kept only for the move to
+    /// `lighting` (migrate_enhanced); nothing reads it after.
     pub lamp_lights: bool,
     /// Auto-target picks the closest monster fighting our side (in front first, else behind) and keeps us engaged;
     /// not retail (the server picks in a front cone, or lets us go), and never on a PlayOnline login, where it would
     /// send target switches the game does not (client/target.rs `closest_on`).
     pub closest_auto_target: bool,
-    /// Not retail (Settings' Light Shading Smooth): the scenery's point lights per pixel with a soft edge, in place of
-    /// retail's per-vertex lights with a hard cut at the range.
+    /// The old Light Shading row (Smooth: the scenery's point lights per pixel), kept only for the move to `lighting`
+    /// (migrate_enhanced); nothing reads it after.
     pub smooth_lights: bool,
     /// Not retail (Settings' Material Maps): normal / roughness / metal maps from the material pack (material.rs); 0
     /// off, 1..3 Low / Medium / High, their strength.

@@ -145,7 +145,7 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(t) = shadows::kage_texture(&index) {
         r.set_shadow_texture(&gpu, &t, format);
     }
-    // The passes behind each row as the client's shadow_setup sets them (the Lighting row replaces today's as it lands):
+    // The passes behind each row as the client's shadow_setup sets them:
     // Shadows above Retail are the Dynamic shadows, outdoors and indoors. Config 0x3a (Shadows: 1 off, 2 High) as the
     // account-wide values hold it.
     let setting = cfg.game.for_character(None).get(0x3a);

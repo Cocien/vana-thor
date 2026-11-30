@@ -441,8 +441,8 @@ pub struct Uniforms {
     voyage: [[f32; 4]; 4],
     /// Config 0017 off (FUN_10181b50): the sun and the moon as two lights, (direction, colour) each.
     two: [[f32; 4]; 4],
-    /// x: 1 with bump mapping on (one eased light, vertex fog), 0 off (two lights, table fog); y: Light Shading
-    /// Smooth; z: 1 with Material Maps, w their strength.
+    /// x: 1 with bump mapping on (one eased light, vertex fog), 0 off (two lights, table fog); y: Lighting
+    /// Enhanced (per-pixel lights); z: 1 with Material Maps, w their strength.
     modes: [f32; 4],
     /// Windowed mode's light boost (light_boost): rgb factors, w = 1 on.
     boost: [f32; 4],
@@ -632,8 +632,8 @@ pub struct ZoneRenderer {
     /// and vertex fog; off: two lights and table fog).
     bump_groups: Vec<wgpu::BindGroup>,
     pub bump_mode: bool,
-    /// Settings' Light Shading (ours): false Retail (the scenery's point lights per vertex, hard cut at the range),
-    /// true Smooth (per pixel, soft edge; not retail).
+    /// Enhanced Graphics' Lighting (ours): false Retail (the scenery's point lights per vertex, hard cut at the range),
+    /// true Enhanced (per pixel, soft edge; not retail).
     pub smooth_lights: bool,
     /// Settings' Material Maps (ours, material.rs): textures' normal / roughness / metal maps light the scenery and
     /// actors.
@@ -648,7 +648,7 @@ pub struct ZoneRenderer {
     cpu_cull: Option<cull::CpuCull>,
     /// The GPU culling's group 3 layout and passes (None where it can't run, cull::on_gpu).
     cull_gpu: Option<(wgpu::BindGroupLayout, [wgpu::ComputePipeline; 2])>,
-    /// Ours (the Lamp Lights setting): each zone instance's light slots and world sphere, the light slots
+    /// Ours (Enhanced Graphics' Lighting): each zone instance's light slots and world sphere, the light slots
     /// written over them now (instance -> slots), and lamps waiting for the streamed geometry (set_lamps).
     inst_lights: Vec<[u32; 4]>,
     spheres: Vec<[f32; 4]>,
@@ -851,7 +851,7 @@ struct SubGeometry {
     tex_base: usize,
     link: u32,
     shown: bool,
-    /// Ours (Lamp Lights, a sub-area only): each instance's light slots and world sphere, and the lamp slots
+    /// Ours (Enhanced Graphics' Lighting, a sub-area only): each instance's light slots and world sphere, and the lamp slots
     /// written over them now.
     inst_lights: Vec<[u32; 4]>,
     spheres: Vec<[f32; 4]>,
@@ -3008,7 +3008,7 @@ impl ZoneGeometry {
     }
 }
 
-/// A leaker's resolved slots (render/leak.rs) with the lamps its Lamp Lights patch added (slots that were free in
+/// A leaker's resolved slots (render/leak.rs) with the lamps Lighting Enhanced added (slots that were free in
 /// `own`), in their order: each where it was if that is still free, else in the first free slot; none past four.
 fn with_lamps(resolved: [u32; 4], own: [u32; 4], patch: Option<[u32; 4]>) -> [u32; 4] {
     let mut v = resolved;
