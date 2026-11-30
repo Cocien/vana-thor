@@ -24903,8 +24903,9 @@ only per-pixel relief is config 0017's Bp height maps on some zones' walls ("Con
   `index.bin` from Texture::content_key (FNV-1a over the size and the stored DXT blocks, else RGBA, by 64-bit words,
   splitmix finish) of the stock image and of the tex-pack copy to the map key. So the maps follow the stock textures
   and ours; another HD pack's images are not indexed.
-- Client (material.rs): config `material_maps`, Settings > Textures > Material Maps (both UIs): Off (default) / Low /
-  Medium / High, strength 1 / 2 / 3 (Uniforms modes.w; FFXI_MATERIAL_STRENGTH for the tools). Turning it on takes
+- Client (material.rs): config `material_maps`, Settings > Textures > Material Maps (both UIs): Off (default) / On,
+  strength 1 (Uniforms modes.w; FFXI_MATERIAL_STRENGTH for the tools; the Low / Medium / High strengths were dropped
+  on 2026-11-30, an older config's 2 / 3 loading as On). Turning it on takes
   effect at the next zone (the maps are attached as zone and character files load: dat::zone::load_scene,
   dat::character::load_file). The pack is `<data>/materials` (VANA_MATERIALS elsewhere; FFXI_MATERIAL_MAPS=1 for the
   offscreen tools). It follows the setting at the top of every frame (App::frame_updates), before loader tasks start:

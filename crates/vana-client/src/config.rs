@@ -445,10 +445,8 @@ pub struct Config {
     /// send target switches the game does not (client/target.rs `closest_on`).
     pub closest_auto_target: bool,
     /// Not retail (Settings' Material Maps): normal / roughness / metal maps from the material pack (material.rs); 0
-    /// off, 1..3 Low / Medium / High, their strength.
+    /// off, 1 on. An older config's 2 and 3 (Medium and High strengths, since dropped) load as 1 (`load`).
     pub material_maps: u32,
-    /// The last Material Maps strength on (1..3; 0 none yet): where the DATs page's material pack row turns it back on.
-    pub material_maps_last: u32,
     /// Ambient occlusion on the scenery (render/ssao.rs). Not a retail option.
     pub ssao: bool,
     /// Indirect Light: characters lose the part of their ambient the walls and roofs around them hide
@@ -860,7 +858,6 @@ impl Default for Config {
             notes_seen: env!("CARGO_PKG_VERSION").into(),
             closest_auto_target: true,
             material_maps: 0,
-            material_maps_last: 0,
             ssao: false,
             indirect_light: false,
             grass: 0,
@@ -978,6 +975,7 @@ impl Config {
         }
         c.modern_modes.split_timers();
         c.migrate_enhanced();
+        c.migrate_material_maps();
         c.follow_applied_version();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
@@ -1009,6 +1007,11 @@ impl Config {
             self.draw_distance
         );
         self.shadows != 0 || self.lighting != 0 || self.draw_distance != 100
+    }
+
+    /// Material Maps from before its strengths were dropped: Medium (2) and High (3) are On (1), Low's strength.
+    pub fn migrate_material_maps(&mut self) {
+        self.material_maps = self.material_maps.min(1);
     }
 
     /// The Shadows level the older keys stand for: the nearest to the Real character shadows (`actor_shadows` on, by
@@ -1483,6 +1486,18 @@ mod tests {
 
     /// A config from before Enhanced Graphics takes Shadows and Lighting from the keys they replace, once; a new one
     /// and one already moved keep theirs.
+    /// An older config's Material Maps strengths load as On; its last-strength key is kept as it was.
+    #[test]
+    fn material_maps_from_older_strengths() {
+        for (old, now) in [(0, 0), (1, 1), (2, 1), (3, 1)] {
+            let mut c: Config =
+                serde_json::from_str(&format!(r#"{{"material_maps": {old}, "material_maps_last": 2}}"#)).unwrap();
+            c.migrate_material_maps();
+            assert_eq!(c.material_maps, now, "{old}");
+            assert_eq!(c.unknown.get("material_maps_last"), Some(&serde_json::json!(2)));
+        }
+    }
+
     #[test]
     fn enhanced_from_older_keys() {
         let load = |json: &str| {
