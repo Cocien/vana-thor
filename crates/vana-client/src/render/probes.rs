@@ -32,6 +32,11 @@ const CLIMB: f32 = 3.0;
 /// A probe with this share of its rays stopped within half a column is inside a wall or pillar: its value comes
 /// from its neighbours.
 const INSIDE: f32 = 0.5;
+/// Passes that spread seen probes into empty columns (walls, no floor).
+const FILL: usize = 3;
+/// The least share of its ambient a character keeps (the shader's floor on the ratio): under a roof at night
+/// anything less left only a silhouette.
+pub const FLOOR: f32 = 0.55;
 /// The collision mesh's cells (as client/ground.rs).
 const CELL: f32 = 4.0;
 /// The shader's ratio: (seen + K) / (open + K), so a normal facing the floor (which sees no sky in the open
@@ -226,29 +231,29 @@ impl Baker {
         self.cache.extend(done.into_iter().flatten());
         let open = open();
         let got: Vec<Option<[u8; 4]>> = cols.iter().map(|c| c.and_then(|(k, _)| self.cache[&k])).collect();
-        // A probe inside a wall (or a column with no floor) takes its seen neighbours' mean, or the open's.
-        let texels = (0..n * n)
-            .map(|k| {
+        // A probe inside a wall, or a column with no floor (in or behind a wall, past a zone's edge), takes its
+        // seen neighbours' mean, spread FILL columns out; what is still empty, and the outer ring, the open's.
+        // Taking the open's at once lit characters up as they came within a column of a wall.
+        let mut got = got;
+        for _ in 0..FILL {
+            let last = got.clone();
+            for k in 0..n * n {
                 let (i, j) = (k % n, k / n);
-                if let Some(t) = got[k as usize] {
-                    return t;
-                }
-                if cols[k as usize].is_none() {
-                    return open;
+                if last[k as usize].is_some() || i == 0 || j == 0 || i == n - 1 || j == n - 1 {
+                    continue;
                 }
                 let around: Vec<[u8; 4]> = [(-1, 0), (1, 0), (0, -1), (0, 1)]
                     .iter()
-                    .filter(|(di, dj)| (0..n).contains(&(i + di)) && (0..n).contains(&(j + dj)))
-                    .filter_map(|(di, dj)| got[((j + dj) * n + i + di) as usize])
+                    .filter_map(|(di, dj)| last[((j + dj) * n + i + di) as usize])
                     .collect();
-                if around.is_empty() {
-                    return open;
+                if !around.is_empty() {
+                    got[k as usize] = Some(std::array::from_fn(|c| {
+                        (around.iter().map(|t| t[c] as u32).sum::<u32>() as f32 / around.len() as f32).round() as u8
+                    }));
                 }
-                std::array::from_fn(|c| {
-                    (around.iter().map(|t| t[c] as u32).sum::<u32>() as f32 / around.len() as f32).round() as u8
-                })
-            })
-            .collect();
+            }
+        }
+        let texels = got.into_iter().map(|t| t.unwrap_or(open)).collect();
         Grid { base, at: feet, texels }
     }
 }
@@ -258,7 +263,7 @@ impl Baker {
 struct ProbeU {
     /// Texel (0, 0)'s outer corner (x, z), 1 / the grid's side.
     grid: [f32; 4],
-    /// On, the ratio's K.
+    /// On, the ratio's K, its floor.
     info: [f32; 4],
     /// What a probe over open ground sees (as a texel, 0..1).
     open: [f32; 4],
@@ -311,7 +316,7 @@ impl Probes {
         );
         let u = ProbeU {
             grid: g.place(),
-            info: [if on { 1.0 } else { 0.0 }, K, 0.0, 0.0],
+            info: [if on { 1.0 } else { 0.0 }, K, FLOOR, 0.0],
             open: open().map(|v| v as f32 / 255.0),
         };
         super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&u));
@@ -462,5 +467,37 @@ mod tests {
         }
         assert_eq!(g1.texels[0], open());
         assert!(ratio(at(&g1, 0, 0), Vec3::NEG_Y) < 0.6);
+    }
+
+    /// A column with no floor behind a wall takes its neighbours' value, not the open's: a character walking up to
+    /// the wall keeps the shade it had a step back.
+    #[test]
+    fn columns_behind_a_wall_take_their_neighbours() {
+        let (lo, hi) = (-30.0, 30.0);
+        let floor = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| [[a, b, c], [a, c, d]];
+        let mut tris =
+            floor(Vec3::new(lo, 0.0, lo), Vec3::new(0.0, 0.0, lo), Vec3::new(0.0, 0.0, hi), Vec3::new(lo, 0.0, hi))
+                .to_vec();
+        // A wall 6 high along x 0.2, and a roof over x -4..0.2.
+        tris.extend(floor(
+            Vec3::new(0.2, 0.0, lo),
+            Vec3::new(0.2, -6.0, lo),
+            Vec3::new(0.2, -6.0, hi),
+            Vec3::new(0.2, 0.0, hi),
+        ));
+        tris.extend(floor(
+            Vec3::new(-4.0, -3.0, lo),
+            Vec3::new(0.2, -3.0, lo),
+            Vec3::new(0.2, -3.0, hi),
+            Vec3::new(-4.0, -3.0, hi),
+        ));
+        let g = Baker::new(Occluders::new(tris)).bake(Vec3::ZERO);
+        let n = SIZE as i32;
+        let at = |cx: i32| g.texels[((0 - g.base[1]) * n + cx - g.base[0]) as usize];
+        assert!(ratio(at(-1), Vec3::NEG_Y) < 0.8, "under the roof: {}", ratio(at(-1), Vec3::NEG_Y));
+        assert_ne!(at(1), open(), "behind the wall");
+        // The column against the wall, the only seen neighbour, gives its value.
+        assert_eq!(at(1), at(0));
+        assert!(ratio(at(1), Vec3::NEG_Y) < 0.8);
     }
 }

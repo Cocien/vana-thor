@@ -123,8 +123,8 @@ struct WorldShadowU {
 @group(0) @binding(9) var wsh_cmp: sampler_comparison;
 @group(0) @binding(11) var wsh_chars: texture_depth_2d;
 
-// Indirect Light (ours, render/probes.rs): the grid's texel (0, 0) outer corner (x, z) and 1 / its side; on and the
-// ratio's K; what a probe over open ground holds. A texel: the share of the sky seen, twice the mean seen direction.
+// Indirect Light (ours, render/probes.rs): the grid's texel (0, 0) outer corner (x, z) and 1 / its side; on, the
+// ratio's K and its floor; what a probe over open ground holds. A texel: the share of the sky seen, twice the mean seen direction.
 struct ProbeU {
     grid: vec4<f32>,
     info: vec4<f32>,
@@ -140,7 +140,7 @@ fn probe_ambient(p: vec3<f32>, n: vec3<f32>) -> f32 {
     let seen = t.x + dot(t.yzw * 2.0 - 1.0, n);
     let open = probe_u.open.x + dot(probe_u.open.yzw * 2.0 - 1.0, n);
     let k = probe_u.info.y;
-    return clamp((seen + k) / (open + k), 0.0, 1.0);
+    return clamp((seen + k) / (open + k), probe_u.info.z, 1.0);
 }
 
 // Four bilinear comparisons around the point (a 3 x 3 texel footprint) in one keyframe's layer: 1 lit, 0 shadowed.
@@ -1322,9 +1322,10 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     let em = select(0.0, max(mf - 1.5, 0.0), cloth);
     var occ = 1.0 - ACTOR_SHADE_AMBIENT * (1.0 - shade);
     // Indirect Light (ours): the sky the walls and roofs around hide takes its part of the ambient, outdoors (an area
-    // with its own light is a room), not for those lit as the scenery.
+    // with its own light is a room), not for those lit as the scenery. The scenery's shade above stands for the same
+    // hidden sky, so the darker of the two counts, not both (together they left a silhouette under an arch).
     if (probe_u.info.x > 0.5 && !bg && !(slot != 0u && areas[slot].sun.w > 0.5)) {
-        occ = occ * probe_ambient(in.world, s.nl);
+        occ = min(occ, probe_ambient(in.world, s.nl));
     }
     let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + in.point)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal mirrors the sky (the room's ambient without one), blurred by roughness and dimmed with the
