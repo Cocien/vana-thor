@@ -12,7 +12,10 @@
 //! shaders mix the two by how far the sun has come between them (`follow`); when it reaches the second, the first is
 //! drawn again a turn further on. So a shadow creeps with the sun instead of stepping every few seconds, at one map a
 //! step as before. Low is one cascade; Medium and High a sharp near cascade inside a wide one. The characters' map
-//! covers CHAR_HALF around the target, at a size by level (char_size). At night's change-over the shaders' strength is
+//! covers CHAR_HALF around the target, at a size by level (char_size). At Medium and High our own character (and its
+//! mount) is drawn into a small map of its own instead (near_size), a few times finer, for its self-shadow close up; the
+//! characters' map then holds only what of it reaches past that map (near_square), and the shaders take the darker
+//! of the two. At night's change-over the shaders' strength is
 //! 0 and every term is retail's.
 //!
 //! Indoors (a fixed light, as in every Mog House) the room's light gives no direct term to take and the scenery casts
@@ -61,9 +64,23 @@ const CHAR_DEPTH: f32 = 300.0;
 /// 0.8 cm texels a texel-sized offset shaded its own faces in facets (steps and streaks under a Galka's shoulder plate,
 /// a hard-edged patch about a Hume's mouth); 4 cm hid a hat brim's shadow on the face.
 const CHAR_MIN_OFFSET: f32 = 0.02;
-/// The matrix buffer's slot (256 bytes each) for the characters' map: after the two cascades' two keyframes each
-/// (slot 2 x cascade + layer).
+/// Our own character's near map: half its side for a body of some radius (near_half), that radius with room for
+/// swung arms and weapons, at least NEAR_MIN, in steps so it doesn't change size as the body turns. One too large for
+/// NEAR_MAX takes none (the characters' map is as fine there).
+const NEAR_ROOM: f32 = 1.5;
+const NEAR_MIN: f32 = 2.0;
+const NEAR_MAX: f32 = 6.0;
+const NEAR_STEP: f32 = 0.25;
+/// The least the near map's taps lie apart, in world units (1.5 of High's texels): closer, the few faces of an upper arm
+/// turning from the sun under smooth normals that don't showed in stripes.
+const NEAR_SPREAD: f32 = 0.003;
+/// How far (characters' map texels) inside the near map's edge the characters' map starts to hold the near casters, so
+/// the two overlap by more than its taps reach.
+const NEAR_OVERLAP: f32 = 2.0;
+/// The matrix buffer's slots (256 bytes each) for the characters' map and our own character's near one: after the two
+/// cascades' two keyframes each (slot 2 x cascade + layer).
 const CHAR_SLOT: u64 = 4;
+const NEAR_SLOT: u64 = 5;
 
 /// The characters' map size in texels at a level: 1024 Low (3.1 cm a texel), 2048 Medium, 4096 High (0.8 cm).
 pub fn char_size(level: u32) -> u32 {
@@ -72,6 +89,28 @@ pub fn char_size(level: u32) -> u32 {
         2 => 2048,
         _ => 4096,
     }
+}
+
+/// The near map's size in texels at a level (0 = none): 1024 Medium (0.4 cm a texel about a Hume), 2048 High (0.2 cm).
+pub fn near_size(level: u32) -> u32 {
+    match level {
+        0 | 1 => 0,
+        2 => 1024,
+        _ => 2048,
+    }
+}
+
+/// Half the near map's side for a body of `radius` about its centre; None where it would be too large.
+pub fn near_half(radius: f32) -> Option<f32> {
+    let half = ((radius * NEAR_ROOM / NEAR_STEP).ceil() * NEAR_STEP).max(NEAR_MIN);
+    (radius.is_finite() && half <= NEAR_MAX).then_some(half)
+}
+
+/// The centre of a body's box corners (world) and its radius about it; None without corners.
+pub fn focus(corners: impl Iterator<Item = Vec3> + Clone) -> Option<(Vec3, f32)> {
+    let (lo, hi) = corners.clone().map(|c| (c, c)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+    let c = (lo + hi) / 2.0;
+    Some((c, corners.map(|p| p.distance(c)).fold(0.0, f32::max)))
 }
 
 /// The cascades' half sides in world units at a level (config `shadows`: 0 Retail, 1 Low, 2 Medium, 3 High).
@@ -118,6 +157,24 @@ pub fn matrix(d: Vec3, target: Vec3, half: f32) -> (Mat4, Vec2) {
 /// snapped to whole texels of a `size` map.
 pub fn char_matrix(d: Vec3, target: Vec3, size: u32) -> Mat4 {
     ortho(d, target, CHAR_HALF, size, CHAR_BACK, CHAR_DEPTH).0
+}
+
+/// The near map's view-projection: as char_matrix, `half` a side around `centre`.
+pub fn near_matrix(d: Vec3, centre: Vec3, half: f32, size: u32) -> Mat4 {
+    ortho(d, centre, half, size, CHAR_BACK, CHAR_DEPTH).0
+}
+
+/// The near map's square (`near`, the same light's) in the characters' map (`size` a side, matrix `chars`) as a scissor
+/// rect (x, y, width, height), NEAR_OVERLAP inside its edge: the near casters are erased there, so what they reach past
+/// the near map still casts while inside it only the sharper map holds them. None where the two don't meet.
+pub fn near_square(chars: Mat4, near: Mat4, size: u32) -> Option<[u32; 4]> {
+    let m = chars * near.inverse();
+    let (a, b) = (m.project_point3(Vec3::new(-1.0, 1.0, 0.0)), m.project_point3(Vec3::new(1.0, -1.0, 0.0)));
+    let px = |v: f32| (v * 0.5 + 0.5) * size as f32;
+    let low = |v: f32| (v + NEAR_OVERLAP).ceil().clamp(0.0, size as f32) as u32;
+    let high = |v: f32| (v - NEAR_OVERLAP).floor().clamp(0.0, size as f32) as u32;
+    let (x0, y0, x1, y1) = (low(px(a.x)), low(px(-a.y)), high(px(b.x)), high(px(-b.y)));
+    (x0 < x1 && y0 < y1).then(|| [x0, y0, x1 - x0, y1 - y0])
 }
 
 fn ortho(d: Vec3, target: Vec3, half: f32, size: u32, back: f32, depth: f32) -> (Mat4, Vec2) {
@@ -340,6 +397,8 @@ struct WorldShadowU {
     vp0b: mat4x4<f32>,
     vp1b: mat4x4<f32>,
     keys: vec4<f32>,
+    nvp: mat4x4<f32>,
+    near: vec4<f32>,
 };
 
 fn world_pcf0(lp: vec3<f32>, layer: i32) -> f32 {
@@ -445,6 +504,8 @@ pub struct Params {
     vp0b: [[f32; 4]; 4],
     vp1b: [[f32; 4]; 4],
     keys: [f32; 4],
+    nvp: [[f32; 4]; 4],
+    near: [f32; 4],
 }
 
 impl Params {
@@ -474,7 +535,21 @@ impl Params {
             vp0b: vp(0),
             vp1b: vp(1),
             keys: [0.0; 4],
+            nvp: Mat4::IDENTITY.to_cols_array_2d(),
+            near: [0.0; 4],
         }
+    }
+
+    /// Our own character's near map (its matrix, half side and size) beside the characters' map; None = off.
+    pub fn with_near(mut self, near: Option<(Mat4, f32, u32)>) -> Self {
+        if let Some((m, half, size)) = near.filter(|_| self.chars[0] > 0.0) {
+            let size = size.max(1) as f32;
+            self.nvp = m.to_cols_array_2d();
+            let texel = 2.0 * half / size;
+            let offset = (OFFSET_TEXELS * texel).max(CHAR_MIN_OFFSET);
+            self.near = [1.0, offset, 0.0, (0.75 * texel).max(NEAR_SPREAD) / (2.0 * half)];
+        }
+        self
     }
 
     /// Each cascade's second keyframe (its matrix), the sun's progress toward it (0 = the first alone) and the layer
@@ -494,8 +569,8 @@ impl Params {
     }
 }
 
-/// The globals' world shadow bindings (zone.wgsl bindings 6..9 and 11) as they stand when the shadows are off: a zero
-/// uniform, a 1 x 1 map of two layers for both cascades and a 1 x 1 map for the characters. The scenery's own depth
+/// The globals' world shadow bindings (zone.wgsl bindings 6..9, 11 and 14) as they stand when the shadows are off: a
+/// zero uniform, a 1 x 1 map of two layers for both cascades and a 1 x 1 map for the characters' and the near one. The scenery's own depth
 /// pass binds these too (its map can't be bound while drawn into).
 pub struct Off {
     pub uniform: wgpu::Buffer,
@@ -520,8 +595,8 @@ impl Off {
     }
 }
 
-/// The globals layout's world shadow entries (bindings 6..9, and 11 the characters' map).
-pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
+/// The globals layout's world shadow entries (bindings 6..9, 11 the characters' map and 14 the near one).
+pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
     let depth = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -553,6 +628,7 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 5] {
             count: None,
         },
         depth(11, wgpu::TextureViewDimension::D2),
+        depth(14, wgpu::TextureViewDimension::D2),
     ]
 }
 
@@ -614,7 +690,7 @@ fn compare_sampler(device: &wgpu::Device) -> wgpu::Sampler {
 
 /// The Dynamic shadows at a level: the cascades' maps, the characters' map, the shaders' uniform, the depth passes'
 /// matrices (group 3 of the silhouette layout, 256 bytes a map: the cascades' keyframes, then the characters' at
-/// CHAR_SLOT) and the cache (behind a lock: the renderer draws through `&self`).
+/// CHAR_SLOT and the near one's at NEAR_SLOT) and the cache (behind a lock: the renderer draws through `&self`).
 pub struct WorldShadow {
     pub level: u32,
     /// Each cascade's two keyframes as the shaders sample them, and each layer as a depth pass draws it.
@@ -623,6 +699,8 @@ pub struct WorldShadow {
     /// The characters' map, drawn every frame (char_size(level) a side).
     pub chars: wgpu::TextureView,
     pub char_size: u32,
+    /// Our own character's near map and its size (near_size(level) a side; None at Low).
+    pub near: Option<(wgpu::TextureView, u32)>,
     pub uniform: wgpu::Buffer,
     pub matrix: wgpu::Buffer,
     pub matrix_group: wgpu::BindGroup,
@@ -642,6 +720,8 @@ struct State {
     /// This frame's characters' map (matrix, strength, cast by a room's fixed light), set before `set` writes the
     /// uniform.
     chars: Option<(Mat4, f32, bool)>,
+    /// This frame's near map (matrix, half side), None while it is off.
+    near: Option<(Mat4, f32)>,
 }
 
 impl WorldShadow {
@@ -653,6 +733,8 @@ impl WorldShadow {
             .unzip();
         let char_size = char_size(level).min(gpu.max_texture_2d);
         let chars = map(device, char_size, "character shadow");
+        let near_size = near_size(level).min(gpu.max_texture_2d);
+        let near = (near_size > 0).then(|| (map(device, near_size, "near character shadow"), near_size));
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world shadow"),
             size: std::mem::size_of::<Params>() as u64,
@@ -662,7 +744,7 @@ impl WorldShadow {
         uniform.unmap();
         let matrix = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world shadow matrices"),
-            size: 256 * (CHAR_SLOT + 1),
+            size: 256 * (NEAR_SLOT + 1),
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -680,7 +762,7 @@ impl WorldShadow {
         });
         let state = State { drawn: vec![None; n], ..Default::default() };
         let state = std::sync::Mutex::new(state);
-        Self { level, maps, layers, chars, char_size, uniform, matrix, matrix_group, state }
+        Self { level, maps, layers, chars, char_size, near, uniform, matrix, matrix_group, state }
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -741,6 +823,20 @@ impl WorldShadow {
         self.state().chars = chars;
     }
 
+    /// Our own character's near map for this frame (its matrix, written for the depth pass at `near_offset`, and half
+    /// side), for `set`'s uniform; None leaves it off.
+    pub fn set_near(&self, gpu: &Gpu, near: Option<(Mat4, f32)>) {
+        if let Some((m, _)) = near {
+            super::Put::put(
+                &gpu.queue,
+                &self.matrix,
+                Self::near_offset() as u64,
+                bytemuck::cast_slice(&m.to_cols_array()),
+            );
+        }
+        self.state().near = near;
+    }
+
     /// A keyframe map's dynamic offset into the matrices' group (cascade `k`, layer `j`).
     pub fn slot(k: usize, j: usize) -> u32 {
         256 * (2 * k + j) as u32
@@ -751,8 +847,13 @@ impl WorldShadow {
         (256 * CHAR_SLOT) as u32
     }
 
+    /// The near map's dynamic offset into the matrices' group.
+    pub fn near_offset() -> u32 {
+        (256 * NEAR_SLOT) as u32
+    }
+
     /// Writes the shaders' uniform for this frame at `strength` (0 = off), the light travelling along `dir`, with the
-    /// characters' map `set_chars` left.
+    /// characters' maps `set_chars` and `set_near` left.
     pub fn set(&self, gpu: &Gpu, strength: f32, dir: Vec3) {
         let mut s = self.state();
         let cascades: Vec<(Mat4, f32)> =
@@ -773,11 +874,12 @@ impl WorldShadow {
         }
         s.strength = strength;
         let chars = s.chars.map(|(m, st, room)| (m, self.char_size, st, room));
+        let near = s.near.zip(self.near.as_ref()).map(|((m, half), (_, size))| (m, half, *size));
         super::Put::put(
             &gpu.queue,
             &self.uniform,
             0,
-            bytemuck::bytes_of(&Params::new(&cascades, strength, dir, chars).keyed(&keys)),
+            bytemuck::bytes_of(&Params::new(&cascades, strength, dir, chars).keyed(&keys).with_near(near)),
         );
     }
 
@@ -854,6 +956,68 @@ mod tests {
         assert!((low.chars[3] - 0.75 / 1024.0).abs() < 1e-7);
         // Off: zeros, which zone.wgsl chars_lit reads as lit.
         assert_eq!(Params::new(&[(w, 40.0)], 0.85, d, None).chars, [0.0; 4]);
+    }
+
+    /// The near map's side: the body's radius with room, in steps, none at Low, for a body without a box or a huge one.
+    #[test]
+    fn near_map_fits_the_body() {
+        assert_eq!([0, 1, 2, 3, 9].map(near_size), [0, 0, 1024, 2048, 2048]);
+        assert_eq!(near_half(0.2), Some(NEAR_MIN));
+        assert_eq!(near_half(1.6), Some(2.5));
+        assert_eq!(near_half(NEAR_MAX / NEAR_ROOM), Some(NEAR_MAX));
+        for r in [NEAR_MAX, f32::NAN, f32::INFINITY] {
+            assert_eq!(near_half(r), None, "{r}");
+        }
+        assert_eq!(focus(std::iter::empty()), None);
+        // A box's centre and its corners' distance, however it is turned.
+        let corner = |k: usize| Vec3::new([-1.0, 1.0][k & 1], [-2.0, 0.0][k >> 1 & 1], [-0.5, 0.5][k >> 2]);
+        for yaw in [0.0, 0.7, 2.0] {
+            let m = Mat4::from_translation(Vec3::new(5.0, 3.0, -4.0)) * Mat4::from_rotation_y(yaw);
+            let (c, r) = focus((0..8).map(|k| m.transform_point3(corner(k)))).unwrap();
+            assert!((c - Vec3::new(5.0, 2.0, -4.0)).length() < 1e-5, "{c}");
+            assert!((r - 1.5).abs() < 1e-5, "{r}");
+        }
+        // Its uniform part: finer than the characters', off without it.
+        let d = direction(Vec3::new(0.4, 1.0, -0.2)).unwrap();
+        let (big, near) = (char_matrix(d, Vec3::ZERO, 2048), near_matrix(d, Vec3::ZERO, 2.0, 1024));
+        let p = Params::new(&[], 0.0, d, Some((big, 2048, 0.6, false)));
+        assert_eq!(p.near, [0.0; 4]);
+        assert_eq!(p.with_near(None).near, [0.0; 4]);
+        let on = p.with_near(Some((near, 2.0, 1024)));
+        assert_eq!((on.nvp, on.near[0], on.near[1]), (near.to_cols_array_2d(), 1.0, CHAR_MIN_OFFSET));
+        assert!((on.near[3] - NEAR_SPREAD / 4.0).abs() < 1e-7);
+        assert!(on.near[3] * 4.0 < on.chars[3] * 2.0 * CHAR_HALF);
+        // Nothing of it without the characters' map.
+        assert_eq!(Params::new(&[], 0.0, d, None).with_near(Some((near, 2.0, 1024))).near, [0.0; 4]);
+    }
+
+    /// The characters' map keeps the near casters outside the near map alone: the erased square holds every texel well
+    /// inside it and none outside, and there is none where the two don't meet.
+    #[test]
+    fn near_square_lies_inside_the_near_map() {
+        let d = direction(Vec3::new(0.4, 1.0, -0.2)).unwrap();
+        let (target, size) = (Vec3::new(-120.0, 8.0, 300.0), 256u32);
+        let big = char_matrix(d, target, size);
+        let side = light_view(d).inverse().transform_vector3(Vec3::X);
+        let inv = big.inverse();
+        // Centred, off centre, over the edge.
+        for off in [0.0, 7.0, CHAR_HALF] {
+            let near = near_matrix(d, target + side * off, 2.5, 1024);
+            let [rx, ry, w, h] = near_square(big, near, size).expect("the two meet");
+            let texel = 2.0 / size as f32;
+            for y in 0..size {
+                for x in 0..size {
+                    let erased = x >= rx && x < rx + w && y >= ry && y < ry + h;
+                    let ndc = Vec3::new((x as f32 + 0.5) * texel - 1.0, 1.0 - (y as f32 + 0.5) * texel, 0.5);
+                    let n = near.project_point3(inv.project_point3(ndc));
+                    let reach = n.x.abs().max(n.y.abs());
+                    // The near map's side is 40 of this map's texels: its inner four fifths is past the overlap.
+                    assert!(reach <= 1.0 || !erased, "off {off}: {x}, {y}");
+                    assert!(reach >= 0.8 || erased, "off {off}: {x}, {y}");
+                }
+            }
+        }
+        assert_eq!(near_square(big, near_matrix(d, target + side * 40.0, 2.5, 1024), size), None);
     }
 
     /// The cascades each draw when theirs is stale: the target past a quarter of its half side, the eye past its step.
@@ -1020,7 +1184,7 @@ mod tests {
             label: None,
             source: wgpu::ShaderSource::Wgsl(src.into()),
         });
-        let [u, m0, m1, cmp, _] = layout_entries();
+        let [u, m0, m1, cmp, ..] = layout_entries();
         let layout = gpu
             .device
             .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[u, m0, m1, cmp] });

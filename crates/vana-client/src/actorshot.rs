@@ -2,6 +2,7 @@
 //! one PNG each, with the Enhanced Graphics values from FFXI_EG_* (enhanced::Enhanced::from_env) gated by the
 //! adapter as the client gates them. The before / after renders of the Enhanced Graphics work come from here: with
 //! no FFXI_EG_* set (or on a gated adapter) a frame is retail's look and must not change from one build to the next.
+//! FFXI_BENCH=N also draws each shot N more times (after a warm-up) and prints its time a frame, GPU-bound.
 //!
 //! The frame follows the client's (client/mod.rs shadow_setup and draw_scene) for what a still scene has: the zone's
 //! lighting and its areas at the hour, the camera list and clipping, retail's blob / silhouette shadows (config 0x3a),
@@ -229,6 +230,7 @@ pub fn run(a: &Args) -> Result<()> {
         })
         .collect();
 
+    let bench = std::env::var("FFXI_BENCH").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0);
     for case in cases {
         let ch = std::sync::Arc::new(
             dat::character::load_character(&index, &case.look).with_context(|| format!("loading {}", case.name))?,
@@ -243,6 +245,11 @@ pub fn run(a: &Args) -> Result<()> {
             actor
         };
         let mut actor = stand(&r, &ch, feet);
+        // Ours, as the client's: Dynamic shadows' near map takes it.
+        actor.near_caster = true;
+        let boxed = ch.skeleton.boxes.first().map(|b| crate::client::box_corners(*b));
+        r.near_focus =
+            boxed.and_then(|cs| render::worldshadow::focus(cs.into_iter().map(|c| model.transform_point3(c))));
         let mut others = Vec::new();
         let mut corners = vec![world_box(&ch, model)];
         for (c, &at) in CASES.iter().filter(|c| c.name != case.name).zip(&spots[1..]) {
@@ -285,41 +292,58 @@ pub fn run(a: &Args) -> Result<()> {
                 let list = ground.as_ref().map_or(0, |g| g.camera_list(eye));
                 r.set_camera_list(&gpu, list, far);
                 r.update_leak(&gpu, &camera, aspect);
-                r.begin_poses();
-                r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], model, None, &[]);
-                for (o, ch, model) in &mut others {
-                    let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
-                    let layers = render::anim::plain_layers(ch, &idle);
-                    r.pose_actor_gpu(o, ch, &layers, [0.0; 2], *model, None, &[]);
-                }
-                // The lamps' shadows, wholly faded in (the mips still owed go up in render).
-                if let Some(ls) = &mut r.lamp_shadow {
-                    let mut all: Vec<_> =
-                        std::iter::once(&mut actor).chain(others.iter_mut().map(|o| &mut o.0)).collect();
-                    let casters: Vec<_> = (1u32..)
-                        .zip(&all)
-                        .zip(&corners)
-                        .filter(|((_, g), _)| setting != 1 && g.casts_shadow(u64::MAX))
-                        .map(|((id, g), c)| render::lampshadow::Caster::new(id, c, g.lights, g.pose_key))
-                        .collect();
-                    ls.atlas.update(&lamps, &casters, eye, camera.view_proj(aspect), 1.0);
-                    for (id, g) in (1u32..).zip(&mut all) {
-                        g.lamp_mask = ls.atlas.mask(id);
+                let mut scene = |r: &mut render::ZoneRenderer| {
+                    r.begin_poses();
+                    r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], model, None, &[]);
+                    for (o, ch, model) in &mut others {
+                        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+                        let layers = render::anim::plain_layers(ch, &idle);
+                        r.pose_actor_gpu(o, ch, &layers, [0.0; 2], *model, None, &[]);
                     }
+                    // The lamps' shadows, wholly faded in (the mips still owed go up in render).
+                    if let Some(ls) = &mut r.lamp_shadow {
+                        let mut all: Vec<_> =
+                            std::iter::once(&mut actor).chain(others.iter_mut().map(|o| &mut o.0)).collect();
+                        let casters: Vec<_> = (1u32..)
+                            .zip(&all)
+                            .zip(&corners)
+                            .filter(|((_, g), _)| setting != 1 && g.casts_shadow(u64::MAX))
+                            .map(|((id, g), c)| render::lampshadow::Caster::new(id, c, g.lights, g.pose_key))
+                            .collect();
+                        ls.atlas.update(&lamps, &casters, eye, camera.view_proj(aspect), 1.0);
+                        for (id, g) in (1u32..).zip(&mut all) {
+                            g.lamp_mask = ls.atlas.mask(id);
+                        }
+                    }
+                    let mut enc = gpu.device.create_command_encoder(&Default::default());
+                    r.upload_poses(&gpu, &mut enc);
+                    let drawn: Vec<&render::ActorGpu> =
+                        std::iter::once(&actor).chain(others.iter().map(|o| &o.0)).collect();
+                    r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &drawn);
+                    if let Some(g) = ground.as_ref() {
+                        let stood: Vec<_> = drawn.iter().copied().zip(corners.iter().copied()).zip(&spots).collect();
+                        retail_shadows(r, &gpu, &mut enc, (&view, &depth), [w, h], g, &stood, &camera, setting, zone);
+                    }
+                    r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &drawn);
+                    if let Some(fx) = &fx {
+                        fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
+                    }
+                    enc
+                };
+                if let Some(n) = bench {
+                    let mut run = |k: u32| -> Result<f32> {
+                        let t = std::time::Instant::now();
+                        for _ in 0..k {
+                            let enc = scene(&mut r);
+                            gpu.queue.submit([enc.finish()]);
+                        }
+                        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
+                        Ok(t.elapsed().as_secs_f32() * 1000.0 / k as f32)
+                    };
+                    run(20)?;
+                    println!("bench: {} {stamp} {cam}: {:.3} ms a frame over {n} at {w}x{h}", case.name, run(n)?);
                 }
-                let mut enc = gpu.device.create_command_encoder(&Default::default());
-                r.upload_poses(&gpu, &mut enc);
-                let drawn: Vec<&render::ActorGpu> =
-                    std::iter::once(&actor).chain(others.iter().map(|o| &o.0)).collect();
-                r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &drawn);
-                if let Some(g) = ground.as_ref() {
-                    let stood: Vec<_> = drawn.iter().copied().zip(corners.iter().copied()).zip(&spots).collect();
-                    retail_shadows(&mut r, &gpu, &mut enc, (&view, &depth), [w, h], g, &stood, &camera, setting, zone);
-                }
-                r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &drawn);
-                if let Some(fx) = &fx {
-                    fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
-                }
+                let enc = scene(&mut r);
                 let name = format!("{}_{}_{stamp}_{cam}.png", case.name, place.name);
                 write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                 println!("wrote {name}");

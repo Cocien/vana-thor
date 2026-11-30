@@ -21897,6 +21897,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             g.tint = [g.tint[0] * t[0], g.tint[1] * t[1], g.tint[2] * t[2]];
         }
         g.hidden_weps = wepfx::mask(&a.wep_hide);
+        g.near_caster = *id == w.my_id || *id == w.my_id | ride::ANIMAL;
         g.shine = shines.get(id).copied();
         // FUN_100d6d30: TFACTOR alpha (0x80 - model colour alpha) & 0xff; an opaque model adds nothing.
         let r8 = crate::render::Refract::tf_alpha(a.alpha.clamp(0.0, 255.0) as u32);
@@ -22079,6 +22080,12 @@ fn shadow_setup(
             }
         }
     }
+
+    // Our character's near map (Dynamic shadows at Medium and High) frames it and its mount.
+    let own = [w.my_id, w.my_id | ride::ANIMAL];
+    r.near_focus = crate::render::worldshadow::focus(
+        own.iter().filter_map(|id| seen.get(id)).flat_map(|s| s.corners.iter().copied()),
+    );
 
     // Diagnostics (log target "sunshadow"): the characters' shadows' state and ours on each change.
     if actor_shadows && log::log_enabled!(target: "sunshadow", log::Level::Debug) {
