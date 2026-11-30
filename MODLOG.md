@@ -22733,10 +22733,12 @@ Character Shadows (config `actor_shadows`: 0 Retail, 1 Real), Shadow Quality (`s
   half side), on surfaces turning away and with the caster's height (full within 3 units below its feet, gone by 7,
   measured straight down). Blended scenery and every actor draw after it, so characters never shadow themselves or
   each other. `sunshadow::twilight` fades them to nothing at 6:00 and 18:00 over 45 Vana'diel minutes either side.
-- Retail's shadows meanwhile: while the real ones are under `HANDOFF` (a quarter of full: the twilight fade, a dim
-  light) none draw and retail's do. Otherwise an actor whose box lies inside the map and that the depth pass draws
+- Retail's shadows meanwhile: an actor whose box lies inside the map and that the depth pass draws
   (`ActorGpu::casts_shadow`: mips in, alpha 0.5 and up, skinned, not refracting, no no-shadow latch +0x12c bits 10 /
   11) takes no retail shadow, caster slot or layer; the others keep retail's. Config 0x3a = 1 (Off) turns both off.
+  (Until 2026-11-30 a shadow under `HANDOFF`, a quarter of full, handed the characters back to retail's at dawn, dusk
+  and under a dim moon; now there is no hand-back by brightness: the Dynamic one fades with the light, nothing drawn
+  while its strength is 0.)
   An invisible character (InvisFlag, a GM's !hide) casts no shadow of any kind.
 - Indoors: a fixed-light environment (flags bit 0: Mog Houses, shops; `Lighting::fixed`) casts from its light's data
   direction with no twilight fade; a dark room light (every Mog House's points straight down, black) at
@@ -24903,8 +24905,9 @@ only per-pixel relief is config 0017's Bp height maps on some zones' walls ("Con
   `index.bin` from Texture::content_key (FNV-1a over the size and the stored DXT blocks, else RGBA, by 64-bit words,
   splitmix finish) of the stock image and of the tex-pack copy to the map key. So the maps follow the stock textures
   and ours; another HD pack's images are not indexed.
-- Client (material.rs): config `material_maps`, Settings > Textures > Material Maps (both UIs): Off (default) / Low /
-  Medium / High, strength 1 / 2 / 3 (Uniforms modes.w; FFXI_MATERIAL_STRENGTH for the tools). Turning it on takes
+- Client (material.rs): config `material_maps`, Settings > Textures > Material Maps (both UIs): Off (default) / On,
+  strength 1 (Uniforms modes.w; FFXI_MATERIAL_STRENGTH for the tools; the Low / Medium / High strengths were dropped
+  on 2026-11-30, an older config's 2 / 3 loading as On). Turning it on takes
   effect at the next zone (the maps are attached as zone and character files load: dat::zone::load_scene,
   dat::character::load_file). The pack is `<data>/materials` (VANA_MATERIALS elsewhere; FFXI_MATERIAL_MAPS=1 for the
   offscreen tools). It follows the setting at the top of every frame (App::frame_updates), before loader tasks start:

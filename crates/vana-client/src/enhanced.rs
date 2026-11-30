@@ -189,6 +189,8 @@ impl Enhanced {
         flag("REFLECTIONS", &mut e.reflections)?;
         flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
         num("MATERIAL_MAPS", &mut e.material_maps)?;
+        // Off or On (config migrate_material_maps); the tools' own strength is FFXI_MATERIAL_STRENGTH.
+        e.material_maps = e.material_maps.min(1);
         num("BLOOM", &mut e.bloom)?;
         num("HEIGHT_FOG", &mut e.height_fog)?;
         num("GOD_RAYS", &mut e.god_rays)?;

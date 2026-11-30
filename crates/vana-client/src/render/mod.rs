@@ -5420,7 +5420,8 @@ impl ZoneRenderer {
 
     /// The light the characters' map is cast by this frame: the direction it travels, its strength, and whether it is
     /// a room's fixed light. Outdoors the sun or moon, the cascades' direction (worldshadow::direction) so both shadows
-    /// fall alike; None below worldshadow::HANDOFF (dawn and dusk, a dim light), where retail's shadows draw instead.
+    /// fall alike, at every strength: no hand-back to retail's shadows at dawn, dusk or under a dim moon, where the
+    /// characters' shadow fades with the light as the scenery's does (worldshadow::strength, twilight).
     /// Indoors (a fixed light, dark in every Mog House) the room's light always casts, from its data direction under
     /// retail's silhouette rule (worldshadow::sun_direction) at the flat indoor strength.
     fn char_light(&self) -> Option<(Vec3, f32, bool)> {
@@ -5429,7 +5430,6 @@ impl ZoneRenderer {
             return Some((worldshadow::sun_direction(l.dir)?, worldshadow::INDOOR_STRENGTH, true));
         }
         let st = worldshadow::strength(l.diffuse, self.shadow_level);
-        (st >= worldshadow::HANDOFF).then_some(())?;
         Some((worldshadow::direction(l.dir)?, st, false))
     }
 
@@ -5468,7 +5468,7 @@ impl ZoneRenderer {
         let light = match (&self.world_shadow, self.char_shadow_light(target)) {
             (None, _) => "off".to_string(),
             (_, Some((_, st, room))) => format!("dynamic{} (strength {st:.2})", if room { ", room light" } else { "" }),
-            (_, None) => "dynamic, characters off (no poses, dim light or config 0x3a)".to_string(),
+            (_, None) => "dynamic, characters off (no poses, no light direction or config 0x3a)".to_string(),
         };
         let Some(a) = actor else { return format!("{light}; no actor") };
         let done = gpu.mips_done();
@@ -5579,7 +5579,8 @@ impl ZoneRenderer {
         ws.set_near(gpu, None);
         // Indoors the shaders' facing test goes by the room light's direction, the map's.
         let room = self.char_light().filter(|l| l.2 && chars.is_some()).map(|l| l.0);
-        if let Some(((m, _, _), (_, group, _))) = chars {
+        // At strength 0 (the change at 6:00 and 18:00, a light too dark to cast) the maps would be thrown away.
+        if let Some(((m, _, _), (_, group, _))) = chars.filter(|c| c.0.1 > 0.0) {
             // Not those standing in an area with a light of its own (a shop by a sunlit street): it casts nothing of
             // the zone's sun, and the client gives them retail's shadow (area_lit).
             let actors: Vec<&ActorGpu> = actors.iter().copied().filter(|a| !self.area_lit(a.area)).collect();
@@ -7109,7 +7110,7 @@ mod dynamic_shadow_tests {
             let lit = r.char_shadow_light(camera.target);
             assert_eq!(lit.is_some(), level > 0, "level {level}");
             if let Some((m, st, room)) = lit {
-                assert!(st >= super::worldshadow::HANDOFF && !room);
+                assert!(st > 0.0 && !room);
                 assert_eq!(r.shadow_cover(camera.target), Some(m));
                 // The same map the depth pass draws: the level's size around the target.
                 let size = super::worldshadow::char_size(level);
@@ -7146,9 +7147,19 @@ mod dynamic_shadow_tests {
         r.char_shadows = false;
         assert!(r.char_shadow_light(camera.target).is_none());
         r.char_shadows = true;
-        // Dusk: below the hand-over retail's shadows draw.
-        r.shadow_level = 0.1;
-        assert!(r.char_shadow_light(camera.target).is_none());
+        // Dusk, dawn and a dim moon: the characters' map stays theirs, fading with the light; retail's shadows don't
+        // come back for those it covers.
+        for level in [0.0, 0.1] {
+            r.shadow_level = level;
+            let (m, st, room) = r.char_shadow_light(camera.target).expect("dim light still casts");
+            assert!(st < 0.1 && !room);
+            assert_eq!(r.shadow_cover(camera.target), Some(m));
+        }
+        let mut dim = light(false);
+        dim.diffuse = Vec3::splat(0.02);
+        r.lighting = Some(dim);
+        assert!(r.char_shadow_light(camera.target).is_some_and(|c| c.1 == 0.0));
+        r.lighting = Some(light(false));
         r.shadow_level = 1.0;
         // Indoors (a fixed light) the room's light casts the characters' map at every level, whatever its colour and
         // the hour, from its direction under retail's silhouette rule at the flat indoor strength; the scenery casts
