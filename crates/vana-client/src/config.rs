@@ -445,10 +445,8 @@ pub struct Config {
     /// send target switches the game does not (client/target.rs `closest_on`).
     pub closest_auto_target: bool,
     /// Not retail (Settings' Material Maps): normal / roughness / metal maps from the material pack (material.rs); 0
-    /// off, 1..3 Low / Medium / High, their strength.
+    /// off, 1 on. An older config's 2 and 3 (Medium and High strengths, since dropped) load as 1 (`load`).
     pub material_maps: u32,
-    /// The last Material Maps strength on (1..3; 0 none yet): where the DATs page's material pack row turns it back on.
-    pub material_maps_last: u32,
     /// Ambient occlusion on the scenery (render/ssao.rs). Not a retail option.
     pub ssao: bool,
     /// Indirect Light: characters lose the part of their ambient the walls and roofs around them hide
@@ -860,7 +858,6 @@ impl Default for Config {
             notes_seen: env!("CARGO_PKG_VERSION").into(),
             closest_auto_target: true,
             material_maps: 0,
-            material_maps_last: 0,
             ssao: false,
             indirect_light: false,
             grass: 0,
@@ -978,6 +975,7 @@ impl Config {
         }
         c.modern_modes.split_timers();
         c.migrate_enhanced();
+        c.material_maps = c.material_maps.min(1);
         c.follow_applied_version();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
