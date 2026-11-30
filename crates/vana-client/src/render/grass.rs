@@ -155,10 +155,8 @@ pub struct Grass {
     group: wgpu::BindGroup,
     motion_uniform: wgpu::Buffer,
     motion_group: wgpu::BindGroup,
-    /// The clock the last motion frame was drawn at.
-    motion_now: std::cell::Cell<Option<f32>>,
-    /// What the last motion frame moved from.
-    motion_from: std::cell::Cell<Option<f32>>,
+    /// The last motion frame: the clock it moved from and the clock it was drawn at.
+    motion: std::cell::Cell<Option<(f32, f32)>>,
     /// The lamps lit (position, table slot).
     lamps: Vec<(Vec3, u32)>,
     indices: wgpu::Buffer,
@@ -359,8 +357,7 @@ impl Grass {
             group,
             motion_uniform,
             motion_group,
-            motion_now: Default::default(),
-            motion_from: Default::default(),
+            motion: Default::default(),
             lamps: Vec::new(),
             indices,
         }
@@ -457,11 +454,11 @@ impl Grass {
         (view_proj, eye): (Mat4, Vec3),
     ) {
         if self.sway <= 0.0 {
-            self.motion_now.set(None);
+            self.motion.set(None);
             return;
         }
-        let last = self.motion_now.replace(Some(now)).filter(|l| (0.0..MOTION_GAP).contains(&(now - l))).unwrap_or(now);
-        self.motion_from.set(Some(last));
+        let last = motion_start(self.motion.get(), now);
+        self.motion.set(Some((last, now)));
         let mut u = Vec::with_capacity(MOTION_BYTES as usize / 4);
         u.extend_from_slice(&target.vp.to_cols_array());
         u.extend_from_slice(&target.prev_vp.to_cols_array());
@@ -475,7 +472,7 @@ impl Grass {
     /// The clock the last motion frame moved from (tests).
     #[cfg(test)]
     pub fn motion_from(&self) -> Option<f32> {
-        self.motion_from.get()
+        self.motion.get().map(|m| m.0)
     }
 
     /// The lamps lit now; the squares take theirs at the next update.
@@ -572,6 +569,16 @@ fn with_lamps(own: [u8; 4], at: Vec3, lamps: &[Lamp]) -> [u8; 4] {
     own.map(|l| if l == 0 { more.next().map_or(0, |n| n.1) } else { l })
 }
 
+/// The clock a motion frame at `now` moves from, after the last one (`from`, `at`): that one's clock; a second render of
+/// the same tick (a crossfade's capture before the live frame) moves from where the first did; still after a gap.
+fn motion_start(last: Option<(f32, f32)>, now: f32) -> f32 {
+    match last {
+        Some((from, at)) if at == now => from,
+        Some((_, at)) if (0.0..MOTION_GAP).contains(&(now - at)) => at,
+        _ => now,
+    }
+}
+
 /// From the eye to a square's nearest point, over the ground.
 fn distance((x, z): Key, eye: Vec3) -> f32 {
     let gap = |k: i32, v: f32| (k as f32 * SQUARE - v).max(v - (k + 1) as f32 * SQUARE).max(0.0);
@@ -629,6 +636,18 @@ mod tests {
         assert_eq!(with_lamps([9, 0, 0, 0], at(14.0), &lamps), [9, 7, 6, 0]);
         assert_eq!(with_lamps([1, 2, 3, 4], at(1.0), &lamps), [1, 2, 3, 4]);
         assert_eq!(with_lamps([0; 4], at(1.0), &[]), [0; 4]);
+    }
+
+    #[test]
+    fn motion_history() {
+        assert_eq!(motion_start(None, 10.0), 10.0);
+        let first = (motion_start(Some((8.0, 9.0)), 10.0), 10.0);
+        assert_eq!(first.0, 9.0);
+        // The same tick again keeps what it moved from, and the next frame moves from that tick.
+        assert_eq!(motion_start(Some(first), 10.0), 9.0);
+        assert_eq!(motion_start(Some((9.0, 10.0)), 11.0), 10.0);
+        // A gap, or a clock that went back, is no motion.
+        assert_eq!((motion_start(Some(first), 100.0), motion_start(Some(first), 5.0)), (100.0, 5.0));
     }
 
     #[test]
