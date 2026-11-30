@@ -37,6 +37,8 @@ pub struct Parent {
     pub src: Option<Ref>,
     /// A point light parent's intensity +0x1a0 and range +0x19c (emission ops 0x7e / 0x7f).
     pub light: Option<[f32; 2]>,
+    /// That light as it lights, after its scales and fade (lamp shadows).
+    pub lit: [f32; 2],
     /// Its generator's first emission op 0x3e..0x40 (code) and the parent's S[k + code - 0x3e], S[k + 3] (ops
     /// 0x98..0x9a).
     pub slots: Option<(u8, [u32; 2])>,

@@ -5,9 +5,9 @@
 //! FFXI_BENCH=N also draws each shot N more times (after a warm-up) and prints its time a frame, GPU-bound.
 //!
 //! The frame follows the client's (client/mod.rs shadow_setup and draw_scene) for what a still scene has: the zone's
-//! lighting and its areas at the hour, the camera list and clipping, retail's blob / silhouette shadow (config 0x3a),
-//! and today's passes behind each Enhanced Graphics row. Not drawn: zone effects, lamps (client/lamps.rs), other
-//! actors, and the post chain (Anti-aliasing, Colour Grading, Neural Rendering, the upscalers).
+//! lighting and its areas at the hour, the camera list and clipping, retail's blob / silhouette shadows (config 0x3a),
+//! today's passes behind each Enhanced Graphics row, and lamps given by hand. Not drawn: zone effects (its own lamps) and
+//! the post chain (Anti-aliasing, Colour Grading, Neural Rendering, the upscalers).
 
 use crate::client::{ground::Ground, shadows};
 use crate::enhanced::{Caps, Enhanced};
@@ -71,6 +71,10 @@ pub struct Args {
     pub feet: Option<[f32; 3]>,
     pub yaw: Option<f32>,
     pub weather: String,
+    /// Lamps: forward, right and up of the feet.
+    pub lamps: Vec<[f32; 3]>,
+    /// The other cases stand around the one drawn.
+    pub group: bool,
     pub out_dir: std::path::PathBuf,
     pub width: u32,
     pub height: u32,
@@ -131,7 +135,7 @@ pub fn run(a: &Args) -> Result<()> {
     let ground = scene.collision.as_ref().map(|c| Ground::from_collision(c, &scene.light_keys));
 
     if eg.lighting != 0 {
-        println!("Lighting Enhanced: smooth lights only (no lamps in this tool)");
+        println!("Lighting Enhanced: smooth lights only (no lamps but --lamp's in this tool)");
     }
     if eg.grading != 0 || eg.antialias != 0 || eg.neural {
         println!("Colour Grading / Anti-aliasing / Neural Rendering: not drawn (the client's post chain)");
@@ -152,6 +156,7 @@ pub fn run(a: &Args) -> Result<()> {
     let setting = cfg.game.for_character(None).get(0x3a);
     r.char_shadows = setting != 1;
     r.prepare_world_shadow(&gpu, eg.shadows);
+    r.prepare_lamp_shadows(&gpu, eg.shadows);
     r.prepare_ssao(&gpu, eg.ssao, [w, h]);
     r.prepare_reflections(&gpu, eg.reflections, eg.reflect_floors);
     r.smooth_lights = eg.lighting != 0;
@@ -192,28 +197,72 @@ pub fn run(a: &Args) -> Result<()> {
     let model = Mat4::from_translation(feet) * Mat4::from_rotation_y(yaw);
     println!("zone {zone}, feet {feet} (asked {feet0}), facing {:.1} deg", yaw.to_degrees());
 
+    // The lamps: a warm light as client/lamps.rs gives one with no data light to copy.
+    let (forward, right) = axes(model);
+    let first = r.light_keys.len() as u32;
+    let lamps: Vec<render::lampshadow::Light> = a
+        .lamps
+        .iter()
+        .zip(first..)
+        .map(|(l, slot)| {
+            let pos = feet + forward * l[0] + right * l[1] + Vec3::NEG_Y * l[2];
+            let (range, rgb, intensity) = (8.0, [1.0f32, 0.75, 0.45], 20.0);
+            let light = [pos.x, pos.y, pos.z, range, rgb[0], rgb[1], rgb[2], intensity];
+            gpu.queue.write_buffer(&r.lights, slot as u64 * 32, bytemuck::cast_slice(&light));
+            let power = intensity * (0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]);
+            render::lampshadow::Light { slot, pos, range, power }
+        })
+        .collect();
+    let placed: Vec<(Vec3, u32)> = lamps.iter().map(|l| (l.pos, l.slot)).collect();
+    if !placed.is_empty() {
+        r.set_lamps(&gpu, &placed);
+    }
+    // Where each actor stands: the one drawn, then the others on a ring about it.
+    let spots: Vec<Vec3> = (0..if a.group { CASES.len() } else { 1 })
+        .map(|k| match k {
+            0 => feet,
+            _ => {
+                let t = k as f32 * 2.4;
+                let at = feet + (forward * t.cos() + right * t.sin()) * 1.6;
+                let y = ground.as_ref().and_then(|g| g.nearest(at.x, at.z, at.y, 2.0));
+                Vec3::new(at.x, y.unwrap_or(at.y), at.z)
+            }
+        })
+        .collect();
+
     let bench = std::env::var("FFXI_BENCH").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0);
     for case in cases {
         let ch = std::sync::Arc::new(
             dat::character::load_character(&index, &case.look).with_context(|| format!("loading {}", case.name))?,
         );
-        let mut actor = r.new_skinned(&gpu, &ch);
+        let stand = |r: &render::ZoneRenderer, ch: &dat::character::Character, at: Vec3| {
+            let mut actor = r.new_skinned(&gpu, ch);
+            if let Some(g) = ground.as_ref() {
+                actor.lights = g.lights(at);
+                actor.area = g.area(at).unwrap_or(0);
+            }
+            crate::client::lamps::offer_at(&placed, at, &mut actor.lights);
+            actor
+        };
+        let mut actor = stand(&r, &ch, feet);
         // Ours, as the client's: Dynamic shadows' near map takes it.
         actor.near_caster = true;
         let boxed = ch.skeleton.boxes.first().map(|b| crate::client::box_corners(*b));
         r.near_focus =
             boxed.and_then(|cs| render::worldshadow::focus(cs.into_iter().map(|c| model.transform_point3(c))));
-        if let Some(g) = ground.as_ref() {
-            actor.lights = g.lights(feet);
-            actor.area = g.area(feet).unwrap_or(0);
+        let mut others = Vec::new();
+        let mut corners = vec![world_box(&ch, model)];
+        for (c, &at) in CASES.iter().filter(|c| c.name != case.name).zip(&spots[1..]) {
+            let ch = std::sync::Arc::new(dat::character::load_character(&index, &c.look)?);
+            let model = Mat4::from_translation(at) * Mat4::from_rotation_y(yaw);
+            corners.push(world_box(&ch, model));
+            others.push((stand(&r, &ch, at), ch, model));
         }
         let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
         let layers = render::anim::plain_layers(&ch, &idle);
         let bones = dat::character::pose(&ch.skeleton, &idle);
         // y down: the top is negative.
         let tall = (-render::character::skinned_top(&ch, &bones)).max(0.5);
-        let forward = model.transform_vector3(Vec3::X).normalize();
-        let right = forward.cross(Vec3::NEG_Y).normalize();
         let stamps = stamps(&hours);
         for (&hour, stamp) in hours.iter().zip(&stamps) {
             light_at(&mut r, weathers.as_ref(), &sky, &a.weather, zone, hour)?;
@@ -246,26 +295,36 @@ pub fn run(a: &Args) -> Result<()> {
                 let mut scene = |r: &mut render::ZoneRenderer| {
                     r.begin_poses();
                     r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], model, None, &[]);
+                    for (o, ch, model) in &mut others {
+                        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+                        let layers = render::anim::plain_layers(ch, &idle);
+                        r.pose_actor_gpu(o, ch, &layers, [0.0; 2], *model, None, &[]);
+                    }
+                    // The lamps' shadows, wholly faded in (the mips still owed go up in render).
+                    if let Some(ls) = &mut r.lamp_shadow {
+                        let mut all: Vec<_> =
+                            std::iter::once(&mut actor).chain(others.iter_mut().map(|o| &mut o.0)).collect();
+                        let casters: Vec<_> = (1u32..)
+                            .zip(&all)
+                            .zip(&corners)
+                            .filter(|((_, g), _)| setting != 1 && g.casts_shadow(u64::MAX))
+                            .map(|((id, g), c)| render::lampshadow::Caster::new(id, c, g.lights, g.pose_key))
+                            .collect();
+                        ls.atlas.update(&lamps, &casters, eye, camera.view_proj(aspect), 1.0);
+                        for (id, g) in (1u32..).zip(&mut all) {
+                            g.lamp_mask = ls.atlas.mask(id);
+                        }
+                    }
                     let mut enc = gpu.device.create_command_encoder(&Default::default());
                     r.upload_poses(&gpu, &mut enc);
-                    r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &[&actor]);
+                    let drawn: Vec<&render::ActorGpu> =
+                        std::iter::once(&actor).chain(others.iter().map(|o| &o.0)).collect();
+                    r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &drawn);
                     if let Some(g) = ground.as_ref() {
-                        retail_shadow(
-                            r,
-                            &gpu,
-                            &mut enc,
-                            (&view, &depth),
-                            [w, h],
-                            g,
-                            &actor,
-                            &ch,
-                            model,
-                            &camera,
-                            setting,
-                            zone,
-                        );
+                        let stood: Vec<_> = drawn.iter().copied().zip(corners.iter().copied()).zip(&spots).collect();
+                        retail_shadows(r, &gpu, &mut enc, (&view, &depth), [w, h], g, &stood, &camera, setting, zone);
                     }
-                    r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &[&actor]);
+                    r.render_reflections(&gpu, &mut enc, &view, Some(&target), &depth, &camera, aspect, &drawn);
                     if let Some(fx) = &fx {
                         fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
                     }
@@ -292,6 +351,18 @@ pub fn run(a: &Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The facing's level forward and right.
+fn axes(model: Mat4) -> (Vec3, Vec3) {
+    let forward = model.transform_vector3(Vec3::X).normalize();
+    (forward, forward.cross(Vec3::NEG_Y).normalize())
+}
+
+/// A standing character's box in the world (retail's, skeleton box 0).
+fn world_box(ch: &dat::character::Character, model: Mat4) -> [Vec3; 8] {
+    let b = ch.skeleton.boxes.first().copied().unwrap_or_default();
+    crate::client::box_corners(b).map(|c| model.transform_point3(c))
 }
 
 /// Each hour's part of the file names: HHMM, or HHMMSS for every hour when any lies between whole minutes (a
@@ -363,42 +434,39 @@ fn clip(r: &mut render::ZoneRenderer, draw_distance: u32, zone: u32) {
     r.retail_reach = d;
 }
 
-/// Retail's ground shadow for the one actor (client/shadows.rs, render/shadow.rs), unless the Dynamic shadows'
-/// characters' map covers it (client/mod.rs shadow_setup).
+/// Retail's ground shadows for the actors (each with its box's corners and where it stands; the first is ours), except
+/// those the Dynamic shadows' characters' map or a lamp's covers (client/mod.rs shadow_setup).
 #[allow(clippy::too_many_arguments)]
-fn retail_shadow(
+fn retail_shadows(
     r: &mut render::ZoneRenderer,
     gpu: &render::Gpu,
     enc: &mut wgpu::CommandEncoder,
     (view, depth): (&wgpu::TextureView, &wgpu::TextureView),
     size: [u32; 2],
     g: &Ground,
-    actor: &render::ActorGpu,
-    ch: &dat::character::Character,
-    model: Mat4,
+    actors: &[((&render::ActorGpu, [Vec3; 8]), &Vec3)],
     camera: &render::Camera,
     setting: u32,
     zone: u32,
 ) {
     const ME: u32 = 1;
-    let Some(b) = ch.skeleton.boxes.first().copied() else { return };
-    let cs = crate::client::box_corners(b);
     let view_m = camera.view();
-    let seen_one = shadows::Seen {
-        pos: model.w_axis.truncate(),
-        corners: cs.map(|c| model.transform_point3(c)),
-        depth: cs.iter().map(|c| -view_m.transform_point3(model.transform_point3(*c)).z).fold(f32::MIN, f32::max),
-    };
-    if let Some(m) = r.shadow_cover(camera.target) {
-        let radius = seen_one.corners.iter().map(|c| c.distance(seen_one.pos)).fold(0.0, f32::max);
-        let dynamic = r.char_shadow_light(camera.target).is_some();
+    let cover = r.shadow_cover(camera.target);
+    let dynamic = r.char_shadow_light(camera.target).is_some();
+    let (mut seen, mut drawn) = (HashMap::new(), HashMap::new());
+    for (id, &((actor, corners), &pos)) in (ME..).zip(actors) {
+        let radius = corners.iter().map(|c| c.distance(pos)).fold(0.0, f32::max);
         let cast = actor.casts_shadow(gpu.mips_done()) && !(dynamic && r.area_lit(actor.area));
-        if cast && render::worldshadow::covers(m, seen_one.pos, radius) {
-            return;
+        if cover.is_some_and(|m| cast && render::worldshadow::covers(m, pos, radius))
+            || r.lamp_shadow.as_ref().is_some_and(|l| l.atlas.covers(id))
+        {
+            continue;
         }
+        let depth = corners.iter().map(|c| -view_m.transform_point3(*c).z).fold(f32::MIN, f32::max);
+        seen.insert(id, shadows::Seen { pos, corners, depth });
+        drawn.insert(id, actor);
     }
-    let seen = HashMap::from([(ME, seen_one)]);
-    let has = |id: u32| id == ME;
+    let has = |id: u32| drawn.contains_key(&id);
     let flags = |_: u32| (false, false);
     let ctx = shadows::Ctx {
         ground: g,
@@ -410,7 +478,6 @@ fn retail_shadow(
         layers: r.shadow_layers(size),
     };
     let modes = shadows::modes(&ctx, &seen, camera.eye);
-    let drawn = HashMap::from([(ME, actor)]);
     let mut slots = shadows::Slots::default();
     let casters = shadows::casters(&mut slots, g, modes, &drawn, &|_| false);
     let sun = r.lighting.map_or([0.0; 4], |l| [l.actor_dir.x, l.actor_dir.y, l.actor_dir.z, 1.0]);

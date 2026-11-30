@@ -1,128 +1,402 @@
-//! Lamp shadows (ours, not retail): with Dynamic shadows, the few point lights nearest our character (the zone's data
-//! lights, and with Lighting Enhanced the lamps, client/lamps.rs) each get a small perspective depth map of
-//! it, seen from the light, so standing between two lights casts two shadows. Each map darkens the scenery behind the
-//! character as the sun's does (a pass after all the scenery, before the actors), as dark as the sun's shadow and
-//! fading out toward the light's reach. While a lamp casts our character's shadow, the characters' map leaves it out
-//! (ActorGpu::lamp_lit): the main shadow turns to the lamp, and back to the sun past its reach. Other characters cast
-//! none (ActorGpu::lamp_caster).
+//! Lamp shadows (ours, not retail; with Enhanced Graphics' Shadows above Retail): the characters' shadows from the
+//! point lights (the zone's data lights, and with Lighting Enhanced the lamps, client/lamps.rs). One set of depth maps
+//! serves every light: a budget of slots by level (`slots`), each a perspective map from one light of the characters
+//! near it, at most CASTERS of them. The scenery and actor shaders (zone.wgsl `point_lights`, `lit_actor`) look a
+//! light's slot up and take the shadow off that light's own term only, so a floor lit by two lamps keeps the other's
+//! light and a character shades itself and others. A light with a slot is worked out per pixel on the scenery even at
+//! Lighting Retail (a vertex's light has no shadow edge to show).
+//!
+//! The lights are ranked each frame by what their casters' shadows show on screen. A light holding a slot is kept until
+//! another is clearly stronger, and a slot fades in and out, so nothing pops. A caster only counts for the (at most
+//! four) lights its floor takes, so the ranking is linear in the characters. A slot whose view and casters' poses are
+//! as last drawn is not drawn again.
 
 use super::Gpu;
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec3, Vec4};
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Lamps shadowed at once (the map's layers).
-pub const LAYERS: usize = 4;
-/// Each layer's size in texels.
+/// The most slots (Shadows High): a u16 mask on each actor names the slots it casts in.
+pub const MAX_SLOTS: usize = 12;
+/// The most characters drawn into one slot.
+pub const CASTERS: usize = 8;
+/// Each slot's map size in texels.
 pub const SIZE: u32 = 512;
-/// A character this close to a lamp casts from it (client/lamps.rs REACH, the floor lamp's reach).
-pub const REACH: f32 = 16.0;
-/// How much a full lamp shadow darkens a surface: the indoor characters' shadow's (worldshadow::INDOOR_STRENGTH), so
-/// both look alike.
-pub const STRENGTH: f32 = super::worldshadow::INDOOR_STRENGTH;
-/// The shadow fades out between these distances of the surface from the lamp (as fractions of its light's range,
-/// at most REACH).
-const FADE_START: f32 = 0.6;
-const FADE_END: f32 = 1.0;
-/// Within this fraction of a lit lamp's range our character's main shadow is the lamp's (zone.wgsl
-/// vs_skinned_char_lamped); further out the sun's comes back, as the lamp's fades.
-const TAKEOVER: f32 = 0.8;
-/// A character as a sphere: its centre this far above the feet (FFXI's y points down), this radius.
-const CENTRE: f32 = 0.9;
-const RADIUS: f32 = 1.2;
+/// The most a shadow takes off its light's term (as the sun's).
+const STRENGTH: f32 = super::worldshadow::STRENGTH;
+/// How far past its range a light's map reaches (a caster lit at its edge).
+const PAST: f32 = 2.0;
 const NEAR: f32 = 0.25;
-/// The widest half-angle a lamp's map covers; characters outside it cast nothing from that lamp.
+/// The widest half-angle a map covers (a light's casters outside it cast nothing from it), and the narrowest.
 const MAX_HALF: f32 = 60.0 * std::f32::consts::PI / 180.0;
 const MIN_HALF: f32 = 5.0 * std::f32::consts::PI / 180.0;
+/// A new view is a little wider than its casters need, so they can move before it turns; it is kept until it no longer
+/// holds them or is this much wider than needed.
+const SLACK: f32 = 1.15;
+const LOOSE: f32 = 1.5;
+/// A held light or caster counts this much more than a new one.
+const HOLD: f32 = 1.5;
+/// Seconds a slot takes to fade in or out.
+const FADE: f32 = 0.4;
+/// The least light (retail's term at the caster, 1 = full) worth a shadow.
+const LEAST: f32 = 0.02;
+/// The light a character must take from a shadowed lamp to go without retail's shadow, and to stay without it.
+const COVER: f32 = 0.15;
+const UNCOVER: f32 = 0.1;
+/// Casters considered for a slot before its cap and cone (the strongest lit).
+const CONSIDERED: usize = 16;
+/// Normal offset in map texels, for an actor's own surface.
+const OFFSET_TEXELS: f32 = 1.5;
 
-/// The zone shader's view (group 0 binding 5): per layer the lamp's light slot + 1 (0 = unused) and its matrix;
-/// misc = (0, 0, REACH, TAKEOVER), for the characters' map's depth pass (zone.wgsl vs_skinned_char_lamped).
+/// The slots at a level (config `shadows`: 0 Retail, 1 Low, 2 Medium, 3 High).
+pub fn slots(level: u32) -> usize {
+    match level {
+        0 => 0,
+        1 => 4,
+        2 => 8,
+        _ => MAX_SLOTS,
+    }
+}
+
+/// A point light a shadow may fall from: its table slot, place, range and power (intensity x its colour's brightness;
+/// 0 = unlit).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub slot: u32,
+    pub pos: Vec3,
+    pub range: f32,
+    pub power: f32,
+}
+
+impl Light {
+    /// Its light `d` away (zone.wgsl point_lights' term, N.L aside), at most 1.
+    fn at(&self, d: f32) -> f32 {
+        if d >= self.range || self.power <= 0.0 {
+            return 0.0;
+        }
+        let q = (d / self.range).powi(2);
+        (self.power * (1.0 - q * q).powi(2) / (d * d).max(1.0)).min(1.0)
+    }
+}
+
+/// A character that casts this frame: a sphere around it, the lights its floor takes (table slot + 1, 0 = none) and what
+/// it was posed from (ActorGpu::pose_key).
+#[derive(Clone, Copy, Debug)]
+pub struct Caster {
+    pub id: u32,
+    pub centre: Vec3,
+    pub radius: f32,
+    pub lights: [u8; 4],
+    pub pose: u64,
+}
+
+impl Caster {
+    /// From its box's corners (with room for what sticks out of it: a weapon, a tail).
+    pub fn new(id: u32, corners: &[Vec3; 8], lights: [u8; 4], pose: u64) -> Self {
+        let centre = corners.iter().copied().sum::<Vec3>() / 8.0;
+        let radius = corners.iter().map(|c| c.distance(centre)).fold(0.0, f32::max) * 1.2;
+        Self { id, centre, radius, lights, pose }
+    }
+
+    /// The caster as seen from a light at `at`: its direction and the angle it takes; one around the light itself gives
+    /// no direction, so it is looked straight down at (y is down).
+    fn cone(&self, at: Vec3) -> (Vec3, f32) {
+        let to = self.centre - at;
+        let d = to.length();
+        if d <= self.radius {
+            return (Vec3::Y, MAX_HALF / SLACK);
+        }
+        (to / d, (self.radius / d).asin())
+    }
+}
+
+/// A slot's view from its light: where it looks, the half-angle it covers and its matrix.
+#[derive(Clone, Copy, Debug)]
+struct View {
+    at: Vec3,
+    dir: Vec3,
+    half: f32,
+    far: f32,
+    vp: Mat4,
+}
+
+impl View {
+    fn new(at: Vec3, dir: Vec3, half: f32, range: f32) -> Self {
+        let half = half.clamp(MIN_HALF, MAX_HALF);
+        let up = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+        let far = reach(range);
+        let vp = glam::camera::rh::proj::directx::perspective(2.0 * half, 1.0, NEAR, far)
+            * glam::camera::rh::view::look_at_mat4(at, at + dir, up);
+        Self { at, dir, half, far, vp }
+    }
+
+    /// Whether a light's cones all lie inside it.
+    fn holds(&self, at: Vec3, range: f32, cones: &[(Vec3, f32)]) -> bool {
+        self.at == at && self.far == reach(range) && around(self.dir, cones) <= self.half
+    }
+}
+
+/// A view's depth for a light's range, in steps (a flickering light's range moves).
+fn reach(range: f32) -> f32 {
+    (range.max(1.0) / 8.0).ceil() * 8.0 + PAST
+}
+
+/// The half-angle about `dir` that takes `cones` in.
+fn around(dir: Vec3, cones: &[(Vec3, f32)]) -> f32 {
+    cones.iter().map(|(u, a)| dir.dot(*u).clamp(-1.0, 1.0).acos() + a).fold(0.0, f32::max)
+}
+
+/// A slot's light, how far it has faded in, its view, its casters, and what its map was last drawn from.
+struct Held {
+    light: Light,
+    wanted: bool,
+    fade: f32,
+    view: View,
+    casters: Vec<u32>,
+    key: u64,
+    /// The map is to be drawn (render draws it and clears this).
+    stale: AtomicBool,
+}
+
+/// The slots and what they hold from frame to frame.
+#[derive(Default)]
+pub struct Atlas {
+    held: Vec<Option<Held>>,
+    /// Each caster's slots this frame (bit per slot).
+    masks: HashMap<u32, u16>,
+    /// Characters whose shadow is a lamp's: retail's is not drawn.
+    covered: HashSet<u32>,
+}
+
+impl Atlas {
+    pub fn new(slots: usize) -> Self {
+        Self { held: (0..slots.min(MAX_SLOTS)).map(|_| None).collect(), ..Default::default() }
+    }
+
+    /// The slots' lights and casters for this frame: `lights` ranked by what `casters` cast from them as seen from `eye`
+    /// through `view_proj`, `dt` seconds on.
+    pub fn update(&mut self, lights: &[Light], casters: &[Caster], eye: Vec3, view_proj: Mat4, dt: f32) {
+        let mut by_slot = [None; super::LIGHTS];
+        for (k, l) in lights.iter().enumerate().filter(|(_, l)| l.power > 0.0) {
+            if let Some(s) = by_slot.get_mut(l.slot as usize) {
+                *s = Some(k);
+            }
+        }
+        // Each light's casters (index, the light it takes there, what that shows on screen).
+        let mut cast: HashMap<usize, Vec<(usize, f32, f32)>> = HashMap::new();
+        for (c, caster) in casters.iter().enumerate() {
+            for (n, &s) in caster.lights.iter().enumerate() {
+                if s == 0 || caster.lights[..n].contains(&s) {
+                    continue;
+                }
+                let Some(k) = by_slot[s as usize - 1] else { continue };
+                let e = lights[k].at(caster.centre.distance(lights[k].pos));
+                if e >= LEAST {
+                    let shows = e / caster.centre.distance_squared(eye).max(16.0);
+                    cast.entry(k).or_default().push((c, e, shows));
+                }
+            }
+        }
+        let holds = |slot: u32| self.held.iter().flatten().any(|h| h.wanted && h.light.slot == slot);
+        let mut ranked: Vec<(f32, usize)> = cast
+            .iter()
+            .filter(|(k, _)| in_view(view_proj, lights[**k].pos, lights[**k].range))
+            .map(|(&k, list)| {
+                let shows: f32 = list.iter().map(|c| c.2).sum();
+                (shows * if holds(lights[k].slot) { HOLD } else { 1.0 }, k)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(lights[a.1].slot.cmp(&lights[b.1].slot)));
+        ranked.truncate(self.held.len());
+
+        // The lights no longer wanted fade out where they are, and their slots come free.
+        let step = dt.max(0.0) / FADE;
+        for slot in &mut self.held {
+            let Some(h) = slot else { continue };
+            h.wanted = ranked.iter().any(|(_, k)| lights[*k].slot == h.light.slot);
+            h.fade = (h.fade + if h.wanted { step } else { -step }).clamp(0.0, 1.0);
+            if !h.wanted && h.fade <= 0.0 {
+                *slot = None;
+            }
+        }
+        for &(_, k) in &ranked {
+            let l = lights[k];
+            match self.held.iter_mut().flatten().find(|h| h.light.slot == l.slot) {
+                Some(h) => h.light = l,
+                None => {
+                    let Some(free) = self.held.iter_mut().find(|s| s.is_none()) else { continue };
+                    *free = Some(Held {
+                        light: l,
+                        wanted: true,
+                        fade: step.min(1.0),
+                        view: View::new(l.pos, Vec3::Y, MAX_HALF, l.range),
+                        casters: Vec::new(),
+                        key: 0,
+                        stale: AtomicBool::new(true),
+                    });
+                }
+            }
+        }
+
+        let index: HashMap<u32, usize> = casters.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        self.masks.clear();
+        let mut covered = HashSet::new();
+        for (slot, h) in self.held.iter_mut().enumerate() {
+            let Some(h) = h else { continue };
+            let l = h.light;
+            // Strongest lit first; a fading light keeps those it has.
+            let mut list: Vec<(usize, f32)> = match by_slot[l.slot as usize].filter(|_| h.wanted) {
+                Some(k) => cast.get(&k).map(|v| v.iter().map(|c| (c.0, c.1)).collect()).unwrap_or_default(),
+                None => h.casters.iter().filter_map(|id| Some((*index.get(id)?, 1.0))).collect(),
+            };
+            let rank = |c: &(usize, f32)| c.1 * if h.casters.contains(&casters[c.0].id) { HOLD } else { 1.0 };
+            if list.len() > CONSIDERED {
+                list.select_nth_unstable_by(CONSIDERED, |a, b| rank(b).total_cmp(&rank(a)));
+                list.truncate(CONSIDERED);
+            }
+            list.sort_by(|a, b| rank(b).total_cmp(&rank(a)).then(casters[a.0].id.cmp(&casters[b.0].id)));
+            let (chosen, dir, half) = frame(l.pos, &list, casters);
+            let cones: Vec<(Vec3, f32)> = chosen.iter().map(|c| casters[c.0].cone(l.pos)).collect();
+            if !h.view.holds(l.pos, l.range, &cones) || h.view.half > LOOSE * half.max(MIN_HALF) {
+                h.view = View::new(l.pos, dir, half * SLACK, l.range);
+            }
+            h.casters.clear();
+            for &(c, e) in &chosen {
+                let id = casters[c].id;
+                h.casters.push(id);
+                *self.masks.entry(id).or_default() |= 1 << slot;
+                let least = if self.covered.contains(&id) { UNCOVER } else { COVER };
+                if h.wanted && h.fade >= 0.5 && e >= least {
+                    covered.insert(id);
+                }
+            }
+            let mut key = std::hash::DefaultHasher::new();
+            bytemuck::cast_slice::<f32, u32>(&h.view.vp.to_cols_array()).hash(&mut key);
+            let mut posed: Vec<(u32, u64)> = chosen.iter().map(|c| (casters[c.0].id, casters[c.0].pose)).collect();
+            posed.sort_unstable();
+            posed.hash(&mut key);
+            let key = key.finish();
+            if key != h.key {
+                h.key = key;
+                h.stale.store(true, Ordering::Relaxed);
+            }
+        }
+        self.covered = covered;
+    }
+
+    /// The slots in use.
+    pub fn used(&self) -> usize {
+        self.held.iter().flatten().count()
+    }
+
+    /// The slots a character casts in this frame (bit per slot).
+    pub fn mask(&self, id: u32) -> u16 {
+        self.masks.get(&id).copied().unwrap_or(0)
+    }
+
+    /// Whether a character's shadow is a lamp's this frame: it takes none of retail's.
+    pub fn covers(&self, id: u32) -> bool {
+        self.covered.contains(&id)
+    }
+
+    /// The slots whose map is to be drawn this frame (each once).
+    fn take_stale(&self) -> Vec<usize> {
+        let stale = |h: &Held| h.stale.swap(false, Ordering::Relaxed);
+        self.held.iter().enumerate().filter(|(_, h)| h.as_ref().is_some_and(stale)).map(|(k, _)| k).collect()
+    }
+
+    /// The shaders' uniform.
+    fn uniform(&self) -> LampShadowU {
+        let mut u = LampShadowU::zeroed();
+        for (k, h) in self.held.iter().enumerate() {
+            let Some(h) = h else { continue };
+            let s = h.light.slot as usize;
+            u.slots[s / 16][s / 4 % 4] |= (k as u32 + 1) << (8 * (s % 4));
+            u.vp[k] = h.view.vp.to_cols_array_2d();
+            // A texel's size a unit from the light.
+            let texel = 2.0 * h.view.half.tan() / SIZE as f32;
+            u.info[k] = [OFFSET_TEXELS * texel, STRENGTH, h.fade, 0.0];
+            u.misc[0] = 1.0;
+        }
+        u.misc[1] = 0.75 / SIZE as f32;
+        u
+    }
+}
+
+/// Which of `list` (strongest first) a light at `at` casts: one after another while all fit MAX_HALF, at most CASTERS;
+/// with the direction and half-angle that take them in.
+fn frame(at: Vec3, list: &[(usize, f32)], casters: &[Caster]) -> (Vec<(usize, f32)>, Vec3, f32) {
+    let (mut chosen, mut cones) = (Vec::new(), Vec::new());
+    let (mut dir, mut half) = (Vec3::Y, MIN_HALF);
+    for &(c, e) in list {
+        if chosen.len() == CASTERS {
+            break;
+        }
+        cones.push(casters[c].cone(at));
+        let d = cones.iter().map(|c| c.0).sum::<Vec3>().normalize_or(Vec3::Y);
+        let a = around(d, &cones);
+        // The first always casts: wider than the map only when the lamp hangs by its head.
+        if a > MAX_HALF && !chosen.is_empty() {
+            cones.pop();
+            continue;
+        }
+        (dir, half) = (d, a);
+        chosen.push((c, e));
+    }
+    (chosen, dir, half)
+}
+
+/// Whether a sphere may show through `m` (a depth 0..1 view-projection).
+fn in_view(m: Mat4, centre: Vec3, radius: f32) -> bool {
+    let (x, y, z, w) = (m.row(0), m.row(1), m.row(2), m.row(3));
+    let out = |p: Vec4| p.dot(centre.extend(1.0)) < -radius * p.truncate().length();
+    ![w + x, w - x, w + y, w - y, z, w - z].into_iter().any(out)
+}
+
+/// The zone shader's view (group 0 binding 5): the slot + 1 of each light of the table (a byte each, 0 = none); per slot
+/// its matrix and info = (normal offset per unit from the light, strength, how far it has faded in, 0); misc = (1 with
+/// any slot in use, the taps' spread in uv, 0, 0).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct LampShadowU {
-    pub slots: [u32; 4],
-    pub vp: [[[f32; 4]; 4]; LAYERS],
-    pub misc: [f32; 4],
+    slots: [[u32; 4]; super::LIGHTS / 16],
+    vp: [[[f32; 4]; 4]; MAX_SLOTS],
+    info: [[f32; 4]; MAX_SLOTS],
+    misc: [f32; 4],
 }
 
-/// The light matrix of a lamp at `lamp` for the characters at `feet` (positions), aimed at their centre and widened
-/// to take them all in (up to MAX_HALF). None when none is within REACH.
-pub fn matrix(lamp: Vec3, feet: &[Vec3]) -> Option<Mat4> {
-    let centres: Vec<Vec3> = feet.iter().map(|p| *p - Vec3::Y * CENTRE).filter(|c| c.distance(lamp) < REACH).collect();
-    if centres.is_empty() {
-        return None;
-    }
-    let mid = centres.iter().copied().sum::<Vec3>() / centres.len() as f32;
-    // Casters around the lamp itself (a low lamp over a head) give no direction: look straight down (y is down).
-    let dir = (mid - lamp).try_normalize().filter(|_| mid.distance(lamp) > RADIUS).unwrap_or(Vec3::Y);
-    let half = centres
-        .iter()
-        .map(|c| {
-            let d = c.distance(lamp);
-            if d <= RADIUS {
-                return MAX_HALF;
-            }
-            dir.dot((*c - lamp) / d).clamp(-1.0, 1.0).acos() + (RADIUS / d).min(1.0).asin()
-        })
-        .fold(0.0f32, f32::max)
-        .clamp(MIN_HALF, MAX_HALF);
-    let up = if dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
-    Some(
-        glam::camera::rh::proj::directx::perspective(2.0 * half, 1.0, NEAR, REACH + RADIUS)
-            * glam::camera::rh::view::look_at_mat4(lamp, lamp + dir, up),
-    )
+/// The uniform with no slot in use (zeroed), bound while there are no lamp shadows and where they are not drawn
+/// (portraits, mirrors, the depth passes).
+pub fn uniform(device: &wgpu::Device) -> wgpu::Buffer {
+    // Zeroed, as wgpu makes it.
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("lamp shadows"),
+        size: std::mem::size_of::<LampShadowU>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
 }
 
-/// Whether a character with its feet at `feet` casts into a shadowed lamp's map (`vp`, from `matrix`): its centre
-/// within REACH of the `lamp` and inside the map's cone. The client then drops its retail shadow, whose light eases
-/// toward the lamp over seconds.
-pub fn casts(lamp: Vec3, vp: Mat4, feet: Vec3) -> bool {
-    let c = feet - Vec3::Y * CENTRE;
-    if c.distance(lamp) >= REACH {
-        return false;
-    }
-    let q = vp * c.extend(1.0);
-    if q.w <= 0.0 {
-        return false;
-    }
-    let p = q.truncate() / q.w;
-    p.x.abs() < 1.0 && p.y.abs() < 1.0 && p.z > 0.0 && p.z < 1.0
-}
-
-/// This frame's shadowed lights (light slot, matrix, position) from `lamps` (position, light slot): those with a
-/// character of `feet` in reach, the nearest to `target` first, at most LAYERS.
-pub fn pick(lamps: &[(Vec3, u32)], feet: &[Vec3], target: Vec3) -> Vec<(u32, Mat4, Vec3)> {
-    let mut near: Vec<(f32, Vec3, u32)> = lamps
-        .iter()
-        .filter(|(p, _)| feet.iter().any(|f| f.distance(*p) < REACH))
-        .map(|&(p, s)| (p.distance(target), p, s))
-        .collect();
-    near.sort_by(|a, b| a.0.total_cmp(&b.0));
-    near.into_iter().filter_map(|(_, p, s)| Some((s, matrix(p, feet)?, p))).take(LAYERS).collect()
-}
-
-/// The maps, their matrices for the depth passes (group 3 of the silhouette layout, 256 bytes apart), the zone shader's
-/// uniform, and the receive pass (its array view and comparison sampler).
+/// The maps (one array layer a slot), their matrices for the depth passes (group 3 of the silhouette layout, 256 bytes
+/// apart), the zone shader's uniform, and what the slots hold. Made with Shadows above Retail.
 pub struct LampShadows {
-    /// The receive pass's group, by the depth, the array and the lights it binds.
-    group: super::BindCache<(wgpu::TextureView, wgpu::TextureView, wgpu::Buffer)>,
-    pub layers: Vec<wgpu::TextureView>,
+    pub atlas: Atlas,
+    layers: Vec<wgpu::TextureView>,
     pub array: wgpu::TextureView,
-    pub cmp: wgpu::Sampler,
     pub uniform: wgpu::Buffer,
-    pub matrices: wgpu::Buffer,
-    pub matrix_group: wgpu::BindGroup,
-    receive_layout: wgpu::BindGroupLayout,
-    receive_pipeline: wgpu::RenderPipeline,
-    receive_uniform: wgpu::Buffer,
+    matrices: wgpu::Buffer,
+    matrix_group: wgpu::BindGroup,
 }
 
 impl LampShadows {
-    /// `format`: the scene's colour format, which the receive pass darkens.
-    pub fn new(gpu: &Gpu, sil_layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat) -> Self {
+    pub fn new(gpu: &Gpu, sil_layout: &wgpu::BindGroupLayout, level: u32) -> Self {
         let device = &gpu.device;
+        let n = slots(level).max(1) as u32;
         let tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("lamp shadow maps"),
-            size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: LAYERS as u32 },
+            size: wgpu::Extent3d { width: SIZE, height: SIZE, depth_or_array_layers: n },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -130,7 +404,7 @@ impl LampShadows {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        let layers = (0..LAYERS as u32)
+        let layers = (0..n)
             .map(|l| {
                 tex.create_view(&wgpu::TextureViewDescriptor {
                     dimension: Some(wgpu::TextureViewDimension::D2),
@@ -144,25 +418,9 @@ impl LampShadows {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
-        let cmp = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("lamp shadow compare"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            compare: Some(wgpu::CompareFunction::LessEqual),
-            ..Default::default()
-        });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lamp shadows"),
-            size: std::mem::size_of::<LampShadowU>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        gpu.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&LampShadowU::zeroed()));
         let matrices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lamp shadow matrices"),
-            size: 256 * LAYERS as u64,
+            size: 256 * n as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -178,353 +436,213 @@ impl LampShadows {
                 }),
             }],
         });
-        let (receive_layout, receive_pipeline) = receive_pipeline(device, format);
-        let receive_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("lamp shadow receive"),
-            size: std::mem::size_of::<ReceiveU>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        Self {
-            group: Default::default(),
-            layers,
-            array,
-            cmp,
-            uniform,
-            matrices,
-            matrix_group,
-            receive_layout,
-            receive_pipeline,
-            receive_uniform,
-        }
+        Self { atlas: Atlas::new(slots(level)), layers, array, uniform: uniform(device), matrices, matrix_group }
     }
 
-    /// Writes this frame's lamps (light slot, matrix, position) for the depth passes and the zone shader; none clears
-    /// them.
-    pub fn set(&self, gpu: &Gpu, lamps: &[(u32, Mat4, Vec3)]) {
-        let mut u = LampShadowU::zeroed();
-        for (k, (slot, m, _)) in lamps.iter().take(LAYERS).enumerate() {
-            u.slots[k] = slot + 1;
-            u.vp[k] = m.to_cols_array_2d();
-            super::Put::put(&gpu.queue, &self.matrices, 256 * k as u64, bytemuck::cast_slice(&m.to_cols_array()));
-        }
-        u.misc = [0.0, 0.0, REACH, TAKEOVER];
-        super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&u));
+    pub fn slots(&self) -> usize {
+        self.atlas.held.len()
     }
 
-    /// Darkens `color` where this frame's `lamps` (as given to `set`, whose maps are drawn) shadow the scenery in
-    /// `depth` (the scene's). `lights`: the zone's point lights (zone.wgsl plights), whose live range and intensity
-    /// limit each shadow to where its light reaches. Nothing without lamps.
-    pub fn receive(
+    /// Writes the uniform for this frame, and starts each depth pass `draw` fills: `draw(pass, slot)`, its groups 0 and
+    /// the pipeline the caller's, group 3 the slot's matrix.
+    pub fn draw(
         &self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        color: &wgpu::TextureView,
-        depth: &wgpu::TextureView,
-        view_proj: Mat4,
-        lamps: &[(u32, Mat4, Vec3)],
-        eye: Vec3,
-        lights: &wgpu::Buffer,
+        mut draw: impl FnMut(&mut wgpu::RenderPass<'_>, usize),
     ) {
-        if lamps.is_empty() {
-            return;
+        super::Put::put(&gpu.queue, &self.uniform, 0, bytemuck::bytes_of(&self.atlas.uniform()));
+        for k in self.atlas.take_stale() {
+            let Some(h) = &self.atlas.held[k] else { continue };
+            let m = h.view.vp.to_cols_array();
+            super::Put::put(&gpu.queue, &self.matrices, 256 * k as u64, bytemuck::cast_slice(&m));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("lamp shadow depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.layers[k],
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(3, &self.matrix_group, &[256 * k as u32]);
+            draw(&mut pass, k);
         }
-        let mut u = ReceiveU::zeroed();
-        u.inv_view_proj = view_proj.inverse().to_cols_array_2d();
-        for (k, (slot, m, p)) in lamps.iter().take(LAYERS).enumerate() {
-            u.slots[k] = slot + 1;
-            u.vp[k] = m.to_cols_array_2d();
-            u.lamp[k] = [p.x, p.y, p.z, 1.0];
-        }
-        u.eye = [eye.x, eye.y, eye.z, STRENGTH];
-        u.misc = [1.0 / SIZE as f32, FADE_START, FADE_END, REACH];
-        super::Put::put(&gpu.queue, &self.receive_uniform, 0, bytemuck::bytes_of(&u));
-        let group = self.group.get((depth.clone(), self.array.clone(), lights.clone()), || {
-            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("lamp shadow receive"),
-                layout: &self.receive_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.receive_uniform.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&self.array) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.cmp) },
-                    wgpu::BindGroupEntry { binding: 4, resource: lights.as_entire_binding() },
-                ],
-            })
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("lamp shadow receive"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: color,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(&self.receive_pipeline);
-        pass.set_bind_group(0, &group, &[]);
-        pass.draw(0..3, 0..1);
     }
-}
-
-/// The receive pass's uniform: per layer the light slot + 1 (0 = unused), the lamp's matrix and position, the eye
-/// (w the strength) and misc = (PCF step in uv, fade start and end as fractions of the range, REACH).
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct ReceiveU {
-    slots: [u32; 4],
-    inv_view_proj: [[f32; 4]; 4],
-    vp: [[[f32; 4]; 4]; LAYERS],
-    lamp: [[f32; 4]; LAYERS],
-    eye: [f32; 4],
-    misc: [f32; 4],
-}
-
-const RECEIVE_WGSL: &str = r#"
-struct U {
-    slots: vec4<u32>,
-    inv_view_proj: mat4x4<f32>,
-    vp: array<mat4x4<f32>, 4>,
-    lamp: array<vec4<f32>, 4>,
-    eye: vec4<f32>,
-    misc: vec4<f32>,
-};
-@group(0) @binding(0) var<uniform> u: U;
-@group(0) @binding(1) var scene_depth: texture_2d<f32>;
-@group(0) @binding(2) var maps: texture_depth_2d_array;
-@group(0) @binding(3) var cmp: sampler_comparison;
-// The zone's point lights (zone.wgsl plights): per slot (position, range), (colour, intensity).
-@group(0) @binding(4) var<storage, read> plights: array<vec4<f32>>;
-
-struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
-@vertex fn vs(@builtin(vertex_index) i: u32) -> VOut {
-    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
-    var o: VOut;
-    o.pos = vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
-    o.uv = vec2<f32>(p.x, 1.0 - p.y);
-    return o;
-}
-
-@fragment fn fs(i: VOut) -> @location(0) vec4<f32> {
-    let px = vec2<i32>(clamp(i.pos.xy, vec2<f32>(0.0), vec2<f32>(textureDimensions(scene_depth)) - 1.0));
-    let d = textureLoad(scene_depth, px, 0).x;
-    let ndc = vec4<f32>(i.uv.x * 2.0 - 1.0, 1.0 - i.uv.y * 2.0, d, 1.0);
-    let h = u.inv_view_proj * ndc;
-    let world = h.xyz / h.w;
-    var n = cross(dpdx(world), dpdy(world));
-    let nl = length(n);
-    n = select(vec3<f32>(0.0, 1.0, 0.0), n / max(nl, 1e-12), nl > 1e-12);
-    n = select(n, -n, dot(n, u.eye.xyz - world) < 0.0);
-    var lit = 1.0;
-    for (var j = 0; j < 4; j++) {
-        let s = u.slots[j];
-        if (s == 0u) { continue; }
-        // No shadow where the light does not reach: off (no intensity or colour) or past its range.
-        let a = plights[2u * (s - 1u)];
-        let col = plights[2u * (s - 1u) + 1u];
-        if (col.w <= 0.0 || max(col.r, max(col.g, col.b)) <= 0.0) { continue; }
-        let range = min(a.w, u.misc.w);
-        let to_lamp = u.lamp[j].xyz - world;
-        let dist = length(to_lamp);
-        if (dist >= range) { continue; }
-        let facing = dot(n, to_lamp / max(dist, 1e-6));
-        let c = u.vp[j] * vec4<f32>(world + n * 0.05, 1.0);
-        if (c.w <= 0.0) { continue; }
-        let q = c.xyz / c.w;
-        if (abs(q.x) >= 1.0 || abs(q.y) >= 1.0 || q.z <= 0.0 || q.z >= 1.0) { continue; }
-        let uv = vec2<f32>(q.x * 0.5 + 0.5, 0.5 - q.y * 0.5);
-        var vis = 0.0;
-        for (var dy = -1; dy <= 1; dy++) {
-            for (var dx = -1; dx <= 1; dx++) {
-                vis = vis + textureSampleCompareLevel(maps, cmp, uv + vec2<f32>(f32(dx), f32(dy)) * u.misc.x, j, q.z - 0.0005);
-            }
-        }
-        let shadow = 1.0 - vis / 9.0;
-        let edge = 1.0 - smoothstep(0.8, 1.0, max(abs(q.x), abs(q.y)));
-        let k = u.eye.w * shadow * edge * smoothstep(0.0, 0.25, facing) * (1.0 - smoothstep(u.misc.y * range, u.misc.z * range, dist));
-        lit = lit * (1.0 - k);
-    }
-    lit = select(lit, 1.0, d >= 1.0);
-    return vec4<f32>(vec3<f32>(lit), 1.0);
-}
-"#;
-
-fn receive_pipeline(
-    device: &wgpu::Device,
-    format: wgpu::TextureFormat,
-) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
-    let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("lamp shadow receive"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 2,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2Array,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 3,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 4,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Storage { read_only: true },
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            },
-        ],
-    });
-    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("lamp shadow receive"),
-        source: wgpu::ShaderSource::Wgsl(RECEIVE_WGSL.into()),
-    });
-    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("lamp shadow receive"),
-        bind_group_layouts: &[Some(&layout)],
-        immediate_size: 0,
-    });
-    // dst x src: the frame darkened, alpha kept (as the sun's).
-    let blend = wgpu::BlendState {
-        color: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::Src,
-            operation: wgpu::BlendOperation::Add,
-        },
-        alpha: wgpu::BlendComponent {
-            src_factor: wgpu::BlendFactor::Zero,
-            dst_factor: wgpu::BlendFactor::One,
-            operation: wgpu::BlendOperation::Add,
-        },
-    };
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("lamp shadow receive"),
-        layout: Some(&pl),
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs"),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        multiview_mask: None,
-        cache: None,
-    });
-    (layout, pipeline)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn project(m: Mat4, p: Vec3) -> Vec3 {
+    const EYE: Vec3 = Vec3::new(0.0, -3.0, 12.0);
+
+    /// A view of everything near the origin.
+    fn vp() -> Mat4 {
+        glam::camera::rh::proj::directx::perspective(1.5, 1.6, 0.1, 500.0)
+            * glam::camera::rh::view::look_at_mat4(EYE, Vec3::ZERO, Vec3::NEG_Y)
+    }
+
+    fn light(slot: u32, x: f32, power: f32) -> Light {
+        Light { slot, pos: Vec3::new(x, -4.0, 0.0), range: 12.0, power }
+    }
+
+    fn caster(id: u32, x: f32, z: f32, lights: [u8; 4]) -> Caster {
+        Caster { id, centre: Vec3::new(x, -0.9, z), radius: 1.2, lights, pose: id as u64 }
+    }
+
+    fn slots_of(a: &Atlas) -> Vec<u32> {
+        let mut s: Vec<u32> = a.held.iter().flatten().filter(|h| h.wanted).map(|h| h.light.slot).collect();
+        s.sort_unstable();
+        s
+    }
+
+    fn inside(m: Mat4, p: Vec3) -> bool {
         let c = m * p.extend(1.0);
-        c.truncate() / c.w
+        let q = c.truncate() / c.w;
+        c.w > 0.0 && q.x.abs() < 1.0 && q.y.abs() < 1.0 && (0.0..1.0).contains(&q.z)
     }
 
-    /// Only characters inside the lamp's map lose their retail shadow: two either side of a low lamp lie outside the
-    /// 60-degree cone it aims between them.
+    /// Sixty lights with a hundred characters around each, one crowd: the draws stay within the slots times the cap.
     #[test]
-    fn casts_only_inside_the_map() {
-        let lamp = Vec3::new(0.0, -4.0, 0.0);
-        let feet = [Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
-        let m = matrix(lamp, &feet).unwrap();
-        assert!(feet.iter().all(|f| !casts(lamp, m, *f)));
-        let one = [Vec3::new(3.0, 0.0, 1.0)];
-        let m = matrix(lamp, &one).unwrap();
-        assert!(casts(lamp, m, one[0]));
-        assert!(!casts(lamp, m, Vec3::new(30.0, 0.0, 0.0)));
-    }
-
-    /// The map takes in every character near the lamp, in front of it and inside the depth range.
-    #[test]
-    fn matrix_frames_the_characters() {
-        let lamp = Vec3::new(0.0, -4.0, 0.0);
-        let feet = [Vec3::new(3.0, 0.0, 1.0), Vec3::new(-2.0, 0.0, 4.0), Vec3::new(1.0, 0.0, -3.0)];
-        let m = matrix(lamp, &feet).unwrap();
-        for f in feet {
-            let p = project(m, f - Vec3::Y * CENTRE);
-            assert!(p.x.abs() < 1.0 && p.y.abs() < 1.0 && (0.0..1.0).contains(&p.z), "{f} -> {p}");
+    fn crowd_draws_are_capped() {
+        let lights: Vec<Light> = (0..60).map(|k| light(k, k as f32 * 0.2 - 6.0, 20.0)).collect();
+        let casters: Vec<Caster> = (0..100u32)
+            .map(|k| {
+                let l = [0, 15, 30, 45].map(|o| ((k + o) % 60 + 1) as u8);
+                caster(k, (k % 10) as f32 - 5.0, (k / 10) as f32 - 5.0, l)
+            })
+            .collect();
+        for level in 1..=3 {
+            let mut a = Atlas::new(slots(level));
+            a.update(&lights, &casters, EYE, vp(), 1.0);
+            assert_eq!(a.held.iter().flatten().count(), slots(level));
+            let draws: u32 = casters.iter().map(|c| a.mask(c.id).count_ones()).sum();
+            assert!(draws as usize <= slots(level) * CASTERS, "level {level}: {draws}");
+            assert!(a.held.iter().flatten().all(|h| !h.casters.is_empty() && h.casters.len() <= CASTERS));
         }
-        // A low lamp right over a character still casts, looking down at it.
-        let m = matrix(Vec3::new(0.0, -1.8, 0.0), &[Vec3::ZERO]).unwrap();
-        let p = project(m, Vec3::ZERO);
-        assert!(p.x.abs() < 1.0 && p.y.abs() < 1.0 && (0.0..1.0).contains(&p.z), "feet -> {p}");
-        // Too far: none.
-        assert!(matrix(lamp, &[Vec3::new(40.0, 0.0, 0.0)]).is_none());
+        assert_eq!(slots(0), 0);
+        let mut off = Atlas::new(0);
+        off.update(&lights, &casters, EYE, vp(), 1.0);
+        assert!(off.uniform().misc[0] == 0.0 && casters.iter().all(|c| off.mask(c.id) == 0));
     }
 
-    /// The receive pass's shader parses and validates (no GPU needed).
+    /// Only lit lights a caster's floor takes, in reach and in view, hold slots.
     #[test]
-    fn receive_shader_is_valid() {
-        let m = wgpu::naga::front::wgsl::parse_str(RECEIVE_WGSL).expect("parse");
-        wgpu::naga::valid::Validator::new(Default::default(), wgpu::naga::valid::Capabilities::all())
-            .validate(&m)
-            .expect("valid");
+    fn lights_need_a_lit_caster_in_view() {
+        let lights = [
+            light(0, 2.0, 20.0),
+            light(1, -2.0, 0.0),
+            light(2, 60.0, 20.0),
+            light(3, 1.0, 20.0),
+            Light { pos: EYE + Vec3::Z * 60.0, ..light(4, 0.0, 20.0) },
+        ];
+        let mut behind = caster(9, 0.0, 0.0, [5, 0, 0, 0]);
+        behind.centre = EYE + Vec3::new(0.0, 3.0, 60.0);
+        let mut a = Atlas::new(4);
+        a.update(&lights, &[caster(8, 0.0, 0.0, [1, 2, 3, 1]), behind], EYE, vp(), 1.0);
+        assert_eq!(slots_of(&a), [0]);
+        assert_eq!((a.mask(8), a.mask(9)), (1, 0));
     }
 
-    /// The zone shader (its lamp-lit sun depth entry included) parses and validates.
+    /// A held light keeps its slot against one a little stronger, not against one much stronger; the slot fades out
+    /// before the new light takes it.
+    #[test]
+    fn slots_hold_and_fade() {
+        let c = [caster(1, 0.0, 0.0, [1, 2, 0, 0])];
+        let mut a = Atlas::new(1);
+        a.update(&[light(0, 3.0, 5.0), light(1, -3.0, 4.0)], &c, EYE, vp(), FADE / 2.0);
+        assert_eq!(slots_of(&a), [0]);
+        assert!((a.held[0].as_ref().unwrap().fade - 0.5).abs() < 1e-3);
+        a.update(&[light(0, 3.0, 5.0), light(1, -3.0, 6.0)], &c, EYE, vp(), FADE);
+        assert_eq!(slots_of(&a), [0]);
+        let much = [light(0, 3.0, 3.0), light(1, -3.0, 9.0)];
+        a.update(&much, &c, EYE, vp(), FADE * 0.5);
+        let h = a.held[0].as_ref().unwrap();
+        assert!(h.light.slot == 0 && !h.wanted && (h.fade - 0.5).abs() < 1e-3 && a.mask(1) == 1);
+        a.update(&much, &c, EYE, vp(), FADE * 0.6);
+        assert_eq!(slots_of(&a), [1]);
+    }
+
+    /// The map takes in every caster it names; one on the other side of a low lamp is left out, not both.
+    #[test]
+    fn view_holds_its_casters() {
+        let l = [Light { pos: Vec3::new(0.0, -2.5, 0.0), ..light(0, 0.0, 20.0) }];
+        let c =
+            [caster(1, 3.0, 0.5, [1, 0, 0, 0]), caster(2, 4.0, -1.0, [1, 0, 0, 0]), caster(3, -5.0, 0.0, [1, 0, 0, 0])];
+        let mut a = Atlas::new(4);
+        a.update(&l, &c, EYE, vp(), 1.0);
+        let h = a.held[0].as_ref().unwrap();
+        assert_eq!(h.casters, [1, 2]);
+        assert!(h.view.half <= MAX_HALF);
+        assert!(c[..2].iter().all(|c| inside(h.view.vp, c.centre)));
+        assert_eq!(c.map(|c| a.mask(c.id)), [1, 1, 0]);
+        // Right over a character's head: it looks down at it.
+        let mut a = Atlas::new(4);
+        a.update(&l, &[caster(1, 0.0, 0.0, [1, 0, 0, 0])], EYE, vp(), 1.0);
+        assert!(inside(a.held[0].as_ref().unwrap().view.vp, Vec3::new(0.0, -0.9, 0.0)));
+    }
+
+    /// A map is drawn again when a caster's pose changes, a caster comes or goes, or the view has to turn; not else.
+    #[test]
+    fn still_maps_are_kept() {
+        let l = [light(0, 2.0, 20.0)];
+        let mut c = vec![caster(1, 0.0, 0.0, [1, 0, 0, 0])];
+        let mut a = Atlas::new(4);
+        let run = |a: &mut Atlas, c: &[Caster]| {
+            a.update(&l, c, EYE, vp(), 0.016);
+            a.take_stale()
+        };
+        assert_eq!(run(&mut a, &c), [0]);
+        assert_eq!(run(&mut a, &c), [0usize; 0]);
+        c[0].pose = 7;
+        assert_eq!(run(&mut a, &c), [0]);
+        c.push(caster(2, 1.0, 0.0, [1, 0, 0, 0]));
+        assert_eq!(run(&mut a, &c), [0]);
+        assert_eq!(run(&mut a, &c), [0usize; 0]);
+        // A little step keeps the view (the pose changes with it in play).
+        let vp0 = a.held[0].as_ref().unwrap().view.vp;
+        c[0].centre.x += 0.02;
+        run(&mut a, &c);
+        assert_eq!(a.held[0].as_ref().unwrap().view.vp, vp0);
+    }
+
+    /// Retail's shadow goes only once the lamp's has faded in and the character is well lit by it.
+    #[test]
+    fn covered_once_faded_in_and_lit() {
+        let l = [light(0, 2.0, 20.0)];
+        let c = [caster(1, 0.0, 0.0, [1, 0, 0, 0]), caster(2, 13.2, 0.0, [1, 0, 0, 0])];
+        let mut a = Atlas::new(4);
+        a.update(&l, &c, EYE, vp(), FADE * 0.4);
+        assert!(!a.covers(1));
+        a.update(&l, &c, EYE, vp(), FADE);
+        assert!(a.covers(1) && !a.covers(2));
+        a.update(&l, &[], EYE, vp(), 0.01);
+        assert!(!a.covers(1));
+    }
+
+    /// The uniform names a light's slot by a byte per light.
+    #[test]
+    fn uniform_names_the_slots() {
+        let l = [light(37, 2.0, 20.0), light(255 - 1, -2.0, 20.0)];
+        let mut a = Atlas::new(4);
+        a.update(&l, &[caster(1, 0.0, 0.0, [38, 255, 0, 0])], EYE, vp(), 1.0);
+        let u = a.uniform();
+        let of = |s: usize| u.slots[s / 16][s / 4 % 4] >> (8 * (s % 4)) & 0xff;
+        let k = of(37) as usize;
+        assert!(k != 0 && a.held[k - 1].as_ref().unwrap().light.slot == 37 && of(254) != 0 && of(36) == 0);
+        assert!(u.misc[0] == 1.0 && u.info[k - 1][2] == 1.0);
+    }
+
+    /// The zone shader parses and validates (no GPU needed).
     #[test]
     fn zone_shader_is_valid() {
         let m = wgpu::naga::front::wgsl::parse_str(include_str!("zone.wgsl")).expect("parse");
         wgpu::naga::valid::Validator::new(Default::default(), wgpu::naga::valid::Capabilities::all())
             .validate(&m)
             .expect("valid");
-    }
-
-    /// Only lamps with a character in reach, nearest the camera first, at most LAYERS.
-    #[test]
-    fn pick_nearest_lamps_with_casters() {
-        let feet = [Vec3::ZERO];
-        let lamps: Vec<(Vec3, u32)> = (0..8)
-            .map(|i| (Vec3::new(i as f32 * 3.0, -3.0, 0.0), 10 + i))
-            .chain([(Vec3::new(100.0, -3.0, 0.0), 99)])
-            .collect();
-        let got = pick(&lamps, &feet, Vec3::new(6.0, 0.0, 0.0));
-        let slots: Vec<u32> = got.iter().map(|g| g.0).collect();
-        assert_eq!(slots.len(), LAYERS);
-        assert_eq!(slots[0], 12);
-        assert!(!slots.contains(&99));
     }
 }

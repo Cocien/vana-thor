@@ -149,7 +149,7 @@ pub const NONE: u32 = u32::MAX;
 pub const OUT_WORDS: usize = 44;
 /// Per element back to the CPU (a frame late): sort key +0x12c, status bits, world position, rotation, scale,
 /// colour.
-pub const BACK_WORDS: usize = 27;
+pub const BACK_WORDS: usize = 29;
 pub mod back {
     pub const KEY: usize = 0;
     pub const STATUS: usize = 1;
@@ -172,6 +172,9 @@ pub mod back {
     /// S[k + n] and S[k + 3] for the generator's emission op 0x3e + n (STATUS bits 8..9 = n; ops 0x98..0x9a).
     pub const SLOT_A: usize = 25;
     pub const SLOT_B: usize = 26;
+    /// A point light as it lights: its intensity and range after their scales and the fade (0 while not drawn).
+    pub const LIT_INT: usize = 27;
+    pub const LIT_RANGE: usize = 28;
     /// STATUS: op 0x2e / 0x48 asked to expire (life = 1); drawn this frame; SLOT_A / SLOT_B are set.
     pub const KILL: u32 = 1;
     pub const DRAWN: u32 = 2;

@@ -709,8 +709,9 @@ mod tests {
         let globals = super::super::globals_group(
             device,
             &p.globals_layout,
-            [&uniforms, &lights, &areas, &parts, &deltas, &lamp],
+            [&uniforms, &lights, &areas, &parts, &deltas],
             None,
+            (None, &lamp),
             &off,
             &clamp,
             &super::super::probes::Probes::new(&gpu),

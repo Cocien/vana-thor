@@ -81,15 +81,18 @@ struct Part {
 };
 @group(0) @binding(3) var<storage, read> parts: array<Part>;
 
-// Lamp shadows (ours, render/lampshadow.rs; its receive pass darkens the scenery): per layer the lamp's light slot + 1
-// (0 = unused) and its matrix; misc.z REACH, misc.w the fraction of a light's range within which a lamp takes over the
-// main shadow (vs_skinned_char_lamped).
+// Lamp shadows (ours, render/lampshadow.rs; with Shadows above Retail): the slot + 1 of each light of the table (a byte
+// each, 0 = none); per slot its matrix and info (x normal offset per unit from the light, y strength, z how far it has
+// faded in); misc.x 1 with any slot in use (0 leaves every term as retail's), y the taps' spread in uv. One map layer a
+// slot.
 struct LampShadowU {
-    slots: vec4<u32>,
-    vp: array<mat4x4<f32>, 4>,
+    slots: array<vec4<u32>, 16>,
+    vp: array<mat4x4<f32>, 12>,
+    info: array<vec4<f32>, 12>,
     misc: vec4<f32>,
 };
 @group(0) @binding(5) var<uniform> lamp_sh: LampShadowU;
+@group(0) @binding(15) var lamp_maps: texture_depth_2d_array;
 // Config 0011: the animated meshes' vertex deltas (vertex flags >> 8, minus 1); the instance's sway is area.y.
 @group(0) @binding(4) var<storage, read> deltas: array<vec4<f32>>;
 // '#' placements' stage 0: the scenery sampler with CLAMP addressing.
@@ -318,6 +321,63 @@ fn room_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
     return chars_lit(p, n);
 }
 
+// The shadow slot + 1 of light `s` (table slot + 1), 0 without one.
+fn lamp_slot(s: u32) -> u32 {
+    if (lamp_sh.misc.x < 0.5 || s == 0u) {
+        return 0u;
+    }
+    let k = s - 1u;
+    return (lamp_sh.slots[k / 16u][(k / 4u) % 4u] >> (8u * (k % 4u))) & 0xffu;
+}
+
+// How much of the light at `lamp` the characters in its slot `j` (+1) leave point `p`: 1 lit, down to 1 - strength. The
+// scenery is in no slot's map, so it needs no offset; an actor's own surface (`actor`, geometric normal `n`) is moved off
+// and left alone as it turns away from the light, as chars_lit's.
+fn lamp_left(j: u32, lamp: vec3<f32>, p: vec3<f32>, n: vec3<f32>, actor: bool) -> f32 {
+    let info = lamp_sh.info[j - 1u];
+    var q = p;
+    var facing = 1.0;
+    if (actor) {
+        let l = lamp - p;
+        let d = max(length(l), 1e-3);
+        let nl = dot(n, l) / d;
+        facing = smoothstep(0.0, 0.25, nl);
+        if (facing <= 0.0) {
+            return 1.0;
+        }
+        q = p + n * max(info.x * d, 0.02) * (2.0 - clamp(nl, 0.0, 1.0));
+    }
+    let c = lamp_sh.vp[j - 1u] * vec4<f32>(q, 1.0);
+    if (c.w <= 0.0) {
+        return 1.0;
+    }
+    let l = c.xyz / c.w;
+    let m = max(abs(l.x), abs(l.y));
+    if (m >= 1.0 || l.z <= 0.0 || l.z >= 1.0) {
+        return 1.0;
+    }
+    let uv = vec2<f32>(l.x * 0.5 + 0.5, 0.5 - l.y * 0.5);
+    let t = lamp_sh.misc.y;
+    var s = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            s += textureSampleCompareLevel(lamp_maps, wsh_cmp, uv + vec2<f32>(f32(x), f32(y)) * t, i32(j) - 1, l.z);
+        }
+    }
+    let edge = 1.0 - smoothstep(0.9, 1.0, m);
+    return 1.0 - info.y * (1.0 - s / 9.0) * edge * facing;
+}
+
+// What of a light stays in the per-vertex terms (Light Shading Retail): all of one without a shadow slot, none of one
+// faded in (point_lights has it per pixel).
+fn lamp_kept(s: u32) -> f32 {
+    let j = lamp_slot(s);
+    if (j == 0u) {
+        return 1.0;
+    }
+    return 1.0 - lamp_sh.info[j - 1u].z;
+}
+
 fn part_k(time: vec4<f32>, now: f32) -> f32 {
     return select(clamp((now - time.x) / time.y, 0.0, 1.0), 1.0, time.y <= 0.0);
 }
@@ -382,7 +442,7 @@ struct VertexOut {
     // Actors: the floor lamp, per vertex. Scenery: its point lights per vertex (Light Shading Retail; vc x the sum,
     // clamped for fixed function), 0 with Smooth (per pixel from `lights`).
     @location(6) point: vec3<f32>,
-    // The placement's four light slots (+1, 0 = none) for the per-pixel point lights.
+    // The placement's four light slots (+1, 0 = none) for the per-pixel point lights; actors: the picked lamp's in x.
     @location(7) @interpolate(flat) lights: vec4<u32>,
     // The area slot it is lit by (0 = the zone's); bit 15: the 'ev10' path, which keeps the zone's fog range; bit 14:
     // stage 0 clamps its UV (a '#' placement).
@@ -469,10 +529,17 @@ fn specular(s: Surface, v: vec3<f32>, l: vec3<f32>, f0: vec3<f32>) -> vec3<f32> 
     return d * vis * f * nl * (1.0 - smoothstep(0.85, 1.0, s.rough));
 }
 
+// An actor's lamp light and the light it is (table slot + 1, 0 none).
+struct ActorLamp {
+    light: vec3<f32>,
+    slot: u32,
+};
+
 // FUN_100c94a0: of the floor's lights, the strongest w = 1 / max(d^2 Att2, 1e-4) at the actor's position within
 // its range (an unlit one competes too), as a directional light from the lamp: C x w x max(N.L, 0).
-fn actor_lamp(packed: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+fn actor_lamp(packed: u32, pos: vec3<f32>, n: vec3<f32>) -> ActorLamp {
     var best = 0.0;
+    var slot = 0u;
     var col = vec3<f32>(0.0);
     var dir = vec3<f32>(0.0);
     for (var k = 0u; k < 4u; k = k + 1u) {
@@ -487,24 +554,29 @@ fn actor_lamp(packed: u32, pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         let wt = 1.0 / max(d2 * att2, 1e-4);
         if (wt > best) {
             best = wt;
+            slot = s;
             col = boost(c.rgb) * wt;
             dir = l * inverseSqrt(max(d2, 1e-12));
         }
     }
-    return col * max(dot(n, dir), 0.0);
+    return ActorLamp(col * max(dot(n, dir), 0.0), slot);
 }
 
 // Settings' Light Shading Smooth (ours, u.modes.y = 1): the D3D8 term per pixel with the distance floored at 1 and a
 // smooth window over the range instead of the hard cut (not retail; retail's per-vertex lights draw triangles of
-// light on coarse walls).
+// light on coarse walls). A light with a shadow slot comes less its shadow, and at Retail per pixel too as its slot
+// fades in (lamp_kept).
 fn point_lights(lights: vec4<u32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
     var sum = vec3<f32>(0.0);
-    if (u.modes.y < 0.5) {
+    let smooth_all = u.modes.y >= 0.5;
+    if (!smooth_all && lamp_sh.misc.x < 0.5) {
         return sum;
     }
     for (var k = 0u; k < 4u; k = k + 1u) {
         let s = lights[k];
         if (s == 0u) { continue; }
+        let j = lamp_slot(s);
+        if (!smooth_all && j == 0u) { continue; }
         let a = plights[2u * (s - 1u)];
         let c = plights[2u * (s - 1u) + 1u];
         let l = a.xyz - p;
@@ -513,7 +585,13 @@ fn point_lights(lights: vec4<u32>, p: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         if (d2 >= r2) { continue; }
         let q = d2 / r2;
         let win = (1.0 - q * q) * (1.0 - q * q);
-        sum = sum + boost(c.rgb) * c.w * max(dot(n, l * inverseSqrt(max(d2, 1e-6))), 0.0) * win / max(d2, 1.0);
+        var term = boost(c.rgb) * c.w * max(dot(n, l * inverseSqrt(max(d2, 1e-6))), 0.0) * win / max(d2, 1.0);
+        if (j != 0u) {
+            let fade = lamp_sh.info[j - 1u].z;
+            let left = lamp_left(j, a.xyz, p, n, false);
+            term = term * select(fade * left, mix(1.0, left, fade), smooth_all);
+        }
+        sum = sum + term;
     }
     return sum;
 }
@@ -531,7 +609,7 @@ fn ff_points(lights: vec4<u32>, p: vec3<f32>, nt: vec3<f32>) -> vec3<f32> {
         let l = a.xyz - p;
         let d2 = max(dot(l, l), 1e-12);
         if (d2 > a.w * a.w) { continue; }
-        sum = sum + boost(c.rgb) * c.w * max(dot(nt, l) * inverseSqrt(d2), 0.0) / d2;
+        sum = sum + lamp_kept(s) * (boost(c.rgb) * c.w * max(dot(nt, l) * inverseSqrt(d2), 0.0) / d2);
     }
     return sum;
 }
@@ -561,7 +639,7 @@ fn bump_points(lights: vec4<u32>, v: vec3<f32>, n: vec3<f32>, inv: mat3x3<f32>, 
         let r = (a.xyz - t) * inv - v;
         let d2 = max(dot(r, r), 1e-12);
         if (d2 > a.w * a.w) { continue; }
-        sum = sum + boost(c.rgb) * c.w * max(dot(r, n) * inverseSqrt(d2) / d2, 0.0);
+        sum = sum + lamp_kept(s) * (boost(c.rgb) * c.w * max(dot(r, n) * inverseSqrt(d2) / d2, 0.0));
     }
     return sum;
 }
@@ -719,7 +797,9 @@ fn skin(v: SkinIn) -> VertexOut {
     out.normal = normalize((model * vec4<f32>(nn, 0.0)).xyz);
     out.depth = out.clip.w;
     out.flash = pose[4].yz;
-    out.point = actor_lamp(bitcast<u32>(pose[4].w), model[3].xyz, out.normal);
+    let lamp = actor_lamp(bitcast<u32>(pose[4].w), model[3].xyz, out.normal);
+    out.point = lamp.light;
+    out.lights = vec4<u32>(lamp.slot, 0u, 0u, 0u);
     out.area = u32(pose[5].x);
     out.tint = pose[5].yzw;
     out.nscale = 1.0;
@@ -831,42 +911,9 @@ fn vs_skinned_silhouette(v: SkinIn) -> VertexOut {
     return out;
 }
 
-// Whether a shadowed lamp takes the posed character in (vs_skinned_char_lamped): one of its lamps lit, its live range
-// (at most REACH) reaching the character well inside its fade, and the character inside that lamp's map.
-fn lamp_takes() -> bool {
-    let centre = pose[3].xyz - vec3<f32>(0.0, 0.9, 0.0);
-    for (var j = 0; j < 4; j++) {
-        let s = lamp_sh.slots[j];
-        if (s == 0u) { continue; }
-        let a = plights[2u * (s - 1u)];
-        let c = plights[2u * (s - 1u) + 1u];
-        if (c.w <= 0.0 || max(c.r, max(c.g, c.b)) <= 0.0) { continue; }
-        if (distance(centre, a.xyz) >= lamp_sh.misc.w * min(a.w, lamp_sh.misc.z)) { continue; }
-        let q = lamp_sh.vp[j] * vec4<f32>(centre, 1.0);
-        if (q.w <= 0.0) { continue; }
-        let p = q.xyz / q.w;
-        if (abs(p.x) < 1.0 && abs(p.y) < 1.0 && p.z > 0.0 && p.z < 1.0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // Dynamic shadows (render/worldshadow.rs): a character into the characters' map, as the silhouette through the map's
-// matrix at group 3, cut out by actor_colour's alpha test (hair cards, fringes and lace cast their cut shape).
-// The lamp-lit (ActorGpu::lamp_lit) through vs_skinned_char_lamped: left out, so the lamp's shadow is its main one,
-// while one of those lamps is lit and its live range (at most REACH) reaches the character well inside its fade
-// (lampshadow::receive).
-@vertex
-fn vs_skinned_char_lamped(v: SkinIn) -> VertexOut {
-    var out = skin(v);
-    out.clip = sil_vp * vec4<f32>(out.world, 1.0);
-    if (lamp_takes()) {
-        out.clip = vec4<f32>(0.0, 0.0, 2.0, 1.0);
-    }
-    return out;
-}
-
+// matrix at group 3, cut out by actor_colour's alpha test (hair cards, fringes and lace cast their cut shape);
+// the lamps' maps as well.
 // The near map's square erased from the characters' map (worldshadow::near_square, through a scissor): the far plane.
 @vertex
 fn vs_char_erase(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -1300,6 +1347,13 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
         ndl = ndl * shaded;
         spec = spec * shaded;
     }
+    // Lamp shadows (ours): the actor's lamp less what the characters in its slot (itself included) take.
+    var lamp = in.point;
+    let lamp_j = lamp_slot(in.lights.x);
+    if (lamp_j != 0u && any(lamp > vec3<f32>(0.0))) {
+        let at = plights[2u * (in.lights.x - 1u)].xyz;
+        lamp = lamp * mix(1.0, lamp_left(lamp_j, at, in.world, normalize(in.normal), true), lamp_sh.info[lamp_j - 1u].z);
+    }
     // D3DRS_AMBIENT (ambient_rs); the target flash mixes those bytes toward 220 and scales the fog colour
     // (FUN_100c94a0).
     // The blur effect (area bit 0x20000, FUN_100cb4e0): D3DRS_AMBIENT 0x707070 in place of the env's.
@@ -1318,7 +1372,7 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     if (probe_u.info.x > 0.5 && !bg && !(slot != 0u && areas[slot].sun.w > 0.5)) {
         occ = min(occ, probe_ambient(in.world, s.nl));
     }
-    let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + in.point)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + lamp)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal mirrors the sky (the room's ambient without one), blurred by roughness and dimmed with the
     // light the actor stands in.
     let v = normalize(u.eye.xyz - in.world);

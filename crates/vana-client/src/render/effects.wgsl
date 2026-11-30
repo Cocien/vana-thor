@@ -1023,6 +1023,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
         bst = 4u | (n << 8u);
     }
     if (lit) { bst = bst | 16u; }
+    let shines = lit && drawn;
+    back[bb + 27u] = select(0u, bitcast<u32>(max(max(0.0, ef(b, E_L_INT)) * ef(b, E_L_ISCALE) * fade, 0.0)), shines);
+    back[bb + 28u] = select(0u, bitcast<u32>(ef(b, E_L_RSCALE) * ef(b, E_L_RANGE)), shines);
     back[bb + 1u] = back[bb + 1u] | bst;
     set_ef(b, E_KEY_PREV, key);
 }

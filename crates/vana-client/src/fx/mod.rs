@@ -1066,13 +1066,29 @@ impl Registry {
     }
 }
 
-/// Effects::lamp_scan's findings: glow positions, data lights (position, table slot), shells found.
+/// Effects::lamp_scan's findings: glow positions, data lights, shells found.
 #[derive(Default, Debug)]
 pub struct LampScan {
     /// The glows' positions and colours (BGRA, 0x80 = 1.0).
     pub glows: Vec<(Vec3, u32)>,
-    pub lights: Vec<(Vec3, u32)>,
+    pub lights: Vec<DataLight>,
     pub shells: usize,
+}
+
+/// A zone's data light (a kind 0x47 element) as last read back: where it is, its table slot, its range, and its
+/// intensity x its colour's brightness (0 = unlit).
+#[derive(Clone, Copy, Debug)]
+pub struct DataLight {
+    pub pos: Vec3,
+    pub slot: u32,
+    pub range: f32,
+    pub power: f32,
+}
+
+/// A colour's brightness (BGRA, 0x80 = 1.0).
+pub fn brightness(colour: u32) -> f32 {
+    let [b, g, r, _] = colour.to_le_bytes().map(|c| c as f32 / 128.0);
+    0.299 * r + 0.587 * g + 0.114 * b
 }
 
 /// Every running generator and live element.
@@ -2409,6 +2425,7 @@ impl Effects {
                 frame: None,
                 src: self.insts.get(c.inst).and_then(|x| x.as_ref()).map(|x| x.src),
                 light: (r[back::STATUS] & back::LIGHT != 0).then(|| [f(back::L_INT), f(back::L_RANGE)]),
+                lit: [f(back::LIT_INT), f(back::LIT_RANGE)],
                 slots: (r[back::STATUS] & back::SLOTS != 0)
                     .then(|| (0x3e + ((r[back::STATUS] >> 8) & 3) as u8, [r[back::SLOT_A], r[back::SLOT_B]])),
             });
@@ -2965,6 +2982,7 @@ impl Effects {
             frame: None,
             src: self.insts[inst].as_ref().map(|x| x.src),
             light: (elem.0[w::KIND] == elem::dk::LIGHT).then(|| [elem.f(w::L_INT), elem.f(w::L_RANGE)]),
+            lit: [0.0; 2],
             slots: None,
         };
         cpu.back = Some(parent);
@@ -3688,7 +3706,8 @@ impl Effects {
                 Draw::None if inst.streams[1].first().is_some_and(|o| o.code == 0x01 && o.byte(0x21) == 0x47) => {
                     let key = u32::from_le_bytes(inst.name);
                     if let Some(s) = self.reg.light_keys.iter().position(|&k| k == key) {
-                        scan.lights.push((pos, s as u32));
+                        let [int, range] = c.back.map_or([0.0; 2], |b| b.lit);
+                        scan.lights.push(DataLight { pos, slot: s as u32, range, power: int * brightness(colour) });
                     }
                 }
                 _ => {}
