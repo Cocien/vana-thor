@@ -7,13 +7,13 @@
 //! is shade, and a character standing in it (lit by the ambient light alone, still well over the dark ground and walls
 //! around it) would glow as if it were a lamp. So the floor rises toward the ceiling with the sun (`daylight`), and by
 //! day only what is bright outright glows, and only by more than a knee over the brightest neighbourhood around it: a
-//! sunlit white floor filling the view would otherwise glow onto itself and wash out to a flat white. At night the mean stands for the light too, but a character in shade is
-//! still lit by the actors' ambient, which is far brighter than the dark scenery around it: blonde or white hair under
-//! it alone stood out of the floor and glowed. So the floor is also kept over the brightest an actor lit by that
-//! ambient alone can be (`shade`, plus the knee): it takes a lamp, a fire or an effect to glow. Then the bright part is
-//! prefiltered into the half-size level (13 taps, each box weighted down by its luma so a single bright pixel can't
-//! flicker), halved again up to five times with the same 13-tap filter, summed back up the chain with a 3 x 3 tent, and
-//! the half-size sum added to the scene.
+//! sunlit white floor filling the view would otherwise glow onto itself and wash out to a flat white. At night the mean
+//! stands for the light too, but a character in shade is still lit by the actors' ambient, which is far brighter than
+//! the dark scenery around it: blonde or white hair under it alone stood out of the floor and glowed. So the floor is
+//! also kept over the brightest an actor lit by that ambient alone can be (`shade`, plus the knee): it takes a lamp, a
+//! fire or an effect to glow. Then the bright part is prefiltered into the half-size level (13 taps, each box weighted
+//! down by its luma so a single bright pixel can't flicker), halved again up to five times with the same 13-tap filter,
+//! summed back up the chain with a 3 x 3 tent, and the half-size sum added to the scene.
 
 use super::Gpu;
 use super::scenefx::{ADD, pass, pipeline, soft_format, target};
@@ -114,7 +114,8 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
             lit = max(lit, luma(textureSampleLevel(mean, samp, i.uv + mt * vec2<f32>(f32(x), f32(y)), 0.0).rgb));
         }
     }
-    let t = max(clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi), (lit + p.knee) * p.day);
+    let t0 = clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi);
+    let t = max(t0, (lit + p.knee) * p.day);
     for (var k = 0; k < 13; k++) { s[k] = bright(s[k], t); }
     let inner = karis(s[3], s[4], s[8], s[9]) * 0.5;
     let tl = karis(s[0], s[1], s[5], s[6]) * 0.125;
