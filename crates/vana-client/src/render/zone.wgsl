@@ -1679,6 +1679,10 @@ fn vs_grass(
 
 @fragment
 fn fs_grass(in: VertexOut) -> @location(0) vec4<f32> {
-    // lit_zone takes the texture's linear colour.
-    return lit_zone(in, vec4<f32>(pow(max(in.tint, vec3<f32>(0.0)), vec3<f32>(2.2)), 1.0));
+    // The texture's linear colour, as lit_zone and the placeholder shading take it.
+    let t = vec4<f32>(pow(max(in.tint, vec3<f32>(0.0)), vec3<f32>(2.2)), 1.0);
+    if (u.sun.w > 0.5) {
+        return lit_zone(in, t);
+    }
+    return shade(in, t * in.color * 2.0);
 }

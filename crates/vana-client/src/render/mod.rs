@@ -4943,7 +4943,7 @@ impl ZoneRenderer {
             // The upscaler's snapshots: after the opaque scenery (and its occlusion), and after the blended.
             let snap_now = (mode == 2 || mode == 4) && self.snaps.is_some();
             // Grass: on the opaque scenery, after its occlusion (which is the ground's, not the blades').
-            let grass_now = self.grass.as_ref().filter(|_| mode == 2 && self.lighting.is_some());
+            let grass_now = self.grass.as_ref().filter(|_| mode == 2);
             if ssao_now || snap_now || grass_now.is_some() {
                 drop(pass);
                 if let Some(a) = self.ssao.as_ref().filter(|_| ssao_now) {
