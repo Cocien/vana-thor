@@ -262,13 +262,11 @@ pub fn run(a: &Args) -> Result<()> {
                 if let Some(fx) = &fx {
                     fx.draw(&gpu, &mut enc, &view, &depth, &r.fx_frame(&camera, aspect));
                 }
-                let name = format!(
-                    "{}_{}_{:02}{:02}_{cam}.png",
-                    case.name,
-                    place.name,
-                    hour as u32,
-                    ((hour.fract()) * 60.0).round() as u32
-                );
+                // HHMM, and SS after it for an hour between whole minutes (a time-lapse's frames).
+                let secs = (hour * 3600.0).round() as u32;
+                let ss = if secs.is_multiple_of(60) { String::new() } else { format!("{:02}", secs % 60) };
+                let name =
+                    format!("{}_{}_{:02}{:02}{ss}_{cam}.png", case.name, place.name, secs / 3600, secs / 60 % 60);
                 write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                 println!("wrote {name}");
             }
