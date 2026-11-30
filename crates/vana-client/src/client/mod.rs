@@ -22054,6 +22054,12 @@ fn shadow_setup(
     r.prepare_ssao(&gfx.gpu, eg.ssao, bg);
     // Water reflections (ours, render/reflect.rs).
     r.prepare_reflections(&gfx.gpu, eg.reflections, eg.reflect_floors);
+    // Grass (ours, render/grass.rs), swaying unless Environment Animation (config 0011) is off.
+    if let Some((index, scene)) = w.index.clone().zip(w.area.shown.or(w.scene)) {
+        let sway = if cx.cfg.tool("0011") == 0 { 0.0 } else { 1.0 };
+        let load = move || crate::grass::Field::read(&index, scene as u32);
+        r.prepare_grass(&gfx.gpu, eg.grass, scene, camera.eye, sway, false, load);
+    }
     // Indirect Light (ours, render/probes.rs): probes around our character, baked from the ground's collision.
     let ground = w.ground.as_ref();
     let key = ground.map_or(0, |g| g.occluder_key());

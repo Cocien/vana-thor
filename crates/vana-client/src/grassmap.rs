@@ -53,6 +53,12 @@ pub fn run(zones: &[u32], density: f32, dry: bool, out_dir: &Path) -> Result<()>
             squares.iter().filter(|s| !s.is_empty()).count(),
             tufts as f32 * (SQUARE / crate::grass::CELLS as f32).powi(2)
         );
+        // A few places to stand, for shots.
+        let mut by_size: Vec<&Vec<_>> = squares.iter().filter(|s| !s.is_empty()).collect();
+        by_size.sort_by_key(|s| (s.len() / 64, s[0].pos.x as i32, s[0].pos.z as i32));
+        for s in [3, 5, 7].iter().filter_map(|k| by_size.get(by_size.len() * k / 8)) {
+            println!("  {} tufts about {:.0}", s.len(), s[0].pos);
+        }
         let soil = scene.collision.as_ref().map_or(0.0, |c| {
             let on = |i: &usize| c.kinds[*i] == 2 && c.normals[*i].y < -0.77;
             (0..c.tris.len())
