@@ -6,7 +6,8 @@
 //! ceiling (soft knee). The mean stands in for how much light there is only at night: in daylight a dark neighbourhood
 //! is shade, and a character standing in it (lit by the ambient light alone, still well over the dark ground and walls
 //! around it) would glow as if it were a lamp. So the floor rises toward the ceiling with the sun (`daylight`), and by
-//! day only what is bright outright glows. At night the mean stands for the light too, but a character in shade is
+//! day only what is bright outright glows, and only by more than a knee over its neighbourhood: a sunlit white floor
+//! filling the view would otherwise glow onto itself and wash out to a flat white. At night the mean stands for the light too, but a character in shade is
 //! still lit by the actors' ambient, which is far brighter than the dark scenery around it: blonde or white hair under
 //! it alone stood out of the floor and glowed. So the floor is also kept over the brightest an actor lit by that
 //! ambient alone can be (`shade`, plus the knee): it takes a lamp, a fire or an effect to glow. Then the bright part is
@@ -102,7 +103,10 @@ fn karis(a: vec3<f32>, b: vec3<f32>, c: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     // ambient is bright, though never so high that white itself can't glow (a mod's full-white ambient).
     let m = luma(textureSampleLevel(mean, samp, i.uv, 0.0).rgb);
     let hi = max(p.ceiling, min(p.shade + p.knee, 1.0));
-    let t = clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi);
+    // By day the threshold also stays a knee over the local mean: a sunlit white floor or snowfield is as bright as
+    // its neighbourhood, and its glow would only fall back onto itself, an even white veil that wipes its pattern
+    // out (the chain's levels all add up). Brighter than its neighbourhood, or at an edge into shade, still glows.
+    let t = max(clamp(m * p.ratio, min(max(mix(p.floor, p.ceiling, p.day), p.shade + p.knee), hi), hi), (m + p.knee) * p.day);
     for (var k = 0; k < 13; k++) { s[k] = bright(s[k], t); }
     let inner = karis(s[3], s[4], s[8], s[9]) * 0.5;
     let tl = karis(s[0], s[1], s[5], s[6]) * 0.125;
@@ -403,6 +407,28 @@ mod tests {
             assert!(glow(&b, 150, 0.0) > 20, "strength {strength}: night");
             assert_eq!(glow(&b, 150, 1.0), 20, "strength {strength}: day");
             assert!(glow(&b, 255, 1.0) > 30, "strength {strength}: bright by day");
+        }
+    }
+
+    /// By day a bright scene as bright as its neighbourhood (a sunlit white floor filling the view) is left as it
+    /// was; at night the same scene glows (a lit wall in a dark town), as before.
+    #[test]
+    fn daylight_keeps_bright_neighbourhoods_from_washing_out() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let size = [64u32, 64];
+        for strength in [1, 2] {
+            let mut b = Bloom::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+            b.resize(&gpu, size);
+            b.set_strength(&gpu, strength);
+            let floor = |b: &Bloom, day: f32| {
+                let (tex, view) = filled(&gpu, size, |_, _| [235, 230, 220, 255]);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                b.draw(&gpu, &mut enc, &view, day, 0.0);
+                gpu.queue.submit([enc.finish()]);
+                read(&gpu, &tex)
+            };
+            assert!(floor(&b, 1.0).iter().all(|p| *p == [235, 230, 220, 255]), "strength {strength}: day");
+            assert!(floor(&b, 0.0)[(32 * size[0] + 32) as usize][0] > 235, "strength {strength}: night");
         }
     }
 
