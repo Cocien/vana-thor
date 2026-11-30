@@ -32,6 +32,11 @@ impl Shape {
     }
 }
 
+/// The motion pass's uniform in group 3 (zone.wgsl motion_u; the skinned actors' is the same).
+const MOTION_BINDING: u32 = 21;
+const MOTION_BYTES: u64 = 208;
+/// A gap between two motion frames longer than this (ticks) is no motion: the pass was off meanwhile.
+const MOTION_GAP: f32 = 30.0;
 const MIN_SIZE: f32 = 0.25;
 pub const MAX_SIZE: f32 = 3.0;
 
@@ -116,6 +121,10 @@ type Made = (Key, Vec<Instance>);
 struct Square {
     buf: Option<wgpu::Buffer>,
     ranks: Vec<u8>,
+    /// The tufts as their ground has them, for the lamps put into their free light places.
+    tufts: Vec<Instance>,
+    lamps: Vec<u8>,
+    lamps_due: bool,
     lo: Vec3,
     hi: Vec3,
 }
@@ -136,15 +145,24 @@ pub struct Grass {
     pipes: Pipes,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
+    motion_uniform: wgpu::Buffer,
+    motion_group: wgpu::BindGroup,
+    /// The clock the last motion frame was drawn at.
+    motion_now: std::cell::Cell<Option<f32>>,
+    /// What the last motion frame moved from.
+    motion_from: std::cell::Cell<Option<f32>>,
+    /// The lamps lit (position, table slot).
+    lamps: Vec<(Vec3, u32)>,
     indices: wgpu::Buffer,
 }
 
-fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+/// One uniform at `binding`.
+fn layout(device: &wgpu::Device, binding: u32) -> wgpu::BindGroupLayout {
     device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("grass"),
         entries: &[wgpu::BindGroupLayoutEntry {
-            binding: 0,
-            visibility: wgpu::ShaderStages::VERTEX,
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
             ty: wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Uniform,
                 has_dynamic_offset: false,
@@ -160,6 +178,7 @@ fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 #[derive(Clone)]
 pub struct Pipes {
     layout: wgpu::BindGroupLayout,
+    motion_layout: wgpu::BindGroupLayout,
     draw: wgpu::RenderPipeline,
     motion: wgpu::RenderPipeline,
 }
@@ -167,19 +186,17 @@ pub struct Pipes {
 const ATTRIBUTES: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4, 2 => Unorm8x4, 3 => Unorm8x4, 4 => Uint8x4];
 
-/// `motion`: the group 3 layout of the upscaler's motion pass.
 pub fn pipes(
     device: &wgpu::Device,
     globals: &wgpu::BindGroupLayout,
     texture: &wgpu::BindGroupLayout,
-    motion: &wgpu::BindGroupLayout,
     format: wgpu::TextureFormat,
 ) -> Pipes {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("grass"),
         source: wgpu::ShaderSource::Wgsl(include_str!("zone.wgsl").into()),
     });
-    let own = layout(device);
+    let (own, motion_layout) = (layout(device, 0), layout(device, MOTION_BINDING));
     let make = |name: &str, layouts: &[Option<&wgpu::BindGroupLayout>], entry: [&str; 2], format, motion: bool| {
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(name),
@@ -208,9 +225,9 @@ pub fn pipes(
                     wgpu::CompareFunction::Less
                 }),
                 stencil: Default::default(),
-                // As the moving scenery's: over its own depth.
+                // Over its own depth (the same corners, through another shader); no more, or a blade behind shows.
                 bias: if motion {
-                    wgpu::DepthBiasState { constant: -16, slope_scale: -0.5, clamp: 0.0 }
+                    wgpu::DepthBiasState { constant: -4, slope_scale: 0.0, clamp: 0.0 }
                 } else {
                     Default::default()
                 },
@@ -227,10 +244,10 @@ pub fn pipes(
         })
     };
     let draw = make("grass", &[Some(globals), Some(texture), Some(&own)], ["vs_grass", "fs_grass"], format, false);
-    let layouts = [Some(globals), None, Some(&own), Some(motion)];
+    let layouts = [Some(globals), None, Some(&own), Some(&motion_layout)];
     let motion =
         make("grass motion", &layouts, ["vs_grass_motion", "fs_motion"], super::upscale::OBJECT_MOTION_FORMAT, true);
-    Pipes { layout: own, draw, motion }
+    Pipes { layout: own, motion_layout, draw, motion }
 }
 
 /// The pass the grass draws in, over the opaque scenery. It borrows the views only.
@@ -300,6 +317,17 @@ impl Grass {
             layout: &pipes.layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
         });
+        let motion_uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grass motion"),
+            size: MOTION_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let motion_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("grass motion"),
+            layout: &pipes.motion_layout,
+            entries: &[wgpu::BindGroupEntry { binding: MOTION_BINDING, resource: motion_uniform.as_entire_binding() }],
+        });
         let list = indices();
         let indices = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("grass blades"),
@@ -321,6 +349,11 @@ impl Grass {
             pipes,
             uniform,
             group,
+            motion_uniform,
+            motion_group,
+            motion_now: Default::default(),
+            motion_from: Default::default(),
+            lamps: Vec::new(),
             indices,
         }
     }
@@ -370,11 +403,14 @@ impl Grass {
             let got = if wait { self.worker.made.recv().ok() } else { self.worker.made.try_recv().ok() };
             let Some((k, tufts)) = got else { break };
             self.asked.remove(&k);
-            self.squares.insert(k, Square::new(gpu, &tufts));
+            self.squares.insert(k, Square::new(gpu, tufts));
             taken += 1;
             if !wait && taken >= UPLOADS {
                 break;
             }
+        }
+        for (k, s) in self.squares.iter_mut().filter(|(_, s)| s.lamps_due) {
+            s.take_lamps(gpu, near_lamps(*k, &self.lamps));
         }
         let info = [self.level.density, self.level.range, HEIGHT * shape.height, shape.sway];
         let more = [shape.width, shape.light, 0.0, 0.0];
@@ -400,11 +436,45 @@ impl Grass {
         self.draw_with(pass, &self.pipes.draw, view_proj, eye);
     }
 
-    /// The upscaler's motion of the swaying blades, into a pass with the globals in group 0 and the motion pass's
-    /// group 3 set; none while they stand still.
-    pub fn draw_motion(&self, pass: &mut wgpu::RenderPass, view_proj: Mat4, eye: Vec3) {
-        if self.sway > 0.0 {
-            self.draw_with(pass, &self.pipes.motion, view_proj, eye);
+    /// The upscaler's motion of the swaying blades at clock `now`, into its pass with the globals in group 0; none
+    /// while they stand still.
+    pub fn draw_motion(
+        &self,
+        gpu: &Gpu,
+        pass: &mut wgpu::RenderPass,
+        target: &super::upscale::MotionTarget,
+        now: f32,
+        (view_proj, eye): (Mat4, Vec3),
+    ) {
+        if self.sway <= 0.0 {
+            self.motion_now.set(None);
+            return;
+        }
+        let last = self.motion_now.replace(Some(now)).filter(|l| (0.0..MOTION_GAP).contains(&(now - l))).unwrap_or(now);
+        self.motion_from.set(Some(last));
+        let mut u = Vec::with_capacity(MOTION_BYTES as usize / 4);
+        u.extend_from_slice(&target.vp.to_cols_array());
+        u.extend_from_slice(&target.prev_vp.to_cols_array());
+        u.extend_from_slice(&[target.size[0] as f32, target.size[1] as f32, last, 0.0]);
+        u.extend_from_slice(&Mat4::IDENTITY.to_cols_array());
+        gpu.queue.write_buffer(&self.motion_uniform, 0, bytemuck::cast_slice(&u));
+        pass.set_bind_group(3, &self.motion_group, &[]);
+        self.draw_with(pass, &self.pipes.motion, view_proj, eye);
+    }
+
+    /// The clock the last motion frame moved from (tests).
+    #[cfg(test)]
+    pub fn motion_from(&self) -> Option<f32> {
+        self.motion_from.get()
+    }
+
+    /// The lamps lit now; the squares take theirs at the next update.
+    pub fn set_lamps(&mut self, lamps: &[(Vec3, u32)]) {
+        if self.lamps != lamps {
+            self.lamps = lamps.to_vec();
+            for s in self.squares.values_mut() {
+                s.lamps_due = true;
+            }
         }
     }
 
@@ -427,15 +497,15 @@ impl Grass {
 }
 
 impl Square {
-    fn new(gpu: &Gpu, tufts: &[Instance]) -> Self {
+    fn new(gpu: &Gpu, tufts: Vec<Instance>) -> Self {
         let buf = (!tufts.is_empty()).then(|| {
             let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("grass square"),
-                size: std::mem::size_of_val(tufts) as u64,
+                size: std::mem::size_of_val(tufts.as_slice()) as u64,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            gpu.queue.write_buffer(&buf, 0, bytemuck::cast_slice(tufts));
+            gpu.queue.write_buffer(&buf, 0, bytemuck::cast_slice(&tufts));
             buf
         });
         // A blade reaches its height up (y points down) and leans about as far aside.
@@ -443,8 +513,41 @@ impl Square {
         let points = || tufts.iter().map(|t| Vec3::from(t.pos));
         let lo = points().fold(Vec3::splat(f32::MAX), Vec3::min) - margin;
         let hi = points().fold(Vec3::splat(f32::MIN), Vec3::max) + margin;
-        Self { buf, ranks: tufts.iter().map(|t| t.shape[3]).collect(), lo, hi }
+        let ranks = tufts.iter().map(|t| t.shape[3]).collect();
+        Self { buf, ranks, tufts, lamps: Vec::new(), lamps_due: true, lo, hi }
     }
+
+    /// The lamps near it into its tufts' free light places.
+    fn take_lamps(&mut self, gpu: &Gpu, lamps: Vec<u8>) {
+        self.lamps_due = false;
+        if lamps == self.lamps {
+            return;
+        }
+        let lit: Vec<Instance> =
+            self.tufts.iter().map(|t| Instance { lights: with_lamps(t.lights, &lamps), ..*t }).collect();
+        if let Some(b) = &self.buf {
+            gpu.queue.write_buffer(b, 0, bytemuck::cast_slice(&lit));
+        }
+        self.lamps = lamps;
+    }
+}
+
+/// The lamps within reach of a square as their light slots (+ 1), nearest first (as render/mod.rs lamp_slots for the
+/// ground's placements); those a byte holds.
+fn near_lamps(k: Key, lamps: &[(Vec3, u32)]) -> Vec<u8> {
+    let mut near: Vec<(f32, u8)> = lamps
+        .iter()
+        .filter_map(|(p, slot)| Some((distance(k, *p), u8::try_from(slot + 1).ok()?)))
+        .filter(|(d, _)| *d < super::LAMP_REACH)
+        .collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    near.into_iter().map(|n| n.1).collect()
+}
+
+/// `own` with its free places filled from `lamps` (the ones it has not already).
+fn with_lamps(own: [u8; 4], lamps: &[u8]) -> [u8; 4] {
+    let mut more = lamps.iter().filter(|l| !own.contains(l));
+    own.map(|l| if l == 0 { more.next().copied().unwrap_or(0) } else { l })
 }
 
 /// From the eye to a square's nearest point, over the ground.
@@ -484,6 +587,17 @@ mod tests {
         assert_eq!(Shape::of(100, 100, 1.0, 0.5), Shape { height: 1.0, width: 1.0, sway: 1.0, light: 0.5 });
         // A config out of range is held to what the squares' boxes allow for.
         assert_eq!(Shape::of(9999, 0, 0.0, 1.0), Shape { height: MAX_SIZE, width: MIN_SIZE, sway: 0.0, light: 1.0 });
+    }
+
+    /// Lamps fill the free light places, nearest first, as the ground's do.
+    #[test]
+    fn lamps_fill_free_places() {
+        let at = |x: f32, slot| (Vec3::new(x, 0.0, 8.0), slot);
+        let lamps = [at(30.0, 5), at(17.0, 6), at(40.0, 7), at(18.0, 400)];
+        assert_eq!(near_lamps((0, 0), &lamps), [7, 6]);
+        assert_eq!(with_lamps([3, 0, 7, 0], &[7, 6]), [3, 6, 7, 0]);
+        assert_eq!(with_lamps([1, 2, 3, 4], &[7]), [1, 2, 3, 4]);
+        assert_eq!(with_lamps([0; 4], &[]), [0; 4]);
     }
 
     #[test]

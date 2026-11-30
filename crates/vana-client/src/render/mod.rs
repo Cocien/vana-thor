@@ -99,9 +99,7 @@ impl PipeCache {
         let zone = self.zone(format);
         let mut g = self.grass.lock().unwrap_or_else(|e| e.into_inner());
         g.entry(format)
-            .or_insert_with(|| {
-                grass::pipes(&self.device, &zone.globals_layout, &zone.texture_layout, &zone.motion_layout, format)
-            })
+            .or_insert_with(|| grass::pipes(&self.device, &zone.globals_layout, &zone.texture_layout, format))
             .clone()
     }
 }
@@ -2543,7 +2541,7 @@ impl ZonePipes {
 pub const LIGHTS: usize = 256;
 /// Ours: how far past an instance's bounding sphere a lamp's light is offered to it (set_lamps; the light's range
 /// cuts it in the shader).
-const LAMP_REACH: f32 = 16.0;
+pub(crate) const LAMP_REACH: f32 = 16.0;
 
 /// A scenery instance: the placement matrix and its four point lights (table slot + 1, 0 = none).
 #[repr(C)]
@@ -4552,6 +4550,11 @@ impl ZoneRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        // The grass's sway needs no actor posed.
+        if let Some(g) = &self.grass {
+            pass.set_bind_group(0, &self.globals, &[]);
+            g.draw_motion(gpu, &mut pass, t, self.now, (vp, eye));
+        }
         let (Some((pose, group, _)), Some(m)) = (&self.pose_gpu, &self.motion_prev) else { return };
         let prev_ok = self.motion_copied.get().wrapping_add(1) == self.pose_frame;
         let (last_now, last_voyage) = if prev_ok { self.motion_last.get() } else { (self.now, self.voyage) };
@@ -4592,11 +4595,6 @@ impl ZoneRenderer {
                     }
                 }
             }
-        }
-        if let Some(g) = &self.grass {
-            pass.set_bind_group(0, &self.globals, &[]);
-            pass.set_bind_group(3, &m.cur_group, &[0]);
-            g.draw_motion(&mut pass, vp, eye);
         }
         pass.set_pipeline(&self.motion_pipeline);
         pass.set_bind_group(0, &self.globals, &[]);
@@ -5770,6 +5768,8 @@ impl ZoneRenderer {
         }
         if let Some(g) = &mut self.grass {
             g.set_level(level);
+            // The lamps Lighting Enhanced lit, as the ground's instances have them (apply_lamps).
+            g.set_lamps(&self.lamps_last);
             g.update(gpu, eye, shape, wait);
         }
     }
@@ -6843,7 +6843,6 @@ mod faded_tests {
             up: glam::Vec3::NEG_Y,
             fov_y: 1.0,
         };
-        let mut actor = r.new_skinned(&gpu, &quad());
         let shape = super::grass::Shape::of(100, 100, 1.0, 1.0);
         for setting in [3, 1, 0] {
             let field = crate::grass::test_meadow();
@@ -6856,14 +6855,16 @@ mod faded_tests {
                 prev_vp: camera.view_proj(1.0),
                 size: [64, 64],
             });
-            r.begin_poses();
-            r.pose_actor(&mut actor, &[crate::dat::character::BoneXf::IDENTITY], glam::Mat4::IDENTITY);
+            // Nobody posed: the sway's motion does not wait for an actor.
             let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            r.upload_poses(&gpu, &mut enc);
-            assert!(r.motion_prev.is_some());
-            r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[&actor]);
-            gpu.queue.submit([enc.finish()]);
+            for now in [100.0, 101.0] {
+                r.now = now;
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
+                gpu.queue.submit([enc.finish()]);
+            }
+            assert!(r.motion_prev.is_none());
+            assert_eq!(r.grass.as_ref().map(|g| g.motion_from()), (setting != 0).then_some(Some(100.0)));
             let err = pollster::block_on(scope.pop());
             assert!(err.is_none(), "{setting}: {err:?}");
         }
