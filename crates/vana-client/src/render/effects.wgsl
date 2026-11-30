@@ -620,15 +620,23 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             // Same case, 'H': 0 below rec1, in to rec2, kept to rec3, out to rec4, else 0 (expire on rec5 bit 0).
+            // FUN_1004a980 case 0x1004b052 (asm 1004b088..1004b115): d < r1 0; d < r2 fading in; d < r3 kept;
+            // d < r4 fading out; else 0. Tested in that order, so a record whose fade-out end lies under its keep
+            // limit (East Sarutabaruta's sea: -500, -500, 600, 500) keeps the element out to r3.
             case 0x48u: {
                 let d = fade_dist(b, parent);
                 if (d == 0.0) {
                     set_ef(b, E_FADE, 0.0);
-                } else if (d >= opf(r) && d < opf(r + 1u)) {
+                } else if (d < opf(r)) {
+                    set_ef(b, E_FADE, 0.0);
+                    if ((ops[r + 4u] & 1u) != 0u) { kill = 1u; }
+                } else if (d < opf(r + 1u)) {
                     set_ef(b, E_FADE, ef(b, E_FADE) * (1.0 - (d - opf(r + 1u)) / (opf(r) - opf(r + 1u))));
-                } else if (d >= opf(r) && d >= opf(r + 2u) && d < opf(r + 3u)) {
+                } else if (d < opf(r + 2u)) {
+                    // Kept.
+                } else if (d < opf(r + 3u)) {
                     set_ef(b, E_FADE, ef(b, E_FADE) * (1.0 - (d - opf(r + 2u)) / (opf(r + 3u) - opf(r + 2u))));
-                } else if (d < opf(r) || d >= opf(r + 3u)) {
+                } else {
                     set_ef(b, E_FADE, 0.0);
                     if ((ops[r + 4u] & 1u) != 0u) { kill = 1u; }
                 }

@@ -419,6 +419,23 @@ pub fn fx_lit_ref(
     ((cv * s).clamp(glam::Vec3::ZERO, glam::Vec3::ONE), l)
 }
 
+/// Op 0x48's factor on the element's fade at distance `d` (0: behind the eye), record (r1, r2, r3, r4): FUN_1004a980
+/// case 0x1004b052 tests d < r1 (0), d < r2 (fading in), d < r3 (kept), d < r4 (fading out), else 0, in that order.
+#[cfg(test)]
+pub fn fade_48(d: f32, r: [f32; 4]) -> f32 {
+    if d == 0.0 || d < r[0] {
+        0.0
+    } else if d < r[1] {
+        1.0 - (d - r[1]) / (r[0] - r[1])
+    } else if d < r[2] {
+        1.0
+    } else if d < r[3] {
+        1.0 - (d - r[2]) / (r[3] - r[2])
+    } else {
+        0.0
+    }
+}
+
 /// The update stream on the CPU, for checking the GPU pass (render/effects.wgsl `update`) in tests; the same ops
 /// and the same order.
 #[cfg(test)]
@@ -584,17 +601,11 @@ pub fn update_ref(
                     e.set(w::FADE, e.f(w::FADE) * (1.0 - (d - near) / (far - near)));
                 }
             }
+            // FUN_1004a980 case 0x1004b052: d < r1 0; d < r2 fading in; d < r3 kept; d < r4 fading out; else 0, in
+            // that order (a fade-out end under the keep limit keeps the element out to r3).
             0x48 => {
                 let d = fade_dist(e);
-                if d == 0.0 {
-                    e.set(w::FADE, 0.0);
-                } else if d >= of(1) && d < of(2) {
-                    e.set(w::FADE, e.f(w::FADE) * (1.0 - (d - of(2)) / (of(1) - of(2))));
-                } else if d >= of(1) && d >= of(3) && d < of(4) {
-                    e.set(w::FADE, e.f(w::FADE) * (1.0 - (d - of(3)) / (of(4) - of(3))));
-                } else if d < of(1) || d >= of(4) {
-                    e.set(w::FADE, 0.0);
-                }
+                e.set(w::FADE, e.f(w::FADE) * fade_48(d, [of(1), of(2), of(3), of(4)]));
             }
             0x3c => e.set_cb(2, byte(kg(e, s))),
             0x3d => e.set_cb(1, byte(kg(e, s))),
@@ -648,7 +659,7 @@ pub fn update_ref(
 
 #[cfg(test)]
 mod lit_tests {
-    use super::{ambient_ref, crossfade_ref, fx_lit_ref};
+    use super::{ambient_ref, crossfade_ref, fade_48, fx_lit_ref};
     use glam::{Mat3, Mat4, Vec3};
 
     fn lit(mv: Mat3, n: Vec3, p: Option<Mat4>) -> (f32, Vec3) {
@@ -698,6 +709,20 @@ mod lit_tests {
         assert_eq!(ambient_ref(Vec3::splat(80.0 / 255.0)).x * 255.0, 40.0);
         assert_eq!(ambient_ref(Vec3::ONE).x * 255.0, 128.0);
         assert!((ambient_ref(Vec3::splat(0.999)).x * 255.0 - 127.0).abs() < 1e-4);
+    }
+
+    /// Op 0x48: an ordinary record fades in and out; East Sarutabaruta's sea (umi1: -500, -500, 600, 500, its
+    /// fade-out end under its keep limit) is kept out to 600, as retail tests the keep limit first.
+    #[test]
+    fn fade_48_order() {
+        let r = |d: f32| fade_48(d, [10.0, 20.0, 100.0, 120.0]);
+        for (d, f) in [(5.0, 0.0), (15.0, 0.5), (50.0, 1.0), (110.0, 0.5), (120.0, 0.0), (0.0, 0.0)] {
+            assert!((r(d) - f).abs() < 1e-5, "{d}: {}", r(d));
+        }
+        let sea = |d: f32| fade_48(d, [-500.0, -500.0, 600.0, 500.0]);
+        for (d, f) in [(343.8, 1.0), (500.0, 1.0), (550.0, 1.0), (599.0, 1.0), (600.0, 0.0), (700.0, 0.0)] {
+            assert_eq!(sea(d), f, "{d}");
+        }
     }
 
     /// Op 0x6e: (11, 14, 100, 120) and (11, 13, 22, 28).
