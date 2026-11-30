@@ -3582,7 +3582,10 @@ mod tests {
         let row = ui.rows()[0].clone();
         assert_eq!(row.label, "Lighting");
         assert_eq!(ui.stops(&row), (2, 0));
-        ui.s.lighting = 1;
+        // Enhanced picked on the row, as a player does.
+        ui.key(egui::Key::ArrowRight);
+        ui.key(egui::Key::Enter);
+        assert!(ui.dirty && ui.s.lighting == 1);
         let mut back = c.clone();
         ui.s.store(&mut back);
         assert_eq!((back.lighting, back.lamp_lights, back.smooth_lights), (1, true, false));
