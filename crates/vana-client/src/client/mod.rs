@@ -10188,7 +10188,7 @@ impl App {
             }
             self.applied_volumes = Some(sliders);
             a.set_volumes(m, e);
-            a.max_se = self.cfg.tool("0029").clamp(1, 20);
+            a.set_max_se(self.cfg.tool("0029"));
         }
         // 0007: sound off drops the device; on opens it again.
         if self.cfg.tool("0007") == 0 {
@@ -10604,11 +10604,18 @@ impl App {
             self.audio = crate::audio::Audio::open(self.cfg.main_ffxi_dir(), Some(&device), m, e);
             self.applied_volumes = Some(self.volume_sliders());
             if let Some(a) = self.audio.as_mut() {
-                a.max_se = self.cfg.tool("0029").clamp(1, 20);
+                a.set_max_se(self.cfg.tool("0029"));
             }
             self.music_scene = MusicScene::None;
         }
+        // Our mixer's shares (not retail) in game only, where its rows are: the title and lobby sound as retail does.
+        let mix = if matches!(self.phase, Phase::World(_)) {
+            crate::audio::Mix::of(&self.cfg)
+        } else {
+            crate::audio::Mix::default()
+        };
         let Some(a) = self.audio.as_mut() else { return };
+        a.set_mix(mix);
         let scene = match &self.phase {
             _ if self.opening.is_some() => MusicScene::Opening,
             Phase::Login { .. } => MusicScene::Title,
@@ -10668,7 +10675,9 @@ impl App {
             }
             w.music_changing = a.music_changing();
             w.music_state = a.music_playing() as i32;
-            a.max_se = if w.event_voices { 20 } else { self.cfg.tool("0029").clamp(1, 20) };
+            // Event op 0xd9: 20 voices during the event, or the setting's own when that is more (not retail past 20).
+            let channels = self.cfg.tool("0029");
+            a.set_max_se(if w.event_voices { channels.max(20) } else { channels });
             // Interface sounds (targeting, menus, prompts).
             for id in w.sounds.drain(..) {
                 a.play_ui_se(id);

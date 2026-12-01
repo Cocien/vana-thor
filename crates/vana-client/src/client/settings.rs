@@ -70,6 +70,10 @@ pub struct Settings {
     pub gamepad_dead: u32,
     /// Mouse drag camera speed in % (config mouse_camera_speed).
     pub mouse_camera_speed: u32,
+    /// Our mixer's shares in % (config world_volume, ambient_volume, interface_volume).
+    pub world_volume: u32,
+    pub ambient_volume: u32,
+    pub interface_volume: u32,
 }
 
 impl Settings {
@@ -129,6 +133,9 @@ impl Settings {
             gamepad: c.gamepad,
             gamepad_dead: (c.gamepad_deadzone * 100.0).round() as u32,
             mouse_camera_speed: c.mouse_camera_speed,
+            world_volume: c.world_volume.min(100),
+            ambient_volume: c.ambient_volume.min(100),
+            interface_volume: c.interface_volume.min(100),
         }
     }
 
@@ -181,6 +188,9 @@ impl Settings {
         c.gamepad = self.gamepad;
         c.gamepad_deadzone = self.gamepad_dead as f32 / 100.0;
         c.mouse_camera_speed = self.mouse_camera_speed;
+        c.world_volume = self.world_volume;
+        c.ambient_volume = self.ambient_volume;
+        c.interface_volume = self.interface_volume;
     }
 }
 
@@ -266,6 +276,10 @@ enum Val {
     Gamepad,
     PadDeadZone,
     MouseCamSpeed,
+    /// Our mixer's shares (config world_volume, ambient_volume, interface_volume).
+    WorldVolume,
+    AmbientVolume,
+    InterfaceVolume,
     /// A Lua mod's declared setting: its row on the mod's page (docs/lua-mods.md 4.12).
     Mod(usize),
     /// A bundled mod's setting on one of our Extras tabs (`SettingsUi::tab_rows`).
@@ -369,6 +383,30 @@ pub enum Edit {
 }
 
 const OFF_ON: &[(u32, &str)] = &[(1, "ON"), (0, "OFF")];
+/// Our mixer's sliders: 0..100% in 5% steps.
+const MIX: &[(u32, &str)] = &[
+    (0, "0%"),
+    (5, "5%"),
+    (10, "10%"),
+    (15, "15%"),
+    (20, "20%"),
+    (25, "25%"),
+    (30, "30%"),
+    (35, "35%"),
+    (40, "40%"),
+    (45, "45%"),
+    (50, "50%"),
+    (55, "55%"),
+    (60, "60%"),
+    (65, "65%"),
+    (70, "70%"),
+    (75, "75%"),
+    (80, "80%"),
+    (85, "85%"),
+    (90, "90%"),
+    (95, "95%"),
+    (100, "100%"),
+];
 
 /// The Neural Rendering row's buttons past On / Off (client/neural.rs): use the DLL a game has, pick a file, open the
 /// drop folder, and a button that only shows what is going on.
@@ -711,27 +749,37 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
     ];
+    const SOUND_ON: SRow = row("Sound", "Turns all sound on or off.", Tool("0007"), OFF_ON, Now);
+    const CHANNELS: SRow = row(
+        "Sound Effect Channels",
+        "How many sound effects can play at the same time. More means fewer sounds are cut off. Retail allows 12 to 20 (more is not retail).",
+        Tool("0029"),
+        &[
+            (12, "12"),
+            (13, "13"),
+            (14, "14"),
+            (15, "15"),
+            (16, "16"),
+            (17, "17"),
+            (18, "18"),
+            (19, "19"),
+            (20, "20"),
+            (24, "24"),
+            (32, "32"),
+            (48, "48"),
+            (64, "64"),
+            (100, "100"),
+        ],
+        Now,
+    );
+    const BACKGROUND: SRow =
+        row("Sound in Background", "Keeps playing sound while you are in another window.", Tool("0035"), OFF_ON, Now);
+    // The title's one volume (lobby config 0xa8); in game the Gameplay page has them (rows left out there), and our
+    // mixer's shares of its Sound Effects volume take their place.
     const SOUND: &[SRow] = &[
-        row("Sound", "Turns all sound on or off.", Tool("0007"), OFF_ON, Now),
-        row(
-            "Sound Effect Channels",
-            "How many sound effects can play at the same time. More means fewer sounds are cut off.",
-            Tool("0029"),
-            &[
-                (12, "12"),
-                (13, "13"),
-                (14, "14"),
-                (15, "15"),
-                (16, "16"),
-                (17, "17"),
-                (18, "18"),
-                (19, "19"),
-                (20, "20"),
-            ],
-            Now,
-        ),
-        row("Sound in Background", "Keeps playing sound while you are in another window.", Tool("0035"), OFF_ON, Now),
-        // The title's one volume (lobby config 0xa8); in game the Gameplay page has them (rows left out there).
+        SOUND_ON,
+        CHANNELS,
+        BACKGROUND,
         row(
             "Music Volume",
             "Music volume at the title screen. In game, use the sliders on the Gameplay page.",
@@ -744,6 +792,32 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Sound effects volume at the title screen. In game, use the sliders on the Gameplay page.",
             Effects,
             &[],
+            Now,
+        ),
+    ];
+    const SOUND_GAME: &[SRow] = &[
+        SOUND_ON,
+        CHANNELS,
+        BACKGROUND,
+        row(
+            "World Effects Volume",
+            "Spells, weapons, footsteps and other sounds in the world, as a share of the Gameplay page's Sound Effects volume. 100% sounds as retail does (not retail).",
+            WorldVolume,
+            MIX,
+            Now,
+        ),
+        row(
+            "Ambient Volume",
+            "The area's background sound (wind, water, crowds), as a share of the Gameplay page's Sound Effects volume. 100% sounds as retail does (not retail).",
+            AmbientVolume,
+            MIX,
+            Now,
+        ),
+        row(
+            "Interface Volume",
+            "Menu and targeting sounds, chat calls and mod alerts, as a share of the Gameplay page's Sound Effects volume. 100% sounds as retail does (not retail).",
+            InterfaceVolume,
+            MIX,
             Now,
         ),
     ];
@@ -1086,7 +1160,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             [MAPS_MODERN, TIMERS_MODERN, EXTRA_BATTLE, EXTRA_MISC].get(tab).copied().unwrap_or(&[])
         }
         Kind::Extras => [MAPS, TIMERS, EXTRA_BATTLE, EXTRA_MISC].get(tab).copied().unwrap_or(&[]),
-        Kind::Settings if in_game && tab == 4 => &SOUND[..3],
+        Kind::Settings if in_game && tab == 4 => SOUND_GAME,
         Kind::Settings if tab >= PACKS => &[],
         // UI Setup (the last Linux row) is a character's: in game only.
         Kind::Settings if !in_game && tab == 6 => &CLIENT[..CLIENT.len() - 1],
@@ -1461,6 +1535,9 @@ impl SettingsUi {
             Val::Gamepad => self.s.gamepad as u32,
             Val::PadDeadZone => self.s.gamepad_dead,
             Val::MouseCamSpeed => self.s.mouse_camera_speed,
+            Val::WorldVolume => self.s.world_volume,
+            Val::AmbientVolume => self.s.ambient_volume,
+            Val::InterfaceVolume => self.s.interface_volume,
             Val::Lighting => self.s.lighting,
             Val::MaterialMaps if !crate::material::gpu_supported() => 0,
             Val::MaterialMaps => self.s.material_maps,
@@ -1558,6 +1635,9 @@ impl SettingsUi {
             Val::Gamepad => self.s.gamepad = x != 0,
             Val::PadDeadZone => self.s.gamepad_dead = x,
             Val::MouseCamSpeed => self.s.mouse_camera_speed = x,
+            Val::WorldVolume => self.s.world_volume = x.min(100),
+            Val::AmbientVolume => self.s.ambient_volume = x.min(100),
+            Val::InterfaceVolume => self.s.interface_volume = x.min(100),
             Val::Lighting => self.s.lighting = x,
             Val::MaterialMaps if !crate::material::gpu_supported() => {}
             Val::MaterialMaps => self.s.material_maps = x,
@@ -2399,6 +2479,9 @@ fn range(r: &Row) -> bool {
             | Val::GrassPlant(_)
             | Val::Dof
             | Val::Tool("0029")
+            | Val::WorldVolume
+            | Val::AmbientVolume
+            | Val::InterfaceVolume
     )
 }
 
@@ -3196,8 +3279,13 @@ mod tests {
         ] {
             assert_eq!(kind(&ui, l), "slider", "{l}");
         }
-        // UI Setup is a character's: in game only (where the volumes are the Gameplay page's).
+        // UI Setup is a character's: in game only (where the volumes are the Gameplay page's, and the mixer's shares
+        // take their place).
         ui.in_game = true;
+        for l in ["World Effects Volume", "Ambient Volume", "Interface Volume", "Sound Effect Channels"] {
+            assert_eq!(kind(&ui, l), "slider", "{l}");
+        }
+        assert!(ui.item("Music Volume").is_none() && ui.item("World Effects Volume").is_some());
         for l in ["Resolution", "Monitor", "GPU", "Upscaling", "UI Setup", "Background", "Menu Size", "Frame Limit"] {
             assert_eq!(kind(&ui, l), "dropdown", "{l}");
         }

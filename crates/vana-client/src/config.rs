@@ -597,6 +597,11 @@ pub struct Config {
     pub modern_fav_strip: bool,
     /// How fast a mouse drag turns the camera, in % of the old fixed speed (ours; the controller is not touched).
     pub mouse_camera_speed: u32,
+    /// Our sound mixer (not retail; 100 = retail): world effects, the zone's ambient loop and interface sounds, each in
+    /// % of the game's Sound Effects volume (audio::Mix).
+    pub world_volume: u32,
+    pub ambient_volume: u32,
+    pub interface_volume: u32,
     /// Read a game controller (client/gamepad.rs; retail: padmode000's first flag).
     pub gamepad: bool,
     /// Stick travel ignored around the centre as a fraction of full: retail's 42 of 127 (ours round).
@@ -815,7 +820,7 @@ pub const TOOL_DEFAULTS: &[(&str, u32)] = &[
     ("0022", 1),    // opening movie
     ("0023", 0),    // simplified character creation
     ("0028", 0),    // gamma base 0.0
-    ("0029", 12),   // sound effect channels
+    ("0029", 12),   // sound effect channels (retail 12..20; ours to 100, not retail)
     ("0030", 0),    // 3D LCD mode
     ("0034", 1),    // window mode (FFXiMain 0 full screen)
     ("0035", 1),    // sound in the background (FFXiMain 0)
@@ -921,6 +926,9 @@ impl Default for Config {
             modern_favourites: Default::default(),
             modern_fav_strip: true,
             mouse_camera_speed: 100,
+            world_volume: 100,
+            ambient_volume: 100,
+            interface_volume: 100,
             gamepad: true,
             gamepad_deadzone: 0.33,
             gamepad_background: false,

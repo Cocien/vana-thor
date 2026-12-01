@@ -62,6 +62,8 @@ struct Params {
 @group(1) @binding(1) var fx_samp: sampler;
 
 const OUT_WORDS: u32 = 48u;
+// The effects' depth bias (render/effects.rs ZBIAS).
+const ZBIAS: f32 = 15.0;
 // An effect mesh that writes depth (op flag 0x1000): its water fades nothing at the shore (the depth is its own).
 override FX_OPAQUE: bool = false;
 
@@ -328,26 +330,29 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     let t = textureSample(fx_tex, fx_samp, i.uv);
     let n = cross(dpdx(i.world), dpdy(i.world));
     // The effects' depth bias (render/effects.rs ZBIAS, -15 constant and slope): an opaque mesh wrote its depth that
-    // much nearer than it lies; one slope more covers the estimate.
+    // much nearer than it lies. `own` takes off the largest a GPU may apply (its slope as the gradient's length; `max`
+    // is the least), so a sheet's own depth never fades it.
     let slope = max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z)));
+    let own = ZBIAS * length(vec2<f32>(dpdx(i.pos.z), dpdy(i.pos.z))) + 2e-6;
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
     // A sheet lying just under another that an effect drew with its depth (a sea drawn as a few sheets: Port Bastok's
     // col1 0.03 under 1sea) is one surface with it and keeps its reflection, fading out over SHEET_STACK of height
-    // between them (Selbina's sea1 0.1 under sea2 is hidden, as retail's depth test hides it). The gap is measured as a
-    // height, the same at every distance: an extra slope of the bias grows with the distance, which hid col1's
-    // reflection near the eye and showed it past a hard line; and the fade, not a cut, keeps a gap near the limit
-    // from flipping pixel by pixel.
+    // between them (Selbina's sea1 0.1 under sea2 and Mhaura's scol under sea2 are hidden, as retail's depth test
+    // hides them). The gap is measured as a height, the same at every distance: an extra slope of the bias grows with
+    // the distance, which hid col1's reflection near the eye and showed it past a hard line; and the fade, not a cut,
+    // keeps a gap near the limit from flipping pixel by pixel.
+    // Where nothing an effect drew stands in front, the test keeps one slope past the bias, and an opaque sheet's look
+    // fades out over that margin (a post's or a rock's foot just in front of it).
     var tol = 16.0 * slope + 2e-6;
-    var keep = 1.0;
+    var keep = select(1.0, 1.0 - smoothstep(0.25, 1.0, (i.pos.z - d - own) / max(slope, 1e-9)), FX_OPAQUE);
     if (d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x) {
         let v = normalize(i.world - u.eye.xyz);
         let w_own = linear(i.pos.z);
         let dz_dw = u.fog.z * u.fog.w / ((u.fog.w - u.fog.z) * w_own * w_own);
         let per_height = max(dot(v, u.forward.xyz), 1e-3) / max(v.y, 0.02) * dz_dw;
-        let bias = 15.0 * slope + 2e-6;
-        tol = bias + SHEET_STACK.y * per_height;
-        keep = 1.0 - smoothstep(SHEET_STACK.x, SHEET_STACK.y, (i.pos.z - d - bias) / per_height);
+        tol = own + SHEET_STACK.y * per_height;
+        keep = 1.0 - smoothstep(SHEET_STACK.x, SHEET_STACK.y, (i.pos.z - d - own) / per_height);
     }
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
