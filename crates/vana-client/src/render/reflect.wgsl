@@ -46,6 +46,8 @@ struct Params {
 // Effect meshes only: the effects' per-element output (render/effects.rs `outs`, OUT_WORDS each): element-to-view
 // matrix (0..16), TFACTOR colour (16..20), UV offset (20, 21), visible (23).
 @group(0) @binding(5) var<storage, read> douts: array<f32>;
+// The scene's depth with no effect in it yet (the frame copy's moment); `depth` itself for the scenery's pass.
+@group(0) @binding(7) var before: texture_2d<f32>;
 @group(1) @binding(0) var fx_tex: texture_2d<f32>;
 @group(1) @binding(1) var fx_samp: sampler;
 
@@ -101,7 +103,6 @@ const FLOOR_RAY: f32 = 8.0;
 // A hit is the ray passing behind the scene by less than this (plus 1% of the distance): thin things such as
 // characters are about this deep, and a deeper allowance smears them down the floor where the ray passes far behind.
 const THICK: f32 = 0.6;
-
 struct VOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) world: vec3<f32>,
@@ -613,7 +614,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
 // warp and bubble on floors. Each pixel starts its steps at its own fraction `j` of a step (a fixed screen pattern),
 // so neighbouring rays sample between each other's steps and thin things show as fine grain, not bands. A step counts
 // as a hit when the ray has passed behind the scene by less than the step's own depth change (plus a margin, at most
-// THICK); then REFINE halvings between the last two steps.
+// THICK); then REFINE halvings between the last two steps. It reads the depth from before the effects drew (`before`): a sheet
+// that wrote its own is no scene to mirror, and the frame copy there holds the bed from before the sheet.
 fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32 {
     let near = u.fog.z * 2.0;
     let c0 = project(p);
@@ -642,7 +644,7 @@ fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32
         }
         let w = 1.0 / mix(iw0, iw1, f);
         let w_prev = 1.0 / mix(iw0, iw1, prev);
-        let d = w - linear(textureLoad(depth, vec2<i32>(px), 0).x);
+        let d = w - linear(textureLoad(before, vec2<i32>(px), 0).x);
         if (d > 0.0 && d < min(abs(w - w_prev) + 0.1, THICK) + 0.01 * w) {
             hit = f;
             break;
@@ -658,7 +660,7 @@ fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32
         let m = 0.5 * (lo + hi);
         let w = 1.0 / mix(iw0, iw1, m);
         let px = clamp(mix(s0, s1, m), vec2<f32>(0.0), size - 1.0);
-        if (w > linear(textureLoad(depth, vec2<i32>(px), 0).x)) {
+        if (w > linear(textureLoad(before, vec2<i32>(px), 0).x)) {
             hi = m;
         } else {
             lo = m;

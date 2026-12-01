@@ -371,6 +371,25 @@ pub fn twilight(minute: f32) -> f32 {
     f(gap(360.0)) * f(gap(1080.0))
 }
 
+/// How far under the horizon (the height of its direction) a light's last light ends (`grounded`): about 3 degrees.
+const DUSK: f32 = 0.05;
+
+/// The two lights of bump mapping off (weather::Lighting::two) with the ground in the way of the one under the horizon.
+/// Retail lights the scenery with both the sun and the moon whatever their height, so at dawn the sun still under the
+/// horizon lights the cliffs; the map holds the other light's shadows, which left those cliffs bright and unshadowed.
+/// With Dynamic shadows on, the ground shadows them all: a light fades out over DUSK under the horizon. At Retail the
+/// caller leaves both as they are, and a room's own data light is never the sun's.
+pub fn grounded(two: [Vec3; 4], fixed: bool) -> [Vec3; 4] {
+    if fixed {
+        return two;
+    }
+    let left = |dir: Vec3| {
+        let t = ((dir.y + DUSK) / DUSK).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    [two[0], two[1] * left(two[0]), two[2], two[3] * left(two[2])]
+}
+
 /// The shaders' strength for a light of this colour at this twilight level (`twilight`): none for a dim light
 /// (night, dusk).
 pub fn strength(diffuse: Vec3, level: f32) -> f32 {
@@ -1303,6 +1322,30 @@ mod tests {
 
     /// The fade is none at 6:00 and 18:00, full 45 minutes either side and beyond, and halfway between, wrapping
     /// round midnight.
+    #[test]
+    fn the_light_under_the_horizon_fades() {
+        let at = |minute: f32| {
+            let (sun, moon) = crate::dat::weather::sun_moon(minute);
+            [sun, Vec3::ONE, moon, Vec3::splat(0.5)]
+        };
+        // Noon: the sun alone; midnight: the moon alone.
+        assert_eq!(grounded(at(720.0), false)[1], Vec3::ONE);
+        assert_eq!(grounded(at(720.0), false)[3], Vec3::ZERO);
+        assert_eq!(grounded(at(0.0), false)[1], Vec3::ZERO);
+        assert_eq!(grounded(at(0.0), false)[3], Vec3::splat(0.5));
+        // Dawn: the sun is all but gone ten minutes before it rises, whole once it has, and never jumps.
+        assert!(grounded(at(350.0), false)[1].x < 0.1);
+        assert!(grounded(at(361.0), false)[1].x == 1.0);
+        let mut last = grounded(at(330.0), false)[1].x;
+        for m in 3300..3700 {
+            let x = grounded(at(m as f32 / 10.0), false)[1].x;
+            assert!(x >= last && x - last < 0.02, "{m}: {last} -> {x}");
+            last = x;
+        }
+        // A room's data light is left alone.
+        assert_eq!(grounded(at(0.0), true), at(0.0));
+    }
+
     #[test]
     fn twilight_fades_at_the_change() {
         for m in [360.0, 1080.0, 360.0 + 1440.0, 1080.0 - 1440.0] {

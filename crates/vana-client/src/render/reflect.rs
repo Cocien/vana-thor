@@ -653,6 +653,9 @@ pub struct Reflections {
     copy: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// This frame's copy was taken (else rays take the sky).
     copied: bool,
+    /// The scene's depth from before the effects drew, and whether this frame has it (`copy_depth`).
+    before: Option<(wgpu::Texture, wgpu::TextureView)>,
+    before_copied: bool,
     /// This frame's mirrored-character heights, for the effect water drawn later.
     mirrored: Option<[f32; 4]>,
     /// A 1 x 1 stand-in when the scene can't be copied, and as a one-layer array when no character is mirrored.
@@ -754,6 +757,7 @@ impl Reflections {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            tex(7, wgpu::TextureSampleType::Float { filterable: false }),
         ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("reflections"),
@@ -874,6 +878,8 @@ impl Reflections {
             surface: false,
             copy: None,
             copied: false,
+            before: None,
+            before_copied: false,
             mirrored: None,
             blank,
             blank_array,
@@ -932,12 +938,18 @@ impl Reflections {
             (Some(l), Some(_)) => &l.2,
             _ => &self.blank_array,
         };
+        // The scenery's pass runs before the effects; theirs reads the copy `draw` took.
+        let before = match (outs, &self.before) {
+            (Some(_), Some((_, v))) if self.before_copied => v,
+            _ => depth,
+        };
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(layer) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(before) },
         ];
         if let Some(o) = outs {
             entries.push(wgpu::BindGroupEntry { binding: 5, resource: o.as_entire_binding() });
@@ -947,6 +959,32 @@ impl Reflections {
             layout: if outs.is_some() { &self.fx_layout } else { &self.layout },
             entries: &entries,
         })
+    }
+
+    /// Copies the scene's `depth` before the effects draw into it, for the effect water's march (reflect.wgsl `before`);
+    /// false when it can't be copied.
+    fn copy_depth(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView) -> bool {
+        let t = depth.texture();
+        if !t.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            return false;
+        }
+        if self.before.as_ref().is_none_or(|(c, _)| c.size() != t.size() || c.format() != t.format()) {
+            let c = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("reflections depth"),
+                size: t.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: t.format(),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let v = c.create_view(&Default::default());
+            self.before = Some((c, v));
+        }
+        let Some((c, _)) = &self.before else { return false };
+        encoder.copy_texture_to_texture(t.as_image_copy(), c.as_image_copy(), t.size());
+        true
     }
 
     /// Takes the frame copy (when the zone has water or floors are in view), then draws the scenery water and floors
@@ -975,6 +1013,7 @@ impl Reflections {
             .map(|(k, (s, _))| if k == 1 && !self.floors { Vec::new() } else { s.visible(&vp, eye) })
             .collect();
         self.copied = false;
+        self.before_copied = false;
         self.mirrored = None;
         // Effect water may draw later this frame wherever the zone has a level.
         if ranges.iter().all(Vec::is_empty) && self.levels.is_empty() {
@@ -1006,6 +1045,8 @@ impl Reflections {
             }
             _ => false,
         };
+        self.before_copied =
+            self.copied && self.reflect && !self.levels.is_empty() && self.copy_depth(gpu, encoder, depth);
         self.mirrored = mirrored.filter(|_| self.layer.is_some());
         params.info[3] = self.copied as u32 as f32;
         params.mirror_heights = self.mirrored.unwrap_or([NO_PLANE; 4]);
@@ -1913,6 +1954,40 @@ mod tests {
             Reflections::new(&gpu, format, Default::default(), Default::default(), std::sync::Arc::new(vec![sea]));
         let w = r.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).expect("pipelines");
         assert!(w.near_level(25.0) && !w.near_level(40.0));
+        // The march's depth from before the effects: taken with the frame copy while Reflections is on, kept for its size.
+        let cam = crate::render::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(0.0, 10.0, -20.0),
+            target: Vec3::new(0.0, 20.0, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 0.8,
+        };
+        let color = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = color.create_view(&Default::default());
+        let mut draw = |r: &mut Reflections, depth: &wgpu::TextureView, reflect: bool| {
+            r.reflect = reflect;
+            r.surface = true;
+            let mut p = params(&cam, [0.0, 0.0, 1.0, 1.0]);
+            p.water = [1.0, reflect as u32 as f32, 0.0, 0.0];
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.draw(&gpu, &mut enc, &view, Some(&color), depth, p, true, None);
+            gpu.queue.submit([enc.finish()]);
+            r.before.as_ref().filter(|_| r.before_copied).map(|b| b.0.size())
+        };
+        assert_eq!(draw(&mut r, &depth, true), Some(color.size()));
+        assert_eq!(draw(&mut r, &depth, false), None, "Water alone marches nothing");
+        let wide = crate::render::depth_view(&gpu.device, 16, 8);
+        assert_eq!(draw(&mut r, &wide, true).map(|s| s.width), Some(16), "a new size");
+        assert!(r.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).is_some());
     }
 
     #[test]
