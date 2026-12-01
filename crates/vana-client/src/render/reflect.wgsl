@@ -345,9 +345,10 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     // hides them). The gap is measured as a height, the same at every distance: a margin counted in slopes of depth grows
     // with the distance, which hid col1's reflection near the eye and showed it past a hard line; and the fade, not a
     // cut, keeps a gap near the limit from flipping pixel by pixel.
-    // Where nothing an effect drew stands in front, the test keeps one slope past the bias, and an opaque sheet's look
-    // fades out over that margin (a post's or a rock's foot just in front of it).
-    var tol = 16.0 * slope + OWN_EPS;
+    // Where nothing an effect drew stands in front, the test keeps one slope past the sheet's own bias (`own`, which
+    // has no slope part), and an opaque sheet's look fades out over that margin (a post's or a rock's foot just in
+    // front of it). A margin of more slopes would paint the reflection up the foot of a post the sea stops at.
+    var tol = own + slope;
     var keep = select(1.0, 1.0 - smoothstep(0.25, 1.0, (i.pos.z - d - own) / max(slope, 1e-9)), FX_OPAQUE);
     if (d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x) {
         let v = normalize(i.world - u.eye.xyz);
