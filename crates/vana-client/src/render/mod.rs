@@ -2642,6 +2642,13 @@ pub struct ZoneGeometry {
     levels: std::sync::Arc<Vec<reflect::Level>>,
 }
 
+impl Uniforms {
+    /// Model Detail into `lod` y / z, as zone.wgsl lod_shows reads it.
+    pub fn set_detail(&mut self, d: cull::Detail) {
+        [self.lod[1], self.lod[2]] = d.uniform();
+    }
+}
+
 impl ZoneGeometry {
     pub fn build(scene: &ZoneScene) -> Self {
         Self::build_with(scene, &scene.light_keys, &[], &[], true)
@@ -2680,7 +2687,8 @@ impl ZoneGeometry {
         // Per instance: the placement's link, whether mirrored, its distance rule for the culling (cull.rs) and its
         // record.
         // Last: the box the culling tests, its high mesh's (FUN_1017c9c0 tests the frustum before it picks the mesh,
-        // FUN_10181bb0 on the placement's box).
+        // FUN_10181bb0 on the placement's box). Retail's box is the high mesh's MMB header box (+0x24..+0x3b); ours
+        // is built from the vertices drawn, with the sway deltas.
         type Placed = (Instance, u32, bool, [f32; 2], u32, (Vec3, Vec3));
         let mut by_mesh: HashMap<String, Vec<Placed>> = HashMap::new();
         // Each mesh's box over every model drawn; swaying meshes reach as far as pos + delta.
@@ -2712,9 +2720,14 @@ impl ZoneGeometry {
             // FUN_1017c9c0: high to near², medium to far², low beyond (near = +0x38, far = max(+0x38, +0x3c)); door
             // groups always take high (FUN_10183da0).
             let [l, m, h] = p.lod_names(|n| mesh_names.contains(n));
-            let high_box = mesh_box.get(h.as_ref()).copied();
-            let (near, far) = (p.lod[0] * p.lod[0], p.lod[0].max(p.lod[1]).powi(2));
-            let bands: Vec<(std::borrow::Cow<str>, [f32; 2])> = if p.id != 0 || (l == m && m == h) {
+            // A high mesh with nothing to draw has no box: each instance keeps its own mesh's then.
+            let high_box = mesh_box.get(h.as_ref()).copied().filter(|(lo, hi)| lo.x <= hi.x);
+            let far = if p.lod[0] <= p.lod[1] { p.lod[1] } else { p.lod[0] };
+            // d² > far² is tested first: with a negative first distance of the larger size (its square above far²)
+            // the high mesh draws to far² and the medium never.
+            let (near, far) = ((p.lod[0] * p.lod[0]).min(far * far), far * far);
+            // An unordered compare (a NaN distance) falls through both tests to the high mesh.
+            let bands: Vec<(std::borrow::Cow<str>, [f32; 2])> = if p.id != 0 || (l == m && m == h) || far.is_nan() {
                 vec![(h, [0.0, 0.0])]
             } else {
                 let mut v: Vec<(std::borrow::Cow<str>, [f32; 2])> =
@@ -4795,8 +4808,9 @@ impl ZoneRenderer {
                 self.material_strength,
             ],
             boost: self.light_boost,
-            lod: [lod_bias(), self.detail.uniform()[0], self.detail.uniform()[1], 0.0],
+            lod: [lod_bias(), 1.0, 0.0, 0.0],
         };
+        u.set_detail(self.detail);
         let mut clear = self.fog_color;
         if let Some(l) = &self.lighting {
             u.sun = v4(l.dir, 1.0);
@@ -5585,7 +5599,8 @@ impl ZoneRenderer {
         let sub = self.sub.as_ref().map_or(0, |s| (s.tex_base as u64) << 2 | (s.shown as u64) << 1 | 1);
         let list = (self.camera_list.0 as u64 ^ (self.camera_list.1.map_or(0, f32::to_bits) as u64) << 32)
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let detail = (self.detail.casters().high as u64) << 62;
+        // Folded in as the list is: no bit of its own to collide with the link's or the pending count's.
+        let detail = (self.detail.casters().high as u64 + 1).wrapping_mul(0xd6e8_feb8_6659_fd93);
         sub ^ (self.hidden as u64) << 32
             ^ (self.link999_off as u64) << 63
             ^ list
@@ -6989,6 +7004,15 @@ mod faded_tests {
         assert_eq!(bands([20.0, 10.0]), [[-1.0, 400.0], [400.0, 400.0], [400.0, f32::MAX]]);
         assert_eq!(bands([0.0, 20.0]), [[-1.0, 0.0], [0.0, 400.0], [400.0, f32::MAX]]);
         assert_eq!(bands([0.0, 0.0]), [[-1.0, 0.0], [0.0, f32::MAX]]);
+        // A first distance below zero and larger in size: far² (tested first) ends the high mesh's band.
+        assert_eq!(bands([-10.0, 5.0]), [[-1.0, 25.0], [25.0, 25.0], [25.0, f32::MAX]]);
+        // A NaN first distance fails both compares: the high mesh at any distance. A NaN second leaves the first.
+        assert_eq!(bands([f32::NAN, 5.0]), [[0.0, 0.0]]);
+        assert_eq!(bands([10.0, f32::NAN]), [[-1.0, 100.0], [100.0, 100.0], [100.0, f32::MAX]]);
+        // A high mesh with nothing to draw: each instance is culled by its own mesh's box.
+        let mut bare = scene([10.0, 20.0]);
+        bare.meshes[0].models[0].indices.clear();
+        assert_eq!(super::ZoneGeometry::build(&bare).cull.half_extents(), vec![[0.0; 3], [4.0; 3], [1.0; 3]]);
         let geo = super::ZoneGeometry::build(&scene([10.0, 20.0]));
         assert_eq!(geo.cull.half_extents(), vec![[8.0; 3]; 3]);
     }

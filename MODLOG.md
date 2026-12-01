@@ -25205,7 +25205,8 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
 - Data (639 scenes): 290,365 of 1,110,663 drawn placements have distinct LOD meshes. Distances: first median 30,
   larger median 100. Al'Taieu draws to 820 with distances of 100..240 and low meshes of a few triangles.
 - Enhanced Graphics > World > Model Detail (not retail; config `model_detail`):
-  - Retail (default), Far (both distances x 2), Very far (x 4), Max (the high mesh at any distance).
+  - Retail (default), Far (both distances x 2), Very far (x 4), Max (the high mesh at any distance). A value no
+    row writes reads as Retail.
   - Gated as every Enhanced Graphics row: Retail on GL / GLES and software adapters.
   - render/cull.rs `Detail` holds the scale squared and the Max flag. The globals' `lod` y / z carry it to
     zone.wgsl `lod_shows`, which scenery() and cull_visible() call. `Detail::shows` is the same test for the CPU
@@ -25219,7 +25220,11 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
     or medium mesh drew on top of the low one. 55 placements have both distances 0: Tahrongi Canyon and Abyssea -
     Tahrongi `mer_nw03` (8 each), scenes 600 / 724 `_mg_w9` (37) and `_mg_yasi` (13). A medium band ending at 0 is
     left out when the geometry is built.
-  - Every band's instance is culled by the high mesh's box, not its own mesh's.
+  - Every band's instance is culled by the high mesh's box, not its own mesh's (its own when the high mesh has
+    nothing to draw). Retail's box is the MMB header's (+0x24..+0x3b); ours is built from the vertices.
+  - Odd records, as retail's compares take them: far^2 is tested first, so a first distance below zero and larger
+    in size ends the high mesh's band at far^2; a NaN first distance fails both compares and draws the high mesh at
+    any distance. No LOD placement in the 639 scenes has a negative or NaN distance (0 of 290,365).
 - Checked offscreen against develop at Retail, 1600x900, hour 12, 36 views in Konschtat, Meriphataud, Jugner,
   Al'Taieu, the open sea route, La Theine and Tahrongi, with and without Dynamic shadows:
   - Identical, except: Tahrongi's `mer_nw03` roots (150 to 1,200 pixels a view, the doubled mesh gone) and one
@@ -25227,7 +25232,11 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
 - GPU, RTX 3060, 1920x1080 offscreen, 200 frames, four headings, Shadows High with every cascade redrawn each
   frame: Meriphataud 0.57 ms at Retail, 0.60 Far, 0.59 Very far, 0.58 Max. Al'Taieu (no sun shadows there) 0.27,
   0.29, 0.37, 0.36. Run-to-run noise is about 0.05 ms.
+- Self-shadowing above Retail (casters high, receivers medium or low farther out), checked in La Theine and
+  Konschtat at Shadows High, hour 9, eight ground views and eight from 45 above looking 160 out, Far and Very far
+  against Retail: the only pixels that change are on the trees and tufts that gain detail and in their shadows; no
+  speckle on the ground or the cliffs. The casters stay as they are.
 - Not checked: the live client.
 - Tests: render::cull::tests::detail_retail_follows_the_records_distances, detail_scales_the_bands,
-  run_box_follows_detail; render::faded_tests::lod_bands_and_boxes; client::settings::tests::model_detail_row;
+  run_box_follows_detail, gpu_cull_follows_detail (zone.wgsl lod_shows against Detail::shows at each setting); render::faded_tests::lod_bands_and_boxes; client::settings::tests::model_detail_row;
   enhanced::tests::gated_adapter_draws_retail.

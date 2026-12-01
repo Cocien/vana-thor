@@ -29,7 +29,9 @@ impl Detail {
             0 => Self::RETAIL,
             1 => Self { scale2: 4.0, high: false },
             2 => Self { scale2: 16.0, high: false },
-            _ => Self::MAX,
+            3 => Self::MAX,
+            // A value no row writes (a hand-edited config, a tool's variable) is retail's, not the costliest.
+            _ => Self::RETAIL,
         }
     }
 
@@ -734,22 +736,23 @@ mod tests {
         }
     }
 
-    /// The GPU culling's passes reading the merged tables: two draws sharing a run and a third in its own run get
-    /// their own index count, first index and base vertex, their run's visible count and its first culled instance.
-    #[test]
-    fn gpu_cull_writes_each_draws_arguments() {
-        let Ok(gpu) = Gpu::headless() else { return };
+    /// The GPU culling run once over `insts` (unit boxes, the zone's distance 100) at `detail`, the eye at the origin
+    /// looking along +z: the indirect arguments it wrote and each draw's slot. None where it can't run.
+    #[allow(clippy::type_complexity, reason = "a test helper's draws, as CullData::build takes them")]
+    fn gpu_args(
+        insts: &[Instance],
+        draws: &[Vec<(std::ops::Range<u32>, u32, u32, i32)>],
+        detail: Detail,
+    ) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
+        let gpu = Gpu::headless().ok()?;
         if !on_gpu(&gpu.device) {
-            return;
+            return None;
         }
         let device = &gpu.device;
         let p = gpu.pipes.zone(wgpu::TextureFormat::Rgba8Unorm);
         let (layout, pipes) = p.cull.as_ref().expect("the culling passes");
-        let insts: Vec<Instance> =
-            [10.0, -10.0, 20.0, 30.0, -5.0, 15.0].iter().map(|&z| at(Vec3::new(0.0, 0.0, z), [0.0; 4])).collect();
         let bounds = vec![[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]; insts.len()];
-        let draws = [vec![(0..5, 30, 6, -2), (0..5, 12, 0, 7)], vec![(5..6, 9, 90, 3)]];
-        let (data, slots) = CullData::build(bounds, &insts, &draws);
+        let (data, slots) = CullData::build(bounds, insts, draws);
         let buf = |bytes: &[u8], usage: wgpu::BufferUsages| {
             let b = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -760,7 +763,7 @@ mod tests {
             gpu.queue.put(&b, 0, bytes);
             b
         };
-        let instances = buf(bytemuck::cast_slice(&insts), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX);
+        let instances = buf(bytemuck::cast_slice(insts), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX);
         let cam = crate::render::Camera {
             jitter: glam::Vec2::ZERO,
             eye: Vec3::ZERO,
@@ -772,6 +775,7 @@ mod tests {
         u.view_proj = cam.view_proj(1.0).to_cols_array_2d();
         u.voyage = Mat4::IDENTITY.to_cols_array_2d();
         u.area_info = [0.0, 0.0, 100.0, 1.0];
+        u.set_detail(detail);
         let uniforms = buf(bytemuck::bytes_of(&u), wgpu::BufferUsages::UNIFORM);
         let zeros = vec![0u8; 4096];
         let [lights, areas, parts, deltas] = [(); 4].map(|_| buf(&zeros, wgpu::BufferUsages::STORAGE));
@@ -802,6 +806,17 @@ mod tests {
         read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
         let words: Vec<u32> = bytemuck::pod_collect_to_vec(&read.slice(..).get_mapped_range().expect("mapped"));
+        Some((words, slots))
+    }
+
+    /// The GPU culling's passes reading the merged tables: two draws sharing a run and a third in its own run get
+    /// their own index count, first index and base vertex, their run's visible count and its first culled instance.
+    #[test]
+    fn gpu_cull_writes_each_draws_arguments() {
+        let insts: Vec<Instance> =
+            [10.0, -10.0, 20.0, 30.0, -5.0, 15.0].iter().map(|&z| at(Vec3::new(0.0, 0.0, z), [0.0; 4])).collect();
+        let draws = [vec![(0..5, 30, 6, -2), (0..5, 12, 0, 7)], vec![(5..6, 9, 90, 3)]];
+        let Some((words, slots)) = gpu_args(&insts, &draws, Detail::RETAIL) else { return };
         // Run 0..5 keeps the instances at z 10, 20 and 30 (copied from 0); run 5..6 keeps its one (copied from 5).
         let want = [
             (slots[0][0], [30, 3, 6, -2i32 as u32, 0]),
@@ -810,6 +825,29 @@ mod tests {
         ];
         for (slot, args) in want {
             assert_eq!(words[slot as usize * 5..][..5], args, "slot {slot}");
+        }
+    }
+
+    /// zone.wgsl lod_shows against Detail::shows: a placement's high, medium and low instances and an always-drawn
+    /// one at several distances, a run per kind; the GPU keeps as many of each as the CPU's test at every setting.
+    #[test]
+    fn gpu_cull_follows_detail() {
+        let kinds = [[-1.0, 100.0, 0.0, 0.0], [100.0, 400.0, 0.0, 0.0], [400.0, f32::MAX, 0.0, 0.0], [0.0; 4]];
+        // d2 on, just inside and just outside each end at 1x, 2x and 4x.
+        let zs = [0.5, 9.5, 10.0, 10.5, 19.5, 20.0, 20.5, 39.5, 40.0, 40.5, 79.5, 80.0, 80.5, 95.0];
+        let n = zs.len() as u32;
+        let insts: Vec<Instance> =
+            kinds.iter().flat_map(|&band| zs.iter().map(move |&z| at(Vec3::new(0.0, 0.0, z), band))).collect();
+        let draws: Vec<_> = (0..kinds.len() as u32).map(|k| vec![(k * n..(k + 1) * n, 3, 0, 0)]).collect();
+        for setting in 0..4 {
+            let detail = Detail::of(setting);
+            let Some((words, slots)) = gpu_args(&insts, &draws, detail) else { return };
+            let gpu: Vec<u32> = slots.iter().map(|s| words[s[0] as usize * 5 + 1]).collect();
+            let cpu: Vec<u32> =
+                kinds.iter().map(|&band| zs.iter().filter(|&&z| detail.shows(band, z * z)).count() as u32).collect();
+            assert_eq!(gpu, cpu, "setting {setting}");
+            // Each distance draws exactly one of the three meshes.
+            assert_eq!(cpu[0] + cpu[1] + cpu[2], n, "setting {setting}");
         }
     }
 
@@ -883,7 +921,7 @@ mod tests {
     fn detail_scales_the_bands() {
         let (high, medium, low) = ([-1.0, 100.0, 0.0, 0.0], [100.0, 400.0, 0.0, 0.0], [400.0, f32::MAX, 0.0, 0.0]);
         let pick = |d: Detail, d2: f32| [d.shows(high, d2), d.shows(medium, d2), d.shows(low, d2)];
-        assert_eq!((Detail::of(0), Detail::of(3), Detail::of(9)), (Detail::RETAIL, Detail::MAX, Detail::MAX));
+        assert_eq!((Detail::of(0), Detail::of(3), Detail::of(4)), (Detail::RETAIL, Detail::MAX, Detail::RETAIL));
         let far = Detail::of(1);
         assert_eq!(pick(far, 400.0), [true, false, false]);
         assert_eq!(pick(far, 401.0), [false, true, false]);
