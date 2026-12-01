@@ -31,8 +31,10 @@
   The shot at 0:13 cannot tell the clamp from a normalised normal (the light is straight below); one at 18:09, 0017
   off, suny, does: the sun lies 2.3 degrees under the horizon, so a normalised normal would take 4% of it. Darkest sea
   (10th percentile, R G B) retail 38 29 31; ours with the clamp 38 30 30, the one-light mode (about what 4% gives) 27 19
-  18, unclamped 39 37 52. So the sheet takes each light whole from under it. By day only the moon is, and it is dim:
-  the sheet is dark by day in both modes by the same rule (no daytime shot compared). Scaled scenery placements under 0017 off (zone.wgsl) are
+  18, unclamped 39 37 52. So the sheet takes each light whole from under it. By day only the moon is,
+  and it is dim: at 13:56, 0017 off, fine, retail 23 24 36; ours with the clamp 25 27 34, one light 23 25 30, unclamped
+  36 42 63. The sheet is dark by day in both modes.
+  Scaled scenery placements under 0017 off (zone.wgsl) are
   not capped either; not changed here.
 - Dynamic shadows with 0017 off: retail lights the scenery by the sun and the moon at any height (FUN_10181b50), and the
   map holds only one light's shadows (the moon's until 6:00, faded out near the change). So at 5:50 the sun still under
