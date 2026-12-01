@@ -602,7 +602,10 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         // The mirrored layer, bent by the ripples: the whole scene, or a mirrored character.
         let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
         // Faded in and out (reflect.rs scene_fade): over the screen-space reflection with Reflections, else over none.
-        let fade = select(0.0, u.scene.y, whole);
+        // Tapered toward the edge of its plane's match, so water sloping off the plane (a stream between two levels)
+        // or a sheet bobbing across it changes smoothly, not at a hard line.
+        let off = abs(i.world.y - u.mirror_heights.x);
+        let fade = select(0.0, u.scene.y * (1.0 - smoothstep(0.5 * PLANE_MATCH, PLANE_MATCH, off)), whole);
         if (u.water.y > 0.5 && u.info.w > 0.5 && fade < 1.0) {
             let b = march(i.world, r, RAY, size, jitter(i.pos.xy));
             if (b > 0.0) {

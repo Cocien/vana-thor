@@ -1038,13 +1038,18 @@ impl Reflections {
     }
 
     /// The water level to mirror the scenery in this frame (Water's High; `scene_plane`) and its fade (`scene_fade`),
-    /// at the clock `seconds`; none without High. A frame drawn again at the same clock keeps the fade, and a long gap
-    /// (a pause, a zone change) counts as one fade.
+    /// at the clock `seconds`; none without High. A frame drawn again at the same clock keeps the fade.
     pub fn scene_plane(&mut self, eye: Vec3, seconds: f32) -> (Option<f32>, f32) {
         self.scene_last = if self.high { scene_plane(&self.levels, eye, self.scene_last) } else { None };
-        let dt = self.scene_clock.map_or(SCENE_FADE, |c| (seconds - c).clamp(0.0, SCENE_FADE));
+        // The first frame, or one after a gap of a second or more (a zone change, a pause), is a cut: no fade.
+        let gap = self.scene_clock.is_none_or(|c| (seconds - c).abs() >= 1.0);
+        let dt = self.scene_clock.map_or(0.0, |c| (seconds - c).clamp(0.0, SCENE_FADE));
         self.scene_clock = Some(seconds);
-        self.scene_drawn = scene_fade(self.scene_drawn, self.scene_last, dt);
+        self.scene_drawn = if gap {
+            (self.scene_last, self.scene_last.map_or(0.0, |_| 1.0))
+        } else {
+            scene_fade(self.scene_drawn, self.scene_last, dt)
+        };
         self.scene_drawn
     }
 

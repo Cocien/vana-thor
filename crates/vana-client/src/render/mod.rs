@@ -6152,7 +6152,7 @@ impl ZoneRenderer {
     }
 
     /// The whole scene mirrored (Water's High) into a mirror layer's pass, its globals bound: the sky, then the
-    /// zone's scenery and a shown sub-area's, mode by mode, each face's winding turned round by the mirror. No grass,
+    /// zone's scenery and a shown sub-area's, mode by mode, both sides of each face (`draw_scenery_pipes` flip). No grass,
     /// furniture, ships or ambient occlusion (the reflection is half size and bent by the ripples).
     fn draw_mirror_scene(&self, pass: &mut wgpu::RenderPass, c: &MirrorCull) {
         if self.lighting.is_some() && self.clear_color {
@@ -6383,8 +6383,8 @@ impl ZoneRenderer {
         self.draw_scenery_pipes(pass, d, mode, bound, pipe, culled, false, false)
     }
 
-    /// `furn`: the furniture pipelines for a blended mode (depth writes on, no bias). `flip`: drawn through a mirror,
-    /// which turns every face's winding round, so each run culls the other side.
+    /// `furn`: the furniture pipelines for a blended mode (depth writes on, no bias). `flip`: drawn through a mirror
+    /// (which turns every face's winding round): both sides of every face.
     #[allow(clippy::too_many_arguments)]
     fn draw_scenery_pipes(
         &self,
@@ -6422,8 +6422,10 @@ impl ZoneRenderer {
             if !live(k) {
                 continue;
             }
-            // The cull modes: none, back, front (the pipelines' `culls`).
-            let c = if flip { [0, 2, 1][c] } else { c };
+            // The cull modes: none, back, front (the pipelines' `culls`). Through the mirror both sides draw: the
+            // scenery is open shells, and seen from under the water a bank's back faces stand for the earth inside it
+            // (culled, the sky showed through the reflection's shores).
+            let c = if flip { 0 } else { c };
             let want = if bump.is_some() {
                 8 + c
             } else if furn {
