@@ -333,12 +333,14 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     // distance: an extra slope of the bias, as before, grows with the distance, and a sheet a few hundredths under
     // another (Port Bastok's col1 under 1sea) lost its reflection near the eye and kept it past a hard line.
     let bias = 15.0 * max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z))) + 2e-6;
+    let size = vec2<f32>(textureDimensions(depth));
+    let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
     let v = normalize(i.world - u.eye.xyz);
     let w_own = linear(i.pos.z);
     let dz_dw = u.fog.z * u.fog.w / ((u.fog.w - u.fog.z) * w_own * w_own);
-    let stack = SHEET_STACK * max(dot(v, u.forward.xyz), 1e-3) / max(v.y, 0.02) * dz_dw;
-    let size = vec2<f32>(textureDimensions(depth));
-    let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
+    // Only over what an effect drew (the depth moved since the frame copy): the shore's own edge keeps the plain test.
+    let drawn = d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x;
+    let stack = select(0.0, SHEET_STACK * max(dot(v, u.forward.xyz), 1e-3) / max(v.y, 0.02) * dz_dw, drawn);
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
