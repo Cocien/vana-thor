@@ -341,6 +341,8 @@ const DEEP_SHADE: f32 = 0.45;
 // Over a deep bed (a quay, a cliff) it thins to FOAM_DEEP of itself; the shallows, out to SHALLOW deep, take it all.
 const FOAM: f32 = 0.6;
 const FOAM_EDGE: f32 = 0.9;
+// Its two layers of noise: lumps a world unit.
+const FOAM_LUMPS: vec2<f32> = vec2<f32>(1.7, 4.3);
 const FOAM_LIGHT: f32 = 0.75;
 const FOAM_DEEP: f32 = 0.35;
 const SHALLOW: f32 = 2.5;
@@ -439,6 +441,14 @@ fn glint(n: vec3<f32>, v: vec3<f32>, dist: f32) -> vec3<f32> {
     let shine = mix(220.0, 60.0, clamp(dist / 150.0, 0.0, 1.0));
     let s = min(HIGHLIGHT * u.sun.w * pow(max(dot(n, h), 0.0), shine), GLINT_MAX);
     return to_target(min(u.sun_color.rgb, vec3<f32>(1.0))) * s;
+}
+
+// How much of the foam's lumps (`k` a world unit) may show at a pixel `foot` wide on the water, where the camera's motion
+// slides the water past it at `sweep` units a second: none before they shrink to a few pixels (they would sparkle far
+// off) or sweep past it more than about once a second (photosensitivity, as the ripples' `calm`).
+fn lump_shows(k: f32, foot: f32, sweep: f32) -> f32 {
+    let far = 1.0 - smoothstep(0.08, 0.2, foot * k);
+    return far * (1.0 - smoothstep(RIPPLE_HZ.x, RIPPLE_HZ.y, sweep * k));
 }
 
 // The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `d` the scene's depth
@@ -609,10 +619,10 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
                 band = max(band, exp(-x * x) * smoothstep(0.0, 0.35, front) * 0.8);
             }
             band = band * band;
-            // The finer layer evens out before it shrinks to a few pixels (it would sparkle far off).
-            let fine = 1.0 - smoothstep(0.08, 0.2, foot * 4.3);
-            let lumps = wnoise(p * 1.7 + vec2<f32>(t * 0.21, t * 0.13)) * 0.6
-                + mix(0.5, wnoise(p * 4.3 - vec2<f32>(t * 0.17, t * 0.29)), fine) * 0.4;
+            let coarse = wnoise(p * FOAM_LUMPS.x + vec2<f32>(t * 0.21, t * 0.13));
+            let fine = wnoise(p * FOAM_LUMPS.y - vec2<f32>(t * 0.17, t * 0.29));
+            let lumps = mix(0.5, coarse, lump_shows(FOAM_LUMPS.x, foot, sweep)) * 0.6
+                + mix(0.5, fine, lump_shows(FOAM_LUMPS.y, foot, sweep)) * 0.4;
             let shallow = mix(FOAM_DEEP, 1.0, 1.0 - smoothstep(0.3, SHALLOW, sd.y));
             let f = FOAM * smoothstep(0.45, 0.75, lumps * 0.7 + band * 0.5) * band * shallow * alpha * fog * near;
             let lit = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
