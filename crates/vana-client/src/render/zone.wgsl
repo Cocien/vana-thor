@@ -23,7 +23,8 @@ struct Uniforms {
     area_info: vec4<f32>,
     // The voyage matrix (identity off a ship's voyage).
     voyage: mat4x4<f32>,
-    // Config 0017 off: the sun and the moon (direction the light travels, colour) as two lights (FUN_10181b50).
+    // Config 0017 off: the sun and the moon (direction the light travels, colour) as two lights (FUN_10181b50);
+    // a colour's w is what of it is left (1, or the ground's share: worldshadow::two_lights).
     two: array<vec4<f32>, 4>,
     // x: 1 with bump mapping on (one eased light, vertex range fog), 0 off (two lights, table fog); y: 1 with
     // Settings' Light Shading Smooth (point lights per pixel, ours), 0 Retail (per vertex); z: 1 with Material Maps, w
@@ -1236,10 +1237,10 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
         if (slot != 0u && areas[slot].sun.w > 0.5) {
             two = areas[slot].two;
         }
-        var lit_sun = boost(two[1].rgb) * max(dot(n, -two[0].xyz), 0.0);
-        var lit_moon = boost(two[3].rgb) * max(dot(n, -two[2].xyz), 0.0);
-        var spec_sun = boost(two[1].rgb) * specular(s, v, -two[0].xyz, f0);
-        var spec_moon = boost(two[3].rgb) * specular(s, v, -two[2].xyz, f0);
+        var lit_sun = boost(two[1].rgb) * two[1].w * max(dot(n, -two[0].xyz), 0.0);
+        var lit_moon = boost(two[3].rgb) * two[3].w * max(dot(n, -two[2].xyz), 0.0);
+        var spec_sun = boost(two[1].rgb) * two[1].w * specular(s, v, -two[0].xyz, f0);
+        var spec_moon = boost(two[3].rgb) * two[3].w * specular(s, v, -two[2].xyz, f0);
         // The map is cast by one of the two (the zone's light, sun by day, moon by night): only that one's term
         // is shaded, the one whose direction lies nearer the map's (its Material Maps highlight too).
         if (shadowed) {

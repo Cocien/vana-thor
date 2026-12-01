@@ -4793,10 +4793,9 @@ impl ZoneRenderer {
         self.draws.len()
     }
 
-    /// Bump mapping off's two lights in environment `l`: as they are, or with Dynamic shadows on with the ground in the
-    /// way of the one under the horizon (worldshadow::grounded).
-    fn two_lights(&self, l: &crate::dat::weather::Lighting) -> [Vec3; 4] {
-        if self.world_shadow.is_some() { worldshadow::grounded(l.two, l.fixed) } else { l.two }
+    /// Bump mapping off's two lights in environment `l` for the shader (worldshadow::two_lights).
+    fn two_lights(&self, l: &crate::dat::weather::Lighting) -> [[f32; 4]; 4] {
+        worldshadow::two_lights(l.two, self.world_shadow.is_some() && !l.fixed)
     }
 
     /// The scene's uniforms seen from `camera` (this frame's lighting, fog and areas) and its clear colour.
@@ -4837,7 +4836,7 @@ impl ZoneRenderer {
         if let Some(l) = &self.lighting {
             u.sun = v4(l.dir, 1.0);
             u.sun_color = v4(l.diffuse, 1.0);
-            u.two = self.two_lights(l).map(|v| v4(v, 1.0));
+            u.two = self.two_lights(l);
             u.ambient = v4(l.ambient, 1.0);
             u.actor_sun = v4(l.actor_dir, 1.0);
             u.actor_color = v4(l.actor_diffuse, 1.0);
@@ -4907,7 +4906,7 @@ impl ZoneRenderer {
                     actor_sun: v4(l.actor_dir, 1.0),
                     actor_color: v4(l.actor_diffuse, 1.0),
                     actor_ambient: v4(l.actor_ambient, 1.0),
-                    two: self.two_lights(l).map(|v| v4(v, 1.0)),
+                    two: self.two_lights(l),
                 };
                 if let Some(a) = self.mod_ambient {
                     (areas[slot + 1].ambient, areas[slot + 1].actor_ambient) =
