@@ -273,6 +273,8 @@ fn to_uv(c: vec4<f32>) -> vec2<f32> {
 // render/shore.rs REACH and DEPTH: what the shore field holds at most.
 const SHORE_REACH: f32 = 12.0;
 const SHORE_DEPTH: f32 = 4.0;
+// How far the drawn sea may lie off the collision's water height (East Sarutabaruta's lies 2.7 under it).
+const SEA_TOL: f32 = 3.0;
 // How far from the shore the zone's sea takes no shore fade from what is drawn under it (world units).
 const SHORE_CLEAR: vec2<f32> = vec2<f32>(2.0, 6.0);
 
@@ -451,7 +453,7 @@ fn glint(n: vec3<f32>, v: vec3<f32>, dist: f32) -> vec3<f32> {
 // slides the water past it at `sweep` units a second: none before they shrink to a few pixels (they would sparkle far
 // off) or sweep past it more than about once a second (photosensitivity, as the ripples' `calm`).
 fn lump_shows(k: f32, foot: f32, sweep: f32) -> f32 {
-    let far = 1.0 - smoothstep(0.08, 0.2, foot * k);
+    let far = 1.0 - smoothstep(0.2, 0.45, foot * k);
     return far * (1.0 - smoothstep(RIPPLE_HZ.x, RIPPLE_HZ.y, sweep * k));
 }
 
@@ -481,7 +483,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     let surface = u.water.x > 0.5;
     let sd = shore_at(i.world);
     // The zone's open sea, drawn as effect sheets (scenery water ends at REACH, where a horizon would show the edge).
-    let sea = u.horizon.y > 0.5 && i.on_level < 1.5 && abs(i.world.y - u.horizon.x) <= LEVEL_TOL;
+    let sea = u.horizon.y > 0.5 && i.on_level < 1.5 && abs(i.world.y - u.horizon.x) <= SEA_TOL;
     var shore = 1.0;
     // How deep the water is under this point (straight down), and the ray's length through it; unknown (-1) for
     // water that draws its own depth.
