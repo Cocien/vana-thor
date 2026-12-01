@@ -36,6 +36,8 @@ use glam::{Mat4, Vec3, Vec4};
 const TILE: f32 = 32.0;
 /// Water farther than this from the eye takes no reflection (the fog covers it).
 const REACH: f32 = 300.0;
+/// Open water at least this far from every shore (world units) is a sea: Water carries it out to the horizon.
+const OPEN_SEA: f32 = 48.0;
 /// A face is flat when its normal is within about 18 degrees of straight up or down.
 const FLAT: f32 = 0.95;
 
@@ -559,6 +561,10 @@ pub struct Params {
     pub ambient: [f32; 4],
     /// The camera's motion lately (`Reflections::motion`; set by `draw`): x units a second, y radians a second.
     pub motion: [f32; 4],
+    /// Where the water meets the land (render/shore.rs ShoreField::transform): world x/z to the field texture.
+    pub shore: [f32; 4],
+    /// The sea out to the horizon: x its height, y 1 when the zone has one (`Reflections::sea`).
+    pub horizon: [f32; 4],
 }
 
 impl Params {
@@ -643,6 +649,9 @@ pub struct Reflections {
     surfaces: [(std::sync::Arc<WaterSurface>, wgpu::Buffer); 2],
     /// The zone's water levels; with none, no effect mesh is water.
     pub levels: std::sync::Arc<Vec<Level>>,
+    /// Where the water meets the land (render/shore.rs), and its texture (distance, bed depth).
+    shore: std::sync::Arc<super::shore::ShoreField>,
+    shore_view: wgpu::TextureView,
     /// Floors are drawn too (the option's "Water and Floors").
     pub floors: bool,
     /// The reflections are on (Settings' Reflections); without them only Water's surface draws.
@@ -713,6 +722,7 @@ impl Reflections {
         water: std::sync::Arc<WaterSurface>,
         floors: std::sync::Arc<WaterSurface>,
         levels: std::sync::Arc<Vec<Level>>,
+        shore: std::sync::Arc<super::shore::ShoreField>,
     ) -> Self {
         let device = &gpu.device;
         let tex = |binding, sample_type| wgpu::BindGroupLayoutEntry {
@@ -754,6 +764,7 @@ impl Reflections {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            tex(6, wgpu::TextureSampleType::Float { filterable: true }),
         ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("reflections"),
@@ -853,6 +864,26 @@ impl Reflections {
             floors.tiles.len()
         );
         let planes = PlaneGrid::build(&water, &floors, &levels);
+        // The shore field (1 x 1, far and deep, without one).
+        let (size, texels) =
+            if shore.is_empty() { ([1, 1], vec![[255u8, 255]]) } else { (shore.size, shore.texels.clone()) };
+        let shore_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("reflections shore"),
+            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rg8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        gpu.queue.write_texture(
+            shore_tex.as_image_copy(),
+            bytemuck::cast_slice(&texels),
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 2), rows_per_image: None },
+            shore_tex.size(),
+        );
+        let shore_view = shore_tex.create_view(&Default::default());
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("reflections layer"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -869,6 +900,8 @@ impl Reflections {
             uniform,
             surfaces: [(water, wb), (floors, fb)],
             levels,
+            shore,
+            shore_view,
             floors: false,
             reflect: true,
             surface: false,
@@ -883,6 +916,12 @@ impl Reflections {
             last_view: None,
             motion: [0.0; 2],
         }
+    }
+
+    /// The zone's open sea, for the horizon (Water): the height of the water lying farthest from any shore, when that
+    /// is at least OPEN_SEA out (a river or a pond is never that far from its banks).
+    pub fn sea(&self) -> Option<f32> {
+        self.shore.open.filter(|o| o.1 >= OPEN_SEA).map(|o| o.0)
     }
 
     /// The mirrored characters' layers for a scene of `size` (half its size, in the pipelines' `format`): each
@@ -938,6 +977,7 @@ impl Reflections {
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(scene) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(layer) },
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear) },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.shore_view) },
         ];
         if let Some(o) = outs {
             entries.push(wgpu::BindGroupEntry { binding: 5, resource: o.as_entire_binding() });
@@ -1027,6 +1067,11 @@ impl Reflections {
             self.last_view = Some((eye, forward, clock));
         }
         params.motion = [self.motion[0], self.motion[1], 0.0, 0.0];
+        params.shore = self.shore.transform();
+        params.horizon = match self.sea() {
+            Some(y) => [y, 1.0, 0.0, 0.0],
+            None => [0.0; 4],
+        };
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
         if ranges.iter().all(Vec::is_empty) {
             return;
@@ -1198,6 +1243,8 @@ mod tests {
             sun_color: [0.0; 4],
             ambient: [0.0; 4],
             motion: [0.0; 4],
+            shore: [0.0; 4],
+            horizon: [0.0; 4],
         }
     }
 
@@ -1370,7 +1417,14 @@ mod tests {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let pond = [Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 0.0, -500.0), Vec3::new(0.0, 0.0, 500.0)];
         let water = WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]);
-        let mut r = Reflections::new(&gpu, format, std::sync::Arc::new(water), Default::default(), Default::default());
+        let mut r = Reflections::new(
+            &gpu,
+            format,
+            std::sync::Arc::new(water),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
         let n = 32u32;
         let cam = crate::render::Camera {
             jitter: glam::Vec2::ZERO,
@@ -1482,9 +1536,10 @@ mod tests {
     fn gpu_water_surface_without_reflections() {
         let Ok(gpu) = Gpu::headless() else { return };
         let pond = [Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 0.0, -500.0), Vec3::new(0.0, 0.0, 500.0)];
-        let water = WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]);
+        let water = std::sync::Arc::new(WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]));
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut r = Reflections::new(&gpu, format, std::sync::Arc::new(water), Default::default(), Default::default());
+        let mut r =
+            Reflections::new(&gpu, format, water.clone(), Default::default(), Default::default(), Default::default());
         r.reflect = false;
         let n = 32u32;
         let cam = crate::render::Camera {
@@ -1521,12 +1576,24 @@ mod tests {
         night.sun[3] = 0.0;
         let dark = pond_frame(&gpu, &mut r, night, 1.0, n);
         assert!(dark.iter().zip(off_path).all(|(a, b)| a.abs_diff(b) < 4), "no glint: {dark:?} {off_path:?}");
+        // The same pond with the collision's shore all along it (render/shore.rs: no distance, a shallow bed).
+        let field = crate::render::shore::ShoreField {
+            origin: [-600.0, -600.0],
+            cell: 1200.0,
+            size: [1, 1],
+            texels: vec![[0, 40]],
+            open: None,
+        };
+        let mut r2 =
+            Reflections::new(&gpu, format, water, Default::default(), Default::default(), std::sync::Arc::new(field));
+        r2.reflect = false;
         let mut foam = night;
         foam.info[2] = 0.0;
-        let shore = pond_frame(&gpu, &mut r, foam, shallow, n);
+        foam.shore = r2.shore.transform();
+        let shore = pond_frame(&gpu, &mut r2, foam, shallow, n);
         let mut none = foam;
         none.water = [0.0; 4];
-        assert_eq!(pond_frame(&gpu, &mut r, none, shallow, n), [0, 0, 0], "Water and Reflections off");
+        assert_eq!(pond_frame(&gpu, &mut r2, none, shallow, n), [0, 0, 0], "Water and Reflections off");
         // Foam, lit by the ambient light and the sun's colour.
         assert!(shore[0] > 40 && shore[0] >= shore[2], "foam at the shore: {shore:?}");
     }
@@ -1716,7 +1783,7 @@ mod tests {
         let floor =
             vec![face([Vec3::new(-50.0, 0.0, -50.0), Vec3::new(50.0, 0.0, -50.0), Vec3::new(0.0, 0.0, 50.0)], 0.5)];
         let floors = std::sync::Arc::new(WaterSurface::from_faces(floor));
-        let mut r = Reflections::new(&gpu, format, Default::default(), floors, Default::default());
+        let mut r = Reflections::new(&gpu, format, Default::default(), floors, Default::default(), Default::default());
         r.floors = true;
         let vp = cam.view_proj(1.0);
         // The wall: everything 5 units in front of the eye.
@@ -1827,7 +1894,7 @@ mod tests {
         let floor =
             vec![face([Vec3::new(-50.0, 0.0, -50.0), Vec3::new(50.0, 0.0, -50.0), Vec3::new(0.0, 0.0, 50.0)], 0.5)];
         let floors = std::sync::Arc::new(WaterSurface::from_faces(floor));
-        let mut r = Reflections::new(&gpu, format, Default::default(), floors, Default::default());
+        let mut r = Reflections::new(&gpu, format, Default::default(), floors, Default::default(), Default::default());
         r.floors = true;
         let params = params(&cam, [0.0, 0.0, 1.0, 1.0]);
         let mut got = Vec::new();
@@ -1899,11 +1966,24 @@ mod tests {
         // A GPU short of what the effects need has no effect water either.
         let Ok(eg) = crate::render::effects::EffectsGpu::new(&gpu, format) else { return };
         let depth = crate::render::depth_view(&gpu.device, 8, 8);
-        let mut none = Reflections::new(&gpu, format, Default::default(), Default::default(), Default::default());
+        let mut none = Reflections::new(
+            &gpu,
+            format,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
         assert!(none.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).is_none());
         let sea = Level { y: 20.0, exact: true, lo: [0.0; 2], hi: [1.0; 2], faces: 1 };
-        let mut r =
-            Reflections::new(&gpu, format, Default::default(), Default::default(), std::sync::Arc::new(vec![sea]));
+        let mut r = Reflections::new(
+            &gpu,
+            format,
+            Default::default(),
+            Default::default(),
+            std::sync::Arc::new(vec![sea]),
+            Default::default(),
+        );
         let w = r.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).expect("pipelines");
         assert!(w.near_level(25.0) && !w.near_level(40.0));
     }

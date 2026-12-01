@@ -32,6 +32,7 @@ pub mod scenefx;
 pub mod screenfx;
 pub mod screens;
 pub mod shadow;
+pub mod shore;
 pub mod smaa;
 pub mod ssao;
 pub mod sway;
@@ -718,6 +719,7 @@ pub struct ZoneRenderer {
     water: std::sync::Arc<reflect::WaterSurface>,
     floors: std::sync::Arc<reflect::WaterSurface>,
     levels: std::sync::Arc<Vec<reflect::Level>>,
+    shore: std::sync::Arc<shore::ShoreField>,
     reflections: Option<reflect::Reflections>,
     /// The rain on the water this frame for Water's rain rings (render/rain.rs Wetness `fall`, `clock`).
     pub water_rain: [f32; 2],
@@ -2642,6 +2644,8 @@ pub struct ZoneGeometry {
     floors: std::sync::Arc<reflect::WaterSurface>,
     /// The collision's water levels (render/reflect.rs); empty for a sub-area.
     levels: std::sync::Arc<Vec<reflect::Level>>,
+    /// Where the collision's water meets the land (render/shore.rs); empty for a sub-area.
+    shore: std::sync::Arc<shore::ShoreField>,
 }
 
 impl Uniforms {
@@ -2822,9 +2826,9 @@ impl ZoneGeometry {
         };
         let mut floor_faces: Vec<reflect::Face> = Vec::new();
         // The collision's water levels and the scenery water on them (render/reflect.rs); none for a sub-area.
-        let (levels, wet) = match (&scene.collision, animate) {
-            (Some(c), true) => (reflect::water_levels(c), reflect::WetGrid::build(c)),
-            _ => (Vec::new(), Default::default()),
+        let (levels, wet, shore) = match (&scene.collision, animate) {
+            (Some(c), true) => (reflect::water_levels(c), reflect::WetGrid::build(c), shore::ShoreField::build(c)),
+            _ => (Vec::new(), Default::default(), Default::default()),
         };
         let mut water_faces: Vec<reflect::Face> = Vec::new();
         let mut tex_mean: HashMap<String, [u8; 4]> = HashMap::new();
@@ -3092,6 +3096,7 @@ impl ZoneGeometry {
             water: std::sync::Arc::new(reflect::WaterSurface::from_faces(water_faces)),
             floors: std::sync::Arc::new(reflect::WaterSurface::from_faces(floor_faces)),
             levels: std::sync::Arc::new(levels),
+            shore: std::sync::Arc::new(shore),
         }
     }
 
@@ -3418,6 +3423,7 @@ impl ZoneRenderer {
             water: geo.water.clone(),
             floors: geo.floors.clone(),
             levels: geo.levels.clone(),
+            shore: geo.shore.clone(),
             reflections: None,
             water_rain: [0.0; 2],
             lamp_shadow: None,
@@ -5851,6 +5857,7 @@ impl ZoneRenderer {
                 self.water.clone(),
                 self.floors.clone(),
                 self.levels.clone(),
+                self.shore.clone(),
             )
         });
         r.floors = floors;
@@ -5896,6 +5903,8 @@ impl ZoneRenderer {
             sun_color,
             ambient,
             motion: [0.0; 4],
+            shore: [0.0; 4],
+            horizon: [0.0; 4],
         };
         r.draw(gpu, encoder, color, color_tex, depth, params, self.encode_gamma, mirrored);
         self.reflections = Some(r);
