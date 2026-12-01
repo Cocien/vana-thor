@@ -61,6 +61,22 @@ pub struct ShoreField {
 impl ShoreField {
     /// The field of a zone's collision; empty without water faces.
     pub fn build(c: &Collision) -> Self {
+        let started = std::time::Instant::now();
+        let field = Self::build_inner(c);
+        if !field.is_empty() {
+            log::info!(
+                "shore field: {}x{} cells of {:.2}, open water {:?}, {:.1} ms",
+                field.size[0],
+                field.size[1],
+                field.cell,
+                field.open,
+                started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        field
+    }
+
+    fn build_inner(c: &Collision) -> Self {
         // The water faces with their height, banks wholly above their own water left out (reflect.rs water_levels).
         let mut water: Vec<(usize, f32)> = Vec::new();
         for (i, t) in c.tris.iter().enumerate() {
