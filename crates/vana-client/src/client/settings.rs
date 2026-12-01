@@ -23,6 +23,7 @@ pub struct Settings {
     pub upscale_sharpness: u32,
     pub neural: bool,
     pub draw_distance: u32,
+    pub model_detail: u32,
     pub send_interval: u32,
     pub playonline_automation: bool,
     pub move_rate: u32,
@@ -84,6 +85,7 @@ impl Settings {
             upscale_sharpness: c.upscale_sharpness,
             neural: c.neural,
             draw_distance: c.draw_distance,
+            model_detail: c.model_detail,
             send_interval: c.send_interval,
             playonline_automation: c.playonline_automation,
             move_rate: c.move_rate,
@@ -141,6 +143,7 @@ impl Settings {
         c.upscale_sharpness = self.upscale_sharpness;
         c.neural = self.neural;
         c.draw_distance = self.draw_distance;
+        c.model_detail = self.model_detail;
         c.send_interval = self.send_interval;
         c.playonline_automation = self.playonline_automation;
         c.move_rate = self.move_rate;
@@ -210,6 +213,8 @@ enum Val {
     /// Config `neural`: Unavailable (and left as it is) while upscale::neural_status says it cannot run.
     Neural,
     DrawDistance,
+    /// Config `model_detail`.
+    ModelDetail,
     SendRate,
     PlayOnlineAutomation,
     MoveRate,
@@ -905,6 +910,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             &[(100, "Retail"), (150, "1.5x"), (200, "2x"), (300, "3x"), (0, "Unlimited")],
             Now,
         ),
+        row(
+            "Model Detail",
+            "How far away scenery keeps its detailed models before the game swaps in simpler ones. Retail is the game's distances, Far doubles them, Very far is four times, Max always draws the detailed model (not retail).",
+            ModelDetail,
+            &[(0, "Retail"), (1, "Far"), (2, "Very far"), (3, "Max")],
+            Now,
+        ),
     ];
     // What the grass is (grasslib.rs), seven plants a page.
     const GRASS_1: &[SRow] = &plant_rows::<7>(0);
@@ -1425,6 +1437,7 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness,
             Val::Neural => self.s.neural as u32,
             Val::DrawDistance => self.s.draw_distance,
+            Val::ModelDetail => self.s.model_detail,
             Val::SendRate => self.s.send_interval,
             Val::PlayOnlineAutomation => self.s.playonline_automation as u32,
             Val::MoveRate => self.s.move_rate,
@@ -1520,6 +1533,7 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness = x,
             Val::Neural => self.neural_do(x),
             Val::DrawDistance => self.s.draw_distance = x,
+            Val::ModelDetail => self.s.model_detail = x,
             Val::SendRate => self.s.send_interval = x,
             Val::PlayOnlineAutomation => self.s.playonline_automation = x != 0,
             Val::MoveRate => self.s.move_rate = x,
@@ -3759,6 +3773,23 @@ mod tests {
         assert_eq!((back.lighting, old("lamp_lights"), old("smooth_lights")), (1, Some(true), Some(false)));
     }
 
+    /// Model Detail: Retail on a new config, its four stops, saved as config `model_detail`.
+    #[test]
+    fn model_detail_row() {
+        let c = Config::default();
+        assert_eq!(c.model_detail, 0);
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let row = ui.find("Model Detail").expect("the row");
+        assert_eq!(ui.stops(&row), (4, 0));
+        for x in 1..4 {
+            ui.item_set("Model Detail", x, true);
+            let mut back = c.clone();
+            ui.s.store(&mut back);
+            assert_eq!(back.model_detail, x as u32);
+        }
+        assert!(ui.dirty);
+    }
+
     /// The Grass Library's pages: a plant a row, its share stored by its key, the default's not.
     #[test]
     fn grass_library_rows() {
@@ -3833,6 +3864,7 @@ mod tests {
             "Shadows",
             "Bloom",
             "Draw Distance",
+            "Model Detail",
             "Grass",
             "Grass Range",
             "Blades",

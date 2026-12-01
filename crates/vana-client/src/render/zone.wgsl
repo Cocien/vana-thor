@@ -31,7 +31,8 @@ struct Uniforms {
     modes: vec4<f32>,
     // Windowed mode's light boost (render light_boost, FUN_1000be50): rgb factors, w = 1 on.
     boost: vec4<f32>,
-    // x: the textures' LOD bias while upscaling (render lod_bias), else 0.
+    // x: the textures' LOD bias while upscaling (render lod_bias), else 0. y, z: Model Detail (render/cull.rs
+    // Detail): the LOD distances' scale squared (1 retail), and 1 to draw every placement at its high mesh.
     lod: vec4<f32>,
 };
 
@@ -644,13 +645,30 @@ fn bump_points(lights: vec4<u32>, v: vec3<f32>, n: vec3<f32>, inv: mat3x3<f32>, 
     return sum;
 }
 
-@vertex
-fn vs_main(v: VertexIn) -> VertexOut {
-    return scenery(v);
+// FUN_1017c9c0's LOD pick as an instance's band (render/cull.rs Detail::shows): drawn at any distance when the band
+// is all zero, else while lo < d2 <= hi with both scaled by Model Detail. `high`: every placement at its high mesh,
+// whose band starts below zero.
+fn lod_shows(band: vec4<f32>, d2: f32, high: bool) -> bool {
+    if (band.x == 0.0 && band.y == 0.0) {
+        return true;
+    }
+    if (high) {
+        return band.x < 0.0;
+    }
+    // The low mesh's band has no end.
+    if (band.y >= 3.0e38) {
+        return d2 > band.x * u.lod.y;
+    }
+    return d2 > band.x * u.lod.y && d2 <= band.y * u.lod.y;
 }
 
-// The scenery's vertex (vs_main), shared with the world shadows' depth pass (vs_world_sun).
-fn scenery(v: VertexIn) -> VertexOut {
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    return scenery(v, u.lod.z != 0.0);
+}
+
+// The scenery's vertex (vs_main), shared with the world shadows' depth pass (vs_world_sun). `high`: lod_shows'.
+fn scenery(v: VertexIn, high: bool) -> VertexOut {
     var model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
     let part = u32(v.band.z);
     if (part != 0u) {
@@ -732,7 +750,7 @@ fn scenery(v: VertexIn) -> VertexOut {
     let origin = select(v.m3.xyz, (u.voyage * v.m3).xyz, voyaged);
     let d = u.eye.xyz - origin;
     let d2 = dot(d, d);
-    if (v.band.y > 0.0 && !(d2 > v.band.x && d2 <= v.band.y)) {
+    if (!lod_shows(v.band, d2, high)) {
         out.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     return out;
@@ -928,10 +946,11 @@ fn fs_char_cut(in: VertexOut) {
 }
 
 // World sun shadows (render/worldshadow.rs): the scenery's depth through the cascade's matrix at group 3, its LOD
-// band as the scene's (a collapsed instance stays collapsed); cut-outs keep their alpha test.
+// band as the scene's (a collapsed instance stays collapsed); cut-outs keep their alpha test. With Model Detail
+// above Retail every placement casts from its high mesh (Detail::casters), so a cached map holds no stale mesh.
 @vertex
 fn vs_world_sun(v: VertexIn) -> VertexOut {
-    var out = scenery(v);
+    var out = scenery(v, u.lod.z != 0.0 || u.lod.y != 1.0);
     if (any(out.clip != vec4<f32>(0.0))) {
         out.clip = sil_vp * vec4<f32>(out.world, 1.0);
     }
@@ -1515,7 +1534,7 @@ fn cull_visible(i: u32) -> bool {
     if (d2 > limit) {
         return false;
     }
-    if (band.y > 0.0 && !(d2 > band.x && d2 <= band.y)) {
+    if (!lod_shows(band, d2, u.lod.z != 0.0)) {
         return false;
     }
     let part = u32(band.z);

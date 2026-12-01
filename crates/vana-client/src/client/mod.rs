@@ -22227,6 +22227,8 @@ fn draw_scene(
     r.bump_mode = cx.cfg.tool("0017") != 0 && w.zone != Some(182);
     // Enhanced Graphics' Lighting: Enhanced lights the scenery's lamps per pixel, Retail per vertex.
     r.smooth_lights = eg.lighting != 0;
+    // Model Detail (ours): how far the scenery keeps its detailed meshes.
+    r.detail = crate::render::cull::Detail::of(eg.model_detail);
     // Material Maps (ours): the pack (App::frame_updates) gives maps to textures loaded while it is open.
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;

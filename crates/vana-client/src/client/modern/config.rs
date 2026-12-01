@@ -267,6 +267,7 @@ const PAGES: [(&str, &str, &[Item]); 16] = [
             Ours("Grass Width"),
             Ours("Grass Range"),
             Ours("Draw Distance"),
+            Ours("Model Detail"),
         ],
     ),
     (

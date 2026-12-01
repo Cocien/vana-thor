@@ -423,6 +423,10 @@ pub struct Config {
     /// Clipping setting); 0 = no limit. Not a retail option: it starts at retail's (100), as every Enhanced Graphics
     /// row does.
     pub draw_distance: u32,
+    /// How far the scenery keeps its detailed meshes (render/cull.rs Detail): 0 Retail (each placement's own two
+    /// distances), 1 Far (twice them), 2 Very far (four times), 3 Max (the high mesh at any distance). Not a retail
+    /// option.
+    pub model_detail: u32,
     /// Milliseconds between the datagrams sent to a private server's zone server (50..400; 400 is the game's, which a
     /// PlayOnline sign-in always keeps). The server answers each one, so its updates come sooner. Not a retail option.
     pub send_interval: u32,
@@ -849,6 +853,7 @@ impl Default for Config {
             upscale_debug: 0,
             neural: false,
             draw_distance: 100,
+            model_detail: 0,
             send_interval: 400,
             playonline_automation: false,
             move_rate: crate::client::ground::MOVE_RATE_GAME,
