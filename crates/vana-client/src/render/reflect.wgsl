@@ -102,7 +102,8 @@ const TINT: f32 = 0.6;
 const COVER: f32 = 0.15;
 // An effect sheet's still colour (`water`'s `still`): its texture at this mip, 8 x 8 texels.
 const STILL_LOD: f32 = 3.0;
-// An effect sheet's mean alpha (`water`'s `mean_a`): its texture's last mip, one texel.
+// An effect sheet's mean alpha (`water`'s `mean_a`): its texture's last mip, one texel (FFXI_TEX_OLD's textures have
+// no mips: the texel at the middle).
 const MEAN_LOD: f32 = 16.0;
 // A mirrored character shows at least this strongly over the water (times its alpha), so it reads from above too.
 const CHARACTER: f32 = 0.3;
@@ -467,11 +468,12 @@ fn lump_shows(k: f32, foot: f32, sweep: f32) -> f32 {
 }
 
 // The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `still` its colour
-// without its texture's fine detail (scenery water: the same), `mean_a` its alpha over its whole texture, `d` the scene's depth there, `see_through` for water
-// that draws no depth (the scene's depth is the bed under it), `tol` the depth test's allowance. In layers, each over
-// the one before: the bed bent by the ripples (Water, scenery water whose bed the frame copy holds), the depth's own
-// colour (Water, see-through water), the reflection (Reflections), the far sea's horizon (Water, the zone's sea), the
-// foam (Water, along the collision's waterline), then the highlight and the rain's rings added (Water).
+// without its texture's fine detail (scenery water: the same), `mean_a` its alpha over its whole texture, `d` the
+// scene's depth there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the
+// depth test's allowance. In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose
+// bed the frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the far
+// sea's horizon (Water, the zone's sea), the foam (Water, along the collision's waterline), then the highlight and the
+// rain's rings added (Water).
 fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: vec2<f32>, clear: bool, tol: f32) -> vec4<f32> {
     var see_through = clear;
     // A face lying on another water face that wrote depth (`OWN_DEPTH`): the light that face adds is not added twice.
@@ -564,6 +566,8 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
     // A stacked sheet's share: what most textured meshes are blended at (effects.wgsl fs; not 0x44 over 126, nor the
     // additive classes, which cover nothing).
     let alpha = select(smoothstep(0.0, COVER, own.a), clamp(own.a * 4.0, 0.0, 1.0), stacked);
+    // How strongly Water's own additions (foam, highlight, rings) show: on a stream's sheet, from its mean alpha.
+    let added = select(alpha, smoothstep(0.0, COVER, mean_a), stream);
     let fog = clamp((u.fog.y - dist) / max(u.fog.y - u.fog.x, 1e-3), 0.0, 1.0);
     // The bed and the depth's colour: scenery water only. The frame copy was taken with it drawn (an effect sheet draws
     // after it), and its bed is the ground under it; an open sea sheet's often ends short of the sheet, which
@@ -655,17 +659,17 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
             let lumps = mix(0.5, coarse, lump_shows(FOAM_LUMPS.x, foot, sweep)) * 0.6
                 + mix(0.5, fine, lump_shows(FOAM_LUMPS.y, foot, sweep)) * 0.4;
             let shallow = mix(FOAM_DEEP, 1.0, 1.0 - smoothstep(0.3, SHALLOW, sd.y));
-            let f = FOAM * smoothstep(0.45, 0.75, lumps * 0.7 + band * 0.5) * band * shallow * select(alpha, mean_a, stream) * fog * near;
+            let f = FOAM * smoothstep(0.45, 0.75, lumps * 0.7 + band * 0.5) * band * shallow * added * fog * near;
             let lit = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
             rgb = rgb * (1.0 - f) + to_target(lit * FOAM_LIGHT) * f;
             a = a + f * (1.0 - a);
         }
         // The highlight and the rings' light, added.
-        let lit = select(alpha, mean_a, stream) * fog * shore;
+        let lit = added * fog * shore;
         rgb = rgb + glint(gn, v, dist) * lit;
         // The rings show on shallows too (the drops land there).
         let lamp = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
-        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * select(alpha, mean_a, stream) * fog * select(1.0, 0.0, twin));
+        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * added * fog * select(1.0, 0.0, twin));
     }
     // FFXI_REFLECT_DEBUG: the water found, scenery magenta and effect meshes cyan, at half strength.
     if (u.counts.y > 0.5) {
