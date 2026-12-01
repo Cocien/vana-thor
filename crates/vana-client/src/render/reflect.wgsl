@@ -49,7 +49,7 @@ struct Params {
 @group(1) @binding(0) var fx_tex: texture_2d<f32>;
 @group(1) @binding(1) var fx_samp: sampler;
 
-const OUT_WORDS: u32 = 44u;
+const OUT_WORDS: u32 = 48u;
 // An effect mesh that writes depth (op flag 0x1000): its water fades nothing at the shore (the depth is its own).
 override FX_OPAQUE: bool = false;
 

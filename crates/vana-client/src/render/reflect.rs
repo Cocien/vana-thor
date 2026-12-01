@@ -1686,6 +1686,13 @@ mod tests {
         assert!(m[0] < 8.0 * 0.1 && m[0] > 0.0, "{m:?}");
     }
 
+    /// The effect meshes' water reads the effects' per-element output with the effects' own stride.
+    #[test]
+    fn out_words_match_the_effects() {
+        let want = format!("const OUT_WORDS: u32 = {}u;", crate::fx::elem::OUT_WORDS);
+        assert!(WGSL.contains(&want), "reflect.wgsl must say {want}");
+    }
+
     #[test]
     fn floors_face_up_and_keep_their_strength() {
         let up = [[0.0, -1.0, 0.0]; 3];
