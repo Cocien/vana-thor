@@ -655,6 +655,8 @@ pub struct Reflections {
     /// Far and deep everywhere until the field is built.
     shore_view: wgpu::TextureView,
     shore_ready: bool,
+    /// The field was uploaded, or turned out empty or too large.
+    shore_settled: bool,
     /// Floors are drawn too (the option's "Water and Floors").
     pub floors: bool,
     /// The reflections are on (Settings' Reflections); without them only Water's surface draws.
@@ -912,6 +914,7 @@ impl Reflections {
             shore,
             shore_view,
             shore_ready: false,
+            shore_settled: false,
             floors: false,
             reflect: true,
             surface: false,
@@ -930,15 +933,17 @@ impl Reflections {
         }
     }
 
-    /// Starts the zone's shore field when Water is first drawn, and uploads it once built.
+    /// Starts the zone's shore field when Water is first drawn, and uploads it once built (nothing more to do then).
     fn load_shore(&mut self, gpu: &Gpu) {
-        if !self.surface || self.shore_ready {
+        if !self.surface || self.shore_settled {
             return;
         }
         self.shore.start();
         let Some(f) = self.shore.field() else { return };
-        let limit = gpu.device.limits().max_texture_dimension_2d;
-        if !f.is_empty() && f.size[0].max(f.size[1]) <= limit {
+        self.shore_settled = true;
+        if f.size[0].max(f.size[1]) > gpu.max_texture_2d {
+            log::warn!("shore field: {}x{} is over the GPU's texture size, left out", f.size[0], f.size[1]);
+        } else if !f.is_empty() {
             self.shore_view = shore_texture(gpu, f.size, &f.texels);
             self.shore_ready = true;
         }
@@ -1624,8 +1629,6 @@ mod tests {
         let on = a + (b - a) * ((0.0 - a.y) / (b.y - a.y));
         let v = (on - cam.eye).normalize();
         let mirrored = Vec3::new(v.x, -v.y, v.z);
-        let ground = a + (b - a) * ((0.03 - a.y) / (b.y - a.y));
-        let shallow = vp.project_point3(ground).z;
         let mut params = params(&cam, [0.0, 0.0, 0.0, 1.0]);
         params.water = [1.0, 0.0, 0.0, 0.0];
         params.sun = mirrored.extend(1.0).to_array();
@@ -1664,10 +1667,16 @@ mod tests {
         r2.reflect = false;
         let mut foam = night;
         foam.info[2] = 0.0;
-        let shore = pond_frame(&gpu, &mut r2, foam, shallow, n);
+        // Drawn fine enough for the foam (it fades out under a pixel wide); the same spot's depth.
+        let fine = 256;
+        let ndc = glam::Vec2::new(1.0 / fine as f32, -0.5 - 1.0 / fine as f32);
+        let (a, b) = (vp.inverse().project_point3(ndc.extend(0.0)), vp.inverse().project_point3(ndc.extend(1.0)));
+        let ground = a + (b - a) * ((0.03 - a.y) / (b.y - a.y));
+        let shallow = vp.project_point3(ground).z;
+        let shore = pond_frame(&gpu, &mut r2, foam, shallow, fine);
         let mut none = foam;
         none.water = [0.0; 4];
-        assert_eq!(pond_frame(&gpu, &mut r2, none, shallow, n), [0, 0, 0], "Water and Reflections off");
+        assert_eq!(pond_frame(&gpu, &mut r2, none, shallow, fine), [0, 0, 0], "Water and Reflections off");
         // Foam, lit by the ambient light and the sun's colour.
         assert!(shore[0] > 40 && shore[0] >= shore[2], "foam at the shore: {shore:?}");
     }

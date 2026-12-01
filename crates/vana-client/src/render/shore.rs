@@ -5,11 +5,11 @@
 //! water height are the bed under the water (the faces fishing and wading use), and every face that crosses a water
 //! height is a waterline (a beach rising out of the sea, a quay wall, a post in a river).
 //!
-//! At load the zone's water is laid on a grid over x/z (`ShoreField::build`): each cell is wet (a bed under the water,
-//! with its depth), dry (a bed or ground lying above the water there) or unknown, and the cells a waterline crosses
-//! are shore. A two-pass distance transform then gives every cell its distance to the nearest shore or dry cell. The
-//! shader reads both through one small texture (distance, depth): foam gathers along the waterline and washes in, the
-//! shallows' foam is thicker than a deep quay's, and the open sea far from any shore takes none.
+//! The zone's water is laid on a grid over x/z (`ShoreField::build`): each cell is wet (a bed under the water, with its
+//! depth), dry (a bed above its water) or unknown, and the cells a waterline crosses are shore. A two-pass distance
+//! transform then gives every cell its distance to the nearest shore or dry cell. The shader reads both through one small
+//! texture (distance, depth): foam gathers along the waterline and washes in, the shallows' foam is thicker than a deep
+//! quay's, and the open sea far from any shore takes none.
 //!
 //! Cost: linear in the collision's faces and the grid's cells (at most MAX_CELLS). Loading a zone only picks out the
 //! faces (`Shore::of`); the grid is built once, on its own thread, when Water is first drawn there (`Shore::start`), so a
@@ -25,9 +25,13 @@ pub const REACH: f32 = 12.0;
 pub const DEPTH: f32 = 4.0;
 /// The grid reaches this far past the water faces (world units), so a shore just outside them still counts.
 const MARGIN: f32 = 16.0;
-/// The finest cell (world units) and the most cells (the cell grows for a large zone).
+/// The finest cell (world units) and about the most cells (the cell grows for a large zone).
 const FINEST: f32 = 0.5;
 const MAX_CELLS: f32 = 4.0 * 1024.0 * 1024.0;
+/// A face this close to its water's height lies on it (reflect.rs water_levels' banks).
+const ON_WATER: f32 = 0.05;
+/// Farther from a shore than any zone is wide: no shore.
+const FAR: f32 = f32::MAX / 4.0;
 /// A texture side may not exceed this (wgpu's default limit).
 const MAX_SIDE: f32 = 8192.0;
 
@@ -41,8 +45,6 @@ enum Cell {
         h: f32,
     },
     Dry,
-    /// A waterline crosses it.
-    Shore,
 }
 
 /// The zone's distance-to-shore and bed depth grid (see the module notes).
@@ -78,13 +80,13 @@ impl Faces {
         };
         // Banks wholly above their own water are left out (reflect.rs water_levels).
         let water: Vec<([Vec3; 3], f32)> = (c.tris.iter().enumerate())
-            .filter_map(|(i, t)| height(i).filter(|&h| t.iter().any(|v| v.y >= h - 0.05)).map(|h| (*t, h)))
+            .filter_map(|(i, t)| height(i).filter(|&h| t.iter().any(|v| v.y >= h - ON_WATER)).map(|h| (*t, h)))
             .collect();
         // The distinct water heights in order, each with the box of its faces.
         let mut heights: Vec<(f32, Extent)> = water.iter().map(|&(t, h)| (h, Extent::of(&t))).collect();
         heights.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         heights.dedup_by(|b, a| {
-            let same = (a.0 - b.0).abs() < 0.05;
+            let same = (a.0 - b.0).abs() < ON_WATER;
             if same {
                 a.1 = a.1.union(&b.1);
             }
@@ -97,6 +99,11 @@ impl Faces {
         // in it. A face wholly under it or above it is neither (a pier's deck or a bridge over a river).
         let mut crossing = Vec::new();
         for (i, t) in c.tris.iter().enumerate() {
+            // Walls only the sweep knows (barriers the camera passes) and door boxes are nothing to see.
+            let door = c.object.get(i).and_then(|&o| c.objects.get(o as usize)).is_some_and(|o| o.door != 0);
+            if door || c.cam_pass.get(i) == Some(&true) {
+                continue;
+            }
             let (top, bottom) = (t[0].y.min(t[1].y).min(t[2].y), t[0].y.max(t[1].y).max(t[2].y));
             let from = heights.partition_point(|h| h.0 < top);
             if heights.get(from).is_none_or(|h| h.0 > bottom) || height(i).is_some() {
@@ -209,25 +216,23 @@ impl ShoreField {
         let Extent { lo, hi } = all.grown(MARGIN);
         let span = [hi[0] - lo[0], hi[1] - lo[1]];
         let cell = FINEST.max((span[0] * span[1] / MAX_CELLS).sqrt()).max(span[0].max(span[1]) / MAX_SIDE);
-        let size = [(span[0] / cell).ceil().max(1.0) as u32, (span[1] / cell).ceil().max(1.0) as u32];
-        let mut grid = Grid { origin: lo, cell, w: size[0] as usize, h: size[1] as usize, cells: Vec::new() };
-        grid.cells = vec![Cell::Unknown; grid.w * grid.h];
-
-        // The beds: wet where they lie under their water, dry where above it; the shallowest bed wins a cell.
+        let size = span.map(|v| (v / cell).ceil().clamp(1.0, MAX_SIDE) as u32);
+        let (w, h) = (size[0] as usize, size[1] as usize);
+        let mut grid = Grid { origin: lo, cell, w, h, cells: vec![Cell::Unknown; w * h], shore: vec![false; w * h] };
+        // The beds: wet where they lie under their water (or on it), dry where above it; the shallowest bed wins a cell.
         for &(t, h) in &faces.water {
             grid.each_inside(&t, |cell, y| {
                 let depth = y - h;
-                *cell = match (*cell, depth > 0.0) {
-                    (Cell::Shore, _) => Cell::Shore,
+                *cell = match (*cell, depth > -ON_WATER) {
                     (Cell::Wet { depth: d, .. }, true) if depth < d => Cell::Wet { depth, h },
                     (c @ Cell::Wet { .. }, _) => c,
                     (_, true) => Cell::Wet { depth, h },
                     (_, false) => Cell::Dry,
                 };
             });
-            grid.waterline(&t, h);
         }
-        for (t, h) in &faces.crossing {
+        // Then the waterlines, of the beds and of everything crossing their water.
+        for (t, h) in faces.water.iter().chain(&faces.crossing) {
             grid.waterline(t, *h);
         }
 
@@ -240,7 +245,7 @@ impl ShoreField {
                 let depth = match *c {
                     Cell::Wet { depth, .. } => depth,
                     Cell::Unknown => DEPTH,
-                    Cell::Dry | Cell::Shore => 0.0,
+                    Cell::Dry => 0.0,
                 };
                 let byte = |v: f32, max: f32| (v / max * 255.0).round().clamp(0.0, 255.0) as u8;
                 [byte(d, REACH), byte(depth, DEPTH)]
@@ -284,6 +289,8 @@ struct Grid {
     w: usize,
     h: usize,
     cells: Vec<Cell>,
+    /// The cells a waterline crosses.
+    shore: Vec<bool>,
 }
 
 impl Grid {
@@ -324,46 +331,87 @@ impl Grid {
         }
     }
 
-    /// Marks the cells along where a face crosses the height `h` as shore.
+    /// Marks the cells along where a face crosses the height `h` as shore, except where the water there is another
+    /// height's. A face lying on the height crosses it nowhere (its own edges are no shore).
     fn waterline(&mut self, t: &[Vec3; 3], h: f32) {
-        // The crossing points on the face's edges.
-        let mut pts: Vec<Vec3> = Vec::with_capacity(3);
-        for k in 0..3 {
-            let (p, q) = (t[k], t[(k + 1) % 3]);
-            if (p.y - h) * (q.y - h) <= 0.0 && p.y != q.y {
-                pts.push(p + (q - p) * ((h - p.y) / (q.y - p.y)));
-            } else if p.y == h {
-                pts.push(p);
-            }
-        }
-        if pts.len() < 2 {
+        if t.iter().all(|v| (v.y - h).abs() < ON_WATER) {
             return;
         }
-        let (p, q) = (pts[0], pts[pts.len() - 1]);
-        // Half-cell steps along the segment.
-        let n = ((p.distance(q) / (self.cell * 0.5)).ceil() as usize).clamp(1, 1 << 16);
-        for k in 0..=n {
-            let s = p + (q - p) * (k as f32 / n as f32);
+        // Where the height meets the face's edges: two points, with the same one twice where a corner lies on it.
+        let mut pts = [Vec3::ZERO; 6];
+        let mut n = 0;
+        for k in 0..3 {
+            let (p, q) = (t[k], t[(k + 1) % 3]);
+            if p.y == h {
+                pts[n] = p;
+                n += 1;
+            }
+            if (p.y - h) * (q.y - h) < 0.0 {
+                pts[n] = p + (q - p) * ((h - p.y) / (q.y - p.y));
+                n += 1;
+            }
+        }
+        // The two farthest apart.
+        let mut line = (0.0f32, Vec3::ZERO, Vec3::ZERO);
+        for a in 0..n {
+            for b in a + 1..n {
+                let d = pts[a].distance(pts[b]);
+                if d > line.0 {
+                    line = (d, pts[a], pts[b]);
+                }
+            }
+        }
+        let (length, p, q) = line;
+        if length == 0.0 {
+            return;
+        }
+        // Half-cell steps along it.
+        let steps = ((length / (self.cell * 0.5)).ceil() as usize).clamp(1, 1 << 16);
+        for k in 0..=steps {
+            let s = p + (q - p) * (k as f32 / steps as f32);
             let x = ((s.x - self.origin[0]) / self.cell).floor();
             let z = ((s.z - self.origin[1]) / self.cell).floor();
             if x >= 0.0 && z >= 0.0 && (x as usize) < self.w && (z as usize) < self.h {
-                self.cells[z as usize * self.w + x as usize] = Cell::Shore;
+                let i = z as usize * self.w + x as usize;
+                if !matches!(self.cells[i], Cell::Wet { h: at, .. } if (at - h).abs() >= ON_WATER) {
+                    self.shore[i] = true;
+                }
             }
         }
     }
 
-    /// The wet cell beside an unknown one that is farthest from a shore (`ShoreField::open`).
+    /// The wet cell at the water's outer edge that is farthest from a shore (`ShoreField::open`). The outer edge is
+    /// beside the unknown cells reached from the grid's own edge (MARGIN keeps that clear of wet cells), so a hole in
+    /// a lake's bed is none. Water with no shore at all is no sea.
     fn open(&self, dist: &[f32]) -> Option<(f32, f32)> {
+        let outside = |i: usize| self.cells[i] == Cell::Unknown && !self.shore[i];
+        let mut seen = vec![false; self.cells.len()];
+        let (last_x, last_z) = (self.w - 1, self.h - 1);
+        let mut next: Vec<usize> = (0..self.w)
+            .flat_map(|x| [x, last_z * self.w + x])
+            .chain((0..self.h).flat_map(|z| [z * self.w, z * self.w + last_x]))
+            .filter(|&i| outside(i))
+            .collect();
         let mut open: Option<(f32, f32)> = None;
-        for (k, (c, &d)) in self.cells.iter().zip(dist).enumerate() {
-            let Cell::Wet { h, .. } = *c else { continue };
-            if open.is_some_and(|o| d <= o.1) {
+        while let Some(i) = next.pop() {
+            if std::mem::replace(&mut seen[i], true) {
                 continue;
             }
-            // MARGIN keeps the grid's own edge clear of wet cells.
-            let beside = [k.wrapping_sub(1), k + 1, k.wrapping_sub(self.w), k + self.w];
-            if beside.iter().any(|&n| self.cells.get(n) == Some(&Cell::Unknown)) {
-                open = Some((h, d));
+            let (x, z) = (i % self.w, i / self.w);
+            let beside = [
+                (x > 0).then(|| i - 1),
+                (x < last_x).then(|| i + 1),
+                (z > 0).then(|| i - self.w),
+                (z < last_z).then(|| i + self.w),
+            ];
+            for j in beside.into_iter().flatten() {
+                match self.cells[j] {
+                    Cell::Wet { h, .. } if dist[j] < FAR && open.is_none_or(|o| dist[j] > o.1) => {
+                        open = Some((h, dist[j]));
+                    }
+                    Cell::Unknown if !seen[j] && outside(j) => next.push(j),
+                    _ => {}
+                }
             }
         }
         open
@@ -372,9 +420,8 @@ impl Grid {
     /// Each cell's distance (world units) to the nearest shore or dry cell: a two-pass chamfer transform (steps 1
     /// and sqrt 2), linear in the cells. With no such cell at all, every distance is far.
     fn distances(&self) -> Vec<f32> {
-        let far = f32::MAX / 4.0;
-        let mut d: Vec<f32> =
-            self.cells.iter().map(|c| if matches!(c, Cell::Dry | Cell::Shore) { 0.0 } else { far }).collect();
+        let at = |(c, &shore): (&Cell, &bool)| if shore || *c == Cell::Dry { 0.0 } else { FAR };
+        let mut d: Vec<f32> = self.cells.iter().zip(&self.shore).map(at).collect();
         let (w, h) = (self.w, self.h);
         let (a, b) = (self.cell, self.cell * std::f32::consts::SQRT_2);
         for z in 0..h {
@@ -546,5 +593,69 @@ mod tests {
         let empty = Shore::default();
         empty.build_now();
         assert!(empty.field().is_none());
+    }
+
+    /// A waterline through a corner that lies on the water height, or along an edge on it, is marked whole, whichever
+    /// corner comes first.
+    #[test]
+    fn corners_on_the_water_height() {
+        let p = |x: f32, y: f32, z: f32| Vec3::new(x, y, z);
+        let deep = [p(0.0, 5.0, 0.0), p(20.0, 5.0, 0.0), p(20.0, 5.0, 20.0), p(0.0, 5.0, 20.0)];
+        let bed = [([deep[0], deep[1], deep[2]], 9, 2.0), ([deep[0], deep[2], deep[3]], 9, 2.0)];
+        // A wall's face from (4, 10) to (14, 10): a corner on the height and the opposite edge crossing it; then an edge
+        // on it.
+        for face in [
+            [p(4.0, 2.0, 10.0), p(14.0, 0.0, 10.0), p(14.0, 4.0, 10.0)],
+            [p(4.0, 2.0, 10.0), p(14.0, 2.0, 10.0), p(9.0, 6.0, 10.0)],
+        ] {
+            for turn in 0..3 {
+                let t = [face[turn], face[(turn + 1) % 3], face[(turn + 2) % 3]];
+                let f = build(&collision(&[bed[0], bed[1], (t, 1, 0.0)]));
+                for x in [4.5, 7.0, 9.5, 12.0, 13.5] {
+                    let d = f.at(x, 10.1).unwrap().0;
+                    assert!(d < 0.6, "turn {turn} at {x}: {d}");
+                }
+                // The water's depth is kept at the wall.
+                assert!((f.at(9.0, 10.1).unwrap().1 - 3.0).abs() < 0.05);
+            }
+        }
+    }
+
+    /// A bed on its own water height is shallow water, not land: foam only where something crosses it.
+    #[test]
+    fn a_bed_on_the_water_is_wet() {
+        let p = |x: f32, z: f32| Vec3::new(x, 2.0 - 0.01 * (x / 20.0), z);
+        let f = build(&collision(&[
+            ([p(0.0, 0.0), p(20.0, 0.0), p(20.0, 20.0)], 9, 2.0),
+            ([p(0.0, 0.0), p(20.0, 20.0), p(0.0, 20.0)], 9, 2.0),
+        ]));
+        assert_eq!(f.at(10.0, 10.0), Some((REACH, 0.0)));
+        // With no shore at all it is no sea either.
+        assert_eq!(f.open, None);
+    }
+
+    /// Two waters at their own heights: a wall crossing the lower's height inside the upper's water is no shore there.
+    /// A barrier the camera passes is none anywhere.
+    #[test]
+    fn heights_and_barriers() {
+        let flat = |x0: f32, y: f32| {
+            let v = |x: f32, z: f32| Vec3::new(x0 + x, y, z);
+            [[v(0.0, 0.0), v(20.0, 0.0), v(20.0, 20.0)], [v(0.0, 0.0), v(20.0, 20.0), v(0.0, 20.0)]]
+        };
+        let wall = |x: f32, top: f32, bottom: f32| {
+            ([Vec3::new(x, top, 5.0), Vec3::new(x, bottom, 5.0), Vec3::new(x, bottom, 15.0)], 1u8, 0.0f32)
+        };
+        let (upper, lower) = (flat(0.0, 4.0), flat(-30.0, 14.0));
+        let mut faces = vec![(upper[0], 9, 2.0), (upper[1], 9, 2.0), (lower[0], 9, 12.0), (lower[1], 9, 12.0)];
+        // Beside both waters' boxes, a face crossing 12 under the upper water's bed only.
+        faces.push(wall(10.0, 11.0, 13.0));
+        let f = build(&collision(&faces));
+        assert_eq!(f.at(10.0, 7.0).unwrap().0, REACH);
+        // The same wall through the upper water's own height is.
+        faces[4] = wall(10.0, 0.0, 5.0);
+        let mut c = collision(&faces);
+        assert!(build(&c).at(10.0, 7.0).unwrap().0 < 0.6);
+        c.cam_pass[4] = true;
+        assert_eq!(build(&c).at(10.0, 7.0).unwrap().0, REACH);
     }
 }

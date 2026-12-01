@@ -273,7 +273,7 @@ fn to_uv(c: vec4<f32>) -> vec2<f32> {
 // render/shore.rs REACH and DEPTH: what the shore field holds at most.
 const SHORE_REACH: f32 = 12.0;
 const SHORE_DEPTH: f32 = 4.0;
-// How far from the shore a sea sheet takes no shore fade from what is drawn under it (world units).
+// How far from the shore the zone's sea takes no shore fade from what is drawn under it (world units).
 const SHORE_CLEAR: vec2<f32> = vec2<f32>(2.0, 6.0);
 
 // The distance from a surface point to the shore and the bed's depth under it (world units), from the collision
@@ -341,6 +341,8 @@ const DEEP_SHADE: f32 = 0.45;
 // Over a deep bed (a quay, a cliff) it thins to FOAM_DEEP of itself; the shallows, out to SHALLOW deep, take it all.
 const FOAM: f32 = 0.6;
 const FOAM_EDGE: f32 = 0.9;
+// It fades out as a pixel on the water grows past this (world units).
+const FOAM_FOOT: vec2<f32> = vec2<f32>(0.3, 0.9);
 // Its two layers of noise: lumps a world unit.
 const FOAM_LUMPS: vec2<f32> = vec2<f32>(1.7, 4.3);
 const FOAM_LIGHT: f32 = 0.75;
@@ -476,6 +478,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     }
     let surface = u.water.x > 0.5;
     let sd = shore_at(i.world);
+    // The zone's open sea, drawn as effect sheets (scenery water ends at REACH, where a horizon would show the edge).
+    let sea = u.horizon.y > 0.5 && i.on_level < 1.5 && abs(i.world.y - u.horizon.x) <= LEVEL_TOL;
     var shore = 1.0;
     // How deep the water is under this point (straight down), and the ray's length through it; unknown (-1) for
     // water that draws its own depth.
@@ -488,9 +492,9 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         deep = under.y - i.world.y;
         through = max(along - dist, 0.0);
         shore = smoothstep(0.0, SHORE, deep);
-        // An open sea sheet with Water: the seabed's tiles end in a lip near the surface, whose fade drew a line across
-        // the sea. Away from the collision's shore there is none.
-        if (surface && u.shore.z > 0.0 && i.on_level < 1.5) {
+        // The zone's sea with Water: the seabed's tiles end in a lip near the surface, whose fade drew a line across it.
+        // Away from the collision's shore there is none.
+        if (surface && sea) {
             shore = max(shore, smoothstep(SHORE_CLEAR.x, SHORE_CLEAR.y, sd.x));
         }
         if (shore <= 0.0) {
@@ -595,7 +599,6 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
 
     if (surface) {
         // The sea out to the horizon: where the fog covers it, the sky just over the horizon mirrored in it.
-        let sea = u.horizon.y > 0.5 && abs(i.world.y - u.horizon.x) <= LEVEL_TOL;
         if (sea && fog < 1.0) {
             let hz = HORIZON * (1.0 - fog) * alpha;
             let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
@@ -618,7 +621,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
                 let x = (sd.x - at) / WASH_WIDTH;
                 band = max(band, exp(-x * x) * smoothstep(0.0, 0.35, front) * 0.8);
             }
-            band = band * band;
+            // Thin lines fade out before they shrink under a pixel, and a face under a sheet draws none of its own.
+            band = band * band * (1.0 - smoothstep(FOAM_FOOT.x, FOAM_FOOT.y, foot)) * select(1.0, 0.0, twin);
             let coarse = wnoise(p * FOAM_LUMPS.x + vec2<f32>(t * 0.21, t * 0.13));
             let fine = wnoise(p * FOAM_LUMPS.y - vec2<f32>(t * 0.17, t * 0.29));
             let lumps = mix(0.5, coarse, lump_shows(FOAM_LUMPS.x, foot, sweep)) * 0.6
