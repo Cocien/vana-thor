@@ -724,8 +724,8 @@ mod lit_tests {
     }
 
     /// A lit ground projection (gaps item 126), same Cv / ambient / light: the image's mesh under WORLD = S(0.25) L
-    /// has its normal 4 times as long, so the facing side takes the light whole; the decal's faces have no normal and keep
-    /// Cv x Ga, whatever the light.
+    /// has its normal 4 times as long, so the facing side takes the light whole; the decal's faces have no normal and
+    /// keep Cv x Ga, whatever the light.
     #[test]
     fn ground_proj_lit() {
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
