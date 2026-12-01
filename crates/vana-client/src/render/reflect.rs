@@ -397,29 +397,51 @@ pub fn mirror(h: f32) -> Mat4 {
     Mat4::from_cols(Vec4::X, Vec4::NEG_Y, Vec4::Z, Vec4::new(0.0, 2.0 * h, 0.0, 1.0))
 }
 
-/// Water's High mirrors the scenery in one water level: an exact level under the eye whose box lies within REACH of
-/// it across. Of those the nearest (across, plus how far below the eye); the level mirrored last frame (`last`) stays
-/// unless another is nearer by SCENE_KEEP, so walking along a boundary doesn't switch it back and forth.
+/// Water's High mirrors the scenery in one water level: an exact level at least SCENE_ABOVE under the eye whose box
+/// lies within REACH of it across. Of those the nearest (across, plus how far below the eye). The level mirrored last
+/// frame (`last`) stays while it is within SCENE_HOLD of those limits, unless another is nearer by SCENE_KEEP: a camera
+/// bobbing at a limit or walking along a boundary doesn't switch it back and forth.
 pub fn scene_plane(levels: &[Level], eye: Vec3, last: Option<f32>) -> Option<f32> {
-    let score = |l: &Level| {
+    let score = |l: &Level, hold: f32| {
         let dx = (l.lo[0] - eye.x).max(eye.x - l.hi[0]).max(0.0);
         let dz = (l.lo[1] - eye.z).max(eye.z - l.hi[1]).max(0.0);
         let across = (dx * dx + dz * dz).sqrt();
-        (across <= REACH && l.y - eye.y > SCENE_CLIP).then_some(across + (l.y - eye.y))
+        (across <= REACH + hold * SCENE_HOLD[0] && l.y - eye.y > SCENE_ABOVE - hold * SCENE_HOLD[1])
+            .then_some(across + (l.y - eye.y))
     };
-    let scored: Vec<(f32, f32)> = levels.iter().filter(|l| l.exact).filter_map(|l| Some((l.y, score(l)?))).collect();
-    let best = scored.iter().copied().min_by(|a, b| a.1.total_cmp(&b.1))?;
-    match last.and_then(|h| scored.iter().copied().find(|s| (s.0 - h).abs() < 1e-3)) {
-        Some(kept) if kept.1 <= best.1 + SCENE_KEEP => Some(kept.0),
-        _ => Some(best.0),
+    let exact = || levels.iter().filter(|l| l.exact);
+    let best = exact().filter_map(|l| Some((l.y, score(l, 0.0)?))).min_by(|a, b| a.1.total_cmp(&b.1));
+    let kept = last.and_then(|h| exact().find(|l| (l.y - h).abs() < 1e-3).and_then(|l| Some((l.y, score(l, 1.0)?))));
+    match (kept, best) {
+        (Some(k), Some(b)) if k.1 > b.1 + SCENE_KEEP => Some(b.0),
+        (Some(k), _) => Some(k.0),
+        (None, b) => b.map(|b| b.0),
     }
 }
 
+/// The mirrored level after `dt` seconds: `want` this frame (scene_plane), `now` the level drawn and its fade (0..1).
+/// A level fades in over SCENE_FADE; another one wanted, or none, fades the one drawn out first. So the reflection
+/// never jumps: each change is one slow fade, and a full change back and forth takes at least twice SCENE_FADE.
+pub fn scene_fade(now: (Option<f32>, f32), want: Option<f32>, dt: f32) -> (Option<f32>, f32) {
+    let step = dt.max(0.0) / SCENE_FADE;
+    match now {
+        (Some(h), f) if want == Some(h) => (Some(h), (f + step).min(1.0)),
+        (Some(h), f) if f - step > 0.0 => (Some(h), f - step),
+        _ => (want, 0.0),
+    }
+}
+
+/// How long the mirrored scene takes to fade in or out (seconds).
+pub const SCENE_FADE: f32 = 0.5;
 /// The level mirrored last frame stays until another is this much nearer (world units).
 const SCENE_KEEP: f32 = 16.0;
-/// The scene's mirror keeps only what lies at least this far above its plane: the water's own faces, drawn on it or
-/// a little under, stay out of their own reflection.
-pub const SCENE_CLIP: f32 = 0.25;
+/// The eye stands at least this far above a level to start mirroring it.
+const SCENE_ABOVE: f32 = 0.25;
+/// The level mirrored last frame stays this much farther across, and this much nearer the eye's height.
+const SCENE_HOLD: [f32; 2] = [16.0, 0.15];
+/// The scene's mirror keeps only what lies at least this far above its plane: the water's own faces, drawn on it,
+/// stay out of their own reflection.
+pub const SCENE_CLIP: f32 = 0.05;
 
 /// The scene mirrored in the plane y = h, as the camera (`view`, `proj`) sees it on the water: its view-projection,
 /// with the near plane moved onto the water (`oblique`) so nothing under it is drawn, and the mirrored eye (fog,
@@ -715,8 +737,10 @@ pub struct Reflections {
     pub surface: bool,
     /// Water's High: the scenery mirrored in the nearest water level (`scene_plane`), with or without Reflections.
     pub high: bool,
-    /// The level the scenery was mirrored in last frame.
+    /// The level scene_plane chose last frame, the level drawn and its fade (`scene_fade`), and the clock then.
     scene_last: Option<f32>,
+    scene_drawn: (Option<f32>, f32),
+    scene_clock: Option<f32>,
     /// The frame copy (same size and format as the scene) and the view its pixels are read through.
     copy: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// This frame's copy was taken (else rays take the sky).
@@ -974,6 +998,8 @@ impl Reflections {
             surface: false,
             high: false,
             scene_last: None,
+            scene_drawn: (None, 0.0),
+            scene_clock: None,
             copy: None,
             copied: false,
             before: None,
@@ -1011,10 +1037,15 @@ impl Reflections {
         self.shore.field().filter(|_| self.shore_ready)?.open.filter(|o| o.1 >= OPEN_SEA).map(|o| o.0)
     }
 
-    /// The water level to mirror the scenery in this frame (Water's High; `scene_plane`), none without High.
-    pub fn scene_plane(&mut self, eye: Vec3) -> Option<f32> {
+    /// The water level to mirror the scenery in this frame (Water's High; `scene_plane`) and its fade (`scene_fade`),
+    /// at the clock `seconds`; none without High. A frame drawn again at the same clock keeps the fade, and a long gap
+    /// (a pause, a zone change) counts as one fade.
+    pub fn scene_plane(&mut self, eye: Vec3, seconds: f32) -> (Option<f32>, f32) {
         self.scene_last = if self.high { scene_plane(&self.levels, eye, self.scene_last) } else { None };
-        self.scene_last
+        let dt = self.scene_clock.map_or(SCENE_FADE, |c| (seconds - c).clamp(0.0, SCENE_FADE));
+        self.scene_clock = Some(seconds);
+        self.scene_drawn = scene_fade(self.scene_drawn, self.scene_last, dt);
+        self.scene_drawn
     }
 
     /// The mirrored characters' layers for a scene of `size` (half its size, in the pipelines' `format`): each
@@ -1403,9 +1434,53 @@ mod tests {
         let eye = Vec3::new(25.0, 0.0, 12.0);
         assert_eq!(scene_plane(&levels, eye, Some(10.0)), Some(10.0));
         assert_eq!(scene_plane(&levels, eye, None), Some(4.0));
+        // At the limits: entered at 0.25 above and REACH across, kept to 0.1 above and REACH + 16.
+        let low = Vec3::new(25.0, 3.8, 25.0);
+        assert_eq!(scene_plane(&[pond], low, None), None);
+        assert_eq!(scene_plane(&[pond], low, Some(4.0)), Some(4.0));
+        assert_eq!(scene_plane(&[pond], Vec3::new(25.0, 3.95, 25.0), Some(4.0)), None);
+        let far = Vec3::new(25.0, 0.0, 30.0 + REACH + 8.0);
+        assert_eq!(scene_plane(&[pond], far, None), None);
+        assert_eq!(scene_plane(&[pond], far, Some(4.0)), Some(4.0));
         // Under every level, or too far: none.
         assert_eq!(scene_plane(&levels, Vec3::new(0.0, 20.0, 0.0), None), None);
         assert_eq!(scene_plane(&[pond], Vec3::new(400.0, 0.0, 25.0), None), None);
+    }
+
+    /// The mirrored scene fades in, and out before another level (or none) fades in: never a jump, and a full change
+    /// back and forth takes at least twice SCENE_FADE however often the wanted level flips.
+    #[test]
+    fn scene_fades_never_jump() {
+        let dt = 1.0 / 60.0;
+        let mut now = (None, 0.0);
+        let mut last_w = 0.0f32;
+        let mut reversals = 0;
+        let mut rising = true;
+        // The wanted level flipping every frame between the pond and none for 3 seconds.
+        for k in 0..180 {
+            let want = (k % 2 == 0).then_some(4.0);
+            now = scene_fade(now, want, dt);
+            let w = if now.0 == Some(4.0) { now.1 } else { 0.0 };
+            assert!((w - last_w).abs() <= dt / SCENE_FADE + 1e-6, "a jump at {k}: {last_w} to {w}");
+            if (w > last_w) != rising && w != last_w {
+                rising = !rising;
+                reversals += 1;
+            }
+            last_w = w;
+        }
+        assert!(reversals as f32 / 3.0 <= 1.0 / SCENE_FADE, "{reversals} reversals in 3 s");
+        // Wanted steadily: fully in after SCENE_FADE; then another level: out first, then in.
+        let mut now = (None, 0.0);
+        for _ in 0..40 {
+            now = scene_fade(now, Some(4.0), dt);
+        }
+        assert_eq!(now, (Some(4.0), 1.0));
+        now = scene_fade(now, Some(10.0), dt);
+        assert!(now.0 == Some(4.0) && now.1 < 1.0);
+        for _ in 0..40 {
+            now = scene_fade(now, Some(10.0), dt);
+        }
+        assert_eq!(now.0, Some(10.0));
     }
 
     fn flat(x: f32, y: f32) -> [Vec3; 3] {
@@ -2380,7 +2455,7 @@ mod tests {
             r.floors = floor;
             let mut p = params(&cam, [0.0, 0.0, 1.0, 1.0]);
             p.water = [0.0, floor as u32 as f32, 0.0, 0.0];
-            p.scene = [scene as u32 as f32, 0.0, 0.0, 0.0];
+            p.scene = [scene as u32 as f32, 1.0, 0.0, 0.0];
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,

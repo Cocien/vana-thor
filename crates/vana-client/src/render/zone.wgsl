@@ -496,8 +496,10 @@ fn surface(in: VertexOut) -> Surface {
     let n = s.n;
     let p2 = cross(dp2, n);
     let p1 = cross(n, dp1);
-    let t = p2 * du1.x + p1 * du2.x;
-    let b = p2 * du1.y + p1 * du2.y;
+    // Drawn through a mirror (u.lod.w, Water's High), the screen's axes turn round against the world's.
+    let hand = select(1.0, -1.0, u.lod.w > 0.5);
+    let t = (p2 * du1.x + p1 * du2.x) * hand;
+    let b = (p2 * du1.y + p1 * du2.y) * hand;
     let len = max(dot(t, t), dot(b, b));
     if (len > 1e-20) {
         let k = inverseSqrt(len);

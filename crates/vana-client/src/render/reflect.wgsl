@@ -601,9 +601,9 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         var colour = to_target(sky(r));
         // The mirrored layer, bent by the ripples: the whole scene, or a mirrored character.
         let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
-        if (whole) {
-            colour = ch.rgb;
-        } else if (u.info.w > 0.5) {
+        // Faded in and out (reflect.rs scene_fade): over the screen-space reflection with Reflections, else over none.
+        let fade = select(0.0, u.scene.y, whole);
+        if (u.water.y > 0.5 && u.info.w > 0.5 && fade < 1.0) {
             let b = march(i.world, r, RAY, size, jitter(i.pos.xy));
             if (b > 0.0) {
                 let uv = to_uv(project(i.world + r * b));
@@ -616,6 +616,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
                 colour = mix(colour, hit_rgb, from_scene);
             }
         }
+        colour = mix(colour, ch.rgb, fade);
         // The water's hue at full brightness (its colour is gamma bytes, as the target's when the shaders encode it).
         let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
         colour = colour * mix(vec3<f32>(1.0), hue, TINT);
@@ -623,7 +624,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         let fresnel = F0 + (1.0 - F0) * pow(1.0 - cos_i, 5.0);
         // The water's alpha says how much of the bed shows through it, not how much it reflects: it only fades the
         // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
-        let w = min(fresnel, MAX_WEIGHT) * alpha * fog;
+        let w = min(fresnel, MAX_WEIGHT) * alpha * fog * select(1.0, fade, u.water.y < 0.5);
         // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest).
         let c_a = select(ch.a, 0.0, whole);
         let wc = mix(w, max(w, CHARACTER * alpha * fog), c_a) * shore;

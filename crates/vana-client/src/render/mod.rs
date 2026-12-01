@@ -5906,8 +5906,8 @@ impl ZoneRenderer {
         actors: &[&ActorGpu],
     ) {
         let Some(mut r) = self.reflections.take() else { return };
-        // Water's High: the scenery mirrored in the nearest water level, into the first layer.
-        let scene = r.scene_plane(camera.eye);
+        // Water's High: the scenery mirrored in the nearest water level, into the first layer, faded in and out.
+        let (scene, fade) = r.scene_plane(camera.eye, self.now / 60.0);
         let mirrored = if r.reflect || scene.is_some() {
             self.mirror_actors(gpu, encoder, &mut r, color_tex, camera, aspect, actors, scene)
         } else {
@@ -5937,7 +5937,7 @@ impl ZoneRenderer {
             motion: [0.0; 4],
             shore: [0.0; 4],
             horizon: [0.0; 4],
-            scene: [(scene.is_some() && mirrored.is_some()) as u32 as f32, 0.0, 0.0, 0.0],
+            scene: [(scene.is_some() && mirrored.is_some()) as u32 as f32, fade, 0.0, 0.0],
         };
         r.draw(gpu, encoder, color, color_tex, depth, params, self.encode_gamma, mirrored);
         self.reflections = Some(r);
@@ -6014,7 +6014,11 @@ impl ZoneRenderer {
         let mut planes: Vec<(f32, Vec<&ActorGpu>)> = scene.map(|h| (h, Vec::new())).into_iter().collect();
         for (_, a) in near {
             let Some(h) = r.planes.under(a.origin, r.floors) else { continue };
-            if let Some(p) = planes.iter_mut().find(|p| (p.0 - h).abs() < 0.1) {
+            // On the mirrored scene's level: a drawn face lies within LEVEL_TOL of its level's height.
+            if let Some(p) = planes.first_mut().filter(|p| scene == Some(p.0) && (p.0 - h).abs() <= reflect::LEVEL_TOL)
+            {
+                p.1.push(a);
+            } else if let Some(p) = planes.iter_mut().find(|p| (p.0 - h).abs() < 0.1) {
                 p.1.push(a);
             } else if r.reflect && planes.len() < reflect::MIRROR_PLANES {
                 planes.push((h, vec![a]));
@@ -6054,6 +6058,8 @@ impl ZoneRenderer {
                 u.view_proj = svp.to_cols_array_2d();
                 u.inv_view_proj = svp.inverse().to_cols_array_2d();
                 u.eye = [eye.x, eye.y, eye.z, 1.0];
+                // Through a mirror: zone.wgsl turns the bumps' frame round.
+                u.lod[3] = 1.0;
             } else {
                 u.view_proj = (vp * reflect::mirror(*h)).to_cols_array_2d();
             }
@@ -6149,7 +6155,7 @@ impl ZoneRenderer {
     /// zone's scenery and a shown sub-area's, mode by mode, each face's winding turned round by the mirror. No grass,
     /// furniture, ships or ambient occlusion (the reflection is half size and bent by the ripples).
     fn draw_mirror_scene(&self, pass: &mut wgpu::RenderPass, c: &MirrorCull) {
-        if self.lighting.is_some() {
+        if self.lighting.is_some() && self.clear_color {
             pass.set_pipeline(&self.sky_pipeline);
             pass.set_bind_group(1, &self.textures[0], &[]);
             pass.draw(0..3, 0..1);
@@ -6168,8 +6174,9 @@ impl ZoneRenderer {
             (s, culled)
         });
         let mut bound = usize::MAX;
-        let mut pipe = usize::MAX;
         for mode in 0..4u8 {
+            // Each mode its own pipelines (the cache below is by cull and kind, not mode).
+            let mut pipe = usize::MAX;
             pass.set_vertex_buffer(1, zone_inst.slice(..));
             pass.set_vertex_buffer(0, self.vertices.slice(..));
             pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
