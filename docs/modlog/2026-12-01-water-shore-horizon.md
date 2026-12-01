@@ -29,5 +29,6 @@
 - Not done: waterfall foam and mist. La Theine's lake still shows a short streak of foam where a scenery face lies under
   the sheet. Not checked: the live client.
 - GPU time of the water pass and the effects draw, 1600x900 on an RTX 3060, Reflections off, Water Retail against
-  Enhanced: BENCHLINE
+  Enhanced: Buburimu's shore 0.14 against 0.63 ms, Jugner 0.03 against 0.55, La Theine 0.08 against 0.35, East
+  Sarutabaruta 0.14 against 1.15. Water before this change took about the same (0.6 and 0.5 ms in Buburimu and Jugner).
 - Tests: render::shore (distance, no false shores, a lake is no sea, built once), reflect::gpu_water_surface_without_reflections.

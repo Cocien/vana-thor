@@ -300,7 +300,7 @@ impl Grid {
             let lo = ((a.min(b).min(c) - o) / self.cell).floor().max(0.0);
             let hi = ((a.max(b).max(c) - o) / self.cell).floor() + 1.0;
             let hi = hi.min(n as f32);
-            (lo < hi).then(|| lo as usize..hi as usize)
+            (lo < hi).then_some(lo as usize..hi as usize)
         };
         Some((
             span(t[0].x, t[1].x, t[2].x, self.origin[0], self.w)?,
