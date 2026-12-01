@@ -2079,6 +2079,10 @@ mod tests {
         let share = frame(1.0, at, 16, 0);
         assert!(whole[2].abs_diff(sky[2]) < 3, "a share of 1: {whole:?} {sky:?}");
         assert!(share[2] > 0 && share[2] * 3 < whole[2], "a quarter: {share:?} of {whole:?}");
+        // Something an effect drew well under the surface is no sheet it lies on: the shore fade for that depth.
+        let under = cam.view_proj(1.0).project_point3(a + (b - a) * ((0.5 - a.y) / (b.y - a.y))).z;
+        let apart = frame(1.0, under, 64, 0);
+        assert!(apart[2] > 0 && apart[2] * 3 < whole[2] * 2, "half: {apart:?} of {whole:?}");
         // The same depth there before the effects (a bank at the surface): no look.
         assert_eq!(frame(at, at, 64, 0), [0, 0, 0]);
     }
