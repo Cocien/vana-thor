@@ -1045,6 +1045,9 @@ impl Reflections {
             }
             _ => false,
         };
+        if !self.reflect {
+            self.before = None;
+        }
         self.before_copied =
             self.copied && self.reflect && !self.levels.is_empty() && self.copy_depth(gpu, encoder, depth);
         self.mirrored = mirrored.filter(|_| self.layer.is_some());
@@ -2114,6 +2117,7 @@ mod tests {
         };
         assert_eq!(draw(&mut r, &depth, true), Some(color.size()));
         assert_eq!(draw(&mut r, &depth, false), None, "Water alone marches nothing");
+        assert!(r.before.is_none(), "and keeps none");
         let wide = crate::render::depth_view(&gpu.device, 16, 8);
         assert_eq!(draw(&mut r, &wide, true).map(|s| s.width), Some(16), "a new size");
         assert!(r.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).is_some());

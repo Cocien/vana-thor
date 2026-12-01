@@ -14,17 +14,27 @@
   the march of the effect water reads that copy (reflect.wgsl `before`). The surface's own depth test still reads the
   live depth. Jugner, La Theine, Windurst Waters and Whitegate are pixel-identical.
 - The sheet is 94 to 100% opaque as retail's maths gives it (umna's alpha 119 or 136 of 255, TFACTOR 0x80, vertex alpha
-  128: sat(sat(2 Ta Fa) Da 4) of FUN_1017c840), so about one level of the tiles' outline stays. Not compared with a
-  retail capture.
+  128: sat(sat(2 Ta Fa) Da 4) of FUN_1017c840), so about one level of the tiles' outline stays. Retail shows it
+  too: a screenshot of this spot with 0017 on, contrast raised, has the same outline.
+- The sheet's light with 0017 off was too strong (MODLOG "Lit effect elements: the two-light mode" said the light under
+  the horizon saturates it). Retail screenshots at 22:51 (0017 on) and 0:13 (off), suny: our sky is within a level, so
+  the same weather and time; darkest sea 7 8 18 on and 9 10 28 off; ours 7 8 16 and 18 24 44. The two D3D layers that
+  could have drawn them clamp N.L to 0..1 in the fixed function (DXVK 2.6 d3d9_fixed_function.cpp `hitDot` opFClamp;
+  wined3d glsl_shader.c `clamp(dot(dir, normal), 0.0, 1.0)`), which max(N.L, 0) lacked. With it ours is 7 9 21 off.
+  lit_by (both modes, and the lit projection's 4 times longer normal, which had saturated too).
+  The shot at 0:13 cannot tell the clamp from a normalised normal (the light is straight below); DXVK and wined3d
+  normalise only with NORMALIZENORMALS, which stays 0 here. Scaled scenery placements under 0017 off (zone.wgsl) are
+  not capped either; not changed here.
 - Dynamic shadows with 0017 off: retail lights the scenery by the sun and the moon at any height (FUN_10181b50), and the
   map holds only one light's shadows (the moon's until 6:00, faded out near the change). So at 5:50 the sun still under
   the horizon lit the cliffs with no shadow: cliff luma 77.7 against 35.1 with 0017 on, the same with Shadows Retail.
   Ours, with Dynamic shadows on: the ground takes the light under the horizon, over about 3 degrees
-  (worldshadow::grounded, in ZoneRenderer::two_lights for the zone's and the areas' lights, not a room's data light):
+  (worldshadow::two_lights, for the zone's and the areas' lights, not a room's data light; a weight after the windowed
+  boost, whose 0.8 threshold would make a fading colour jump):
   40.1. By day this takes the moon's light too (zone 116 at noon, cliff 102.3 to 101.3; 0017 on 100.2). At Retail both
   lights stay. The effects' two lights (the sea's) are untouched.
 - Just after 6:00 the sun is whole again while the shadows are still fading in (worldshadow::twilight, 45 minutes), in
   both modes.
 - GPU cost of the depth copy, zone 116 with Reflections on, 1600x900 on an RTX 3060: +0.06 ms. None with it off.
-- Tests: worldshadow::the_light_under_the_horizon_fades, reflect::gpu_fx_water_marches_the_depth_before_the_effects,
+- Tests: fx::elem::lit_tests::two_light_cases and ground_proj_lit (the cap), worldshadow::the_light_under_the_horizon_fades, reflect::gpu_fx_water_marches_the_depth_before_the_effects,
   gpu_fx_water_pipelines (the copy).
