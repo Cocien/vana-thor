@@ -1320,8 +1320,6 @@ mod tests {
         assert_eq!((n(eye, 7, false), n(eye, 7, false)), (2, 0));
     }
 
-    /// The fade is none at 6:00 and 18:00, full 45 minutes either side and beyond, and halfway between, wrapping
-    /// round midnight.
     #[test]
     fn the_light_under_the_horizon_fades() {
         let at = |minute: f32| {
@@ -1342,10 +1340,15 @@ mod tests {
             assert!(x >= last && x - last < 0.02, "{m}: {last} -> {x}");
             last = x;
         }
+        // Dusk the same, and the moon's side: fading in as the sun goes.
+        assert!(grounded(at(1079.0), false)[1].x == 1.0 && grounded(at(1090.0), false)[1].x < 0.1);
+        assert!(grounded(at(1079.0), false)[3].x < 0.5 && grounded(at(1081.0), false)[3].x == 0.5);
         // A room's data light is left alone.
         assert_eq!(grounded(at(0.0), true), at(0.0));
     }
 
+    /// The fade is none at 6:00 and 18:00, full 45 minutes either side and beyond, and halfway between, wrapping
+    /// round midnight.
     #[test]
     fn twilight_fades_at_the_change() {
         for m in [360.0, 1080.0, 360.0 + 1440.0, 1080.0 - 1440.0] {

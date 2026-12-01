@@ -1826,6 +1826,135 @@ mod tests {
         assert_eq!(got[1], [0, 0, 0], "no copy: nothing, not the sky");
     }
 
+    /// An effect water sheet in front of a wall: its reflection marches the depth from before the effects drew, not the
+    /// depth as it is when the sheet's turn comes. Only the first holds the wall here (the copy is green, the sky blue).
+    #[test]
+    fn gpu_fx_water_marches_the_depth_before_the_effects() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let Ok(eg) = crate::render::effects::EffectsGpu::new(&gpu, format) else { return };
+        let n = 32u32;
+        let cam = crate::render::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(0.0, -1.6, -6.0),
+            target: Vec3::new(0.0, -1.0, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 0.9,
+        };
+        let sea = Level { y: 0.0, exact: true, lo: [-50.0; 2], hi: [50.0; 2], faces: 1 };
+        let mut r =
+            Reflections::new(&gpu, format, Default::default(), Default::default(), std::sync::Arc::new(vec![sea]));
+        let params = params(&cam, [0.0, 0.0, 1.0, 1.0]);
+        // Everything 5 units in front of the eye.
+        let wall = cam.view_proj(1.0).project_point3(cam.eye + (cam.target - cam.eye).normalize() * 5.0).z;
+        // The sheet: element 0, placed by the view alone, white and visible.
+        let v = |x: f32, z: f32| crate::fx::lib::MeshVertex {
+            pos: [x, 0.0, z],
+            normal: [0.0, -1.0, 0.0],
+            rgba: [255; 4],
+            uv: [0.0; 2],
+        };
+        let mut out = [0.0f32; 48];
+        out[..16].copy_from_slice(&cam.view().to_cols_array());
+        out[16..20].fill(1.0);
+        out[23] = 1.0;
+        let buffer = |bytes: &[u8], usage| {
+            use wgpu::util::DeviceExt;
+            gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes, usage })
+        };
+        let outs = buffer(bytemuck::cast_slice(&out), wgpu::BufferUsages::STORAGE);
+        let mesh = [v(-50.0, -50.0), v(50.0, -50.0), v(0.0, 50.0)];
+        let mesh = buffer(bytemuck::cast_slice(&mesh), wgpu::BufferUsages::VERTEX);
+        let texture = |size: u32, usage| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: size, height: size, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: usage | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let white = texture(1, wgpu::TextureUsages::TEXTURE_BINDING);
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None };
+        gpu.queue.write_texture(white.as_image_copy(), &[255; 4], layout, white.size());
+        let sampler = gpu.device.create_sampler(&Default::default());
+        let tex_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: eg.tex_layout(),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&white.create_view(&Default::default())),
+                },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+            ],
+        });
+        let mut got = Vec::new();
+        for before in [wall, 1.0] {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let depth = crate::render::depth_view(&gpu.device, n, n);
+            let color = texture(n, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            let copy = texture(n, wgpu::TextureUsages::RENDER_ATTACHMENT);
+            let (view, copy_view) = (color.create_view(&Default::default()), copy.create_view(&Default::default()));
+            let clear = |enc: &mut wgpu::CommandEncoder, d: f32| {
+                let target = |view, c| {
+                    Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(c), store: wgpu::StoreOp::Store },
+                    })
+                };
+                enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[target(&view, wgpu::Color::BLACK), target(&copy_view, wgpu::Color::GREEN)],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(d), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            };
+            clear(&mut enc, before);
+            r.draw(&gpu, &mut enc, &view, Some(&copy), &depth, params, true, None);
+            // The effects' turn: the depth is another by now.
+            clear(&mut enc, 1.0);
+            let w = r.fx_water(&gpu, eg.tex_layout(), &outs, &depth).expect("pipelines");
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&w.pipes[1]);
+                pass.set_bind_group(0, &w.group, &[]);
+                pass.set_bind_group(1, &tex_group, &[]);
+                pass.set_vertex_buffer(0, mesh.slice(..));
+                pass.draw(0..3, 0..1);
+            }
+            gpu.queue.submit([enc.finish()]);
+            let px = read(&gpu, &color, n, n);
+            let at = ((n - 3) * n + n / 2) as usize * 4;
+            got.push([px[at], px[at + 1], px[at + 2]]);
+        }
+        assert!(got[0][1] > 4 && got[0][2] == 0, "the wall, held before the effects: {:?}", got[0]);
+        assert!(got[1][1] == 0 && got[1][2] > 4, "nothing then: the sky: {:?}", got[1]);
+    }
+
     #[test]
     fn planes_under_feet_and_the_mirror() {
         let water = WaterSurface::from_faces(vec![face(flat(0.0, 2.0), SEE_THROUGH)]);
@@ -1973,7 +2102,7 @@ mod tests {
             view_formats: &[],
         });
         let view = color.create_view(&Default::default());
-        let mut draw = |r: &mut Reflections, depth: &wgpu::TextureView, reflect: bool| {
+        let draw = |r: &mut Reflections, depth: &wgpu::TextureView, reflect: bool| {
             r.reflect = reflect;
             r.surface = true;
             let mut p = params(&cam, [0.0, 0.0, 1.0, 1.0]);

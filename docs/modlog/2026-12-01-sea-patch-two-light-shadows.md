@@ -19,8 +19,12 @@
 - Dynamic shadows with 0017 off: retail lights the scenery by the sun and the moon at any height (FUN_10181b50), and the
   map holds only one light's shadows (the moon's until 6:00, faded out near the change). So at 5:50 the sun still under
   the horizon lit the cliffs with no shadow: cliff luma 77.7 against 35.1 with 0017 on, the same with Shadows Retail.
-  Ours, with Dynamic shadows on: the ground takes the light under the horizon, over 3 degrees
+  Ours, with Dynamic shadows on: the ground takes the light under the horizon, over about 3 degrees
   (worldshadow::grounded, in ZoneRenderer::two_lights for the zone's and the areas' lights, not a room's data light):
   40.1. By day this takes the moon's light too (zone 116 at noon, cliff 102.3 to 101.3; 0017 on 100.2). At Retail both
   lights stay. The effects' two lights (the sea's) are untouched.
-- Tests: worldshadow::the_light_under_the_horizon_fades, reflect::gpu_fx_water_pipelines (the copy).
+- Just after 6:00 the sun is whole again while the shadows are still fading in (worldshadow::twilight, 45 minutes), in
+  both modes.
+- GPU cost of the depth copy, zone 116 with Reflections on, 1600x900 on an RTX 3060: +0.06 ms. None with it off.
+- Tests: worldshadow::the_light_under_the_horizon_fades, reflect::gpu_fx_water_marches_the_depth_before_the_effects,
+  gpu_fx_water_pipelines (the copy).
