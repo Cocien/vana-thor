@@ -115,8 +115,8 @@ const MAX_WEIGHT: f32 = 0.7;
 const TINT: f32 = 0.6;
 // Water whose own alpha is at least this reflects fully (effect sheets are often drawn at TFACTOR alpha 0x80 or less).
 const COVER: f32 = 0.15;
-// Water's High: an effect sheet's cover for the mirrored scene is its texture's alpha at this mip (8 x 8 texels).
-const SCENE_COVER_LOD: f32 = 3.0;
+// An effect sheet's still colour (`water`'s `still`): its texture at this mip, 8 x 8 texels.
+const STILL_LOD: f32 = 3.0;
 // A mirrored character shows at least this strongly over the water (times its alpha), so it reads from above too.
 const CHARACTER: f32 = 0.3;
 // See-through water: the reflection fades in over this much water depth under the surface (world units).
@@ -314,7 +314,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let f = floor_reflection(i, d, size);
         return vec4<f32>(f.rgb * f.a, f.a);
     }
-    return water(i, i.water, i.water.a, d, size, i.kind == 0.0, 1e-6);
+    return water(i, i.water, i.water, d, size, i.kind == 0.0, 1e-6);
 }
 
 // An effect water mesh: its texture times its colour is the water's own; only where it is flat and on a level.
@@ -331,9 +331,9 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
-    // The mirrored scene's cover: the texture's alpha over 8 x 8 texels, which its scrolling doesn't pulse; through
-    // this pass's own sampler, so Mip Mapping off (fx_samp clamped to the top level) doesn't take it away.
-    let still = i.water.a * textureSampleLevel(fx_tex, layer_samp, fract(i.uv), SCENE_COVER_LOD).a;
+    // The sheet's colour over 8 x 8 texels (`still`), through this pass's own sampler: its fine detail neither scrolls
+    // through it nor, with Mip Mapping off (fx_samp clamped to the top level), aliases into sparkle far off.
+    let still = i.water * textureSampleLevel(fx_tex, layer_samp, fract(i.uv), STILL_LOD);
     return water(i, i.water * t, still, d, size, !FX_OPAQUE, bias);
 }
 
@@ -477,13 +477,13 @@ fn lump_shows(k: f32, foot: f32, sweep: f32) -> f32 {
     return far * (1.0 - smoothstep(RIPPLE_HZ.x, RIPPLE_HZ.y, sweep * k));
 }
 
-// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `still` its alpha as the mirrored scene takes it (no scrolling), `d` the scene's depth
-// there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the depth test's
+// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `still` its colour
+// without its texture's fine detail (scenery water: the same), `d` the scene's depth there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the depth test's
 // allowance. In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose bed the
 // frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the far sea's
 // horizon (Water, the zone's sea), the foam (Water, along the collision's waterline), then the highlight and the rain's
 // rings added (Water).
-fn water(i: VOut, own: vec4<f32>, still: f32, d: f32, size: vec2<f32>, clear: bool, tol: f32) -> vec4<f32> {
+fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32) -> vec4<f32> {
     var see_through = clear;
     // A face lying on another water face that wrote depth (`OWN_DEPTH`): the light that face adds is not added twice.
     var twin = false;
@@ -626,7 +626,9 @@ fn water(i: VOut, own: vec4<f32>, still: f32, d: f32, size: vec2<f32>, clear: bo
         }
         colour = mix(colour, ch.rgb, fade);
         // The water's hue at full brightness (its colour is gamma bytes, as the target's when the shaders encode it).
-        let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
+        // The mirrored scene takes it from the still colour: brighter than the sky, it would show a scrolling hue.
+        let tint = select(own.rgb, still.rgb, whole);
+        let hue = to_target(tint / max(max(tint.r, tint.g), max(tint.b, 1e-3)));
         colour = colour * mix(vec3<f32>(1.0), hue, TINT);
         let cos_i = clamp(dot(n, -v), 0.0, 1.0);
         let fresnel = F0 + (1.0 - F0) * pow(1.0 - cos_i, 5.0);
@@ -634,7 +636,7 @@ fn water(i: VOut, own: vec4<f32>, still: f32, d: f32, size: vec2<f32>, clear: bo
         // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
         // The mirrored scene is brighter than the sky it replaces, so a sheet's scrolling texture alpha (Buburimu's
         // join swings 0.09..0.13) would make it pulse: it takes the cover from `still` instead.
-        let cover = select(alpha, smoothstep(0.0, COVER, still), whole && !stacked);
+        let cover = select(alpha, smoothstep(0.0, COVER, still.a), whole && !stacked);
         let w = min(fresnel, MAX_WEIGHT) * cover * fog * select(1.0, fade, u.water.y < 0.5);
         // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest).
         let c_a = select(ch.a, 0.0, whole);
@@ -646,8 +648,10 @@ fn water(i: VOut, own: vec4<f32>, still: f32, d: f32, size: vec2<f32>, clear: bo
     if (surface) {
         // The sea out to the horizon: where the fog covers it, the sky just over the horizon mirrored in it.
         if (sea && fog < 1.0) {
-            let hz = HORIZON * (1.0 - fog) * alpha * smoothstep(HORIZON_FOG.x, HORIZON_FOG.y, u.fog.y);
-            let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
+            // From the sheet's still colour: far off its texture's detail is under a pixel, and would sparkle.
+            let still_a = select(smoothstep(0.0, COVER, still.a), clamp(still.a * 4.0, 0.0, 1.0), stacked);
+            let hz = HORIZON * (1.0 - fog) * still_a * smoothstep(HORIZON_FOG.x, HORIZON_FOG.y, u.fog.y);
+            let hue = to_target(still.rgb / max(max(still.r, still.g), max(still.b, 1e-3)));
             let far = to_target(sky(normalize(vec3<f32>(v.x, -min(abs(v.y), HORIZON_UP), v.z)))) * mix(vec3<f32>(1.0), hue, HORIZON_TINT);
             rgb = rgb * (1.0 - hz) + far * hz;
             a = a + hz * (1.0 - a);
