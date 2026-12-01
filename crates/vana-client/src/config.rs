@@ -1241,7 +1241,6 @@ impl Config {
     /// The first start (no config file yet, so every setting is at its default) on a low-spec GPU
     /// (render::GpuClass): cheaper values, the changes as log lines. `window`: the window's size; `monitor`: its
     /// screen's, when known.
-    /// - bump mapping 0017 off: FFXiMain's own default; per-pixel lighting is the costliest fill on these GPUs.
     /// - anisotropy 1 (retail samples without it). The frame limit keeps its default (300).
     /// - Draw Distance Retail (100) rather than Unlimited.
     /// - the background (0003 / 0004): half the window on a software rasterizer, three quarters on a GPU with a
@@ -1258,10 +1257,9 @@ impl Config {
         if class == GpuClass::Capable {
             return out;
         }
-        self.set_tool("0017", 0);
         self.anisotropy = 1;
         self.draw_distance = 100;
-        out.extend(["bump mapping off", "anisotropic filtering 1x", "draw distance Retail"].map(String::from));
+        out.extend(["anisotropic filtering 1x", "draw distance Retail"].map(String::from));
         let mut window = window;
         // Already borderless: the scene's size is the screen's.
         if let Some(m) = monitor.filter(|_| self.window_mode() == 3) {

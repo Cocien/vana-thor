@@ -118,6 +118,8 @@ pub struct Flyover {
     pub clip_x: f32,
     /// Settings' Draw Distance (100 Retail, 0 Unlimited): past Retail the camera list holds within retail's reach.
     pub draw_distance: u32,
+    /// Config 0017 (bump mapping): set each frame; picks the lighting model as in the world (render::bump_lighting).
+    pub bump: u32,
     pub done: bool,
 }
 
@@ -148,6 +150,7 @@ impl Flyover {
             effects,
             clip_x: 1.0,
             draw_distance: 0,
+            bump: 0,
             done: false,
         }
     }
@@ -320,6 +323,7 @@ impl Flyover {
         });
         let zone = self.zone.get_or_insert_with(|| ZoneRenderer::new(gpu, &self.data.scene, format));
         zone.lighting = lighting;
+        zone.bump_mode = crate::render::bump_lighting(self.bump, self.data.zone);
         // The lobby state (FUN_10013ad0) probes under its camera each frame (FUN_101829c0) and puts that camera list
         // in force (FUN_1017a960), as the world does: without it, a zone that places a detailed mesh and a simpler
         // stand-in at one spot (Ru'Aun Gardens' ground and gates) draws both, and they fight for depth.

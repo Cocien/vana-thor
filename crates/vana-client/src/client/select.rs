@@ -293,6 +293,8 @@ impl Curve {
 pub struct SelectScene {
     data: SelectData,
     zone: Option<ZoneRenderer>,
+    /// Config 0017 (bump mapping): set each frame; picks the lighting model as in the world (render::bump_lighting).
+    pub bump: u32,
     actors: Vec<Option<ActorGpu>>,
     /// The slot the camera is on (+0x14) and the slots whose point 7 has been read (E+0xa8).
     cam_slot: usize,
@@ -315,6 +317,7 @@ impl SelectScene {
         let mut scene = Self {
             data,
             zone: None,
+            bump: 0,
             actors: Vec::new(),
             cam_slot: 0,
             latched: [false; SLOTS],
@@ -434,6 +437,7 @@ impl SelectScene {
         let view = target.0;
         let zone = self.zone.get_or_insert_with(|| ZoneRenderer::new(gpu, &self.data.scene, format));
         zone.lighting = self.data.lighting;
+        zone.bump_mode = crate::render::bump_lighting(self.bump, ZONE);
         if self.actors.len() != self.data.models.len() {
             self.actors =
                 self.data.models.iter().map(|m| m.as_ref().map(|(model, _)| zone.new_actor(gpu, model))).collect();
@@ -1363,6 +1367,7 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
         println!("slot {i}: feet {:.3} point7 {:?}", s.feet, s.point.map(|p| (p.x, p.y, p.z)));
     }
     let mut scene = SelectScene::new(data);
+    scene.bump = cfg.tool("0017");
     let mut st = SelectUi::default();
     let (w, h) = (shot.width, shot.height);
     let gpu = Gpu::headless()?;
