@@ -4438,8 +4438,8 @@ FUN_1017c9c0 (from FUN_1017b510 and the MZB tree walk FUN_1017c8b0). FUN_1017c9c
 - MZB record +0x34 is a group id: '_' doors and '@' platforms form groups (FUN_1017a950); placements with any other
   nonzero id are not drawn by the scenery pass (Southern San d'Oria's eml0..emlc with ids ent0..entd).
 - Ours: Placement.id / lod / lod_names / drawn, Instance.band (near^2, far^2; both 0 = always, see "Model Detail"
-  below); each distinct LOD mesh
-  gets the placement's instance with its band and vs_main collapses instances outside it.
+  below); each distinct LOD mesh gets the placement's instance with its band and vs_main collapses instances
+  outside it.
 - Still to do from the spec: alpha blending for bit-31 models, the 0x60
   alpha cutoff on '_' placements only, back-face culling (mirrored = scale.x * scale.z < 0), draw distance.
 
@@ -25226,7 +25226,7 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
     Al'Taieu view (45 pixels: a far low mesh now drawn, its high mesh's box being in view).
 - GPU, RTX 3060, 1920x1080 offscreen, 200 frames, four headings, Shadows High with every cascade redrawn each
   frame: Meriphataud 0.57 ms at Retail, 0.60 Far, 0.59 Very far, 0.58 Max. Al'Taieu (no sun shadows there) 0.27,
-  0.29, 0.36, 0.45. Run-to-run noise is about 0.05 ms.
+  0.29, 0.37, 0.36. Run-to-run noise is about 0.05 ms.
 - Not checked: the live client.
 - Tests: render::cull::tests::detail_retail_follows_the_records_distances, detail_scales_the_bands,
   run_box_follows_detail; render::faded_tests::lod_bands_and_boxes; client::settings::tests::model_detail_row;
