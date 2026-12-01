@@ -26,8 +26,3 @@
   element with near - f + 0.0003 and far - f + 0.0003; shadow.rs `to_clip` takes the same shift in clip space;
   reflect.wgsl's `own` (the depth an effect sheet wrote for itself) is 0.0003 x (1 - z) / near plus two steps of
   Depth32Float. Blended scenery's ZBIAS 8 (FUN_1017c9c0 / FUN_1017de20) is a real ZBIAS and is not touched here.
-- Reflections (ours), on top: with no slope part in the bias, a sheet's own depth is known within rounding, so an
-  effect sheet under another that an effect drew keeps its look only within 0.004 to 0.012 of height (was 0.04 to
-  0.08). Mhaura's `sea1` and `scol` (0.02 and 0.04 under `sea2`) and Port Bastok's `col1` (0.03 under `1sea`) are
-  hidden, as retail's depth test hides them. Port Bastok's harbour reflection came from `col1`: with Reflections on,
-  the harbour is now as black as Retail's. This replaces the 0.04 to 0.08 rule of "Reflections: stacked sea sheets".
