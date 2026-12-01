@@ -48,6 +48,8 @@ use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
+/// Retail's depth buffer is D24S8 (FUN_100033c0, the table at 0x10350650; D16 only as the 16-bit fallback). A float
+/// just under 1.0 steps by 2^-24, a 24-bit buffer's step, so stacked layers resolve alike (Port Bastok's harbour).
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 pub struct Gpu {
