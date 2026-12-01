@@ -331,8 +331,9 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
-    // The mirrored scene's cover: the texture's alpha over 8 x 8 texels, which its scrolling doesn't pulse.
-    let still = i.water.a * textureSampleLevel(fx_tex, fx_samp, i.uv, SCENE_COVER_LOD).a;
+    // The mirrored scene's cover: the texture's alpha over 8 x 8 texels, which its scrolling doesn't pulse; through
+    // this pass's own sampler, so Mip Mapping off (fx_samp clamped to the top level) doesn't take it away.
+    let still = i.water.a * textureSampleLevel(fx_tex, layer_samp, fract(i.uv), SCENE_COVER_LOD).a;
     return water(i, i.water * t, still, d, size, !FX_OPAQUE, bias);
 }
 
