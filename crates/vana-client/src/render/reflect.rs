@@ -3,7 +3,8 @@
 //! Where: on the water as it is drawn. The collision's type-9 faces (the ones fishing and wading use) give the zone's
 //! water levels (`water_levels`); a drawn surface on one of them is water, found two ways, with no list per zone:
 //! - Scenery: a placed model whose upward faces lie on an exact level and make up nearly all of it (`is_water`),
-//!   checked once at load. Its faces are copied out in world space with its colour (texture average x vertex colour).
+//!   checked once at load; the plain tiles beside it, past the collision's water, are too (`spread`). Its faces are copied
+//!   out in world space with its colour (texture average x vertex colour).
 //!   A terrain tile holding both water and land (a coast or river tile: its water and its banks in one model) is
 //!   taken face by face instead (`water_mask`): its flat faces lying a little under the water height of the
 //!   collision's water face below them (`WetGrid`), as a river drawn on its bed does; the sand at a sea's waterline,
@@ -162,6 +163,18 @@ pub fn level_at(levels: &[Level], p: Vec3, margin: f32) -> Option<&Level> {
 /// height are left out: their faces are as often the bed as the surface (Bibiki Bay's sand, Windurst's house floors
 /// and Port Windurst's sea floor all lie flat on one), and those zones' water is effect meshes.
 pub fn is_water(tris: &[[Vec3; 3]], levels: &[Level]) -> bool {
+    lies_on_level(tris, levels, LEVEL_MARGIN)
+}
+
+/// `is_water` anywhere in the zone: flat at an exact level's height, wherever its box lies. The collision's water
+/// faces often end where nobody can walk or fish, the drawn water beyond them (Mhaura's bay: its level ends at z -40,
+/// its water tiles run on to z -160 and out through the sea arches). Such a model is water only where it continues
+/// water (`spread`).
+pub fn is_sheet(tris: &[[Vec3; 3]], levels: &[Level]) -> bool {
+    lies_on_level(tris, levels, f32::INFINITY)
+}
+
+fn lies_on_level(tris: &[[Vec3; 3]], levels: &[Level], margin: f32) -> bool {
     let exact: Vec<Level> = levels.iter().filter(|l| l.exact).copied().collect();
     if exact.is_empty() {
         return false;
@@ -172,14 +185,64 @@ pub fn is_water(tris: &[[Vec3; 3]], levels: &[Level]) -> bool {
         let n = (t[1] - t[0]).cross(t[2] - t[0]);
         let a = n.length() * 0.5;
         all += a;
-        if a > 0.0
-            && (n.y / (2.0 * a)).abs() >= FLAT
-            && level_at(levels, (t[0] + t[1] + t[2]) / 3.0, LEVEL_MARGIN).is_some()
+        if a > 0.0 && (n.y / (2.0 * a)).abs() >= FLAT && level_at(levels, (t[0] + t[1] + t[2]) / 3.0, margin).is_some()
         {
             on += a;
         }
     }
     on >= WATER_AREA && on >= WATER_SHARE * all
+}
+
+/// A placed model that is a plain tile of water: its world box. A sea's or a harbour's base is drawn as untextured
+/// flat tiles under its effect sheets (Mhaura, Selbina, Bastok Markets). A textured model flat at a water height past
+/// the level's box is a floor as often as water (Fei'Yin's, the Shrine of Ru'Avitau's), so none is a tile.
+#[derive(Clone, Copy, Debug)]
+pub struct Sheet {
+    lo: Vec3,
+    hi: Vec3,
+}
+
+/// Two sheets side by side join when their boxes are this close in x/z...
+const JOIN: f32 = 0.5;
+/// ... and their heights; a tile is no thicker than this either.
+const JOIN_Y: f32 = 0.05;
+
+impl Sheet {
+    /// The tile a placed model is, if it is one: untextured and flat.
+    pub fn of(tris: &[[Vec3; 3]], texture: &str) -> Option<Self> {
+        if !texture.trim_matches(['\0', ' ']).is_empty() {
+            return None;
+        }
+        let (lo, hi) = (tris.iter().flatten())
+            .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), &v| (a.min(v), b.max(v)));
+        (hi.y - lo.y <= JOIN_Y).then_some(Self { lo, hi })
+    }
+
+    /// By their boxes, not their shapes: right for the square tiles a sea is laid in.
+    fn joins(&self, o: &Self) -> bool {
+        (self.lo.y - o.lo.y).abs() <= JOIN_Y
+            && self.lo.x <= o.hi.x + JOIN
+            && o.lo.x <= self.hi.x + JOIN
+            && self.lo.z <= o.hi.z + JOIN
+            && o.lo.z <= self.hi.z + JOIN
+    }
+}
+
+/// Which of `sheets` (`is_sheet`, not `is_water`) continue the zone's `water` (`is_water`): side by side with it, or
+/// with one that does, at the same height. Each water sheet and each one found against every sheet: Selbina's
+/// thousand or so tiles make about two million box tests, once at load.
+pub fn spread(water: &[Sheet], sheets: &[Sheet]) -> Vec<bool> {
+    let mut found = vec![false; sheets.len()];
+    let mut next: Vec<&Sheet> = water.iter().collect();
+    while let Some(w) = next.pop() {
+        for (s, found) in sheets.iter().zip(&mut found) {
+            if !*found && s.joins(w) {
+                *found = true;
+                next.push(s);
+            }
+        }
+    }
+    found
 }
 
 /// A face of a mixed tile is water when it lies between these depths under the water height of the collision's water
@@ -1580,6 +1643,44 @@ mod tests {
         assert!(!is_water(&sheet(20.0, 0.0), &[]));
         // Only exact levels: a sheet on a bed level may be the bed.
         assert!(!is_water(&sheet(20.0, 0.0), &[Level { exact: false, ..levels[0] }]));
+    }
+
+    /// Mhaura's bay: the collision's water ends at z -40, its water tiles run on past it, then out to the side. Those
+    /// beside the water are water too; one elsewhere or higher is not.
+    #[test]
+    fn water_spreads_past_its_level() {
+        let levels = [Level { y: -0.1, exact: true, lo: [-80.0, -40.0], hi: [80.0, 40.0], faces: 1 }];
+        let tile = |x: f32, y: f32, z: f32| {
+            [
+                [Vec3::new(x, y, z), Vec3::new(x + 40.0, y, z), Vec3::new(x, y, z + 40.0)],
+                [Vec3::new(x + 40.0, y, z), Vec3::new(x + 40.0, y, z + 40.0), Vec3::new(x, y, z + 40.0)],
+            ]
+        };
+        let sheet = |x: f32, y: f32, z: f32| {
+            let t = tile(x, y, z);
+            assert!(is_sheet(&t, &levels) && !is_water(&t, &levels), "{x} {z}");
+            Sheet::of(&t, "").unwrap()
+        };
+        let inside = tile(0.0, 0.0, -40.0);
+        assert!(is_water(&inside, &levels));
+        let water = [Sheet::of(&inside, "").unwrap()];
+        let sheets = [
+            // Two tiles on, before the one between them in the list.
+            sheet(0.0, 0.0, -120.0),
+            sheet(0.0, 0.0, -80.0),
+            sheet(40.0, 0.0, -120.0),
+            sheet(0.0, 0.0, -300.0),
+            sheet(-40.0, 0.2, -80.0),
+        ];
+        assert_eq!(spread(&water, &sheets), [true, true, true, false, false]);
+        assert_eq!(spread(&[], &sheets), [false; 5]);
+        // Textured (a floor), or not flat: no tile.
+        assert!(Sheet::of(&inside, "model   yuka").is_none());
+        assert!(Sheet::of(&[tile(0.0, 0.0, 0.0), tile(0.0, -0.6, 40.0)].concat(), "").is_none());
+        // Well under the water, or half a beach: not on a level.
+        assert!(!is_sheet(&tile(0.0, 2.0, -80.0), &levels));
+        assert!(!is_sheet(&[tile(0.0, 0.0, -80.0), tile(0.0, -3.0, -120.0)].concat(), &levels));
+        assert!(!is_sheet(&tile(0.0, 0.0, -80.0), &[Level { exact: false, ..levels[0] }]));
     }
 
     #[test]

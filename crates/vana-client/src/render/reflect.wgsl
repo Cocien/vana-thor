@@ -62,6 +62,8 @@ struct Params {
 @group(1) @binding(1) var fx_samp: sampler;
 
 const OUT_WORDS: u32 = 48u;
+// The effects' depth bias (render/effects.rs ZBIAS).
+const ZBIAS: f32 = 15.0;
 // An effect mesh that writes depth (op flag 0x1000): its water fades nothing at the shore (the depth is its own).
 override FX_OPAQUE: bool = false;
 
@@ -329,7 +331,8 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     let n = cross(dpdx(i.world), dpdy(i.world));
     // The effects' depth bias (render/effects.rs ZBIAS, -15 constant and slope): an opaque mesh wrote its depth that
     // much nearer than it lies.
-    let bias = 16.0 * max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z))) + 2e-6;
+    let slope = max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z)));
+    let bias = 16.0 * slope + 2e-6;
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
@@ -341,7 +344,15 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     // Its alpha over the whole texture, read at a fixed point: no scroll moves it (a stream's sheets scroll their alpha
     // fast).
     let mean_a = i.water.a * textureSampleLevel(fx_tex, layer_samp, vec2<f32>(0.5), MEAN_LOD).a;
-    return water(i, i.water * t, still, mean_a, d, size, !FX_OPAQUE, bias);
+    let c = water(i, i.water * t, still, mean_a, d, size, !FX_OPAQUE, bias);
+    // An opaque sheet just under another that wrote its depth first (Mhaura's scol under sea2, 0.1 apart): the test's
+    // margin lets it show toward the horizon only, in a band with a hard edge. Its look fades out over that margin, as
+    // it does where anything else stands just in front of it (a post's or a rock's foot). The bias taken off is the
+    // largest a GPU may apply (its slope as the gradient's length; `max` is the least), so the sheet's own depth never
+    // fades it.
+    let own = ZBIAS * length(vec2<f32>(dpdx(i.pos.z), dpdy(i.pos.z))) + 2e-6;
+    let under = (i.pos.z - d - own) / max(slope, 1e-9);
+    return c * select(1.0, 1.0 - smoothstep(0.25, 1.0, under), FX_OPAQUE);
 }
 
 // Enhanced Graphics' Water (the surface's own look; tuned from xi-on-anything's published water defaults).
