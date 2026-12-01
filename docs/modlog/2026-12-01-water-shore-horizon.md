@@ -27,7 +27,7 @@
   pass's own sampler. Its fine detail neither scrolls through them nor, with Mip Mapping off, aliases into sparkle far
   off (Buburimu's horizon had flashed 164 pixels' worth with Mip Mapping off).
 - On an effect sheet other than the sea's (a stream, a pond), the foam, highlight and rain rings follow the sheet's alpha
-  over its whole texture (its last mip), not its texture's alpha: Jugner's stream sheets scroll that alpha past fast
+  over its whole texture (its last mip, which keeps a cut-out texture's coverage), not its texture's alpha: Jugner's stream sheets scroll that alpha past fast
   enough to flash, and the foam weighted by it flashed with them.
 - Flashing, 100 frames 0.1 s apart, Reflections off. From a still camera in Buburimu, East Sarutabaruta and Jugner: no
   pixel reverses by 8 levels more than 0.25 times a second. With the effects stepped as well, pixels reversing by 8

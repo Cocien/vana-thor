@@ -102,8 +102,9 @@ const TINT: f32 = 0.6;
 const COVER: f32 = 0.15;
 // An effect sheet's still colour (`water`'s `still`): its texture at this mip, 8 x 8 texels.
 const STILL_LOD: f32 = 3.0;
-// An effect sheet's mean alpha (`water`'s `mean_a`): its texture's last mip, one texel (FFXI_TEX_OLD's textures have
-// no mips: the texel at the middle).
+// An effect sheet's alpha over its whole texture (`water`'s `mean_a`): its texture's last mip, one texel. The mips keep
+// a cut-out texture's coverage (mipgen.rs), so for one that is its coverage-kept alpha rather than the plain mean.
+// FFXI_TEX_OLD's textures have no mips: the middle texels.
 const MEAN_LOD: f32 = 16.0;
 // A mirrored character shows at least this strongly over the water (times its alpha), so it reads from above too.
 const CHARACTER: f32 = 0.3;
@@ -322,7 +323,8 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     // The sheet's colour over 8 x 8 texels (`still`), through this pass's own sampler: its fine detail neither scrolls
     // through it nor, with Mip Mapping off (fx_samp clamped to the top level), aliases into sparkle far off.
     let still = i.water * textureSampleLevel(fx_tex, layer_samp, fract(i.uv), STILL_LOD);
-    // Its alpha over the whole texture: no scroll moves it (a stream's sheets scroll their alpha fast).
+    // Its alpha over the whole texture, read at a fixed point: no scroll moves it (a stream's sheets scroll their alpha
+    // fast).
     let mean_a = i.water.a * textureSampleLevel(fx_tex, layer_samp, vec2<f32>(0.5), MEAN_LOD).a;
     return water(i, i.water * t, still, mean_a, d, size, !FX_OPAQUE, bias);
 }
@@ -566,8 +568,9 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
     // A stacked sheet's share: what most textured meshes are blended at (effects.wgsl fs; not 0x44 over 126, nor the
     // additive classes, which cover nothing).
     let alpha = select(smoothstep(0.0, COVER, own.a), clamp(own.a * 4.0, 0.0, 1.0), stacked);
-    // How strongly Water's own additions (foam, highlight, rings) show: on a stream's sheet, from its mean alpha.
-    let added = select(alpha, smoothstep(0.0, COVER, mean_a), stream);
+    // How strongly Water's own additions (foam, highlight, rings) show: on a stream's sheet, from its mean alpha (as
+    // `alpha` is made: a stacked sheet's weaker, so it does not add them again over the sheet under it).
+    let added = select(alpha, select(smoothstep(0.0, COVER, mean_a), clamp(mean_a * 4.0, 0.0, 1.0), stacked), stream);
     let fog = clamp((u.fog.y - dist) / max(u.fog.y - u.fog.x, 1e-3), 0.0, 1.0);
     // The bed and the depth's colour: scenery water only. The frame copy was taken with it drawn (an effect sheet draws
     // after it), and its bed is the ground under it; an open sea sheet's often ends short of the sheet, which
