@@ -2006,7 +2006,7 @@ mod tests {
             ],
         });
         // A frame: the depth before the effects and at the sheet's turn, the sheet's alpha, its pipeline.
-        let mut frame = |before: f32, live: f32, alpha: u8, opaque: usize| {
+        let drawn = |r: &mut Reflections, params: Params, before: f32, live: f32, alpha: u8, opaque: usize| {
             let mesh = mesh(alpha);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             let depth = crate::render::depth_view(&gpu.device, n, n);
@@ -2065,6 +2065,7 @@ mod tests {
             let at = ((n - 3) * n + n / 2) as usize * 4;
             [px[at], px[at + 1], px[at + 2]]
         };
+        let mut frame = |before, live, alpha, opaque| drawn(&mut r, params, before, live, alpha, opaque);
         let held = frame(wall, 1.0, 255, 1);
         assert!(held[1] > 4 && held[2] == 0, "the wall, held before the effects: {held:?}");
         let sky = frame(1.0, 1.0, 255, 1);
@@ -2085,6 +2086,38 @@ mod tests {
         assert!(apart[2] > 0 && apart[2] * 3 < whole[2] * 2, "half: {apart:?} of {whole:?}");
         // The same depth there before the effects (a bank at the surface): no look.
         assert_eq!(frame(at, at, 64, 0), [0, 0, 0]);
+        // Water alone, on the zone's sea: the far sea takes the sky where the fog covers it, not in thick fog.
+        let horizon = |open: Option<(f32, f32)>, fog_end: f32| {
+            let field = crate::render::shore::ShoreField {
+                size: [1, 1],
+                cell: 1.0,
+                texels: vec![[255; 2]],
+                open,
+                ..Default::default()
+            };
+            let mut r = Reflections::new(
+                &gpu,
+                format,
+                Default::default(),
+                Default::default(),
+                std::sync::Arc::new(vec![sea]),
+                std::sync::Arc::new(field.into()),
+            );
+            (r.surface, r.reflect) = (true, false);
+            let mut p = params;
+            p.water = [1.0, 0.0, 0.0, 0.0];
+            (p.fog[0], p.fog[1]) = (-10000.0, fog_end);
+            drawn(&mut r, p, 1.0, 1.0, 255, 1)
+        };
+        let far = horizon(Some((0.0, 100.0)), 300.0);
+        assert!(far[2] > 150 && far[1] == 0, "the sky on the far sea: {far:?}");
+        // A sea within SEA_TOL of its collision height; another water's height; a lake; thick fog.
+        assert_eq!(horizon(Some((2.5, 100.0)), 300.0), far);
+        for (open, fog_end) in
+            [(Some((4.0, 100.0)), 300.0), (Some((0.0, 10.0)), 300.0), (None, 300.0), (Some((0.0, 100.0)), 99.0)]
+        {
+            assert_eq!(horizon(open, fog_end)[2], 0, "{open:?} {fog_end}");
+        }
     }
 
     #[test]
