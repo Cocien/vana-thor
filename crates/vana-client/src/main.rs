@@ -1830,8 +1830,8 @@ fn main() -> Result<()> {
             let keys = dat::zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir()))?)?;
             let file = index.read(dat::zone::file_id(zone))?;
             let mut scene = dat::zone::load_scene(&keys, &file)?;
-            // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zone 182.
-            let bump = cfg.tool("0017") != 0 && zone != 182;
+            // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zones 182, 723 and 742.
+            let bump = render::bump_lighting(cfg.tool("0017"), zone as u32);
             if bump {
                 scene.bumps = dat::bump::parse(&index.read(dat::bump::file_id(zone)).unwrap_or_default());
                 println!("{} bump maps", scene.bumps.len());
@@ -2116,6 +2116,7 @@ fn main() -> Result<()> {
                         let Some(eg) = eg_keep.as_mut() else { unreachable!() };
                         eg.set_lights(&zr.lights);
                         eg.set_light(l.map(|l| (l.dir, l.diffuse, l.ambient)));
+                        eg.light_two = l.filter(|_| !bump).map(|l| l.two);
                         fx.reg.light_keys = zr.light_keys.clone();
                         let view = cam.view();
                         let mut view_rot = view;

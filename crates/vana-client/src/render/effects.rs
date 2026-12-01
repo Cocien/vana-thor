@@ -26,8 +26,10 @@ struct Params {
     extra: [f32; 4],
     /// The zone's area light (update op 0x69), 0
     area: [f32; 4],
-    /// FUN_100467e0: the background light's travel direction, the light count
+    /// FUN_100467e0: the background light's travel direction, 1 with a light
     light: [f32; 4],
+    /// The two-light mode's second direction (the moon's), 1 in that mode
+    light2: [f32; 4],
     /// The scene projection, for update op 0x53's occlusion test against the scene depth.
     proj: [[f32; 4]; 4],
     /// The focal length on the 384-line reference (cam +0x2f4, update op 0x60), whether a scene depth is bound, 0, 0
@@ -56,6 +58,8 @@ struct DrawU {
     /// The light colour (eased, x the light scale; w = the light count) and AMBIENT (trunc(min(a, 1) x 128) / 255).
     light_col: [f32; 4],
     ambient: [f32; 4],
+    /// The two-light mode's second colour, 1 in that mode.
+    light_col2: [f32; 4],
     /// x: the textures' LOD bias (render lod_bias).
     lod: [f32; 4],
 }
@@ -698,6 +702,10 @@ pub struct EffectsGpu {
     linearize: bool,
     /// The zone's background light for lit D3b / D3m elements: travel direction, colour, ambient (set_light).
     light: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>,
+    /// Bump mapping off (zone +0x3949c == 0): FUN_100467e0 (0x10046cd0..0x10046da4) enables two lights from
+    /// FUN_1018a140 in place of the eased one: the sun (E+0xa4, E+0xe4 x the light scale) and the moon (E+0xc4,
+    /// E+0xf4 x the scale), weather::Lighting::two. Direction, colour, direction, colour.
+    pub light_two: Option<[glam::Vec3; 4]>,
 }
 
 const STAGES: usize = 3;
@@ -1460,6 +1468,7 @@ impl EffectsGpu {
             count: 0,
             linearize: format.is_srgb(),
             light: None,
+            light_two: None,
             water: None,
         })
     }
@@ -2009,7 +2018,11 @@ impl EffectsGpu {
             eye: [f.eye.x, f.eye.y, f.eye.z, 1.0],
             extra: [f.moon_phase as f32, f.weekday as f32, fx.weather_density, 0.0],
             area: [f.area_light.x, f.area_light.y, f.area_light.z, 0.0],
-            light: self.light.map_or([0.0; 4], |(d, _, _)| [d.x, d.y, d.z, 1.0]),
+            light: self.light.map_or([0.0; 4], |(d, _, _)| {
+                let d = self.light_two.map_or(d, |t| t[0]);
+                [d.x, d.y, d.z, 1.0]
+            }),
+            light2: self.light.and(self.light_two).map_or([0.0; 4], |t| [t[2].x, t[2].y, t[2].z, 1.0]),
             proj: m(self.depth.as_ref().map_or(Mat4::IDENTITY, |d| d.1)),
             screen: [f.focal, if self.depth.is_some() { 1.0 } else { 0.0 }, 0.0, 0.0],
         };
@@ -2357,7 +2370,11 @@ impl EffectsGpu {
             clip: [clip[0], clip[1], size[0] as f32, size[1] as f32],
             glyphs: self.dmgnum.as_ref().map_or([[0.0; 4]; 22], |d| d.1),
             view: view.to_cols_array_2d(),
-            light_col: self.light.map_or([0.0; 4], |(_, c, _)| [c.x, c.y, c.z, 1.0]),
+            light_col: self.light.map_or([0.0; 4], |(_, c, _)| {
+                let c = self.light_two.map_or(c, |t| t[1]);
+                [c.x, c.y, c.z, 1.0]
+            }),
+            light_col2: self.light.and(self.light_two).map_or([0.0; 4], |t| [t[3].x, t[3].y, t[3].z, 1.0]),
             ambient: self.light.map_or([0.0; 4], |(_, _, a)| {
                 let g = crate::fx::elem::ambient_ref(a);
                 [g.x, g.y, g.z, 0.0]
@@ -3388,6 +3405,33 @@ mod tests {
             assert_eq!(l3, [2.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 4.0], "element {e}");
         }
         assert_eq!(&o[OUT_WORDS + 41..OUT_WORDS + 44], &[0.0, 0.0, 0.0]);
+        // One light: no second direction.
+        assert_eq!(&o[44..47], &[0.0, 0.0, 0.0]);
+        // The two-light mode (bump mapping off): the sun's direction in place of the eased light's, the moon's
+        // through the same matrix to 44..46; the unlit element keeps neither.
+        let (sun, moon) = (glam::Vec3::new(-0.2, 0.9, 0.4).normalize(), glam::Vec3::new(0.2, -0.9, -0.4).normalize());
+        eg.light_two = Some([sun, glam::Vec3::ONE, moon, glam::Vec3::splat(0.1)]);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        eg.update(&gpu, &mut enc, &mut fx, &f);
+        gpu.queue.submit([enc.finish()]);
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        let o = eg.read_outs(&gpu, 2);
+        for (at, d) in [(41, sun), (44, moon)] {
+            let (got, want) = (glam::Vec3::new(o[at], o[at + 1], o[at + 2]), view_rot.transform_vector3(d).normalize());
+            assert!((got - want).length() < 1e-5, "word {at}: {got} vs {want}");
+        }
+        assert_eq!(&o[OUT_WORDS + 44..OUT_WORDS + 47], &[0.0, 0.0, 0.0]);
+    }
+
+    /// The light mode follows config 0017 and is off in the zones FUN_1017a560 forces (0xb6, 0x2d3, 0x2e6).
+    #[test]
+    fn lit_mode_by_config_and_zone() {
+        use crate::render::bump_lighting;
+        assert!(bump_lighting(1, 116) && bump_lighting(1, 0) && bump_lighting(1, 183));
+        assert!(!bump_lighting(0, 116));
+        for z in [0xb6, 0x2d3, 0x2e6] {
+            assert!(!bump_lighting(1, z), "zone {z}");
+        }
     }
 
     /// Update ops 0x53 and 0x60 as Tavnazian Safehold's thunder flash (t_ta/weat/thdr/wez4/frsh) carries them: an element 10 in

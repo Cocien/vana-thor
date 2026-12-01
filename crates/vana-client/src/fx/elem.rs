@@ -145,8 +145,9 @@ pub const NONE: u32 = u32::MAX;
 /// Per element out of the update pass, for drawing: element-to-view matrix (0..16), the TFACTOR colour (bytes
 /// / 255, alpha per FUN_1003d4f0) (16..20), UV offset (20, 21), frame (22), visible (23), projection depth bias
 /// (24), particles drawn (25), particle t (26), d (27), gravity (28..31), particle placement matrix columns
-/// (32..44); morphs: normalised weights (32..37); flares: screen point (25, 26) and vis (27).
-pub const OUT_WORDS: usize = 44;
+/// (32..44); morphs: normalised weights (32..37); flares: screen point (25, 26) and vis (27); lit elements in the
+/// two-light mode: the second light's direction (44..47).
+pub const OUT_WORDS: usize = 48;
 /// Per element back to the CPU (a frame late): sort key +0x12c, status bits, world position, rotation, scale,
 /// colour.
 pub const BACK_WORDS: usize = 29;
@@ -419,6 +420,22 @@ pub fn fx_lit_ref(
     ((cv * s).clamp(glam::Vec3::ZERO, glam::Vec3::ONE), l)
 }
 
+/// The two-light mode (bump mapping off, FUN_100467e0 0x10046cbd.., lights from FUN_1018a140) without a parent or a
+/// view: sat(Cv Ga + Cv sum Ld max(N.L, 0)) over the (travel direction, colour) pairs, N through `mv`'s inverse
+/// transpose, unnormalised.
+#[cfg(test)]
+pub fn fx_lit_two_ref(
+    cv: glam::Vec3,
+    ambient: glam::Vec3,
+    lights: [(glam::Vec3, glam::Vec3); 2],
+    mv: glam::Mat3,
+    n: glam::Vec3,
+) -> glam::Vec3 {
+    let nv = if mv.determinant() != 0.0 { mv.inverse().transpose() * n } else { glam::Vec3::ZERO };
+    let s = lights.iter().fold(ambient_ref(ambient), |s, (d, c)| s + *c * nv.dot(-d.normalize()).max(0.0));
+    (cv * s).clamp(glam::Vec3::ZERO, glam::Vec3::ONE)
+}
+
 /// Op 0x48's factor on the element's fade at distance `d` (0: behind the eye), record (r1, r2, r3, r4): FUN_1004a980
 /// case 0x1004b052 tests d < r1 (0), d < r2 (fading in), d < r3 (kept), d < r4 (fading out), else 0, in that order.
 #[cfg(test)]
@@ -650,7 +667,7 @@ pub fn update_ref(
 
 #[cfg(test)]
 mod lit_tests {
-    use super::{ambient_ref, crossfade_ref, fade_48, fx_lit_ref};
+    use super::{ambient_ref, crossfade_ref, fade_48, fx_lit_ref, fx_lit_two_ref};
     use glam::{Mat3, Mat4, Vec3};
 
     fn lit(mv: Mat3, n: Vec3, p: Option<Mat4>) -> (f32, Vec3) {
@@ -677,6 +694,32 @@ mod lit_tests {
         assert!(close(lit(Mat3::IDENTITY, Vec3::Y, None).0, 0.07874));
         let (c, l) = lit(Mat3::IDENTITY, Vec3::NEG_Y, Some(Mat4::from_translation(Vec3::new(100.0, 0.0, 0.0))));
         assert!(close(c, 0.08403) && (l - Vec3::new(-0.99995, 0.0099995, 0.0)).length() < 1e-5, "{c} {l}");
+    }
+
+    /// The two-light mode, same Cv / ambient, the sun 0xc0 x 1.4 from above and the moon 0x02 x 1.4 from below. An
+    /// up-facing face takes the sun alone, as with one light; both above the face add up. East Sarutabaruta's sea
+    /// sheet (`umi1`: normals (0, -1, 0), y scale -2^-26) has its normal 2^26 long and turned down: ambient only
+    /// under the sun alone, saturated by the moon under the horizon, however dim.
+    #[test]
+    fn two_light_cases() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let (cv, ga) = (Vec3::splat(128.0 / 255.0), Vec3::splat(80.0 / 255.0));
+        let sun = (Vec3::new(0.3, 0.9, 0.1), Vec3::splat(192.0 / 255.0 * 1.4));
+        let moon = (-sun.0, Vec3::splat(2.0 / 255.0 * 1.4));
+        let none = (Vec3::Y, Vec3::ZERO);
+        let two = |l, mv, n| fx_lit_two_ref(cv, ga, l, mv, n).x;
+        let ny = sun.0.normalize().y;
+        let up = 128.0 / 255.0 * (40.0 / 255.0 + 192.0 / 255.0 * 1.4 * ny);
+        assert!(close(two([sun, moon], Mat3::IDENTITY, Vec3::NEG_Y), up));
+        assert!(close(two([sun, none], Mat3::IDENTITY, Vec3::NEG_Y), up));
+        let both = 128.0 / 255.0 * (40.0 / 255.0 + (192.0 + 2.0) / 255.0 * 1.4 * ny);
+        assert!(close(two([sun, (sun.0, moon.1)], Mat3::IDENTITY, Vec3::NEG_Y), both));
+        let sea = Mat3::from_diagonal(Vec3::new(300.0, f32::from_bits(0xb280_0000), 300.0));
+        assert!(close(two([sun, none], sea, Vec3::NEG_Y), 128.0 / 255.0 * 40.0 / 255.0));
+        assert!(close(two([sun, moon], sea, Vec3::NEG_Y), 1.0));
+        // One light through the one-light reference agrees on the sheet.
+        let one = fx_lit_ref(cv, ga, sun.1, sun.0, Mat4::IDENTITY, None, sea, Vec3::NEG_Y).0.x;
+        assert!(close(one, 128.0 / 255.0 * 40.0 / 255.0));
     }
 
     /// A lit ground projection (gaps item 126), same Cv / ambient / light: the image's mesh under WORLD = S(0.25) L

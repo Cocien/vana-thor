@@ -17,8 +17,11 @@ struct Params {
     extra: vec4<f32>,
     // the zone's area light (DAT_106175ac, MODLOG "Effect area-light tint")
     area: vec4<f32>,
-    // FUN_100467e0's light: the background light's travel direction (world), w = the light count (0 or 1)
+    // FUN_100467e0's light: the background light's travel direction (world), w = 1 with a light
     light: vec4<f32>,
+    // Bump mapping off (zone +0x3949c == 0, FUN_1018a140): the second light's travel direction (the moon's), w = 1;
+    // `light` is then the sun's
+    light2: vec4<f32>,
     // The scene projection (update op 0x53)
     proj: mat4x4<f32>,
     // focal length on the 384-line reference (cam +0x2f4), scene depth bound (1) or not (0)
@@ -923,6 +926,13 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
         outs[ob + lo] = l.x;
         outs[ob + lo + 1u] = l.y;
         outs[ob + lo + 2u] = l.z;
+        // The second light of the two-light mode goes through the same matrix (0x10046d25, 0x10046d41).
+        if (p.light2.w > 0.0) {
+            let l2 = normalize((bm * vec4<f32>(p.light2.xyz, 1.0)).xyz);
+            outs[ob + 44u] = l2.x;
+            outs[ob + 45u] = l2.y;
+            outs[ob + 46u] = l2.z;
+        }
     }
     // CMoD3mSpecularElem (FUN_100412b0): the specular stage's texture matrix (bit 0: Rz(-a2) Ry(-(a1 + pi/2)) Rx(-a0),
     // times the camera rotation with bit 1; else Ry(-pi/2)) and the tint C (bit 0 clear: rgb = element x specular / 128
@@ -1056,6 +1066,8 @@ struct Draw {
     // (FUN_10188e00: trunc(min(a, 1) x 128) / 255)
     light_col: vec4<f32>,
     ambient: vec4<f32>,
+    // The second light's colour in the two-light mode (bump mapping off; w = 1 then), light_col being the first's
+    light_col2: vec4<f32>,
     // x: the textures' LOD bias while upscaling (render lod_bias), else 0.
     lod: vec4<f32>,
 };
@@ -1176,15 +1188,23 @@ fn fx_lit(e: u32, mv: mat4x4<f32>, n: vec3<f32>, cv: vec4<f32>) -> vec4<f32> {
     let k = dels[eb + E_KIND];
     if (d.light_col.w <= 0.0 || (dels[eb + E_FLAGS] & 0x10000u) == 0u || (k != DK_MORPH && k != DK_MESH)) { return cv; }
     let o = e * OUT_WORDS;
-    return lit_by(mat3x3<f32>(mv[0].xyz, mv[1].xyz, mv[2].xyz), n, cv, vec3<f32>(douts[o + 37u], douts[o + 38u], douts[o + 39u]));
+    return lit_by(mat3x3<f32>(mv[0].xyz, mv[1].xyz, mv[2].xyz), n, cv, vec3<f32>(douts[o + 37u], douts[o + 38u], douts[o + 39u]), o);
 }
 
-// The lit vertex colour under the 3x3 `m` (WORLD x VIEW) and the light's travel direction `l` in the same space.
-fn lit_by(m: mat3x3<f32>, n: vec3<f32>, cv: vec4<f32>, l: vec3<f32>) -> vec4<f32> {
+// The lit vertex colour under the 3x3 `m` (WORLD x VIEW) and the light's travel direction `l` in the same space;
+// `o` the element's out words, for the second light's direction (44..46) in the two-light mode. The normal is not
+// normalised, so a sheet scaled to nothing along its normal (East Sarutabaruta's sea, y scale -2^-26) lights by
+// 1 / s with the scale's sign: ambient only under a light on its modelled side, saturated by one on the other (the
+// light under the horizon in the two-light mode).
+fn lit_by(m: mat3x3<f32>, n: vec3<f32>, cv: vec4<f32>, l: vec3<f32>, o: u32) -> vec4<f32> {
     let cof = mat3x3<f32>(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
     let det = dot(m[0], cof[0]);
     let nv = select(vec3<f32>(0.0), cof * n / det, det != 0.0);
-    let s = d.ambient.rgb + d.light_col.rgb * max(dot(nv, -l), 0.0);
+    var s = d.ambient.rgb + d.light_col.rgb * max(dot(nv, -l), 0.0);
+    if (d.light_col2.w > 0.0) {
+        let l2 = vec3<f32>(douts[o + 44u], douts[o + 45u], douts[o + 46u]);
+        s = s + d.light_col2.rgb * max(dot(nv, -l2), 0.0);
+    }
     return vec4<f32>(clamp(cv.rgb * s, vec3<f32>(0.0), vec3<f32>(1.0)), cv.a);
 }
 
@@ -1489,7 +1509,7 @@ fn vs_mesh_rt(v: VIn, @builtin(instance_index) inst: u32) -> VOut {
     // unnormalised, so it arrives 4 times as long (for a rigid L); the light set under the identity VIEW turns with
     // the look-down view too, which leaves the dot product that of 0.25 L alone.
     var col = v.color;
-    if (gp_lit(e)) { col = lit_by(0.25 * l3, v.normal, v.color, vec3<f32>(douts[o + 41u], douts[o + 42u], douts[o + 43u])); }
+    if (gp_lit(e)) { col = lit_by(0.25 * l3, v.normal, v.color, vec3<f32>(douts[o + 41u], douts[o + 42u], douts[o + 43u]), o); }
     var out = vout(e, vp, col, v.uv, inst % PER_ELEM);
     out.clip = d.proj * vec4<f32>(vp, 1.0);
     return out;
