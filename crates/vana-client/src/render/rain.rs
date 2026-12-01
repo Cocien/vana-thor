@@ -80,10 +80,12 @@ impl Wetness {
 }
 
 /// (least the wet ground keeps of its colour, puddle cover 0..1, ripple brightness, sheen brightness) for Subtle (1)
-/// and Strong (2).
+/// and Strong (2). Strong's ripples are no brighter than Subtle's (photosensitivity: each ring is a brief, thin
+/// brightening, and a puddle sees a strong one under once a second; render/reflect.wgsl keeps the water's highlight
+/// from flashing too).
 pub fn params(strength: u32) -> [f32; 4] {
     match strength {
-        2 => [0.6, 0.45, 0.55, 0.7],
+        2 => [0.6, 0.45, 0.35, 0.7],
         _ => [0.75, 0.25, 0.35, 0.45],
     }
 }

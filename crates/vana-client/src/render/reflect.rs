@@ -557,6 +557,8 @@ pub struct Params {
     /// The sun's or moon's colour, and the ambient light's (rgb).
     pub sun_color: [f32; 4],
     pub ambient: [f32; 4],
+    /// The camera's motion lately (`Reflections::motion`; set by `draw`): x units a second, y radians a second.
+    pub motion: [f32; 4],
 }
 
 impl Params {
@@ -662,6 +664,24 @@ pub struct Reflections {
     /// layer's view to draw into, the whole array to read, and a depth buffer (cleared per plane).
     layer: Option<([u32; 2], Vec<wgpu::TextureView>, wgpu::TextureView, wgpu::TextureView)>,
     linear: wgpu::Sampler,
+    /// The camera at the last frame (eye, view direction, clock) and its motion lately (units and radians a second).
+    last_view: Option<(Vec3, Vec3, f32)>,
+    motion: [f32; 2],
+}
+
+/// The camera's motion as the water's ripples see it (reflect.wgsl `calm`): a jump in speed or turning counts at
+/// once, and it settles back over about this long (seconds), so ripples return gradually once the camera stops.
+const MOTION_SETTLE: f32 = 0.4;
+
+/// A frame's motion is taken as at most this (units and radians a second): faster is a cut or a teleport, and every
+/// ripple has calmed well before it (reflect.wgsl calm), so they return within a second after one.
+const MOTION_MAX: [f32; 2] = [30.0, 6.0];
+
+/// The camera's motion after a frame `dt` seconds on (`prev` lately, `speed` and `turn` this frame's): the larger of
+/// this frame's (capped) and the last decayed.
+pub fn motion_after(prev: [f32; 2], speed: f32, turn: f32, dt: f32) -> [f32; 2] {
+    let k = (-dt / MOTION_SETTLE).exp();
+    [speed.min(MOTION_MAX[0]).max(prev[0] * k), turn.min(MOTION_MAX[1]).max(prev[1] * k)]
 }
 
 /// The colour target: the shader's colour, premultiplied by its weight in alpha, over the frame (a highlight adds
@@ -860,6 +880,8 @@ impl Reflections {
             planes,
             layer: None,
             linear,
+            last_view: None,
+            motion: [0.0; 2],
         }
     }
 
@@ -988,6 +1010,23 @@ impl Reflections {
         params.info[3] = self.copied as u32 as f32;
         params.mirror_heights = self.mirrored.unwrap_or([NO_PLANE; 4]);
         params.set_levels(&self.levels);
+        // How fast the camera moves and turns (the ripples calm down with it). A frame drawn again at the same clock
+        // keeps the last; across a long gap (a pause, a zone change) the last only decays.
+        let (forward, clock) = (Vec3::from_slice(&params.forward[..3]), params.info[2]);
+        if let Some((e0, f0, c0)) = self.last_view {
+            let dt = clock - c0;
+            if dt > 1e-4 && dt < 0.5 {
+                let turn = f0.angle_between(forward);
+                let turn = if turn.is_finite() { turn } else { 0.0 };
+                self.motion = motion_after(self.motion, eye.distance(e0) / dt, turn / dt, dt);
+            } else if dt.abs() > 1e-4 {
+                self.motion = motion_after(self.motion, 0.0, 0.0, dt.abs());
+            }
+        }
+        if self.last_view.is_none_or(|l| l.2 != clock) {
+            self.last_view = Some((eye, forward, clock));
+        }
+        params.motion = [self.motion[0], self.motion[1], 0.0, 0.0];
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
         if ranges.iter().all(Vec::is_empty) {
             return;
@@ -1158,6 +1197,7 @@ mod tests {
             sun: [0.0, -1.0, 0.0, 0.0],
             sun_color: [0.0; 4],
             ambient: [0.0; 4],
+            motion: [0.0; 4],
         }
     }
 
@@ -1489,6 +1529,161 @@ mod tests {
         assert_eq!(pond_frame(&gpu, &mut r, none, shallow, n), [0, 0, 0], "Water and Reflections off");
         // Foam, lit by the ambient light and the sun's colour.
         assert!(shore[0] > 40 && shore[0] >= shore[2], "foam at the shore: {shore:?}");
+    }
+
+    /// The water's highlight never flashes (photosensitive epilepsy): reflect.wgsl's glint, run here on the CPU from
+    /// the shader's own tables and constants (`calm` and the footprint retyped), over a stretch of water under the sun
+    /// path at 75 frames a second: the camera standing, running and on a chocobo (5 and 10 units a second, along x and
+    /// z, 1.5 to 6 units up) and turning (1.6 and 3 radians a second); the water dark, middling and bright, the
+    /// highlight added in gamma or in linear. Counted per pixel as WCAG 2.3.1's general flash (a pair of opposing
+    /// changes of 10% of luminance, the darker under 0.8): at most once a second anywhere. Before this, standing: 7.8.
+    /// The reflection's ripples are as slow.
+    #[test]
+    fn glint_is_slow_and_soft() {
+        use std::f32::consts::TAU;
+        let wgsl = WGSL;
+        let consts = |name: &str| -> Vec<f32> {
+            let at = wgsl.find(&format!("const {name}:")).unwrap_or_else(|| panic!("{name}"));
+            let line = &wgsl[at..at + wgsl[at..].find(';').unwrap()];
+            line[line.find('=').unwrap() + 1..]
+                .split(['(', ')', ','])
+                .filter_map(|x| x.trim().parse::<f32>().ok())
+                .collect()
+        };
+        let table = |name: &str| -> Vec<[f32; 4]> {
+            let body = &wgsl[wgsl.find(&format!("// {name}")).unwrap()..wgsl.find(&format!("// END {name}")).unwrap()];
+            body.lines()
+                .filter_map(|l| l.trim().strip_prefix("vec4<f32>("))
+                .map(|l| {
+                    let v: Vec<f32> = l.split([',', ')']).filter_map(|x| x.trim().parse().ok()).collect();
+                    [v[0], v[1], v[2], v[3]]
+                })
+                .collect()
+        };
+        let (glints, ripples) = (table("GLINT_WAVES"), table("RIPPLE_WAVES"));
+        assert_eq!((glints.len(), ripples.len()), (4, 4));
+        for w in glints.iter().chain(&ripples) {
+            assert!(w[3] / TAU <= 0.3, "a ripple passes a point too often: {w:?}");
+        }
+        let (highlight, cap, slope) = (consts("HIGHLIGHT")[0], consts("GLINT_MAX")[0], consts("GLINT_SLOPE")[0]);
+        let (fine, hz) = (consts("RIPPLE_FINE"), consts("RIPPLE_HZ"));
+        let smooth = |a: f32, b: f32, x: f32| {
+            let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let proj11 = 1.0 / 0.5f32.tan();
+        // reflect.wgsl calm, glint_normal and glint, at 1080 lines.
+        let glint = |eye: Vec3, sun: Vec3, p: Vec3, t: f32, motion: [f32; 2]| -> f32 {
+            let to_p = p - eye;
+            let dist = to_p.length();
+            let v = to_p / dist;
+            let foot = dist * 2.0 / (proj11 * 1080.0) / v.y.max(0.05);
+            let mut g = glam::Vec2::ZERO;
+            for w in &glints {
+                let calm = (1.0 - smooth(fine[0], fine[1], foot * w[2] / TAU))
+                    * (1.0
+                        - smooth(hz[0], hz[1], (w[3] + w[2] * (motion[0] + motion[1] * dist) / v.y.max(0.05)) / TAU));
+                let ph = (w[0] * p.x + w[1] * p.z) * w[2] + t * w[3];
+                g += glam::Vec2::new(w[0], w[1]) * (ph.cos() * slope * calm);
+            }
+            let n = Vec3::new(g.x, -1.0, g.y).normalize();
+            let h = (sun - v).normalize();
+            let shine = 220.0 + (60.0 - 220.0) * (dist / 150.0).clamp(0.0, 1.0);
+            (highlight * n.dot(h).max(0.0).powf(shine)).min(cap)
+        };
+        // (speed, direction x / z, height, turn, pitch: radians a second, the camera nodding as a sine).
+        let cases = [
+            (0.0, [1.0, 0.0], 3.0, 0.0, 0.0),
+            (5.0, [1.0, 0.0], 3.0, 0.0, 0.0),
+            (5.0, [0.0, 1.0], 1.5, 0.0, 0.0),
+            (10.0, [1.0, 0.0], 6.0, 0.0, 0.0),
+            (10.0, [0.0, 1.0], 3.0, 0.0, 0.0),
+            (0.0, [1.0, 0.0], 3.0, 1.6, 0.0),
+            (0.0, [1.0, 0.0], 3.0, 3.0, 0.0),
+            (0.0, [1.0, 0.0], 3.0, 0.0, 0.4),
+        ];
+        let (fps, secs) = (75.0f32, 6.0f32);
+        let frames = (fps * secs) as usize;
+        let mut brightest = 0.0f32;
+        for (speed, dir, height, turn, pitch) in cases {
+            let mut worst = (0.0f32, 0.0f32, false, Vec3::ZERO);
+            for zi in 0..60 {
+                for xi in 0..12 {
+                    // A pixel's ray, fixed on screen while the camera moves and turns; the sun 20 units out on the path.
+                    let local = Vec3::new(-6.0 + xi as f32, height, 4.0 + zi as f32);
+                    let mut light = Vec::with_capacity(frames);
+                    for k in 0..frames {
+                        let t = k as f32 / fps;
+                        // Nodding 0.2 radians each way at `pitch` radians a second at most.
+                        let nod = if pitch > 0.0 { 0.2 * (pitch / 0.2 * t).sin() } else { 0.0 };
+                        let rot = glam::Quat::from_rotation_y(-turn * t) * glam::Quat::from_rotation_x(nod);
+                        let eye = Vec3::new(dir[0], 0.0, dir[1]) * speed * t + Vec3::new(0.0, -height, 0.0);
+                        let sun_ray = Vec3::new(0.0, height, 20.0).normalize();
+                        let sun = rot * Vec3::new(sun_ray.x, -sun_ray.y, sun_ray.z);
+                        let ray = rot * local.normalize();
+                        if ray.y <= 0.02 {
+                            light.push(0.0);
+                            continue;
+                        }
+                        let p = eye + ray * (height / ray.y);
+                        let s = glint(eye, sun, p, t, [speed, turn.max(pitch)]);
+                        brightest = brightest.max(s);
+                        light.push(s);
+                    }
+                    for base in [0.2f32, 0.5, 0.8] {
+                        for linear in [false, true] {
+                            let lum = |s: f32| if linear { base.powf(2.2) + s } else { (base + s).min(1.0).powf(2.2) };
+                            let (mut lo, mut hi, mut dir, mut changes) = (lum(light[0]), lum(light[0]), 0i32, 0u32);
+                            for &s in &light[1..] {
+                                let l = lum(s);
+                                lo = lo.min(l);
+                                hi = hi.max(l);
+                                // A change counts once the light has moved 0.1 from its last extreme the other way.
+                                if dir >= 0 && hi - l >= 0.1 && l < 0.8 {
+                                    (changes, dir, lo) = (changes + 1, -1, l);
+                                } else if dir <= 0 && l - lo >= 0.1 && lo < 0.8 {
+                                    (changes, dir, hi) = (changes + 1, 1, l);
+                                }
+                                if dir < 0 {
+                                    hi = l;
+                                } else if dir > 0 {
+                                    lo = l;
+                                }
+                            }
+                            let rate = changes as f32 / 2.0 / secs;
+                            if rate > worst.0 {
+                                worst = (rate, base, linear, local);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                worst.0 <= 1.0,
+                "{} flashes a second (water {}, linear {}, pixel {:?}) moving {speed} along {dir:?}, {height} up, \
+                 turning {turn}, nodding {pitch}",
+                worst.0,
+                worst.1,
+                worst.2,
+                worst.3
+            );
+        }
+        assert!(brightest <= cap + 1e-6, "{brightest}");
+        assert!(brightest > 0.05, "the sun path still shows: {brightest}");
+    }
+
+    /// The camera's motion counts at once and settles back.
+    #[test]
+    fn motion_jumps_and_settles() {
+        let m = motion_after([0.0; 2], 8.0, 2.0, 1.0 / 60.0);
+        assert_eq!(m, [8.0, 2.0]);
+        // A cut counts as fast, not as a teleport's speed.
+        assert_eq!(motion_after([0.0; 2], 40_000.0, 300.0, 1.0 / 60.0), MOTION_MAX);
+        let mut m = m;
+        for _ in 0..60 {
+            m = motion_after(m, 0.0, 0.0, 1.0 / 60.0);
+        }
+        assert!(m[0] < 8.0 * 0.1 && m[0] > 0.0, "{m:?}");
     }
 
     #[test]
