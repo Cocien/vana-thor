@@ -683,7 +683,7 @@ impl FxWater {
     }
 }
 
-/// A flat sheet of the zone's effects this far or more below a reflected sheet's plane lies under it (`water_first`). A
+/// A flat sheet of the zone's effects more than this far below a reflected sheet's plane lies under it (`water_first`). A
 /// sea is often drawn as sheets a few hundredths apart: Port Bastok's black `down` lies 0.06 under its `1sea`, off the
 /// water level, and must keep drawing before it. Anything else lies under a sheet from LEVEL_TOL below it, so an effect
 /// on a character wading in the water still draws over it.
