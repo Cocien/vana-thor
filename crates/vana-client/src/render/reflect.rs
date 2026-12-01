@@ -36,8 +36,9 @@ use glam::{Mat4, Vec3, Vec4};
 const TILE: f32 = 32.0;
 /// Water farther than this from the eye takes no reflection (the fog covers it).
 const REACH: f32 = 300.0;
-/// Open water at least this far from every shore (world units) is a sea: Water carries it out to the horizon.
-const OPEN_SEA: f32 = 48.0;
+/// Water that ends with no shore at least this far from every shore (world units) is a sea, for Water's horizon and
+/// waves: rivers and lakes end within 17 of one, the seas 23 or more out.
+const OPEN_SEA: f32 = 20.0;
 /// A face is flat when its normal is within about 18 degrees of straight up or down.
 const FLAT: f32 = 0.95;
 

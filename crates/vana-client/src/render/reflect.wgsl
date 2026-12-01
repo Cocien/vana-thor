@@ -273,6 +273,8 @@ fn to_uv(c: vec4<f32>) -> vec2<f32> {
 // render/shore.rs REACH and DEPTH: what the shore field holds at most.
 const SHORE_REACH: f32 = 12.0;
 const SHORE_DEPTH: f32 = 4.0;
+// How far from the shore a sea sheet takes no shore fade from what is drawn under it (world units).
+const SHORE_CLEAR: vec2<f32> = vec2<f32>(2.0, 6.0);
 
 // The distance from a surface point to the shore and the bed's depth under it (world units), from the collision
 // (render/shore.rs); far and deep off the field or in a zone without one.
@@ -463,6 +465,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         discard;
     }
     let surface = u.water.x > 0.5;
+    let sd = shore_at(i.world);
     var shore = 1.0;
     // How deep the water is under this point (straight down), and the ray's length through it; unknown (-1) for
     // water that draws its own depth.
@@ -475,6 +478,11 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         deep = under.y - i.world.y;
         through = max(along - dist, 0.0);
         shore = smoothstep(0.0, SHORE, deep);
+        // An open sea sheet with Water: the seabed's tiles end in a lip near the surface, whose fade drew a line across
+        // the sea. Away from the collision's shore there is none.
+        if (surface && u.shore.z > 0.0 && i.on_level < 1.5) {
+            shore = max(shore, smoothstep(SHORE_CLEAR.x, SHORE_CLEAR.y, sd.x));
+        }
         if (shore <= 0.0) {
             discard;
         }
@@ -588,7 +596,6 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         // Foam along the waterline: two drifting layers of noise, lace rather than a sheet, thickest at the line and
         // thinner over a deep bed; on a sea, waves washing in too.
         let near = clamp(1.0 - dist / 120.0, 0.0, 1.0);
-        let sd = shore_at(i.world);
         let reach = select(FOAM_EDGE * 1.5, WASH_REACH, sea);
         if (sd.x < reach && near > 0.0) {
             let t = u.info.z;
