@@ -26,3 +26,6 @@
   element with near - f + 0.0003 and far - f + 0.0003; shadow.rs `to_clip` takes the same shift in clip space;
   reflect.wgsl's `own` (the depth an effect sheet wrote for itself) is 0.0003 x (1 - z) / near plus two steps of
   Depth32Float. Blended scenery's ZBIAS 8 (FUN_1017c9c0 / FUN_1017de20) is a real ZBIAS and is not touched here.
+- The effect sheets' water keeps one slope of depth past `own` where nothing an effect drew stands in front (it kept
+  16, sized for the old slope), so its reflection no longer paints up the foot of a quay or pier the sea stops at
+  (Port San d'Oria's quay and arches, Buburimu, with Water High).
