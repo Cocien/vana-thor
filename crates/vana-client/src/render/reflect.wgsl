@@ -462,12 +462,12 @@ fn lump_shows(k: f32, foot: f32, sweep: f32) -> f32 {
     return far * (1.0 - smoothstep(RIPPLE_HZ.x, RIPPLE_HZ.y, sweep * k));
 }
 
-// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `still` its colour without its texture's fine detail (scenery water: the same), `d` the scene's depth
-// there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the depth test's
-// allowance. In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose bed the
-// frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the far sea's
-// horizon (Water, the zone's sea), the foam (Water, along the collision's waterline), then the highlight and the rain's
-// rings added (Water).
+// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `still` its colour
+// without its texture's fine detail (scenery water: the same), `d` the scene's depth there, `see_through` for water
+// that draws no depth (the scene's depth is the bed under it), `tol` the depth test's allowance. In layers, each over
+// the one before: the bed bent by the ripples (Water, scenery water whose bed the frame copy holds), the depth's own
+// colour (Water, see-through water), the reflection (Reflections), the far sea's horizon (Water, the zone's sea), the
+// foam (Water, along the collision's waterline), then the highlight and the rain's rings added (Water).
 fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32) -> vec4<f32> {
     var see_through = clear;
     // A face lying on another water face that wrote depth (`OWN_DEPTH`): the light that face adds is not added twice.
