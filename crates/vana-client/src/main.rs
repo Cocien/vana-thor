@@ -1926,6 +1926,8 @@ fn main() -> Result<()> {
                 // FFXI_EG_GRASS=1..3: Enhanced Graphics' Grass, all in reach built first.
                 let caps = enhanced::Caps::detect(&gpu.adapter.get_info());
                 let eg = enhanced::Enhanced::from_env().map(|e| e.gated(caps)).unwrap_or(enhanced::Enhanced::RETAIL);
+                // FFXI_EG_MODEL_DETAIL=1..3: Enhanced Graphics' Model Detail.
+                r.detail = render::cull::Detail::of(eg.model_detail);
                 if eg.grass != 0 {
                     // As the client: still with Environment Animation off; FFXI_SWAY_TICKS is its clock too, and
                     // FFXI_WET_GROUND's frames are soaked.

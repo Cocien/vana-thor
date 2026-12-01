@@ -46,6 +46,8 @@ pub struct View {
     pub far: f32,
     pub k: f32,
     pub voyage: Mat4,
+    /// Model Detail (render/cull.rs), as the scenery draws.
+    pub detail: super::cull::Detail,
 }
 
 impl View {
@@ -69,7 +71,7 @@ impl View {
             return false;
         }
         let band = inst.band;
-        if band[1] > 0.0 && !(d2 > band[0] && d2 <= band[1]) {
+        if !self.detail.shows(band, d2) {
             return false;
         }
         if voyaged {
@@ -207,6 +209,7 @@ mod tests {
             far: 0.0,
             k: 1.0,
             voyage: Mat4::IDENTITY,
+            detail: crate::render::cull::Detail::RETAIL,
         };
         let r = s.resolve(&view, |_| false);
         // Placement 1 is off to the side (not drawn): 2 takes 0's light; the queued 3 comes after 4.
