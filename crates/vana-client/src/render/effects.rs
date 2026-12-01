@@ -1689,22 +1689,26 @@ impl EffectsGpu {
         let elem = |e: u32| {
             (e & crate::fx::TRAIL_ITEM == 0).then(|| fx.elems.get(e as usize).and_then(|c| c.as_ref())).flatten()
         };
+        // A flat mesh of the zone's effects (as the plain mesh draw reflects: not specular): its plane and reach.
+        let flat = |e: u32| {
+            let c = elem(e).filter(|c| fx.zone_owned(c.inst))?;
+            let Draw::Mesh(id) = c.draw else { return None };
+            let m = self.meshes.get(id as usize)?.as_ref()?;
+            // stage_walk's specular draws (SpecGrouped / SpecFlat) take the specular path, not reflected.
+            if c.spec.is_some() && !m.mmb {
+                return None;
+            }
+            let (reach, ly) = m.flat?;
+            let b = c.back?;
+            Some((b.world + glam::Vec3::Y * ly * b.scale.y, reach * b.scale.x.abs().max(b.scale.z.abs())))
+        };
         crate::render::reflect::water_first(
             items,
-            |e| {
-                let c = elem(e).filter(|c| fx.zone_owned(c.inst))?;
-                let Draw::Mesh(id) = c.draw else { return None };
-                let m = self.meshes.get(id as usize)?.as_ref()?;
-                // stage_walk's specular draws (SpecGrouped / SpecFlat) take the specular path, not reflected.
-                if c.spec.is_some() && !m.mmb {
-                    return None;
-                }
-                let (reach, ly) = m.flat?;
-                let b = c.back?;
-                let plane = b.world + glam::Vec3::Y * ly * b.scale.y;
-                w.surface(plane.y, eye.y).then(|| (plane, reach * b.scale.x.abs().max(b.scale.z.abs())))
+            |e| flat(e).filter(|(plane, _)| w.surface(plane.y, eye.y)),
+            |e| match flat(e) {
+                Some((plane, _)) => Some((plane, crate::render::reflect::UNDER_SHEET)),
+                None => elem(e).and_then(|c| c.back).map(|b| (b.world, crate::render::reflect::LEVEL_TOL)),
             },
-            |e| elem(e).and_then(|c| c.back).map(|b| b.world),
         )
     }
 

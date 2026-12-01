@@ -330,11 +330,30 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     let t = textureSample(fx_tex, fx_samp, i.uv);
     let n = cross(dpdx(i.world), dpdy(i.world));
     // The effects' depth bias (render/effects.rs ZBIAS, -15 constant and slope): an opaque mesh wrote its depth that
-    // much nearer than it lies.
+    // much nearer than it lies. `own` takes off the largest a GPU may apply (its slope as the gradient's length; `max`
+    // is the least), so a sheet's own depth never fades it.
     let slope = max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z)));
-    let bias = 16.0 * slope + 2e-6;
+    let own = ZBIAS * length(vec2<f32>(dpdx(i.pos.z), dpdy(i.pos.z))) + 2e-6;
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
+    // A sheet lying just under another that an effect drew with its depth (a sea drawn as a few sheets: Port Bastok's
+    // col1 0.03 under 1sea) is one surface with it and keeps its reflection, fading out over SHEET_STACK of height
+    // between them (Selbina's sea1 0.1 under sea2 and Mhaura's scol under sea2 are hidden, as retail's depth test
+    // hides them). The gap is measured as a height, the same at every distance: an extra slope of the bias grows with
+    // the distance, which hid col1's reflection near the eye and showed it past a hard line; and the fade, not a cut,
+    // keeps a gap near the limit from flipping pixel by pixel.
+    // Where nothing an effect drew stands in front, the test keeps one slope past the bias, and an opaque sheet's look
+    // fades out over that margin (a post's or a rock's foot just in front of it).
+    var tol = 16.0 * slope + 2e-6;
+    var keep = select(1.0, 1.0 - smoothstep(0.25, 1.0, (i.pos.z - d - own) / max(slope, 1e-9)), FX_OPAQUE);
+    if (d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x) {
+        let v = normalize(i.world - u.eye.xyz);
+        let w_own = linear(i.pos.z);
+        let dz_dw = u.fog.z * u.fog.w / ((u.fog.w - u.fog.z) * w_own * w_own);
+        let per_height = max(dot(v, u.forward.xyz), 1e-3) / max(v.y, 0.02) * dz_dw;
+        tol = own + SHEET_STACK.y * per_height;
+        keep = 1.0 - smoothstep(SHEET_STACK.x, SHEET_STACK.y, (i.pos.z - d - own) / per_height);
+    }
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
@@ -344,15 +363,8 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     // Its alpha over the whole texture, read at a fixed point: no scroll moves it (a stream's sheets scroll their alpha
     // fast).
     let mean_a = i.water.a * textureSampleLevel(fx_tex, layer_samp, vec2<f32>(0.5), MEAN_LOD).a;
-    let c = water(i, i.water * t, still, mean_a, d, size, !FX_OPAQUE, bias);
-    // An opaque sheet just under another that wrote its depth first (Mhaura's scol under sea2, 0.1 apart): the test's
-    // margin lets it show toward the horizon only, in a band with a hard edge. Its look fades out over that margin, as
-    // it does where anything else stands just in front of it (a post's or a rock's foot). The bias taken off is the
-    // largest a GPU may apply (its slope as the gradient's length; `max` is the least), so the sheet's own depth never
-    // fades it.
-    let own = ZBIAS * length(vec2<f32>(dpdx(i.pos.z), dpdy(i.pos.z))) + 2e-6;
-    let under = (i.pos.z - d - own) / max(slope, 1e-9);
-    return c * select(1.0, 1.0 - smoothstep(0.25, 1.0, under), FX_OPAQUE);
+    // Premultiplied: the fade scales the whole look.
+    return water(i, i.water * t, still, mean_a, d, size, !FX_OPAQUE, tol) * keep;
 }
 
 // Enhanced Graphics' Water (the surface's own look; tuned from xi-on-anything's published water defaults).
@@ -391,6 +403,10 @@ const SHALLOW: f32 = 2.5;
 const WASH_REACH: f32 = 5.0;
 const WASH_PERIOD: f32 = 7.0;
 const WASH_WIDTH: f32 = 0.6;
+// An effect sheet this little under another that an effect drew with its depth (world units, straight down) shows its
+// reflection fully up to x and not at all past y (`fs_fx`): Port Bastok's 1sea and col1 lie 0.03 apart, Selbina's sea2
+// and sea1 0.1.
+const SHEET_STACK: vec2<f32> = vec2<f32>(0.04, 0.08);
 // A depth under the surface less than this is the surface's own (a water face that writes depth on the same plane).
 const OWN_DEPTH: f32 = 0.01;
 // The sea out to the horizon: where the fog hides the far sea, it takes the sky at the horizon this strongly (so it
