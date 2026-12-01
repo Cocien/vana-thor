@@ -40,6 +40,7 @@ pub struct Settings {
     pub grass_plants: std::collections::BTreeMap<String, u32>,
     pub reflections: bool,
     pub reflect_floors: bool,
+    pub water: u32,
     pub bloom: u32,
     pub height_fog: u32,
     pub god_rays: u32,
@@ -102,6 +103,7 @@ impl Settings {
             grass_plants: c.grass_plants.clone(),
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
+            water: c.water,
             bloom: c.bloom,
             height_fog: c.height_fog,
             god_rays: c.god_rays,
@@ -160,6 +162,7 @@ impl Settings {
         c.grass_plants = self.grass_plants.clone();
         c.reflections = self.reflections;
         c.reflect_floors = self.reflect_floors;
+        c.water = self.water;
         c.bloom = self.bloom;
         c.height_fog = self.height_fog;
         c.god_rays = self.god_rays;
@@ -237,6 +240,8 @@ enum Val {
     /// How much of it a plant of grasslib::PLANTS is (config `grass_plants`).
     GrassPlant(usize),
     Reflections,
+    /// Enhanced Graphics' Water (config `water`).
+    Water,
     Bloom,
     HeightFog,
     GodRays,
@@ -904,6 +909,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
+            "Water",
+            "Water gets a life of its own: the sun and moon glint on its ripples, you see the bottom through clear shallows while deep water darkens, foam gathers at the shore, and rain rings it. Works with or without Reflections (not retail).",
+            Water,
+            &[(0, "Retail"), (1, "Enhanced")],
+            Now,
+        ),
+        row(
             "Draw Distance",
             "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
             DrawDistance,
@@ -1461,6 +1473,7 @@ impl SettingsUi {
             Val::GrassRange => self.s.grass_range,
             Val::GrassPlant(i) => crate::grasslib::shares(&self.s.grass_plants)[i].into(),
             Val::Reflections => self.s.reflections as u32 + (self.s.reflections && self.s.reflect_floors) as u32,
+            Val::Water => self.s.water,
             Val::Bloom => self.s.bloom,
             Val::HeightFog => self.s.height_fog,
             Val::GodRays => self.s.god_rays,
@@ -1565,6 +1578,7 @@ impl SettingsUi {
                 }
             }
             Val::Reflections => (self.s.reflections, self.s.reflect_floors) = (x != 0, x >= 2),
+            Val::Water => self.s.water = x,
             Val::Bloom => self.s.bloom = x,
             Val::HeightFog => self.s.height_fog = x,
             Val::GodRays => self.s.god_rays = x,
@@ -3863,6 +3877,7 @@ mod tests {
             "Lighting",
             "Shadows",
             "Bloom",
+            "Water",
             "Draw Distance",
             "Model Detail",
             "Grass",

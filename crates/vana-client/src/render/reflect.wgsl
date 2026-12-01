@@ -21,6 +21,14 @@ struct Params {
     // water found in flat colours instead (FFXI_REFLECT_DEBUG).
     levels: array<vec4<f32>, 16>,
     counts: vec4<f32>,
+    // Enhanced Graphics' Water: x 1 for the surface's own look, y 1 for the reflections, z how much rain is falling,
+    // w the rain's clock (seconds).
+    water: vec4<f32>,
+    // The way to the sun or moon (unit, y down); w how strongly it glints (0: none).
+    sun: vec4<f32>,
+    // The sun's or moon's colour, and the ambient light's (gamma).
+    sun_color: vec4<f32>,
+    ambient: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -225,14 +233,38 @@ fn to_uv(c: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
 }
 
+// How deep the ground under the scene's depth `d` lies below the surface point (y grows downward), along the pixel's
+// ray: the water's depth there when the water draws no depth of its own.
+fn under_depth(i: VOut, d: f32) -> f32 {
+    let to_p = i.world - u.eye.xyz;
+    let v = normalize(to_p);
+    let along = linear(d) / max(dot(v, u.forward.xyz), 1e-3);
+    return u.eye.y + v.y * along - i.world.y;
+}
+
+// How fast that depth grows across the surface (depth per world unit), from the screen derivatives; called before any
+// branch (uniform control flow). Wide flat shallows barely change, a bank or a post sharply.
+fn depth_slope(i: VOut, deep: f32) -> f32 {
+    let sx = abs(dpdx(deep)) / max(length(dpdx(i.world.xz)), 1e-4);
+    let sy = abs(dpdy(deep)) / max(length(dpdy(i.world.xz)), 1e-4);
+    return max(sx, sy);
+}
+
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
-    if (i.kind > 0.0) {
-        return floor_reflection(i, d, size);
+    // Water only (a uniform branch, so still uniform control flow for the derivatives).
+    var slope = 0.0;
+    if (u.water.x > 0.5) {
+        slope = depth_slope(i, under_depth(i, d));
     }
-    return water(i, i.water, d, size, i.kind == 0.0, 1e-6);
+    if (i.kind > 0.0) {
+        // Premultiplied, as the target blends.
+        let f = floor_reflection(i, d, size);
+        return vec4<f32>(f.rgb * f.a, f.a);
+    }
+    return water(i, i.water, d, size, i.kind == 0.0, 1e-6, slope);
 }
 
 // An effect water mesh: its texture times its colour is the water's own; only where it is flat and on a level.
@@ -246,15 +278,135 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     let bias = 16.0 * max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z))) + 2e-6;
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
+    // Water only (a uniform branch, so still uniform control flow for the derivatives).
+    var slope = 0.0;
+    if (u.water.x > 0.5) {
+        slope = depth_slope(i, under_depth(i, d));
+    }
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
-    return water(i, i.water * t, d, size, !FX_OPAQUE, bias);
+    return water(i, i.water * t, d, size, !FX_OPAQUE, bias, slope);
 }
 
-// The reflection on a water pixel: `own` the water's colour and alpha, `d` the scene's depth there, `fade_shallow`
-// for see-through water (the scene's depth is the bed under it), `tol` the depth test's allowance.
-fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, fade_shallow: bool, tol: f32) -> vec4<f32> {
+// Enhanced Graphics' Water (the surface's own look; tuned from xi-on-anything's published water defaults).
+// The sun's or moon's highlight on the ripples, at its brightest.
+const HIGHLIGHT: f32 = 2.0;
+// The glints' ripples tilt the surface this much more than the reflections' (a sharp sun path needs steep facets).
+const GLINT_TILT: f32 = 4.0;
+// Refraction: the bed seen through clear water shifts by the ripples' slope times this (screen fraction), at most a
+// unit of water deep, less with distance.
+const REFRACT: f32 = 0.05;
+// Clarity: the water's own colour, darkened, covers the bed over this much water (world units along the ray), up to
+// DEEP_MAX of it.
+const CLARITY: f32 = 3.0;
+const DEEP_MAX: f32 = 0.65;
+const DEEP_SHADE: f32 = 0.45;
+// Foam: how much, how deep the water may be under it and how far out from the waterline it reaches (world units), and
+// how bright (times the light on it).
+const FOAM: f32 = 0.6;
+const FOAM_WIDTH: f32 = 0.4;
+const FOAM_REACH: f32 = 1.2;
+const FOAM_LIGHT: f32 = 0.75;
+// A depth under the surface less than this is the surface's own (a water face that writes depth on the same plane),
+// and foam needs the water to deepen at least FOAM_SLOPE units per unit across the surface (a bank, not a flat).
+const OWN_DEPTH: f32 = 0.01;
+const FOAM_SLOPE: vec2<f32> = vec2<f32>(0.03, 0.1);
+// Rain rings show within this distance (they would only shimmer farther out), this strongly.
+const RAIN_NEAR: f32 = 30.0;
+const RAIN_TILT: f32 = 0.015;
+const RAIN_LIGHT: f32 = 0.6;
+
+// A hash of a grid cell, and its low bits as 0..1 (as render/rain.rs).
+fn whash(c: vec2<i32>) -> u32 {
+    var h = bitcast<u32>(c.x) * 0x8da6b343u ^ bitcast<u32>(c.y) * 0xd8163841u;
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    return h ^ (h >> 15u);
+}
+
+fn wunit(h: u32) -> f32 {
+    return f32(h & 0xffffu) / 65535.0;
+}
+
+// Smooth value noise 0..1 over the surface (x, z).
+fn wnoise(g: vec2<f32>) -> f32 {
+    let c = vec2<i32>(floor(g));
+    let f = fract(g);
+    let s = f * f * (3.0 - 2.0 * f);
+    let a = wunit(whash(c));
+    let b = wunit(whash(c + vec2<i32>(1, 0)));
+    let d = wunit(whash(c + vec2<i32>(0, 1)));
+    let e = wunit(whash(c + vec2<i32>(1, 1)));
+    return mix(mix(a, b, s.x), mix(d, e, s.x), s.y);
+}
+
+// The rain's rings at surface point g (x, z), 0..1: each cell has one drop landing at a time, at a place and moment
+// of its own, whose ring widens and fades (as render/rain.rs ripples, the same drops).
+const RAIN_CELL: f32 = 0.9;
+fn rings(g: vec2<f32>, t: f32) -> f32 {
+    let c = vec2<i32>(floor(g / RAIN_CELL));
+    var sum = 0.0;
+    for (var j = -1; j <= 1; j++) {
+        for (var i = -1; i <= 1; i++) {
+            let k = c + vec2<i32>(i, j);
+            let h = whash(k);
+            let period = 0.8 + 0.6 * wunit(h >> 16u);
+            let n = t / period + wunit(h);
+            let age = fract(n);
+            let h2 = whash(k * 7 + vec2<i32>(i32(floor(n)) & 1023, 31));
+            let at = (vec2<f32>(k) + 0.15 + 0.7 * vec2<f32>(wunit(h2), wunit(h2 >> 16u))) * RAIN_CELL;
+            let r = distance(g, at);
+            let x = (r - age * 0.55) / 0.045;
+            sum += exp(-x * x) * (1.0 - age) * (1.0 - age);
+        }
+    }
+    return min(sum, 1.0);
+}
+
+// The glints' surface: the reflections' waves tilted further, with two finer ones, faded out more slowly with
+// distance (far off, the highlight widens instead: `glint`).
+fn glint_normal(p: vec3<f32>, dist: f32) -> vec3<f32> {
+    let t = u.info.z;
+    var g = vec2<f32>(0.0);
+    let waves = array<vec4<f32>, 6>(
+        vec4<f32>(0.80, 0.60, 1.70, 1.10),
+        vec4<f32>(-0.55, 0.83, 2.60, 1.45),
+        vec4<f32>(0.20, -0.98, 4.10, 1.90),
+        vec4<f32>(-0.93, -0.37, 6.30, 2.40),
+        vec4<f32>(0.64, -0.77, 9.70, 2.90),
+        vec4<f32>(-0.17, 0.99, 13.9, 3.40),
+    );
+    for (var i = 0; i < 6; i = i + 1) {
+        let w = waves[i];
+        let ph = dot(w.xy, p.xz) * w.z + t * w.w * w.z;
+        g = g + w.xy * (cos(ph) * 0.012 * GLINT_TILT);
+    }
+    let k = clamp(1.0 - dist / 200.0, 0.2, 1.0);
+    return normalize(vec3<f32>(g.x * k, -1.0, g.y * k));
+}
+
+// The sun's or moon's highlight on the surface (target colour, added): tight near the eye, wider far off, where the
+// ripples are too small to see and only their sparkle shows.
+fn glint(n: vec3<f32>, v: vec3<f32>, dist: f32) -> vec3<f32> {
+    if (u.sun.w <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let h = normalize(u.sun.xyz - v);
+    let shine = mix(900.0, 120.0, clamp(dist / 150.0, 0.0, 1.0));
+    let s = pow(max(dot(n, h), 0.0), shine);
+    return to_target(min(u.sun_color.rgb, vec3<f32>(1.0))) * (HIGHLIGHT * u.sun.w * s);
+}
+
+// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `d` the scene's depth
+// there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the depth test's
+// allowance, `slope` how fast the water deepens across the surface (depth_slope). In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose bed the
+// frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the foam
+// (Water, see-through water at the shore), then the highlight and the rain's rings added (Water).
+fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32, slope: f32) -> vec4<f32> {
+    var see_through = clear;
+    // A face lying on another water face that wrote depth (`OWN_DEPTH`): the light that face adds is not added twice.
+    var twin = false;
     // The depth test, against the scene with a small margin (the water draws no depth here, and opaque water's own
     // depth is in it already, placed by the GPU from the same data, or biased nearer for an effect mesh).
     let w_scene = linear(d);
@@ -268,52 +420,148 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, fade_shallow: bool, t
     if (v.y <= 0.0) {
         discard;
     }
+    let surface = u.water.x > 0.5;
     var shore = 1.0;
-    if (fade_shallow) {
+    // How deep the water is under this point (straight down), and the ray's length through it; unknown (-1) for
+    // water that draws its own depth.
+    var deep = -1.0;
+    var through = -1.0;
+    if (see_through) {
         // How far below the surface the scene behind it lies (y grows downward): the water's depth along this ray.
-        let under = u.eye.xyz + v * (w_scene / max(dot(v, u.forward.xyz), 1e-3));
-        shore = smoothstep(0.0, SHORE, under.y - i.world.y);
+        let along = w_scene / max(dot(v, u.forward.xyz), 1e-3);
+        let under = u.eye.xyz + v * along;
+        deep = under.y - i.world.y;
+        through = max(along - dist, 0.0);
+        shore = smoothstep(0.0, SHORE, deep);
         if (shore <= 0.0) {
             discard;
         }
-    }
-    let n = ripple_normal(i.world, dist);
-    var r = reflect(v, n);
-    r.y = min(r.y, -0.02);
-    r = normalize(r);
-
-    var colour = to_target(sky(r));
-    if (u.info.w > 0.5) {
-        let b = march(i.world, r, RAY, size, jitter(i.pos.xy));
-        if (b > 0.0) {
-            let uv = to_uv(project(i.world + r * b));
-            let texel = vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0));
-            let hit_rgb = textureLoad(scene, texel, 0).rgb;
-            // Faded toward the sky near the screen's edges and the ray's end.
-            let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-            let from_scene = smoothstep(0.0, 0.08, edge) * (1.0 - smoothstep(0.7, 1.0, b / RAY));
-            // The copy holds target values; the sky is gamma-space: brought to the target above.
-            colour = mix(colour, hit_rgb, from_scene);
+        if (deep < OWN_DEPTH) {
+            // The depth there is the surface's own (a water face on the same plane wrote it), not a bed: no bed,
+            // foam or shallows; the shore fade stays, as with Reflections alone.
+            see_through = false;
+            twin = true;
+            deep = -1.0;
+            through = -1.0;
         }
     }
-    // The water's hue at full brightness (its colour is gamma bytes, as the target's when the shaders encode it).
-    let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
-    colour = colour * mix(vec3<f32>(1.0), hue, TINT);
-    let cos_i = clamp(dot(n, -v), 0.0, 1.0);
-    let fresnel = F0 + (1.0 - F0) * pow(1.0 - cos_i, 5.0);
-    let fog = clamp((u.fog.y - dist) / max(u.fog.y - u.fog.x, 1e-3), 0.0, 1.0);
-    // The water's alpha says how much of the bed shows through it, not how much it reflects: it only fades the
-    // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
+    var n = ripple_normal(i.world, dist);
+    // Water's surface: the glints' steeper ripples (`gn`), and the rain's rings tilting both (and brightening it a
+    // little, `ring`).
+    var gn = n;
+    var ring = 0.0;
+    let rain = u.water.z * clamp(1.0 - dist / RAIN_NEAR, 0.0, 1.0);
+    if (surface) {
+        if (u.sun.w > 0.0 || (see_through && i.on_level > 1.5)) {
+            gn = glint_normal(i.world, dist);
+        }
+        if (rain > 0.0) {
+            let g = i.world.xz;
+            let t = u.water.w;
+            let e = 0.03;
+            ring = rings(g, t);
+            let gx = (rings(g + vec2<f32>(e, 0.0), t) - ring) / e;
+            let gz = (rings(g + vec2<f32>(0.0, e), t) - ring) / e;
+            let tilt = vec3<f32>(gx, 0.0, gz) * (RAIN_TILT * rain);
+            n = normalize(n + tilt);
+            gn = normalize(gn + tilt);
+        }
+    }
+
+    // Premultiplied colour and weight, built in layers.
+    var rgb = vec3<f32>(0.0);
+    var a = 0.0;
     let alpha = smoothstep(0.0, COVER, own.a);
-    let w = min(fresnel, MAX_WEIGHT) * alpha * fog;
-    // A mirrored character over it, bent by the ripples.
-    let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
-    let wc = mix(w, max(w, CHARACTER * alpha * fog), ch.a);
+    let fog = clamp((u.fog.y - dist) / max(u.fog.y - u.fog.x, 1e-3), 0.0, 1.0);
+    // The bed and the depth's colour: scenery water only. The frame copy was taken with it drawn (an effect sheet draws
+    // after it), and its bed is the ground under it; an open sea sheet's often ends short of the sheet, which
+    // would draw the seabed's edge across the sea.
+    if (surface && see_through && i.on_level > 1.5) {
+        // The bed bent by the ripples. A shifted look-up that lands on something in front of the water keeps the
+        // straight one.
+        if (u.info.w > 0.5) {
+            let k = REFRACT * clamp(deep, 0.0, 1.0) / (1.0 + dist / 20.0);
+            var px = clamp(i.pos.xy + gn.xz * k * size.y, vec2<f32>(0.0), size - 1.0);
+            if (linear(textureLoad(depth, vec2<i32>(px), 0).x) <= linear(i.pos.z)) {
+                px = i.pos.xy;
+            }
+            let bed = alpha * fog * shore;
+            rgb = textureLoad(scene, vec2<i32>(px), 0).rgb * bed;
+            a = bed;
+        }
+        // The depth's own colour: the water's, darker, over the bed with the ray's length through the water.
+        let deep_w = DEEP_MAX * (1.0 - exp(-through / CLARITY)) * alpha * fog;
+        let deep_c = to_target(own.rgb) * DEEP_SHADE;
+        rgb = rgb * (1.0 - deep_w) + deep_c * deep_w;
+        a = a + deep_w * (1.0 - a);
+    }
+
+    if (u.water.y > 0.5) {
+        var r = reflect(v, n);
+        r.y = min(r.y, -0.02);
+        r = normalize(r);
+
+        var colour = to_target(sky(r));
+        if (u.info.w > 0.5) {
+            let b = march(i.world, r, RAY, size, jitter(i.pos.xy));
+            if (b > 0.0) {
+                let uv = to_uv(project(i.world + r * b));
+                let texel = vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0));
+                let hit_rgb = textureLoad(scene, texel, 0).rgb;
+                // Faded toward the sky near the screen's edges and the ray's end.
+                let edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+                let from_scene = smoothstep(0.0, 0.08, edge) * (1.0 - smoothstep(0.7, 1.0, b / RAY));
+                // The copy holds target values; the sky is gamma-space: brought to the target above.
+                colour = mix(colour, hit_rgb, from_scene);
+            }
+        }
+        // The water's hue at full brightness (its colour is gamma bytes, as the target's when the shaders encode it).
+        let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
+        colour = colour * mix(vec3<f32>(1.0), hue, TINT);
+        let cos_i = clamp(dot(n, -v), 0.0, 1.0);
+        let fresnel = F0 + (1.0 - F0) * pow(1.0 - cos_i, 5.0);
+        // The water's alpha says how much of the bed shows through it, not how much it reflects: it only fades the
+        // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
+        let w = min(fresnel, MAX_WEIGHT) * alpha * fog;
+        // A mirrored character over it, bent by the ripples.
+        let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
+        let wc = mix(w, max(w, CHARACTER * alpha * fog), ch.a) * shore;
+        rgb = rgb * (1.0 - wc) + mix(colour, ch.rgb, ch.a) * wc;
+        a = a + wc * (1.0 - a);
+    }
+
+    if (surface) {
+        // Foam where the water is shallow at the shore: two drifting layers of noise, thinning out as it deepens.
+        // Lace, not a sheet: broken by the noise everywhere, thickest at the waterline. The waterline is where the
+        // water's depth runs out: this far off at the rate it deepens, so wide flat shallows (a bank level with the
+        // surface) take none, only their edges.
+        let near = clamp(1.0 - dist / 120.0, 0.0, 1.0);
+        let out = deep / max(slope, 1e-3);
+        if (see_through && deep < FOAM_WIDTH && out < FOAM_REACH && near > 0.0) {
+            let edge = (1.0 - smoothstep(0.0, FOAM_WIDTH, deep)) * (1.0 - smoothstep(0.0, FOAM_REACH, out));
+            let band = edge * edge;
+            let t = u.info.z;
+            let p = i.world.xz;
+            let lumps = wnoise(p * 1.7 + vec2<f32>(t * 0.21, t * 0.13)) * 0.6
+                + wnoise(p * 4.3 - vec2<f32>(t * 0.17, t * 0.29)) * 0.4;
+            let bank = smoothstep(FOAM_SLOPE.x, FOAM_SLOPE.y, slope);
+            let f = FOAM * smoothstep(0.45, 0.75, lumps * 0.7 + band * 0.5) * band * bank * alpha * fog * near;
+            let lit = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
+            rgb = rgb * (1.0 - f) + to_target(lit * FOAM_LIGHT) * f;
+            a = a + f * (1.0 - a);
+        }
+        // The highlight and the rings' light, added.
+        let lit = alpha * fog * shore;
+        rgb = rgb + glint(gn, v, dist) * lit;
+        // The rings show on shallows too (the drops land there).
+        let lamp = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
+        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * alpha * fog * select(1.0, 0.0, twin));
+    }
     // FFXI_REFLECT_DEBUG: the water found, scenery magenta and effect meshes cyan, at half strength.
     if (u.counts.y > 0.5) {
-        return vec4<f32>(select(vec3<f32>(0.0, 1.0, 1.0), vec3<f32>(1.0, 0.0, 1.0), i.on_level > 1.5), 0.5);
+        return vec4<f32>(select(vec3<f32>(0.0, 1.0, 1.0), vec3<f32>(1.0, 0.0, 1.0), i.on_level > 1.5) * 0.5, 0.5);
     }
-    return vec4<f32>(mix(colour, ch.rgb, ch.a), wc * shore);
+    return vec4<f32>(rgb, a);
 }
 
 // The first scene point the reflected ray from `p` along `r` meets on screen within `reach`, as its distance along the

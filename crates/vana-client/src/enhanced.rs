@@ -68,6 +68,8 @@ pub struct Enhanced {
     pub grass_plants: crate::grasslib::Shares,
     pub reflections: bool,
     pub reflect_floors: bool,
+    /// 0 Retail, 1 Enhanced.
+    pub water: u32,
     pub material_maps: u32,
     pub bloom: u32,
     pub height_fog: u32,
@@ -98,6 +100,7 @@ impl Enhanced {
         grass_plants: crate::grasslib::DEFAULT,
         reflections: false,
         reflect_floors: false,
+        water: 0,
         material_maps: 0,
         bloom: 0,
         height_fog: 0,
@@ -125,6 +128,7 @@ impl Enhanced {
             grass_plants: crate::grasslib::shares(&c.grass_plants),
             reflections: c.reflections,
             reflect_floors: c.reflect_floors,
+            water: c.water,
             material_maps: c.material_maps,
             bloom: c.bloom,
             height_fog: c.height_fog,
@@ -192,6 +196,7 @@ impl Enhanced {
         }
         flag("REFLECTIONS", &mut e.reflections)?;
         flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
+        num("WATER", &mut e.water)?;
         num("MATERIAL_MAPS", &mut e.material_maps)?;
         // Off or On (config migrate_material_maps); the tools' own strength is FFXI_MATERIAL_STRENGTH.
         e.material_maps = e.material_maps.min(1);
@@ -251,11 +256,12 @@ mod tests {
             ssao: true,
             draw_distance: 0,
             model_detail: 3,
+            water: 1,
             ..Config::default()
         };
         let on = Enhanced::effective(&c, Caps { enhanced: true });
         assert_eq!((on.shadows, on.lighting, on.bloom, on.ssao, on.draw_distance), (3, 1, 2, true, 0));
-        assert_eq!(on.model_detail, 3);
+        assert_eq!((on.model_detail, on.water), (3, 1));
         let off = Enhanced::effective(&c, Caps { enhanced: false });
         assert!(off.is_retail() && off.draw_distance == 100 && off.model_detail == 0);
         assert_eq!((c.shadows, c.lighting), (3, 1));
@@ -273,8 +279,9 @@ mod tests {
             move |k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
         };
         assert!(Enhanced::from_vars(vars(&[])).unwrap().is_retail());
-        let e = Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "2"), ("FFXI_EG_SSAO", "1")])).unwrap();
-        assert_eq!((e.shadows, e.ssao, e.lighting), (2, true, 0));
+        let e = Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "2"), ("FFXI_EG_SSAO", "1"), ("FFXI_EG_WATER", "1")]))
+            .unwrap();
+        assert_eq!((e.shadows, e.ssao, e.lighting, e.water), (2, true, 0, 1));
         assert!(Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "high")])).is_err());
         let e = Enhanced::from_vars(vars(&[("FFXI_EG_GRASS_PLANTS", "blades=20, riverne=80")])).unwrap();
         assert_eq!((e.grass_plants[0], e.grass_plants[6]), (20, 80));
