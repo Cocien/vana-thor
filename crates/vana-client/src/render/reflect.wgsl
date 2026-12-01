@@ -233,16 +233,34 @@ fn to_uv(c: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
 }
 
+// How deep the ground under the scene's depth `d` lies below the surface point (y grows downward), along the pixel's
+// ray: the water's depth there when the water draws no depth of its own.
+fn under_depth(i: VOut, d: f32) -> f32 {
+    let to_p = i.world - u.eye.xyz;
+    let v = normalize(to_p);
+    let along = linear(d) / max(dot(v, u.forward.xyz), 1e-3);
+    return u.eye.y + v.y * along - i.world.y;
+}
+
+// How fast that depth grows across the surface (depth per world unit), from the screen derivatives; called before any
+// branch (uniform control flow). Wide flat shallows barely change, a bank or a post sharply.
+fn depth_slope(i: VOut, deep: f32) -> f32 {
+    let sx = abs(dpdx(deep)) / max(length(dpdx(i.world.xz)), 1e-4);
+    let sy = abs(dpdy(deep)) / max(length(dpdy(i.world.xz)), 1e-4);
+    return max(sx, sy);
+}
+
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
+    let slope = depth_slope(i, under_depth(i, d));
     if (i.kind > 0.0) {
         // Premultiplied, as the target blends.
         let f = floor_reflection(i, d, size);
         return vec4<f32>(f.rgb * f.a, f.a);
     }
-    return water(i, i.water, d, size, i.kind == 0.0, 1e-6);
+    return water(i, i.water, d, size, i.kind == 0.0, 1e-6, slope);
 }
 
 // An effect water mesh: its texture times its colour is the water's own; only where it is flat and on a level.
@@ -256,10 +274,11 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     let bias = 16.0 * max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z))) + 2e-6;
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
+    let slope = depth_slope(i, under_depth(i, d));
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
-    return water(i, i.water * t, d, size, !FX_OPAQUE, bias);
+    return water(i, i.water * t, d, size, !FX_OPAQUE, bias, slope);
 }
 
 // Enhanced Graphics' Water (the surface's own look; tuned from xi-on-anything's published water defaults).
@@ -275,14 +294,16 @@ const REFRACT: f32 = 0.05;
 const CLARITY: f32 = 3.0;
 const DEEP_MAX: f32 = 0.65;
 const DEEP_SHADE: f32 = 0.45;
-// Foam: how much, how deep the water may be under it (world units), and how bright (times the light on it).
+// Foam: how much, how deep the water may be under it and how far out from the waterline it reaches (world units), and
+// how bright (times the light on it).
 const FOAM: f32 = 0.6;
 const FOAM_WIDTH: f32 = 0.4;
+const FOAM_REACH: f32 = 1.2;
 const FOAM_LIGHT: f32 = 0.75;
 // Rain rings show within this distance (they would only shimmer farther out), this strongly.
 const RAIN_NEAR: f32 = 30.0;
 const RAIN_TILT: f32 = 0.015;
-const RAIN_LIGHT: f32 = 0.5;
+const RAIN_LIGHT: f32 = 0.35;
 
 // A hash of a grid cell, and its low bits as 0..1 (as render/rain.rs).
 fn whash(c: vec2<i32>) -> u32 {
@@ -367,10 +388,10 @@ fn glint(n: vec3<f32>, v: vec3<f32>, dist: f32) -> vec3<f32> {
 
 // The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `d` the scene's depth
 // there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the depth test's
-// allowance. In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose bed the
+// allowance, `slope` how fast the water deepens across the surface (depth_slope). In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose bed the
 // frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the foam
 // (Water, see-through water at the shore), then the highlight and the rain's rings added (Water).
-fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, tol: f32) -> vec4<f32> {
+fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, tol: f32, slope: f32) -> vec4<f32> {
     // The depth test, against the scene with a small margin (the water draws no depth here, and opaque water's own
     // depth is in it already, placed by the GPU from the same data, or biased nearer for an effect mesh).
     let w_scene = linear(d);
@@ -485,10 +506,13 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, to
 
     if (surface) {
         // Foam where the water is shallow at the shore: two drifting layers of noise, thinning out as it deepens.
-        // Lace, not a sheet: broken by the noise everywhere, thickest at the waterline.
+        // Lace, not a sheet: broken by the noise everywhere, thickest at the waterline. The waterline is where the
+        // water's depth runs out: this far off at the rate it deepens, so wide flat shallows (a bank level with the
+        // surface) take none, only their edges.
         let near = clamp(1.0 - dist / 120.0, 0.0, 1.0);
-        if (see_through && deep < FOAM_WIDTH && near > 0.0) {
-            let edge = 1.0 - smoothstep(0.0, FOAM_WIDTH, deep);
+        let out = deep / max(slope, 1e-3);
+        if (see_through && deep < FOAM_WIDTH && out < FOAM_REACH && near > 0.0) {
+            let edge = (1.0 - smoothstep(0.0, FOAM_WIDTH, deep)) * (1.0 - smoothstep(0.0, FOAM_REACH, out));
             let band = edge * edge;
             let t = u.info.z;
             let p = i.world.xz;
@@ -502,7 +526,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, to
         // The highlight and the rings' light, added.
         let lit = alpha * fog * shore;
         rgb = rgb + glint(gn, v, dist) * lit;
-        rgb = rgb + to_target(sky(vec3<f32>(0.0, -1.0, 0.0))) * (RAIN_LIGHT * ring * rain * lit);
+        let lamp = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
+        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * lit);
     }
     // FFXI_REFLECT_DEBUG: the water found, scenery magenta and effect meshes cyan, at half strength.
     if (u.counts.y > 0.5) {
