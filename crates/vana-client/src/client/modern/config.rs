@@ -3235,8 +3235,7 @@ mod tests {
     fn retail_only_drops_the_mixer_heading() {
         let mut s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
         s.in_game = true;
-        let mut c = ConfigUi::default();
-        c.m_entry = PAGES.iter().position(|p| p.1 == "Sound").unwrap();
+        let mut c = ConfigUi { m_entry: PAGES.iter().position(|p| p.1 == "Sound").unwrap(), ..Default::default() };
         let has = |c: &ConfigUi, i: Item| view(c, Some(&s)).iter().any(|l| l.item == i);
         assert!(has(&c, Head("Mixer")) && has(&c, Ours("World Effects Volume")));
         c.m_retail = true;
