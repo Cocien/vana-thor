@@ -422,17 +422,16 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         let under = u.eye.xyz + v * along;
         deep = under.y - i.world.y;
         through = max(along - dist, 0.0);
-        if (u.water.x > 0.5 && deep >= 0.0 && deep < OWN_DEPTH) {
-            // Water: the depth there is the surface's own (another water face on it wrote depth), not a bed; drawn as
-            // water with its own depth (no bed, foam or shallows). Reflections alone keep their shore fade.
+        shore = smoothstep(0.0, SHORE, deep);
+        if (shore <= 0.0) {
+            discard;
+        }
+        if (deep < OWN_DEPTH) {
+            // The depth there is the surface's own (a water face on the same plane wrote it), not a bed: no bed,
+            // foam or shallows; the shore fade stays, as with Reflections alone.
             see_through = false;
             deep = -1.0;
             through = -1.0;
-        } else {
-            shore = smoothstep(0.0, SHORE, deep);
-            if (shore <= 0.0) {
-                discard;
-            }
         }
     }
     var n = ripple_normal(i.world, dist);
