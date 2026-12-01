@@ -396,6 +396,27 @@ pub fn strength(diffuse: Vec3, level: f32) -> f32 {
     STRENGTH * ((lum - 0.05) / 0.25).clamp(0.0, 1.0) * level.clamp(0.0, 1.0)
 }
 
+/// Enhanced Graphics' Night Shadows Moonlit (config `night_shadows` 1): the share of the shadows' strength the moon
+/// keeps. A moon bright enough to cast reaches full strength in `strength` (most towns' night light is luma 0.5 to
+/// 0.6, over its 0.3), so without it the moon's shadows are as dark as the noon sun's.
+pub const MOONLIT_SHARE: f32 = 0.6;
+
+/// Moonlit's lamp fill: a shadow is gone where the lamps' light on a surface reaches this part of the light the
+/// shadow takes (zone.wgsl lamp_fill), fading in from none without lamplight.
+pub const FILL: f32 = 0.5;
+
+/// Whether the zone's light at Vana'diel `minute` is the moon (18:00 to 6:00). The shadows' strength is 0 at the
+/// change (`twilight`), so what turns on with it never steps.
+pub fn night(minute: f32) -> bool {
+    let m = minute.rem_euclid(1440.0);
+    !(360.0..1080.0).contains(&m)
+}
+
+/// The share of the shadows' strength kept at night by Night Shadows `level` (0 As Day, 1 Moonlit); 1 by day.
+pub fn night_share(level: u32, night: bool) -> f32 {
+    if night && level > 0 { MOONLIT_SHARE } else { 1.0 }
+}
+
 /// How much of a point the world shadows cover, for the passes laid over the frame after the scenery (retail's
 /// shadows, render/shadow.rs): zone.wgsl world_lit's taps, cascade blend and edge
 /// fade without its strength, 0 lit (or the shadows off) to 1 wholly in a building's or tree's shade. The includer
@@ -414,6 +435,7 @@ struct WorldShadowU {
     keys: vec4<f32>,
     nvp: mat4x4<f32>,
     near: vec4<f32>,
+    fill: vec4<f32>,
 };
 
 fn world_pcf0(lp: vec3<f32>, layer: i32) -> f32 {
@@ -521,6 +543,8 @@ pub struct Params {
     keys: [f32; 4],
     nvp: [[f32; 4]; 4],
     near: [f32; 4],
+    /// Lamp fill (Night Shadows Moonlit at night): x 1 on, y FILL.
+    fill: [f32; 4],
 }
 
 impl Params {
@@ -552,7 +576,14 @@ impl Params {
             keys: [0.0; 4],
             nvp: Mat4::IDENTITY.to_cols_array_2d(),
             near: [0.0; 4],
+            fill: [0.0; 4],
         }
+    }
+
+    /// The lamps fill the shadows (zone.wgsl lamp_fill) when `on`.
+    pub fn with_fill(mut self, on: bool) -> Self {
+        self.fill = if on { [1.0, FILL, 0.0, 0.0] } else { [0.0; 4] };
+        self
     }
 
     /// Our own character's near map (its matrix, half side and size) beside the characters' map; None = off.
@@ -737,6 +768,8 @@ struct State {
     chars: Option<(Mat4, f32, bool)>,
     /// This frame's near map (matrix, half side), None while it is off.
     near: Option<(Mat4, f32)>,
+    /// Whether the lamps fill the shadows this frame (Night Shadows Moonlit at night).
+    fill: bool,
 }
 
 impl WorldShadow {
@@ -852,6 +885,11 @@ impl WorldShadow {
         self.state().near = near;
     }
 
+    /// Whether the lamps fill the shadows this frame (Night Shadows Moonlit at night), for `set`'s uniform.
+    pub fn set_fill(&self, on: bool) {
+        self.state().fill = on;
+    }
+
     /// A keyframe map's dynamic offset into the matrices' group (cascade `k`, layer `j`).
     pub fn slot(k: usize, j: usize) -> u32 {
         256 * (2 * k + j) as u32
@@ -894,7 +932,9 @@ impl WorldShadow {
             &gpu.queue,
             &self.uniform,
             0,
-            bytemuck::bytes_of(&Params::new(&cascades, strength, dir, chars).keyed(&keys).with_near(near)),
+            bytemuck::bytes_of(
+                &Params::new(&cascades, strength, dir, chars).keyed(&keys).with_near(near).with_fill(s.fill),
+            ),
         );
     }
 
@@ -1381,6 +1421,22 @@ mod tests {
         let high = Vec3::new(0.2, 1.0, 0.1).normalize();
         assert!((sun_direction(high).unwrap() - high).length() < 1e-6);
         assert_eq!(sun_direction(Vec3::new(0.0, -1.0, 0.0)), Some(Vec3::Y));
+    }
+
+    #[test]
+    fn moonlit_by_night_only() {
+        for (m, want) in [(0.0, true), (359.0, true), (360.0, false), (720.0, false), (1079.0, false), (1080.0, true)] {
+            assert_eq!(night(m), want, "{m}");
+        }
+        assert_eq!(night_share(0, true), 1.0);
+        assert_eq!(night_share(1, false), 1.0);
+        assert_eq!(night_share(1, true), MOONLIT_SHARE);
+        // The share turns on at the change, where the shadows are gone (twilight 0).
+        assert!(twilight(1080.0).abs() < 1e-6 && twilight(360.0).abs() < 1e-6);
+        let p = Params::new(&[], 1.0, Vec3::Y, None);
+        assert_eq!(p.fill, [0.0; 4]);
+        assert_eq!(p.with_fill(true).fill, [1.0, FILL, 0.0, 0.0]);
+        assert_eq!(p.with_fill(false).fill, [0.0; 4]);
     }
 
     #[test]

@@ -427,6 +427,9 @@ pub struct Config {
     /// distances), 1 Far (twice them), 2 Very far (four times), 3 Max (the high mesh at any distance). Not a retail
     /// option.
     pub model_detail: u32,
+    /// Dynamic shadows by night (render/worldshadow.rs night_share, zone.wgsl lamp_fill): 0 As Day (the moon casts
+    /// as the sun does), 1 Moonlit (the moon's shadows fainter, and lamplight fills them). Not a retail option.
+    pub night_shadows: u32,
     /// Milliseconds between the datagrams sent to a private server's zone server (50..400; 400 is the game's, which a
     /// PlayOnline sign-in always keeps). The server answers each one, so its updates come sooner. Not a retail option.
     pub send_interval: u32,
@@ -867,6 +870,7 @@ impl Default for Config {
             neural: false,
             draw_distance: 100,
             model_detail: 0,
+            night_shadows: 0,
             send_interval: 400,
             playonline_automation: false,
             move_rate: crate::client::ground::MOVE_RATE_GAME,

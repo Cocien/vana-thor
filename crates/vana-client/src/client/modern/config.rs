@@ -245,6 +245,7 @@ const PAGES: [(&str, &str, &[Item]); 16] = [
             Ours("Indirect Light"),
             Head("Shadows"),
             Ours("Shadows"),
+            Ours("Night Shadows"),
             Ours("Ambient Occlusion"),
             Head("Surfaces"),
             Ours("Reflections"),

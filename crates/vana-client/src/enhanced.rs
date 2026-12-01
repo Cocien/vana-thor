@@ -84,6 +84,8 @@ pub struct Enhanced {
     pub draw_distance: u32,
     /// 0 Retail, 1 Far, 2 Very far, 3 Max.
     pub model_detail: u32,
+    /// 0 As Day, 1 Moonlit.
+    pub night_shadows: u32,
 }
 
 impl Enhanced {
@@ -112,6 +114,7 @@ impl Enhanced {
         neural: false,
         draw_distance: 100,
         model_detail: 0,
+        night_shadows: 0,
     };
 
     /// The values as saved, whatever the adapter.
@@ -140,6 +143,7 @@ impl Enhanced {
             neural: c.neural,
             draw_distance: c.draw_distance,
             model_detail: c.model_detail,
+            night_shadows: c.night_shadows,
         }
     }
 
@@ -210,6 +214,7 @@ impl Enhanced {
         flag("NEURAL", &mut e.neural)?;
         num("DRAW_DISTANCE", &mut e.draw_distance)?;
         num("MODEL_DETAIL", &mut e.model_detail)?;
+        num("NIGHT_SHADOWS", &mut e.night_shadows)?;
         Ok(e)
     }
 
@@ -256,14 +261,15 @@ mod tests {
             ssao: true,
             draw_distance: 0,
             model_detail: 3,
+            night_shadows: 1,
             water: 1,
             ..Config::default()
         };
         let on = Enhanced::effective(&c, Caps { enhanced: true });
         assert_eq!((on.shadows, on.lighting, on.bloom, on.ssao, on.draw_distance), (3, 1, 2, true, 0));
-        assert_eq!((on.model_detail, on.water), (3, 1));
+        assert_eq!((on.model_detail, on.water, on.night_shadows), (3, 1, 1));
         let off = Enhanced::effective(&c, Caps { enhanced: false });
-        assert!(off.is_retail() && off.draw_distance == 100 && off.model_detail == 0);
+        assert!(off.is_retail() && off.draw_distance == 100 && off.model_detail == 0 && off.night_shadows == 0);
         assert_eq!((c.shadows, c.lighting), (3, 1));
     }
 
