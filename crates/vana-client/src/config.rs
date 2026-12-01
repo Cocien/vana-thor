@@ -470,7 +470,8 @@ pub struct Config {
     /// With `reflections`, polished floors reflect too (render/reflect.rs). Not a retail option.
     pub reflect_floors: bool,
     /// The water's own surface (render/reflect.rs, ours): 0 Retail, 1 Enhanced (the sun's and moon's highlight,
-    /// refraction, clarity by depth, foam at the shore, rain rings). Not a retail option.
+    /// refraction, clarity by depth, foam at the shore, rain rings), 2 High (Enhanced, and the scene mirrored in the
+    /// nearest water level). Not a retail option.
     pub water: u32,
     /// Bloom over the 3D scene (render/bloom.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub bloom: u32,

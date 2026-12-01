@@ -371,6 +371,24 @@ pub fn twilight(minute: f32) -> f32 {
     f(gap(360.0)) * f(gap(1080.0))
 }
 
+/// How far under the horizon (the height of its direction) a light's last light ends (`two_lights`): about 3 degrees.
+const DUSK: f32 = 0.05;
+
+/// The two lights of bump mapping off (weather::Lighting::two) for the shader, each colour's w what the ground leaves of
+/// it (applied after the windowed boost, which is not smooth: a colour under 0.8 is raised, one over it is not).
+/// Retail lights the scenery with both the sun and the moon whatever their height, so at dawn the sun still under the
+/// horizon lights the cliffs; the map holds the other light's shadows, which left those cliffs bright and unshadowed.
+/// With Dynamic shadows on (`ground`; never a room's own data light), the ground shadows them all: a light fades out
+/// over DUSK under the horizon.
+pub fn two_lights(two: [Vec3; 4], ground: bool) -> [[f32; 4]; 4] {
+    let left = |dir: Vec3| {
+        let t = if ground { ((dir.y + DUSK) / DUSK).clamp(0.0, 1.0) } else { 1.0 };
+        t * t * (3.0 - 2.0 * t)
+    };
+    let (sun, moon) = (left(two[0]), left(two[2]));
+    [two[0].extend(1.0), two[1].extend(sun), two[2].extend(1.0), two[3].extend(moon)].map(|v| v.to_array())
+}
+
 /// The shaders' strength for a light of this colour at this twilight level (`twilight`): none for a dim light
 /// (night, dusk).
 pub fn strength(diffuse: Vec3, level: f32) -> f32 {
@@ -1299,6 +1317,38 @@ mod tests {
         let eye = Vec3::new(6.0, -3.0, 0.0);
         assert_eq!((n(eye, 0, true), n(eye, 0, true), n(eye, 0, false), n(eye, 0, false)), (2, 2, 2, 0));
         assert_eq!((n(eye, 7, false), n(eye, 7, false)), (2, 0));
+    }
+
+    #[test]
+    fn the_light_under_the_horizon_fades() {
+        let lights = |minute: f32| {
+            let (sun, moon) = crate::dat::weather::sun_moon(minute);
+            [sun, Vec3::ONE, moon, Vec3::splat(0.5)]
+        };
+        // What is left of the sun and of the moon; the colours stay as they are.
+        let left = |minute: f32| {
+            let two = two_lights(lights(minute), true);
+            assert_eq!((two[1][..3].to_vec(), two[3][..3].to_vec()), (vec![1.0; 3], vec![0.5; 3]));
+            (two[1][3], two[3][3])
+        };
+        // Noon: the sun alone; midnight: the moon alone.
+        assert_eq!(left(720.0), (1.0, 0.0));
+        assert_eq!(left(0.0), (0.0, 1.0));
+        // Dawn: the sun is all but gone ten minutes before it rises, whole once it has, and never jumps.
+        assert!(left(350.0).0 < 0.1 && left(361.0).0 == 1.0);
+        let mut last = left(330.0).0;
+        for m in 3300..3700 {
+            let x = left(m as f32 / 10.0).0;
+            assert!(x >= last && x - last < 0.02, "{m}: {last} -> {x}");
+            last = x;
+        }
+        // Dusk the same, and the moon's side: fading in as the sun goes.
+        assert!(left(1079.0).0 == 1.0 && left(1090.0).0 < 0.1);
+        assert!(left(1079.0).1 < 1.0 && left(1081.0).1 == 1.0);
+        // Shadows Retail, or a room's data light: both as they are.
+        for m in [0.0, 350.0, 720.0] {
+            assert_eq!(two_lights(lights(m), false), lights(m).map(|v| v.extend(1.0).to_array()));
+        }
     }
 
     /// The fade is none at 6:00 and 18:00, full 45 minutes either side and beyond, and halfway between, wrapping

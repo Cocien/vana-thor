@@ -32,6 +32,13 @@ struct Params {
     // The camera's motion lately (render/reflect.rs Reflections::motion): x how fast it moves (units a second), y how
     // fast it turns (radians a second). Ripples that would sweep past a pixel too often fade out (`calm`).
     motion: vec4<f32>,
+    // Where the water meets the land (render/shore.rs): world x/z to the field texture (origin, 1 / size; z 0: none).
+    shore: vec4<f32>,
+    // The sea out to the horizon: x its height, y 1 when the zone has one.
+    horizon: vec4<f32>,
+    // Water's High: x 1 when layer 0 holds the whole scene mirrored in its plane (sky, scenery and characters), not
+    // the characters alone.
+    scene: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -46,6 +53,11 @@ struct Params {
 // Effect meshes only: the effects' per-element output (render/effects.rs `outs`, OUT_WORDS each): element-to-view
 // matrix (0..16), TFACTOR colour (16..20), UV offset (20, 21), visible (23).
 @group(0) @binding(5) var<storage, read> douts: array<f32>;
+// Where the water meets the land (render/shore.rs): r the distance to the shore over SHORE_REACH, g the bed's depth
+// under the water over SHORE_DEPTH.
+@group(0) @binding(6) var shore_tex: texture_2d<f32>;
+// The scene's depth with no effect in it yet (the frame copy's moment); `depth` itself for the scenery's pass.
+@group(0) @binding(7) var before: texture_2d<f32>;
 @group(1) @binding(0) var fx_tex: texture_2d<f32>;
 @group(1) @binding(1) var fx_samp: sampler;
 
@@ -62,9 +74,8 @@ const BED_ABOVE: f32 = 3.0;
 // A face is flat when its normal is within about 18 degrees of straight up or down (reflect.rs FLAT).
 const FLAT: f32 = 0.95;
 
-// The mirrored characters at a screen point (`size` the scene's) on a surface at height `y`, the water's ripples
-// bending it a little; nothing when no layer belongs to that height.
-fn mirrored(px: vec2<f32>, size: vec2<f32>, bend: vec2<f32>, y: f32) -> vec4<f32> {
+// The mirrored layer of a surface at height `y`: the one whose height is nearest, within PLANE_MATCH; -1 for none.
+fn layer_of(y: f32) -> i32 {
     let d = abs(u.mirror_heights - vec4<f32>(y));
     var k = 0;
     for (var j = 1; j < 4; j++) {
@@ -72,7 +83,20 @@ fn mirrored(px: vec2<f32>, size: vec2<f32>, bend: vec2<f32>, y: f32) -> vec4<f32
             k = j;
         }
     }
-    if (d[k] > PLANE_MATCH) {
+    return select(-1, k, d[k] <= PLANE_MATCH);
+}
+
+// Whether a surface at height `y` takes the whole scene mirrored (Water's High).
+fn scene_mirrored(y: f32) -> bool {
+    return u.scene.x > 0.5 && layer_of(y) == 0;
+}
+
+// The mirrored layer at a screen point (`size` the scene's) on a surface at height `y`, the water's ripples bending it
+// a little: the characters (transparent elsewhere), or the whole scene on the plane Water's High mirrors it in;
+// nothing when no layer belongs to that height.
+fn mirrored(px: vec2<f32>, size: vec2<f32>, bend: vec2<f32>, y: f32) -> vec4<f32> {
+    let k = layer_of(y);
+    if (k < 0) {
         return vec4<f32>(0.0);
     }
     return textureSampleLevel(layer, layer_samp, px / size + bend, k, 0.0);
@@ -91,6 +115,12 @@ const MAX_WEIGHT: f32 = 0.7;
 const TINT: f32 = 0.6;
 // Water whose own alpha is at least this reflects fully (effect sheets are often drawn at TFACTOR alpha 0x80 or less).
 const COVER: f32 = 0.15;
+// An effect sheet's still colour (`water`'s `still`): its texture at this mip, 8 x 8 texels.
+const STILL_LOD: f32 = 3.0;
+// An effect sheet's alpha over its whole texture (`water`'s `mean_a`): its texture's last mip, one texel. The mips keep
+// a cut-out texture's coverage (mipgen.rs), so for one that is its coverage-kept alpha rather than the plain mean.
+// FFXI_TEX_OLD's textures have no mips: the middle texels.
+const MEAN_LOD: f32 = 16.0;
 // A mirrored character shows at least this strongly over the water (times its alpha), so it reads from above too.
 const CHARACTER: f32 = 0.3;
 // See-through water: the reflection fades in over this much water depth under the surface (world units).
@@ -261,38 +291,34 @@ fn to_uv(c: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
 }
 
-// How deep the ground under the scene's depth `d` lies below the surface point (y grows downward), along the pixel's
-// ray: the water's depth there when the water draws no depth of its own.
-fn under_depth(i: VOut, d: f32) -> f32 {
-    let to_p = i.world - u.eye.xyz;
-    let v = normalize(to_p);
-    let along = linear(d) / max(dot(v, u.forward.xyz), 1e-3);
-    return u.eye.y + v.y * along - i.world.y;
-}
+// render/shore.rs REACH and DEPTH: what the shore field holds at most.
+const SHORE_REACH: f32 = 12.0;
+const SHORE_DEPTH: f32 = 4.0;
+// How far the drawn sea may lie off the collision's water height (East Sarutabaruta's lies 2.7 under it).
+const SEA_TOL: f32 = 3.0;
+// How far from the shore the zone's sea takes no shore fade from what is drawn under it (world units).
+const SHORE_CLEAR: vec2<f32> = vec2<f32>(2.0, 6.0);
 
-// How fast that depth grows across the surface (depth per world unit), from the screen derivatives; called before any
-// branch (uniform control flow). Wide flat shallows barely change, a bank or a post sharply.
-fn depth_slope(i: VOut, deep: f32) -> f32 {
-    let sx = abs(dpdx(deep)) / max(length(dpdx(i.world.xz)), 1e-4);
-    let sy = abs(dpdy(deep)) / max(length(dpdy(i.world.xz)), 1e-4);
-    return max(sx, sy);
+// The distance from a surface point to the shore and the bed's depth under it (world units), from the collision
+// (render/shore.rs); far and deep off the field or in a zone without one.
+fn shore_at(p: vec3<f32>) -> vec2<f32> {
+    let uv = (p.xz - u.shore.xy) * u.shore.zw;
+    if (u.shore.z <= 0.0 || any(uv < vec2<f32>(0.0)) || any(uv > vec2<f32>(1.0))) {
+        return vec2<f32>(SHORE_REACH, SHORE_DEPTH);
+    }
+    return textureSampleLevel(shore_tex, layer_samp, uv, 0.0).rg * vec2<f32>(SHORE_REACH, SHORE_DEPTH);
 }
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
-    // Water only (a uniform branch, so still uniform control flow for the derivatives).
-    var slope = 0.0;
-    if (u.water.x > 0.5) {
-        slope = depth_slope(i, under_depth(i, d));
-    }
     if (i.kind > 0.0) {
         // Premultiplied, as the target blends.
         let f = floor_reflection(i, d, size);
         return vec4<f32>(f.rgb * f.a, f.a);
     }
-    return water(i, i.water, d, size, i.kind == 0.0, 1e-6, slope);
+    return water(i, i.water, i.water, i.water.a, d, size, i.kind == 0.0, 1e-6);
 }
 
 // An effect water mesh: its texture times its colour is the water's own; only where it is flat and on a level.
@@ -306,15 +332,16 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     let bias = 16.0 * max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z))) + 2e-6;
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
-    // Water only (a uniform branch, so still uniform control flow for the derivatives).
-    var slope = 0.0;
-    if (u.water.x > 0.5) {
-        slope = depth_slope(i, under_depth(i, d));
-    }
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
-    return water(i, i.water * t, d, size, !FX_OPAQUE, bias, slope);
+    // The sheet's colour over 8 x 8 texels (`still`), through this pass's own sampler: its fine detail neither scrolls
+    // through it nor, with Mip Mapping off (fx_samp clamped to the top level), aliases into sparkle far off.
+    let still = i.water * textureSampleLevel(fx_tex, layer_samp, fract(i.uv), STILL_LOD);
+    // Its alpha over the whole texture, read at a fixed point: no scroll moves it (a stream's sheets scroll their alpha
+    // fast).
+    let mean_a = i.water.a * textureSampleLevel(fx_tex, layer_samp, vec2<f32>(0.5), MEAN_LOD).a;
+    return water(i, i.water * t, still, mean_a, d, size, !FX_OPAQUE, bias);
 }
 
 // Enhanced Graphics' Water (the surface's own look; tuned from xi-on-anything's published water defaults).
@@ -338,16 +365,30 @@ const REFRACT: f32 = 0.05;
 const CLARITY: f32 = 3.0;
 const DEEP_MAX: f32 = 0.65;
 const DEEP_SHADE: f32 = 0.45;
-// Foam: how much, how deep the water may be under it and how far out from the waterline it reaches (world units), and
-// how bright (times the light on it).
+// Foam along the waterline (render/shore.rs's distance to it): how much, how far out it hugs the line (world units), and
+// how bright (times the light on it). On a sea, waves wash in from WASH_REACH out every WASH_PERIOD seconds or so.
+// Over a deep bed (a quay, a cliff) it thins to FOAM_DEEP of itself; the shallows, out to SHALLOW deep, take it all.
 const FOAM: f32 = 0.6;
-const FOAM_WIDTH: f32 = 0.4;
-const FOAM_REACH: f32 = 1.2;
+const FOAM_EDGE: f32 = 0.9;
+// It fades out as a pixel on the water grows past this (world units).
+const FOAM_FOOT: vec2<f32> = vec2<f32>(0.3, 0.9);
+// Its two layers of noise: lumps a world unit.
+const FOAM_LUMPS: vec2<f32> = vec2<f32>(1.7, 4.3);
 const FOAM_LIGHT: f32 = 0.75;
-// A depth under the surface less than this is the surface's own (a water face that writes depth on the same plane),
-// and foam needs the water to deepen at least FOAM_SLOPE units per unit across the surface (a bank, not a flat).
+const FOAM_DEEP: f32 = 0.75;
+const SHALLOW: f32 = 2.5;
+const WASH_REACH: f32 = 5.0;
+const WASH_PERIOD: f32 = 7.0;
+const WASH_WIDTH: f32 = 0.6;
+// A depth under the surface less than this is the surface's own (a water face that writes depth on the same plane).
 const OWN_DEPTH: f32 = 0.01;
-const FOAM_SLOPE: vec2<f32> = vec2<f32>(0.03, 0.1);
+// The sea out to the horizon: where the fog hides the far sea, it takes the sky at the horizon this strongly (so it
+// meets the sky instead of ending in a band of fog), tinted this much toward its own hue; the sky at most this far up.
+const HORIZON: f32 = 0.85;
+const HORIZON_TINT: f32 = 0.2;
+const HORIZON_UP: f32 = 0.05;
+// Thick fog (mist and rain: its end in world units) keeps its own colour: there is no horizon to meet.
+const HORIZON_FOG: vec2<f32> = vec2<f32>(120.0, 250.0);
 // Rain rings show within this distance (they would only shimmer farther out), this strongly.
 const RAIN_NEAR: f32 = 30.0;
 const RAIN_TILT: f32 = 0.004;
@@ -435,12 +476,22 @@ fn glint(n: vec3<f32>, v: vec3<f32>, dist: f32) -> vec3<f32> {
     return to_target(min(u.sun_color.rgb, vec3<f32>(1.0))) * s;
 }
 
-// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `d` the scene's depth
-// there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the depth test's
-// allowance, `slope` how fast the water deepens across the surface (depth_slope). In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose bed the
-// frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the foam
-// (Water, see-through water at the shore), then the highlight and the rain's rings added (Water).
-fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32, slope: f32) -> vec4<f32> {
+// How much of the foam's lumps (`k` a world unit) may show at a pixel `foot` wide on the water, where the camera's motion
+// slides the water past it at `sweep` units a second: none before they shrink to a few pixels (they would sparkle far
+// off) or sweep past it more than about once a second (photosensitivity, as the ripples' `calm`).
+fn lump_shows(k: f32, foot: f32, sweep: f32) -> f32 {
+    let far = 1.0 - smoothstep(0.2, 0.45, foot * k);
+    return far * (1.0 - smoothstep(RIPPLE_HZ.x, RIPPLE_HZ.y, sweep * k));
+}
+
+// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `still` its colour
+// without its texture's fine detail (scenery water: the same), `mean_a` its alpha over its whole texture, `d` the
+// scene's depth there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the
+// depth test's allowance. In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose
+// bed the frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the far
+// sea's horizon (Water, the zone's sea), the foam (Water, along the collision's waterline), then the highlight and the
+// rain's rings added (Water).
+fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: vec2<f32>, clear: bool, tol: f32) -> vec4<f32> {
     var see_through = clear;
     // A face lying on another water face that wrote depth (`OWN_DEPTH`): the light that face adds is not added twice.
     var twin = false;
@@ -457,7 +508,16 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     if (v.y <= 0.0) {
         discard;
     }
+    // A blended sheet on another that wrote its depth (East Sarutabaruta's umi2 over umi1): no bed under it, and as much
+    // of the look as it covers, so the lower sheet's shows through and the upper one's outline does not.
+    var stacked = false;
     let surface = u.water.x > 0.5;
+    let sd = shore_at(i.world);
+    // The zone's open sea, drawn as effect sheets (scenery water ends at REACH, where a horizon would show the edge).
+    let sea = u.horizon.y > 0.5 && i.on_level < 1.5 && abs(i.world.y - u.horizon.x) <= SEA_TOL;
+    // An effect sheet other than the sea's (a stream, a pond): what Water adds on it follows its mean alpha, not its
+    // texture's, which a stream's sheets (Jugner's) scroll past fast enough to flash.
+    let stream = i.on_level < 1.5 && !sea;
     var shore = 1.0;
     // How deep the water is under this point (straight down), and the ray's length through it; unknown (-1) for
     // water that draws its own depth.
@@ -469,15 +529,24 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         let under = u.eye.xyz + v * along;
         deep = under.y - i.world.y;
         through = max(along - dist, 0.0);
-        shore = smoothstep(0.0, SHORE, deep);
+        // What lies on the surface and was not there before the effects drew is that sheet (its biased depth lies in
+        // front).
+        stacked = i.on_level < 1.5 && deep < OWN_DEPTH && d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x;
+        shore = select(smoothstep(0.0, SHORE, deep), 1.0, stacked);
+        // The zone's sea with Water: the seabed's tiles end in a lip near the surface, whose fade drew a line across it.
+        // Away from the collision's shore there is none (a sea drawn off its collision's height keeps the fade: the
+        // shore it meets is elsewhere).
+        if (surface && sea && abs(i.world.y - u.horizon.x) <= LEVEL_TOL) {
+            shore = max(shore, smoothstep(SHORE_CLEAR.x, SHORE_CLEAR.y, sd.x));
+        }
         if (shore <= 0.0) {
             discard;
         }
         if (deep < OWN_DEPTH) {
-            // The depth there is the surface's own (a water face on the same plane wrote it), not a bed: no bed,
-            // foam or shallows; the shore fade stays, as with Reflections alone.
+            // The depth there is the surface's own (a water face on the same plane wrote it), not a bed: no bed or
+            // shallows; the shore fade stays (but for a stacked sheet), as with Reflections alone.
             see_through = false;
-            twin = true;
+            twin = !stacked;
             deep = -1.0;
             through = -1.0;
         }
@@ -511,7 +580,12 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     // Premultiplied colour and weight, built in layers.
     var rgb = vec3<f32>(0.0);
     var a = 0.0;
-    let alpha = smoothstep(0.0, COVER, own.a);
+    // A stacked sheet's share: what most textured meshes are blended at (effects.wgsl fs; not 0x44 over 126, nor the
+    // additive classes, which cover nothing).
+    let alpha = select(smoothstep(0.0, COVER, own.a), clamp(own.a * 4.0, 0.0, 1.0), stacked);
+    // How strongly Water's own additions (foam, highlight, rings) show: on a stream's sheet, from its mean alpha (as
+    // `alpha` is made: a stacked sheet's weaker, so it does not add them again over the sheet under it).
+    let added = select(alpha, select(smoothstep(0.0, COVER, mean_a), clamp(mean_a * 4.0, 0.0, 1.0), stacked), stream);
     let fog = clamp((u.fog.y - dist) / max(u.fog.y - u.fog.x, 1e-3), 0.0, 1.0);
     // The bed and the depth's colour: scenery water only. The frame copy was taken with it drawn (an effect sheet draws
     // after it), and its bed is the ground under it; an open sea sheet's often ends short of the sheet, which
@@ -536,13 +610,23 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         a = a + deep_w * (1.0 - a);
     }
 
-    if (u.water.y > 0.5) {
+    // Water's High: the scene mirrored in this surface's plane, with or without Reflections.
+    let scene_here = scene_mirrored(i.world.y);
+    let whole = scene_here;
+    if (u.water.y > 0.5 || whole) {
         var r = reflect(v, n);
         r.y = min(r.y, -0.02);
         r = normalize(r);
 
         var colour = to_target(sky(r));
-        if (u.info.w > 0.5) {
+        // The mirrored layer, bent by the ripples: the whole scene, or a mirrored character.
+        let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
+        // Faded in and out (reflect.rs scene_fade): over the screen-space reflection with Reflections, else over none.
+        // Tapered toward the edge of its plane's match, so water sloping off the plane (a stream between two levels)
+        // or a sheet bobbing across it changes smoothly, not at a hard line.
+        let off = abs(i.world.y - u.mirror_heights.x);
+        let fade = select(0.0, u.scene.y * (1.0 - smoothstep(0.5 * PLANE_MATCH, PLANE_MATCH, off)), whole);
+        if (u.water.y > 0.5 && u.info.w > 0.5 && fade < 1.0) {
             let b = march(i.world, r, RAY, size, jitter(i.pos.xy));
             if (b > 0.0) {
                 let uv = to_uv(project(i.world + r * b));
@@ -555,47 +639,75 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
                 colour = mix(colour, hit_rgb, from_scene);
             }
         }
+        colour = mix(colour, ch.rgb, fade);
         // The water's hue at full brightness (its colour is gamma bytes, as the target's when the shaders encode it).
-        let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
+        // The mirrored scene takes it from the still colour: brighter than the sky, it would show a scrolling hue.
+        let tint = select(own.rgb, still.rgb, whole);
+        let hue = to_target(tint / max(max(tint.r, tint.g), max(tint.b, 1e-3)));
         colour = colour * mix(vec3<f32>(1.0), hue, TINT);
         let cos_i = clamp(dot(n, -v), 0.0, 1.0);
         let fresnel = F0 + (1.0 - F0) * pow(1.0 - cos_i, 5.0);
         // The water's alpha says how much of the bed shows through it, not how much it reflects: it only fades the
         // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
-        let w = min(fresnel, MAX_WEIGHT) * alpha * fog;
-        // A mirrored character over it, bent by the ripples.
-        let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
-        let wc = mix(w, max(w, CHARACTER * alpha * fog), ch.a) * shore;
-        rgb = rgb * (1.0 - wc) + mix(colour, ch.rgb, ch.a) * wc;
+        // The mirrored scene is brighter than the sky it replaces, so a sheet's scrolling texture alpha (Buburimu's
+        // join swings 0.09..0.13) would make it pulse: it takes the cover from `still` instead.
+        // A stream's sheet scrolls even that fast (Jugner's): it takes its mean alpha, stacked or not.
+        let steady_a = select(still.a, mean_a, stream);
+        let steady = select(smoothstep(0.0, COVER, steady_a), clamp(mean_a * 4.0, 0.0, 1.0), stacked);
+        let cover = select(alpha, steady, whole && (!stacked || stream));
+        let w = min(fresnel, MAX_WEIGHT) * cover * fog * select(1.0, fade, u.water.y < 0.5);
+        // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest; on
+        // a sheet left out of it, the scene's layer is not a character's).
+        let c_a = select(ch.a, 0.0, scene_here);
+        let wc = mix(w, max(w, CHARACTER * alpha * fog), c_a) * shore;
+        rgb = rgb * (1.0 - wc) + mix(colour, ch.rgb, c_a) * wc;
         a = a + wc * (1.0 - a);
     }
 
     if (surface) {
-        // Foam where the water is shallow at the shore: two drifting layers of noise, thinning out as it deepens.
-        // Lace, not a sheet: broken by the noise everywhere, thickest at the waterline. The waterline is where the
-        // water's depth runs out: this far off at the rate it deepens, so wide flat shallows (a bank level with the
-        // surface) take none, only their edges.
+        // The sea out to the horizon: where the fog covers it, the sky just over the horizon mirrored in it.
+        if (sea && fog < 1.0) {
+            // From the sheet's still colour: far off its texture's detail is under a pixel, and would sparkle.
+            let still_a = select(smoothstep(0.0, COVER, still.a), clamp(still.a * 4.0, 0.0, 1.0), stacked);
+            let hz = HORIZON * (1.0 - fog) * still_a * smoothstep(HORIZON_FOG.x, HORIZON_FOG.y, u.fog.y);
+            let hue = to_target(still.rgb / max(max(still.r, still.g), max(still.b, 1e-3)));
+            let far = to_target(sky(normalize(vec3<f32>(v.x, -min(abs(v.y), HORIZON_UP), v.z)))) * mix(vec3<f32>(1.0), hue, HORIZON_TINT);
+            rgb = rgb * (1.0 - hz) + far * hz;
+            a = a + hz * (1.0 - a);
+        }
+        // Foam along the waterline: two drifting layers of noise, lace rather than a sheet, thickest at the line and
+        // thinner over a deep bed; on a sea, waves washing in too.
         let near = clamp(1.0 - dist / 120.0, 0.0, 1.0);
-        let out = deep / max(slope, 1e-3);
-        if (see_through && deep < FOAM_WIDTH && out < FOAM_REACH && near > 0.0) {
-            let edge = (1.0 - smoothstep(0.0, FOAM_WIDTH, deep)) * (1.0 - smoothstep(0.0, FOAM_REACH, out));
-            let band = edge * edge;
+        let reach = select(FOAM_EDGE * 1.5, WASH_REACH, sea);
+        if (sd.x < reach && near > 0.0) {
             let t = u.info.z;
             let p = i.world.xz;
-            let lumps = wnoise(p * 1.7 + vec2<f32>(t * 0.21, t * 0.13)) * 0.6
-                + wnoise(p * 4.3 - vec2<f32>(t * 0.17, t * 0.29)) * 0.4;
-            let bank = smoothstep(FOAM_SLOPE.x, FOAM_SLOPE.y, slope);
-            let f = FOAM * smoothstep(0.45, 0.75, lumps * 0.7 + band * 0.5) * band * bank * alpha * fog * near;
+            var band = 1.0 - smoothstep(0.0, FOAM_EDGE, sd.x);
+            if (sea) {
+                // Each stretch of coast at its own moment: a line coming in, strongest as it reaches the shore.
+                let front = fract(t / WASH_PERIOD + wnoise(p * 0.04) * 3.0);
+                let at = (1.0 - front) * WASH_REACH;
+                let x = (sd.x - at) / WASH_WIDTH;
+                band = max(band, exp(-x * x) * smoothstep(0.0, 0.35, front) * 0.8);
+            }
+            // Thin lines fade out before they shrink under a pixel.
+            band = band * band * (1.0 - smoothstep(FOAM_FOOT.x, FOAM_FOOT.y, foot));
+            let coarse = wnoise(p * FOAM_LUMPS.x + vec2<f32>(t * 0.21, t * 0.13));
+            let fine = wnoise(p * FOAM_LUMPS.y - vec2<f32>(t * 0.17, t * 0.29));
+            let lumps = mix(0.5, coarse, lump_shows(FOAM_LUMPS.x, foot, sweep)) * 0.6
+                + mix(0.5, fine, lump_shows(FOAM_LUMPS.y, foot, sweep)) * 0.4;
+            let shallow = mix(FOAM_DEEP, 1.0, 1.0 - smoothstep(0.3, SHALLOW, sd.y));
+            let f = FOAM * smoothstep(0.45, 0.75, lumps * 0.7 + band * 0.5) * band * shallow * added * fog * near;
             let lit = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
             rgb = rgb * (1.0 - f) + to_target(lit * FOAM_LIGHT) * f;
             a = a + f * (1.0 - a);
         }
         // The highlight and the rings' light, added.
-        let lit = alpha * fog * shore;
+        let lit = added * fog * shore;
         rgb = rgb + glint(gn, v, dist) * lit;
         // The rings show on shallows too (the drops land there).
         let lamp = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
-        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * alpha * fog * select(1.0, 0.0, twin));
+        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * added * fog * select(1.0, 0.0, twin));
     }
     // FFXI_REFLECT_DEBUG: the water found, scenery magenta and effect meshes cyan, at half strength.
     if (u.counts.y > 0.5) {
@@ -613,7 +725,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
 // warp and bubble on floors. Each pixel starts its steps at its own fraction `j` of a step (a fixed screen pattern),
 // so neighbouring rays sample between each other's steps and thin things show as fine grain, not bands. A step counts
 // as a hit when the ray has passed behind the scene by less than the step's own depth change (plus a margin, at most
-// THICK); then REFINE halvings between the last two steps.
+// THICK); then REFINE halvings between the last two steps. It reads the depth from before the effects drew (`before`):
+// a sheet that wrote its own is no scene to mirror, and the frame copy there holds the bed from before the sheet.
 fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32 {
     let near = u.fog.z * 2.0;
     let c0 = project(p);
@@ -642,7 +755,7 @@ fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32
         }
         let w = 1.0 / mix(iw0, iw1, f);
         let w_prev = 1.0 / mix(iw0, iw1, prev);
-        let d = w - linear(textureLoad(depth, vec2<i32>(px), 0).x);
+        let d = w - linear(textureLoad(before, vec2<i32>(px), 0).x);
         if (d > 0.0 && d < min(abs(w - w_prev) + 0.1, THICK) + 0.01 * w) {
             hit = f;
             break;
@@ -658,7 +771,7 @@ fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32
         let m = 0.5 * (lo + hi);
         let w = 1.0 / mix(iw0, iw1, m);
         let px = clamp(mix(s0, s1, m), vec2<f32>(0.0), size - 1.0);
-        if (w > linear(textureLoad(depth, vec2<i32>(px), 0).x)) {
+        if (w > linear(textureLoad(before, vec2<i32>(px), 0).x)) {
             hi = m;
         } else {
             lo = m;
@@ -698,7 +811,7 @@ fn floor_reflection(i: VOut, d: f32, size: vec2<f32>) -> vec4<f32> {
         }
     }
     // A mirrored character over it.
-    let ch = mirrored(i.pos.xy, size, vec2<f32>(0.0), i.world.y);
+    let ch = select(mirrored(i.pos.xy, size, vec2<f32>(0.0), i.world.y), vec4<f32>(0.0), scene_mirrored(i.world.y));
     rgb = mix(rgb, ch.rgb, ch.a);
     found = max(found, ch.a);
     if (found <= 0.0) {

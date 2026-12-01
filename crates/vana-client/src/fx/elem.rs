@@ -391,8 +391,8 @@ pub fn ambient_ref(a: glam::Vec3) -> glam::Vec3 {
 
 #[cfg(test)]
 /// FUN_100467e0 + D3D8 fixed function, one light: the light matrix B from the view rotation `v`, a parent `p` (none
-/// with +0xdf bit 1), the travel direction `dir` through it, then sat(Cv Ga + Cv Ld max(N.L, 0)) with N through
-/// `mv`'s inverse transpose, unnormalised.
+/// with +0xdf bit 1), the travel direction `dir` through it, then sat(Cv Ga + Cv Ld sat(N.L)) with N through `mv`'s
+/// inverse transpose, unnormalised.
 pub fn fx_lit_ref(
     cv: glam::Vec3,
     ambient: glam::Vec3,
@@ -416,12 +416,12 @@ pub fn fx_lit_ref(
     let l = (b * dir.extend(1.0)).truncate().normalize();
     let det = mv.determinant();
     let nv = if det != 0.0 { mv.inverse().transpose() * n } else { glam::Vec3::ZERO };
-    let s = ambient_ref(ambient) + light * nv.dot(-l).max(0.0);
+    let s = ambient_ref(ambient) + light * nv.dot(-l).clamp(0.0, 1.0);
     ((cv * s).clamp(glam::Vec3::ZERO, glam::Vec3::ONE), l)
 }
 
 /// The two-light mode (bump mapping off, FUN_100467e0 0x10046cbd.., lights from FUN_1018a140) without a parent or a
-/// view: sat(Cv Ga + Cv sum Ld max(N.L, 0)) over the (travel direction, colour) pairs, N through `mv`'s inverse
+/// view: sat(Cv Ga + Cv sum Ld sat(N.L)) over the (travel direction, colour) pairs, N through `mv`'s inverse
 /// transpose, unnormalised.
 #[cfg(test)]
 pub fn fx_lit_two_ref(
@@ -432,7 +432,7 @@ pub fn fx_lit_two_ref(
     n: glam::Vec3,
 ) -> glam::Vec3 {
     let nv = if mv.determinant() != 0.0 { mv.inverse().transpose() * n } else { glam::Vec3::ZERO };
-    let s = lights.iter().fold(ambient_ref(ambient), |s, (d, c)| s + *c * nv.dot(-d.normalize()).max(0.0));
+    let s = lights.iter().fold(ambient_ref(ambient), |s, (d, c)| s + *c * nv.dot(-d.normalize()).clamp(0.0, 1.0));
     (cv * s).clamp(glam::Vec3::ZERO, glam::Vec3::ONE)
 }
 
@@ -699,7 +699,7 @@ mod lit_tests {
     /// The two-light mode, same Cv / ambient, the sun 0xc0 x 1.4 from above and the moon 0x02 x 1.4 from below. An
     /// up-facing face takes the sun alone, as with one light; both above the face add up. East Sarutabaruta's sea
     /// sheet (`umi1`: normals (0, -1, 0), y scale -2^-26) has its normal 2^26 long and turned down: ambient only
-    /// under the sun alone, saturated by the moon under the horizon, however dim.
+    /// under the sun alone, with the moon under the horizon added whole.
     #[test]
     fn two_light_cases() {
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
@@ -716,20 +716,21 @@ mod lit_tests {
         assert!(close(two([sun, (sun.0, moon.1)], Mat3::IDENTITY, Vec3::NEG_Y), both));
         let sea = Mat3::from_diagonal(Vec3::new(300.0, f32::from_bits(0xb280_0000), 300.0));
         assert!(close(two([sun, none], sea, Vec3::NEG_Y), 128.0 / 255.0 * 40.0 / 255.0));
-        assert!(close(two([sun, moon], sea, Vec3::NEG_Y), 1.0));
+        // The moon under the horizon, whole: its colour once, however long the normal.
+        assert!(close(two([sun, moon], sea, Vec3::NEG_Y), 128.0 / 255.0 * (40.0 / 255.0 + 2.0 / 255.0 * 1.4)));
         // One light through the one-light reference agrees on the sheet.
         let one = fx_lit_ref(cv, ga, sun.1, sun.0, Mat4::IDENTITY, None, sea, Vec3::NEG_Y).0.x;
         assert!(close(one, 128.0 / 255.0 * 40.0 / 255.0));
     }
 
     /// A lit ground projection (gaps item 126), same Cv / ambient / light: the image's mesh under WORLD = S(0.25) L
-    /// has its normal 4 times as long, so the facing side saturates; the decal's faces have no normal and keep
-    /// Cv x Ga, whatever the light.
+    /// has its normal 4 times as long, so the facing side takes the light whole; the decal's faces have no normal and
+    /// keep Cv x Ga, whatever the light.
     #[test]
     fn ground_proj_lit() {
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
         let quarter = Mat3::from_diagonal(Vec3::splat(0.25));
-        assert!(close(lit(quarter, Vec3::NEG_Y, None).0, 1.0));
+        assert!(close(lit(quarter, Vec3::NEG_Y, None).0, 0.07874 + 128.0 / 255.0 * 192.0 / 255.0 * 1.4));
         assert!(close(
             lit(quarter, Vec3::new(1.0, -0.05, 0.0), None).0,
             0.07874 + 128.0 / 255.0 * 192.0 / 255.0 * 1.4 * 0.2

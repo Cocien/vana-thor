@@ -1193,17 +1193,17 @@ fn fx_lit(e: u32, mv: mat4x4<f32>, n: vec3<f32>, cv: vec4<f32>) -> vec4<f32> {
 
 // The lit vertex colour under the 3x3 `m` (WORLD x VIEW) and the light's travel direction `l` in the same space;
 // `o` the element's out words, for the second light's direction (44..46) in the two-light mode. The normal is not
-// normalised, so a sheet scaled to nothing along its normal (East Sarutabaruta's sea, y scale -2^-26) lights by
-// 1 / s with the scale's sign: ambient only under a light on its modelled side, saturated by one on the other (the
-// light under the horizon in the two-light mode).
+// normalised, but each N.L is capped at 1, as wined3d's and DXVK's fixed function clamp it to 0..1 (retail screenshots
+// of East Sarutabaruta's sea, y scale -2^-26, agree at dusk: 38 29 31 against 38 30 30): such a sheet takes a light on one
+// side whole and none of one on the other.
 fn lit_by(m: mat3x3<f32>, n: vec3<f32>, cv: vec4<f32>, l: vec3<f32>, o: u32) -> vec4<f32> {
     let cof = mat3x3<f32>(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
     let det = dot(m[0], cof[0]);
     let nv = select(vec3<f32>(0.0), cof * n / det, det != 0.0);
-    var s = d.ambient.rgb + d.light_col.rgb * max(dot(nv, -l), 0.0);
+    var s = d.ambient.rgb + d.light_col.rgb * clamp(dot(nv, -l), 0.0, 1.0);
     if (d.light_col2.w > 0.0) {
         let l2 = vec3<f32>(douts[o + 44u], douts[o + 45u], douts[o + 46u]);
-        s = s + d.light_col2.rgb * max(dot(nv, -l2), 0.0);
+        s = s + d.light_col2.rgb * clamp(dot(nv, -l2), 0.0, 1.0);
     }
     return vec4<f32>(clamp(cv.rgb * s, vec3<f32>(0.0), vec3<f32>(1.0)), cv.a);
 }
