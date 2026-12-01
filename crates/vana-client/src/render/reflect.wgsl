@@ -346,7 +346,7 @@ const FOAM_FOOT: vec2<f32> = vec2<f32>(0.3, 0.9);
 // Its two layers of noise: lumps a world unit.
 const FOAM_LUMPS: vec2<f32> = vec2<f32>(1.7, 4.3);
 const FOAM_LIGHT: f32 = 0.75;
-const FOAM_DEEP: f32 = 0.35;
+const FOAM_DEEP: f32 = 0.75;
 const SHALLOW: f32 = 2.5;
 const WASH_REACH: f32 = 5.0;
 const WASH_PERIOD: f32 = 7.0;
@@ -358,6 +358,8 @@ const OWN_DEPTH: f32 = 0.01;
 const HORIZON: f32 = 0.85;
 const HORIZON_TINT: f32 = 0.2;
 const HORIZON_UP: f32 = 0.05;
+// Thick fog (mist and rain: its end in world units) keeps its own colour: there is no horizon to meet.
+const HORIZON_FOG: vec2<f32> = vec2<f32>(120.0, 250.0);
 // Rain rings show within this distance (they would only shimmer farther out), this strongly.
 const RAIN_NEAR: f32 = 30.0;
 const RAIN_TILT: f32 = 0.004;
@@ -600,7 +602,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     if (surface) {
         // The sea out to the horizon: where the fog covers it, the sky just over the horizon mirrored in it.
         if (sea && fog < 1.0) {
-            let hz = HORIZON * (1.0 - fog) * alpha;
+            let hz = HORIZON * (1.0 - fog) * alpha * smoothstep(HORIZON_FOG.x, HORIZON_FOG.y, u.fog.y);
             let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
             let far = to_target(sky(normalize(vec3<f32>(v.x, -min(abs(v.y), HORIZON_UP), v.z)))) * mix(vec3<f32>(1.0), hue, HORIZON_TINT);
             rgb = rgb * (1.0 - hz) + far * hz;
@@ -621,8 +623,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
                 let x = (sd.x - at) / WASH_WIDTH;
                 band = max(band, exp(-x * x) * smoothstep(0.0, 0.35, front) * 0.8);
             }
-            // Thin lines fade out before they shrink under a pixel, and a face under a sheet draws none of its own.
-            band = band * band * (1.0 - smoothstep(FOAM_FOOT.x, FOAM_FOOT.y, foot)) * select(1.0, 0.0, twin);
+            // Thin lines fade out before they shrink under a pixel.
+            band = band * band * (1.0 - smoothstep(FOAM_FOOT.x, FOAM_FOOT.y, foot));
             let coarse = wnoise(p * FOAM_LUMPS.x + vec2<f32>(t * 0.21, t * 0.13));
             let fine = wnoise(p * FOAM_LUMPS.y - vec2<f32>(t * 0.17, t * 0.29));
             let lumps = mix(0.5, coarse, lump_shows(FOAM_LUMPS.x, foot, sweep)) * 0.6

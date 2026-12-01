@@ -10,19 +10,24 @@
 - render/shore.rs lays it on a grid (cells of 0.5 or more, at most 4 million): wet with a depth, dry, shore or unknown.
   A two-pass chamfer transform gives each cell its distance to the nearest shore. The shader reads both from one
   Rg8 texture.
-- Built when Water is first drawn in a zone, on its own thread: 80 ms for the largest zones seen (75 to 156 ms when it
-  ran in the zone load). The load only picks out the faces.
+- Built when Water is first drawn in a zone, on its own thread: 1 to 178 ms over 50 zones. The load only picks out the
+  faces.
+- A waterline is not marked where the water is another height's, nor for barriers the camera passes and door boxes. A
+  face lying on the height (within 0.05) is shallow water, not land.
 - Foam: lace along the waterline, thinner over a deep bed, with waves washing in on a sea. It replaces the test that read
-  the drawn depth.
-- The sea: where the water ends with no shore, 20 units or more from one (`OPEN_SEA`). In the 60 zones looked at, rivers
-  and lakes end within 17 units, the seas 23 or more out (South Gustaberg 23.6, East Sarutabaruta 35.3, Buburimu 151).
-  Where the fog hides it, the far sea takes the sky at the horizon, so it meets the sky instead of ending in a band.
-- A sea sheet over the seabed's tiles takes no shore fade more than 6 units from the collision's shore: the tiles' lip
-  near the surface had drawn a line across Buburimu's sea.
-- Flashing: 100 frames over 10 s in Buburimu, East Sarutabaruta and Jugner from a still camera: no pixel reverses by 8
-  levels more than 0.25 times a second. The foam's lumps even out as the camera moves, as the ripples do.
-- Not done: waterfall foam and mist; the scenery water in La Theine's lake still shows a short streak of foam where its
-  face lies under the sheet. Not checked: the live client.
+  the drawn depth. It fades out before it is thinner than a pixel.
+- The sea: where the water ends with no shore, 20 units or more from one (`OPEN_SEA`), on effect sheets. In the 50 zones
+  looked at, rivers and lakes end within 17 units, the seas 23 or more out (South Gustaberg 23.6, East Sarutabaruta 35.3,
+  Buburimu 151). Bastok Markets' and Northern San d'Oria's water counts as one too (no collision shore round it).
+  Where the fog hides it, the far sea takes the sky at the horizon, so it meets the sky instead of ending in a band; not
+  in thick fog.
+- The zone's sea takes no shore fade more than 6 units from the collision's shore: the seabed tiles' lip near the surface
+  had drawn a line across Buburimu's sea.
+- Flashing, Water with Reflections off, 100 frames over 10 s in Buburimu, East Sarutabaruta and Jugner from a still
+  camera: no pixel reverses by 8 levels more than 0.25 times a second. From a moving camera the fastest rate is the
+  same with Water on and off (ordinary texture passing). The foam's lumps even out as the camera moves, as the ripples do.
+- Not done: waterfall foam and mist. La Theine's lake still shows a short streak of foam where a scenery face lies under
+  the sheet. Not checked: the live client.
 - GPU time of the water pass and the effects draw, 1600x900 on an RTX 3060, Reflections off, Water Retail against
-  Enhanced: Buburimu's shore 0.14 against 0.61 ms, Jugner 0.04 against 0.51, La Theine 0.08 against 0.35.
+  Enhanced: BENCHLINE
 - Tests: render::shore (distance, no false shores, a lake is no sea, built once), reflect::gpu_water_surface_without_reflections.
