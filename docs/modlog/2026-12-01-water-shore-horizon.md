@@ -23,9 +23,18 @@
   in thick fog.
 - The zone's sea, drawn at its collision's height, takes no shore fade more than 6 units from the collision's shore: the seabed tiles' lip near the surface
   had drawn a line across Buburimu's sea.
-- Flashing, Water with Reflections off, 100 frames over 10 s in Buburimu, East Sarutabaruta and Jugner from a still
-  camera: no pixel reverses by 8 levels more than 0.25 times a second. From a moving camera the fastest rate is the
-  same with Water on and off: there it is the scenery's own texture passing (up to 11 Hz at 8 levels in Jugner). The foam's lumps even out as the camera moves, as the ripples do.
+- The far sea and the mirror take an effect sheet's still colour: its texture at mip 3 (8x8 texels) through the water
+  pass's own sampler. Its fine detail neither scrolls through them nor, with Mip Mapping off, aliases into sparkle far
+  off (Buburimu's horizon had flashed 164 pixels' worth with Mip Mapping off).
+- On an effect sheet other than the sea's (a stream, a pond), the foam, highlight and rain rings follow the sheet's alpha
+  over its whole texture (its last mip), not its texture's alpha: Jugner's stream sheets scroll that alpha past fast
+  enough to flash, and the foam weighted by it flashed with them.
+- Flashing, 100 frames 0.1 s apart, Reflections off. From a still camera in Buburimu, East Sarutabaruta and Jugner: no
+  pixel reverses by 8 levels more than 0.25 times a second. With the effects stepped as well, pixels reversing by 8
+  levels more than once a second that Retail's do not: Jugner 21 (at most 1.15 a second, against Retail's own 18,593 up
+  to 4.5), Valkurm 52 (1.35); by 25 levels none. From a moving camera the fastest rate is the same with Water on and
+  off: there it is the scenery's own texture passing (up to 11 Hz at 8 levels in Jugner). The foam's lumps even out as
+  the camera moves, as the ripples do.
 - Not done: waterfall foam and mist. La Theine's lake still shows a short streak of foam where a scenery face lies under
   the sheet. Not checked: the live client.
 - GPU time of the water pass and the effects draw, 1600x900 on an RTX 3060, Reflections off, Water Retail against
