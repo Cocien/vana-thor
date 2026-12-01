@@ -10188,7 +10188,6 @@ impl App {
             }
             self.applied_volumes = Some(sliders);
             a.set_volumes(m, e);
-            a.set_mix(crate::audio::Mix::of(&self.cfg));
             a.set_max_se(self.cfg.tool("0029"));
         }
         // 0007: sound off drops the device; on opens it again.
@@ -10605,12 +10604,18 @@ impl App {
             self.audio = crate::audio::Audio::open(self.cfg.main_ffxi_dir(), Some(&device), m, e);
             self.applied_volumes = Some(self.volume_sliders());
             if let Some(a) = self.audio.as_mut() {
-                a.set_mix(crate::audio::Mix::of(&self.cfg));
                 a.set_max_se(self.cfg.tool("0029"));
             }
             self.music_scene = MusicScene::None;
         }
+        // Our mixer's shares (not retail) in game only, where its rows are: the title and lobby sound as retail does.
+        let mix = if matches!(self.phase, Phase::World(_)) {
+            crate::audio::Mix::of(&self.cfg)
+        } else {
+            crate::audio::Mix::default()
+        };
         let Some(a) = self.audio.as_mut() else { return };
+        a.set_mix(mix);
         let scene = match &self.phase {
             _ if self.opening.is_some() => MusicScene::Opening,
             Phase::Login { .. } => MusicScene::Title,

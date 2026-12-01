@@ -7,6 +7,7 @@
   stream; Ambient the zone loop (FUN_10036170's voice); Interface the menu and targeting sounds, the chat `<call>`
   (FUN_100380f0) and Lua mod sounds. At 100% each level is retail's to the unit. The event volumes (ops 0x69 / 0x6a)
   still multiply on top, and a slider move does not reset them (only config 9 / 10 do, FUN_101aa650).
+- The shares apply in game only, where their rows are; the title, lobby and character creator sound as retail does.
 - Sound Effect Channels goes on to 24, 32, 48, 64 and 100 (not retail). The mixer keeps retail's 20 slots unless more
   are set, so at 12 to 20 a full table steals at 20 as FUN_1023fb90 does. Event op 0xd9 still raises the limit to 20
   for the event, or keeps the setting's own when that is more.

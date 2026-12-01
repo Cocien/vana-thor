@@ -1,4 +1,4 @@
-//! The sound thread: one BGM stream and 12 effect voices, with the client's volume ramps (50 Hz ticks)
+//! The sound thread: one BGM stream and retail's 20 effect voice slots (up to 100, not retail), with the client's volume ramps (50 Hz ticks)
 //! and DirectSound volume curve (FUN_102408b0, FUN_10240090, FUN_1023e290, FUN_1023e3d0, FUN_1023e1f0).
 
 use super::format::Decoder;
@@ -218,7 +218,6 @@ struct Voice {
 }
 
 /// Shared with the game thread: what the mixer is doing (for tests and the music logic).
-#[derive(Default)]
 pub struct Status {
     /// Music id playing + 1 (0 = none).
     pub bgm: AtomicU32,
@@ -227,6 +226,18 @@ pub struct Status {
     pub alive: std::sync::Mutex<Vec<u32>>,
     /// Handles whose play request the mixer (or the loader, on a failed read) has taken, since the last read.
     pub taken: std::sync::Mutex<Vec<u32>>,
+}
+
+impl Default for Status {
+    /// `alive` holds every slot's handle from the start, so the callback never grows it.
+    fn default() -> Self {
+        Self {
+            bgm: AtomicU32::new(0),
+            voices: AtomicU32::new(0),
+            alive: std::sync::Mutex::new(Vec::with_capacity(VOICES)),
+            taken: Default::default(),
+        }
+    }
 }
 
 pub struct Mixer {
