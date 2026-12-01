@@ -910,9 +910,9 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "Water",
-            "Water gets a life of its own: the sun and moon glint on its ripples, you see the bottom through clear shallows while deep water darkens, foam gathers at the shore, and rain rings it. Works with or without Reflections (not retail).",
+            "Water gets a life of its own: the sun and moon glint on its ripples, you see the bottom through clear shallows while deep water darkens, foam gathers at the shore, and rain rings it. High also mirrors the whole scene in the nearest water, cliffs and buildings off screen too, at some cost in speed. Works with or without Reflections (not retail).",
             Water,
-            &[(0, "Retail"), (1, "Enhanced")],
+            &[(0, "Retail"), (1, "Enhanced"), (2, "High")],
             Now,
         ),
         row(

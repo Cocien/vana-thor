@@ -397,6 +397,53 @@ pub fn mirror(h: f32) -> Mat4 {
     Mat4::from_cols(Vec4::X, Vec4::NEG_Y, Vec4::Z, Vec4::new(0.0, 2.0 * h, 0.0, 1.0))
 }
 
+/// Water's High mirrors the scenery in one water level: an exact level under the eye whose box lies within REACH of
+/// it across. Of those the nearest (across, plus how far below the eye); the level mirrored last frame (`last`) stays
+/// unless another is nearer by SCENE_KEEP, so walking along a boundary doesn't switch it back and forth.
+pub fn scene_plane(levels: &[Level], eye: Vec3, last: Option<f32>) -> Option<f32> {
+    let score = |l: &Level| {
+        let dx = (l.lo[0] - eye.x).max(eye.x - l.hi[0]).max(0.0);
+        let dz = (l.lo[1] - eye.z).max(eye.z - l.hi[1]).max(0.0);
+        let across = (dx * dx + dz * dz).sqrt();
+        (across <= REACH && l.y - eye.y > SCENE_CLIP).then_some(across + (l.y - eye.y))
+    };
+    let scored: Vec<(f32, f32)> = levels.iter().filter(|l| l.exact).filter_map(|l| Some((l.y, score(l)?))).collect();
+    let best = scored.iter().copied().min_by(|a, b| a.1.total_cmp(&b.1))?;
+    match last.and_then(|h| scored.iter().copied().find(|s| (s.0 - h).abs() < 1e-3)) {
+        Some(kept) if kept.1 <= best.1 + SCENE_KEEP => Some(kept.0),
+        _ => Some(best.0),
+    }
+}
+
+/// The level mirrored last frame stays until another is this much nearer (world units).
+const SCENE_KEEP: f32 = 16.0;
+/// The scene's mirror keeps only what lies at least this far above its plane: the water's own faces, drawn on it or
+/// a little under, stay out of their own reflection.
+pub const SCENE_CLIP: f32 = 0.25;
+
+/// The scene mirrored in the plane y = h, as the camera (`view`, `proj`) sees it on the water: its view-projection,
+/// with the near plane moved onto the water (`oblique`) so nothing under it is drawn, and the mirrored eye (fog,
+/// detail and the sky are taken from there; the reflected ray's length is the same).
+pub fn scene_mirror(view: Mat4, proj: Mat4, eye: Vec3, h: f32) -> (Mat4, Vec3) {
+    let vm = view * mirror(h);
+    // Above the water (y grows downward): -y + h - SCENE_CLIP > 0, into the mirrored view's space.
+    let plane = vm.inverse().transpose() * Vec4::new(0.0, -1.0, 0.0, h - SCENE_CLIP);
+    (oblique(proj, plane) * vm, mirror(h).transform_point3(eye))
+}
+
+/// `proj` (clip z from 0 to w) with its near plane replaced by `plane` (view space, positive on the side kept; the
+/// eye on the other), the far plane tilted to keep the frustum's far corners (Lengyel 2005).
+pub fn oblique(proj: Mat4, plane: Vec4) -> Mat4 {
+    let inv = proj.inverse();
+    let clip = inv.transpose() * plane;
+    // The frustum's far corner on the plane's side, in view space.
+    let q = inv * Vec4::new(clip.x.signum(), clip.y.signum(), 1.0, 1.0);
+    let c = plane / plane.dot(q);
+    let mut m = proj;
+    (m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z) = (c.x, c.y, c.z, c.w);
+    m
+}
+
 /// A face's kind (vertex `kind`): see-through water fades out where shallow; opaque water (it writes the depth the
 /// fade would read) does not; a floor's is its strength.
 pub const SEE_THROUGH: f32 = 0.0;
@@ -566,6 +613,9 @@ pub struct Params {
     pub shore: [f32; 4],
     /// The sea out to the horizon: x its height, y 1 when the zone has one (`Reflections::sea`).
     pub horizon: [f32; 4],
+    /// Water's High: x 1 when the first mirrored layer holds the whole scene mirrored in its plane
+    /// (`ZoneRenderer::mirror_actors` with `scene_plane`), not the characters alone.
+    pub scene: [f32; 4],
 }
 
 impl Params {
@@ -663,6 +713,10 @@ pub struct Reflections {
     pub reflect: bool,
     /// Enhanced Graphics' Water: the surface's own look (highlight, refraction, clarity, foam, rain rings).
     pub surface: bool,
+    /// Water's High: the scenery mirrored in the nearest water level (`scene_plane`), with or without Reflections.
+    pub high: bool,
+    /// The level the scenery was mirrored in last frame.
+    scene_last: Option<f32>,
     /// The frame copy (same size and format as the scene) and the view its pixels are read through.
     copy: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// This frame's copy was taken (else rays take the sky).
@@ -918,6 +972,8 @@ impl Reflections {
             floors: false,
             reflect: true,
             surface: false,
+            high: false,
+            scene_last: None,
             copy: None,
             copied: false,
             before: None,
@@ -953,6 +1009,12 @@ impl Reflections {
     /// is at least OPEN_SEA out (a river's or a lake's edges are its banks).
     pub fn sea(&self) -> Option<f32> {
         self.shore.field().filter(|_| self.shore_ready)?.open.filter(|o| o.1 >= OPEN_SEA).map(|o| o.0)
+    }
+
+    /// The water level to mirror the scenery in this frame (Water's High; `scene_plane`), none without High.
+    pub fn scene_plane(&mut self, eye: Vec3) -> Option<f32> {
+        self.scene_last = if self.high { scene_plane(&self.levels, eye, self.scene_last) } else { None };
+        self.scene_last
     }
 
     /// The mirrored characters' layers for a scene of `size` (half its size, in the pipelines' `format`): each
@@ -1114,6 +1176,9 @@ impl Reflections {
         self.mirrored = mirrored.filter(|_| self.layer.is_some());
         params.info[3] = self.copied as u32 as f32;
         params.mirror_heights = self.mirrored.unwrap_or([NO_PLANE; 4]);
+        if self.mirrored.is_none() {
+            params.scene = [0.0; 4];
+        }
         params.set_levels(&self.levels);
         // How fast the camera moves and turns (the ripples calm down with it). A frame drawn again at the same clock
         // keeps the last; across a long gap (a pause, a zone change) the last only decays.
@@ -1281,6 +1346,68 @@ mod tests {
         assert_eq!(water_first(items.clone(), |_| None, at), items);
     }
 
+    /// Water's High: the scenery mirrored in a level lands on the water where the reflected ray meets it, and only
+    /// what lies above the water is drawn (the oblique near plane), with the far end of the view kept.
+    #[test]
+    fn scene_mirror_lands_on_the_water() {
+        let h = 10.0;
+        let cam = crate::render::Camera {
+            eye: Vec3::new(3.0, 2.0, -40.0),
+            target: Vec3::new(0.0, 8.0, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 0.8,
+            ..Default::default()
+        };
+        let (view, proj) = (cam.view(), cam.proj(16.0 / 9.0));
+        let (vp, eye) = scene_mirror(view, proj, cam.eye, h);
+        assert!((eye - Vec3::new(3.0, 18.0, -40.0)).length() < 1e-4);
+        let ndc = |m: Mat4, p: Vec3| {
+            let c = m * p.extend(1.0);
+            c.truncate() / c.w
+        };
+        let straight = proj * view;
+        for x in [Vec3::new(0.0, 4.0, 10.0), Vec3::new(-20.0, -30.0, 80.0), Vec3::new(5.0, 9.0, 3.0)] {
+            // Where the eye sees x's reflection: the line from the eye to x mirrored, through the water.
+            let xm = mirror(h).transform_point3(x);
+            let on = cam.eye + (xm - cam.eye) * ((h - cam.eye.y) / (xm.y - cam.eye.y));
+            let (a, b) = (ndc(vp, x), ndc(straight, on));
+            assert!((a.truncate() - b.truncate()).length() < 1e-3, "{x}: {a} {b}");
+            assert!(a.z > 0.0 && a.z < 1.0, "kept {x}: {a}");
+        }
+        // Under the water (and on it): cut by the near plane.
+        for x in [Vec3::new(0.0, 12.0, 10.0), Vec3::new(0.0, h, 30.0)] {
+            assert!(ndc(vp, x).z < 0.0, "{x}");
+        }
+        // Far off over the water: still in front of the far plane.
+        assert!(ndc(vp, Vec3::new(0.0, -200.0, 3000.0)).z < 1.0);
+    }
+
+    /// The level to mirror: the nearest exact one under the eye within reach; the last one kept until another is
+    /// clearly nearer.
+    #[test]
+    fn scene_plane_nearest_and_kept() {
+        let at = |y: f32, lo: [f32; 2], hi: [f32; 2]| Level { y, exact: true, lo, hi, faces: 1 };
+        let sea = at(10.0, [-500.0, -500.0], [500.0, 0.0]);
+        let pond = at(4.0, [20.0, 20.0], [30.0, 30.0]);
+        let above = at(-5.0, [-10.0, -10.0], [10.0, 10.0]);
+        let bed = Level { exact: false, ..at(1.0, [-10.0, -10.0], [10.0, 10.0]) };
+        let levels = [sea, pond, above, bed];
+        // Over the sea's shore: the sea (6 down), not the pond (2 down but 28 across) or the levels above or a bed.
+        assert_eq!(scene_plane(&levels, Vec3::new(0.0, 0.0, 5.0), None), Some(10.0));
+        // Beside the pond: the pond.
+        assert_eq!(scene_plane(&levels, Vec3::new(25.0, 0.0, 25.0), None), Some(4.0));
+        // Between them: the pond clearly nearer (sea 19 across + 10, pond 1 + 4) takes over; less clearly (sea 12 + 10,
+        // pond 8 + 4), the last one stays.
+        let eye = Vec3::new(25.0, 0.0, 19.0);
+        assert_eq!(scene_plane(&levels, eye, Some(10.0)), Some(4.0));
+        let eye = Vec3::new(25.0, 0.0, 12.0);
+        assert_eq!(scene_plane(&levels, eye, Some(10.0)), Some(10.0));
+        assert_eq!(scene_plane(&levels, eye, None), Some(4.0));
+        // Under every level, or too far: none.
+        assert_eq!(scene_plane(&levels, Vec3::new(0.0, 20.0, 0.0), None), None);
+        assert_eq!(scene_plane(&[pond], Vec3::new(400.0, 0.0, 25.0), None), None);
+    }
+
     fn flat(x: f32, y: f32) -> [Vec3; 3] {
         [Vec3::new(x, y, 0.0), Vec3::new(x + 1.0, y, 0.0), Vec3::new(x, y, 1.0)]
     }
@@ -1314,6 +1441,7 @@ mod tests {
             motion: [0.0; 4],
             shore: [0.0; 4],
             horizon: [0.0; 4],
+            scene: [0.0; 4],
         }
     }
 
@@ -2226,6 +2354,84 @@ mod tests {
         }
         assert!(got[0][1] > 40 && got[0][0] == 0, "the floor's own mirrored character only: {:?}", got[0]);
         assert_eq!(got[1], [0, 0, 0], "no layer this frame");
+    }
+
+    /// Water's High: water on the plane the whole scene is mirrored in takes that layer (here green), with Reflections
+    /// off too; without the scene flag the layer is characters only, which Reflections off leaves out; a floor on the
+    /// same plane never takes the whole scene.
+    #[test]
+    fn gpu_scene_mirror_on_the_water() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let n = 32u32;
+        let cam = crate::render::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(0.0, -1.6, -6.0),
+            target: Vec3::new(0.0, -1.0, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 0.9,
+        };
+        let corners = [Vec3::new(-50.0, 0.0, -50.0), Vec3::new(50.0, 0.0, -50.0), Vec3::new(0.0, 0.0, 50.0)];
+        let water = std::sync::Arc::new(WaterSurface::from_faces(vec![face(corners, OPAQUE)]));
+        let floors = std::sync::Arc::new(WaterSurface::from_faces(vec![face(corners, 0.5)]));
+        let shot = |scene: bool, floor: bool| {
+            let (w, f) = if floor { (Default::default(), floors.clone()) } else { (water.clone(), Default::default()) };
+            let mut r = Reflections::new(&gpu, format, w, f, Default::default(), Default::default());
+            r.floors = floor;
+            let mut p = params(&cam, [0.0, 0.0, 1.0, 1.0]);
+            p.water = [0.0, floor as u32 as f32, 0.0, 0.0];
+            p.scene = [scene as u32 as f32, 0.0, 0.0, 0.0];
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            let depth = crate::render::depth_view(&gpu.device, n, n);
+            let green = r.layer(&gpu, [n, n], format).0[0].clone();
+            for (v, c) in [(&view, wgpu::Color::BLACK), (&green, wgpu::Color::GREEN)] {
+                enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: v,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(c), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            r.draw(&gpu, &mut enc, &view, None, &depth, p, true, Some([0.0, NO_PLANE, NO_PLANE, NO_PLANE]));
+            gpu.queue.submit([enc.finish()]);
+            let px = read(&gpu, &target, n, n);
+            let at = ((n - 3) * n + n / 2) as usize * 4;
+            [px[at], px[at + 1], px[at + 2]]
+        };
+        let whole = shot(true, false);
+        assert!(whole[1] > 10 && whole[0] == 0 && whole[2] == 0, "the mirrored scene: {whole:?}");
+        assert_eq!(shot(false, false), [0, 0, 0], "characters only, Reflections off");
+        assert_eq!(shot(true, true), [0, 0, 0], "a floor takes no mirrored scene");
     }
 
     /// The water faces of some zones and the time to find them (by hand: `cargo test --release water_census --

@@ -36,6 +36,9 @@ struct Params {
     shore: vec4<f32>,
     // The sea out to the horizon: x its height, y 1 when the zone has one.
     horizon: vec4<f32>,
+    // Water's High: x 1 when layer 0 holds the whole scene mirrored in its plane (sky, scenery and characters), not
+    // the characters alone.
+    scene: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Params;
@@ -71,9 +74,8 @@ const BED_ABOVE: f32 = 3.0;
 // A face is flat when its normal is within about 18 degrees of straight up or down (reflect.rs FLAT).
 const FLAT: f32 = 0.95;
 
-// The mirrored characters at a screen point (`size` the scene's) on a surface at height `y`, the water's ripples
-// bending it a little; nothing when no layer belongs to that height.
-fn mirrored(px: vec2<f32>, size: vec2<f32>, bend: vec2<f32>, y: f32) -> vec4<f32> {
+// The mirrored layer of a surface at height `y`: the one whose height is nearest, within PLANE_MATCH; -1 for none.
+fn layer_of(y: f32) -> i32 {
     let d = abs(u.mirror_heights - vec4<f32>(y));
     var k = 0;
     for (var j = 1; j < 4; j++) {
@@ -81,7 +83,20 @@ fn mirrored(px: vec2<f32>, size: vec2<f32>, bend: vec2<f32>, y: f32) -> vec4<f32
             k = j;
         }
     }
-    if (d[k] > PLANE_MATCH) {
+    return select(-1, k, d[k] <= PLANE_MATCH);
+}
+
+// Whether a surface at height `y` takes the whole scene mirrored (Water's High).
+fn scene_mirrored(y: f32) -> bool {
+    return u.scene.x > 0.5 && layer_of(y) == 0;
+}
+
+// The mirrored layer at a screen point (`size` the scene's) on a surface at height `y`, the water's ripples bending it
+// a little: the characters (transparent elsewhere), or the whole scene on the plane Water's High mirrors it in;
+// nothing when no layer belongs to that height.
+fn mirrored(px: vec2<f32>, size: vec2<f32>, bend: vec2<f32>, y: f32) -> vec4<f32> {
+    let k = layer_of(y);
+    if (k < 0) {
         return vec4<f32>(0.0);
     }
     return textureSampleLevel(layer, layer_samp, px / size + bend, k, 0.0);
@@ -576,13 +591,19 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         a = a + deep_w * (1.0 - a);
     }
 
-    if (u.water.y > 0.5) {
+    // Water's High: the scene mirrored in this surface's plane, with or without Reflections.
+    let whole = scene_mirrored(i.world.y);
+    if (u.water.y > 0.5 || whole) {
         var r = reflect(v, n);
         r.y = min(r.y, -0.02);
         r = normalize(r);
 
         var colour = to_target(sky(r));
-        if (u.info.w > 0.5) {
+        // The mirrored layer, bent by the ripples: the whole scene, or a mirrored character.
+        let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
+        if (whole) {
+            colour = ch.rgb;
+        } else if (u.info.w > 0.5) {
             let b = march(i.world, r, RAY, size, jitter(i.pos.xy));
             if (b > 0.0) {
                 let uv = to_uv(project(i.world + r * b));
@@ -603,10 +624,10 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         // The water's alpha says how much of the bed shows through it, not how much it reflects: it only fades the
         // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
         let w = min(fresnel, MAX_WEIGHT) * alpha * fog;
-        // A mirrored character over it, bent by the ripples.
-        let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
-        let wc = mix(w, max(w, CHARACTER * alpha * fog), ch.a) * shore;
-        rgb = rgb * (1.0 - wc) + mix(colour, ch.rgb, ch.a) * wc;
+        // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest).
+        let c_a = select(ch.a, 0.0, whole);
+        let wc = mix(w, max(w, CHARACTER * alpha * fog), c_a) * shore;
+        rgb = rgb * (1.0 - wc) + mix(colour, ch.rgb, c_a) * wc;
         a = a + wc * (1.0 - a);
     }
 
@@ -755,7 +776,7 @@ fn floor_reflection(i: VOut, d: f32, size: vec2<f32>) -> vec4<f32> {
         }
     }
     // A mirrored character over it.
-    let ch = mirrored(i.pos.xy, size, vec2<f32>(0.0), i.world.y);
+    let ch = select(mirrored(i.pos.xy, size, vec2<f32>(0.0), i.world.y), vec4<f32>(0.0), scene_mirrored(i.world.y));
     rgb = mix(rgb, ch.rgb, ch.a);
     found = max(found, ch.a);
     if (found <= 0.0) {

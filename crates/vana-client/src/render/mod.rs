@@ -561,6 +561,15 @@ impl Draw {
     }
 }
 
+/// The whole scene mirrored's culling (ZoneRenderer::mirror_scene_cull): the runs that may show (GPU culling) or each
+/// run's placed instances (CPU culling), for the zone and a shown sub-area.
+struct MirrorCull {
+    zone_shown: Vec<bool>,
+    zone_placed: Vec<std::ops::Range<u32>>,
+    sub_shown: Vec<bool>,
+    sub_placed: Vec<std::ops::Range<u32>>,
+}
+
 /// How a scenery draw's instances were culled this frame: on the GPU (its culled instances' indirect arguments, and
 /// the runs that may show), or on the CPU (each run's instances in its `out`).
 #[derive(Clone, Copy)]
@@ -5087,7 +5096,7 @@ impl ZoneRenderer {
                 for d in f.draws.iter().filter(|d| d.mode == mode) {
                     // FUN_101844c0 leaves depth writes on for the blended meshes (batch 7 item 23), so modes 2 / 3
                     // take the furniture pipelines; `pipe` is invalidated either way by the different set.
-                    self.draw_scenery_pipes(&mut pass, d, mode, &mut bound, &mut pipe, None, mode >= 2);
+                    self.draw_scenery_pipes(&mut pass, d, mode, &mut bound, &mut pipe, None, mode >= 2, false);
                 }
             }
             if self.furniture.iter().any(|f| f.shown) {
@@ -5875,6 +5884,7 @@ impl ZoneRenderer {
         r.floors = floors;
         r.reflect = on;
         r.surface = surface;
+        r.high = water >= 2;
     }
 
     /// Builds the shore field before the next frame (render/shore.rs; the shot tools draw a single one).
@@ -5896,8 +5906,13 @@ impl ZoneRenderer {
         actors: &[&ActorGpu],
     ) {
         let Some(mut r) = self.reflections.take() else { return };
-        let mirrored =
-            if r.reflect { self.mirror_actors(gpu, encoder, &mut r, color_tex, camera, aspect, actors) } else { None };
+        // Water's High: the scenery mirrored in the nearest water level, into the first layer.
+        let scene = r.scene_plane(camera.eye);
+        let mirrored = if r.reflect || scene.is_some() {
+            self.mirror_actors(gpu, encoder, &mut r, color_tex, camera, aspect, actors, scene)
+        } else {
+            None
+        };
         let (u, _) = self.frame_uniforms(camera, aspect);
         let (sun, sun_color, ambient) = self.water_light();
         let params = reflect::Params {
@@ -5922,6 +5937,7 @@ impl ZoneRenderer {
             motion: [0.0; 4],
             shore: [0.0; 4],
             horizon: [0.0; 4],
+            scene: [(scene.is_some() && mirrored.is_some()) as u32 as f32, 0.0, 0.0, 0.0],
         };
         r.draw(gpu, encoder, color, color_tex, depth, params, self.encode_gamma, mirrored);
         self.reflections = Some(r);
@@ -5962,6 +5978,10 @@ impl ZoneRenderer {
     /// shine overlays are left out (a solid reflection of a fading character would show more than the character).
     /// Linear apart from sorting the few characters in reach; nothing is drawn when none stands over a plane. The
     /// layers' heights when any holds this frame's.
+    ///
+    /// `scene` (Water's High, reflect::scene_plane): the first layer is that level's, and holds the whole scene
+    /// mirrored in it (`mirror_scene`) with its characters over it; without Reflections (`r.reflect`) the other
+    /// planes' characters are left out.
     #[allow(clippy::too_many_arguments)]
     fn mirror_actors(
         &mut self,
@@ -5972,15 +5992,17 @@ impl ZoneRenderer {
         camera: &Camera,
         aspect: f32,
         actors: &[&ActorGpu],
+        scene: Option<f32>,
     ) -> Option<[f32; 4]> {
-        let (Some(t), Some((_, pose_group, _))) = (color_tex, &self.pose_gpu) else { return None };
+        let t = color_tex?;
         let done = gpu.mips_done();
         let reach = reflect::MIRROR_REACH * reflect::MIRROR_REACH;
         let mut near: Vec<(f32, &ActorGpu)> = actors
             .iter()
             .copied()
             .filter(|a| {
-                a.mips <= done
+                self.pose_gpu.is_some()
+                    && a.mips <= done
                     && a.refract.is_none()
                     && a.alpha >= 1.0
                     && a.skin.as_ref().is_some_and(|s| s.frame == self.pose_frame)
@@ -5989,12 +6011,12 @@ impl ZoneRenderer {
             .filter(|(d, _)| *d < reach)
             .collect();
         near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let mut planes: Vec<(f32, Vec<&ActorGpu>)> = Vec::new();
+        let mut planes: Vec<(f32, Vec<&ActorGpu>)> = scene.map(|h| (h, Vec::new())).into_iter().collect();
         for (_, a) in near {
             let Some(h) = r.planes.under(a.origin, r.floors) else { continue };
             if let Some(p) = planes.iter_mut().find(|p| (p.0 - h).abs() < 0.1) {
                 p.1.push(a);
-            } else if planes.len() < reflect::MIRROR_PLANES {
+            } else if r.reflect && planes.len() < reflect::MIRROR_PLANES {
                 planes.push((h, vec![a]));
             }
         }
@@ -6021,29 +6043,47 @@ impl ZoneRenderer {
             );
             self.mirror_globals.push((buf, group));
         }
-        let (mut u, _) = self.frame_uniforms(camera, aspect);
+        let (mut u, clear) = self.frame_uniforms(camera, aspect);
         let vp = Mat4::from_cols_array_2d(&u.view_proj);
+        let plain = u;
+        // The whole scene: from the mirrored eye, nothing under the water.
+        let whole_view = scene.map(|h| reflect::scene_mirror(camera.view(), camera.proj(aspect), camera.eye, h));
         for (k, (h, _)) in planes.iter().enumerate() {
-            u.view_proj = (vp * reflect::mirror(*h)).to_cols_array_2d();
+            u = plain;
+            if let Some((svp, eye)) = whole_view.filter(|_| k == 0) {
+                u.view_proj = svp.to_cols_array_2d();
+                u.inv_view_proj = svp.inverse().to_cols_array_2d();
+                u.eye = [eye.x, eye.y, eye.z, 1.0];
+            } else {
+                u.view_proj = (vp * reflect::mirror(*h)).to_cols_array_2d();
+            }
             gpu.queue.put(&self.mirror_globals[k].0, 0, bytemuck::bytes_of(&u));
         }
         let (colours, depth) = r.layer(gpu, [t.width(), t.height()], self.color_format);
+        let (colours, depth) = (colours.to_vec(), depth.clone());
         let mut heights = [reflect::NO_PLANE; 4];
         for (k, (h, list)) in planes.iter().enumerate() {
             heights[k] = *h;
+            let whole = whole_view.filter(|_| k == 0);
+            let culled = whole.map(|(svp, eye)| self.mirror_scene_cull(encoder, k, svp, eye));
+            let [cr, cg, cb] = clear;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("mirrored actors"),
+                label: Some(if whole.is_some() { "mirrored scene" } else { "mirrored actors" }),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &colours[k],
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear(if whole.is_some() {
+                            wgpu::Color { r: cr as f64, g: cg as f64, b: cb as f64, a: 1.0 }
+                        } else {
+                            wgpu::Color::TRANSPARENT
+                        }),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth,
+                    view: &depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
                     stencil_ops: None,
                 }),
@@ -6051,8 +6091,12 @@ impl ZoneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.skin_pipeline);
             pass.set_bind_group(0, &self.mirror_globals[k].1, &[]);
+            if let Some(c) = &culled {
+                self.draw_mirror_scene(&mut pass, c);
+            }
+            let Some((_, pose_group, _)) = &self.pose_gpu else { continue };
+            pass.set_pipeline(&self.skin_pipeline);
             for a in list {
                 let Some(skin) = a.skin.as_ref() else { continue };
                 pass.set_bind_group(2, pose_group, &[skin.offset]);
@@ -6067,6 +6111,80 @@ impl ZoneRenderer {
             }
         }
         Some(heights)
+    }
+
+    /// The scenery's culling for the whole scene mirrored (Water's High) through `vp` from `eye`, with mirror layer
+    /// `k`'s globals: on the GPU, its passes again into the zone's culled instances (the zone pass has drawn from
+    /// them already; the next frame culls again first), or on the CPU.
+    fn mirror_scene_cull(&self, encoder: &mut wgpu::CommandEncoder, k: usize, vp: Mat4, eye: Vec3) -> MirrorCull {
+        let group = &self.mirror_globals[k].1;
+        let sub = self.sub.as_ref().filter(|s| s.shown);
+        if let Some((_, pipes)) = &self.cull_gpu {
+            if let Some(c) = &self.cull {
+                c.run(encoder, group, pipes);
+            }
+            if let Some(c) = sub.and_then(|s| s.cull.as_ref()) {
+                c.run(encoder, group, pipes);
+            }
+        }
+        let view = cull::View { view_proj: vp, eye, voyage: self.voyage, clip: self.clip, detail: self.detail };
+        let mut cpu = |c: &cull::CpuCull, src: &wgpu::Buffer| {
+            c.run(encoder, src, &view, &c.runs_shown(vp, eye, self.clip, self.detail))
+        };
+        MirrorCull {
+            zone_shown: self.cull.as_ref().map(|c| c.runs_shown(vp, eye, self.clip, self.detail)).unwrap_or_default(),
+            zone_placed: self.cpu_cull.as_ref().map(|c| cpu(c, &self.instances)).unwrap_or_default(),
+            sub_shown: sub
+                .and_then(|s| s.cull.as_ref())
+                .map(|c| c.runs_shown(vp, eye, self.clip, self.detail))
+                .unwrap_or_default(),
+            sub_placed: match sub {
+                Some(SubGeometry { cpu_cull: Some(c), instances, .. }) => cpu(c, instances),
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    /// The whole scene mirrored (Water's High) into a mirror layer's pass, its globals bound: the sky, then the
+    /// zone's scenery and a shown sub-area's, mode by mode, each face's winding turned round by the mirror. No grass,
+    /// furniture, ships or ambient occlusion (the reflection is half size and bent by the ripples).
+    fn draw_mirror_scene(&self, pass: &mut wgpu::RenderPass, c: &MirrorCull) {
+        if self.lighting.is_some() {
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(1, &self.textures[0], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let (zone_inst, zone_args) = match (&self.cull, &self.cpu_cull) {
+            (Some(g), _) => (&g.out, Some(Culled::Gpu(g, &g.args, c.zone_shown.as_slice()))),
+            (None, Some(g)) => (&g.out, Some(Culled::Cpu(g, c.zone_placed.as_slice()))),
+            (None, None) => (&self.instances, None),
+        };
+        let sub = self.sub.as_ref().filter(|s| s.shown).map(|s| {
+            let culled = match (&s.cull, &s.cpu_cull) {
+                (Some(g), _) => (&g.out, Some(Culled::Gpu(g, &g.args, c.sub_shown.as_slice()))),
+                (None, Some(g)) => (&g.out, Some(Culled::Cpu(g, c.sub_placed.as_slice()))),
+                (None, None) => (&s.instances, None),
+            };
+            (s, culled)
+        });
+        let mut bound = usize::MAX;
+        let mut pipe = usize::MAX;
+        for mode in 0..4u8 {
+            pass.set_vertex_buffer(1, zone_inst.slice(..));
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
+            for d in self.draws.iter().filter(|d| d.mode == mode) {
+                self.draw_scenery_pipes(pass, d, mode, &mut bound, &mut pipe, zone_args, false, true);
+            }
+            if let Some((s, (inst, args))) = &sub {
+                pass.set_vertex_buffer(1, inst.slice(..));
+                pass.set_vertex_buffer(0, s.vertices.slice(..));
+                pass.set_index_buffer(s.indices.slice(..), wgpu::IndexFormat::Uint16);
+                for d in s.draws.iter().filter(|d| d.mode == mode) {
+                    self.draw_scenery_pipes(pass, d, mode, &mut bound, &mut pipe, *args, false, true);
+                }
+            }
+        }
     }
 
     /// The faded actors' offscreen target at the scene target's size (`scene`: the texture render draws into), in the
@@ -6255,10 +6373,12 @@ impl ZoneRenderer {
         pipe: &mut usize,
         culled: Option<Culled>,
     ) {
-        self.draw_scenery_pipes(pass, d, mode, bound, pipe, culled, false)
+        self.draw_scenery_pipes(pass, d, mode, bound, pipe, culled, false, false)
     }
 
-    /// `furn`: the furniture pipelines for a blended mode (depth writes on, no bias).
+    /// `furn`: the furniture pipelines for a blended mode (depth writes on, no bias). `flip`: drawn through a mirror,
+    /// which turns every face's winding round, so each run culls the other side.
+    #[allow(clippy::too_many_arguments)]
     fn draw_scenery_pipes(
         &self,
         pass: &mut wgpu::RenderPass,
@@ -6268,6 +6388,7 @@ impl ZoneRenderer {
         pipe: &mut usize,
         culled: Option<Culled>,
         furn: bool,
+        flip: bool,
     ) {
         let furn = furn && mode >= 2;
         let runs = d.runs();
@@ -6294,6 +6415,8 @@ impl ZoneRenderer {
             if !live(k) {
                 continue;
             }
+            // The cull modes: none, back, front (the pipelines' `culls`).
+            let c = if flip { [0, 2, 1][c] } else { c };
             let want = if bump.is_some() {
                 8 + c
             } else if furn {

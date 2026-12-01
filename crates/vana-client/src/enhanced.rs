@@ -68,7 +68,7 @@ pub struct Enhanced {
     pub grass_plants: crate::grasslib::Shares,
     pub reflections: bool,
     pub reflect_floors: bool,
-    /// 0 Retail, 1 Enhanced.
+    /// 0 Retail, 1 Enhanced, 2 High.
     pub water: u32,
     pub material_maps: u32,
     pub bloom: u32,
