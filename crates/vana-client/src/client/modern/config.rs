@@ -176,6 +176,10 @@ const PAGES: [(&str, &str, &[Item]); 16] = [
             Retail("conf2win", 4),
             Ours("Music Volume"),
             Ours("Sound Effects Volume"),
+            Head("Mixer"),
+            Ours("World Effects Volume"),
+            Ours("Ambient Volume"),
+            Ours("Interface Volume"),
             Head("Output"),
             Ours("Sound"),
             Ours("Sound Effect Channels"),
@@ -405,6 +409,18 @@ fn view(c: &ConfigUi, s: Option<&SettingsUi>) -> Vec<Line> {
     // Retail only keeps our rows that hold a retail setting.
     if c.m_retail {
         out.retain(|l| l.retail || !matches!(l.item, Ours(_)));
+        // A heading left with nothing under it goes too (the Sound page's Mixer is all ours).
+        let mut kept: Vec<Line> = Vec::with_capacity(out.len());
+        for l in out {
+            if matches!(l.item, Head(_)) && kept.last().is_some_and(|k| matches!(k.item, Head(_))) {
+                kept.pop();
+            }
+            kept.push(l);
+        }
+        if kept.last().is_some_and(|l| matches!(l.item, Head(_))) {
+            kept.pop();
+        }
+        out = kept;
     }
     out
 }
@@ -3215,6 +3231,18 @@ mod tests {
 
     /// The search finds settings by name, by a word of their help, and every setting under a heading it names, each
     /// under its page's name; Retail only leaves ours out.
+    #[test]
+    fn retail_only_drops_the_mixer_heading() {
+        let mut s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        s.in_game = true;
+        let mut c = ConfigUi { m_entry: PAGES.iter().position(|p| p.1 == "Sound").unwrap(), ..Default::default() };
+        let has = |c: &ConfigUi, i: Item| view(c, Some(&s)).iter().any(|l| l.item == i);
+        assert!(has(&c, Head("Mixer")) && has(&c, Ours("World Effects Volume")));
+        c.m_retail = true;
+        assert!(!has(&c, Head("Mixer")) && !has(&c, Ours("Ambient Volume")));
+        assert!(has(&c, Head("Output")));
+    }
+
     #[test]
     fn search_and_retail_only() {
         let s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
