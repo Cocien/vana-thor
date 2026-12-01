@@ -115,8 +115,8 @@ const MAX_WEIGHT: f32 = 0.7;
 const TINT: f32 = 0.6;
 // Water whose own alpha is at least this reflects fully (effect sheets are often drawn at TFACTOR alpha 0x80 or less).
 const COVER: f32 = 0.15;
-// Water's High: water whose own alpha is at least this takes the mirrored scene fully.
-const SCENE_COVER: f32 = 0.06;
+// Water's High: an effect sheet's cover for the mirrored scene is its texture's alpha at this mip (8 x 8 texels).
+const SCENE_COVER_LOD: f32 = 3.0;
 // A mirrored character shows at least this strongly over the water (times its alpha), so it reads from above too.
 const CHARACTER: f32 = 0.3;
 // See-through water: the reflection fades in over this much water depth under the surface (world units).
@@ -314,7 +314,7 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         let f = floor_reflection(i, d, size);
         return vec4<f32>(f.rgb * f.a, f.a);
     }
-    return water(i, i.water, d, size, i.kind == 0.0, 1e-6);
+    return water(i, i.water, i.water.a, d, size, i.kind == 0.0, 1e-6);
 }
 
 // An effect water mesh: its texture times its colour is the water's own; only where it is flat and on a level.
@@ -331,7 +331,9 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
-    return water(i, i.water * t, d, size, !FX_OPAQUE, bias);
+    // The mirrored scene's cover: the texture's alpha over 8 x 8 texels, which its scrolling doesn't pulse.
+    let still = i.water.a * textureSampleLevel(fx_tex, fx_samp, i.uv, SCENE_COVER_LOD).a;
+    return water(i, i.water * t, still, d, size, !FX_OPAQUE, bias);
 }
 
 // Enhanced Graphics' Water (the surface's own look; tuned from xi-on-anything's published water defaults).
@@ -474,13 +476,13 @@ fn lump_shows(k: f32, foot: f32, sweep: f32) -> f32 {
     return far * (1.0 - smoothstep(RIPPLE_HZ.x, RIPPLE_HZ.y, sweep * k));
 }
 
-// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `d` the scene's depth
+// The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `still` its alpha as the mirrored scene takes it (no scrolling), `d` the scene's depth
 // there, `see_through` for water that draws no depth (the scene's depth is the bed under it), `tol` the depth test's
 // allowance. In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose bed the
 // frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the far sea's
 // horizon (Water, the zone's sea), the foam (Water, along the collision's waterline), then the highlight and the rain's
 // rings added (Water).
-fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32) -> vec4<f32> {
+fn water(i: VOut, own: vec4<f32>, still: f32, d: f32, size: vec2<f32>, clear: bool, tol: f32) -> vec4<f32> {
     var see_through = clear;
     // A face lying on another water face that wrote depth (`OWN_DEPTH`): the light that face adds is not added twice.
     var twin = false;
@@ -630,9 +632,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         // The water's alpha says how much of the bed shows through it, not how much it reflects: it only fades the
         // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
         // The mirrored scene is brighter than the sky it replaces, so a sheet's scrolling texture alpha (Buburimu's
-        // join, 0.09..0.13) would make it pulse: it takes the water's cover at a low threshold instead, which only its
-        // edges and holes fall under.
-        let cover = select(alpha, smoothstep(0.0, SCENE_COVER, own.a), whole && !stacked);
+        // join swings 0.09..0.13) would make it pulse: it takes the cover from `still` instead.
+        let cover = select(alpha, smoothstep(0.0, COVER, still), whole && !stacked);
         let w = min(fresnel, MAX_WEIGHT) * cover * fog * select(1.0, fade, u.water.y < 0.5);
         // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest).
         let c_a = select(ch.a, 0.0, whole);
