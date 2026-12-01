@@ -1252,9 +1252,18 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     var d = in.range;
     // Dynamic shadows (ours): the zone's light only (an area's own light has no map; sun_lit).
     let shadowed = sun_shadowed();
-    // The lamps' light as it reaches the colour, for the lamp fill (lamp_fill; the direct terms take in.color too).
+    // The baked vertex light shaded by the map against the key light (ours: retail's 0017 bump scales only the
+    // directional diffuse, but FFXI's light is mostly baked, so the maps would hardly show).
+    var key = -sun;
+    if (u.modes.x < 0.5) {
+        key = -u.two[0].xyz;
+    }
+    let geo = normalize(in.normal);
+    let relief = clamp(1.0 + 0.5 * u.modes.w * (dot(n, key) - dot(geo, key)), 0.3, 2.0);
+    // The lamps' light as it reaches the colour, for the lamp fill (lamp_fill; the direct terms take vc the same).
     let points = point_lights(in.lights, in.world, n);
-    let lamp_in = in.color.rgb * in.nscale * points + in.point;
+    let vc = in.color.rgb * relief * in.nscale;
+    let lamp_in = vc * points + in.point;
     if (u.modes.x < 0.5) {
         var two = u.two;
         if (slot != 0u && areas[slot].sun.w > 0.5) {
@@ -1270,11 +1279,11 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
             let w = sun_lit(slot, in.world, normalize(in.normal));
             let to_map = wsh.misc.yzw;
             if (dot(normalize(two[0].xyz), to_map) >= dot(normalize(two[2].xyz), to_map)) {
-                let wf = lamp_fill(w, in.color.rgb * in.nscale * lit_sun, lamp_in);
+                let wf = lamp_fill(w, vc * lit_sun, lamp_in);
                 lit_sun = lit_sun * wf;
                 spec_sun = spec_sun * wf;
             } else {
-                let wf = lamp_fill(w, in.color.rgb * in.nscale * lit_moon, lamp_in);
+                let wf = lamp_fill(w, vc * lit_moon, lamp_in);
                 lit_moon = lit_moon * wf;
                 spec_moon = spec_moon * wf;
             }
@@ -1283,19 +1292,11 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
         spec = spec_sun + spec_moon;
         d = in.depth;
     } else if (shadowed && any(direct > vec3<f32>(0.0))) {
-        let w = lamp_fill(sun_lit(slot, in.world, normalize(in.normal)), in.color.rgb * in.nscale * direct, lamp_in);
+        let w = lamp_fill(sun_lit(slot, in.world, normalize(in.normal)), vc * direct, lamp_in);
         direct = direct * w;
         spec = spec * w;
     }
     // Every N.L takes the normal's length (NORMALIZENORMALS off).
-    // The baked vertex light shaded by the map against the key light (ours: retail's 0017 bump scales only the
-    // directional diffuse, but FFXI's light is mostly baked, so the maps would hardly show).
-    var key = -sun;
-    if (u.modes.x < 0.5) {
-        key = -u.two[0].xyz;
-    }
-    let geo = normalize(in.normal);
-    let relief = clamp(1.0 + 0.5 * u.modes.w * (dot(n, key) - dot(geo, key)), 0.3, 2.0);
     let lit = clamp(in.color.rgb * relief * (ambient_rs(ambient) / 255.0 * s.sky + in.nscale * (direct + points)) + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal takes half the diffuse (no reflections to stand in), specular under the baked vertex light.
     let shadow = clamp(in.color.rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0)) * in.nscale;
@@ -1391,12 +1392,13 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
         let at = plights[2u * (in.lights.x - 1u)].xyz;
         lamp = lamp * mix(1.0, lamp_left(lamp_j, at, in.world, normalize(in.normal), true), lamp_sh.info[lamp_j - 1u].z);
     }
-    // Night Shadows Moonlit: the lamp the actor stands in fills both (lamp_fill), against its moon term.
+    // Night Shadows Moonlit: the lamp the actor stands in fills both (lamp_fill), against the moon's whole colour,
+    // not its term at this normal: the ambient share (shade) has no N.L, and one by N.L would jump at the lit edge.
     var shaded = 1.0;
     var shade = 1.0;
     if (sun_shadowed() && !(slot != 0u && areas[slot].sun.w > 0.5)) {
         let gn = normalize(in.normal);
-        let light = color * ndl;
+        let light = color;
         let wl = world_lit(in.world, gn);
         shade = lamp_fill(wl, light, lamp);
         shaded = lamp_fill(min(wl, chars_lit(in.world, gn)), light, lamp);
