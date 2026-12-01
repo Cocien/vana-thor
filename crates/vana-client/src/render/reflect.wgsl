@@ -300,10 +300,14 @@ const FOAM: f32 = 0.6;
 const FOAM_WIDTH: f32 = 0.4;
 const FOAM_REACH: f32 = 1.2;
 const FOAM_LIGHT: f32 = 0.75;
+// A depth under the surface less than this is the surface's own (a water face that writes depth on the same plane),
+// and foam needs the water to deepen at least FOAM_SLOPE units per unit across the surface (a bank, not a flat).
+const OWN_DEPTH: f32 = 0.01;
+const FOAM_SLOPE: vec2<f32> = vec2<f32>(0.03, 0.1);
 // Rain rings show within this distance (they would only shimmer farther out), this strongly.
 const RAIN_NEAR: f32 = 30.0;
 const RAIN_TILT: f32 = 0.015;
-const RAIN_LIGHT: f32 = 0.35;
+const RAIN_LIGHT: f32 = 0.6;
 
 // A hash of a grid cell, and its low bits as 0..1 (as render/rain.rs).
 fn whash(c: vec2<i32>) -> u32 {
@@ -391,7 +395,8 @@ fn glint(n: vec3<f32>, v: vec3<f32>, dist: f32) -> vec3<f32> {
 // allowance, `slope` how fast the water deepens across the surface (depth_slope). In layers, each over the one before: the bed bent by the ripples (Water, scenery water whose bed the
 // frame copy holds), the depth's own colour (Water, see-through water), the reflection (Reflections), the foam
 // (Water, see-through water at the shore), then the highlight and the rain's rings added (Water).
-fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, tol: f32, slope: f32) -> vec4<f32> {
+fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32, slope: f32) -> vec4<f32> {
+    var see_through = clear;
     // The depth test, against the scene with a small margin (the water draws no depth here, and opaque water's own
     // depth is in it already, placed by the GPU from the same data, or biased nearer for an effect mesh).
     let w_scene = linear(d);
@@ -417,9 +422,17 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, to
         let under = u.eye.xyz + v * along;
         deep = under.y - i.world.y;
         through = max(along - dist, 0.0);
-        shore = smoothstep(0.0, SHORE, deep);
-        if (shore <= 0.0) {
-            discard;
+        if (u.water.x > 0.5 && deep >= 0.0 && deep < OWN_DEPTH) {
+            // Water: the depth there is the surface's own (another water face on it wrote depth), not a bed; drawn as
+            // water with its own depth (no bed, foam or shallows). Reflections alone keep their shore fade.
+            see_through = false;
+            deep = -1.0;
+            through = -1.0;
+        } else {
+            shore = smoothstep(0.0, SHORE, deep);
+            if (shore <= 0.0) {
+                discard;
+            }
         }
     }
     var n = ripple_normal(i.world, dist);
@@ -518,7 +531,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, to
             let p = i.world.xz;
             let lumps = wnoise(p * 1.7 + vec2<f32>(t * 0.21, t * 0.13)) * 0.6
                 + wnoise(p * 4.3 - vec2<f32>(t * 0.17, t * 0.29)) * 0.4;
-            let f = FOAM * smoothstep(0.6, 0.85, lumps * 0.7 + band * 0.5) * band * alpha * fog * near;
+            let bank = smoothstep(FOAM_SLOPE.x, FOAM_SLOPE.y, slope);
+            let f = FOAM * smoothstep(0.45, 0.75, lumps * 0.7 + band * 0.5) * band * bank * alpha * fog * near;
             let lit = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
             rgb = rgb * (1.0 - f) + to_target(lit * FOAM_LIGHT) * f;
             a = a + f * (1.0 - a);
@@ -526,8 +540,9 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, to
         // The highlight and the rings' light, added.
         let lit = alpha * fog * shore;
         rgb = rgb + glint(gn, v, dist) * lit;
+        // The rings show on shallows too (the drops land there).
         let lamp = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
-        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * lit);
+        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * alpha * fog);
     }
     // FFXI_REFLECT_DEBUG: the water found, scenery magenta and effect meshes cyan, at half strength.
     if (u.counts.y > 0.5) {
