@@ -468,6 +468,13 @@ pub fn light_boost(gamma: [f32; 3]) -> [f32; 4] {
     [f(120, gamma[0]), f(116, gamma[1]), f(128, gamma[2]), 1.0]
 }
 
+/// Bump mapping's light mode (zone +0x3949c): config 0017 (copied from +0x394a0 at each zone load, FUN_1017a560
+/// 0x1017a76e), forced off in zones 0xb6, 0x2d3 and 0x2e6 (env +0x1b4, 0x1017a784..0x1017a7a4). On: one eased light
+/// for the scenery and the lit effects (FUN_100467e0 0x10046c01); off: the sun and the moon as two lights.
+pub fn bump_lighting(tool_0017: u32, zone: u32) -> bool {
+    tool_0017 != 0 && !matches!(zone, 0xb6 | 0x2d3 | 0x2e6)
+}
+
 /// A colour through the windowed boost (zone.wgsl `boost`, FUN_1000be50 for lights, FUN_10188e00 for the ambient):
 /// with the boost on and every part below 0.8, each part times its factor, capped at 1.
 pub fn boosted(c: glam::Vec3, boost: [f32; 4]) -> glam::Vec3 {

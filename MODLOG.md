@@ -25240,3 +25240,31 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
 - Tests: render::cull::tests::detail_retail_follows_the_records_distances, detail_scales_the_bands,
   run_box_follows_detail, gpu_cull_follows_detail (zone.wgsl lod_shows against Detail::shows at each setting); render::faded_tests::lod_bands_and_boxes; client::settings::tests::model_detail_row;
   enhanced::tests::gated_adapter_draws_retail.
+
+## Lit effect elements: the two-light mode, East Sarutabaruta's sea (2026-11-30)
+
+- East Sarutabaruta's sea sheets (f_sa/effe/umi `umi1` / `umi2`: MMB stand-ins, op-1 flag 16, blend 0x44, normals
+  (0, -1, 0), scale (300, -2^-26, 300) / (230, -2^-26, 230), generator +0xde 0) drew at about half their colour.
+- Retail (FFXiMain.dll 30261102_0): the scale is used as it is. FUN_10044d40 puts +0xec / +0xf0 / +0xf4 on the local
+  matrix's diagonal (+0x60), FUN_10045d40 builds +0xa0 from it, FUN_10184d30 adds the MMB node's +0xe0.. to the last
+  row and sets WORLD (0x10184ddc). The node is FVF 0x152 (FUN_101712a0). FUN_100467e0 turns LIGHTING on by +0x10e bit
+  0 alone (0x10046a6a; 0x10046e66 / 0x10046e83) and CULLMODE NONE (0x10046e9b). NORMALIZENORMALS stays 0 (device
+  default 0x10009a09; 1 only around the actor pass 0x1002bbc2..0x1002bfdb, the trail 0x1001cabe..0x1001cf27, the
+  specular D3m blocks of FUN_100412b0 until 0x10041972, and per scenery placement 0x1017ef5b / 0x1018003b; no other
+  SetRenderState site or state table sets it, the debug window table 0x1037b190 aside). So D3D8 takes the normal
+  through WORLD x VIEW's inverse transpose unnormalised: 2^26 long and turned down.
+- FUN_100467e0 picks the lights by zone +0x3949c (0x10046c01). Bump mapping on: the one eased light (FUN_1018a270,
+  0x10046c59; light 1 disabled, 0x10046cb8), above the horizon, so the sheet gets AMBIENT alone. Off (config 0017's
+  FFXiMain default): the sun and the moon from FUN_1018a140, both enabled (0x10046d71, 0x10046da4); the one under the
+  horizon saturates the sheet, whatever its colour above 0. FUN_1017a560 copies the mode at each zone load
+  (0x1017a76e) and forces it off in zones 0xb6, 0x2d3 and 0x2e6 (0x1017a784..0x1017a7a4).
+- Ours had the one-light mode only, and forced the mode off in 182 only. Now render::bump_lighting (0017 and the
+  three zones); EffectsGpu::light_two (weather::Lighting::two, boosted as the one light), Params.light2,
+  Draw.light_col2; the update pass writes the second direction through the same light matrix to out words 44..46
+  (OUT_WORDS 44 -> 48) and lit_by adds its term. With 0017 on nothing changes.
+- Offscreen, zone 116 from (-234, -13.05, -719.4) towards (-234.463, 24.737, -811.985), sea pixels' mean luma: 0017
+  on 32.8 at 18:04 and 42.0 at 09:42 (as before); off 49.2 and 57.7 (was 32.8 and 42.0).
+- Not modelled: the area env by generator +0xc4. Not checked: a retail capture of this sea in either mode; the live
+  client.
+- Tests: fx::elem::lit_tests::two_light_cases, render::effects::tests::gpu_ground_proj_light (the second direction),
+  lit_mode_by_config_and_zone.
