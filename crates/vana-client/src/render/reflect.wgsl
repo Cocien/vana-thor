@@ -290,10 +290,18 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
 }
 
 // Enhanced Graphics' Water (the surface's own look; tuned from xi-on-anything's published water defaults).
-// The sun's or moon's highlight on the ripples, at its brightest.
-const HIGHLIGHT: f32 = 2.0;
-// The glints' ripples tilt the surface this much more than the reflections' (a sharp sun path needs steep facets).
-const GLINT_TILT: f32 = 4.0;
+// The sun's or moon's highlight on the ripples: its strength, and at most this much light added to a pixel.
+//
+// Nothing on the water may flash (photosensitive epilepsy: no more than 3 flashes a second, and better none): the
+// highlight is a soft sheen that drifts, not sparkle. Its ripples move slowly (glint_normal, at most GLINT_MAX_HZ crests
+// past a point a second), its peak is broad and capped, and ripples finer than a few pixels are faded out so nothing
+// aliases into shimmer as the camera moves. render/reflect.rs `glint_is_slow_and_soft` measures it.
+const HIGHLIGHT: f32 = 0.6;
+const GLINT_MAX: f32 = 0.25;
+// The glints' ripples tilt the surface this much each (a sun path needs some tilt to spread along the water).
+const GLINT_SLOPE: f32 = 0.025;
+// A ripple fades out as its wavelength shrinks from 1 / GLINT_FINE.x to 1 / GLINT_FINE.y pixels.
+const GLINT_FINE: vec2<f32> = vec2<f32>(0.03, 0.08);
 // Refraction: the bed seen through clear water shifts by the ripples' slope times this (screen fraction), at most a
 // unit of water deep, less with distance.
 const REFRACT: f32 = 0.05;
@@ -315,7 +323,7 @@ const FOAM_SLOPE: vec2<f32> = vec2<f32>(0.03, 0.1);
 // Rain rings show within this distance (they would only shimmer farther out), this strongly.
 const RAIN_NEAR: f32 = 30.0;
 const RAIN_TILT: f32 = 0.015;
-const RAIN_LIGHT: f32 = 0.6;
+const RAIN_LIGHT: f32 = 0.15;
 
 // A hash of a grid cell, and its low bits as 0..1 (as render/rain.rs).
 fn whash(c: vec2<i32>) -> u32 {
@@ -364,38 +372,38 @@ fn rings(g: vec2<f32>, t: f32) -> f32 {
     return min(sum, 1.0);
 }
 
-// The glints' surface: the reflections' waves tilted further, with two finer ones, faded out more slowly with
-// distance (far off, the highlight widens instead: `glint`).
-fn glint_normal(p: vec3<f32>, dist: f32) -> vec3<f32> {
+// The glints' surface: a few slow ripples (direction x / z, wavenumber, angular speed in radians a second; the speed
+// over 2 pi is how many crests pass a point a second, at most 0.3 here). `foot`: a pixel's size on the water (world
+// units across it along the view), each ripple fading out before it would alias.
+fn glint_normal(p: vec3<f32>, foot: f32) -> vec3<f32> {
     let t = u.info.z;
     var g = vec2<f32>(0.0);
-    let waves = array<vec4<f32>, 6>(
-        vec4<f32>(0.80, 0.60, 1.70, 1.10),
-        vec4<f32>(-0.55, 0.83, 2.60, 1.45),
-        vec4<f32>(0.20, -0.98, 4.10, 1.90),
-        vec4<f32>(-0.93, -0.37, 6.30, 2.40),
-        vec4<f32>(0.64, -0.77, 9.70, 2.90),
-        vec4<f32>(-0.17, 0.99, 13.9, 3.40),
+    // GLINT_WAVES (render/reflect.rs tests read this table)
+    let waves = array<vec4<f32>, 4>(
+        vec4<f32>(0.80, 0.60, 1.70, 0.90),
+        vec4<f32>(-0.55, 0.83, 2.60, 1.20),
+        vec4<f32>(0.20, -0.98, 4.10, 1.50),
+        vec4<f32>(-0.93, -0.37, 6.30, 1.80),
     );
-    for (var i = 0; i < 6; i = i + 1) {
+    // END GLINT_WAVES
+    for (var i = 0; i < 4; i = i + 1) {
         let w = waves[i];
-        let ph = dot(w.xy, p.xz) * w.z + t * w.w * w.z;
-        g = g + w.xy * (cos(ph) * 0.012 * GLINT_TILT);
+        let ph = dot(w.xy, p.xz) * w.z + t * w.w;
+        let fine = 1.0 - smoothstep(GLINT_FINE.x, GLINT_FINE.y, foot * w.z / 6.2831853);
+        g = g + w.xy * (cos(ph) * GLINT_SLOPE * fine);
     }
-    let k = clamp(1.0 - dist / 200.0, 0.2, 1.0);
-    return normalize(vec3<f32>(g.x * k, -1.0, g.y * k));
+    return normalize(vec3<f32>(g.x, -1.0, g.y));
 }
 
-// The sun's or moon's highlight on the surface (target colour, added): tight near the eye, wider far off, where the
-// ripples are too small to see and only their sparkle shows.
+// The sun's or moon's highlight on the surface (target colour, added): a broad sheen, wider far off, capped.
 fn glint(n: vec3<f32>, v: vec3<f32>, dist: f32) -> vec3<f32> {
     if (u.sun.w <= 0.0) {
         return vec3<f32>(0.0);
     }
     let h = normalize(u.sun.xyz - v);
-    let shine = mix(900.0, 120.0, clamp(dist / 150.0, 0.0, 1.0));
-    let s = pow(max(dot(n, h), 0.0), shine);
-    return to_target(min(u.sun_color.rgb, vec3<f32>(1.0))) * (HIGHLIGHT * u.sun.w * s);
+    let shine = mix(220.0, 60.0, clamp(dist / 150.0, 0.0, 1.0));
+    let s = min(HIGHLIGHT * u.sun.w * pow(max(dot(n, h), 0.0), shine), GLINT_MAX);
+    return to_target(min(u.sun_color.rgb, vec3<f32>(1.0))) * s;
 }
 
 // The look of a water pixel, premultiplied by its weight: `own` the water's colour and alpha, `d` the scene's depth
@@ -453,7 +461,9 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     let rain = u.water.z * clamp(1.0 - dist / RAIN_NEAR, 0.0, 1.0);
     if (surface) {
         if (u.sun.w > 0.0 || (see_through && i.on_level > 1.5)) {
-            gn = glint_normal(i.world, dist);
+            // A pixel's width on the water, stretched along the view as it grazes the surface.
+            let foot = dist * 2.0 / (u.proj[1][1] * size.y) / max(v.y, 0.05);
+            gn = glint_normal(i.world, foot);
         }
         if (rain > 0.0) {
             let g = i.world.xz;

@@ -1491,6 +1491,109 @@ mod tests {
         assert!(shore[0] > 40 && shore[0] >= shore[2], "foam at the shore: {shore:?}");
     }
 
+    /// The water's highlight never flashes (photosensitive epilepsy): reflect.wgsl's glint, run here on the CPU from
+    /// the shader's own table and constants, over a stretch of water under the sun path at 75 frames a second, the
+    /// camera standing and running past (5 units a second). Every ripple is slow; a pixel's light changes by a flash's
+    /// 10% of luminance (WCAG 2.3.1's general flash: a pair of opposing changes, the darker under 0.8) at most once a
+    /// second standing and twice running (the old highlight: 7.8 and 9.6), and never adds more than GLINT_MAX.
+    #[test]
+    fn glint_is_slow_and_soft() {
+        let wgsl = WGSL;
+        let num = |name: &str| -> f32 {
+            let at = wgsl.find(&format!("const {name}: f32 = ")).unwrap_or_else(|| panic!("{name}"));
+            let rest = &wgsl[at..];
+            rest[rest.find('=').unwrap() + 1..rest.find(';').unwrap()].trim().parse().unwrap()
+        };
+        let vec_of = |text: &str| -> Vec<f32> {
+            text.split(['(', ')', ',']).filter_map(|x| x.trim().parse::<f32>().ok()).collect()
+        };
+        let fine = {
+            let at = wgsl.find("const GLINT_FINE").unwrap();
+            let v = vec_of(&wgsl[at..at + wgsl[at..].find(';').unwrap()]);
+            (v[v.len() - 2], v[v.len() - 1])
+        };
+        let table = &wgsl[wgsl.find("// GLINT_WAVES").unwrap()..wgsl.find("// END GLINT_WAVES").unwrap()];
+        let waves: Vec<[f32; 4]> = table
+            .lines()
+            .filter(|l| l.trim_start().starts_with("vec4<f32>("))
+            .map(|l| {
+                let v = vec_of(l.trim_start().trim_start_matches("vec4<f32>"));
+                [v[0], v[1], v[2], v[3]]
+            })
+            .collect();
+        assert_eq!(waves.len(), 4);
+        for w in &waves {
+            assert!(w[3] / std::f32::consts::TAU <= 0.35, "a ripple passes too fast: {w:?}");
+        }
+        let (highlight, cap, slope) = (num("HIGHLIGHT"), num("GLINT_MAX"), num("GLINT_SLOPE"));
+        let smooth = |a: f32, b: f32, x: f32| {
+            let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        // The camera 3 units over the water looking out along z at 1080 lines, the sun mirrored 20 units out.
+        let eye0 = Vec3::new(0.0, -3.0, 0.0);
+        let proj11 = 1.0 / 0.5f32.tan();
+        let at20 = (Vec3::new(0.0, 0.0, 20.0) - eye0).normalize();
+        let sun = Vec3::new(at20.x, -at20.y, at20.z);
+        let glint = |eye: Vec3, p: Vec3, t: f32| -> f32 {
+            let to_p = p - eye;
+            let dist = to_p.length();
+            let v = to_p / dist;
+            let foot = dist * 2.0 / (proj11 * 1080.0) / v.y.max(0.05);
+            let mut g = glam::Vec2::ZERO;
+            for w in &waves {
+                let ph = (w[0] * p.x + w[1] * p.z) * w[2] + t * w[3];
+                let f = 1.0 - smooth(fine.0, fine.1, foot * w[2] / std::f32::consts::TAU);
+                g += glam::Vec2::new(w[0], w[1]) * (ph.cos() * slope * f);
+            }
+            let n = Vec3::new(g.x, -1.0, g.y).normalize();
+            let h = (sun - v).normalize();
+            let shine = 220.0 + (60.0 - 220.0) * (dist / 150.0).clamp(0.0, 1.0);
+            (highlight * n.dot(h).max(0.0).powf(shine)).min(cap)
+        };
+        let (fps, secs) = (75.0f32, 8.0f32);
+        let mut brightest = 0.0f32;
+        for (speed, most) in [(0.0f32, 1.0f32), (5.0, 2.0)] {
+            let mut worst = (0.0f32, Vec3::ZERO);
+            for zi in 0..120 {
+                for xi in 0..24 {
+                    let p = Vec3::new(-6.0 + xi as f32 * 0.5, 0.0, 5.0 + zi as f32 * 0.5);
+                    // Dark water (gamma 0.2) with the highlight added in gamma, as luminance.
+                    let (mut lo, mut hi, mut dir, mut changes) = (f32::MAX, f32::MIN, 0i32, 0u32);
+                    for k in 0..(fps * secs) as u32 {
+                        let t = k as f32 / fps;
+                        let run = Vec3::new(speed * t, 0.0, 0.0);
+                        let s = glint(eye0 + run, p + run, t);
+                        brightest = brightest.max(s);
+                        let l = (0.2 + s).powf(2.2);
+                        lo = lo.min(l);
+                        hi = hi.max(l);
+                        // A change counts once the light has moved 0.1 from its last extreme the other way.
+                        if dir >= 0 && hi - l >= 0.1 && l < 0.8 {
+                            changes += 1;
+                            (dir, lo) = (-1, l);
+                        } else if dir <= 0 && l - lo >= 0.1 && lo < 0.8 {
+                            changes += 1;
+                            (dir, hi) = (1, l);
+                        }
+                        if dir < 0 {
+                            hi = l.max(lo);
+                        } else if dir > 0 {
+                            lo = l.min(hi);
+                        }
+                    }
+                    let rate = changes as f32 / 2.0 / secs;
+                    if rate > worst.0 {
+                        worst = (rate, p);
+                    }
+                }
+            }
+            assert!(worst.0 <= most, "flashes {} times a second at {:?}, running {speed}", worst.0, worst.1);
+        }
+        assert!(brightest <= cap + 1e-6, "{brightest}");
+        assert!(brightest > 0.05, "the sun path still shows: {brightest}");
+    }
+
     #[test]
     fn floors_face_up_and_keep_their_strength() {
         let up = [[0.0, -1.0, 0.0]; 3];
