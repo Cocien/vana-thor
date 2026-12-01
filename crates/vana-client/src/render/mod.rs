@@ -5860,7 +5860,8 @@ impl ZoneRenderer {
     }
 
     /// The effect water for this frame's effects draw (after render_reflections; render/reflect.rs FxWater), handed
-    /// to `eg.water`. None with reflections off or no water level in the zone.
+    /// to `eg.water`. None with both Reflections and Water off, or no water level in the zone (with Water alone the
+    /// sheets still draw first, render/reflect.rs water_first).
     pub fn fx_water(
         &mut self,
         gpu: &Gpu,

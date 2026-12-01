@@ -241,9 +241,10 @@ mod tests {
     /// A gated adapter draws retail whatever is saved, and the saved values stay.
     #[test]
     fn gated_adapter_draws_retail() {
-        let c = Config { shadows: 3, lighting: 1, bloom: 2, ssao: true, draw_distance: 0, ..Config::default() };
+        let c =
+            Config { shadows: 3, lighting: 1, bloom: 2, ssao: true, draw_distance: 0, water: 1, ..Config::default() };
         let on = Enhanced::effective(&c, Caps { enhanced: true });
-        assert_eq!((on.shadows, on.lighting, on.bloom, on.ssao, on.draw_distance), (3, 1, 2, true, 0));
+        assert_eq!((on.shadows, on.lighting, on.bloom, on.ssao, on.draw_distance, on.water), (3, 1, 2, true, 0, 1));
         let off = Enhanced::effective(&c, Caps { enhanced: false });
         assert!(off.is_retail() && off.draw_distance == 100);
         assert_eq!((c.shadows, c.lighting), (3, 1));
@@ -261,8 +262,9 @@ mod tests {
             move |k: &str| list.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
         };
         assert!(Enhanced::from_vars(vars(&[])).unwrap().is_retail());
-        let e = Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "2"), ("FFXI_EG_SSAO", "1")])).unwrap();
-        assert_eq!((e.shadows, e.ssao, e.lighting), (2, true, 0));
+        let e = Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "2"), ("FFXI_EG_SSAO", "1"), ("FFXI_EG_WATER", "1")]))
+            .unwrap();
+        assert_eq!((e.shadows, e.ssao, e.lighting, e.water), (2, true, 0, 1));
         assert!(Enhanced::from_vars(vars(&[("FFXI_EG_SHADOWS", "high")])).is_err());
         let e = Enhanced::from_vars(vars(&[("FFXI_EG_GRASS_PLANTS", "blades=20, riverne=80")])).unwrap();
         assert_eq!((e.grass_plants[0], e.grass_plants[6]), (20, 80));

@@ -254,7 +254,11 @@ fn depth_slope(i: VOut, deep: f32) -> f32 {
 fn fs(i: VOut) -> @location(0) vec4<f32> {
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
-    let slope = depth_slope(i, under_depth(i, d));
+    // Water only (a uniform branch, so still uniform control flow for the derivatives).
+    var slope = 0.0;
+    if (u.water.x > 0.5) {
+        slope = depth_slope(i, under_depth(i, d));
+    }
     if (i.kind > 0.0) {
         // Premultiplied, as the target blends.
         let f = floor_reflection(i, d, size);
@@ -274,7 +278,11 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     let bias = 16.0 * max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z))) + 2e-6;
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
-    let slope = depth_slope(i, under_depth(i, d));
+    // Water only (a uniform branch, so still uniform control flow for the derivatives).
+    var slope = 0.0;
+    if (u.water.x > 0.5) {
+        slope = depth_slope(i, under_depth(i, d));
+    }
     if (i.on_level < 0.999 || abs(n.y) < FLAT * length(n)) {
         discard;
     }
@@ -397,6 +405,8 @@ fn glint(n: vec3<f32>, v: vec3<f32>, dist: f32) -> vec3<f32> {
 // (Water, see-through water at the shore), then the highlight and the rain's rings added (Water).
 fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32, slope: f32) -> vec4<f32> {
     var see_through = clear;
+    // A face lying on another water face that wrote depth (`OWN_DEPTH`): the light that face adds is not added twice.
+    var twin = false;
     // The depth test, against the scene with a small margin (the water draws no depth here, and opaque water's own
     // depth is in it already, placed by the GPU from the same data, or biased nearer for an effect mesh).
     let w_scene = linear(d);
@@ -430,6 +440,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
             // The depth there is the surface's own (a water face on the same plane wrote it), not a bed: no bed,
             // foam or shallows; the shore fade stays, as with Reflections alone.
             see_through = false;
+            twin = true;
             deep = -1.0;
             through = -1.0;
         }
@@ -441,7 +452,9 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     var ring = 0.0;
     let rain = u.water.z * clamp(1.0 - dist / RAIN_NEAR, 0.0, 1.0);
     if (surface) {
-        gn = glint_normal(i.world, dist);
+        if (u.sun.w > 0.0 || (see_through && i.on_level > 1.5)) {
+            gn = glint_normal(i.world, dist);
+        }
         if (rain > 0.0) {
             let g = i.world.xz;
             let t = u.water.w;
@@ -472,8 +485,9 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
             if (linear(textureLoad(depth, vec2<i32>(px), 0).x) <= linear(i.pos.z)) {
                 px = i.pos.xy;
             }
-            rgb = textureLoad(scene, vec2<i32>(px), 0).rgb * fog;
-            a = fog;
+            let bed = alpha * fog * shore;
+            rgb = textureLoad(scene, vec2<i32>(px), 0).rgb * bed;
+            a = bed;
         }
         // The depth's own colour: the water's, darker, over the bed with the ray's length through the water.
         let deep_w = DEEP_MAX * (1.0 - exp(-through / CLARITY)) * alpha * fog;
@@ -541,7 +555,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         rgb = rgb + glint(gn, v, dist) * lit;
         // The rings show on shallows too (the drops land there).
         let lamp = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
-        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * alpha * fog);
+        rgb = rgb + to_target(lamp) * (RAIN_LIGHT * ring * rain * alpha * fog * select(1.0, 0.0, twin));
     }
     // FFXI_REFLECT_DEBUG: the water found, scenery magenta and effect meshes cyan, at half strength.
     if (u.counts.y > 0.5) {
