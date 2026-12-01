@@ -498,6 +498,10 @@ pub struct Config {
     /// them (false: it migrates once); a new config has nothing to migrate.
     #[serde(default)]
     pub enhanced_migrated: bool,
+    /// Bump mapping (tool 0017) defaults to off, as FFXiMain's own default; a config written while ours was on keeps
+    /// it on (migrate_bump_default). Missing in such a config (false: it migrates once); a new config is true.
+    #[serde(default)]
+    pub bump_default_off: bool,
     /// The Game Master window (ours, client/gm.rs): its request (c2s 0x1F0) goes out at a zone-in only while this is
     /// on and only to a private server. No Settings row: only a server with its GM extension can use it, so it is set
     /// in config.json by hand.
@@ -803,7 +807,7 @@ pub const TOOL_DEFAULTS: &[(&str, u32)] = &[
     ("0004", 0),    // background height (512 / 600)
     ("0007", 1),    // sound
     ("0011", 2),    // environment animation (FFXiMain 1)
-    ("0017", 1),    // bump mapping (FFXiMain 0)
+    ("0017", 0),    // bump mapping
     ("0018", 1),    // texture compression
     ("0019", 1),    // map compression
     ("0021", 0),    // hardware mouse
@@ -885,6 +889,7 @@ impl Default for Config {
             shadows: 0,
             lighting: 0,
             enhanced_migrated: true,
+            bump_default_off: true,
             timers_dock: 0,
             timers_out: true,
             timers_folded: 0,
@@ -987,6 +992,7 @@ impl Config {
         c.migrate_enhanced();
         c.migrate_dof();
         c.migrate_material_maps();
+        c.migrate_bump_default();
         c.follow_applied_version();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
@@ -1032,6 +1038,17 @@ impl Config {
             return true;
         }
         false
+    }
+
+    /// A config written while bump mapping defaulted to on and left at that default keeps it on (only new configs
+    /// start with FFXiMain's off).
+    pub fn migrate_bump_default(&mut self) {
+        if !self.bump_default_off {
+            if !self.tool.contains_key("0017") {
+                self.tool.insert("0017".into(), 1);
+            }
+            self.bump_default_off = true;
+        }
     }
 
     /// Material Maps from before its strengths were dropped: Medium (2) and High (3) are On (1), Low's strength.
@@ -1311,6 +1328,27 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    /// New configs start with bump mapping off (FFXiMain's default); one written while ours was on keeps it on, and
+    /// a value saved either way stays.
+    #[test]
+    fn bump_mapping_default() {
+        assert_eq!(Config::default().tool("0017"), 0);
+        let old = |text: &str| {
+            let mut c: Config = serde_json::from_str(text).unwrap();
+            c.migrate_bump_default();
+            c
+        };
+        assert_eq!(old("{}").tool("0017"), 1);
+        assert_eq!(old(r#"{"tool": {"0017": 0}}"#).tool("0017"), 0);
+        let new = old(r#"{"bump_default_off": true}"#);
+        assert_eq!(new.tool("0017"), 0);
+        // Migrated once: a later off sticks.
+        let mut c = old("{}");
+        c.set_tool("0017", 0);
+        c.migrate_bump_default();
+        assert_eq!(c.tool("0017"), 0);
+    }
+
     use super::*;
 
     /// A capable GPU keeps every default; a low-spec one takes the cheaper values, a software rasterizer half the
