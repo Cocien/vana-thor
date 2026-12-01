@@ -16,7 +16,7 @@
   face lying on the height (within 0.05) is shallow water, not land.
 - Foam: lace along the waterline, thinner over a deep bed, with waves washing in on a sea. It replaces the test that read
   the drawn depth. It fades out before it is thinner than a pixel.
-- The sea: where the water ends with no shore, 20 units or more from one (`OPEN_SEA`), on effect sheets. In the 50 zones
+- The sea: where the water ends with no shore, 20 units or more from one (`OPEN_SEA`), on effect sheets within 3 units of that height (East Sarutabaruta's lie 2.7 under it). In the 50 zones
   looked at, rivers and lakes end within 17 units, the seas 23 or more out (South Gustaberg 23.6, East Sarutabaruta 35.3,
   Buburimu 151). Bastok Markets' and Northern San d'Oria's water counts as one too (no collision shore round it).
   Where the fog hides it, the far sea takes the sky at the horizon, so it meets the sky instead of ending in a band; not

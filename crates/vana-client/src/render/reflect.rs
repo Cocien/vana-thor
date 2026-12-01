@@ -1110,11 +1110,7 @@ impl Reflections {
             }
             _ => false,
         };
-        if !self.reflect {
-            self.before = None;
-        }
-        self.before_copied =
-            self.copied && self.reflect && !self.levels.is_empty() && self.copy_depth(gpu, encoder, depth);
+        self.before_copied = self.copied && !self.levels.is_empty() && self.copy_depth(gpu, encoder, depth);
         self.mirrored = mirrored.filter(|_| self.layer.is_some());
         params.info[3] = self.copied as u32 as f32;
         params.mirror_heights = self.mirrored.unwrap_or([NO_PLANE; 4]);
@@ -2211,7 +2207,7 @@ mod tests {
         );
         let w = r.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).expect("pipelines");
         assert!(w.near_level(25.0) && !w.near_level(40.0));
-        // The march's depth from before the effects: taken with the frame copy while Reflections is on, kept for its size.
+        // The march's depth from before the effects: taken with the frame copy, kept for its size.
         let cam = crate::render::Camera {
             jitter: glam::Vec2::ZERO,
             eye: Vec3::new(0.0, 10.0, -20.0),
@@ -2241,8 +2237,7 @@ mod tests {
             r.before.as_ref().filter(|_| r.before_copied).map(|b| b.0.size())
         };
         assert_eq!(draw(&mut r, &depth, true), Some(color.size()));
-        assert_eq!(draw(&mut r, &depth, false), None, "Water alone marches nothing");
-        assert!(r.before.is_none(), "and keeps none");
+        assert_eq!(draw(&mut r, &depth, false), Some(color.size()), "Water alone tells stacked sheets by it");
         let wide = crate::render::depth_view(&gpu.device, 16, 8);
         assert_eq!(draw(&mut r, &wide, true).map(|s| s.width), Some(16), "a new size");
         assert!(r.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).is_some());
