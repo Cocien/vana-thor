@@ -28,8 +28,11 @@
   wined3d glsl_shader.c `clamp(dot(dir, normal), 0.0, 1.0)`), which max(N.L, 0) lacked. With it ours is 7 9 21 off; the blue is
   still 7 short (2 short with 0017 on), not explained (the windowed light boost is not in an offscreen shot).
   lit_by (both modes, and the lit projection's 4 times longer normal, which had saturated too).
-  The shot at 0:13 cannot tell the clamp from a normalised normal (the light is straight below); DXVK and wined3d
-  normalise only with NORMALIZENORMALS, which stays 0 here. Scaled scenery placements under 0017 off (zone.wgsl) are
+  The shot at 0:13 cannot tell the clamp from a normalised normal (the light is straight below); one at 18:09, 0017
+  off, suny, does: the sun lies 2.3 degrees under the horizon, so a normalised normal would take 4% of it. Darkest sea
+  (10th percentile, R G B) retail 38 29 31; ours with the clamp 38 30 30, the one-light mode (about what 4% gives) 27 19
+  18, unclamped 39 37 52. So the sheet takes each light whole from under it. By day only the moon is, and it is dim:
+  the sheet is dark by day in both modes by the same rule (no daytime shot compared). Scaled scenery placements under 0017 off (zone.wgsl) are
   not capped either; not changed here.
 - Dynamic shadows with 0017 off: retail lights the scenery by the sun and the moon at any height (FUN_10181b50), and the
   map holds only one light's shadows (the moon's until 6:00, faded out near the change). So at 5:50 the sun still under
