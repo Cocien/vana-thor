@@ -387,16 +387,18 @@ impl Grid {
         let outside = |i: usize| self.cells[i] == Cell::Unknown && !self.shore[i];
         let mut seen = vec![false; self.cells.len()];
         let (last_x, last_z) = (self.w - 1, self.h - 1);
-        let mut next: Vec<usize> = (0..self.w)
+        let mut next: Vec<u32> = Vec::new();
+        let edge = (0..self.w)
             .flat_map(|x| [x, last_z * self.w + x])
-            .chain((0..self.h).flat_map(|z| [z * self.w, z * self.w + last_x]))
-            .filter(|&i| outside(i))
-            .collect();
+            .chain((0..self.h).flat_map(|z| [z * self.w, z * self.w + last_x]));
+        for i in edge {
+            if outside(i) && !std::mem::replace(&mut seen[i], true) {
+                next.push(i as u32);
+            }
+        }
         let mut open: Option<(f32, f32)> = None;
         while let Some(i) = next.pop() {
-            if std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
+            let i = i as usize;
             let (x, z) = (i % self.w, i / self.w);
             let beside = [
                 (x > 0).then(|| i - 1),
@@ -409,7 +411,7 @@ impl Grid {
                     Cell::Wet { h, .. } if dist[j] < FAR && open.is_none_or(|o| dist[j] > o.1) => {
                         open = Some((h, dist[j]));
                     }
-                    Cell::Unknown if !seen[j] && outside(j) => next.push(j),
+                    Cell::Unknown if outside(j) && !std::mem::replace(&mut seen[j], true) => next.push(j as u32),
                     _ => {}
                 }
             }
@@ -572,6 +574,10 @@ mod tests {
         let lake = build(&collision(&faces));
         assert_eq!(lake.open, None);
         assert!(lake.at(0.0, 0.0).unwrap().0 == REACH);
+        // A hole in the bed, far from every shore, is no sea's edge.
+        let mut holed = faces.clone();
+        holed[0].0[2] = p(0.0, 6.0, 0.0);
+        assert_eq!(build(&collision(&holed)).open, None);
         // The same without one bank: open to that side, far from the others.
         faces.truncate(faces.len() - 2);
         let (y, d) = build(&collision(&faces)).open.unwrap();
@@ -645,12 +651,13 @@ mod tests {
         let wall = |x: f32, top: f32, bottom: f32| {
             ([Vec3::new(x, top, 5.0), Vec3::new(x, bottom, 5.0), Vec3::new(x, bottom, 15.0)], 1u8, 0.0f32)
         };
-        let (upper, lower) = (flat(0.0, 4.0), flat(-30.0, 14.0));
+        let (upper, lower) = (flat(0.0, 4.0), flat(-22.0, 14.0));
         let mut faces = vec![(upper[0], 9, 2.0), (upper[1], 9, 2.0), (lower[0], 9, 12.0), (lower[1], 9, 12.0)];
-        // Beside both waters' boxes, a face crossing 12 under the upper water's bed only.
+        // A wall in the upper water, near enough to the lower's box to be taken for it, crossing only its height.
         faces.push(wall(10.0, 11.0, 13.0));
-        let f = build(&collision(&faces));
-        assert_eq!(f.at(10.0, 7.0).unwrap().0, REACH);
+        let c = collision(&faces);
+        assert_eq!(Faces::of(&c).crossing.len(), 1);
+        assert_eq!(build(&c).at(10.0, 7.0).unwrap().0, REACH);
         // The same wall through the upper water's own height is.
         faces[4] = wall(10.0, 0.0, 5.0);
         let mut c = collision(&faces);

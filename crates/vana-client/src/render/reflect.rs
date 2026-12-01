@@ -952,7 +952,7 @@ impl Reflections {
     /// The zone's open sea, for the horizon (Water): the height of the water that ends with no shore, when that
     /// is at least OPEN_SEA out (a river's or a lake's edges are its banks).
     pub fn sea(&self) -> Option<f32> {
-        self.shore.field()?.open.filter(|o| o.1 >= OPEN_SEA).map(|o| o.0)
+        self.shore.field().filter(|_| self.shore_ready)?.open.filter(|o| o.1 >= OPEN_SEA).map(|o| o.0)
     }
 
     /// The mirrored characters' layers for a scene of `size` (half its size, in the pipelines' `format`): each
@@ -1026,7 +1026,7 @@ impl Reflections {
         })
     }
 
-    /// Copies the scene's `depth` before the effects draw into it, for the effect water's march (reflect.wgsl `before`);
+    /// Copies the scene's `depth` before the effects draw into it, for the effect water (reflect.wgsl `before`);
     /// false when it can't be copied.
     fn copy_depth(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView) -> bool {
         let t = depth.texture();
@@ -1958,11 +1958,11 @@ mod tests {
         let params = params(&cam, [0.0, 0.0, 1.0, 1.0]);
         // Everything 5 units in front of the eye.
         let wall = cam.view_proj(1.0).project_point3(cam.eye + (cam.target - cam.eye).normalize() * 5.0).z;
-        // The sheet: element 0, placed by the view alone, white and visible.
-        let v = |x: f32, z: f32| crate::fx::lib::MeshVertex {
+        // The sheet: element 0, placed by the view alone, white and visible, at alpha `a`.
+        let v = |x: f32, z: f32, a: u8| crate::fx::lib::MeshVertex {
             pos: [x, 0.0, z],
             normal: [0.0, -1.0, 0.0],
-            rgba: [255; 4],
+            rgba: [255, 255, 255, a],
             uv: [0.0; 2],
         };
         let mut out = [0.0f32; 48];
@@ -1974,8 +1974,10 @@ mod tests {
             gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes, usage })
         };
         let outs = buffer(bytemuck::cast_slice(&out), wgpu::BufferUsages::STORAGE);
-        let mesh = [v(-50.0, -50.0), v(50.0, -50.0), v(0.0, 50.0)];
-        let mesh = buffer(bytemuck::cast_slice(&mesh), wgpu::BufferUsages::VERTEX);
+        let mesh = |a: u8| {
+            let tri = [v(-50.0, -50.0, a), v(50.0, -50.0, a), v(0.0, 50.0, a)];
+            buffer(bytemuck::cast_slice(&tri), wgpu::BufferUsages::VERTEX)
+        };
         let texture = |size: u32, usage| {
             gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
@@ -2003,8 +2005,9 @@ mod tests {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        let mut got = Vec::new();
-        for before in [wall, 1.0] {
+        // A frame: the depth before the effects and at the sheet's turn, the sheet's alpha, its pipeline.
+        let mut frame = |before: f32, live: f32, alpha: u8, opaque: usize| {
+            let mesh = mesh(alpha);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             let depth = crate::render::depth_view(&gpu.device, n, n);
             let color = texture(n, wgpu::TextureUsages::RENDER_ATTACHMENT);
@@ -2035,7 +2038,7 @@ mod tests {
             clear(&mut enc, before);
             r.draw(&gpu, &mut enc, &view, Some(&copy), &depth, params, true, None);
             // The effects' turn: the depth is another by now.
-            clear(&mut enc, 1.0);
+            clear(&mut enc, live);
             let w = r.fx_water(&gpu, eg.tex_layout(), &outs, &depth).expect("pipelines");
             {
                 let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -2051,7 +2054,7 @@ mod tests {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                pass.set_pipeline(&w.pipes[1]);
+                pass.set_pipeline(&w.pipes[opaque]);
                 pass.set_bind_group(0, &w.group, &[]);
                 pass.set_bind_group(1, &tex_group, &[]);
                 pass.set_vertex_buffer(0, mesh.slice(..));
@@ -2060,10 +2063,24 @@ mod tests {
             gpu.queue.submit([enc.finish()]);
             let px = read(&gpu, &color, n, n);
             let at = ((n - 3) * n + n / 2) as usize * 4;
-            got.push([px[at], px[at + 1], px[at + 2]]);
-        }
-        assert!(got[0][1] > 4 && got[0][2] == 0, "the wall, held before the effects: {:?}", got[0]);
-        assert!(got[1][1] == 0 && got[1][2] > 4, "nothing then: the sky: {:?}", got[1]);
+            [px[at], px[at + 1], px[at + 2]]
+        };
+        let held = frame(wall, 1.0, 255, 1);
+        assert!(held[1] > 4 && held[2] == 0, "the wall, held before the effects: {held:?}");
+        let sky = frame(1.0, 1.0, 255, 1);
+        assert!(sky[1] == 0 && sky[2] > 4, "nothing then: the sky: {sky:?}");
+        // A blended sheet on one that wrote its depth (where the pixel meets the surface) takes the look by its share.
+        let ndc = glam::Vec2::new(1.0 / n as f32, -1.0 + 5.0 / n as f32);
+        let inv = cam.view_proj(1.0).inverse();
+        let (a, b) = (inv.project_point3(ndc.extend(0.0)), inv.project_point3(ndc.extend(1.0)));
+        let on = a + (b - a) * ((0.0 - a.y) / (b.y - a.y));
+        let at = cam.view_proj(1.0).project_point3(on).z;
+        let whole = frame(1.0, at, 64, 0);
+        let share = frame(1.0, at, 16, 0);
+        assert!(whole[2].abs_diff(sky[2]) < 3, "a share of 1: {whole:?} {sky:?}");
+        assert!(share[2] > 0 && share[2] * 3 < whole[2], "a quarter: {share:?} of {whole:?}");
+        // The same depth there before the effects (a bank at the surface): no look.
+        assert_eq!(frame(at, at, 64, 0), [0, 0, 0]);
     }
 
     #[test]

@@ -480,10 +480,9 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     if (v.y <= 0.0) {
         discard;
     }
-    // A sheet over another that wrote its depth, nearer than before the effects drew (East Sarutabaruta's umi2 over
-    // umi1): no bed under it, and as much of the look as it covers, so the lower sheet's shows through and the upper
-    // one's outline does not.
-    let stacked = clear && i.on_level < 1.5 && d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x;
+    // A blended sheet on another that wrote its depth (East Sarutabaruta's umi2 over umi1): no bed under it, and as much
+    // of the look as it covers, so the lower sheet's shows through and the upper one's outline does not.
+    var stacked = false;
     let surface = u.water.x > 0.5;
     let sd = shore_at(i.world);
     // The zone's open sea, drawn as effect sheets (scenery water ends at REACH, where a horizon would show the edge).
@@ -499,20 +498,24 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         let under = u.eye.xyz + v * along;
         deep = under.y - i.world.y;
         through = max(along - dist, 0.0);
+        // What lies on the surface and was not there before the effects drew is that sheet (its biased depth lies in
+        // front).
+        stacked = i.on_level < 1.5 && deep < OWN_DEPTH && d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x;
         shore = select(smoothstep(0.0, SHORE, deep), 1.0, stacked);
         // The zone's sea with Water: the seabed's tiles end in a lip near the surface, whose fade drew a line across it.
-        // Away from the collision's shore there is none.
-        if (surface && sea) {
+        // Away from the collision's shore there is none (a sea drawn off its collision's height keeps the fade: the
+        // shore it meets is elsewhere).
+        if (surface && sea && abs(i.world.y - u.horizon.x) <= LEVEL_TOL) {
             shore = max(shore, smoothstep(SHORE_CLEAR.x, SHORE_CLEAR.y, sd.x));
         }
         if (shore <= 0.0) {
             discard;
         }
-        if (stacked || deep < OWN_DEPTH) {
+        if (deep < OWN_DEPTH) {
             // The depth there is the surface's own (a water face on the same plane wrote it), not a bed: no bed or
-            // shallows; the shore fade stays, as with Reflections alone.
+            // shallows; the shore fade stays (but for a stacked sheet), as with Reflections alone.
             see_through = false;
-            twin = true;
+            twin = !stacked;
             deep = -1.0;
             through = -1.0;
         }
@@ -546,7 +549,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     // Premultiplied colour and weight, built in layers.
     var rgb = vec3<f32>(0.0);
     var a = 0.0;
-    // What the effects draw at is sat(4 x its alphas) (effects.wgsl fs, the meshes' stages).
+    // A stacked sheet's share: what most textured meshes are blended at (effects.wgsl fs; not 0x44 over 126, nor the
+    // additive classes, which cover nothing).
     let alpha = select(smoothstep(0.0, COVER, own.a), clamp(own.a * 4.0, 0.0, 1.0), stacked);
     let fog = clamp((u.fog.y - dist) / max(u.fog.y - u.fog.x, 1e-3), 0.0, 1.0);
     // The bed and the depth's colour: scenery water only. The frame copy was taken with it drawn (an effect sheet draws
