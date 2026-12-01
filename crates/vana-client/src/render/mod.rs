@@ -2850,6 +2850,10 @@ impl ZoneGeometry {
             _ => (Vec::new(), Default::default(), Default::default()),
         };
         let mut water_faces: Vec<reflect::Face> = Vec::new();
+        // The water's plain tiles, and those at a water height past its level with their faces (reflect::spread).
+        let mut water_sheets: Vec<reflect::Sheet> = Vec::new();
+        let mut far_sheets: Vec<reflect::Sheet> = Vec::new();
+        let mut far_faces: Vec<Vec<reflect::Face>> = Vec::new();
         let mut tex_mean: HashMap<String, [u8; 4]> = HashMap::new();
         let mut bump_used: HashMap<usize, usize> = HashMap::new();
         for mesh in &scene.meshes {
@@ -2954,7 +2958,15 @@ impl ZoneGeometry {
                         })
                         .collect();
                     let corners: Vec<[Vec3; 3]> = tris.iter().map(|t| t.0).collect();
-                    let Some(mask) = reflect::water_mask(&corners, &levels, &wet) else { continue };
+                    let mask = reflect::water_mask(&corners, &levels, &wet);
+                    let sheet = reflect::Sheet::of(&corners, &model.texture);
+                    let far = mask.is_none() && sheet.is_some() && reflect::is_sheet(&corners, &levels);
+                    if far {
+                        far_sheets.extend(sheet);
+                    } else if mask == Some(reflect::WaterMask::Whole) {
+                        water_sheets.extend(sheet);
+                    }
+                    let Some(mask) = mask.or(far.then_some(reflect::WaterMask::Whole)) else { continue };
                     let tex = *tex_mean.entry(model.texture.clone()).or_insert_with(|| {
                         scene
                             .textures
@@ -2964,17 +2976,19 @@ impl ZoneGeometry {
                     });
                     // Opaque unless blended (bit 0x8000: drawn after the opaque scenery, no depth written).
                     let kind = if model.blending & 0x8000 != 0 { reflect::SEE_THROUGH } else { reflect::OPAQUE };
+                    let faces = if far {
+                        far_faces.push(Vec::new());
+                        far_faces.last_mut().expect("just pushed")
+                    } else {
+                        &mut water_faces
+                    };
                     for (i, (c, k)) in tris.into_iter().enumerate() {
                         if mask.keeps(i, &m, k.map(|k| model.vertices[k].normal)) {
                             let rgba = k.map(|k| {
                                 let [b, g, r, a] = model.vertices[k].color.to_le_bytes();
                                 [r, g, b, a]
                             });
-                            water_faces.push(reflect::Face {
-                                corners: c,
-                                kind,
-                                color: reflect::water_color(tex, rgba),
-                            });
+                            faces.push(reflect::Face { corners: c, kind, color: reflect::water_color(tex, rgba) });
                         }
                     }
                 }
@@ -3060,6 +3074,11 @@ impl ZoneGeometry {
                     args: [u32::MAX; 2],
                     bump: None,
                 });
+            }
+        }
+        for (faces, found) in far_faces.into_iter().zip(reflect::spread(&water_sheets, &far_sheets)) {
+            if found {
+                water_faces.extend(faces);
             }
         }
         let subs: Vec<Vec<(std::ops::Range<u32>, u32, u32, i32)>> = draws
