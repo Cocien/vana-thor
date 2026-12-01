@@ -4437,7 +4437,8 @@ FUN_1017c9c0 (from FUN_1017b510 and the MZB tree walk FUN_1017c8b0). FUN_1017c9c
   in La Theine, where every terrain tile and tree has _h / _m / _l meshes.
 - MZB record +0x34 is a group id: '_' doors and '@' platforms form groups (FUN_1017a950); placements with any other
   nonzero id are not drawn by the scenery pass (Southern San d'Oria's eml0..emlc with ids ent0..entd).
-- Ours: Placement.id / lod / lod_names / drawn, Instance.band (near^2, far^2; far 0 = always); each distinct LOD mesh
+- Ours: Placement.id / lod / lod_names / drawn, Instance.band (near^2, far^2; both 0 = always, see "Model Detail"
+  below); each distinct LOD mesh
   gets the placement's instance with its band and vs_main collapses instances outside it.
 - Still to do from the spec: alpha blending for bit-31 models, the 0x60
   alpha cutoff on '_' placements only, back-face culling (mirrored = scale.x * scale.z < 0), draw distance.
@@ -25190,3 +25191,43 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
 - Ours (camera.rs `spring`): a push stops 0.5 short of what the look -> pushed eye (+0.5) ray hits, where (A) would put
   it, and never pulls in (that stays (A)'s). The eye settles there and stays. Test spring_rests_in_front_of_a_wall
   (a wall 2 back: rests at 1.5; retail's spring in the same loop still saws by more than 0.3).
+
+## Model Detail: the scenery's detailed meshes farther out; two LOD fixes (2026-11-30)
+
+- Retail (FFXiMain 30261102), checked again:
+  - The loader FUN_10179430 stores inst +0xc8 = r38^2 and +0xcc = max(r38, r3c)^2. Nothing else writes them.
+  - The pick, FUN_1017c9c0 at 0x1017cb69..0x1017cb99 (the same in FUN_1017de20): d2 > +0xcc takes the low mesh,
+    else d2 > +0xc8 the medium, else the high. Both compares are `<=`. d2 is from the camera eye to the placement's
+    origin. Nothing scales the two distances: no Clipping, FOV, resolution or config term.
+  - A null slot draws nothing (0x1017cb9c..0x1017cba2).
+  - The frustum test (FUN_10181bb0 at 0x1017cb55) runs before the pick, on the placement's box (the high mesh's).
+  - Only the scenery picks a mesh by distance. The name resolver FUN_1017afe0 is reached from the MZB loader alone.
+- Data (639 scenes): 290,365 of 1,110,663 drawn placements have distinct LOD meshes. Distances: first median 30,
+  larger median 100. Al'Taieu draws to 820 with distances of 100..240 and low meshes of a few triangles.
+- Enhanced Graphics > World > Model Detail (not retail; config `model_detail`):
+  - Retail (default), Far (both distances x 2), Very far (x 4), Max (the high mesh at any distance).
+  - Gated as every Enhanced Graphics row: Retail on GL / GLES and software adapters.
+  - render/cull.rs `Detail` holds the scale squared and the Max flag. The globals' `lod` y / z carry it to
+    zone.wgsl `lod_shows`, which scenery() and cull_visible() call. `Detail::shows` is the same test for the CPU
+    culling, the run boxes and the slot leak's replay. At Retail the scale is exactly 1.
+  - No buffer is rebuilt and no mesh uploaded: every LOD mesh and a band's instance for each were there already.
+  - Above Retail the world shadows cast from the high meshes (`Detail::casters`), so a cached cascade never holds
+    a mesh the scene has since swapped. The setting is part of the cascades' redraw key.
+- Fixed, at Retail too:
+  - An instance's band is "always" only when both ends are 0. A high mesh's band starts at -1, so one ending at 0
+    (a record whose first distance is 0) is still a band. Before, a band end of 0 read as "always" and the high
+    or medium mesh drew on top of the low one. 55 placements have both distances 0: Tahrongi Canyon and Abyssea -
+    Tahrongi `mer_nw03` (8 each), scenes 600 / 724 `_mg_w9` (37) and `_mg_yasi` (13). A medium band ending at 0 is
+    left out when the geometry is built.
+  - Every band's instance is culled by the high mesh's box, not its own mesh's.
+- Checked offscreen against develop at Retail, 1600x900, hour 12, 36 views in Konschtat, Meriphataud, Jugner,
+  Al'Taieu, the open sea route, La Theine and Tahrongi, with and without Dynamic shadows:
+  - Identical, except: Tahrongi's `mer_nw03` roots (150 to 1,200 pixels a view, the doubled mesh gone) and one
+    Al'Taieu view (45 pixels: a far low mesh now drawn, its high mesh's box being in view).
+- GPU, RTX 3060, 1920x1080 offscreen, 200 frames, four headings, Shadows High with every cascade redrawn each
+  frame: Meriphataud 0.57 ms at Retail, 0.60 Far, 0.59 Very far, 0.58 Max. Al'Taieu (no sun shadows there) 0.27,
+  0.29, 0.36, 0.45. Run-to-run noise is about 0.05 ms.
+- Not checked: the live client.
+- Tests: render::cull::tests::detail_retail_follows_the_records_distances, detail_scales_the_bands,
+  run_box_follows_detail; render::faded_tests::lod_bands_and_boxes; client::settings::tests::model_detail_row;
+  enhanced::tests::gated_adapter_draws_retail.
