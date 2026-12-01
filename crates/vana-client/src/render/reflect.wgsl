@@ -503,6 +503,8 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, d: f32, size: vec2<f32>, cle
     // A blended sheet on another that wrote its depth (East Sarutabaruta's umi2 over umi1): no bed under it, and as much
     // of the look as it covers, so the lower sheet's shows through and the upper one's outline does not.
     var stacked = false;
+    // An effect sheet lying on water that wrote its depth (scenery water, or a sheet under it).
+    var on_water = false;
     let surface = u.water.x > 0.5;
     let sd = shore_at(i.world);
     // The zone's open sea, drawn as effect sheets (scenery water ends at REACH, where a horizon would show the edge).
@@ -536,6 +538,7 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, d: f32, size: vec2<f32>, cle
             // shallows; the shore fade stays (but for a stacked sheet), as with Reflections alone.
             see_through = false;
             twin = !stacked;
+            on_water = i.on_level < 1.5;
             deep = -1.0;
             through = -1.0;
         }
@@ -661,9 +664,9 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, d: f32, size: vec2<f32>, cle
         // thinner over a deep bed; on a sea, waves washing in too.
         let near = clamp(1.0 - dist / 120.0, 0.0, 1.0);
         let reach = select(FOAM_EDGE * 1.5, WASH_REACH, sea);
-        // Not on an effect sheet other than the sea's: a stream's sheets (Jugner's) flicker in alpha frame to frame,
-        // and foam weighted by it flickered with them; the scenery water under such a sheet takes it.
-        if (sd.x < reach && near > 0.0 && (i.on_level > 1.5 || sea)) {
+        // Not on an effect sheet lying on other water (but the sea's): a stream's sheets (Jugner's) flicker in alpha
+        // frame to frame, and foam weighted by it flickered with them; the water under such a sheet takes it.
+        if (sd.x < reach && near > 0.0 && (!on_water || sea)) {
             let t = u.info.z;
             let p = i.world.xz;
             var band = 1.0 - smoothstep(0.0, FOAM_EDGE, sd.x);
