@@ -346,8 +346,12 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     let mean_a = i.water.a * textureSampleLevel(fx_tex, layer_samp, vec2<f32>(0.5), MEAN_LOD).a;
     let c = water(i, i.water * t, still, mean_a, d, size, !FX_OPAQUE, bias);
     // An opaque sheet just under another that wrote its depth first (Mhaura's scol under sea2, 0.1 apart): the test's
-    // margin lets it show toward the horizon only, in a band with a hard edge. Its look fades out over that margin.
-    let under = (i.pos.z - d - ZBIAS * slope - 2e-6) / max(slope, 1e-9);
+    // margin lets it show toward the horizon only, in a band with a hard edge. Its look fades out over that margin, as
+    // it does where anything else stands just in front of it (a post's or a rock's foot). The bias taken off is the
+    // largest a GPU may apply (its slope as the gradient's length; `max` is the least), so the sheet's own depth never
+    // fades it.
+    let own = ZBIAS * length(vec2<f32>(dpdx(i.pos.z), dpdy(i.pos.z))) + 2e-6;
+    let under = (i.pos.z - d - own) / max(slope, 1e-9);
     return c * select(1.0, 1.0 - smoothstep(0.25, 1.0, under), FX_OPAQUE);
 }
 

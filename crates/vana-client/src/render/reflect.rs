@@ -218,6 +218,7 @@ impl Sheet {
         (hi.y - lo.y <= JOIN_Y).then_some(Self { lo, hi })
     }
 
+    /// By their boxes, not their shapes: right for the square tiles a sea is laid in.
     fn joins(&self, o: &Self) -> bool {
         (self.lo.y - o.lo.y).abs() <= JOIN_Y
             && self.lo.x <= o.hi.x + JOIN
@@ -228,8 +229,8 @@ impl Sheet {
 }
 
 /// Which of `sheets` (`is_sheet`, not `is_water`) continue the zone's `water` (`is_water`): side by side with it, or
-/// with one that does, at the same height. At most every water sheet against every other one
-/// (a few hundred).
+/// with one that does, at the same height. Each water sheet and each one found against every sheet: Selbina's
+/// thousand or so tiles make about two million box tests, once at load.
 pub fn spread(water: &[Sheet], sheets: &[Sheet]) -> Vec<bool> {
     let mut found = vec![false; sheets.len()];
     let mut next: Vec<&Sheet> = water.iter().collect();

@@ -14,7 +14,9 @@
   (2483 and 2183 to 3083) change.
 - Sheets of effects that write depth, one a little under another drawn first (Mhaura's `scol` at 0 under `sea2` at
   -0.1): the depth test's margin let the lower one's look show again near the horizon, with a hard edge in a line across
-  the water (about 26 rows under it at eye height 3, 6 levels). Over that margin it now fades out.
+  the water (about 26 rows under it at eye height 3, 6 levels). Over that margin it now fades out, as it does where
+  anything else stands just in front of such a sheet (a one-pixel line where rock meets the water in Buburimu, East
+  Sarutabaruta and Valkurm, at most 314 pixels a frame).
 - Flashing, 80 frames 0.1 s apart in Mhaura, effects and ripples stepped: no pixel reverses by 8 levels more than once a
   second, Water High or Enhanced; the fastest (0.75 a second) is Retail's own.
 - Not checked: the live client.
