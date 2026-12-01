@@ -423,17 +423,8 @@ pub fn fx_lit_ref(
 /// case 0x1004b052 tests d < r1 (0), d < r2 (fading in), d < r3 (kept), d < r4 (fading out), else 0, in that order.
 #[cfg(test)]
 pub fn fade_48(d: f32, r: [f32; 4]) -> f32 {
-    if d == 0.0 || d < r[0] {
-        0.0
-    } else if d < r[1] {
-        1.0 - (d - r[1]) / (r[0] - r[1])
-    } else if d < r[2] {
-        1.0
-    } else if d < r[3] {
-        1.0 - (d - r[2]) / (r[3] - r[2])
-    } else {
-        0.0
-    }
+    // Op 0x6e's weight in the same order, with 0 behind the eye.
+    if d == 0.0 { 0.0 } else { crossfade_ref(d, r[0], r[1], r[2], r[3]) }
 }
 
 /// The update stream on the CPU, for checking the GPU pass (render/effects.wgsl `update`) in tests; the same ops
