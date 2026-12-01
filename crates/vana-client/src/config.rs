@@ -423,6 +423,10 @@ pub struct Config {
     /// Clipping setting); 0 = no limit. Not a retail option: it starts at retail's (100), as every Enhanced Graphics
     /// row does.
     pub draw_distance: u32,
+    /// How far the scenery keeps its detailed meshes (render/cull.rs Detail): 0 Retail (each placement's own two
+    /// distances), 1 Far (twice them), 2 Very far (four times), 3 Max (the high mesh at any distance). Not a retail
+    /// option.
+    pub model_detail: u32,
     /// Milliseconds between the datagrams sent to a private server's zone server (50..400; 400 is the game's, which a
     /// PlayOnline sign-in always keeps). The server answers each one, so its updates come sooner. Not a retail option.
     pub send_interval: u32,
@@ -445,10 +449,8 @@ pub struct Config {
     /// send target switches the game does not (client/target.rs `closest_on`).
     pub closest_auto_target: bool,
     /// Not retail (Settings' Material Maps): normal / roughness / metal maps from the material pack (material.rs); 0
-    /// off, 1..3 Low / Medium / High, their strength.
+    /// off, 1 on. An older config's 2 and 3 (Medium and High strengths, since dropped) load as 1 (`load`).
     pub material_maps: u32,
-    /// The last Material Maps strength on (1..3; 0 none yet): where the DATs page's material pack row turns it back on.
-    pub material_maps_last: u32,
     /// Ambient occlusion on the scenery (render/ssao.rs). Not a retail option.
     pub ssao: bool,
     /// Indirect Light: characters lose the part of their ambient the walls and roofs around them hide
@@ -477,9 +479,10 @@ pub struct Config {
     /// Light shafts from the sun through gaps in the scenery (render/godrays.rs): 0 off (retail), 1 Subtle, 2 Strong.
     /// Not a retail option.
     pub god_rays: u32,
-    /// Depth of field: the scenery behind what the camera looks at softened (render/dof.rs): 0 off (retail), 1 Subtle,
-    /// 2 Strong. Not a retail option.
-    pub dof: u32,
+    /// Depth of field: the scenery behind what the camera looks at softened (render/dof.rs), how much in percent of
+    /// the most (how much of the blur goes over the sharp scene), 0 off (retail). Replaces the older `dof` (1 Subtle, 2 Strong; migrate_dof), whose
+    /// Subtle is 100. Not a retail option.
+    pub depth_of_field: u32,
     /// Wet ground while it rains: the ground outdoors darkens and shines, with rain ripples and puddles
     /// (render/rain.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub wet_ground: u32,
@@ -853,6 +856,7 @@ impl Default for Config {
             upscale_debug: 0,
             neural: false,
             draw_distance: 100,
+            model_detail: 0,
             send_interval: 400,
             playonline_automation: false,
             move_rate: crate::client::ground::MOVE_RATE_GAME,
@@ -863,7 +867,6 @@ impl Default for Config {
             notes_seen: env!("CARGO_PKG_VERSION").into(),
             closest_auto_target: true,
             material_maps: 0,
-            material_maps_last: 0,
             ssao: false,
             indirect_light: false,
             grass: 0,
@@ -877,7 +880,7 @@ impl Default for Config {
             bloom: 0,
             height_fog: 0,
             god_rays: 0,
-            dof: 0,
+            depth_of_field: 0,
             wet_ground: 0,
             shadows: 0,
             lighting: 0,
@@ -982,6 +985,8 @@ impl Config {
         }
         c.modern_modes.split_timers();
         c.migrate_enhanced();
+        c.migrate_dof();
+        c.migrate_material_maps();
         c.follow_applied_version();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
@@ -1013,6 +1018,25 @@ impl Config {
             self.draw_distance
         );
         self.shadows != 0 || self.lighting != 0 || self.draw_distance != 100
+    }
+
+    /// Depth of Field from the older `dof` key (0 off, 1 Subtle, 2 Strong), once: Subtle and Strong both become 100,
+    /// the most there is now (Subtle's blur; Strong's was dropped). An older key left with nothing set here moves over;
+    /// it is taken out of `unknown` so a later Off stays off. Whether it moved one.
+    pub fn migrate_dof(&mut self) -> bool {
+        // A hand-set value over the most is the most.
+        self.depth_of_field = self.depth_of_field.min(100);
+        let Some(old) = self.unknown.remove("dof") else { return false };
+        if self.depth_of_field == 0 && old.as_u64().is_some_and(|v| v > 0) {
+            self.depth_of_field = 100;
+            return true;
+        }
+        false
+    }
+
+    /// Material Maps from before its strengths were dropped: Medium (2) and High (3) are On (1), Low's strength.
+    pub fn migrate_material_maps(&mut self) {
+        self.material_maps = self.material_maps.min(1);
     }
 
     /// The Shadows level the older keys stand for: the nearest to the Real character shadows (`actor_shadows` on, by
@@ -1483,6 +1507,43 @@ mod tests {
         c.forget_login("CATSEYE.example", Some("u"));
         assert!(c.server_game_dirs.is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The older Depth of Field levels (Subtle, Strong) both become the most there is now, once; Off and a value set
+    /// since stay.
+    #[test]
+    fn dof_from_older_key() {
+        let load = |json: &str| {
+            let mut c: Config = serde_json::from_str(json).unwrap();
+            let moved = c.migrate_dof();
+            (c.depth_of_field, moved, c.unknown.contains_key("dof"))
+        };
+        assert_eq!(load("{}"), (0, false, false));
+        assert_eq!(load(r#"{"dof": 0}"#), (0, false, false));
+        assert_eq!(load(r#"{"dof": 1}"#), (100, true, false));
+        assert_eq!(load(r#"{"dof": 2}"#), (100, true, false));
+        assert_eq!(load(r#"{"dof": 2, "depth_of_field": 40}"#), (40, false, false));
+        assert_eq!(load(r#"{"depth_of_field": 250}"#), (100, false, false));
+        assert_eq!(load(r#"{"dof": "Strong"}"#), (0, false, false));
+        // Saved without the older key: an Off set since stays off at the next load.
+        let mut c: Config = serde_json::from_str(r#"{"dof": 1}"#).unwrap();
+        c.migrate_dof();
+        c.depth_of_field = 0;
+        let mut again: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(!again.migrate_dof());
+        assert_eq!(again.depth_of_field, 0);
+    }
+
+    /// An older config's Material Maps strengths load as On; its last-strength key is kept as it was.
+    #[test]
+    fn material_maps_from_older_strengths() {
+        for (old, now) in [(0, 0), (1, 1), (2, 1), (3, 1)] {
+            let mut c: Config =
+                serde_json::from_str(&format!(r#"{{"material_maps": {old}, "material_maps_last": 2}}"#)).unwrap();
+            c.migrate_material_maps();
+            assert_eq!(c.material_maps, now, "{old}");
+            assert_eq!(c.unknown.get("material_maps_last"), Some(&serde_json::json!(2)));
+        }
     }
 
     /// A config from before Enhanced Graphics takes Shadows and Lighting from the keys they replace, once; a new one

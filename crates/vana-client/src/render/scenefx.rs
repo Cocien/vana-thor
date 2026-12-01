@@ -15,8 +15,8 @@ use super::rain::Rain;
 use glam::{Mat4, Vec3};
 
 /// What the settings turn on, each 0 = off (retail). `bloom`: config `bloom`, 1 Subtle, 2 Strong. `fog`: config
-/// `height_fog`, 1 Height, 2 Dense. `rays`: config `god_rays`, 1 Subtle, 2 Strong. `dof`: config `dof`, 1 Subtle, 2
-/// Strong. `wet`: config `wet_ground`, 1 Subtle, 2 Strong.
+/// `height_fog`, 1 Height, 2 Dense. `rays`: config `god_rays`, 1 Subtle, 2 Strong. `dof`: config `depth_of_field`, a percent
+/// (1..100). `wet`: config `wet_ground`, 1 Subtle, 2 Strong.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Want {
     pub bloom: u32,
@@ -85,7 +85,8 @@ impl Want {
         Self { bloom: e.bloom, fog: e.height_fog, rays: e.god_rays, dof: e.dof, wet: e.wet_ground }
     }
 
-    /// zone-shot's switches: FFXI_BLOOM=1|2, FFXI_HEIGHT_FOG=1|2, FFXI_GOD_RAYS=1|2, FFXI_DOF=1|2, FFXI_WET_GROUND=1|2
+    /// zone-shot's switches: FFXI_BLOOM=1|2, FFXI_HEIGHT_FOG=1|2, FFXI_GOD_RAYS=1|2, FFXI_DOF=1..100 (percent),
+    /// FFXI_WET_GROUND=1|2
     /// (drawn soaked, whatever the weather).
     pub fn from_env() -> Self {
         let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0);

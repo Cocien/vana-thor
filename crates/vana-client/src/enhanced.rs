@@ -74,6 +74,7 @@ pub struct Enhanced {
     pub bloom: u32,
     pub height_fog: u32,
     pub god_rays: u32,
+    /// Depth of Field in percent of the most, 0 off.
     pub dof: u32,
     pub wet_ground: u32,
     pub grading: u32,
@@ -81,6 +82,8 @@ pub struct Enhanced {
     pub neural: bool,
     /// Percent of retail's distance, 0 no limit (retail is 100).
     pub draw_distance: u32,
+    /// 0 Retail, 1 Far, 2 Very far, 3 Max.
+    pub model_detail: u32,
 }
 
 impl Enhanced {
@@ -108,6 +111,7 @@ impl Enhanced {
         antialias: 0,
         neural: false,
         draw_distance: 100,
+        model_detail: 0,
     };
 
     /// The values as saved, whatever the adapter.
@@ -129,12 +133,13 @@ impl Enhanced {
             bloom: c.bloom,
             height_fog: c.height_fog,
             god_rays: c.god_rays,
-            dof: c.dof,
+            dof: c.depth_of_field,
             wet_ground: c.wet_ground,
             grading: c.grading,
             antialias: c.antialias,
             neural: c.neural,
             draw_distance: c.draw_distance,
+            model_detail: c.model_detail,
         }
     }
 
@@ -193,6 +198,8 @@ impl Enhanced {
         flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
         num("WATER", &mut e.water)?;
         num("MATERIAL_MAPS", &mut e.material_maps)?;
+        // Off or On (config migrate_material_maps); the tools' own strength is FFXI_MATERIAL_STRENGTH.
+        e.material_maps = e.material_maps.min(1);
         num("BLOOM", &mut e.bloom)?;
         num("HEIGHT_FOG", &mut e.height_fog)?;
         num("GOD_RAYS", &mut e.god_rays)?;
@@ -202,6 +209,7 @@ impl Enhanced {
         num("ANTIALIAS", &mut e.antialias)?;
         flag("NEURAL", &mut e.neural)?;
         num("DRAW_DISTANCE", &mut e.draw_distance)?;
+        num("MODEL_DETAIL", &mut e.model_detail)?;
         Ok(e)
     }
 
@@ -241,12 +249,21 @@ mod tests {
     /// A gated adapter draws retail whatever is saved, and the saved values stay.
     #[test]
     fn gated_adapter_draws_retail() {
-        let c =
-            Config { shadows: 3, lighting: 1, bloom: 2, ssao: true, draw_distance: 0, water: 1, ..Config::default() };
+        let c = Config {
+            shadows: 3,
+            lighting: 1,
+            bloom: 2,
+            ssao: true,
+            draw_distance: 0,
+            model_detail: 3,
+            water: 1,
+            ..Config::default()
+        };
         let on = Enhanced::effective(&c, Caps { enhanced: true });
-        assert_eq!((on.shadows, on.lighting, on.bloom, on.ssao, on.draw_distance, on.water), (3, 1, 2, true, 0, 1));
+        assert_eq!((on.shadows, on.lighting, on.bloom, on.ssao, on.draw_distance), (3, 1, 2, true, 0));
+        assert_eq!((on.model_detail, on.water), (3, 1));
         let off = Enhanced::effective(&c, Caps { enhanced: false });
-        assert!(off.is_retail() && off.draw_distance == 100);
+        assert!(off.is_retail() && off.draw_distance == 100 && off.model_detail == 0);
         assert_eq!((c.shadows, c.lighting), (3, 1));
     }
 

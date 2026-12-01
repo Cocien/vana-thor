@@ -66,6 +66,8 @@ const CAMERAS: [(&str, [f32; 3], f32); 5] = [
 pub struct Args {
     pub cases: Vec<String>,
     pub place: String,
+    /// The scene in place of the place's.
+    pub zone: Option<u32>,
     pub hours: Vec<f32>,
     pub cameras: Vec<String>,
     pub feet: Option<[f32; 3]>,
@@ -122,7 +124,7 @@ pub fn run(a: &Args) -> Result<()> {
     crate::material::set_enabled(eg.material_maps != 0);
     let index = dat::DatIndex::open(&cfg.ffxi_dir())?;
     let keys = dat::zone::Keys::from_ffximain(&std::fs::read(dat::ffximain(&cfg.ffxi_dir()))?)?;
-    let zone = place.zone;
+    let zone = a.zone.unwrap_or(place.zone);
     let file = index.read(dat::zone::file_id(zone))?;
     let mut scene = dat::zone::load_scene(&keys, &file)?;
     // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zone 182.
@@ -160,6 +162,7 @@ pub fn run(a: &Args) -> Result<()> {
     r.prepare_ssao(&gpu, eg.ssao, [w, h]);
     r.prepare_reflections(&gpu, eg.reflections, eg.reflect_floors, eg.water);
     r.smooth_lights = eg.lighting != 0;
+    r.detail = render::cull::Detail::of(eg.model_detail);
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;
     let want = render::scenefx::Want::of(&eg);
@@ -344,7 +347,8 @@ pub fn run(a: &Args) -> Result<()> {
                     println!("bench: {} {stamp} {cam}: {:.3} ms a frame over {n} at {w}x{h}", case.name, run(n)?);
                 }
                 let enc = scene(&mut r);
-                let name = format!("{}_{}_{stamp}_{cam}.png", case.name, place.name);
+                let at = a.zone.map_or(place.name.to_string(), |z| format!("zone{z}"));
+                let name = format!("{}_{at}_{stamp}_{cam}.png", case.name);
                 write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                 println!("wrote {name}");
             }

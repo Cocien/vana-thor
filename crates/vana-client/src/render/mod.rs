@@ -450,7 +450,7 @@ pub struct Uniforms {
     modes: [f32; 4],
     /// Windowed mode's light boost (light_boost): rgb factors, w = 1 on.
     boost: [f32; 4],
-    /// x: the textures' LOD bias (lod_bias).
+    /// x: the textures' LOD bias (lod_bias); y, z: Model Detail (cull::Detail::uniform).
     lod: [f32; 4],
 }
 
@@ -840,6 +840,8 @@ pub struct ZoneRenderer {
     pub mod_ambient: Option<[f32; 3]>,
     /// The scenery's draw distance D and Clipping factor K (dat/weather.rs clipping); D 0 draws at any distance.
     pub clip: [f32; 2],
+    /// Enhanced Graphics' Model Detail (render/cull.rs); Detail::RETAIL is retail's pick.
+    pub detail: cull::Detail,
     /// Retail's D whatever the Draw Distance setting: where the camera list's reach ends (set_camera_list).
     pub retail_reach: f32,
 }
@@ -2553,8 +2555,9 @@ pub struct Instance {
     lights: [u32; 4],
     /// x: the area slot it is lit by (0 = the zone's); y: the sway step (sway.rs); z: 1 with NORMALIZENORMALS.
     area: [u32; 4],
-    /// Level of detail: drawn while near² < d² <= far² from the camera to its origin; far 0 = always. z: the part,
-    /// w: 1 for a voyage zone's world (drawn through the voyage matrix).
+    /// Level of detail: drawn while near² < d² <= far² from the camera to its origin (cull::Detail::shows); both 0 =
+    /// always. A high mesh's band starts at -1. z: the part, w: 1 for a voyage zone's world (drawn through the voyage
+    /// matrix).
     band: [f32; 4],
 }
 
@@ -2641,6 +2644,13 @@ pub struct ZoneGeometry {
     levels: std::sync::Arc<Vec<reflect::Level>>,
 }
 
+impl Uniforms {
+    /// Model Detail into `lod` y / z, as zone.wgsl lod_shows reads it.
+    pub fn set_detail(&mut self, d: cull::Detail) {
+        [self.lod[1], self.lod[2]] = d.uniform();
+    }
+}
+
 impl ZoneGeometry {
     pub fn build(scene: &ZoneScene) -> Self {
         Self::build_with(scene, &scene.light_keys, &[], &[], true)
@@ -2678,7 +2688,25 @@ impl ZoneGeometry {
         let mesh_names: std::collections::HashSet<&str> = scene.meshes.iter().map(|m| m.name.as_str()).collect();
         // Per instance: the placement's link, whether mirrored, its distance rule for the culling (cull.rs) and its
         // record.
-        let mut by_mesh: HashMap<String, Vec<(Instance, u32, bool, [f32; 2], u32)>> = HashMap::new();
+        // Last: the box the culling tests, its high mesh's (FUN_1017c9c0 tests the frustum before it picks the mesh,
+        // FUN_10181bb0 on the placement's box). Retail's box is the high mesh's MMB header box (+0x24..+0x3b); ours
+        // is built from the vertices drawn, with the sway deltas.
+        type Placed = (Instance, u32, bool, [f32; 2], u32, (Vec3, Vec3));
+        let mut by_mesh: HashMap<String, Vec<Placed>> = HashMap::new();
+        // Each mesh's box over every model drawn; swaying meshes reach as far as pos + delta.
+        let mut mesh_box: HashMap<&str, (Vec3, Vec3)> = HashMap::new();
+        for mesh in &scene.meshes {
+            // The first of a name is the one placed (by_mesh below).
+            mesh_box.entry(mesh.name.as_str()).or_insert_with(|| {
+                mesh.models.iter().filter(|m| !m.indices.is_empty()).flat_map(|m| m.vertices.iter()).fold(
+                    (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+                    |(lo, hi), v| {
+                        let (p, q) = (Vec3::from(v.pos), Vec3::from(v.pos) + Vec3::from(v.delta));
+                        (lo.min(p).min(q), hi.max(p).max(q))
+                    },
+                )
+            });
+        }
         // The scenery placements' refs as the slot leak replays them.
         let mut place_refs: HashMap<u32, [leak::Ref; 4]> = HashMap::new();
         for (pi, p) in scene.placements.iter().enumerate().filter(|(_, p)| p.drawn()) {
@@ -2694,8 +2722,14 @@ impl ZoneGeometry {
             // FUN_1017c9c0: high to near², medium to far², low beyond (near = +0x38, far = max(+0x38, +0x3c)); door
             // groups always take high (FUN_10183da0).
             let [l, m, h] = p.lod_names(|n| mesh_names.contains(n));
-            let (near, far) = (p.lod[0] * p.lod[0], p.lod[0].max(p.lod[1]).powi(2));
-            let bands: Vec<(std::borrow::Cow<str>, [f32; 2])> = if p.id != 0 || (l == m && m == h) {
+            // A high mesh with nothing to draw has no box: each instance keeps its own mesh's then.
+            let high_box = mesh_box.get(h.as_ref()).copied().filter(|(lo, hi)| lo.x <= hi.x);
+            let far = if p.lod[0] <= p.lod[1] { p.lod[1] } else { p.lod[0] };
+            // d² > far² is tested first: with a negative first distance of the larger size (its square above far²)
+            // the high mesh draws to far² and the medium never.
+            let (near, far) = ((p.lod[0] * p.lod[0]).min(far * far), far * far);
+            // An unordered compare (a NaN distance) falls through both tests to the high mesh.
+            let bands: Vec<(std::borrow::Cow<str>, [f32; 2])> = if p.id != 0 || (l == m && m == h) || far.is_nan() {
                 vec![(h, [0.0, 0.0])]
             } else {
                 let mut v: Vec<(std::borrow::Cow<str>, [f32; 2])> =
@@ -2710,6 +2744,9 @@ impl ZoneGeometry {
                         k += 1;
                     }
                 }
+                // A medium band that ends at 0 (both distances 0) never draws: d² > far² takes the low mesh. Left
+                // in, its all-zero band would read as "always".
+                v.retain(|(_, b)| b[0] < 0.0 || b[1] > 0.0);
                 v
             };
             let mut part = 0;
@@ -2744,12 +2781,15 @@ impl ZoneGeometry {
                     area: [area, 0, p.normalize as u32, 0],
                     band: [b[0], b[1], part as f32, p.world as u32 as f32],
                 };
+                let own = mesh_box.get(name.as_ref()).copied();
+                let boxed = high_box.or(own).unwrap_or((Vec3::ZERO, Vec3::ZERO));
                 by_mesh.entry(name.into_owned()).or_default().push((
                     inst,
                     p.link,
                     p.scale[0] * p.scale[2] < 0.0,
                     reach,
                     rec,
+                    boxed,
                 ));
             }
         }
@@ -2796,24 +2836,16 @@ impl ZoneGeometry {
             let start = matrices.len() as u32;
             let split = start + mats.iter().filter(|m| !m.2).count() as u32;
             let mut reaches = Vec::with_capacity(mats.len());
-            for (inst, link, _, reach, pi) in mats {
+            for (inst, link, _, reach, pi, boxed) in mats {
                 if link != 0 {
                     links.push((matrices.len() as u32, link, inst));
                 }
                 matrices.push(inst);
                 inst_placement.push(pi);
-                reaches.push(reach);
+                reaches.push((reach, boxed));
             }
             let (instances, mirrored) = (start..split, split..matrices.len() as u32);
-            // The mesh's box over every model drawn, for each of its placements.
-            // Swaying meshes reach as far as pos + delta.
-            let (lo, hi) = mesh.models.iter().filter(|m| !m.indices.is_empty()).flat_map(|m| m.vertices.iter()).fold(
-                (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
-                |(lo, hi), v| {
-                    let (p, q) = (Vec3::from(v.pos), Vec3::from(v.pos) + Vec3::from(v.delta));
-                    (lo.min(p).min(q), hi.max(p).max(q))
-                },
-            );
+            let (lo, hi) = mesh_box[mesh.name.as_str()];
             let sways =
                 animate && mesh.animated && mesh.models.iter().any(|m| m.vertices.iter().any(|v| v.delta != [0.0; 3]));
             // FUN_10168eb0: a strip mesh (type 1) whose every model texture has a bump map becomes type 3.
@@ -2823,8 +2855,14 @@ impl ZoneGeometry {
             if sways {
                 sway_insts.extend(start..matrices.len() as u32);
             }
-            let (c, h) = if lo.x <= hi.x { ((lo + hi) / 2.0, (hi - lo) / 2.0) } else { (Vec3::ZERO, Vec3::ZERO) };
-            bounds.extend(reaches.iter().map(|r| [c.x, c.y, c.z, r[0], h.x, h.y, h.z, r[1]]));
+            let centred = |(lo, hi): (Vec3, Vec3)| {
+                if lo.x <= hi.x { ((lo + hi) / 2.0, (hi - lo) / 2.0) } else { (Vec3::ZERO, Vec3::ZERO) }
+            };
+            let (c, h) = centred((lo, hi));
+            bounds.extend(reaches.iter().map(|(r, boxed)| {
+                let (c, h) = centred(*boxed);
+                [c.x, c.y, c.z, r[0], h.x, h.y, h.z, r[1]]
+            }));
             for inst in &matrices[start as usize..] {
                 let m = Mat4::from_cols_array_2d(&inst.model);
                 let k =
@@ -3446,6 +3484,7 @@ impl ZoneRenderer {
             mod_clear: None,
             mod_ambient: None,
             clip: [0.0, 1.0],
+            detail: cull::Detail::RETAIL,
             retail_reach: 0.0,
         }
     }
@@ -3653,6 +3692,7 @@ impl ZoneRenderer {
             far: self.clip[0],
             k: self.clip[1],
             voyage: self.voyage,
+            detail: self.detail,
         };
         let hidden = |i: u32| self.links.iter().any(|(k, link, _)| *k == i && *link == self.hidden);
         let next = l.resolve(&view, hidden);
@@ -4771,8 +4811,9 @@ impl ZoneRenderer {
                 self.material_strength,
             ],
             boost: self.light_boost,
-            lod: [lod_bias(), 0.0, 0.0, 0.0],
+            lod: [lod_bias(), 1.0, 0.0, 0.0],
         };
+        u.set_detail(self.detail);
         let mut clear = self.fog_color;
         if let Some(l) = &self.lighting {
             u.sun = v4(l.dir, 1.0);
@@ -4875,10 +4916,11 @@ impl ZoneRenderer {
             eye: camera.eye,
             voyage: Mat4::from_cols_array_2d(&u.voyage),
             clip: self.clip,
+            detail: self.detail,
         };
         let vp_now = Mat4::from_cols_array_2d(&u.view_proj);
         let mut cpu = |c: &cull::CpuCull, src: &wgpu::Buffer| {
-            c.run(encoder, src, &view, &c.runs_shown(vp_now, camera.eye, self.clip))
+            c.run(encoder, src, &view, &c.runs_shown(vp_now, camera.eye, self.clip, self.detail))
         };
         let placed = self.cpu_cull.as_ref().map(|c| cpu(c, &self.instances)).unwrap_or_default();
         let sub_placed = match self.sub.as_ref().filter(|s| s.shown) {
@@ -4930,7 +4972,8 @@ impl ZoneRenderer {
             pass.draw(0..3, 0..1);
         }
         // The zone's scenery draws from its culled instances when it is culled, only runs that may show.
-        let shown = self.cull.as_ref().map(|c| c.runs_shown(vp, camera.eye, self.clip)).unwrap_or_default();
+        let shown =
+            self.cull.as_ref().map(|c| c.runs_shown(vp, camera.eye, self.clip, self.detail)).unwrap_or_default();
         let (zone_inst, zone_args) = match (&self.cull, &self.cpu_cull) {
             (Some(c), _) => (&c.out, Some(Culled::Gpu(c, &c.args, shown.as_slice()))),
             (None, Some(c)) => (&c.out, Some(Culled::Cpu(c, placed.as_slice()))),
@@ -4940,7 +4983,7 @@ impl ZoneRenderer {
             .sub
             .as_ref()
             .and_then(|s| s.cull.as_ref())
-            .map(|c| c.runs_shown(vp, camera.eye, self.clip))
+            .map(|c| c.runs_shown(vp, camera.eye, self.clip, self.detail))
             .unwrap_or_default();
         pass.set_vertex_buffer(1, zone_inst.slice(..));
         pass.set_vertex_buffer(0, self.vertices.slice(..));
@@ -5423,7 +5466,8 @@ impl ZoneRenderer {
 
     /// The light the characters' map is cast by this frame: the direction it travels, its strength, and whether it is
     /// a room's fixed light. Outdoors the sun or moon, the cascades' direction (worldshadow::direction) so both shadows
-    /// fall alike; None below worldshadow::HANDOFF (dawn and dusk, a dim light), where retail's shadows draw instead.
+    /// fall alike, at every strength: no hand-back to retail's shadows at dawn, dusk or under a dim moon, where the
+    /// characters' shadow fades with the light as the scenery's does (worldshadow::strength, twilight).
     /// Indoors (a fixed light, dark in every Mog House) the room's light always casts, from its data direction under
     /// retail's silhouette rule (worldshadow::sun_direction) at the flat indoor strength.
     fn char_light(&self) -> Option<(Vec3, f32, bool)> {
@@ -5432,7 +5476,6 @@ impl ZoneRenderer {
             return Some((worldshadow::sun_direction(l.dir)?, worldshadow::INDOOR_STRENGTH, true));
         }
         let st = worldshadow::strength(l.diffuse, self.shadow_level);
-        (st >= worldshadow::HANDOFF).then_some(())?;
         Some((worldshadow::direction(l.dir)?, st, false))
     }
 
@@ -5471,7 +5514,7 @@ impl ZoneRenderer {
         let light = match (&self.world_shadow, self.char_shadow_light(target)) {
             (None, _) => "off".to_string(),
             (_, Some((_, st, room))) => format!("dynamic{} (strength {st:.2})", if room { ", room light" } else { "" }),
-            (_, None) => "dynamic, characters off (no poses, dim light or config 0x3a)".to_string(),
+            (_, None) => "dynamic, characters off (no poses, no light direction or config 0x3a)".to_string(),
         };
         let Some(a) = actor else { return format!("{light}; no actor") };
         let done = gpu.mips_done();
@@ -5554,12 +5597,18 @@ impl ZoneRenderer {
     }
 
     /// What the scenery shows that the world shadows' maps depend on: the sub-area and whether it shows, the hidden
-    /// link, the link-999 placements, the camera list, and how many textures are still to go up.
+    /// link, the link-999 placements, the camera list, Model Detail, and how many textures are still to go up.
     fn shown_key(&self) -> u64 {
         let sub = self.sub.as_ref().map_or(0, |s| (s.tex_base as u64) << 2 | (s.shown as u64) << 1 | 1);
         let list = (self.camera_list.0 as u64 ^ (self.camera_list.1.map_or(0, f32::to_bits) as u64) << 32)
             .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        sub ^ (self.hidden as u64) << 32 ^ (self.link999_off as u64) << 63 ^ list ^ (self.pending.len() as u64) << 40
+        // Folded in as the list is: no bit of its own to collide with the link's or the pending count's.
+        let detail = (self.detail.casters().high as u64 + 1).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        sub ^ (self.hidden as u64) << 32
+            ^ (self.link999_off as u64) << 63
+            ^ list
+            ^ (self.pending.len() as u64) << 40
+            ^ detail
     }
 
     /// The Dynamic shadows' frame (render/worldshadow.rs): the characters' map drawn (char_shadow_light, indoors too);
@@ -5582,7 +5631,8 @@ impl ZoneRenderer {
         ws.set_near(gpu, None);
         // Indoors the shaders' facing test goes by the room light's direction, the map's.
         let room = self.char_light().filter(|l| l.2 && chars.is_some()).map(|l| l.0);
-        if let Some(((m, _, _), (_, group, _))) = chars {
+        // At strength 0 (the change at 6:00 and 18:00, a light too dark to cast) the maps would be thrown away.
+        if let Some(((m, _, _), (_, group, _))) = chars.filter(|c| c.0.1 > 0.0) {
             // Not those standing in an area with a light of its own (a shop by a sunlit street): it casts nothing of
             // the zone's sun, and the client gives them retail's shadow (area_lit).
             let actors: Vec<&ActorGpu> = actors.iter().copied().filter(|a| !self.area_lit(a.area)).collect();
@@ -5649,7 +5699,13 @@ impl ZoneRenderer {
         // Door and lift parts moving (move_part): drawn each frame they move, and once more as they stop.
         let moving = self.now <= self.parts_busy;
         for (k, j, vp) in ws.stale(gpu, d, camera.target, camera.eye, force, self.shown_key(), moving) {
-            let view = cull::View { view_proj: vp, eye: camera.eye, voyage: self.voyage, clip: self.clip };
+            let view = cull::View {
+                view_proj: vp,
+                eye: camera.eye,
+                voyage: self.voyage,
+                clip: self.clip,
+                detail: self.detail.casters(),
+            };
             fn culled<'a>(
                 gpu: &Gpu,
                 src: &Option<Box<(cull::CullData, Vec<u8>)>>,
@@ -5666,7 +5722,8 @@ impl ZoneRenderer {
                         Some(c)
                     })
                     .as_ref()?;
-                let placed = c.run(encoder, instances, view, &c.runs_shown(view.view_proj, view.eye, view.clip));
+                let placed =
+                    c.run(encoder, instances, view, &c.runs_shown(view.view_proj, view.eye, view.clip, view.detail));
                 Some((c, placed))
             }
             let zone = culled(
@@ -6449,6 +6506,10 @@ pub fn render_pngs_post(
     // upscaler in its place at that quality (config `upscaler`: 2 the external engine, 4 DLSS).
     let fsr3_q = std::env::var("FFXI_FSR3").ok().and_then(|v| v.parse::<u32>().ok()).filter(|q| *q <= 4);
     let fsr3_frames = std::env::var("FFXI_FSR3_FRAMES").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(32).max(1);
+    // FFXI_SWAY_STEP=T: the renderer clock (from FFXI_SWAY_TICKS) moves T ticks a frame through FSR 3.1's frames, so
+    // the written frame is the last of a swaying run (one run a frame makes a sequence: FFXI_FSR3_FRAMES N, N + 1, ...).
+    // It moves the grass, the sky and part animation; mesh sway stays at FFXI_SWAY_TICKS.
+    let sway_step = std::env::var("FFXI_SWAY_STEP").ok().and_then(|v| v.parse::<f32>().ok());
     let up_kind = std::env::var("FFXI_UPSCALER")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
@@ -6609,6 +6670,8 @@ pub fn render_pngs_post(
             println!("world shadows: strength {st:.2}, {redrawn} cascades drawn in the last frame");
         }
     }
+    // Every pass of a camera starts from the same clock, so a stepped run ends at the same tick each time.
+    let sway_base = renderer.now;
     for (camera, path, lighting) in frames {
         renderer.lighting = *lighting;
         let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -6623,6 +6686,9 @@ pub fn render_pngs_post(
         let mut jittered = **camera;
         if let (Some(f), Some(q)) = (fsr3.as_mut(), fsr3_q) {
             for k in 0..fsr3_frames {
+                if let Some(s) = sway_step {
+                    renderer.now = sway_base + k as f32 * s;
+                }
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
                 let (_, jitter) = f.begin(&gpu, out_size, q, format, true);
                 jittered.jitter = jitter;
@@ -6911,6 +6977,79 @@ mod faded_tests {
         assert!(r.grass.is_none());
     }
 
+    /// The scenery's LOD instances (FUN_1017c9c0): a placement with all three meshes gets a band each; with both
+    /// distances 0 the medium one is left out (its band would read as "always") and only the low mesh draws past 0.
+    /// Every band's instance is culled by the high mesh's box.
+    #[test]
+    fn lod_bands_and_boxes() {
+        use crate::dat::zone::{Mmb, Model, Placement, Vertex};
+        let mesh = |name: &str, half: f32| Mmb {
+            name: name.into(),
+            min: [-half; 3],
+            max: [half; 3],
+            models: vec![Model {
+                texture: String::new(),
+                blending: 0,
+                vertices: [[-half, -half, -half], [half, half, half], [half, -half, half]]
+                    .map(|pos| Vertex { pos, normal: [0.0, -1.0, 0.0], color: !0, uv: [0.0; 2], delta: [0.0; 3] })
+                    .to_vec(),
+                indices: vec![0, 1, 2],
+                strip: false,
+            }],
+            animated: false,
+            mesh_type: 0,
+        };
+        let place = |lod: [f32; 2]| Placement {
+            name: "rock_h".into(),
+            translate: [0.0; 3],
+            rotate: [0.0; 3],
+            scale: [1.0; 3],
+            lights: [0; 4],
+            link: 0,
+            area: 0,
+            id: 0,
+            lod,
+            world: false,
+            own_dist: None,
+            normalize: false,
+            deferred: false,
+        };
+        let scene = |lod: [f32; 2]| crate::dat::zone::ZoneScene {
+            regions: vec![],
+            collision: None,
+            placements: vec![place(lod)],
+            meshes: vec![mesh("rock_h", 8.0), mesh("rock_m", 4.0), mesh("rock_l", 1.0)],
+            textures: vec![],
+            warnings: vec![],
+            light_keys: vec![],
+            paths: Default::default(),
+            camera_lists: Default::default(),
+            list_base: 0,
+            sway: Default::default(),
+            bumps: vec![],
+            floors: vec![],
+        };
+        let bands = |lod: [f32; 2]| -> Vec<[f32; 2]> {
+            super::ZoneGeometry::build(&scene(lod)).matrices.iter().map(|i| [i.band[0], i.band[1]]).collect()
+        };
+        assert_eq!(bands([10.0, 20.0]), [[-1.0, 100.0], [100.0, 400.0], [400.0, f32::MAX]]);
+        // The larger of the two is the far one.
+        assert_eq!(bands([20.0, 10.0]), [[-1.0, 400.0], [400.0, 400.0], [400.0, f32::MAX]]);
+        assert_eq!(bands([0.0, 20.0]), [[-1.0, 0.0], [0.0, 400.0], [400.0, f32::MAX]]);
+        assert_eq!(bands([0.0, 0.0]), [[-1.0, 0.0], [0.0, f32::MAX]]);
+        // A first distance below zero and larger in size: far² (tested first) ends the high mesh's band.
+        assert_eq!(bands([-10.0, 5.0]), [[-1.0, 25.0], [25.0, 25.0], [25.0, f32::MAX]]);
+        // A NaN first distance fails both compares: the high mesh at any distance. A NaN second leaves the first.
+        assert_eq!(bands([f32::NAN, 5.0]), [[0.0, 0.0]]);
+        assert_eq!(bands([10.0, f32::NAN]), [[-1.0, 100.0], [100.0, 100.0], [100.0, f32::MAX]]);
+        // A high mesh with nothing to draw: each instance is culled by its own mesh's box.
+        let mut bare = scene([10.0, 20.0]);
+        bare.meshes[0].models[0].indices.clear();
+        assert_eq!(super::ZoneGeometry::build(&bare).cull.half_extents(), vec![[0.0; 3], [4.0; 3], [1.0; 3]]);
+        let geo = super::ZoneGeometry::build(&scene([10.0, 20.0]));
+        assert_eq!(geo.cull.half_extents(), vec![[8.0; 3]; 3]);
+    }
+
     /// An empty zone renders at every Shadows level with a character drawn into a lamp's shadow map, the maps made,
     /// bound and dropped again, without validation errors.
     #[test]
@@ -7142,7 +7281,7 @@ mod dynamic_shadow_tests {
             let lit = r.char_shadow_light(camera.target);
             assert_eq!(lit.is_some(), level > 0, "level {level}");
             if let Some((m, st, room)) = lit {
-                assert!(st >= super::worldshadow::HANDOFF && !room);
+                assert!(st > 0.0 && !room);
                 assert_eq!(r.shadow_cover(camera.target), Some(m));
                 // The same map the depth pass draws: the level's size around the target.
                 let size = super::worldshadow::char_size(level);
@@ -7179,9 +7318,19 @@ mod dynamic_shadow_tests {
         r.char_shadows = false;
         assert!(r.char_shadow_light(camera.target).is_none());
         r.char_shadows = true;
-        // Dusk: below the hand-over retail's shadows draw.
-        r.shadow_level = 0.1;
-        assert!(r.char_shadow_light(camera.target).is_none());
+        // Dusk, dawn and a dim moon: the characters' map stays theirs, fading with the light; retail's shadows don't
+        // come back for those it covers.
+        for level in [0.0, 0.1] {
+            r.shadow_level = level;
+            let (m, st, room) = r.char_shadow_light(camera.target).expect("dim light still casts");
+            assert!(st < 0.1 && !room);
+            assert_eq!(r.shadow_cover(camera.target), Some(m));
+        }
+        let mut dim = light(false);
+        dim.diffuse = Vec3::splat(0.02);
+        r.lighting = Some(dim);
+        assert!(r.char_shadow_light(camera.target).is_some_and(|c| c.1 == 0.0));
+        r.lighting = Some(light(false));
         r.shadow_level = 1.0;
         // Indoors (a fixed light) the room's light casts the characters' map at every level, whatever its colour and
         // the hour, from its direction under retail's silhouette rule at the flat indoor strength; the scenery casts

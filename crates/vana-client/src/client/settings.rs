@@ -23,13 +23,13 @@ pub struct Settings {
     pub upscale_sharpness: u32,
     pub neural: bool,
     pub draw_distance: u32,
+    pub model_detail: u32,
     pub send_interval: u32,
     pub playonline_automation: bool,
     pub move_rate: u32,
     pub party_tp: bool,
     pub lighting: u32,
     pub material_maps: u32,
-    pub material_maps_last: u32,
     pub shadows: u32,
     pub ssao: bool,
     pub indirect_light: bool,
@@ -86,13 +86,13 @@ impl Settings {
             upscale_sharpness: c.upscale_sharpness,
             neural: c.neural,
             draw_distance: c.draw_distance,
+            model_detail: c.model_detail,
             send_interval: c.send_interval,
             playonline_automation: c.playonline_automation,
             move_rate: c.move_rate,
             party_tp: c.party_tp,
             lighting: c.lighting,
             material_maps: c.material_maps,
-            material_maps_last: c.material_maps_last,
             shadows: c.shadows,
             ssao: c.ssao,
             indirect_light: c.indirect_light,
@@ -107,7 +107,7 @@ impl Settings {
             bloom: c.bloom,
             height_fog: c.height_fog,
             god_rays: c.god_rays,
-            dof: c.dof,
+            dof: c.depth_of_field,
             wet_ground: c.wet_ground,
             timers_dock: c.timers_dock,
             minimap_dock: c.minimap_dock,
@@ -145,14 +145,13 @@ impl Settings {
         c.upscale_sharpness = self.upscale_sharpness;
         c.neural = self.neural;
         c.draw_distance = self.draw_distance;
+        c.model_detail = self.model_detail;
         c.send_interval = self.send_interval;
         c.playonline_automation = self.playonline_automation;
         c.move_rate = self.move_rate;
         c.party_tp = self.party_tp;
         c.lighting = self.lighting;
         c.material_maps = self.material_maps;
-        // The last strength on: the one on now, else the one kept.
-        c.material_maps_last = if self.material_maps > 0 { self.material_maps } else { self.material_maps_last };
         c.shadows = self.shadows;
         c.ssao = self.ssao;
         c.indirect_light = self.indirect_light;
@@ -167,7 +166,7 @@ impl Settings {
         c.bloom = self.bloom;
         c.height_fog = self.height_fog;
         c.god_rays = self.god_rays;
-        c.dof = self.dof;
+        c.depth_of_field = self.dof;
         c.wet_ground = self.wet_ground;
         c.timers_dock = self.timers_dock;
         c.minimap_dock = self.minimap_dock;
@@ -217,6 +216,8 @@ enum Val {
     /// Config `neural`: Unavailable (and left as it is) while upscale::neural_status says it cannot run.
     Neural,
     DrawDistance,
+    /// Config `model_detail`.
+    ModelDetail,
     SendRate,
     PlayOnlineAutomation,
     MoveRate,
@@ -520,6 +521,21 @@ const GRASS_SIZES: &[(u32, &str)] = &[
     (200, "200%"),
     (250, "250%"),
     (300, "300%"),
+];
+
+/// Depth of Field, in percent of the most.
+const DOF_AMOUNTS: &[(u32, &str)] = &[
+    (0, "Off"),
+    (10, "10%"),
+    (20, "20%"),
+    (30, "30%"),
+    (40, "40%"),
+    (50, "50%"),
+    (60, "60%"),
+    (70, "70%"),
+    (80, "80%"),
+    (90, "90%"),
+    (100, "100%"),
 ];
 
 /// A plant's share of the grass.
@@ -862,9 +878,9 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "Material Maps",
-            "Gives textures bumps and shine from a material pack (installed beside the game as materials), lit by the sun, the moon and lamps. Higher makes the bumps deeper. Not retail.",
+            "Gives textures bumps and shine from a material pack (installed beside the game as materials), lit by the sun, the moon and lamps. Not retail.",
             MaterialMaps,
-            &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")],
+            OFF_ON,
             NextZone,
         ),
     ];
@@ -906,6 +922,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             &[(100, "Retail"), (150, "1.5x"), (200, "2x"), (300, "3x"), (0, "Unlimited")],
             Now,
         ),
+        row(
+            "Model Detail",
+            "How far away scenery keeps its detailed models before the game swaps in simpler ones. Retail is the game's distances, Far doubles them, Very far is four times, Max always draws the detailed model (not retail).",
+            ModelDetail,
+            &[(0, "Retail"), (1, "Far"), (2, "Very far"), (3, "Max")],
+            Now,
+        ),
     ];
     // What the grass is (grasslib.rs), seven plants a page.
     const GRASS_1: &[SRow] = &plant_rows::<7>(0);
@@ -936,9 +959,9 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "Depth of Field",
-            "What the camera looks at, usually your character, stays sharp and the scenery behind it softens with distance, like a camera lens. Strong softens sooner and more (not retail).",
+            "What the camera looks at, usually your character, stays sharp and the scenery behind it softens with distance, like a camera lens. Higher softens it more (not retail).",
             Dof,
-            &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            DOF_AMOUNTS,
             Now,
         ),
         row(
@@ -1426,6 +1449,7 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness,
             Val::Neural => self.s.neural as u32,
             Val::DrawDistance => self.s.draw_distance,
+            Val::ModelDetail => self.s.model_detail,
             Val::SendRate => self.s.send_interval,
             Val::PlayOnlineAutomation => self.s.playonline_automation as u32,
             Val::MoveRate => self.s.move_rate,
@@ -1522,6 +1546,7 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness = x,
             Val::Neural => self.neural_do(x),
             Val::DrawDistance => self.s.draw_distance = x,
+            Val::ModelDetail => self.s.model_detail = x,
             Val::SendRate => self.s.send_interval = x,
             Val::PlayOnlineAutomation => self.s.playonline_automation = x != 0,
             Val::MoveRate => self.s.move_rate = x,
@@ -2233,7 +2258,7 @@ impl SettingsUi {
 impl SettingsUi {
     /// A plant's share the config holds between the stops is a stop of its own while it is kept.
     fn own_stop(&self, r: &mut Row) {
-        if matches!(r.val, Val::GrassPlant(_)) {
+        if matches!(r.val, Val::GrassPlant(_) | Val::Dof) {
             let x = self.get(r.val);
             if let Err(i) = r.choices.binary_search_by_key(&x, |c| c.0) {
                 r.choices.insert(i, (x, x.to_string()));
@@ -2372,6 +2397,7 @@ fn range(r: &Row) -> bool {
             | Val::ModernScale
             | Val::PadDeadZone
             | Val::GrassPlant(_)
+            | Val::Dof
             | Val::Tool("0029")
     )
 }
@@ -2545,7 +2571,7 @@ impl SettingsUi {
 }
 
 /// The material pack's row on the DATs page: what its ON / OFF does.
-const MATERIAL_TOGGLE_HELP: &str = "The material pack (not a DAT pack): ON / OFF turns the Material Maps setting on at its last strength, or off. Takes effect at the next zone load.";
+const MATERIAL_TOGGLE_HELP: &str = "The material pack (not a DAT pack): ON / OFF turns the Material Maps setting on or off. Takes effect at the next zone load.";
 
 /// The DAT Packs and Mods pages (client/modsui.rs): the installed DAT packs (ON / OFF / Move) or Lua mods (ON / OFF),
 /// then the offers of that kind (Install / Update).
@@ -2616,21 +2642,13 @@ impl SettingsUi {
         self.enhanced && crate::material::gpu_supported()
     }
 
-    /// The material pack's row on or off: Material Maps back to its last strength, or off. False where the GPU can't
-    /// show them (the setting is Unavailable, or left out with Enhanced Graphics).
+    /// The material pack's row on or off: Material Maps with it. False where the GPU can't show them (the setting is
+    /// Unavailable, or left out with Enhanced Graphics).
     fn set_material(&mut self, on: bool) -> bool {
         if !self.material_runs() {
             return false;
         }
-        if self.s.material_maps > 0 {
-            self.s.material_maps_last = self.s.material_maps;
-        }
-        // Back to the last strength on (kept in the config, so another window or a restart has it), Medium at first.
-        let to = match self.s.material_maps_last {
-            _ if !on => 0,
-            0 => 2,
-            last => last.min(3),
-        };
+        let to = u32::from(on);
         if self.s.material_maps != to {
             (self.dirty, self.material_changed) = (true, true);
         }
@@ -3687,12 +3705,30 @@ mod tests {
         assert_eq!(names(&ui), "cab");
     }
 
+    /// Depth of Field is a slider of percents (Off, 10% .. 100%); a hand-set percent between them is a stop of its own,
+    /// and it stores as `depth_of_field`.
+    #[test]
+    fn dof_slider() {
+        let c = Config { depth_of_field: 45, ..Config::default() };
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.enhanced = true;
+        let r = ui.find("Depth of Field").expect("row");
+        assert!(matches!(SettingsUi::ctl(&r), Ctl::Slider) && range(&r));
+        assert_eq!(r.choices.first().map(|c| c.0), Some(0));
+        assert_eq!(r.choices.last().map(|c| c.0), Some(100));
+        assert!(r.choices.iter().any(|c| c.0 == 45));
+        ui.set(Val::Dof, 70);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        assert_eq!(back.depth_of_field, 70);
+    }
+
     /// The installed material pack lists after the DAT packs (not on Mods), its ON / OFF the Material Maps setting,
     /// out of the packs' order.
     #[test]
     fn mods_page_material_pack() {
         use crate::config::ModRef;
-        let c = Config { material_maps: 3, ..Config::default() };
+        let c = Config { material_maps: 1, ..Config::default() };
         let mut ui = SettingsUi::open(&c, [1280, 800]);
         ui.s.mods = vec![ModRef::new("a", true)];
         ui.lua_names = std::collections::HashSet::new();
@@ -3703,15 +3739,15 @@ mod tests {
         assert_eq!(ui.material_at(), Some(1));
         assert_eq!(ui.mods_rows(false).0, vec![("a".to_string(), true), ("Material Maps 1.0.0".to_string(), true)]);
         assert_eq!((ui.mods_total(), ui.mods_cols(2)), (2, 2));
-        // OFF turns Material Maps off; ON brings back its strength.
+        // OFF turns Material Maps off; ON turns it back on.
         ui.key(egui::Key::ArrowRight);
         ui.key(egui::Key::Enter);
         assert_eq!((ui.s.material_maps, ui.dirty, ui.material_changed), (0, true, true));
         assert!(!ui.mods_rows(false).0[1].1);
-        // The strength is kept in the config: a window opened anew (the in-game Mods window) turns it back to High.
+        // Stored off; a window opened anew (the in-game Mods window) turns it back on.
         let mut c = c.clone();
         ui.s.store(&mut c);
-        assert_eq!((c.material_maps, c.material_maps_last), (0, 3));
+        assert_eq!(c.material_maps, 0);
         let mut ui2 = SettingsUi::open(&c, [1280, 800]);
         ui2.s.mods = ui.s.mods.clone();
         ui2.lua_names = std::collections::HashSet::new();
@@ -3720,9 +3756,9 @@ mod tests {
         ui2.mods_ui = Some(mods);
         ui2.tab = PACKS;
         ui2.mod_enable(1, true);
-        assert_eq!(ui2.s.material_maps, 3);
+        assert_eq!(ui2.s.material_maps, 1);
         ui.mod_enable(1, true);
-        assert_eq!(ui.s.material_maps, 3);
+        assert_eq!(ui.s.material_maps, 1);
         // It stays last: no moving it, nor a pack past it.
         assert!(!ui.mod_move(1, true) && !ui.mod_move(0, false));
         assert_eq!(ui.s.mods.len(), 1);
@@ -3749,6 +3785,23 @@ mod tests {
         ui.s.store(&mut back);
         let old = |k: &str| back.unknown.get(k).and_then(|v| v.as_bool());
         assert_eq!((back.lighting, old("lamp_lights"), old("smooth_lights")), (1, Some(true), Some(false)));
+    }
+
+    /// Model Detail: Retail on a new config, its four stops, saved as config `model_detail`.
+    #[test]
+    fn model_detail_row() {
+        let c = Config::default();
+        assert_eq!(c.model_detail, 0);
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let row = ui.find("Model Detail").expect("the row");
+        assert_eq!(ui.stops(&row), (4, 0));
+        for x in 1..4 {
+            ui.item_set("Model Detail", x, true);
+            let mut back = c.clone();
+            ui.s.store(&mut back);
+            assert_eq!(back.model_detail, x as u32);
+        }
+        assert!(ui.dirty);
     }
 
     /// The Grass Library's pages: a plant a row, its share stored by its key, the default's not.
@@ -3826,6 +3879,7 @@ mod tests {
             "Bloom",
             "Water",
             "Draw Distance",
+            "Model Detail",
             "Grass",
             "Grass Range",
             "Blades",
@@ -3854,9 +3908,9 @@ mod tests {
         off.s.store(&mut back);
         assert_eq!((back.shadows, back.bloom, back.neural), (3, 2, true));
         assert!(!off.warns(&off.find("Background").unwrap()));
-        // The DAT Packs page's material pack switch can't turn Material Maps on either; the strength stays.
-        off.s.material_maps = 3;
+        // The DAT Packs page's material pack switch can't turn Material Maps off either; the setting stays.
+        off.s.material_maps = 1;
         assert!(!off.material_on() && !off.set_material(false));
-        assert_eq!(off.s.material_maps, 3);
+        assert_eq!(off.s.material_maps, 1);
     }
 }

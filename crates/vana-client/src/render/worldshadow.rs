@@ -44,9 +44,6 @@ const EYE_STEP: f32 = 4.0;
 /// The most a shadow takes off the sun's direct term (a little of it is kept: the sky's light, which the game's
 /// ambient term does not carry).
 pub const STRENGTH: f32 = 0.85;
-/// Below this strength (dawn and dusk, a dim light) the characters cast no Dynamic shadow and retail's draw instead,
-/// so no character goes without one.
-pub const HANDOFF: f32 = 0.25 * STRENGTH;
 /// Indoors (a fixed-light environment whose light has no colour, as in every Mog House: straight down, black) the room
 /// gives no direct term to take, so the characters' shadows fall from the room's light direction and take this part of
 /// the surface's light (gamma space): half of retail's silhouette's (MODULATE2X of diffuse 0x40 into ZERO /

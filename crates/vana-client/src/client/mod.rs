@@ -18682,11 +18682,9 @@ impl App {
                     }
                     // The DATs page's material pack row: Material Maps as it switched it.
                     if std::mem::take(&mut mm.s.material_changed) {
-                        (self.cfg.material_maps, self.cfg.material_maps_last) =
-                            (mm.s.s.material_maps, mm.s.s.material_maps_last);
+                        self.cfg.material_maps = mm.s.s.material_maps;
                         if let Some(s) = world.settings.as_mut() {
-                            (s.s.material_maps, s.s.material_maps_last) =
-                                (mm.s.s.material_maps, mm.s.s.material_maps_last);
+                            s.s.material_maps = mm.s.s.material_maps;
                         }
                         apply = true;
                     }
@@ -18701,8 +18699,7 @@ impl App {
                     s.s.store(&mut self.cfg);
                     // The Mods window's copy of Material Maps (its material pack row) follows.
                     if let Some(mm) = world.modmgr.as_mut() {
-                        (mm.s.s.material_maps, mm.s.s.material_maps_last) =
-                            (self.cfg.material_maps, self.cfg.material_maps_last);
+                        mm.s.s.material_maps = self.cfg.material_maps;
                         mm.s.material_changed = false;
                     }
                     apply = true;
@@ -22232,6 +22229,8 @@ fn draw_scene(
     r.bump_mode = cx.cfg.tool("0017") != 0 && w.zone != Some(182);
     // Enhanced Graphics' Lighting: Enhanced lights the scenery's lamps per pixel, Retail per vertex.
     r.smooth_lights = eg.lighting != 0;
+    // Model Detail (ours): how far the scenery keeps its detailed meshes.
+    r.detail = crate::render::cull::Detail::of(eg.model_detail);
     // Material Maps (ours): the pack (App::frame_updates) gives maps to textures loaded while it is open.
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;

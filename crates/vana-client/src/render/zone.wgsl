@@ -31,7 +31,8 @@ struct Uniforms {
     modes: vec4<f32>,
     // Windowed mode's light boost (render light_boost, FUN_1000be50): rgb factors, w = 1 on.
     boost: vec4<f32>,
-    // x: the textures' LOD bias while upscaling (render lod_bias), else 0.
+    // x: the textures' LOD bias while upscaling (render lod_bias), else 0. y, z: Model Detail (render/cull.rs
+    // Detail): the LOD distances' scale squared (1 retail), and 1 to draw every placement at its high mesh.
     lod: vec4<f32>,
 };
 
@@ -644,13 +645,30 @@ fn bump_points(lights: vec4<u32>, v: vec3<f32>, n: vec3<f32>, inv: mat3x3<f32>, 
     return sum;
 }
 
-@vertex
-fn vs_main(v: VertexIn) -> VertexOut {
-    return scenery(v);
+// FUN_1017c9c0's LOD pick as an instance's band (render/cull.rs Detail::shows): drawn at any distance when the band
+// is all zero, else while lo < d2 <= hi with both scaled by Model Detail. `high`: every placement at its high mesh,
+// whose band starts below zero.
+fn lod_shows(band: vec4<f32>, d2: f32, high: bool) -> bool {
+    if (band.x == 0.0 && band.y == 0.0) {
+        return true;
+    }
+    if (high) {
+        return band.x < 0.0;
+    }
+    // The low mesh's band has no end.
+    if (band.y >= 3.0e38) {
+        return d2 > band.x * u.lod.y;
+    }
+    return d2 > band.x * u.lod.y && d2 <= band.y * u.lod.y;
 }
 
-// The scenery's vertex (vs_main), shared with the world shadows' depth pass (vs_world_sun).
-fn scenery(v: VertexIn) -> VertexOut {
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    return scenery(v, u.lod.z != 0.0);
+}
+
+// The scenery's vertex (vs_main), shared with the world shadows' depth pass (vs_world_sun). `high`: lod_shows'.
+fn scenery(v: VertexIn, high: bool) -> VertexOut {
     var model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
     let part = u32(v.band.z);
     if (part != 0u) {
@@ -732,7 +750,7 @@ fn scenery(v: VertexIn) -> VertexOut {
     let origin = select(v.m3.xyz, (u.voyage * v.m3).xyz, voyaged);
     let d = u.eye.xyz - origin;
     let d2 = dot(d, d);
-    if (v.band.y > 0.0 && !(d2 > v.band.x && d2 <= v.band.y)) {
+    if (!lod_shows(v.band, d2, high)) {
         out.clip = vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
     return out;
@@ -928,10 +946,11 @@ fn fs_char_cut(in: VertexOut) {
 }
 
 // World sun shadows (render/worldshadow.rs): the scenery's depth through the cascade's matrix at group 3, its LOD
-// band as the scene's (a collapsed instance stays collapsed); cut-outs keep their alpha test.
+// band as the scene's (a collapsed instance stays collapsed); cut-outs keep their alpha test. With Model Detail
+// above Retail every placement casts from its high mesh (Detail::casters), so a cached map holds no stale mesh.
 @vertex
 fn vs_world_sun(v: VertexIn) -> VertexOut {
-    var out = scenery(v);
+    var out = scenery(v, u.lod.z != 0.0 || u.lod.y != 1.0);
     if (any(out.clip != vec4<f32>(0.0))) {
         out.clip = sil_vp * vec4<f32>(out.world, 1.0);
     }
@@ -1515,7 +1534,7 @@ fn cull_visible(i: u32) -> bool {
     if (d2 > limit) {
         return false;
     }
-    if (band.y > 0.0 && !(d2 > band.x && d2 <= band.y)) {
+    if (!lod_shows(band, d2, u.lod.z != 0.0)) {
         return false;
     }
     let part = u32(band.z);
@@ -1639,6 +1658,19 @@ struct GrassIn {
     @location(4) lights: vec4<u32>,
 };
 
+// The wind at a tuft (`pos`, its hash `h`) at clock `now` (60 ticks a second), about -1.2..1.2: one wave rolling over
+// the field, swelling and easing in slow gusts (0.7..1.0), and a light flutter of the tuft's own. Where the wave's
+// speed passes zero, its pull back (at least 0.7 x 1.7^2 = 2.0) beats the flutter's (at most 0.15 x 3.1^2 = 1.4), so a
+// blade turns back only at the ends of its swing, never twitching back and forth along it. A stronger flutter or a
+// deeper gust breaks that.
+fn grass_wind(pos: vec3<f32>, h: f32, now: f32) -> f32 {
+    let t = now / 60.0;
+    let gust = 0.85 + 0.15 * sin(t * 0.37 + pos.x * 0.05 - pos.z * 0.04);
+    let wave = sin(t * 1.7 + pos.x * 0.31 + pos.z * 0.17);
+    let flutter = sin(t * 3.1 + pos.z * 0.83 + h * 0.6);
+    return gust * wave + 0.15 * flutter;
+}
+
 // A blade's corner in the world, at clock `now` (60 ticks a second); w: how far the tuft has grown (0 none).
 fn grass_corner(v: GrassIn, now: f32) -> vec4<f32> {
     let blade = v.vi / 5u;
@@ -1657,10 +1689,7 @@ fn grass_corner(v: GrassIn, now: f32) -> vec4<f32> {
     let side = vec3<f32>(cos(a), 0.0, sin(a));
     let lean_a = h.w * 6.2832;
     let lean = vec3<f32>(cos(lean_a), 0.0, sin(lean_a)) * (0.15 + 0.3 * h.x);
-    // The wind: two waves over the field.
-    let t = now / 60.0;
-    let wave = sin(t * 1.7 + v.pos.x * 0.31 + v.pos.z * 0.17) + 0.5 * sin(t * 3.1 + v.pos.z * 0.83 + h.y * 2.0);
-    let sway = vec3<f32>(0.8, 0.0, 0.6) * wave * 0.12 * grass_u.info.w;
+    let sway = vec3<f32>(0.8, 0.0, 0.6) * grass_wind(v.pos, h.y, now) * 0.12 * grass_u.info.w;
     // Up the blade: corners 0 1 at the root, 2 3 half way, 4 the tip.
     let k = grass_up(corner);
     let sign = select(1.0, -1.0, corner % 2u == 1u);
@@ -1733,9 +1762,7 @@ fn plant_corner(v: GrassIn, now: f32) -> PlantCorner {
     // The second quad a little off square, so no two plants line up.
     let a = h.z * 6.2832 + f32(v.vi / 4u) * (1.2 + 0.7 * h.w);
     let side = vec3<f32>(cos(a), 0.0, sin(a)) * (sign * half);
-    let t = now / 60.0;
-    let wave = sin(t * 1.7 + v.pos.x * 0.31 + v.pos.z * 0.17) + 0.5 * sin(t * 3.1 + v.pos.z * 0.83 + h.y * 2.0);
-    let sway = vec3<f32>(0.8, 0.0, 0.6) * (wave * 0.08 * grass_u.info.w * tall * k);
+    let sway = vec3<f32>(0.8, 0.0, 0.6) * (grass_wind(v.pos, h.y, now) * 0.08 * grass_u.info.w * tall * k);
     var world = v.pos + side + sway;
     // Its foot lies along the ground's slope (y points down).
     let nxz = v.shape.xy * 2.0 - 1.0;

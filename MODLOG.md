@@ -4437,8 +4437,9 @@ FUN_1017c9c0 (from FUN_1017b510 and the MZB tree walk FUN_1017c8b0). FUN_1017c9c
   in La Theine, where every terrain tile and tree has _h / _m / _l meshes.
 - MZB record +0x34 is a group id: '_' doors and '@' platforms form groups (FUN_1017a950); placements with any other
   nonzero id are not drawn by the scenery pass (Southern San d'Oria's eml0..emlc with ids ent0..entd).
-- Ours: Placement.id / lod / lod_names / drawn, Instance.band (near^2, far^2; far 0 = always); each distinct LOD mesh
-  gets the placement's instance with its band and vs_main collapses instances outside it.
+- Ours: Placement.id / lod / lod_names / drawn, Instance.band (near^2, far^2; both 0 = always, see "Model Detail"
+  below); each distinct LOD mesh gets the placement's instance with its band and vs_main collapses instances
+  outside it.
 - Still to do from the spec: alpha blending for bit-31 models, the 0x60
   alpha cutoff on '_' placements only, back-face culling (mirrored = scale.x * scale.z < 0), draw distance.
 
@@ -22733,10 +22734,12 @@ Character Shadows (config `actor_shadows`: 0 Retail, 1 Real), Shadow Quality (`s
   half side), on surfaces turning away and with the caster's height (full within 3 units below its feet, gone by 7,
   measured straight down). Blended scenery and every actor draw after it, so characters never shadow themselves or
   each other. `sunshadow::twilight` fades them to nothing at 6:00 and 18:00 over 45 Vana'diel minutes either side.
-- Retail's shadows meanwhile: while the real ones are under `HANDOFF` (a quarter of full: the twilight fade, a dim
-  light) none draw and retail's do. Otherwise an actor whose box lies inside the map and that the depth pass draws
+- Retail's shadows meanwhile: an actor whose box lies inside the map and that the depth pass draws
   (`ActorGpu::casts_shadow`: mips in, alpha 0.5 and up, skinned, not refracting, no no-shadow latch +0x12c bits 10 /
   11) takes no retail shadow, caster slot or layer; the others keep retail's. Config 0x3a = 1 (Off) turns both off.
+  (Until 2026-11-30 a shadow under `HANDOFF`, a quarter of full, handed the characters back to retail's at dawn, dusk
+  and under a dim moon; now there is no hand-back by brightness: the Dynamic one fades with the light, nothing drawn
+  while its strength is 0.)
   An invisible character (InvisFlag, a GM's !hide) casts no shadow of any kind.
 - Indoors: a fixed-light environment (flags bit 0: Mog Houses, shops; `Lighting::fixed`) casts from its light's data
   direction with no twilight fade; a dark room light (every Mog House's points straight down, black) at
@@ -24903,8 +24906,9 @@ only per-pixel relief is config 0017's Bp height maps on some zones' walls ("Con
   `index.bin` from Texture::content_key (FNV-1a over the size and the stored DXT blocks, else RGBA, by 64-bit words,
   splitmix finish) of the stock image and of the tex-pack copy to the map key. So the maps follow the stock textures
   and ours; another HD pack's images are not indexed.
-- Client (material.rs): config `material_maps`, Settings > Textures > Material Maps (both UIs): Off (default) / Low /
-  Medium / High, strength 1 / 2 / 3 (Uniforms modes.w; FFXI_MATERIAL_STRENGTH for the tools). Turning it on takes
+- Client (material.rs): config `material_maps`, Settings > Textures > Material Maps (both UIs): Off (default) / On,
+  strength 1 (Uniforms modes.w; FFXI_MATERIAL_STRENGTH for the tools; the Low / Medium / High strengths were dropped
+  on 2026-11-30, an older config's 2 / 3 loading as On). Turning it on takes
   effect at the next zone (the maps are attached as zone and character files load: dat::zone::load_scene,
   dat::character::load_file). The pack is `<data>/materials` (VANA_MATERIALS elsewhere; FFXI_MATERIAL_MAPS=1 for the
   offscreen tools). It follows the setting at the top of every frame (App::frame_updates), before loader tasks start:
@@ -25187,3 +25191,52 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
 - Ours (camera.rs `spring`): a push stops 0.5 short of what the look -> pushed eye (+0.5) ray hits, where (A) would put
   it, and never pulls in (that stays (A)'s). The eye settles there and stays. Test spring_rests_in_front_of_a_wall
   (a wall 2 back: rests at 1.5; retail's spring in the same loop still saws by more than 0.3).
+
+## Model Detail: the scenery's detailed meshes farther out; two LOD fixes (2026-11-30)
+
+- Retail (FFXiMain 30261102), checked again:
+  - The loader FUN_10179430 stores inst +0xc8 = r38^2 and +0xcc = max(r38, r3c)^2. Nothing else writes them.
+  - The pick, FUN_1017c9c0 at 0x1017cb69..0x1017cb99 (the same in FUN_1017de20): d2 > +0xcc takes the low mesh,
+    else d2 > +0xc8 the medium, else the high. Both compares are `<=`. d2 is from the camera eye to the placement's
+    origin. Nothing scales the two distances: no Clipping, FOV, resolution or config term.
+  - A null slot draws nothing (0x1017cb9c..0x1017cba2).
+  - The frustum test (FUN_10181bb0 at 0x1017cb55) runs before the pick, on the placement's box (the high mesh's).
+  - Only the scenery picks a mesh by distance. The name resolver FUN_1017afe0 is reached from the MZB loader alone.
+- Data (639 scenes): 290,365 of 1,110,663 drawn placements have distinct LOD meshes. Distances: first median 30,
+  larger median 100. Al'Taieu draws to 820 with distances of 100..240 and low meshes of a few triangles.
+- Enhanced Graphics > World > Model Detail (not retail; config `model_detail`):
+  - Retail (default), Far (both distances x 2), Very far (x 4), Max (the high mesh at any distance). A value no
+    row writes reads as Retail.
+  - Gated as every Enhanced Graphics row: Retail on GL / GLES and software adapters.
+  - render/cull.rs `Detail` holds the scale squared and the Max flag. The globals' `lod` y / z carry it to
+    zone.wgsl `lod_shows`, which scenery() and cull_visible() call. `Detail::shows` is the same test for the CPU
+    culling, the run boxes and the slot leak's replay. At Retail the scale is exactly 1.
+  - No buffer is rebuilt and no mesh uploaded: every LOD mesh and a band's instance for each were there already.
+  - Above Retail the world shadows cast from the high meshes (`Detail::casters`), so a cached cascade never holds
+    a mesh the scene has since swapped. The setting is part of the cascades' redraw key.
+- Fixed, at Retail too:
+  - An instance's band is "always" only when both ends are 0. A high mesh's band starts at -1, so one ending at 0
+    (a record whose first distance is 0) is still a band. Before, a band end of 0 read as "always" and the high
+    or medium mesh drew on top of the low one. 55 placements have both distances 0: Tahrongi Canyon and Abyssea -
+    Tahrongi `mer_nw03` (8 each), scenes 600 / 724 `_mg_w9` (37) and `_mg_yasi` (13). A medium band ending at 0 is
+    left out when the geometry is built.
+  - Every band's instance is culled by the high mesh's box, not its own mesh's (its own when the high mesh has
+    nothing to draw). Retail's box is the MMB header's (+0x24..+0x3b); ours is built from the vertices.
+  - Odd records, as retail's compares take them: far^2 is tested first, so a first distance below zero and larger
+    in size ends the high mesh's band at far^2; a NaN first distance fails both compares and draws the high mesh at
+    any distance. No LOD placement in the 639 scenes has a negative or NaN distance (0 of 290,365).
+- Checked offscreen against develop at Retail, 1600x900, hour 12, 36 views in Konschtat, Meriphataud, Jugner,
+  Al'Taieu, the open sea route, La Theine and Tahrongi, with and without Dynamic shadows:
+  - Identical, except: Tahrongi's `mer_nw03` roots (150 to 1,200 pixels a view, the doubled mesh gone) and one
+    Al'Taieu view (45 pixels: a far low mesh now drawn, its high mesh's box being in view).
+- GPU, RTX 3060, 1920x1080 offscreen, 200 frames, four headings, Shadows High with every cascade redrawn each
+  frame: Meriphataud 0.57 ms at Retail, 0.60 Far, 0.59 Very far, 0.58 Max. Al'Taieu (no sun shadows there) 0.27,
+  0.29, 0.37, 0.36. Run-to-run noise is about 0.05 ms.
+- Self-shadowing above Retail (casters high, receivers medium or low farther out), checked in La Theine and
+  Konschtat at Shadows High, hour 9, eight ground views and eight from 45 above looking 160 out, Far and Very far
+  against Retail: the only pixels that change are on the trees and tufts that gain detail and in their shadows; no
+  speckle on the ground or the cliffs. The casters stay as they are.
+- Not checked: the live client.
+- Tests: render::cull::tests::detail_retail_follows_the_records_distances, detail_scales_the_bands,
+  run_box_follows_detail, gpu_cull_follows_detail (zone.wgsl lod_shows against Detail::shows at each setting); render::faded_tests::lod_bands_and_boxes; client::settings::tests::model_detail_row;
+  enhanced::tests::gated_adapter_draws_retail.
