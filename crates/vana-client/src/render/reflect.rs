@@ -683,10 +683,14 @@ impl FxWater {
     }
 }
 
+/// An item this far or more below a reflected sheet's plane lies under it (`water_first`). A sea is often drawn as
+/// sheets a few hundredths apart: Port Bastok's black `down` lies 0.06 under its `1sea` and must keep drawing before it.
+const UNDER_SHEET: f32 = 0.01;
+
 /// The effects' draw order with the water surfaces first: `surface` gives a reflected water sheet's plane (its origin
 /// at the sheet's height) and how far it reaches across x/z, `at` any item's place (None: unknown). Every point above
 /// such a plane lies in front of it along any ray from an eye above it, so the items not below a sheet (within its
-/// reach, more than LEVEL_TOL under it; y grows downward) draw after all the sheets. The sheets and the items below
+/// reach, more than UNDER_SHEET under it; y grows downward) draw after all the sheets. The sheets and the items below
 /// them keep their order among themselves (retail draws some under the sea after it, as Norg's mirrored lamps), and
 /// are keyed past every other transparent thing (render/effects.rs break_before), which then draws after them. Linear
 /// in the items times the sheets (a few).
@@ -701,7 +705,7 @@ pub fn water_first(
         return items;
     }
     let under =
-        |p: Vec3| planes.iter().any(|(o, reach)| p.y > o.y + LEVEL_TOL && (p.x - o.x).hypot(p.z - o.z) <= *reach);
+        |p: Vec3| planes.iter().any(|(o, reach)| p.y > o.y + UNDER_SHEET && (p.x - o.x).hypot(p.z - o.z) <= *reach);
     let (mut first, rest): (Vec<_>, Vec<_>) =
         items.into_iter().zip(sheets).partition(|&((_, e), sheet)| sheet.is_some() || at(e).is_some_and(under));
     first.iter_mut().for_each(|f| f.0.0 = f32::INFINITY);
@@ -1380,6 +1384,23 @@ mod tests {
         assert_eq!(order[2..], [(9.0, 0), (3.0, 3), (2.0, 4)]);
         // No sheet (reflections off, or the eye under the water): retail's order.
         assert_eq!(water_first(items.clone(), |_| None, at), items);
+    }
+
+    /// Port Bastok's sea: the reflected 1sea (0) and col1 (1) over its black `down` (2), 0.06 under 1sea and off the
+    /// level, drawn first by retail. `down` keeps its place before the sheets: drawn after 1sea, it failed the depth
+    /// test against 1sea's and the harbour turned pale. A crystal (3) standing on the water still draws after them.
+    #[test]
+    fn water_first_keeps_a_sheet_just_under_the_sea_before_it() {
+        let items = vec![(9.0, 2), (8.0, 1), (7.0, 0), (6.0, 3)];
+        let at = |e: u32| match e {
+            0 => Some(Vec3::new(0.0, 9.8398, 0.0)),
+            1 => Some(Vec3::new(0.0, 9.8699, 0.0)),
+            2 => Some(Vec3::new(0.0, 9.8999, 0.0)),
+            _ => Some(Vec3::new(5.0, 9.83, 5.0)),
+        };
+        let surface = |e: u32| (e < 2).then(|| (at(e).unwrap(), 443.0));
+        let order = water_first(items, surface, at);
+        assert_eq!(order.iter().map(|o| o.1).collect::<Vec<_>>(), [2, 1, 0, 3]);
     }
 
     /// Water's High: the scenery mirrored in a level lands on the water where the reflected ray meets it, and only

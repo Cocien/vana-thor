@@ -382,6 +382,11 @@ const WASH_PERIOD: f32 = 7.0;
 const WASH_WIDTH: f32 = 0.6;
 // A depth under the surface less than this is the surface's own (a water face that writes depth on the same plane).
 const OWN_DEPTH: f32 = 0.01;
+// A blended sheet lying this little over a sheet an effect drew with its depth is stacked on it, fully up to x and not at
+// all past y (world units). A sea is often a few sheets a few hundredths apart (Port Bastok's 1sea, col1 and down within
+// 0.06), and the effects' depth bias, which grows with the distance, brings the lower sheet's depth up to the upper one:
+// a single cut there drew a hard line across the water at a fixed distance. Past y it is a bed under the water.
+const STACK_GAP: vec2<f32> = vec2<f32>(0.1, 0.25);
 // The sea out to the horizon: where the fog hides the far sea, it takes the sky at the horizon this strongly (so it
 // meets the sky instead of ending in a band of fog), tinted this much toward its own hue; the sky at most this far up.
 const HORIZON: f32 = 0.85;
@@ -509,8 +514,9 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         discard;
     }
     // A blended sheet on another that wrote its depth (East Sarutabaruta's umi2 over umi1): no bed under it, and as much
-    // of the look as it covers, so the lower sheet's shows through and the upper one's outline does not.
-    var stacked = false;
+    // of the look as it covers, so the lower sheet's shows through and the upper one's outline does not. How much it is
+    // one (0..1, `STACK_GAP`), so no cut draws a line.
+    var stacked = 0.0;
     let surface = u.water.x > 0.5;
     let sd = shore_at(i.world);
     // The zone's open sea, drawn as effect sheets (scenery water ends at REACH, where a horizon would show the edge).
@@ -529,10 +535,11 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         let under = u.eye.xyz + v * along;
         deep = under.y - i.world.y;
         through = max(along - dist, 0.0);
-        // What lies on the surface and was not there before the effects drew is that sheet (its biased depth lies in
-        // front).
-        stacked = i.on_level < 1.5 && deep < OWN_DEPTH && d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x;
-        shore = select(smoothstep(0.0, SHORE, deep), 1.0, stacked);
+        // What lies on or just under the surface and was not there before the effects drew is that sheet (its biased
+        // depth lies in front, or a little behind for a sheet drawn a few hundredths under this one).
+        let drawn = i.on_level < 1.5 && d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x;
+        stacked = select(0.0, 1.0 - smoothstep(STACK_GAP.x, STACK_GAP.y, deep), drawn);
+        shore = mix(smoothstep(0.0, SHORE, deep), 1.0, stacked);
         // The zone's sea with Water: the seabed's tiles end in a lip near the surface, whose fade drew a line across it.
         // Away from the collision's shore there is none (a sea drawn off its collision's height keeps the fade: the
         // shore it meets is elsewhere).
@@ -546,7 +553,7 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
             // The depth there is the surface's own (a water face on the same plane wrote it), not a bed: no bed or
             // shallows; the shore fade stays (but for a stacked sheet), as with Reflections alone.
             see_through = false;
-            twin = !stacked;
+            twin = stacked < 0.5;
             deep = -1.0;
             through = -1.0;
         }
@@ -582,10 +589,10 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
     var a = 0.0;
     // A stacked sheet's share: what most textured meshes are blended at (effects.wgsl fs; not 0x44 over 126, nor the
     // additive classes, which cover nothing).
-    let alpha = select(smoothstep(0.0, COVER, own.a), clamp(own.a * 4.0, 0.0, 1.0), stacked);
+    let alpha = mix(smoothstep(0.0, COVER, own.a), clamp(own.a * 4.0, 0.0, 1.0), stacked);
     // How strongly Water's own additions (foam, highlight, rings) show: on a stream's sheet, from its mean alpha (as
     // `alpha` is made: a stacked sheet's weaker, so it does not add them again over the sheet under it).
-    let added = select(alpha, select(smoothstep(0.0, COVER, mean_a), clamp(mean_a * 4.0, 0.0, 1.0), stacked), stream);
+    let added = select(alpha, mix(smoothstep(0.0, COVER, mean_a), clamp(mean_a * 4.0, 0.0, 1.0), stacked), stream);
     let fog = clamp((u.fog.y - dist) / max(u.fog.y - u.fog.x, 1e-3), 0.0, 1.0);
     // The bed and the depth's colour: scenery water only. The frame copy was taken with it drawn (an effect sheet draws
     // after it), and its bed is the ground under it; an open sea sheet's often ends short of the sheet, which
@@ -653,8 +660,8 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         // join swings 0.09..0.13) would make it pulse: it takes the cover from `still` instead.
         // A stream's sheet scrolls even that fast (Jugner's): it takes its mean alpha, stacked or not.
         let steady_a = select(still.a, mean_a, stream);
-        let steady = select(smoothstep(0.0, COVER, steady_a), clamp(mean_a * 4.0, 0.0, 1.0), stacked);
-        let cover = select(alpha, steady, whole && (!stacked || stream));
+        let steady = mix(smoothstep(0.0, COVER, steady_a), clamp(mean_a * 4.0, 0.0, 1.0), stacked);
+        let cover = select(alpha, select(mix(steady, alpha, stacked), steady, stream), whole);
         let w = min(fresnel, MAX_WEIGHT) * cover * fog * select(1.0, fade, u.water.y < 0.5);
         // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest; on
         // a sheet left out of it, the scene's layer is not a character's).
@@ -668,7 +675,7 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         // The sea out to the horizon: where the fog covers it, the sky just over the horizon mirrored in it.
         if (sea && fog < 1.0) {
             // From the sheet's still colour: far off its texture's detail is under a pixel, and would sparkle.
-            let still_a = select(smoothstep(0.0, COVER, still.a), clamp(still.a * 4.0, 0.0, 1.0), stacked);
+            let still_a = mix(smoothstep(0.0, COVER, still.a), clamp(still.a * 4.0, 0.0, 1.0), stacked);
             let hz = HORIZON * (1.0 - fog) * still_a * smoothstep(HORIZON_FOG.x, HORIZON_FOG.y, u.fog.y);
             let hue = to_target(still.rgb / max(max(still.r, still.g), max(still.b, 1e-3)));
             let far = to_target(sky(normalize(vec3<f32>(v.x, -min(abs(v.y), HORIZON_UP), v.z)))) * mix(vec3<f32>(1.0), hue, HORIZON_TINT);
