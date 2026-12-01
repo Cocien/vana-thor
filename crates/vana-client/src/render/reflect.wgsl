@@ -596,8 +596,9 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, d: f32, size: vec2<f32>, cle
         a = a + deep_w * (1.0 - a);
     }
 
-    // Water's High: the scene mirrored in this surface's plane, with or without Reflections.
-    let whole = scene_mirrored(i.world.y);
+    // Water's High: the scene mirrored in this surface's plane, with or without Reflections. Not on an effect sheet
+    // other than the sea's, whose alpha flickers frame to frame; the scenery water under it takes the mirror.
+    let whole = scene_mirrored(i.world.y) && (i.on_level > 1.5 || sea);
     if (u.water.y > 0.5 || whole) {
         var r = reflect(v, n);
         r.y = min(r.y, -0.02);
