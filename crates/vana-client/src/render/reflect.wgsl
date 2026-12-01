@@ -115,6 +115,8 @@ const MAX_WEIGHT: f32 = 0.7;
 const TINT: f32 = 0.6;
 // Water whose own alpha is at least this reflects fully (effect sheets are often drawn at TFACTOR alpha 0x80 or less).
 const COVER: f32 = 0.15;
+// Water's High: water whose own alpha is at least this takes the mirrored scene fully.
+const SCENE_COVER: f32 = 0.06;
 // A mirrored character shows at least this strongly over the water (times its alpha), so it reads from above too.
 const CHARACTER: f32 = 0.3;
 // See-through water: the reflection fades in over this much water depth under the surface (world units).
@@ -627,7 +629,11 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         let fresnel = F0 + (1.0 - F0) * pow(1.0 - cos_i, 5.0);
         // The water's alpha says how much of the bed shows through it, not how much it reflects: it only fades the
         // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
-        let w = min(fresnel, MAX_WEIGHT) * alpha * fog * select(1.0, fade, u.water.y < 0.5);
+        // The mirrored scene is brighter than the sky it replaces, so a sheet's scrolling texture alpha (Buburimu's
+        // join, 0.09..0.13) would make it pulse: it takes the water's cover at a low threshold instead, which only its
+        // edges and holes fall under.
+        let cover = select(alpha, smoothstep(0.0, SCENE_COVER, own.a), whole && !stacked);
+        let w = min(fresnel, MAX_WEIGHT) * cover * fog * select(1.0, fade, u.water.y < 0.5);
         // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest).
         let c_a = select(ch.a, 0.0, whole);
         let wc = mix(w, max(w, CHARACTER * alpha * fog), c_a) * shore;
