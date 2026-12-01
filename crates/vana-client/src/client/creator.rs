@@ -140,6 +140,8 @@ struct Posed {
 pub struct Creator {
     backdrop: Backdrop,
     zone: Option<ZoneRenderer>,
+    /// Config 0017 (bump mapping): set each frame; picks the lighting model as in the world (render::bump_lighting).
+    pub bump: u32,
     pub effects: Option<super::select::LobbyFx>,
     renderer: Option<DancerRenderer>,
     dancer: Option<Dancer>,
@@ -168,6 +170,7 @@ impl Creator {
             effects: backdrop.fx.take().map(|l| super::select::LobbyFx::new(l, MINUTE, super::select::CREATOR_VOICES)),
             backdrop,
             zone: None,
+            bump: 0,
             renderer: None,
             dancer: None,
             hair: 0,
@@ -252,6 +255,7 @@ impl Creator {
         let view = target.0;
         let zone = self.zone.get_or_insert_with(|| ZoneRenderer::new(gpu, &self.backdrop.scene, format));
         zone.lighting = self.backdrop.lighting;
+        zone.bump_mode = crate::render::bump_lighting(self.bump, super::select::ZONE);
         let r = self.renderer.get_or_insert_with(|| DancerRenderer::new(gpu, format));
         let Some(d) = &mut self.dancer else {
             // Before the first dancer loads: the opening camera of FUN_1022ef00, eye (0, -5, 40) on the origin.
@@ -719,6 +723,7 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
     let keys = Arc::new(zone::Keys::from_ffximain(&dll)?);
     let mut gu = GameUi::new(GameUiData::load(&index, &dll)?);
     let mut cr = Creator::new(Backdrop::load(&index, &keys)?);
+    cr.bump = cfg.tool("0017");
     cr.set_dancer(Dancer::load(&index, shot.race, shot.face)?);
     cr.hair = shot.hair;
     cr.view = shot.view;
@@ -780,6 +785,7 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
             super::select::NATION_VOICES,
         )
         .unfaded();
+        f.bump = cfg.tool("0017");
         for _ in 0..(shot.frame * 2.0) as u32 {
             f.advance(1.0 / 60.0);
         }

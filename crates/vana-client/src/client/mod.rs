@@ -12573,7 +12573,7 @@ impl App {
         }
         w.area.loading = true;
         // A background load like the select scene's: not through spawn, which marks the app busy.
-        let bump = self.cfg.tool("0017") != 0 && area != 182;
+        let bump = crate::render::bump_lighting(self.cfg.tool("0017"), area as u32);
         match self.game_data() {
             Ok((index, keys)) => {
                 let tx = self.tasks_tx.clone();
@@ -14091,7 +14091,7 @@ impl App {
         };
         if let Some((zone_id, map_no)) = want {
             let need_global = matches!(&self.phase, Phase::World(w) if !w.effects.has_global());
-            let bump = self.cfg.tool("0017") != 0 && map_no != 182;
+            let bump = crate::render::bump_lighting(self.cfg.tool("0017"), map_no as u32);
             if let Ok((index, keys)) = self.game_data() {
                 self.spawn(move || {
                     Task::ZonePreloaded(
@@ -14108,8 +14108,8 @@ impl App {
                 Phase::World(w) => !w.effects.has_global(),
                 _ => false,
             };
-            // Config 0017 (FUN_10171360 / FUN_101720a0): the zone's bump maps, never in zone 182 (Walk of Echoes).
-            let bump = self.cfg.tool("0017") != 0 && map_no != 182;
+            // Config 0017 (FUN_10171360 / FUN_101720a0): the zone's bump maps, never in zones 182, 723 and 742.
+            let bump = crate::render::bump_lighting(self.cfg.tool("0017"), map_no as u32);
             match self.game_data() {
                 Ok((index, keys)) => self.spawn(move || {
                     Task::ZoneLoaded(
@@ -20156,6 +20156,7 @@ impl App {
                     }
                     let alive = self.audio.as_ref().map(|a| a.alive());
                     fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
+                    fly.bump = self.cfg.tool("0017");
                     fly.render(
                         &gfx.gpu,
                         gfx.config.format,
@@ -20173,6 +20174,7 @@ impl App {
                 }
                 _ => {
                     let alive = self.audio.as_ref().map(|a| a.alive());
+                    cr.bump = self.cfg.tool("0017");
                     cr.render(
                         &gfx.gpu,
                         gfx.config.format,
@@ -20201,6 +20203,7 @@ impl App {
             }
             let alive = self.audio.as_ref().map(|a| a.alive());
             fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
+            fly.bump = self.cfg.tool("0017");
             fly.render(
                 &gfx.gpu,
                 gfx.config.format,
@@ -20221,6 +20224,7 @@ impl App {
             && let Some(sel) = &mut self.select
         {
             sel.advance(dt, self.select_ui.cursor);
+            sel.bump = self.cfg.tool("0017");
             let alive = self.audio.as_ref().map(|a| a.alive());
             sel.render(
                 &gfx.gpu,
@@ -20243,6 +20247,7 @@ impl App {
             fly.advance(dt);
             let alive = self.audio.as_ref().map(|a| a.alive());
             fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
+            fly.bump = self.cfg.tool("0017");
             g.drew_world = fly.render(
                 &gfx.gpu,
                 gfx.config.format,
@@ -22225,8 +22230,9 @@ fn draw_scene(
     let eg = crate::enhanced::Enhanced::of(cx.cfg);
     let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
     r.set_camera_list(&gfx.gpu, list, far);
-    // Config 0017: bump mapping's lighting (one eased light, vertex fog) or the two-light model; never in 182.
-    r.bump_mode = cx.cfg.tool("0017") != 0 && w.zone != Some(182);
+    // Config 0017: bump mapping's lighting (one eased light, vertex fog) or the two-light model; never in maps
+    // 0xb6, 0x2d3 and 0x2e6 (render::bump_lighting takes the shown map's number, as the loads do).
+    r.bump_mode = crate::render::bump_lighting(cx.cfg.tool("0017"), w.area.shown.or(w.scene).map_or(0, |m| m as u32));
     // Enhanced Graphics' Lighting: Enhanced lights the scenery's lamps per pixel, Retail per vertex.
     r.smooth_lights = eg.lighting != 0;
     // Model Detail (ours): how far the scenery keeps its detailed meshes.
@@ -22513,6 +22519,11 @@ fn draw_effects(
                 .as_ref()
                 .map(|l| (l.dir, crate::render::boosted(l.diffuse, b), crate::render::boosted(l.ambient, b))),
         );
+        // Bump mapping off: the sun and the moon as two lights, as the scenery (FUN_100467e0, zone +0x3949c == 0).
+        eg.light_two =
+            r.lighting.as_ref().filter(|_| !r.bump_mode).map(|l| {
+                [l.two[0], crate::render::boosted(l.two[1], b), l.two[2], crate::render::boosted(l.two[3], b)]
+            });
         eg.set_depth(Some((&scene_depth, camera.proj(aspect))));
         eg.bump_mode = r.bump_mode;
         perf::timed(|| "effects upload".into(), || eg.update(&gfx.gpu, &mut fg.encoder, &mut w.effects, &f));

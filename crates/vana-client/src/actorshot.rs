@@ -127,8 +127,8 @@ pub fn run(a: &Args) -> Result<()> {
     let zone = a.zone.unwrap_or(place.zone);
     let file = index.read(dat::zone::file_id(zone))?;
     let mut scene = dat::zone::load_scene(&keys, &file)?;
-    // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zone 182.
-    let bump = cfg.tool("0017") != 0 && zone != 182;
+    // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zones 182, 723 and 742.
+    let bump = crate::render::bump_lighting(cfg.tool("0017"), zone as u32);
     if bump {
         scene.bumps = dat::bump::parse(&index.read(dat::bump::file_id(zone)).unwrap_or_default());
     }

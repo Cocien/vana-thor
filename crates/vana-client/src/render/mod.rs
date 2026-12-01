@@ -469,6 +469,13 @@ pub fn light_boost(gamma: [f32; 3]) -> [f32; 4] {
     [f(120, gamma[0]), f(116, gamma[1]), f(128, gamma[2]), 1.0]
 }
 
+/// Bump mapping's light mode (zone +0x3949c): config 0017 (copied from +0x394a0 at each zone load, FUN_1017a560
+/// 0x1017a76e), forced off in zones 0xb6, 0x2d3 and 0x2e6 (env +0x1b4, 0x1017a784..0x1017a7a4). On: one eased light
+/// for the scenery and the lit effects (FUN_100467e0 0x10046c01); off: the sun and the moon as two lights.
+pub fn bump_lighting(tool_0017: u32, zone: u32) -> bool {
+    tool_0017 != 0 && !matches!(zone, 0xb6 | 0x2d3 | 0x2e6)
+}
+
 /// A colour through the windowed boost (zone.wgsl `boost`, FUN_1000be50 for lights, FUN_10188e00 for the ambient):
 /// with the boost on and every part below 0.8, each part times its factor, capped at 1.
 pub fn boosted(c: glam::Vec3, boost: [f32; 4]) -> glam::Vec3 {
@@ -4786,6 +4793,12 @@ impl ZoneRenderer {
         self.draws.len()
     }
 
+    /// Bump mapping off's two lights in environment `l`: as they are, or with Dynamic shadows on with the ground in the
+    /// way of the one under the horizon (worldshadow::grounded).
+    fn two_lights(&self, l: &crate::dat::weather::Lighting) -> [Vec3; 4] {
+        if self.world_shadow.is_some() { worldshadow::grounded(l.two, l.fixed) } else { l.two }
+    }
+
     /// The scene's uniforms seen from `camera` (this frame's lighting, fog and areas) and its clear colour.
     fn frame_uniforms(&self, camera: &Camera, aspect: f32) -> (Uniforms, [f32; 3]) {
         let vp = camera.view_proj(aspect);
@@ -4824,7 +4837,7 @@ impl ZoneRenderer {
         if let Some(l) = &self.lighting {
             u.sun = v4(l.dir, 1.0);
             u.sun_color = v4(l.diffuse, 1.0);
-            u.two = l.two.map(|v| v4(v, 1.0));
+            u.two = self.two_lights(l).map(|v| v4(v, 1.0));
             u.ambient = v4(l.ambient, 1.0);
             u.actor_sun = v4(l.actor_dir, 1.0);
             u.actor_color = v4(l.actor_diffuse, 1.0);
@@ -4894,7 +4907,7 @@ impl ZoneRenderer {
                     actor_sun: v4(l.actor_dir, 1.0),
                     actor_color: v4(l.actor_diffuse, 1.0),
                     actor_ambient: v4(l.actor_ambient, 1.0),
-                    two: l.two.map(|v| v4(v, 1.0)),
+                    two: self.two_lights(l).map(|v| v4(v, 1.0)),
                 };
                 if let Some(a) = self.mod_ambient {
                     (areas[slot + 1].ambient, areas[slot + 1].actor_ambient) =
