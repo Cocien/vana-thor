@@ -650,8 +650,10 @@ pub struct Reflections {
     /// The zone's water levels; with none, no effect mesh is water.
     pub levels: std::sync::Arc<Vec<Level>>,
     /// Where the water meets the land (render/shore.rs), and its texture (distance, bed depth).
-    shore: std::sync::Arc<super::shore::ShoreField>,
+    shore: std::sync::Arc<super::shore::Shore>,
+    /// Far and deep everywhere until the field is built.
     shore_view: wgpu::TextureView,
+    shore_ready: bool,
     /// Floors are drawn too (the option's "Water and Floors").
     pub floors: bool,
     /// The reflections are on (Settings' Reflections); without them only Water's surface draws.
@@ -714,6 +716,27 @@ fn target(format: wgpu::TextureFormat) -> wgpu::ColorTargetState {
     }
 }
 
+/// The shore field's texture (render/shore.rs ShoreField::texels).
+fn shore_texture(gpu: &Gpu, size: [u32; 2], texels: &[[u8; 2]]) -> wgpu::TextureView {
+    let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("reflections shore"),
+        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rg8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        t.as_image_copy(),
+        bytemuck::cast_slice(texels),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 2), rows_per_image: None },
+        t.size(),
+    );
+    t.create_view(&Default::default())
+}
+
 impl Reflections {
     /// `format`: the scene's colour format (as the zone pass writes it).
     pub fn new(
@@ -722,7 +745,7 @@ impl Reflections {
         water: std::sync::Arc<WaterSurface>,
         floors: std::sync::Arc<WaterSurface>,
         levels: std::sync::Arc<Vec<Level>>,
-        shore: std::sync::Arc<super::shore::ShoreField>,
+        shore: std::sync::Arc<super::shore::Shore>,
     ) -> Self {
         let device = &gpu.device;
         let tex = |binding, sample_type| wgpu::BindGroupLayoutEntry {
@@ -864,26 +887,7 @@ impl Reflections {
             floors.tiles.len()
         );
         let planes = PlaneGrid::build(&water, &floors, &levels);
-        // The shore field (1 x 1, far and deep, without one).
-        let (size, texels) =
-            if shore.is_empty() { ([1, 1], vec![[255u8, 255]]) } else { (shore.size, shore.texels.clone()) };
-        let shore_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("reflections shore"),
-            size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rg8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        gpu.queue.write_texture(
-            shore_tex.as_image_copy(),
-            bytemuck::cast_slice(&texels),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 2), rows_per_image: None },
-            shore_tex.size(),
-        );
-        let shore_view = shore_tex.create_view(&Default::default());
+        let shore_view = shore_texture(gpu, [1, 1], &[[255; 2]]);
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("reflections layer"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -902,6 +906,7 @@ impl Reflections {
             levels,
             shore,
             shore_view,
+            shore_ready: false,
             floors: false,
             reflect: true,
             surface: false,
@@ -918,10 +923,24 @@ impl Reflections {
         }
     }
 
-    /// The zone's open sea, for the horizon (Water): the height of the water lying farthest from any shore, when that
-    /// is at least OPEN_SEA out (a river or a pond is never that far from its banks).
+    /// Starts the zone's shore field when Water is first drawn, and uploads it once built.
+    fn load_shore(&mut self, gpu: &Gpu) {
+        if !self.surface || self.shore_ready {
+            return;
+        }
+        self.shore.start();
+        let Some(f) = self.shore.field() else { return };
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        if !f.is_empty() && f.size[0].max(f.size[1]) <= limit {
+            self.shore_view = shore_texture(gpu, f.size, &f.texels);
+            self.shore_ready = true;
+        }
+    }
+
+    /// The zone's open sea, for the horizon (Water): the height of the water that ends with no shore, when that
+    /// is at least OPEN_SEA out (a river's or a lake's edges are its banks).
     pub fn sea(&self) -> Option<f32> {
-        self.shore.open.filter(|o| o.1 >= OPEN_SEA).map(|o| o.0)
+        self.shore.field()?.open.filter(|o| o.1 >= OPEN_SEA).map(|o| o.0)
     }
 
     /// The mirrored characters' layers for a scene of `size` (half its size, in the pipelines' `format`): each
@@ -1067,7 +1086,11 @@ impl Reflections {
             self.last_view = Some((eye, forward, clock));
         }
         params.motion = [self.motion[0], self.motion[1], 0.0, 0.0];
-        params.shore = self.shore.transform();
+        self.load_shore(gpu);
+        params.shore = match self.shore.field() {
+            Some(f) if self.shore_ready => f.transform(),
+            _ => [0.0; 4],
+        };
         params.horizon = match self.sea() {
             Some(y) => [y, 1.0, 0.0, 0.0],
             None => [0.0; 4],
@@ -1584,12 +1607,18 @@ mod tests {
             texels: vec![[0, 40]],
             open: None,
         };
-        let mut r2 =
-            Reflections::new(&gpu, format, water, Default::default(), Default::default(), std::sync::Arc::new(field));
+        let mut r2 = Reflections::new(
+            &gpu,
+            format,
+            water,
+            Default::default(),
+            Default::default(),
+            std::sync::Arc::new(field.into()),
+        );
+        r2.surface = true;
         r2.reflect = false;
         let mut foam = night;
         foam.info[2] = 0.0;
-        foam.shore = r2.shore.transform();
         let shore = pond_frame(&gpu, &mut r2, foam, shallow, n);
         let mut none = foam;
         none.water = [0.0; 4];

@@ -719,7 +719,7 @@ pub struct ZoneRenderer {
     water: std::sync::Arc<reflect::WaterSurface>,
     floors: std::sync::Arc<reflect::WaterSurface>,
     levels: std::sync::Arc<Vec<reflect::Level>>,
-    shore: std::sync::Arc<shore::ShoreField>,
+    shore: std::sync::Arc<shore::Shore>,
     reflections: Option<reflect::Reflections>,
     /// The rain on the water this frame for Water's rain rings (render/rain.rs Wetness `fall`, `clock`).
     pub water_rain: [f32; 2],
@@ -2645,7 +2645,7 @@ pub struct ZoneGeometry {
     /// The collision's water levels (render/reflect.rs); empty for a sub-area.
     levels: std::sync::Arc<Vec<reflect::Level>>,
     /// Where the collision's water meets the land (render/shore.rs); empty for a sub-area.
-    shore: std::sync::Arc<shore::ShoreField>,
+    shore: std::sync::Arc<shore::Shore>,
 }
 
 impl Uniforms {
@@ -2827,7 +2827,7 @@ impl ZoneGeometry {
         let mut floor_faces: Vec<reflect::Face> = Vec::new();
         // The collision's water levels and the scenery water on them (render/reflect.rs); none for a sub-area.
         let (levels, wet, shore) = match (&scene.collision, animate) {
-            (Some(c), true) => (reflect::water_levels(c), reflect::WetGrid::build(c), shore::ShoreField::build(c)),
+            (Some(c), true) => (reflect::water_levels(c), reflect::WetGrid::build(c), shore::Shore::of(c)),
             _ => (Vec::new(), Default::default(), Default::default()),
         };
         let mut water_faces: Vec<reflect::Face> = Vec::new();
@@ -5863,6 +5863,11 @@ impl ZoneRenderer {
         r.floors = floors;
         r.reflect = on;
         r.surface = surface;
+    }
+
+    /// Builds the shore field before the next frame (render/shore.rs; the shot tools draw a single one).
+    pub fn build_shore(&self) {
+        self.shore.build_now();
     }
 
     /// Water reflections over `color` (the scene, after the actors; `color_tex` its texture when it can be copied).

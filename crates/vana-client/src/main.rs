@@ -2288,6 +2288,9 @@ fn main() -> Result<()> {
                                 zr.water_rain = [1.0, 1.3];
                             }
                             zr.prepare_reflections(gpu, k > 0, k > 1, water);
+                            if water > 0 {
+                                zr.build_shore();
+                            }
                             zr.render_reflections(gpu, enc, color, Some(color_tex), depth, cam, 1600.0 / 900.0, &[]);
                             eg.water = zr.fx_water(gpu, eg, depth);
                         }

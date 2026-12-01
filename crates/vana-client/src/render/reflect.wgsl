@@ -346,9 +346,10 @@ const WASH_WIDTH: f32 = 0.6;
 // A depth under the surface less than this is the surface's own (a water face that writes depth on the same plane).
 const OWN_DEPTH: f32 = 0.01;
 // The sea out to the horizon: where the fog hides the far sea, it takes the sky at the horizon this strongly (so it
-// meets the sky instead of ending in a band of fog), tinted this much toward its own hue.
+// meets the sky instead of ending in a band of fog), tinted this much toward its own hue; the sky at most this far up.
 const HORIZON: f32 = 0.85;
 const HORIZON_TINT: f32 = 0.2;
+const HORIZON_UP: f32 = 0.05;
 // Rain rings show within this distance (they would only shimmer farther out), this strongly.
 const RAIN_NEAR: f32 = 30.0;
 const RAIN_TILT: f32 = 0.004;
@@ -578,7 +579,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
         if (sea && fog < 1.0) {
             let hz = HORIZON * (1.0 - fog) * alpha;
             let hue = to_target(own.rgb / max(max(own.r, own.g), max(own.b, 1e-3)));
-            let far = to_target(sky(vec3<f32>(v.x, -abs(v.y), v.z))) * mix(vec3<f32>(1.0), hue, HORIZON_TINT);
+            let far = to_target(sky(normalize(vec3<f32>(v.x, -min(abs(v.y), HORIZON_UP), v.z)))) * mix(vec3<f32>(1.0), hue, HORIZON_TINT);
             rgb = rgb * (1.0 - hz) + far * hz;
             a = a + hz * (1.0 - a);
         }
