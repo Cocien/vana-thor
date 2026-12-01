@@ -10,9 +10,14 @@
   copy's colour there. The copy is from before the effects drew, so it holds the seabed (dark) or, past the tiles, the
   clear colour (bright). Valkurm's and Buburimu's dark bands on the sea and Selbina's second, upright chain in the water
   were the same.
-- Now `Reflections::draw` copies the depth with the frame copy while Reflections is on and the zone has water levels, and
+- Now `Reflections::draw` copies the depth with the frame copy while the zone has water levels, and
   the march of the effect water reads that copy (reflect.wgsl `before`). The surface's own depth test still reads the
   live depth. Jugner, La Theine, Windurst Waters and Whitegate are pixel-identical.
+- A second, softer outline: `umi2` (blended, over `umi1`) covered the lower sheet's reflection by its alpha and drew none
+  of its own there (umi1's biased depth lies in front of it, so the shore fade hid it). A blended sheet where the depth
+  is nearer than before the effects drew now takes the look in the share it covers (reflect.wgsl `stacked`), so stacked
+  sheets add up to one. Port San d'Oria's stacked sheets reflected twice and now once: a little weaker (31% of the view's
+  pixels, at most 42 levels, most at the horizon's dark strip).
 - The sheet is 94 to 100% opaque as retail's maths gives it (umna's alpha 119 or 136 of 255, TFACTOR 0x80, vertex alpha
   128: sat(sat(2 Ta Fa) Da 4) of FUN_1017c840), so about one level of the tiles' outline stays. Retail shows it
   too: a screenshot of this spot with 0017 on, contrast raised, has the same outline.
@@ -36,6 +41,6 @@
   lights stay. The effects' two lights (the sea's) are untouched.
 - Just after 6:00 the sun is whole again while the shadows are still fading in (worldshadow::twilight, 45 minutes), in
   both modes.
-- GPU cost of the depth copy, zone 116 with Reflections on, 1600x900 on an RTX 3060: +0.06 ms. None with it off.
+- GPU cost of the depth copy, zone 116 with Reflections on, 1600x900 on an RTX 3060: +0.06 ms. The same with Water alone; none with both off.
 - Tests: fx::elem::lit_tests::two_light_cases and ground_proj_lit (the cap), worldshadow::the_light_under_the_horizon_fades, reflect::gpu_fx_water_marches_the_depth_before_the_effects,
   gpu_fx_water_pipelines (the copy).
