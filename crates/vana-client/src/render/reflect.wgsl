@@ -203,14 +203,22 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
     return c;
 }
 
-// How much of a ripple (wavenumber `k`, angular speed `om`) may show at a pixel `foot` wide on the water, `dist` away.
+// How much of a ripple (wavenumber `k`, angular speed `om`) may show at a pixel `foot` wide on the water, where the
+// camera's motion slides the water past the pixel at `sweep` units a second (`sweep_at`).
 // Photosensitivity: nothing on the water may flash. A ripple fades out before its wavelength shrinks to a few pixels
 // (it would alias into sparkle) and before its crests would sweep past the pixel more than about once a second, counting
 // its own speed, the camera moving over the water and the camera turning (render/reflect.rs `glint_is_slow_and_soft`).
-fn calm(k: f32, om: f32, foot: f32, dist: f32) -> f32 {
+fn calm(k: f32, om: f32, foot: f32, sweep: f32) -> f32 {
     let fine = 1.0 - smoothstep(RIPPLE_FINE.x, RIPPLE_FINE.y, foot * k / 6.2831853);
-    let hz = (om + k * (u.motion.x + u.motion.y * dist)) / 6.2831853;
+    let hz = (om + k * sweep) / 6.2831853;
     return fine * (1.0 - smoothstep(RIPPLE_HZ.x, RIPPLE_HZ.y, hz));
+}
+
+// How fast the water slides past a pixel `dist` away seen at `v_y` (the view's downward part): the camera's speed and its
+// turning, both stretched along the view as it grazes the water (a pitch or a rise slides the point under a pixel by
+// 1 / v_y as much).
+fn sweep_at(dist: f32, v_y: f32) -> f32 {
+    return (u.motion.x + u.motion.y * dist) / max(v_y, 0.05);
 }
 
 // A ripple fades out as its wavelength shrinks from 1 / RIPPLE_FINE.x to 1 / RIPPLE_FINE.y pixels, and as its crests
@@ -219,7 +227,7 @@ const RIPPLE_FINE: vec2<f32> = vec2<f32>(0.03, 0.08);
 const RIPPLE_HZ: vec2<f32> = vec2<f32>(0.7, 1.4);
 
 // Ripples: a few slow travelling waves' slopes, their sum tilting the normal (each `calm`), faded out with distance.
-fn ripple_normal(p: vec3<f32>, dist: f32, foot: f32) -> vec3<f32> {
+fn ripple_normal(p: vec3<f32>, dist: f32, foot: f32, sweep: f32) -> vec3<f32> {
     let t = u.info.z;
     var g = vec2<f32>(0.0);
     // RIPPLE_WAVES (render/reflect.rs tests read this table): direction x / z, wavenumber, angular speed (radians a
@@ -234,7 +242,7 @@ fn ripple_normal(p: vec3<f32>, dist: f32, foot: f32) -> vec3<f32> {
     for (var i = 0; i < 4; i = i + 1) {
         let w = waves[i];
         let ph = dot(w.xy, p.xz) * w.z + t * w.w;
-        g = g + w.xy * (cos(ph) * 0.012 * calm(w.z, w.w, foot, dist));
+        g = g + w.xy * (cos(ph) * 0.012 * calm(w.z, w.w, foot, sweep));
     }
     let k = clamp(1.0 - dist / 60.0, 0.0, 1.0);
     return normalize(vec3<f32>(g.x * k, -1.0, g.y * k));
@@ -316,6 +324,7 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
 // highlight is a soft sheen that drifts, not sparkle. Its ripples move slowly (at most 0.3 crests past a point a
 // second), its peak is broad and capped, and each ripple fades out before it would alias or sweep past a pixel more than
 // about once a second as the camera moves or turns (`calm`); moving, the sun path is a still, smooth sheen.
+// The cap alone still swings a bright pixel's light past a flash's 10%: the rate is what keeps it safe, and
 // render/reflect.rs `glint_is_slow_and_soft` measures it.
 const HIGHLIGHT: f32 = 0.6;
 const GLINT_MAX: f32 = 0.2;
@@ -396,7 +405,7 @@ fn rings(g: vec2<f32>, t: f32) -> f32 {
 // The glints' surface: a few slow ripples (direction x / z, wavenumber, angular speed in radians a second; the speed
 // over 2 pi is how many crests pass a point a second, at most 0.3 here). `foot`: a pixel's size on the water (world
 // units across it along the view), each ripple fading out before it would alias.
-fn glint_normal(p: vec3<f32>, dist: f32, foot: f32) -> vec3<f32> {
+fn glint_normal(p: vec3<f32>, foot: f32, sweep: f32) -> vec3<f32> {
     let t = u.info.z;
     var g = vec2<f32>(0.0);
     // GLINT_WAVES (render/reflect.rs tests read this table)
@@ -410,7 +419,7 @@ fn glint_normal(p: vec3<f32>, dist: f32, foot: f32) -> vec3<f32> {
     for (var i = 0; i < 4; i = i + 1) {
         let w = waves[i];
         let ph = dot(w.xy, p.xz) * w.z + t * w.w;
-        g = g + w.xy * (cos(ph) * GLINT_SLOPE * calm(w.z, w.w, foot, dist));
+        g = g + w.xy * (cos(ph) * GLINT_SLOPE * calm(w.z, w.w, foot, sweep));
     }
     return normalize(vec3<f32>(g.x, -1.0, g.y));
 }
@@ -475,7 +484,8 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     }
     // A pixel's width on the water, stretched along the view as it grazes the surface.
     let foot = dist * 2.0 / (u.proj[1][1] * size.y) / max(v.y, 0.05);
-    var n = ripple_normal(i.world, dist, foot);
+    let sweep = sweep_at(dist, v.y);
+    var n = ripple_normal(i.world, dist, foot, sweep);
     // Water's surface: the glints' ripples (`gn`), and the rain's rings tilting the reflection a little and brightening
     // it (`ring`; not the highlight, whose narrow peak a ring would switch on and off). The rings fade out before they
     // shrink under a few pixels (they would sparkle).
@@ -484,7 +494,7 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, clear: bool, tol: f32
     let rain = u.water.z * clamp(1.0 - dist / RAIN_NEAR, 0.0, 1.0) * (1.0 - smoothstep(RING_FOOT.x, RING_FOOT.y, foot));
     if (surface) {
         if (u.sun.w > 0.0 || (see_through && i.on_level > 1.5)) {
-            gn = glint_normal(i.world, dist, foot);
+            gn = glint_normal(i.world, foot, sweep);
         }
         if (rain > 0.0) {
             let g = i.world.xz;

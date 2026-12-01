@@ -673,11 +673,15 @@ pub struct Reflections {
 /// once, and it settles back over about this long (seconds), so ripples return gradually once the camera stops.
 const MOTION_SETTLE: f32 = 0.4;
 
+/// A frame's motion is taken as at most this (units and radians a second): faster is a cut or a teleport, and every
+/// ripple has calmed well before it (reflect.wgsl calm), so they return within a second after one.
+const MOTION_MAX: [f32; 2] = [30.0, 6.0];
+
 /// The camera's motion after a frame `dt` seconds on (`prev` lately, `speed` and `turn` this frame's): the larger of
-/// this frame's and the last decayed.
+/// this frame's (capped) and the last decayed.
 pub fn motion_after(prev: [f32; 2], speed: f32, turn: f32, dt: f32) -> [f32; 2] {
     let k = (-dt / MOTION_SETTLE).exp();
-    [speed.max(prev[0] * k), turn.max(prev[1] * k)]
+    [speed.min(MOTION_MAX[0]).max(prev[0] * k), turn.min(MOTION_MAX[1]).max(prev[1] * k)]
 }
 
 /// The colour target: the shader's colour, premultiplied by its weight in alpha, over the frame (a highlight adds
@@ -1577,7 +1581,8 @@ mod tests {
             let mut g = glam::Vec2::ZERO;
             for w in &glints {
                 let calm = (1.0 - smooth(fine[0], fine[1], foot * w[2] / TAU))
-                    * (1.0 - smooth(hz[0], hz[1], (w[3] + w[2] * (motion[0] + motion[1] * dist)) / TAU));
+                    * (1.0
+                        - smooth(hz[0], hz[1], (w[3] + w[2] * (motion[0] + motion[1] * dist) / v.y.max(0.05)) / TAU));
                 let ph = (w[0] * p.x + w[1] * p.z) * w[2] + t * w[3];
                 g += glam::Vec2::new(w[0], w[1]) * (ph.cos() * slope * calm);
             }
@@ -1586,20 +1591,21 @@ mod tests {
             let shine = 220.0 + (60.0 - 220.0) * (dist / 150.0).clamp(0.0, 1.0);
             (highlight * n.dot(h).max(0.0).powf(shine)).min(cap)
         };
-        // (speed, direction x / z, height, turn).
+        // (speed, direction x / z, height, turn, pitch: radians a second, the camera nodding as a sine).
         let cases = [
-            (0.0, [1.0, 0.0], 3.0, 0.0),
-            (5.0, [1.0, 0.0], 3.0, 0.0),
-            (5.0, [0.0, 1.0], 1.5, 0.0),
-            (10.0, [1.0, 0.0], 6.0, 0.0),
-            (10.0, [0.0, 1.0], 3.0, 0.0),
-            (0.0, [1.0, 0.0], 3.0, 1.6),
-            (0.0, [1.0, 0.0], 3.0, 3.0),
+            (0.0, [1.0, 0.0], 3.0, 0.0, 0.0),
+            (5.0, [1.0, 0.0], 3.0, 0.0, 0.0),
+            (5.0, [0.0, 1.0], 1.5, 0.0, 0.0),
+            (10.0, [1.0, 0.0], 6.0, 0.0, 0.0),
+            (10.0, [0.0, 1.0], 3.0, 0.0, 0.0),
+            (0.0, [1.0, 0.0], 3.0, 1.6, 0.0),
+            (0.0, [1.0, 0.0], 3.0, 3.0, 0.0),
+            (0.0, [1.0, 0.0], 3.0, 0.0, 0.4),
         ];
         let (fps, secs) = (75.0f32, 6.0f32);
         let frames = (fps * secs) as usize;
         let mut brightest = 0.0f32;
-        for (speed, dir, height, turn) in cases {
+        for (speed, dir, height, turn, pitch) in cases {
             let mut worst = (0.0f32, 0.0f32, false, Vec3::ZERO);
             for zi in 0..60 {
                 for xi in 0..12 {
@@ -1608,13 +1614,19 @@ mod tests {
                     let mut light = Vec::with_capacity(frames);
                     for k in 0..frames {
                         let t = k as f32 / fps;
-                        let rot = glam::Quat::from_rotation_y(-turn * t);
+                        // Nodding 0.2 radians each way at `pitch` radians a second at most.
+                        let nod = if pitch > 0.0 { 0.2 * (pitch / 0.2 * t).sin() } else { 0.0 };
+                        let rot = glam::Quat::from_rotation_y(-turn * t) * glam::Quat::from_rotation_x(nod);
                         let eye = Vec3::new(dir[0], 0.0, dir[1]) * speed * t + Vec3::new(0.0, -height, 0.0);
                         let sun_ray = Vec3::new(0.0, height, 20.0).normalize();
                         let sun = rot * Vec3::new(sun_ray.x, -sun_ray.y, sun_ray.z);
                         let ray = rot * local.normalize();
+                        if ray.y <= 0.02 {
+                            light.push(0.0);
+                            continue;
+                        }
                         let p = eye + ray * (height / ray.y);
-                        let s = glint(eye, sun, p, t, [speed, turn]);
+                        let s = glint(eye, sun, p, t, [speed, turn.max(pitch)]);
                         brightest = brightest.max(s);
                         light.push(s);
                     }
@@ -1649,7 +1661,7 @@ mod tests {
             assert!(
                 worst.0 <= 1.0,
                 "{} flashes a second (water {}, linear {}, pixel {:?}) moving {speed} along {dir:?}, {height} up, \
-                 turning {turn}",
+                 turning {turn}, nodding {pitch}",
                 worst.0,
                 worst.1,
                 worst.2,
@@ -1665,6 +1677,8 @@ mod tests {
     fn motion_jumps_and_settles() {
         let m = motion_after([0.0; 2], 8.0, 2.0, 1.0 / 60.0);
         assert_eq!(m, [8.0, 2.0]);
+        // A cut counts as fast, not as a teleport's speed.
+        assert_eq!(motion_after([0.0; 2], 40_000.0, 300.0, 1.0 / 60.0), MOTION_MAX);
         let mut m = m;
         for _ in 0..60 {
             m = motion_after(m, 0.0, 0.0, 1.0 / 60.0);
