@@ -20,7 +20,8 @@
   the horizon saturates it). Retail screenshots at 22:51 (0017 on) and 0:13 (off), suny: our sky is within a level, so
   the same weather and time; darkest sea 7 8 18 on and 9 10 28 off; ours 7 8 16 and 18 24 44. The two D3D layers that
   could have drawn them clamp N.L to 0..1 in the fixed function (DXVK 2.6 d3d9_fixed_function.cpp `hitDot` opFClamp;
-  wined3d glsl_shader.c `clamp(dot(dir, normal), 0.0, 1.0)`), which max(N.L, 0) lacked. With it ours is 7 9 21 off.
+  wined3d glsl_shader.c `clamp(dot(dir, normal), 0.0, 1.0)`), which max(N.L, 0) lacked. With it ours is 7 9 21 off; the blue is
+  still 7 short (2 short with 0017 on), not explained (the windowed light boost is not in an offscreen shot).
   lit_by (both modes, and the lit projection's 4 times longer normal, which had saturated too).
   The shot at 0:13 cannot tell the clamp from a normalised normal (the light is straight below); DXVK and wined3d
   normalise only with NORMALIZENORMALS, which stays 0 here. Scaled scenery placements under 0017 off (zone.wgsl) are

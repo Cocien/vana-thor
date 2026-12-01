@@ -1193,9 +1193,9 @@ fn fx_lit(e: u32, mv: mat4x4<f32>, n: vec3<f32>, cv: vec4<f32>) -> vec4<f32> {
 
 // The lit vertex colour under the 3x3 `m` (WORLD x VIEW) and the light's travel direction `l` in the same space;
 // `o` the element's out words, for the second light's direction (44..46) in the two-light mode. The normal is not
-// normalised, but each N.L is capped at 1 (wined3d's and DXVK's fixed function clamp it to 0..1; a retail capture of
-// East Sarutabaruta's sea, y scale -2^-26, agrees): such a sheet takes a light on one side whole and none of one on the
-// other.
+// normalised, but each N.L is capped at 1, as wined3d's and DXVK's fixed function clamp it to 0..1 (retail screenshots
+// of East Sarutabaruta's sea, y scale -2^-26, are nearer to that than to no cap): such a sheet takes a light on one
+// side whole and none of one on the other.
 fn lit_by(m: mat3x3<f32>, n: vec3<f32>, cv: vec4<f32>, l: vec3<f32>, o: u32) -> vec4<f32> {
     let cof = mat3x3<f32>(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
     let det = dot(m[0], cof[0]);
