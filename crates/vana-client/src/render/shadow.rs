@@ -227,10 +227,12 @@ fn sun_kept(i: VOut, n: vec3<f32>, dark: vec3<f32>) -> vec3<f32> {
     return dark * (1.0 - part * world_cover(i.wp, n));
 }
 
-// ZBIAS 15: as the effects' (MODLOG "D3DRS_ZBIAS 15").
+// The shadow passes' projection bias (render/effects.rs PROJ_BIAS): FUN_10184c90, FUN_10184fe0 and FUN_10185ca0 set
+// ZBIAS 0 and the projection with near and far + 0.0003 (FUN_10177420). In clip space that takes
+// PROJ_BIAS * (near + far + PROJ_BIAS - w) / (far - near) off z.
 fn to_clip(p: vec3<f32>) -> vec4<f32> {
     var c = u.view_proj * vec4<f32>(p, 1.0);
-    c.z = c.z - 15.0 * 5e-6 * c.w;
+    c.z = c.z - PROJ_BIAS * (NEAR + FAR + PROJ_BIAS - c.w) / (FAR - NEAR);
     return c;
 }
 
@@ -306,7 +308,14 @@ fn fs_ground(i: VOut) -> @location(0) vec4<f32> {
 
 /// The shader: WGSL with the world shadows' cover test.
 fn source() -> String {
-    format!("{WGSL}{}\nconst WS_STRENGTH: f32 = {:?};\n", super::worldshadow::COVER_WGSL, super::worldshadow::STRENGTH)
+    format!(
+        "{WGSL}{}\nconst WS_STRENGTH: f32 = {:?};\nconst PROJ_BIAS: f32 = {:?};\nconst NEAR: f32 = {:?};\nconst FAR: f32 = {:?};\n",
+        super::worldshadow::COVER_WGSL,
+        super::worldshadow::STRENGTH,
+        super::effects::PROJ_BIAS,
+        super::NEAR,
+        super::FAR
+    )
 }
 
 pub struct Shadows {
@@ -868,6 +877,24 @@ impl ZoneRenderer {
 
 #[cfg(test)]
 mod tests {
+    /// `to_clip`'s clip-space form is the projection with near and far + PROJ_BIAS (FUN_10177420), and the surface
+    /// comes PROJ_BIAS / near of its distance nearer (0.3 %), without a slope term.
+    #[test]
+    fn the_bias_is_the_projection_with_near_and_far_moved() {
+        let (n, f, b) =
+            (crate::render::NEAR as f64, crate::render::FAR as f64, crate::render::effects::PROJ_BIAS as f64);
+        // Right-handed, depth 0..1: clip z of a point w in front of the eye.
+        let z = |n: f64, f: f64, w: f64| f / (n - f) * -w + n * f / (n - f);
+        for w in [0.5, 3.0, 40.0, 700.0, 20_000.0] {
+            let moved = z(n + b, f + b, w);
+            let ours = z(n, f, w) - b * (n + f + b - w) / (f - n);
+            assert!((moved - ours).abs() < 1e-9, "{w}: {moved} {ours}");
+            // The depth it lands on is the plain projection's at about w (1 - b / n).
+            let nearer = w * (1.0 - b / n * (1.0 - w / f));
+            assert!((moved / w - z(n, f, nearer) / nearer).abs() < 2e-5 * n / w, "{w}");
+        }
+    }
+
     /// The shadow shader (the mannequin's straight-down light included) parses and validates.
     #[test]
     fn shadow_shader_is_valid() {

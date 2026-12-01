@@ -67,8 +67,17 @@ struct DrawU {
 /// The ground projections' images: 256x256 (FUN_10044270's DAT_1047bb88).
 const GP_SIZE: u32 = 256;
 
-/// D3DRS_ZBIAS 15 for the effect draw (FUN_10045950), as Wine's d3d8 maps it: glPolygonOffset(-15, -15).
-const ZBIAS: wgpu::DepthBiasState = wgpu::DepthBiasState { constant: -15, slope_scale: -15.0, clamp: 0.0 };
+/// The depth bias of the effect and shadow draws: retail moves the projection's near and far planes by this much
+/// (world units) for them and leaves D3DRS_ZBIAS at 0. The scene object's constructor (FUN_10177d00) sets the
+/// projection-bias flag at +0x39598 to 1 and +0x39590 / +0x39594 to 0.0003 (0x399d4952), and nothing clears the flag.
+/// With it set, the element draw's state setup (FUN_100467e0) skips ZBIAS 15, keeps the projection at +0x39550 and
+/// sets D3DXMatrixPerspectiveFovLH(fovy, aspect, near + 0.0003, far + 0.0003); its end (FUN_100472f0) puts the kept
+/// one back. Every element draws inside that pair (the draw wrapper 0x10046070 calls the class's vtable +0x48
+/// between them): the CMoDist / VuDist fan (FUN_100426f0) and the MMB meshes (FUN_10040ba0 -> FUN_10183760, which
+/// sets no bias of its own) included. The shadow passes (FUN_10184c90, FUN_10184fe0, FUN_10185ca0) take the same
+/// projection through FUN_10177420 (+0x39590). The surface comes about 0.3 % of its distance nearer, with no slope
+/// term: a sea meets a quay where its plane does. effects.wgsl `to_clip`, shadow.rs `to_clip`, reflect.wgsl `own`.
+pub(crate) const PROJ_BIAS: f32 = 0.0003;
 
 /// FUN_10120730 for sprites 0..10 of "menu    dmgnum": the cell's UV rect over its texture and its size,
 /// (corner x1 - x0 - 1, corner y2 - y0 - 1) (FUN_1011fa80).
@@ -918,8 +927,8 @@ impl EffectsGpu {
                     depth_write_enabled: Some(zwrite),
                     depth_compare: Some(compare),
                     stencil: Default::default(),
-                    // The CMoDist / VuDist fan draws after pass 1 set ZBIAS 0 (RS 0x103530d0), which pass 2 keeps.
-                    bias: if vs_entry == "vs_dist" { Default::default() } else { ZBIAS },
+                    // No D3DRS_ZBIAS: the bias is the projection's (PROJ_BIAS, effects.wgsl to_clip).
+                    bias: Default::default(),
                 }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
@@ -1166,7 +1175,7 @@ impl EffectsGpu {
                     depth_write_enabled: Some(zwrite),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
-                    bias: ZBIAS,
+                    bias: Default::default(),
                 }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
@@ -1206,7 +1215,7 @@ impl EffectsGpu {
                     depth_write_enabled: Some(zwrite),
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
-                    bias: ZBIAS,
+                    bias: Default::default(),
                 }),
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {

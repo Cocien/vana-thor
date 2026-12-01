@@ -1148,15 +1148,17 @@ fn out_mat(o: u32) -> mat4x4<f32> {
         vec4<f32>(douts[o + 12u], douts[o + 13u], douts[o + 14u], douts[o + 15u]));
 }
 
-// View position to clip space with the projection depth bias (near and far pulled by f) and sky meshes past the
-// far plane kept at it. ZBIAS 15 is the pipelines' depth bias (render/effects.rs ZBIAS).
+// The effects' projection bias (render/effects.rs PROJ_BIAS): near and far + 0.0003 for every element draw.
+const PROJ_BIAS: f32 = 0.0003;
+
+// View position to clip space as retail's element draw projects it, and sky meshes past the far plane kept at it.
+// Near and far are the camera's + PROJ_BIAS (FUN_100467e0); an element with a depth offset (f, the draw wrapper
+// 0x10046070) takes near - f and far - f first and then adds PROJ_BIAS, in that order. D3DRS_ZBIAS stays 0.
 fn to_clip(vp: vec3<f32>, f: f32) -> vec4<f32> {
     var c = d.proj * vec4<f32>(vp, 1.0);
-    if (f != 0.0) {
-        let n = d.clip.x - f;
-        let fr = d.clip.y - f;
-        c.z = vp.z * fr / (n - fr) + n * fr / (n - fr);
-    }
+    let n = d.clip.x - f + PROJ_BIAS;
+    let fr = d.clip.y - f + PROJ_BIAS;
+    c.z = vp.z * fr / (n - fr) + n * fr / (n - fr);
     c.z = min(c.z, c.w * 0.999999);
     return c;
 }

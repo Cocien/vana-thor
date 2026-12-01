@@ -62,8 +62,11 @@ struct Params {
 @group(1) @binding(1) var fx_samp: sampler;
 
 const OUT_WORDS: u32 = 48u;
-// The effects' depth bias (render/effects.rs ZBIAS).
-const ZBIAS: f32 = 15.0;
+// The effects' projection bias (render/effects.rs PROJ_BIAS): near and far + 0.0003.
+const PROJ_BIAS: f32 = 0.0003;
+// Rounding between a sheet's depth as the effects wrote it and as this pass works it out: two steps of Depth32Float
+// near 1.
+const OWN_EPS: f32 = 1.2e-7;
 // An effect mesh that writes depth (op flag 0x1000): its water fades nothing at the shore (the depth is its own).
 override FX_OPAQUE: bool = false;
 
@@ -329,22 +332,22 @@ fn fs_fx(i: VOut) -> @location(0) vec4<f32> {
     // Sampled and differentiated before anything is discarded (uniform control flow).
     let t = textureSample(fx_tex, fx_samp, i.uv);
     let n = cross(dpdx(i.world), dpdy(i.world));
-    // The effects' depth bias (render/effects.rs ZBIAS, -15 constant and slope): an opaque mesh wrote its depth that
-    // much nearer than it lies. `own` takes off the largest a GPU may apply (its slope as the gradient's length; `max`
-    // is the least), so a sheet's own depth never fades it.
+    // The effects' projection bias (near and far + PROJ_BIAS): an opaque mesh wrote its depth that much nearer than
+    // it lies, PROJ_BIAS / w of depth, which is PROJ_BIAS * (1 - z) / near. `own` takes it off, so a sheet's own depth
+    // never fades it. It has no slope part.
     let slope = max(abs(dpdx(i.pos.z)), abs(dpdy(i.pos.z)));
-    let own = ZBIAS * length(vec2<f32>(dpdx(i.pos.z), dpdy(i.pos.z))) + 2e-6;
+    let own = PROJ_BIAS * (1.0 - i.pos.z) / u.fog.z + OWN_EPS;
     let size = vec2<f32>(textureDimensions(depth));
     let d = textureLoad(depth, vec2<i32>(i.pos.xy), 0).x;
     // A sheet lying just under another that an effect drew with its depth (a sea drawn as a few sheets: Port Bastok's
     // col1 0.03 under 1sea) is one surface with it and keeps its reflection, fading out over SHEET_STACK of height
     // between them (Selbina's sea1 0.1 under sea2 and Mhaura's scol under sea2 are hidden, as retail's depth test
-    // hides them). The gap is measured as a height, the same at every distance: an extra slope of the bias grows with
-    // the distance, which hid col1's reflection near the eye and showed it past a hard line; and the fade, not a cut,
-    // keeps a gap near the limit from flipping pixel by pixel.
+    // hides them). The gap is measured as a height, the same at every distance: a margin counted in slopes of depth grows
+    // with the distance, which hid col1's reflection near the eye and showed it past a hard line; and the fade, not a
+    // cut, keeps a gap near the limit from flipping pixel by pixel.
     // Where nothing an effect drew stands in front, the test keeps one slope past the bias, and an opaque sheet's look
     // fades out over that margin (a post's or a rock's foot just in front of it).
-    var tol = 16.0 * slope + 2e-6;
+    var tol = 16.0 * slope + OWN_EPS;
     var keep = select(1.0, 1.0 - smoothstep(0.25, 1.0, (i.pos.z - d - own) / max(slope, 1e-9)), FX_OPAQUE);
     if (d < textureLoad(before, vec2<i32>(i.pos.xy), 0).x) {
         let v = normalize(i.world - u.eye.xyz);
