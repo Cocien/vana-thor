@@ -1461,7 +1461,7 @@ mod tests {
         let on = a + (b - a) * ((0.0 - a.y) / (b.y - a.y));
         let v = (on - cam.eye).normalize();
         let mirrored = Vec3::new(v.x, -v.y, v.z);
-        let ground = a + (b - a) * ((0.2 - a.y) / (b.y - a.y));
+        let ground = a + (b - a) * ((0.03 - a.y) / (b.y - a.y));
         let shallow = vp.project_point3(ground).z;
         let mut params = params(&cam, [0.0, 0.0, 0.0, 1.0]);
         params.water = [1.0, 0.0, 0.0, 0.0];

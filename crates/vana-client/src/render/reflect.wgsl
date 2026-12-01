@@ -275,13 +275,14 @@ const REFRACT: f32 = 0.05;
 const CLARITY: f32 = 3.0;
 const DEEP_MAX: f32 = 0.65;
 const DEEP_SHADE: f32 = 0.45;
-// Foam: how much, and how deep the water may be under it (world units).
+// Foam: how much, how deep the water may be under it (world units), and how bright (times the light on it).
 const FOAM: f32 = 0.6;
-const FOAM_WIDTH: f32 = 0.8;
+const FOAM_WIDTH: f32 = 0.4;
+const FOAM_LIGHT: f32 = 0.75;
 // Rain rings show within this distance (they would only shimmer farther out), this strongly.
 const RAIN_NEAR: f32 = 30.0;
-const RAIN_TILT: f32 = 0.006;
-const RAIN_LIGHT: f32 = 0.25;
+const RAIN_TILT: f32 = 0.015;
+const RAIN_LIGHT: f32 = 0.5;
 
 // A hash of a grid cell, and its low bits as 0..1 (as render/rain.rs).
 fn whash(c: vec2<i32>) -> u32 {
@@ -426,10 +427,13 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, to
     var a = 0.0;
     let alpha = smoothstep(0.0, COVER, own.a);
     let fog = clamp((u.fog.y - dist) / max(u.fog.y - u.fog.x, 1e-3), 0.0, 1.0);
-    if (surface && see_through) {
-        // The bed bent by the ripples: scenery water only (the frame copy was taken with it drawn; an effect sheet
-        // draws after it). A shifted look-up that lands on something in front of the water keeps the straight one.
-        if (i.on_level > 1.5 && u.info.w > 0.5) {
+    // The bed and the depth's colour: scenery water only. The frame copy was taken with it drawn (an effect sheet draws
+    // after it), and its bed is the ground under it; an open sea sheet's often ends short of the sheet, which
+    // would draw the seabed's edge across the sea.
+    if (surface && see_through && i.on_level > 1.5) {
+        // The bed bent by the ripples. A shifted look-up that lands on something in front of the water keeps the
+        // straight one.
+        if (u.info.w > 0.5) {
             let k = REFRACT * clamp(deep, 0.0, 1.0) / (1.0 + dist / 20.0);
             var px = clamp(i.pos.xy + gn.xz * k * size.y, vec2<f32>(0.0), size - 1.0);
             if (linear(textureLoad(depth, vec2<i32>(px), 0).x) <= linear(i.pos.z)) {
@@ -481,16 +485,18 @@ fn water(i: VOut, own: vec4<f32>, d: f32, size: vec2<f32>, see_through: bool, to
 
     if (surface) {
         // Foam where the water is shallow at the shore: two drifting layers of noise, thinning out as it deepens.
-        if (see_through) {
-            let band = 1.0 - smoothstep(0.0, FOAM_WIDTH, deep);
+        // Lace, not a sheet: broken by the noise everywhere, thickest at the waterline.
+        let near = clamp(1.0 - dist / 120.0, 0.0, 1.0);
+        if (see_through && deep < FOAM_WIDTH && near > 0.0) {
+            let edge = 1.0 - smoothstep(0.0, FOAM_WIDTH, deep);
+            let band = edge * edge;
             let t = u.info.z;
             let p = i.world.xz;
             let lumps = wnoise(p * 1.7 + vec2<f32>(t * 0.21, t * 0.13)) * 0.6
                 + wnoise(p * 4.3 - vec2<f32>(t * 0.17, t * 0.29)) * 0.4;
-            let near = clamp(1.0 - dist / 120.0, 0.0, 1.0);
-            let f = FOAM * smoothstep(0.0, 0.25, lumps + band - 1.0 + 0.15) * band * alpha * fog * near;
+            let f = FOAM * smoothstep(0.6, 0.85, lumps * 0.7 + band * 0.5) * band * alpha * fog * near;
             let lit = min(u.ambient.rgb + u.sun_color.rgb * max(-u.sun.y, 0.0), vec3<f32>(1.0));
-            rgb = rgb * (1.0 - f) + to_target(lit * 0.9) * f;
+            rgb = rgb * (1.0 - f) + to_target(lit * FOAM_LIGHT) * f;
             a = a + f * (1.0 - a);
         }
         // The highlight and the rings' light, added.
