@@ -600,8 +600,10 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, d: f32, size: vec2<f32>, cle
     }
 
     // Water's High: the scene mirrored in this surface's plane, with or without Reflections. Not on an effect sheet
-    // other than the sea's, whose alpha flickers frame to frame; the scenery water under it takes the mirror.
-    let whole = scene_mirrored(i.world.y) && (i.on_level > 1.5 || sea);
+    // lying on other water (but the sea's): a stream's sheets (Jugner's) flicker in alpha frame to frame, and the
+    // water under them takes the mirror.
+    let scene_here = scene_mirrored(i.world.y);
+    let whole = scene_here && (!on_water || sea);
     if (u.water.y > 0.5 || whole) {
         var r = reflect(v, n);
         r.y = min(r.y, -0.02);
@@ -642,8 +644,9 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, d: f32, size: vec2<f32>, cle
         // join swings 0.09..0.13) would make it pulse: it takes the cover from `still` instead.
         let cover = select(alpha, smoothstep(0.0, COVER, still.a), whole && !stacked);
         let w = min(fresnel, MAX_WEIGHT) * cover * fog * select(1.0, fade, u.water.y < 0.5);
-        // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest).
-        let c_a = select(ch.a, 0.0, whole);
+        // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest; on
+        // a sheet left out of it, the scene's layer is not a character's).
+        let c_a = select(ch.a, 0.0, scene_here);
         let wc = mix(w, max(w, CHARACTER * alpha * fog), c_a) * shore;
         rgb = rgb * (1.0 - wc) + mix(colour, ch.rgb, c_a) * wc;
         a = a + wc * (1.0 - a);
