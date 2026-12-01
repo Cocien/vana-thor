@@ -13,7 +13,9 @@
   ambient share needs too). Indoors (a fixed light) and areas with their own light are left alone.
 - Results (offline zone-shot, 16 night views): Moonlit off is byte-identical to before, and Moonlit by day too. In the
   lamp-lit part of the shadows 19 to 98 % of the pixels keep at most a quarter of the shadow; elsewhere 60 % of it.
-  The fill brings back the moon's colour in a pool, so a lamp in a building's shadow has a pale moonlit disc.
+  What the fill brings back comes in the lamps' colour (zone.wgsl lamp_fill_rgb: the term's luma in the lamps' hue, the
+  per-vertex lamp light's surface colour taken back out), never brighter than the term itself: brought back as the
+  moon's own colour, a lamp in a building's shadow lit a pale grey-blue disc (Bastok gate, San d'Oria).
 - Flash check: 4 views, 181 effect ticks each, As Day against Moonlit: no pixel moves in Moonlit that is still in As
   Day. The towns' data lights are flat at night; of the 4532 data lights in the zone files, the few that pulse
   outdoors (zones 253, 600 / 724, 737, 732) repeat every 1.7 to 8 s. The fill follows a lamp's light at up to about 2.5
