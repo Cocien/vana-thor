@@ -1,5 +1,5 @@
 //! Sound for mods (docs/lua-mods.md 4.14): the mod's WAV (or SeWave) files and the game's effects through our
-//! mixer, at the effects volume.
+//! mixer, at the effects volume (a file under our Interface share, a game effect under World).
 
 use mlua::{Lua, Table};
 use std::sync::Arc;
