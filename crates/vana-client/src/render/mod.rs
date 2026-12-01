@@ -5895,6 +5895,7 @@ impl ZoneRenderer {
             sun,
             sun_color,
             ambient,
+            motion: [0.0; 4],
         };
         r.draw(gpu, encoder, color, color_tex, depth, params, self.encode_gamma, mirrored);
         self.reflections = Some(r);
