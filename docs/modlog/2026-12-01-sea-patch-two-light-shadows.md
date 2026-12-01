@@ -16,8 +16,8 @@
 - A second, softer outline: `umi2` (blended, over `umi1`) covered the lower sheet's reflection by its alpha and drew none
   of its own there (umi1's biased depth lies in front of it, so the shore fade hid it). A blended sheet where the depth
   lies on it and is nearer than before the effects drew now takes the look in the share it covers (reflect.wgsl
-  `stacked`): about one whole look for the usual blended sheets. Port San d'Oria's stacked sheets reflected twice and now once: a little weaker (31% of the view's
-  pixels, at most 42 levels, most at the horizon's dark strip).
+  `stacked`): about one whole look for the usual blended sheets. Port San d'Oria's sheets lie apart and stay as they were (0.33% of the
+  view's pixels).
 - The sheet is 94 to 100% opaque as retail's maths gives it (umna's alpha 119 or 136 of 255, TFACTOR 0x80, vertex alpha
   128: sat(sat(2 Ta Fa) Da 4) of FUN_1017c840), so about one level of the tiles' outline stays. Retail shows it
   too: a screenshot of this spot with 0017 on, contrast raised, has the same outline.
