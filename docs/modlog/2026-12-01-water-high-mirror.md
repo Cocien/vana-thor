@@ -20,8 +20,7 @@
 - Flashing: an effect sheet's scrolling texture alpha made Buburimu's sheet join pulse at 1.25 Hz under the brighter
   mirror. Its cover for the mirror is its alpha over 8 x 8 texels (mip 3, through the pass's own sampler, so Mip Mapping
   off keeps it): 0.65 Hz there now. On a sheet other than the sea's it is the sheet's mean alpha (its last mip):
-  Jugner's stream sheets scroll even the 8 x 8 alpha fast enough to flash. A mirrored character's term never reads the
-  scene's layer. 100 frames 0.1 s apart, effects stepped, 1600x900, 8 levels: Buburimu and East Sarutabaruta stay
+  Jugner's stream sheets scroll even the 8 x 8 alpha fast enough to flash. 100 frames 0.1 s apart, effects stepped, 1600x900, 8 levels: Buburimu and East Sarutabaruta stay
   under 1 Hz. Jugner's stream already reverses up to 4.5 Hz in Retail (18,593 px); High has 85 px over 1 Hz that
   Retail does not (up to 1.3 Hz; 291 up to 1.4 Hz with Reflections on, against Retail with Reflections on), Valkurm
   395 (1.35 Hz) against Retail's own 73,483. At 25 levels at most 8 px anywhere.

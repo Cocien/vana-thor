@@ -651,8 +651,10 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         // reflection out where the water itself fades out (a sheet's edges, holes in its texture).
         // The mirrored scene is brighter than the sky it replaces, so a sheet's scrolling texture alpha (Buburimu's
         // join swings 0.09..0.13) would make it pulse: it takes the cover from `still` instead.
-        // A stream's sheet scrolls even that fast (Jugner's): it takes its mean alpha.
-        let cover = select(alpha, smoothstep(0.0, COVER, select(still.a, mean_a, stream)), whole && !stacked);
+        // A stream's sheet scrolls even that fast (Jugner's): it takes its mean alpha, stacked or not.
+        let steady_a = select(still.a, mean_a, stream);
+        let steady = select(smoothstep(0.0, COVER, steady_a), clamp(mean_a * 4.0, 0.0, 1.0), stacked);
+        let cover = select(alpha, steady, whole && (!stacked || stream));
         let w = min(fresnel, MAX_WEIGHT) * cover * fog * select(1.0, fade, u.water.y < 0.5);
         // A mirrored character over it, at least CHARACTER strong (in the whole scene it is as strong as the rest; on
         // a sheet left out of it, the scene's layer is not a character's).
