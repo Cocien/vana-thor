@@ -1200,18 +1200,19 @@ fn gear_shine(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(a0 * to_gamma(s.rgb), a);
 }
 
-// PS2 Accuracy's highlight: the PS2's spot has half the PC's spread. A reflection at angle th from the spot's axis (-z)
-// reads the spot image at radius 0.6 sin(th / 2), 0.5 being its edge (portfix's measure); outside it, the black of the
-// cube's other faces. Returns the cube direction of that texel of face -Z (D3D: u = (1 - x / |z|) / 2, v = (1 - y /
+// PS2 Accuracy's highlight: the spot image spread over the whole sphere of directions about -z, as portfix rebuilt the
+// cube from it. A reflection at angle th from -z reads the image at radius 0.6 sin(th / 2), 0.5 its edge (the image
+// reaches 112 degrees out, the PC's face 45); past the image's square, the black of the cube's other faces. The
+// reflection is unflipped, so the spot sits on reflections that run away from the camera. Returns the cube direction of that texel of face -Z (D3D: u = (1 - x / |z|) / 2, v = (1 - y /
 // |z|) / 2).
 fn ps2_spot(r: vec3<f32>) -> vec3<f32> {
-    let d = normalize(r);
+    let d = r / max(length(r), 1e-6);
     let th = acos(clamp(-d.z, -1.0, 1.0));
     let rad = 0.6 * sin(0.5 * th);
     let side = vec2<f32>(-d.x, -d.y);
     let len = length(side);
     let uv = vec2<f32>(0.5) + select(vec2<f32>(0.0), side / len, len > 1e-6) * rad;
-    if (rad > 0.5 * sqrt(2.0) || any(abs(uv - 0.5) > vec2<f32>(0.5))) {
+    if (any(abs(uv - 0.5) > vec2<f32>(0.5))) {
         return vec3<f32>(1.0, 0.0, 0.0);
     }
     return vec3<f32>(1.0 - 2.0 * uv.x, 1.0 - 2.0 * uv.y, -1.0);
