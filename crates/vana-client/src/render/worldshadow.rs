@@ -1510,21 +1510,23 @@ mod tests {
         // A light under the level: retail's fixed way.
         assert_eq!(toward_light(&[], [0; 4], at, Vec3::NEG_Y), Vec3::new(0.45, -0.9, 0.0));
 
-        // Settled 4 from the lamp: it falls away from the lamp, held to 60 degrees (the lamp is at 38.7).
+        // Settled 4 from the lamp: it falls away from the lamp; the lamp is at 38.7 degrees, under 60, so it is held at
+        // retail's 40.9 (sun_direction).
         let r = RoomLight::new(toward_light(&[lamp], [1, 0, 0, 0], at, down));
         let t = r.travel();
         assert!(t.x > 0.0 && t.y > 0.0, "{t}");
         let h = (t.x * t.x + t.z * t.z).sqrt();
-        assert!((t.y.atan2(h).to_degrees() - 60.0).abs() < 0.01, "{t}");
+        assert!((t.y.atan2(h).to_degrees() - 40.893).abs() < 0.01, "{t}");
         // Under the lamp: almost straight down, nudged off it as retail's.
         let under = RoomLight::new(toward_light(&[lamp], [1, 0, 0, 0], Vec3::new(0.0, 0.0, -0.1), down));
         assert!(under.travel().y > 0.99, "{}", under.travel());
 
-        // Walking from x 4 to x 12 (past the range, onto the room's light) at 60 fps: each frame's turn is small.
+        // Walking from x 4 to x 12 (past the range, onto the room's light) at 60 fps, then standing: each frame's turn
+        // is small, and it settles on the room's light.
         let mut r = r;
         let mut last = r.travel();
         let mut most = 0.0f32;
-        for k in 0..240 {
+        for k in 0..480 {
             let p = Vec3::new(4.0 + 8.0 * (k as f32 / 120.0).min(1.0), 0.0, 0.0);
             r.step(toward_light(&[lamp], [1, 0, 0, 0], p, down), 1.0);
             most = most.max(r.travel().angle_between(last).to_degrees());

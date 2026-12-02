@@ -488,7 +488,7 @@ mod tests {
     }
 
     fn light(slot: u32, x: f32, power: f32) -> Light {
-        Light { slot, pos: Vec3::new(x, -4.0, 0.0), range: 12.0, power }
+        Light { slot, pos: Vec3::new(x, -4.0, 0.0), range: 12.0, power, intensity: power }
     }
 
     fn caster(id: u32, x: f32, z: f32, lights: [u8; 4]) -> Caster {
