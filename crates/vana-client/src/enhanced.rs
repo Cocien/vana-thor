@@ -269,8 +269,8 @@ pub struct Preset {
     pub weather_particles: u32,
 }
 
-/// The intensity rows (Bloom, Light Shafts, Wet Ground, Weather Particles, Volumetric Fog) stay Subtle in every preset:
-/// Strong is a look, not more quality. Retail is Enhanced::RETAIL's values (the test `retail_preset_is_retail`).
+/// The intensity rows (Bloom, Light Shafts, Wet Ground, Weather Particles, Volumetric Fog) are never Strong: where a
+/// preset turns one on it is Subtle, as Strong is a look, not more quality. Retail is Enhanced::RETAIL's values (the test `retail_preset_is_retail`).
 pub const PRESETS: [Preset; 4] = [
     Preset {
         lighting: 0,

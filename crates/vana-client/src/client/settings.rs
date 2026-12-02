@@ -250,7 +250,9 @@ preset_rows!(
 impl Settings {
     /// The Graphics Quality row: the preset the rows match, else CUSTOM.
     fn quality(&self) -> u32 {
-        let now = self.preset();
+        let mut now = self.preset();
+        // Floors reflect only with Reflections on, as the row reads them (a hand-edited config can hold one alone).
+        now.reflect_floors &= now.reflections;
         crate::enhanced::PRESETS.iter().position(|p| *p == now).map_or(CUSTOM, |i| i as u32)
     }
 }
@@ -1015,7 +1017,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
     const ENHANCED_WORLD: &[SRow] = &[
         row(
             "Graphics Quality",
-            "Sets the Enhanced Graphics rows together. Retail is the game's own look; Balanced, High and Ultra each look better and cost more speed and video memory. Any row can still be changed on its own, and this then shows Custom. Depth of Field, Colour Grading, Material Maps, Neural Rendering, the grass plants and the weather kinds are left as you set them (not retail).",
+            "Sets the Enhanced Graphics rows together. Retail is the game's own look; Balanced, High and Ultra each look better and cost more speed and video memory. Any row can still be changed on its own, and this then shows Custom. Depth of Field, Colour Grading, Material Maps, Upscaling, Neural Rendering, the grass's size, range and plants and the weather kinds are left as you set them (not retail).",
             Quality,
             &[(0, "Retail"), (1, "Balanced"), (2, "High"), (3, "Ultra")],
             Now,
@@ -4123,9 +4125,12 @@ mod tests {
         }
     }
 
-    /// The rows a preset leaves alone keep the player's values, and don't make it Custom.
+    /// The rows a preset leaves alone keep the player's values, and don't make it Custom; nor do Floors saved with
+    /// Reflections off (the row reads Off).
     #[test]
     fn quality_keeps_taste_rows() {
+        let c = Config { reflect_floors: true, ..Config::default() };
+        assert_eq!(SettingsUi::open(&c, [1280, 800]).get(Val::Quality), 0);
         let c = Config { depth_of_field: 40, grading: 2, grass_height: 150, weather_kinds: 1, ..Config::default() };
         let mut ui = SettingsUi::open(&c, [1280, 800]);
         assert_eq!(ui.get(Val::Quality), 0);
