@@ -754,8 +754,10 @@ pub struct ZoneRenderer {
     /// Enhanced Graphics' Night Shadows (config `night_shadows`): 0 As Day, 1 Moonlit (the moon's shadows fainter and
     /// filled by lamplight; worldshadow::night_share, zone.wgsl lamp_fill).
     pub night_shadows: u32,
-    /// Indoors, the light the characters' map falls from, eased as retail's silhouette's (step_room_light).
+    /// Indoors, the light the characters' map falls from, eased as retail's silhouette's (step_room_light), and
+    /// whether it has had a point light to fall from.
     room_light: Option<worldshadow::RoomLight>,
+    room_lamp_seen: bool,
     /// Indirect Light's daylight from the Vana'diel clock (probes::daylight; 0 by night).
     pub daylight: f32,
     refract_buf: wgpu::Buffer,
@@ -3478,6 +3480,7 @@ impl ZoneRenderer {
             night: false,
             night_shadows: 0,
             room_light: None,
+            room_lamp_seen: false,
             daylight: 1.0,
             refract_buf,
             refract_group,
@@ -5627,11 +5630,17 @@ impl ZoneRenderer {
     pub fn step_room_light(&mut self, lights: &[lampshadow::Light], floor: [u8; 4], at: Vec3, ticks: Option<f32>) {
         let Some(l) = self.lighting.filter(|l| l.fixed) else {
             self.room_light = None;
+            self.room_lamp_seen = false;
             return;
         };
         let to = worldshadow::toward_light(lights, floor, at, l.actor_dir);
+        // On arriving the room's lights and our floor come a moment after the room (the effects' first readback): the
+        // first time a lamp is found the shadow settles on it instead of swinging over from the room's light.
+        let lamp = floor.iter().any(|&s| s != 0 && lights.iter().any(|l| l.slot + 1 == s as u32));
+        let first = lamp && !self.room_lamp_seen;
+        self.room_lamp_seen |= lamp;
         match (self.room_light.as_mut(), ticks) {
-            (Some(r), Some(t)) => r.step(to, t),
+            (Some(r), Some(t)) if !first => r.step(to, t),
             _ => self.room_light = Some(worldshadow::RoomLight::new(to)),
         }
     }
@@ -7609,7 +7618,15 @@ mod dynamic_shadow_tests {
         r.lighting = Some(light(false));
         r.step_room_light(&[lamp], [1, 0, 0, 0], at, Some(1.0));
         assert!(r.lamp_shadows_fall() && r.room_light.is_none());
+        // Back indoors with the lamp not yet read back: from the room's light; the lamp's first frame settles on it,
+        // not a swing over from straight down.
         r.lighting = Some(room);
+        r.step_room_light(&[], [0; 4], at, Some(1.0));
+        let (down, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
+        r.step_room_light(&[lamp], [1, 0, 0, 0], at, Some(1.0));
+        let (m, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
+        assert_ne!(m, down);
+        assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, super::worldshadow::char_size(3)));
         // Config 0x3a off: none indoors either.
         r.char_shadows = false;
         assert!(r.char_shadow_light(camera.target).is_none());

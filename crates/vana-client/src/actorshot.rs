@@ -290,10 +290,10 @@ pub fn run(a: &Args) -> Result<()> {
                 let d = to - from;
                 // Facing along the walk (the model's forward is +x about y).
                 let face = (-d.z).atan2(d.x);
-                let n = a.frames.max(2);
+                let n = a.frames.max(1);
                 (0..n)
                     .map(|k| {
-                        let p = from + d * k as f32 / (n - 1) as f32;
+                        let p = from + d * k as f32 / (n - 1).max(1) as f32;
                         let y = ground
                             .as_ref()
                             .and_then(|g| g.settle(p.x, p.z, p.y).or_else(|| g.nearest(p.x, p.z, p.y, 50.0)));
@@ -417,7 +417,8 @@ pub fn run(a: &Args) -> Result<()> {
                         let mut run = |k: u32| -> Result<f32> {
                             let t = std::time::Instant::now();
                             for _ in 0..k {
-                                let enc = scene(&mut r, 1.0);
+                                // On a walk no time passes: the lamp shadows' fades stay where the frame has them.
+                                let enc = scene(&mut r, if a.walk.is_some() { 0.0 } else { 1.0 });
                                 gpu.queue.submit([enc.finish()]);
                             }
                             gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None })?;
