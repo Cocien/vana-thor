@@ -107,6 +107,9 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
         "Display",
         &[
             Head("Window"),
+            // The Thor's bottom panel. The Screen page's row; it applies on the next frame.
+            #[cfg(target_os = "android")]
+            Ours("Second screen"),
             // Android's surface is the activity, so these three do not change the picture.
             #[cfg(not(target_os = "android"))]
             Ours("Window Mode"),

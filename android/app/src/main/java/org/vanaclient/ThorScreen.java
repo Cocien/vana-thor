@@ -26,8 +26,8 @@ public final class ThorScreen {
     private static final String TAG = "VanaThor";
 
     private static Activity activity;
-    /** Matches `Config::second_screen` (default on). Rust turns it off when the saved config says so. */
-    private static boolean enabled = true;
+    /** Off until Rust has read `Config::second_screen` and called `setSecondScreen`. */
+    private static boolean enabled = false;
     private static boolean loggedNone;
     private static boolean logged;
     private static DisplayManager displays;

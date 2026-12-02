@@ -100,14 +100,16 @@ struct TouchEv {
 struct Pointers {
     pos: HashMap<i32, egui::Pos2>,
     primary: Option<i32>,
+    /// Distance of the pinch, and the two pointer ids that started it. A later finger does not join the pair.
     pinch: Option<f32>,
+    pinch_ids: Option<(i32, i32)>,
     down: bool,
 }
 
 #[cfg(target_os = "android")]
 impl Default for Pointers {
     fn default() -> Self {
-        Self { pos: HashMap::new(), primary: None, pinch: None, down: false }
+        Self { pos: HashMap::new(), primary: None, pinch: None, pinch_ids: None, down: false }
     }
 }
 
@@ -164,8 +166,15 @@ fn touches() -> &'static Mutex<Vec<TouchEv>> {
 }
 
 #[cfg(target_os = "android")]
-fn touch_pending() -> bool {
+pub(super) fn touch_pending() -> bool {
     !touches().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// The companion has a native window of non-zero size. While the main surface is gone, the loop schedules a
+/// frame only when this is true and `second_screen` is on.
+pub(super) fn has_window() -> bool {
+    let g = shared();
+    g.window != 0 && g.width > 0 && g.height > 0
 }
 
 #[cfg(target_os = "android")]
@@ -186,6 +195,7 @@ fn drop_surface(g: &mut Shared) {
     g.window = 0;
     g.width = 0;
     g.height = 0;
+    clear_touches();
 }
 
 #[cfg(target_os = "android")]
@@ -844,7 +854,20 @@ fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::
                 }
                 pinch(pointers, span);
             }
-            1 | 3 | 6 => {
+            // ACTION_CANCEL is one event for the gesture. Dropping only that pointer leaves the others down.
+            3 => {
+                if pointers.down {
+                    let at = pointers.primary.and_then(|id| pointers.pos.get(&id)).copied().unwrap_or(p);
+                    ev.push(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Default::default(),
+                    });
+                }
+                *pointers = Pointers::default();
+            }
+            1 | 6 => {
                 pointers.pos.remove(&t.id);
                 if pointers.primary == Some(t.id) {
                     if pointers.down {
@@ -858,8 +881,12 @@ fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::
                     }
                     pointers.primary = None;
                 }
-                if pointers.pos.len() < 2 {
+                let pair_gone = pointers
+                    .pinch_ids
+                    .is_some_and(|(a, b)| !pointers.pos.contains_key(&a) || !pointers.pos.contains_key(&b));
+                if pointers.pos.len() < 2 || pair_gone {
                     pointers.pinch = None;
+                    pointers.pinch_ids = None;
                 }
             }
             2 => {
@@ -888,13 +915,12 @@ fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::
 
 #[cfg(target_os = "android")]
 fn pinch(pointers: &mut Pointers, span: &mut f32) {
-    if pointers.pos.len() < 2 {
+    let Some((a, b)) = pinch_points(pointers) else {
         pointers.pinch = None;
+        pointers.pinch_ids = None;
         return;
-    }
-    let mut it = pointers.pos.values();
-    let (Some(a), Some(b)) = (it.next(), it.next()) else { return };
-    let d = (*a - *b).length().max(1.0);
+    };
+    let d = (a - b).length().max(1.0);
     if let Some(prev) = pointers.pinch {
         let ratio = d / prev;
         if (ratio - 1.0).abs() > 0.02 {
@@ -903,6 +929,28 @@ fn pinch(pointers: &mut Pointers, span: &mut f32) {
         }
     }
     pointers.pinch = Some(d);
+}
+
+/// The two fingers that started the pinch. A third finger does not replace either of them.
+fn pinch_points(pointers: &mut Pointers) -> Option<(egui::Pos2, egui::Pos2)> {
+    if let Some((i, j)) = pointers.pinch_ids {
+        match (pointers.pos.get(&i).copied(), pointers.pos.get(&j).copied()) {
+            (Some(a), Some(b)) => return Some((a, b)),
+            _ => {
+                pointers.pinch_ids = None;
+                pointers.pinch = None;
+            }
+        }
+    }
+    if pointers.pos.len() < 2 {
+        return None;
+    }
+    let mut ids: Vec<i32> = pointers.pos.keys().copied().collect();
+    ids.sort_unstable();
+    let first = pointers.primary.filter(|id| pointers.pos.contains_key(id)).unwrap_or(ids[0]);
+    let second = ids.into_iter().find(|id| *id != first)?;
+    pointers.pinch_ids = Some((first, second));
+    Some((pointers.pos[&first], pointers.pos[&second]))
 }
 
 #[cfg(target_os = "android")]
@@ -961,6 +1009,8 @@ fn paint_view(
 #[cfg(target_os = "android")]
 impl View {
     fn open(gfx: &Gfx, window: usize, width: u32, height: u32) -> Result<Self, String> {
+        // A new view must not inherit a gesture queued for the one it replaces.
+        clear_touches();
         let ptr = std::ptr::NonNull::new(window as *mut std::ffi::c_void).ok_or("null window")?;
         let window_handle = wgpu::rwh::AndroidNdkWindowHandle::new(ptr);
         let display_handle = wgpu::rwh::AndroidDisplayHandle::new();
@@ -1020,13 +1070,36 @@ impl View {
 }
 
 #[cfg(target_os = "android")]
-fn push_touch(ev: TouchEv) {
-    let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= 64 {
-        let n = q.len() - 63;
-        q.drain(0..n);
+const TOUCH_CAP: usize = 64;
+
+fn clear_touches() {
+    touches().lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// A full queue drops MOVE events only. Dropping a DOWN or an UP leaves a finger stuck.
+fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) {
+    if ev.action == 2
+        && let Some(last) = q.last_mut()
+        && last.action == 2
+        && last.id == ev.id
+    {
+        *last = ev;
+        return;
     }
     q.push(ev);
+    let mut i = 0;
+    while q.len() > TOUCH_CAP && i < q.len() {
+        if q[i].action == 2 {
+            q.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn push_touch(ev: TouchEv) {
+    let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
+    note_touch(&mut q, ev);
 }
 
 #[cfg(target_os = "android")]
@@ -1040,7 +1113,9 @@ fn on_surface(env: &jni::JNIEnv<'_>, surface: &jni::objects::JObject<'_>, width:
     }
     let mut g = shared();
     // One surface per window: drop the previous wgpu surface before releasing its window.
+    // The queue belongs to that view; a DOWN left in it would land on the new one.
     g.view = None;
+    clear_touches();
     release_window(g.window);
     g.window = window as usize;
     g.width = width.max(0) as u32;
@@ -1147,6 +1222,64 @@ mod tests {
         assert!((zoom_span(160.0, -1.0) - 200.0).abs() < 0.01);
         assert_eq!(zoom_span(48.0, 1.0), 48.0);
         assert_eq!(zoom_span(512.0, -1.0), 512.0);
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn pinch_stays_on_the_fingers_that_started_it() {
+        let mut pointers = Pointers::default();
+        pointers.primary = Some(1);
+        pointers.pos.insert(1, egui::pos2(0.0, 0.0));
+        pointers.pos.insert(2, egui::pos2(100.0, 0.0));
+        let mut span = 160.0;
+        pinch(&mut pointers, &mut span);
+        assert_eq!(pointers.pinch_ids, Some((1, 2)));
+        let base = pointers.pinch.unwrap();
+        // A third finger far from the pair must not change the measured distance.
+        pointers.pos.insert(3, egui::pos2(0.0, 500.0));
+        pinch(&mut pointers, &mut span);
+        assert_eq!(pointers.pinch_ids, Some((1, 2)));
+        assert!((pointers.pinch.unwrap() - base).abs() < 0.01);
+        // One tracked finger lifts and another is still down. The new pair's first sample must not zoom.
+        pointers.pos.remove(&2);
+        let before = span;
+        pinch(&mut pointers, &mut span);
+        assert_eq!(span, before);
+        assert_eq!(pointers.pinch_ids, Some((1, 3)));
+        // No second finger: the pinch ends, and the next pair starts clean.
+        pointers.pos.remove(&3);
+        pinch(&mut pointers, &mut span);
+        assert!(pointers.pinch.is_none() && pointers.pinch_ids.is_none());
+        pointers.pos.insert(4, egui::pos2(40.0, 0.0));
+        let clean = span;
+        pinch(&mut pointers, &mut span);
+        assert_eq!(span, clean);
+        assert_eq!(pointers.pinch_ids, Some((1, 4)));
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn touch_queue_keeps_downs_and_ups() {
+        let move_ev = |x| TouchEv { action: 2, id: 1, x, y: 0.0 };
+        let mut q = Vec::new();
+        for i in 0..70 {
+            note_touch(&mut q, move_ev(i as f32));
+        }
+        // Consecutive moves for one pointer collapse, so the cap is not what holds this queue down.
+        assert_eq!(q.len(), 1);
+        assert_eq!(q[0].x, 69.0);
+        q.clear();
+        for i in 0..70 {
+            note_touch(&mut q, TouchEv { action: 2, id: i, x: 0.0, y: 0.0 });
+        }
+        note_touch(&mut q, TouchEv { action: 1, id: 3, x: 1.0, y: 1.0 });
+        assert!(q.len() <= TOUCH_CAP);
+        assert!(q.iter().any(|e| e.action == 1 && e.id == 3));
+        let mut ups: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0 }).collect();
+        let n = ups.len();
+        note_touch(&mut ups, TouchEv { action: 0, id: 70, x: 0.0, y: 0.0 });
+        assert_eq!(ups.len(), n + 1);
+        assert!(ups.iter().all(|e| e.action == 1 || e.action == 0));
     }
 
     /// Retail's equip grid: main/sub/range/ammo on the top row, feet at the bottom right.

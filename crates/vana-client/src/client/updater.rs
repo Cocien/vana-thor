@@ -200,11 +200,7 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
         {
             let running = running_client_version();
             let client = match latest_release() {
-                Ok(Some(r))
-                    if newer_client(&r.tag, &running) && r.sig_url.is_none() && !cfg!(target_os = "android") =>
-                {
-                    Client::Unsigned(r.tag)
-                }
+                Ok(Some(r)) if newer_client(&r.tag, &running) && r.sig_url.is_none() => Client::Unsigned(r.tag),
                 Ok(Some(r)) if newer_client(&r.tag, &running) => Client::Available(r),
                 Ok(Some(_)) => Client::Current,
                 Ok(None) => Client::Unavailable("no release for this platform".into()),

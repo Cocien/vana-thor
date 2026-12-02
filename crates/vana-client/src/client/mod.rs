@@ -22074,8 +22074,20 @@ impl ApplicationHandler for App {
             Some(_) => {
                 self.next_frame = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
-                // A hidden window gets no redraw events on Windows (no WM_PAINT): drive the frames until it shows.
-                if !self.shown && self.gfx.is_some() {
+                // The main surface is gone (`shown` is false as well). redraw() takes the hidden-window path,
+                // runs scene loads and frame updates, then returns before the companion. Draw the companion
+                // here and keep the timer `thor_after_frame` just set.
+                let main_down = cfg!(target_os = "android") && self.gfx.as_ref().is_some_and(|g| g.surface.is_none());
+                if main_down {
+                    #[cfg(target_os = "android")]
+                    {
+                        self.thor_after_frame();
+                        if let Some(t) = self.next_frame {
+                            event_loop.set_control_flow(ControlFlow::WaitUntil(t));
+                        }
+                    }
+                } else if !self.shown && self.gfx.is_some() {
+                    // A hidden window gets no redraw events on Windows (no WM_PAINT): drive the frames until it shows.
                     self.redraw();
                     if self.exit_requested {
                         event_loop.exit();
@@ -22084,19 +22096,10 @@ impl ApplicationHandler for App {
                     if let Some(t) = self.next_frame {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(t));
                     }
-                } else if let Some(g) = &self.gfx {
-                    if g.surface.is_some() {
-                        g.window.request_redraw();
-                    } else {
-                        // No main surface: draw the companion here and wait until it wants another frame.
-                        #[cfg(target_os = "android")]
-                        {
-                            self.thor_after_frame();
-                            if let Some(t) = self.next_frame {
-                                event_loop.set_control_flow(ControlFlow::WaitUntil(t));
-                            }
-                        }
-                    }
+                } else if let Some(g) = &self.gfx
+                    && g.surface.is_some()
+                {
+                    g.window.request_redraw();
                 }
             }
             None => event_loop.set_control_flow(ControlFlow::Wait),

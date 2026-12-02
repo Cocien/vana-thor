@@ -39,6 +39,8 @@ pub struct Settings {
     pub effects: u32,
     pub retail_aspect: bool,
     pub monitor: String,
+    /// The Thor's companion view (config `second_screen`).
+    pub second_screen: bool,
     pub gpu: String,
     pub cursor_size: u32,
     pub keys_hide_cursor: bool,
@@ -89,6 +91,7 @@ impl Settings {
             effects: 100,
             retail_aspect: c.retail_aspect,
             monitor: c.monitor.clone(),
+            second_screen: c.second_screen,
             gpu: c.gpu.clone(),
             cursor_size: c.cursor_size,
             keys_hide_cursor: c.keys_hide_cursor,
@@ -106,6 +109,7 @@ impl Settings {
 
     pub fn store(&self, c: &mut Config) {
         c.monitor = self.monitor.clone();
+        c.second_screen = self.second_screen;
         c.gpu = self.gpu.clone();
         c.tool = self.tool.clone();
         c.frame_limit = self.frame_limit;
@@ -192,6 +196,8 @@ enum Val {
     KeysHideCursor,
     /// The monitor for full screen, from the list the app passes in.
     Monitor,
+    /// The Thor's second display (config `second_screen`).
+    SecondScreen,
     /// The graphics adapter ("Default" then the app's list).
     Gpu,
     ModernUi,
@@ -482,6 +488,15 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
     ];
     const SCREEN: &[SRow] = &[
+        // The Thor's bottom panel. Off dismisses it on the next frame. Desktop has no second display.
+        #[cfg(target_os = "android")]
+        row(
+            "Second screen",
+            "Draws the map, equipment and party on another display, such as the bottom screen. Off leaves this app as a single screen (not retail).",
+            SecondScreen,
+            OFF_ON,
+            Now,
+        ),
         // Android's surface is the activity: the window size and which monitor do not change it.
         #[cfg(not(target_os = "android"))]
         row("Resolution", "The size of the game window.", Size("0001", "0002", Sizes::Window), &[], Now),
@@ -1195,6 +1210,7 @@ impl SettingsUi {
             Val::RetailAspect => self.s.retail_aspect as u32,
             Val::CursorSize => self.s.cursor_size,
             Val::KeysHideCursor => self.s.keys_hide_cursor as u32,
+            Val::SecondScreen => self.s.second_screen as u32,
             Val::Mod(i) => self.mod_page().and_then(|p| p.rows.get(i)).map_or(0, |r| r.at as u32),
             Val::Tabbed(i) => self.tab_rows.get(i).map_or(0, |r| r.1.at as u32),
         }
@@ -1268,6 +1284,7 @@ impl SettingsUi {
             Val::RetailAspect => self.s.retail_aspect = x != 0,
             Val::CursorSize => self.s.cursor_size = x,
             Val::KeysHideCursor => self.s.keys_hide_cursor = x != 0,
+            Val::SecondScreen => self.s.second_screen = x != 0,
             Val::Tabbed(i) => {
                 if let Some((id, r)) = self.tab_rows.get_mut(i)
                     && let Some(c) = r.choices.get(x as usize)

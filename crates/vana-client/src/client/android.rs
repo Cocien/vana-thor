@@ -80,8 +80,9 @@ pub(crate) fn android_run_on_ui_thread(f: impl FnOnce() + Send + 'static) {
 }
 
 /// Wakes the game loop from a JNI callback (the companion surface arrived or went away).
+/// A poisoned lock must not unwind across JNI.
 pub(super) fn wake_loop() {
-    if let Some(app) = APP.lock().unwrap().as_ref() {
+    if let Some(app) = APP.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         app.create_waker().wake();
     }
 }
@@ -142,9 +143,13 @@ impl App {
             self.android_refresh_surface();
         }
         if self.gfx.as_ref().is_some_and(|g| g.surface.is_none()) {
-            // The main window is gone. Keep the loop awake only when the companion has something to draw;
-            // `thor_after_frame` sets `next_frame` in that case, and leaves it alone when it does not.
-            if self.next_frame.is_none() {
+            // Upstream returns here and leaves `next_frame` alone, so a backgrounded game does not run
+            // `redraw` (`scene_loads`, `frame_updates`). The only extra wake is a companion that is on and
+            // has a window; `about_to_wait` draws that path, and a touch pulls its timer forward.
+            if self.cfg.second_screen
+                && super::thor::has_window()
+                && (self.next_frame.is_none() || super::thor::touch_pending())
+            {
                 self.next_frame = Some(Instant::now());
             }
             return;
@@ -253,11 +258,7 @@ impl App {
             .as_ref()
             .map_or(1.0, |g| {
                 let from_ctx = g.egui_ctx.pixels_per_point() as f64;
-                if from_ctx > 0.01 {
-                    from_ctx
-                } else {
-                    g.window.scale_factor()
-                }
+                if from_ctx > 0.01 { from_ctx } else { g.window.scale_factor() }
             })
             .max(0.01);
         let pos = egui::pos2((physical.0 / ppp) as f32, (physical.1 / ppp) as f32);
