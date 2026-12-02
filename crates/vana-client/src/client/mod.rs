@@ -22093,6 +22093,13 @@ fn shadow_setup(
     // Lamp shadows (ours, render/lampshadow.rs): the characters drawn this frame cast from the point lights their floors
     // take (the zone's data lights, and with Lighting Enhanced the lamps).
     r.prepare_lamp_shadows(&gfx.gpu, eg.shadows);
+    let shadow_lights = w.lamps.shadow_lights();
+    // Indoors the characters' map falls from the room's lamp as retail's silhouette does, from our character's floor.
+    let own = w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref()).map_or([0; 4], |g| g.lights);
+    let at = seen.get(&w.my_id).map_or(w.pos, |s| s.pos);
+    r.step_room_light(&shadow_lights, own, at, Some(dt * 60.0));
+    // A fixed light's room has no lamp shadows: its map is the one shadow.
+    let lamps_fall = r.lamp_shadows_fall();
     if let Some(ls) = &mut r.lamp_shadow {
         let done = gfx.gpu.mips_done();
         let caster = |(id, s): (&u32, &shadows::Seen)| {
@@ -22100,8 +22107,9 @@ fn shadow_setup(
             let drawn = (*id == w.my_id || w.visible.contains(id)) && !far_out.contains(id);
             drawn.then(|| crate::render::lampshadow::Caster::new(*id, &s.corners, g.lights, g.pose_key))
         };
-        let casters: Vec<_> = if actor_shadows { seen.iter().filter_map(caster).collect() } else { Vec::new() };
-        ls.atlas.update(&w.lamps.shadow_lights(), &casters, camera.eye, camera.view_proj(fg.aspect), dt);
+        let casters: Vec<_> =
+            if actor_shadows && lamps_fall { seen.iter().filter_map(caster).collect() } else { Vec::new() };
+        ls.atlas.update(&shadow_lights, &casters, camera.eye, camera.view_proj(fg.aspect), dt);
         for (id, a) in &mut w.actors {
             if let Some(g) = a.gpu.as_mut() {
                 g.lamp_mask = ls.atlas.mask(*id);

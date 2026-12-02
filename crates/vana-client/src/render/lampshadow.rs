@@ -60,14 +60,15 @@ pub fn slots(level: u32) -> usize {
     }
 }
 
-/// A point light a shadow may fall from: its table slot, place, range and power (intensity x its colour's brightness;
-/// 0 = unlit).
+/// A point light a shadow may fall from: its table slot, place, range, power (intensity x its colour's brightness;
+/// 0 = unlit) and intensity (retail's weight for the silhouette's light, worldshadow::toward_light).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Light {
     pub slot: u32,
     pub pos: Vec3,
     pub range: f32,
     pub power: f32,
+    pub intensity: f32,
 }
 
 impl Light {

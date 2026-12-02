@@ -356,6 +356,74 @@ pub fn sun_direction(dir: Vec3) -> Option<Vec3> {
     Some(d)
 }
 
+/// The way to the light retail's silhouette falls from (FUN_100c94a0, render/shadow.rs `prep`) for a character at `at`
+/// whose floor takes `floor` (table slot + 1, 0 none): of those of `lights` in range, the one weighing most by
+/// 1 / (d^2 Att2) with Att2 = 1 / intensity (1 when unlit), else back against the zone's actor light `actor_dir`
+/// (the direction it travels). One under the level (y down) is held at retail's (0.45, -0.9, 0).
+pub fn toward_light(lights: &[super::lampshadow::Light], floor: [u8; 4], at: Vec3, actor_dir: Vec3) -> Vec3 {
+    let mut best = 0.0;
+    let mut to = Vec3::NEG_Y;
+    for &s in floor.iter().filter(|s| **s != 0) {
+        let Some(l) = lights.iter().find(|l| l.slot + 1 == s as u32) else { continue };
+        let d = l.pos - at;
+        let d2 = d.length_squared();
+        if d2.sqrt() > l.range {
+            continue;
+        }
+        let att2 = if l.intensity > 0.0 { 1.0 / l.intensity } else { 1.0 };
+        let wt = 1.0 / (d2 * att2).max(1e-4);
+        if wt > best {
+            best = wt;
+            to = d;
+        }
+    }
+    if best == 0.0 && actor_dir.length_squared() > 0.0 {
+        to = -actor_dir;
+    }
+    if to.y > 0.0 { Vec3::new(0.45, -0.9, 0.0) } else { to }
+}
+
+/// The room's light for the characters' map indoors, as retail's silhouette eases toward its light (FUN_10033080,
+/// render/shadow.rs `prep`): the raw way to the light eased 0.04 a tick, held to 60 degrees, and the way used eased
+/// again. So walking about a room the shadow turns from the room's lamp as retail's, never two of them, and never pops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomLight {
+    raw: Vec3,
+    dir: Vec3,
+}
+
+impl RoomLight {
+    /// Settled on the way to the light `to` (toward_light), as on arriving.
+    pub fn new(to: Vec3) -> Self {
+        let raw = if to.length_squared() > 0.0 { to } else { Vec3::NEG_Y };
+        Self { raw, dir: Self::nudged(Self::held(raw)) }
+    }
+
+    /// `ticks` (1/60 s) on toward `to`.
+    pub fn step(&mut self, to: Vec3, ticks: f32) {
+        let t = (ticks.max(0.0) * 0.04).min(1.0);
+        self.raw += (to - self.raw) * t;
+        let l = Self::held(self.raw);
+        self.dir = Self::nudged(self.dir + (l - self.dir) * t);
+    }
+
+    /// The direction the light travels, for char_matrix.
+    pub fn travel(&self) -> Vec3 {
+        -self.dir
+    }
+
+    /// Retail's 60 degree rule on a way to the light (any length).
+    fn held(l: Vec3) -> Vec3 {
+        -sun_direction(-l).unwrap_or(Vec3::Y)
+    }
+
+    /// Retail's nudge of the way used off straight down (|x|, |z| < 0.01), unit length.
+    fn nudged(l: Vec3) -> Vec3 {
+        let l = if l.x.abs() < 0.01 && l.z.abs() < 0.01 { Vec3::new(0.01, l.y, l.z) } else { l };
+        l.normalize()
+    }
+}
+
 /// How much of the shadow shows at Vana'diel `minute`: none at 6:00 and 18:00, when the light changes between sun
 /// and moon, rising to full over the 45 minutes either side, so the change of direction is never seen.
 pub fn twilight(minute: f32) -> f32 {
@@ -1421,6 +1489,50 @@ mod tests {
         let high = Vec3::new(0.2, 1.0, 0.1).normalize();
         assert!((sun_direction(high).unwrap() - high).length() < 1e-6);
         assert_eq!(sun_direction(Vec3::new(0.0, -1.0, 0.0)), Some(Vec3::Y));
+    }
+
+    /// The Mog House's room light (0, -3.2, -0.1), range 11, in table slot 0: a character on a floor taking it is
+    /// shadowed from it, one past its range or on a floor without it from the room's light straight down; walking
+    /// across the room the shadow turns a little each tick and settles, never jumping.
+    #[test]
+    fn room_light_follows_the_lamp_as_retails_silhouette() {
+        let lamp = crate::render::lampshadow::Light {
+            slot: 0,
+            pos: Vec3::new(0.0, -3.2, -0.1),
+            range: 11.0,
+            power: 5.0,
+            intensity: 6.0,
+        };
+        let down = Vec3::Y;
+        let at = Vec3::new(4.0, 0.0, 0.0);
+        assert_eq!(toward_light(&[lamp], [1, 0, 0, 0], at, down), lamp.pos - at);
+        assert_eq!(toward_light(&[lamp], [0, 0, 0, 0], at, down), Vec3::NEG_Y);
+        assert_eq!(toward_light(&[lamp], [1, 0, 0, 0], Vec3::new(12.0, 0.0, 0.0), down), Vec3::NEG_Y);
+        // A light under the level: retail's fixed way.
+        assert_eq!(toward_light(&[], [0; 4], at, Vec3::NEG_Y), Vec3::new(0.45, -0.9, 0.0));
+
+        // Settled 4 from the lamp: it falls away from the lamp, held to 60 degrees (the lamp is at 38.7).
+        let r = RoomLight::new(toward_light(&[lamp], [1, 0, 0, 0], at, down));
+        let t = r.travel();
+        assert!(t.x > 0.0 && t.y > 0.0, "{t}");
+        let h = (t.x * t.x + t.z * t.z).sqrt();
+        assert!((t.y.atan2(h).to_degrees() - 60.0).abs() < 0.01, "{t}");
+        // Under the lamp: almost straight down, nudged off it as retail's.
+        let under = RoomLight::new(toward_light(&[lamp], [1, 0, 0, 0], Vec3::new(0.0, 0.0, -0.1), down));
+        assert!(under.travel().y > 0.99, "{}", under.travel());
+
+        // Walking from x 4 to x 12 (past the range, onto the room's light) at 60 fps: each frame's turn is small.
+        let mut r = r;
+        let mut last = r.travel();
+        let mut most = 0.0f32;
+        for k in 0..240 {
+            let p = Vec3::new(4.0 + 8.0 * (k as f32 / 120.0).min(1.0), 0.0, 0.0);
+            r.step(toward_light(&[lamp], [1, 0, 0, 0], p, down), 1.0);
+            most = most.max(r.travel().angle_between(last).to_degrees());
+            last = r.travel();
+        }
+        assert!(most < 3.0, "turned {most} degrees in a frame");
+        assert!(r.travel().angle_between(down).to_degrees() < 1.0, "{}", r.travel());
     }
 
     #[test]
