@@ -117,9 +117,14 @@ fn from_gamma(c: vec3<f32>) -> vec3<f32> {
     return select(pow(c, vec3<f32>(2.2)), c, b.info.z > 0.5);
 }
 
-// PS2 Accuracy: the source is the offscreen target, valid only inside this actor's rect (the rest holds others').
-fn outside(p: vec2<f32>) -> bool {
-    return b.rect.z > 0.0 && (any(p < b.rect.xy) || any(p >= b.rect.xy + b.rect.zw));
+// PS2 Accuracy: the source is the offscreen target, valid only inside this actor's rect (the rest holds others'). A
+// point `q` of it (pixel centres at + 0.5): None outside the rect, else its uv with the bilinear footprint kept inside.
+fn ps2_uv(q: vec2<f32>) -> vec3<f32> {
+    if (any(q < b.rect.xy) || any(q >= b.rect.xy + b.rect.zw)) {
+        return vec3<f32>(0.0);
+    }
+    let s = clamp(q, b.rect.xy + 0.5, b.rect.xy + b.rect.zw - 0.5);
+    return vec3<f32>(s / b.info.xy, 1.0);
 }
 
 // FUN_10038a80: texel (x, y) takes the offscreen target at (x, y) / 256; alpha MODULATE2X(0x80, TEX), test GREATER 0x60.
@@ -133,9 +138,14 @@ fn fs_copy(in: V) -> @location(0) vec4<f32> {
 // copy's, alpha 4 x TEX x the copy's (MODULATE2X / MODULATE4X), test GREATER 0.
 @fragment
 fn fs_halo(in: V) -> @location(0) vec4<f32> {
-    let p = floor(in.clip.xy) - b.offs[in.i].xy;
-    let uv = p / b.info.xy;
-    if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0)) || outside(p)) {
+    var uv = (floor(in.clip.xy) - b.offs[in.i].xy) / b.info.xy;
+    if (b.rect.z > 0.0) {
+        let q = ps2_uv(in.clip.xy - b.offs[in.i].xy);
+        if (q.z == 0.0) {
+            discard;
+        }
+        uv = q.xy;
+    } else if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
         discard;
     }
     let t = textureSampleLevel(src, samp, uv, 0.0);
@@ -152,8 +162,17 @@ fn fs_halo(in: V) -> @location(0) vec4<f32> {
 // FUN_10038e10, the last copy: unshifted, SELECTARG2 (the texel), test GREATER 0x60, no blending.
 @fragment
 fn fs_last(in: V) -> @location(0) vec4<f32> {
-    let t = textureSampleLevel(src, samp, floor(in.clip.xy) / b.info.xy, 0.0);
-    if (t.a <= 96.0 / 255.0 || outside(floor(in.clip.xy))) {
+    var t: vec4<f32>;
+    if (b.rect.z > 0.0) {
+        // PS2 Accuracy: the model's own pixel.
+        if (ps2_uv(in.clip.xy).z == 0.0) {
+            discard;
+        }
+        t = textureLoad(src, vec2<i32>(in.clip.xy), 0);
+    } else {
+        t = textureSampleLevel(src, samp, floor(in.clip.xy) / b.info.xy, 0.0);
+    }
+    if (t.a <= 96.0 / 255.0) {
         discard;
     }
     return t;
