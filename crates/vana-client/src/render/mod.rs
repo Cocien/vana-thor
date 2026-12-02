@@ -39,6 +39,7 @@ pub mod sway;
 pub mod ui;
 pub mod upload;
 pub mod upscale;
+pub mod volfog;
 pub mod weatherfx;
 pub mod worldshadow;
 
@@ -745,6 +746,8 @@ pub struct ZoneRenderer {
     pub water_rain: [f32; 2],
     /// Lamp shadows (render/lampshadow.rs; prepare_lamp_shadows), and their uniform in place while they are off.
     pub lamp_shadow: Option<lampshadow::LampShadows>,
+    /// zone-shot's lamps for the volumetric fog's halos (FFXI_VOLUMETRIC_FOG; the client keeps its own, client/lamps.rs).
+    pub halo_sources: Vec<volfog::Source>,
     lamp_off: wgpu::Buffer,
     /// '#' placements' sampler (globals binding 10).
     clamp_sampler: wgpu::Sampler,
@@ -3475,6 +3478,7 @@ impl ZoneRenderer {
             reflections: None,
             water_rain: [0.0; 2],
             lamp_shadow: None,
+            halo_sources: Vec::new(),
             lamp_off,
             clamp_sampler,
             shadow_level: 1.0,
@@ -6799,6 +6803,15 @@ pub fn render_pngs_post(
     // The scene effects their FFXI_ switches turn on (render/scenefx.rs), over the frame after the post step (and in
     // FFXI_BENCH's frames, so their cost is in its times).
     let fx_want = scenefx::Want::from_env();
+    // FFXI_VOLUMETRIC_FOG's frames are in FFXI_WEATHER's weather (the number or the tag), the mist drifted to
+    // FFXI_VOL_CLOCK seconds (37 by default: the same picture each run); FFXI_VOL_TURN: the camera's eased turning
+    // (radians a second) the halos fade by, for frame sequences.
+    let vol_tag = std::env::var("FFXI_WEATHER")
+        .ok()
+        .map(|v| v.parse::<u16>().map_or(v.clone(), |n| crate::dat::weather::weather_tag(n).to_string()))
+        .unwrap_or_default();
+    let vol_clock = std::env::var("FFXI_VOL_CLOCK").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(37.0);
+    let vol_turn = std::env::var("FFXI_VOL_TURN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
     let mut scene_fx = fx_want.any().then(|| scenefx::SceneFx::new(format));
     if let Some(fx) = scene_fx.as_mut() {
         fx.prepare(&gpu, fx_want, [width, height]);
@@ -6816,6 +6829,23 @@ pub fn render_pngs_post(
             }
             air.kinds[kind].density *= weatherfx::strength_share(fx_want.air.strength);
             fx.set_air(air);
+        }
+        // FFXI_BENCH's frames have no lamp scan: the volume's worst case, every halo it draws, round the target.
+        if fx_want.vol != 0
+            && let Some((camera, ..)) = frames.first()
+        {
+            let ring = (0..volfog::NEAREST).map(|k| {
+                let a = k as f32 * 2.399_963;
+                let r = 4.0 + 1.5 * k as f32;
+                volfog::Source::of(camera.target + Vec3::new(a.cos() * r, -3.0, a.sin() * r), 0x8060_80a0, 1.0, 12.0)
+            });
+            fx.set_volume(&volfog::Volume::full(
+                &vol_tag,
+                fx_want.vol,
+                &ring.collect::<Vec<_>>(),
+                camera.eye,
+                vol_clock,
+            ));
         }
     }
     // FFXI_BENCH=N: the first view N more times after a warm-up, its time a frame printed (GPU-bound offscreen).
@@ -6985,7 +7015,13 @@ pub fn render_pngs_post(
         if let Some((scene, s)) = renderer.snaps.as_ref().filter(|_| fsr3.is_some()) {
             upscale::snap(&mut encoder, scene, &s[2]);
         }
-        if let Some(fx) = &scene_fx {
+        if let Some(fx) = &mut scene_fx {
+            if fx_want.vol != 0 {
+                let src = &renderer.halo_sources;
+                let mut v = volfog::Volume::full(&vol_tag, fx_want.vol, src, camera.eye, vol_clock);
+                v.turn = vol_turn;
+                fx.set_volume(&v);
+            }
             let frame = renderer.fx_frame(camera, width as f32 / height as f32);
             fx.draw(&gpu, &mut encoder, &view, &depth, &frame);
         }

@@ -8820,6 +8820,8 @@ struct World {
     wetness: crate::render::rain::Wetness,
     /// The weather particles (render/weatherfx.rs), followed whether they are on or not.
     air: crate::render::weatherfx::Air,
+    /// The volumetric fog's mist and lamp halos (render/volfog.rs), followed while it is on or fading out.
+    vol: crate::render::volfog::Volume,
     /// Scheduler op 0x7e's env (fx::EnvOp::Static), retail's static env DAT_1065dc10: what the scene is lit by with
     /// no weather object (`weather_off`) or where the zone has no env for the weather. A zone change drops it.
     static_env: Option<crate::dat::weather::Env>,
@@ -11583,6 +11585,7 @@ impl App {
                             weather_off: false,
                             wetness: Default::default(),
                             air: Default::default(),
+                            vol: Default::default(),
                             static_env: None,
                             zone_weather: None,
                             light_ease: Default::default(),
@@ -22616,9 +22619,16 @@ fn world_overlays(
     if let Some(l) = &r.lighting {
         w.air.light = crate::render::weatherfx::light_of(l);
     }
-    if want.any() || w.air.shows() {
+    // The volumetric fog (render/volfog.rs): its mist eases with the weather, its halos with their lamps (the nearest,
+    // from the last scan), and all of it with the setting; drawn while it fades out after the setting goes off.
+    if want.vol != 0 || w.vol.shows() {
+        let tag = w.effects.weather_tag(event::weather(w));
+        w.vol.step(tag, w.zone, want.vol, &w.lamps.halos, (camera.eye, camera.target - camera.eye), wf.dt);
+    }
+    if want.any() || w.air.shows() || w.vol.shows() {
         let fx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
         fx.set_air(w.air);
+        fx.set_volume(&w.vol);
         fx.prepare(&gfx.gpu, want, bg);
         fx.set_rain(w.wetness);
         let frame = r.fx_frame(camera, fg.aspect);

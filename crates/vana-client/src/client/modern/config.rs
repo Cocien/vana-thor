@@ -259,6 +259,7 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Head("Scene"),
             Ours("Bloom"),
             Ours("Fog"),
+            Ours("Volumetric Fog"),
             Ours("Light Shafts"),
             Ours("Depth of Field"),
             Ours("Wet Ground"),

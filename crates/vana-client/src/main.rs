@@ -2195,10 +2195,9 @@ fn main() -> Result<()> {
                         }
                         let on = std::env::var_os("FFXI_NO_LAMPS").is_none();
                         // FFXI_LAMPS_DARK: the shells hidden but no lamp lights (to see what the lights add).
-                        if let Some(l) = lamps
-                            .update(&mut fx, ground.as_ref(), on)
-                            .filter(|_| std::env::var_os("FFXI_LAMPS_DARK").is_none())
-                        {
+                        let new_lamps = lamps.update(&mut fx, ground.as_ref(), on);
+                        zr.halo_sources = lamps.halos.clone();
+                        if let Some(l) = new_lamps.filter(|_| std::env::var_os("FFXI_LAMPS_DARK").is_none()) {
                             println!("lamps: {:?}", l);
                             zr.set_lamps(gpu, &l.iter().map(|l| (l.pos, l.slot)).collect::<Vec<_>>());
                             eg.set_lamps(

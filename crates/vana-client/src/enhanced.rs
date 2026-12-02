@@ -80,6 +80,8 @@ pub struct Enhanced {
     /// 0 Off, 1 Subtle, 2 Strong; the kinds shown (bit n render::weatherfx::LOOKS[n]).
     pub weather_particles: u32,
     pub weather_kinds: u32,
+    /// 0 Off, 1 Subtle, 2 Strong.
+    pub volumetric_fog: u32,
     pub grading: u32,
     pub antialias: u32,
     pub neural: bool,
@@ -114,6 +116,7 @@ impl Enhanced {
         wet_ground: 0,
         weather_particles: 0,
         weather_kinds: crate::render::weatherfx::ALL,
+        volumetric_fog: 0,
         grading: 0,
         antialias: 0,
         neural: false,
@@ -145,6 +148,7 @@ impl Enhanced {
             wet_ground: c.wet_ground,
             weather_particles: c.weather_particles,
             weather_kinds: c.weather_kinds,
+            volumetric_fog: c.volumetric_fog,
             grading: c.grading,
             antialias: c.antialias,
             neural: c.neural,
@@ -218,6 +222,7 @@ impl Enhanced {
         num("WET_GROUND", &mut e.wet_ground)?;
         num("WEATHER_PARTICLES", &mut e.weather_particles)?;
         num("WEATHER_KINDS", &mut e.weather_kinds)?;
+        num("VOLUMETRIC_FOG", &mut e.volumetric_fog)?;
         num("GRADING", &mut e.grading)?;
         num("ANTIALIAS", &mut e.antialias)?;
         flag("NEURAL", &mut e.neural)?;

@@ -495,6 +495,9 @@ pub struct Config {
     pub weather_particles: u32,
     /// Which kinds of weather particles show, bit n for render::weatherfx::LOOKS[n] (all by default).
     pub weather_kinds: u32,
+    /// Volumetric fog (render/volfog.rs): halos in the air round lamps, and a low drifting mist, thicker in fog and
+    /// rain: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub volumetric_fog: u32,
     /// Enhanced Graphics' Shadows (ours, crate::enhanced): 0 Retail (retail's blob / silhouette shadows), 1 Low,
     /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces the
     /// older `actor_shadows`, `shadow_map` and `world_shadows` (migrate_enhanced). The renderer reads it through
@@ -903,6 +906,7 @@ impl Default for Config {
             wet_ground: 0,
             weather_particles: 0,
             weather_kinds: crate::render::weatherfx::ALL,
+            volumetric_fog: 0,
             shadows: 0,
             lighting: 0,
             enhanced_migrated: true,
