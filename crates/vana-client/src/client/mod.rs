@@ -21254,8 +21254,9 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
             }
             // The scene effects on it as on the frames around it, so they fade out with the shot.
             let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
-            if want.any() {
+            if want.any() || w.air.shows() {
                 let sfx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
+                sfx.set_air(w.air);
                 sfx.prepare(&gfx.gpu, want, bg);
                 let frame = r.fx_frame(&cam, aspect);
                 sfx.draw(&gfx.gpu, &mut enc, target, &scene_depth, &frame);
@@ -22596,16 +22597,22 @@ fn world_overlays(
     // Followed with the effect off too, so turning it on after a shower finds the ground as wet as it is.
     w.wetness.step(crate::render::rain::rains(event::weather(w)), wf.dt, w.zone);
     let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
-    // The weather particles (render/weatherfx.rs) ease in and out with the weather and the settings.
-    w.air.step(event::weather(w), w.zone, want.air, wf.dt, camera.eye, camera.target - camera.eye);
+    // The weather particles (render/weatherfx.rs) ease in and out with the weather (the tag table in force names
+    // it), the settings and the sky; they stay drawn while they fade out after the setting is turned off.
+    let view = crate::render::weatherfx::View {
+        eye: camera.eye,
+        forward: camera.target - camera.eye,
+        outdoors: r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed),
+    };
+    w.air.step(w.effects.weather_tag(event::weather(w)), w.zone, want.air, wf.dt, view);
     if let Some(l) = &r.lighting {
         w.air.light = crate::render::weatherfx::light_of(l);
     }
-    if want.any() {
+    if want.any() || w.air.shows() {
         let fx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
+        fx.set_air(w.air);
         fx.prepare(&gfx.gpu, want, bg);
         fx.set_rain(w.wetness);
-        fx.set_air(w.air);
         let frame = r.fx_frame(camera, fg.aspect);
         fx.draw(&gfx.gpu, &mut fg.encoder, &scene_raw, &scene_depth, &frame);
         fg.mark("scene fx");

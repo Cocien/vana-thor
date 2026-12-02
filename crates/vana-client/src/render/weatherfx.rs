@@ -198,7 +198,15 @@ pub const LOOKS: [Look; KINDS] = [
 /// The kind weather `number` (0x057's, or an event's) brings, and whether it is the heavier of the two (1) or not
 /// (0), by its tag (dat::weather::WEATHER_TAGS: retail's weather numbers 4..19).
 pub fn kind_of(number: u16) -> Option<(usize, f32)> {
-    Some(match crate::dat::weather::weather_tag(number) {
+    kind_of_tag(crate::dat::weather::weather_tag(number))
+}
+
+/// The kind a weather `tag` brings (either of retail's two tag tables, dat::weather::WEATHER_TAGS and WEATHER_TAGS_1:
+/// the one in force names the weather the zone shows).
+pub fn kind_of_tag(tag: &str) -> Option<(usize, f32)> {
+    let tag = crate::dat::weather::table_find(1, tag.as_bytes().try_into().ok()?)
+        .map_or(tag, |n| crate::dat::weather::WEATHER_TAGS[n as usize]);
+    Some(match tag {
         "dryw" => (0, 0.0),
         "heat" => (0, 1.0),
         "dust" => (1, 0.0),
@@ -233,8 +241,23 @@ const SLOT: u32 = 16384;
 /// How far ahead of the eye a kind's box is centred, as a share of its `radius`.
 pub const SHIFT: f32 = 0.6;
 
-/// The share of the particles that fade in or out together as the density changes (each at its own place in it).
-const BAND: f32 = 0.15;
+/// The share of the particles that fade in or out together as the density changes (each at its own place in it): at
+/// EASE_SECS a whole change, each particle takes 3 s.
+const BAND: f32 = 0.3;
+
+/// Seconds for the particles to come in after we step outdoors (or the sky comes back), and to go as it goes.
+pub const OUTDOORS_SECS: f32 = 3.0;
+
+/// The camera's motion as the particles take it (units and radians a second): it follows the frames' own with these
+/// time constants, rising (seconds) as well as falling, so a one-frame jolt (a camera snap, collision pushing the eye)
+/// barely counts, and a turn fades the particles out over a few tenths of a second rather than in a frame.
+const MOTION_RISE: f32 = 0.3;
+const MOTION_FALL: f32 = 0.5;
+const MOTION_MAX: [f32; 2] = [30.0, 6.0];
+
+/// Seconds the box's centre takes to follow the camera's forward (it sits ahead of the eye): a turn moves it
+/// slowly, so particles cross its fading shell slowly.
+const AIM_SECS: f32 = 1.5;
 
 /// The wind's direction veers this far each way (radians) over WIND_VEER_SECS, and gusts by this share over
 /// WIND_GUST_SECS: both slow and smooth.
@@ -263,11 +286,24 @@ pub struct Air {
     pub clock: f64,
     /// The zone it is for, whose number also sets the wind's direction.
     pub zone: Option<u16>,
-    /// The camera's motion, as render/reflect.rs's water takes it (units and radians a second, eased down).
+    /// The camera's motion (units and radians a second, eased both ways: MOTION_RISE, MOTION_FALL).
     pub motion: [f32; 2],
     last_view: Option<(Vec3, Vec3)>,
+    /// The way the box's centre lies from the eye (the camera's forward, eased over AIM_SECS).
+    pub aim: Vec3,
+    /// How much is outdoors (a sun or moon in the frame), 0..1, eased over OUTDOORS_SECS.
+    pub outdoors: f32,
     /// The light the zone gives the lit kinds (gamma space).
     pub light: [f32; 3],
+}
+
+/// Where the particles are seen from this frame.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub eye: Vec3,
+    pub forward: Vec3,
+    /// A sun or moon in the frame (scenefx::Frame::sun): outdoors.
+    pub outdoors: bool,
 }
 
 /// What the settings turn on: Weather Particles 0 off, 1 Subtle, 2 Strong, and the kinds (bit n kind n).
@@ -284,13 +320,14 @@ impl Want {
 }
 
 impl Air {
-    /// `dt` seconds on in weather `number` in `zone`, as `want` has the settings, the camera at `eye` looking along
-    /// `forward`. A new zone starts as its weather has it (the particles come in with us), without the ease.
-    pub fn step(&mut self, number: u16, zone: Option<u16>, want: Want, dt: f32, eye: Vec3, forward: Vec3) {
+    /// `dt` seconds on in the weather `tag` names in `zone`, as `want` has the settings, seen from `view`. Every change
+    /// eases: a new zone too starts with none and brings its weather's in over EASE_SECS.
+    pub fn step(&mut self, tag: &str, zone: Option<u16>, want: Want, dt: f32, view: View) {
         let dt = dt.clamp(0.0, 0.5);
-        let now = kind_of(number);
+        let now = kind_of_tag(tag);
         let new_zone = zone != self.zone;
         self.zone = zone;
+        let rate = dt / EASE_SECS;
         for (k, s) in self.kinds.iter_mut().enumerate() {
             let look = &LOOKS[k];
             let (target, heavy) = match now {
@@ -300,19 +337,21 @@ impl Air {
                 _ => (0.0, None),
             };
             if new_zone {
-                s.density = target;
+                // The last zone's particles stay behind; this one's come in.
+                s.density = 0.0;
                 if let Some(h) = heavy {
                     s.heavy = h;
                 }
-            } else {
-                let rate = dt / EASE_SECS;
-                s.density =
-                    if s.density < target { (s.density + rate).min(target) } else { (s.density - rate).max(target) };
-                if let Some(h) = heavy {
-                    s.heavy = if s.heavy < h { (s.heavy + rate).min(h) } else { (s.heavy - rate).max(h) };
-                }
+            }
+            s.density =
+                if s.density < target { (s.density + rate).min(target) } else { (s.density - rate).max(target) };
+            if let Some(h) = heavy {
+                s.heavy = if s.heavy < h { (s.heavy + rate).min(h) } else { (s.heavy - rate).max(h) };
             }
         }
+        let out = dt / OUTDOORS_SECS;
+        self.outdoors = if new_zone { 0.0 } else { self.outdoors };
+        self.outdoors = if view.outdoors { (self.outdoors + out).min(1.0) } else { (self.outdoors - out).max(0.0) };
         self.clock += f64::from(dt);
         let wind = self.wind();
         for (k, s) in self.kinds.iter_mut().enumerate() {
@@ -320,16 +359,23 @@ impl Air {
             let v = velocity(k, s.heavy, wind).as_dvec3();
             s.drift = (s.drift + v * f64::from(dt)).rem_euclid(DVec3::splat(side));
         }
-        // How fast the camera moves and turns (the particles fade while they sweep across the screen).
-        let forward = forward.try_normalize().unwrap_or(Vec3::Z);
-        if let Some((e0, f0)) = self.last_view.filter(|_| dt > 1e-4 && !new_zone) {
+        // How fast the camera moves and turns (the particles fade while they sweep across the screen), and where the
+        // box's centre lies.
+        let forward = view.forward.try_normalize().unwrap_or(Vec3::Z);
+        if new_zone || self.aim == Vec3::ZERO {
+            self.aim = forward;
+        } else {
+            let k = 1.0 - (-dt / AIM_SECS).exp();
+            self.aim = self.aim.lerp(forward, k).try_normalize().unwrap_or(forward);
+        }
+        if new_zone {
+            self.motion = [0.0; 2];
+        } else if let Some((e0, f0)) = self.last_view.filter(|_| dt > 1e-4) {
             let turn = f0.angle_between(forward);
             let turn = if turn.is_finite() { turn } else { 0.0 };
-            self.motion = super::reflect::motion_after(self.motion, eye.distance(e0) / dt, turn / dt, dt);
-        } else if new_zone {
-            self.motion = [0.0; 2];
+            self.motion = motion_after(self.motion, view.eye.distance(e0) / dt, turn / dt, dt);
         }
-        self.last_view = Some((eye, forward));
+        self.last_view = Some((view.eye, forward));
     }
 
     /// The wind this moment (units a second along x and z, before each kind's share): a direction of the zone's own,
@@ -342,14 +388,14 @@ impl Air {
         [(a.cos() * g) as f32, (a.sin() * g) as f32]
     }
 
-    /// Whether any kind shows now.
+    /// Whether any kind shows now (outdoors or not).
     pub fn shows(&self) -> bool {
         self.kinds.iter().any(|k| k.density > 0.0)
     }
 
     /// The kinds (all) showing in full, the wind still: zone-shot's frames (FFXI_WEATHER_PARTICLES).
     pub fn full(kind: usize, heavy: f32, clock: f64) -> Self {
-        let mut a = Self { clock, light: [1.0; 3], ..Default::default() };
+        let mut a = Self { clock, light: [1.0; 3], outdoors: 1.0, ..Default::default() };
         a.kinds[kind] = KindState {
             density: LOOKS[kind].light_share + (1.0 - LOOKS[kind].light_share) * heavy,
             heavy,
@@ -357,6 +403,17 @@ impl Air {
         };
         a
     }
+}
+
+/// The camera's motion after a frame `dt` seconds on (`prev` lately, `speed` and `turn` this frame's, capped):
+/// followed with MOTION_RISE going up and MOTION_FALL coming down.
+fn motion_after(prev: [f32; 2], speed: f32, turn: f32, dt: f32) -> [f32; 2] {
+    let follow = |p: f32, x: f32, cap: f32| {
+        let x = if x.is_finite() { x.min(cap) } else { cap };
+        let tau = if x > p { MOTION_RISE } else { MOTION_FALL };
+        p + (x - p) * (1.0 - (-dt / tau).exp())
+    };
+    [follow(prev[0], speed, MOTION_MAX[0]), follow(prev[1], turn, MOTION_MAX[1])]
 }
 
 /// Kind `k`'s velocity this moment at `heavy` in `wind` (units a second; y down).
@@ -368,14 +425,14 @@ fn velocity(k: usize, heavy: f32, wind: [f32; 2]) -> Vec3 {
 }
 
 /// The uniform's floats: the frame's part, then each kind's.
-const HEAD: usize = 16 + 4 * 5;
+const HEAD: usize = 16 + 4 * 6;
 const PER_KIND: usize = 4 * 7;
 pub const UNIFORM_FLOATS: usize = HEAD + PER_KIND * KINDS;
 
 /// The pass's uniform and each kind's instance count for `frame` drawn at `size` (pixels), or None when there is
-/// nothing to draw: no kind showing, or indoors (no sun or moon in the frame).
+/// nothing to draw: no kind showing, or indoors (no sun or moon in the frame, eased: Air::outdoors).
 pub fn uniform(frame: &Frame, size: [u32; 2], air: &Air) -> Option<([f32; UNIFORM_FLOATS], [u32; KINDS])> {
-    if !air.shows() || frame.sun.is_none() {
+    if !air.shows() || air.outdoors <= 0.0 {
         return None;
     }
     let vp = frame.view_proj;
@@ -398,7 +455,9 @@ pub fn uniform(frame: &Frame, size: [u32; 2], air: &Air) -> Option<([f32; UNIFOR
     u[20..24].copy_from_slice(&[size[0] as f32, size[1] as f32, air.motion[0], air.motion[1]]);
     u[24..28].copy_from_slice(&[right.x, right.y, right.z, fog_start]);
     u[28..32].copy_from_slice(&[up.x, up.y, up.z, fog_end]);
-    u[32..36].copy_from_slice(&[fwd.x, fwd.y, fwd.z, 0.0]);
+    u[32..36].copy_from_slice(&[fwd.x, fwd.y, fwd.z, air.outdoors]);
+    let aim = if air.aim == Vec3::ZERO { fwd } else { air.aim };
+    u[36..40].copy_from_slice(&[aim.x, aim.y, aim.z, 0.0]);
     let wind = air.wind();
     let mut counts = [0u32; KINDS];
     for (k, s) in air.kinds.iter().enumerate() {
@@ -407,7 +466,7 @@ pub fn uniform(frame: &Frame, size: [u32; 2], air: &Air) -> Option<([f32; UNIFOR
         let side = 2.0 * f64::from(l.radius);
         // Where the box starts this frame: the drift less the box's centre ahead of the eye, wrapped (in f64: the eye
         // can be far out).
-        let centre = (eye + fwd * (SHIFT * l.radius)).as_dvec3();
+        let centre = (eye + aim * (SHIFT * l.radius)).as_dvec3();
         let base = (s.drift - centre).rem_euclid(DVec3::splat(side));
         let cycles = (air.clock / f64::from(l.life)).rem_euclid(1024.0);
         u[o..o + 4].copy_from_slice(&[base.x as f32, base.y as f32, base.z as f32, cycles as f32]);
@@ -469,15 +528,17 @@ struct U {
     right: vec4<f32>,
     // xyz: the camera's up; w: retail's fog end.
     up: vec4<f32>,
-    // xyz: the camera's forward.
+    // xyz: the camera's forward; w: how much is outdoors, 0..1.
     fwd: vec4<f32>,
+    // xyz: the way the boxes' centres lie from the eye (the forward, eased).
+    aim: vec4<f32>,
     kinds: array<Kind, 6>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var depth: texture_2d<f32>;
 
 const SLOT: u32 = 16384u;
-const BAND: f32 = 0.15;
+const BAND: f32 = 0.3;
 // The least a particle is drawn across (pixels).
 const MIN_PX: f32 = 2.5;
 // Closer than NEAR.x it is gone, from NEAR.y it is whole (units).
@@ -542,14 +603,16 @@ struct VOut {
     let p = start + kd.base.xyz + kd.vel.xyz * own * age + sway;
     // Wrapped into the box around its centre ahead of the eye; `off` from the eye.
     let in_box = p - 2.0 * r * floor((p + r) / (2.0 * r));
-    let off = in_box + u.fwd.xyz * kd.extra.w;
+    let off = in_box + u.aim.xyz * kd.extra.w;
     let dist = length(off);
     let ahead = dot(off, u.fwd.xyz);
     if (ahead < 0.05) { return o; }
+    // Faded toward the camera's plane rather than cut there (a streak's quad reaches past its middle).
+    var a = smoothstep(0.05, 0.6, ahead) * u.fwd.w;
     // Faded: in and out over its life, well inside the box's faces, close to the camera, in retail's fog, and while
     // it sweeps across the screen fast.
     let fade = min(kd.shape.z, life * 0.5);
-    var a = dens * smoothstep(0.0, fade, age) * smoothstep(0.0, fade, life - age);
+    a *= dens * smoothstep(0.0, fade, age) * smoothstep(0.0, fade, life - age);
     a *= 1.0 - smoothstep(0.5 * r, 0.95 * r, length(in_box));
     a *= smoothstep(NEAR.x, NEAR.y, dist);
     a *= clamp((u.up.w - ahead) / max(u.up.w - u.right.w, 1e-3), 0.0, 1.0);
@@ -572,17 +635,20 @@ struct VOut {
     var ay = u.up.xyz;
     var shape = 0u;
     let speed = length(kd.vel.xyz);
-    if (streak && speed > 1e-3) {
+    if (streak && speed <= 1e-3) { return o; }
+    if (streak) {
         // Long and thin along the wind, its face to the camera.
         let along = kd.vel.xyz / speed;
+        // Fading out as the wind lines up with the eye's ray (it would shrink to a dot), never turning round.
         let side = cross(along, off / max(dist, 1e-3));
-        if (length(side) > 1e-3) {
-            ax = along;
-            ay = normalize(side);
-            half_l = max(half_l, 0.5 * kd.sway.w);
-            cover *= STREAK_COVER;
-            shape = 1u;
-        }
+        let side_len = length(side);
+        a *= smoothstep(0.1, 0.35, side_len);
+        if (a <= 0.0) { return o; }
+        ax = along;
+        ay = side / side_len;
+        half_l = max(half_l, 0.5 * kd.sway.w);
+        cover *= STREAK_COVER;
+        shape = 1u;
     } else if (kd.extra.y > 0.0) {
         // A leaf: an oval turning slowly as it tumbles.
         let turn = 6.2831853 * kd.extra.y * (0.6 + 0.8 * unit(h1 ^ 0x2545f491u)) * age + ph.x;
@@ -797,43 +863,70 @@ mod tests {
 
     const STRONG: Want = Want { strength: 2, kinds: ALL };
 
-    fn snow(heavy: bool) -> u16 {
-        if heavy { 13 } else { 12 }
+    fn snow(heavy: bool) -> &'static str {
+        if heavy { "bliz" } else { "snow" }
     }
 
+    const OUT: View = View { eye: Vec3::ZERO, forward: Vec3::Z, outdoors: true };
+
     #[test]
-    fn eases_in_and_out_and_starts_a_zone_as_it_is() {
+    fn everything_eases() {
         let mut a = Air::default();
-        a.step(snow(false), Some(100), STRONG, 1.0 / 60.0, Vec3::ZERO, Vec3::Z);
-        assert_eq!(a.kinds[3].density, LOOKS[3].light_share, "a new zone in snow starts snowing");
+        // A new zone in snow: none at first, all there after EASE_SECS.
+        a.step(snow(false), Some(100), STRONG, 1.0 / 60.0, OUT);
+        assert!(a.kinds[3].density < 0.01 && a.outdoors < 0.01, "{:?}", a.kinds[3]);
+        for _ in 0..40 {
+            a.step(snow(false), Some(100), STRONG, 0.5, OUT);
+        }
+        assert_eq!((a.kinds[3].density, a.outdoors), (LOOKS[3].light_share, 1.0));
         // The blizzard comes in over EASE_SECS.
-        a.step(snow(true), Some(100), STRONG, 0.5, Vec3::ZERO, Vec3::Z);
+        a.step(snow(true), Some(100), STRONG, 0.5, OUT);
         assert!((a.kinds[3].heavy - 0.05).abs() < 1e-5 && a.kinds[3].density < 0.51, "{:?}", a.kinds[3]);
         for _ in 0..40 {
-            a.step(snow(true), Some(100), STRONG, 0.5, Vec3::ZERO, Vec3::Z);
+            a.step(snow(true), Some(100), STRONG, 0.5, OUT);
         }
         assert_eq!((a.kinds[3].density, a.kinds[3].heavy), (1.0, 1.0));
-        // Fine weather: it goes over EASE_SECS, the heavy kept as it fades.
-        a.step(0, Some(100), STRONG, 0.5, Vec3::ZERO, Vec3::Z);
+        // Indoors: the particles go over OUTDOORS_SECS, the snow kept for when we step out.
+        a.step(snow(true), Some(100), STRONG, 0.5, View { outdoors: false, ..OUT });
+        assert!((a.outdoors - (1.0 - 0.5 / OUTDOORS_SECS)).abs() < 1e-5);
+        // Fine weather: they go over EASE_SECS, the heavy kept as they fade.
+        a.step("fine", Some(100), STRONG, 0.5, OUT);
         assert!(a.kinds[3].density > 0.9 && a.kinds[3].heavy == 1.0);
         for _ in 0..30 {
-            a.step(0, Some(100), STRONG, 0.5, Vec3::ZERO, Vec3::Z);
+            a.step("fine", Some(100), STRONG, 0.5, OUT);
         }
         assert!(!a.shows());
-        // A kind turned off goes as its weather ending would; the setting off, all go.
-        a.step(snow(false), Some(101), Want { strength: 1, kinds: ALL & !(1 << 3) }, 0.1, Vec3::ZERO, Vec3::Z);
-        assert!(!a.shows());
-        a.step(snow(false), Some(102), Want { strength: 0, kinds: ALL }, 0.1, Vec3::ZERO, Vec3::Z);
-        assert!(!a.shows());
-        a.step(snow(false), Some(103), Want { strength: 1, kinds: ALL }, 0.1, Vec3::ZERO, Vec3::Z);
+        // A kind turned off, or the setting, eases out the same way.
+        for _ in 0..40 {
+            a.step(snow(false), Some(101), Want { strength: 1, kinds: ALL }, 0.5, OUT);
+        }
         assert!((a.kinds[3].density - 0.4 * LOOKS[3].light_share).abs() < 1e-6);
+        a.step(snow(false), Some(101), Want { strength: 1, kinds: ALL & !(1 << 3) }, 0.5, OUT);
+        assert!(a.shows() && a.kinds[3].density < 0.4 * LOOKS[3].light_share);
+        a.step(snow(false), Some(101), Want { strength: 0, kinds: ALL }, 20.0 * EASE_SECS, OUT);
+        assert!(a.shows(), "dt is capped: no jump");
+        // Retail's second tag table names the same weathers.
+        assert_eq!(kind_of_tag("sno1"), Some((3, 0.0)));
+    }
+
+    /// A one-frame jolt of the camera barely moves the motion; a turn held brings it up over a few tenths.
+    #[test]
+    fn motion_rises_slowly() {
+        let m = motion_after([0.0; 2], 30.0, 6.0, 1.0 / 60.0);
+        assert!(m[0] < 2.0 && m[1] < 0.35, "{m:?}");
+        let mut m = [0.0; 2];
+        for _ in 0..18 {
+            m = motion_after(m, 0.0, 2.0, 1.0 / 60.0);
+        }
+        assert!(m[1] > 1.0 && m[1] < 1.5, "{m:?}");
+        assert_eq!(motion_after([0.0; 2], f32::NAN, f32::INFINITY, 0.01)[1], 6.0 * (1.0 - (-0.01f32 / 0.3).exp()));
     }
 
     #[test]
     fn drift_wraps_and_stays_small() {
         let mut a = Air::default();
         for _ in 0..100_000 {
-            a.step(snow(true), Some(5), STRONG, 0.05, Vec3::ZERO, Vec3::Z);
+            a.step(snow(true), Some(5), STRONG, 0.05, OUT);
         }
         let side = 2.0 * f64::from(LOOKS[3].radius);
         let d = a.kinds[3].drift;
@@ -857,7 +950,7 @@ mod tests {
         let f = frame(Vec3::ZERO, Vec3::Z);
         assert!(uniform(&f, [64, 36], &Air::default()).is_none());
         let a = Air::full(3, 1.0, 1.0);
-        assert!(uniform(&Frame { sun: None, ..f }, [64, 36], &a).is_none());
+        assert!(uniform(&f, [64, 36], &Air { outdoors: 0.0, ..a }).is_none());
         let (u, n) = uniform(&f, [64, 36], &a).unwrap();
         assert_eq!(n, [0, 0, 0, LOOKS[3].count, 0, 0]);
         // Pixels a unit across one unit ahead: 18 / tan(0.4).
@@ -963,10 +1056,18 @@ mod tests {
                         let a = turn * t;
                         (eye, eye + Vec3::new(a.sin(), 0.15, a.cos()))
                     };
+                    // In the weather a while first (it eases in), the camera still.
+                    let tag = crate::dat::weather::weather_tag(number);
+                    let (eye, target) = cam_at(0.0);
+                    for _ in 0..(EASE_SECS * 1.5) as usize * fps {
+                        let view = View { eye, forward: target - eye, outdoors: true };
+                        air.step(tag, Some(100), STRONG, 1.0 / fps as f32, view);
+                    }
                     for f in 0..frames {
                         let t = f as f32 / fps as f32;
                         let (eye, target) = cam_at(t);
-                        air.step(number, Some(100), STRONG, 1.0 / fps as f32, eye, target - eye);
+                        let view = View { eye, forward: target - eye, outdoors: true };
+                        air.step(tag, Some(100), STRONG, 1.0 / fps as f32, view);
                         let fr = frame(eye, target);
                         let mut enc = gpu.device.create_command_encoder(&Default::default());
                         for (k, (tex, view)) in [(&black, &black_view), (&white, &white_view)].into_iter().enumerate() {

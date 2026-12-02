@@ -184,14 +184,17 @@ impl SceneFx {
         } else {
             self.rain.get_or_insert_with(|| Rain::new(gpu, self.format)).set_strength(want.wet);
         }
-        if want.air.any() {
+        // Kept while the particles fade out after the setting goes off (Air::shows; never on a gated adapter, whose
+        // setting is always off, so none ever shows).
+        if want.air.any() || self.air_state.shows() {
             self.air.get_or_insert_with(|| WeatherFx::new(gpu, self.format));
         } else {
             self.air = None;
         }
     }
 
-    /// The weather particles' state for the frames drawn next.
+    /// The weather particles' state for the frames drawn next (set before `prepare`, which keeps the pass while any
+    /// show).
     pub fn set_air(&mut self, air: super::weatherfx::Air) {
         self.air_state = air;
     }
