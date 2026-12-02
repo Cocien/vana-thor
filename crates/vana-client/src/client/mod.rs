@@ -8818,6 +8818,8 @@ struct World {
     /// The ground's wetness in the rain (render/rain.rs), followed whether Wet Ground is on or not; a new login starts
     /// it afresh.
     wetness: crate::render::rain::Wetness,
+    /// The weather particles (render/weatherfx.rs), followed whether they are on or not.
+    air: crate::render::weatherfx::Air,
     /// Scheduler op 0x7e's env (fx::EnvOp::Static), retail's static env DAT_1065dc10: what the scene is lit by with
     /// no weather object (`weather_off`) or where the zone has no env for the weather. A zone change drops it.
     static_env: Option<crate::dat::weather::Env>,
@@ -11580,6 +11582,7 @@ impl App {
                             weather_chain: Vec::new(),
                             weather_off: false,
                             wetness: Default::default(),
+                            air: Default::default(),
                             static_env: None,
                             zone_weather: None,
                             light_ease: Default::default(),
@@ -22593,10 +22596,16 @@ fn world_overlays(
     // Followed with the effect off too, so turning it on after a shower finds the ground as wet as it is.
     w.wetness.step(crate::render::rain::rains(event::weather(w)), wf.dt, w.zone);
     let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    // The weather particles (render/weatherfx.rs) ease in and out with the weather and the settings.
+    w.air.step(event::weather(w), w.zone, want.air, wf.dt, camera.eye, camera.target - camera.eye);
+    if let Some(l) = &r.lighting {
+        w.air.light = crate::render::weatherfx::light_of(l);
+    }
     if want.any() {
         let fx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
         fx.prepare(&gfx.gpu, want, bg);
         fx.set_rain(w.wetness);
+        fx.set_air(w.air);
         let frame = r.fx_frame(camera, fg.aspect);
         fx.draw(&gfx.gpu, &mut fg.encoder, &scene_raw, &scene_depth, &frame);
         fg.mark("scene fx");

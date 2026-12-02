@@ -490,6 +490,11 @@ pub struct Config {
     /// Wet ground while it rains: the ground outdoors darkens and shines, with rain ripples and puddles
     /// (render/rain.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub wet_ground: u32,
+    /// Weather particles around the camera (render/weatherfx.rs): embers, dust and sand, leaves and wind streaks,
+    /// snow, aurora motes and gloom ash by the zone's weather: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub weather_particles: u32,
+    /// Which kinds of weather particles show, bit n for render::weatherfx::LOOKS[n] (all by default).
+    pub weather_kinds: u32,
     /// Enhanced Graphics' Shadows (ours, crate::enhanced): 0 Retail (retail's blob / silhouette shadows), 1 Low,
     /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces the
     /// older `actor_shadows`, `shadow_map` and `world_shadows` (migrate_enhanced). The renderer reads it through
@@ -896,6 +901,8 @@ impl Default for Config {
             god_rays: 0,
             depth_of_field: 0,
             wet_ground: 0,
+            weather_particles: 0,
+            weather_kinds: crate::render::weatherfx::ALL,
             shadows: 0,
             lighting: 0,
             enhanced_migrated: true,

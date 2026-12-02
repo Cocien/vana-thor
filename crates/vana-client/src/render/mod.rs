@@ -39,6 +39,7 @@ pub mod sway;
 pub mod ui;
 pub mod upload;
 pub mod upscale;
+pub mod weatherfx;
 pub mod worldshadow;
 
 use crate::dat::zone::ZoneScene;
@@ -6764,6 +6765,17 @@ pub fn render_pngs_post(
         fx.prepare(&gpu, fx_want, [width, height]);
         // FFXI_WET_GROUND's frames are soaked, the ripples caught at a fixed moment (the same picture each run).
         fx.set_rain(rain::Wetness::soaked(1.3));
+        // FFXI_WEATHER_PARTICLES's frames show the kind FFXI_WEATHER (the weather's number) brings, in full, at a
+        // fixed moment, lit by the first frame's light.
+        let weather = std::env::var("FFXI_WEATHER").ok().and_then(|v| v.parse::<u16>().ok());
+        if let Some((kind, heavy)) = weather.and_then(weatherfx::kind_of).filter(|_| fx_want.air.any()) {
+            let mut air = weatherfx::Air::full(kind, heavy, 37.0);
+            if let Some(l) = frames.first().and_then(|f| f.2.as_ref()) {
+                air.light = weatherfx::light_of(l);
+            }
+            air.kinds[kind].density *= weatherfx::strength_share(fx_want.air.strength);
+            fx.set_air(air);
+        }
     }
     // FFXI_BENCH=N: the first view N more times after a warm-up, its time a frame printed (GPU-bound offscreen).
     if let (Some(n), Some((camera, _, lighting))) =
