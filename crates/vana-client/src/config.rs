@@ -490,6 +490,9 @@ pub struct Config {
     /// Wet ground while it rains: the ground outdoors darkens and shines, with rain ripples and puddles
     /// (render/rain.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub wet_ground: u32,
+    /// PS2 Accuracy (ours): draws what the PC version draws differently from the PS2 as the PS2 does (the gear shine at
+    /// the PS2's strength and mapping first). Off (retail) by default. Not a retail option.
+    pub ps2_accuracy: bool,
     /// Weather particles around the camera (render/weatherfx.rs): embers, dust and sand, leaves and wind streaks,
     /// snow, aurora motes and gloom ash by the zone's weather: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub weather_particles: u32,
@@ -904,6 +907,7 @@ impl Default for Config {
             god_rays: 0,
             depth_of_field: 0,
             wet_ground: 0,
+            ps2_accuracy: false,
             weather_particles: 0,
             weather_kinds: crate::render::weatherfx::ALL,
             volumetric_fog: 0,

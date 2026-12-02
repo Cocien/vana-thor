@@ -50,6 +50,7 @@ pub struct Settings {
     pub wet_ground: u32,
     pub weather_particles: u32,
     pub weather_kinds: u32,
+    pub ps2_accuracy: bool,
     pub timers_dock: u32,
     pub minimap_dock: u32,
     pub minimap_size: u32,
@@ -121,6 +122,7 @@ impl Settings {
             wet_ground: c.wet_ground,
             weather_particles: c.weather_particles,
             weather_kinds: c.weather_kinds,
+            ps2_accuracy: c.ps2_accuracy,
             timers_dock: c.timers_dock,
             minimap_dock: c.minimap_dock,
             minimap_size: c.minimap_size,
@@ -187,6 +189,7 @@ impl Settings {
         c.wet_ground = self.wet_ground;
         c.weather_particles = self.weather_particles;
         c.weather_kinds = self.weather_kinds;
+        c.ps2_accuracy = self.ps2_accuracy;
         c.timers_dock = self.timers_dock;
         c.minimap_dock = self.minimap_dock;
         c.minimap_size = self.minimap_size;
@@ -330,6 +333,8 @@ enum Val {
     WeatherParticles,
     /// One kind of them (config `weather_kinds`, bit n render::weatherfx::LOOKS[n]).
     WeatherKind(usize),
+    /// Enhanced Graphics' PS2 Accuracy (config `ps2_accuracy`), on the Effects page.
+    Ps2Accuracy,
     TimersDock,
     MinimapDock,
     MinimapSize,
@@ -690,9 +695,9 @@ const fn weather_rows() -> [SRow; crate::render::weatherfx::KINDS] {
 }
 
 /// The rows on other pages that are Enhanced Graphics' (left out on an adapter that can't run it): Anti-aliasing and
-/// Neural Rendering on Upscaling, Material Maps on Textures (Enhanced World holds Graphics Quality in its place).
+/// Neural Rendering on Upscaling, Material Maps on Textures, PS2 Accuracy on Effects (Enhanced World holds Graphics Quality in its place).
 fn enhanced_row(v: &Val) -> bool {
-    matches!(v, Val::Neural | Val::Antialias | Val::MaterialMaps)
+    matches!(v, Val::Neural | Val::Antialias | Val::MaterialMaps | Val::Ps2Accuracy)
 }
 
 const TABS: [&str; 18] = [
@@ -838,6 +843,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Graphics Stabilization",
             "Retail's fix for glitches on some old graphics cards. It only changes the moving shine some spells and effects put on characters. Leave it Off unless that shine looks broken.",
             Tool("0040"),
+            OFF_ON,
+            Now,
+        ),
+        row(
+            "PS2 Accuracy",
+            "Draws some things as the PlayStation 2 version did, where the PC version changed them: the shine on metal armour and weapons is as strong as on the PS2, and the gleam of light on gear takes the light's colour and the PS2's tighter spot (not retail).",
+            Ps2Accuracy,
             OFF_ON,
             Now,
         ),
@@ -1017,7 +1029,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
     const ENHANCED_WORLD: &[SRow] = &[
         row(
             "Graphics Quality",
-            "Sets the Enhanced Graphics rows together. Retail is the game's own look; Balanced, High and Ultra each look better and cost more speed and video memory. Any row can still be changed on its own, and this then shows Custom. Depth of Field, Colour Grading, Material Maps, Upscaling, Neural Rendering, the grass's size, range and plants and the weather kinds are left as you set them (not retail).",
+            "Sets the Enhanced Graphics rows together. Retail is the game's own look; Balanced, High and Ultra each look better and cost more speed and video memory. Any row can still be changed on its own, and this then shows Custom. Depth of Field, Colour Grading, Material Maps, PS2 Accuracy, Upscaling, Neural Rendering, the grass's size, range and plants and the weather kinds are left as you set them (not retail).",
             Quality,
             &[(0, "Retail"), (1, "Balanced"), (2, "High"), (3, "Ultra")],
             Now,
@@ -1677,6 +1689,7 @@ impl SettingsUi {
             Val::Shadows => self.s.shadows,
             Val::NightShadows => self.s.night_shadows,
             Val::Ssao => self.s.ssao as u32,
+            Val::Ps2Accuracy => self.s.ps2_accuracy as u32,
             Val::IndirectLight => self.s.indirect_light as u32,
             Val::Grass => self.s.grass,
             Val::GrassHeight => self.s.grass_height,
@@ -1787,6 +1800,7 @@ impl SettingsUi {
             Val::Shadows => self.s.shadows = x,
             Val::NightShadows => self.s.night_shadows = x,
             Val::Ssao => self.s.ssao = x != 0,
+            Val::Ps2Accuracy => self.s.ps2_accuracy = x != 0,
             Val::IndirectLight => self.s.indirect_light = x != 0,
             Val::Grass => self.s.grass = x,
             Val::GrassHeight => self.s.grass_height = x,
