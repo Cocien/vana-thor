@@ -848,7 +848,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "PS2 Accuracy",
-            "Draws some things as the PlayStation 2 version did, where the PC version changed them: the shine on metal armour and weapons is as strong as on the PS2, and the gleam of light on gear is broader and softer and takes the light's colour (not retail).",
+            "Draws some things as the PlayStation 2 version did, where the PC version changed them: the shine on metal armour and weapons is as strong as on the PS2, the gleam of light on gear is broader and softer and takes the light's colour, and the glow round avatars and some trusts is drawn from the full-size model, so it stays sharp and stands clear of it (not retail).",
             Ps2Accuracy,
             OFF_ON,
             Now,
