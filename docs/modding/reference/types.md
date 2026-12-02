@@ -26,7 +26,8 @@ Your character, as `game.player()` returns it. Fields that need data from the se
 | `main_level` | `integer?` | Main job level. |
 | `sub_job` | `integer?` | Support job id. |
 | `sub_level` | `integer?` | Support job level. |
-| `target` | `integer?` | Your target's server id; nil without a target. |
+| `target` | `integer?` | Your target's server id; nil without a target. While a sub-target prompt's cursor is in the world (`<st>`, `<stnpc>`...), this is the cursor's pick. |
+| `main_target` | `integer?` | Your target apart from a sub-target prompt: while the prompt's cursor is the target, the one it gives back when it closes; otherwise the same as `target`. |
 | `focus_target` | `integer?` | The focus target's server id (`/focustarget`: a member of your party, not you); nil without one. |
 | `pet` | `integer?` | Your pet's server id (an avatar, wyvern, jug pet, automaton or luopan), as your status names it, while it is here; nil without one. |
 | `last_target` | `integer?` | The target before the current one, while it is here and can be targeted; nil otherwise. |
@@ -109,8 +110,8 @@ A party or alliance member, from `game.party()`. Members in another zone are lis
 | `mpp` | `integer` | MP percent. |
 | `zone` | `integer` | The member's zone id, as the server last gave it. |
 | `in_zone` | `boolean` | The member is in your zone. |
-| `main_job` | `integer` | Main job id. |
-| `main_level` | `integer` | Main job level. |
+| `main_job` | `integer` | Main job id. When the server sends 0, your row takes your jobs from your character, and a trust's come from the client's list, by the trust's model, with both levels 0. |
+| `main_level` | `integer` | Main job level (0 for a trust's jobs from that list). |
 | `sub_job` | `integer` | Support job id. |
 | `sub_level` | `integer` | Support job level. |
 | `leader` | `boolean` | The member leads its party. |

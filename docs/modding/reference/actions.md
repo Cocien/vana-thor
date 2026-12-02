@@ -2001,3 +2001,22 @@ end)
 ```
 
 The direction is kept to 256 steps a circle. You keep facing it while you stand still, until you move, lock on, or the camera turns you.
+
+## `actions.when_done`
+
+```lua
+actions.when_done(fn) -> nil
+```
+
+Registers `fn` to run once when the current [`game.pending()`](game.md#gamepending) ask finishes on the wire: the action completes (`answered`), is interrupted (`interrupted`), refused, times out (`quiet`), or is superseded (`replaced`). For spells and weapon skills, `answered` means the finish packet, not the cast/skill start. A spell or item stopped by paralysis or intimidation is `interrupted`; an ability stopped by paralysis ends `quiet`, since the server's packet for it does not name the ability. The argument is a table with `state` (`answered`, `interrupted`, `refused`, `quiet`, `replaced`, or `idle` if nothing was pending when it fired). `idle` also means the command never went to the server: the client refused it itself (no MP, recast, a menu check), so check for it before treating the action as done.
+
+**Needs** `actions` or `automation`, like other `actions.*` calls.
+
+**Example**
+
+```lua
+actions.cast(spell_id, "<me>")
+actions.when_done(function(r)
+  if r.state == "answered" then chat.add("Cast finished.") end
+end)
+```

@@ -22447,6 +22447,9 @@ Checked in Steven's unpacked FFXiMain.dll (sha256 8097dbf8..., 2026-11-03).
   event ended in the same VM tick and finish() dropped the pending motion, so neither the motion nor its effect side
   ever started. FUN_100b2f80 calls vtable +0x298 at once (op 0x2c plays only from files the actor already has), so
   the Motion handler now starts op 0x2c right away (actmotion::start_pending). The fx task outlives the event end.
+- 2026-11-30: FUN_100b2f80 is not op 0x2c's handler in FFXiMain 30261102_0 (the address is inside another
+  function there); the handler is FUN_100b4c20 (case 0x2c of the dispatcher FUN_100bc280). What this entry says of it
+  holds for FUN_100b4c20. See "Event op 0x2c on a door".
 
 ## Send Rate and zone preloading (2026-11-04, ours, not retail)
 
@@ -25268,3 +25271,76 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
   client.
 - Tests: fx::elem::lit_tests::two_light_cases, render::effects::tests::gpu_ground_proj_light (the second direction),
   lit_mode_by_config_and_zone.
+
+## Mods take the pad's sticks and read its button settings (ours, 2026-11-26)
+- `input.take_sticks(movement, camera)` (input.capture): gamepad.rs zeroes the taken pair of `read`'s stick values
+  (camera X / Y, movement X / Y) before they become the frame's stick bytes, so the character stands and the camera
+  holds while a mod's own map scrolls with them. Per mod (ModState::sticks_taken, gone with the VM); pad_filter gives
+  the union over running mods with the permission, nothing while no XInput pad plays.
+- A taken stick also loses its slots' bits from the frame's pad word (`untaken`: 21 ..= 24 movement, 17 ..= 20
+  camera). A button on a stick slot sets the slot's bit and ±127 over the axis (FUN_10005a40), and Input::axis reads
+  the walk (4 / 5) and the camera (6 / 7 / 0x7c) from the bit as well as the byte, so with move right on d-pad right
+  the byte alone left the character walking under the mod's map. `move_x` .. `cam_y` are from before the taking and
+  keep the button's push. A movement stick switched to the d-pad (slot 25 held, or stick mode 1) is d-pad bits and
+  zero movement bytes: not taken (test taken_sticks_take_their_buttons).
+- `input.pad()` adds `move_x`, `move_y`, `cam_x`, `cam_y`: those stick values before the taking, as the map window's
+  axes 0x79 / 0x7a / 0x7c get them, Y turned up positive as lx .. ry (padsin's default puts -lY on slot 23, so the
+  game's is down positive). And `map`: the XInput buttons on slots 0 (confirm), 3 (cancel) and 1 (menu) of padsin,
+  by name. A DirectInput device is not given to mods, as its buttons.
+
+## Event op 0x2c on a door: the zone file's scheduler (2026-11-30)
+
+FFXiMain 30261102_0. Seen in Eastern Adoulin's event 0x5dc (the dinner at the castle, event area 584): the hall's
+doors stayed shut and Arciela walked through them. The event swings the door with op 0x2c ('open', then 'clos') on
+the door's entity (0x11010b3); no door op (0x4c / 0x4d / 0x4f / 0x8e / 0x8f) and no status change is involved.
+
+- Op 0x2c is FUN_100b4c20: actors @1 and @5 both resolved with +0x120 bit 9, then actor@1's model vtable
+  +0x298(4cc@9, actor@5's model, 0). Op 0x50 (FUN_100b4d10) is the same with +0x29c, op 0x53 (FUN_100b4e10(0, 0))
+  with +0x2a0, waiting while it returns true.
+- A door (entity kind +0xee 3) has an XiDoorActor for its model: ctor FUN_100ac8e0, 0x894 bytes, vtable 0x10330d58.
+  Its +0x298 / +0x29c / +0x2a0 are the plain model's FUN_10084c30 / FUN_10084cc0 / FUN_10084d40, and +0x1dc is
+  FUN_10082200 (returns +0xb4).
+- FUN_10084c30: the first type-7 resource of that name under the model's resource +0xb4 (FUN_10072430), started on
+  (model, target) with FUN_10056c70. FUN_10084cc0 finds the same resource and deletes every scheduler task of it
+  whose actors are that pair (FUN_10056ef0). FUN_10084d40 finds it (vtable +0x1ec, then FUN_100724c0 under +0xb4)
+  and returns whether such a task exists (FUN_10057010: the resource, actor1's id, actor1 the model, actor2 the
+  target); it returns 1 while the model or the resource is not ready.
+- The search FUN_10072430(out, node, type, name) walks the chunk list from `node` by +8 in file order, counting
+  folders (type 1) in and end chunks (type 0) out, and stops at the end chunk that closes the folder it began in.
+  From a file's root that is every chunk of the file, nested folders included, and nothing after it. The first match
+  wins: a door's own folder has no priority.
+- A door's +0xb4 is set once, in the ctor: FUN_10085010(*(zone +0x1ac) + 0x14), the zone resource's handle
+  (zone = DAT_1065dcbc). FUN_10085010's other callers (FUN_10047960, FUN_10085e40, FUN_100c4290, FUN_100d0b50,
+  FUN_100d0d40, FUN_100d0d70) work on other model classes. FUN_100acba0 (the door's id) keeps the folder's own open /
+  clos at +0x884 / +0x888 for the status changes of FUN_1008c6c0 and leaves +0xb4 alone.
+- Zone +0x1ac has three writers: the ctor FUN_1018c740 (0), FUN_1018cbf0 (0, on unload) and FUN_1018cc70(root),
+  called only by FUN_1018cad0(id) with FUN_1017a3c0(id)'s result: the root chunk of the file read into the zone
+  renderer's slot 0 (zr +0x60 +0x54; file 100 + id, or id + 0x144f7 from 600).
+- Event areas: op 0x34 (FUN_100b5a90) calls FUN_10092900 on every entity on its first frame *(inf: the model
+  free, as "Op 0x34 / 0x35's models" has it; not read again here)* and two frames later FUN_1018c970(val@1) ->
+  FUN_1018cad0, so +0x1ac is the area's root when the doors are made again.
+- Sub-areas: both loaders (FUN_10179d90 async, FUN_10179ed0 synchronous) read the file with FUN_10072fd0 into slot 1
+  (zr +0x12c) and never touch zone +0x1ac. The parser FUN_10073430 makes each file its own root folder and stops at
+  its closing chunk, so a sub-area's chunks are not under the zone's root. Op 0x2c on a door never finds a scheduler
+  that only the sub-area's file has. (The status path is another search: FUN_100acba0 finds the door's folder with
+  FUN_10072290 / FUN_100722c0.)
+- The door's state (+0x170) and its box (FUN_1017c210) are not touched by any of this, unlike FUN_100ad1e0 /
+  FUN_100ad270 (the status changes).
+- Event end (FUN_100ae3f0): an entity with +0x138 negative gets +0x16c and +0x170 back from +0x174 by plain stores
+  (FUN_1008c6c0 is not called); a bound one loses its event flags and is unbound (FUN_1008ee30: idle names,
+  position, the event body freed). The idle motion reset that follows skips kinds 3 / 4 / 5. Nothing stops a
+  scheduler op 0x2c started or moves a door's parts back, so a door an event opened and did not close stays drawn
+  open with its box as its status has it.
+- Ops 0x5b / 0x66 and 0x5f subs 3..6 (FUN_100b5210) also end in +0x298, but only for two actors with +0x120 bits 7
+  and 9, and only after FUN_100d2110 / FUN_100d2220 (which load for kinds 1 / 2 / 7 / 8 and 0 / 1 / 6: nothing for a
+  door) and FUN_100d12d0 on the model. FUN_100d12d0 is the skeleton actor's: it reads the byte at +0x8a4, past a
+  door's 0x894 bytes, and calls vtable +0x400, which is past the door's vtable (0x10331158 holds 0x103502a4, not
+  code). Those ops cannot be used on a door.
+- Ours: Effects::zone_scheduler(actor, target, name) is FUN_10084c30 on a door (the first scheduler of that name in
+  the zone library; the event area's after a swap, never the sub-area's); zone_scheduler_running and
+  stop_zone_scheduler are the +0x2a0 and +0x29c sides. client/event.rs: op 0x2c, op 0x50 and the op 0x53 wait take
+  them for an entity with a door id. The wait does not carry op 0x53's second actor, so it passes any; retail wants
+  the pair. Nothing is done at the event's end, as retail.
+- Test: client::doors::tests::castle_hall_door_schedulers (area 584: `_gi0`, `_gi1`, `_gi2` with two parts each; one
+  'open' / 'clos' pair in the file, in `_gi0`'s folder; running and stop by pair). Seen in game: the hall's doors
+  open and close in event 0x5dc. The wait and the stop are not seen in game yet.

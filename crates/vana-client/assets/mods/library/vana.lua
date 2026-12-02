@@ -66,6 +66,7 @@
 ---@field sub_job integer?
 ---@field sub_level integer?
 ---@field target integer? our target's server id
+---@field main_target integer? our target as it stands apart from a sub-target prompt: while the prompt's cursor is the target, the one it gives back
 ---@field focus_target integer? the focus target's server id (/focustarget: one of our party, not us)
 ---@field last_target integer? the target before the current one, while it is here and can be targeted
 ---@field pet integer? our pet's server id (an avatar, wyvern, jug pet, automaton or luopan) while it is here
@@ -122,8 +123,8 @@
 ---@field mpp integer
 ---@field zone integer
 ---@field in_zone boolean
----@field main_job integer
----@field main_level integer
+---@field main_job integer if the server sends 0: ours from our stats, a trust's from the client's list
+---@field main_level integer 0 for a trust's jobs from that list
 ---@field sub_job integer
 ---@field sub_level integer
 ---@field leader boolean
@@ -866,9 +867,14 @@ function input.on_mouse(handler) end
 ---@return integer
 function input.on_pad(handler) end
 
---- The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1).
----@return {connected: boolean, buttons: table<string, boolean>, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number}
+--- The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1); move_x, move_y, cam_x, cam_y (the movement and camera sticks as the player's button settings and dead zone give them to the game, -1..1, up positive, taken ones too), map {confirm, cancel, menu} (the button each is on, absent when on none).
+---@return {connected: boolean, buttons: table<string, boolean>, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number, move_x: number, move_y: number, cam_x: number, cam_y: number, map: {confirm: string?, cancel: string?, menu: string?}}
 function input.pad() end
+
+--- Takes the game controller's movement and camera sticks from the game, or gives them back: a taken stick reads as centred to the game (input.pad still tells it), and buttons the player's button settings put on its directions are taken with it, until it is given back or the mod unloads. Needs input.capture.
+---@param movement boolean 
+---@param camera boolean 
+function input.take_sticks(movement, camera) end
 
 --- Removes a key, mouse or pad filter.
 ---@param id integer what on_key / on_mouse / on_pad returned
@@ -957,7 +963,7 @@ function game.entities(filter) end
 ---@return vana.Entity?
 function game.target() end
 
---- The party and alliance members (slot 0..5 our party, 6..17 the others).
+--- The party and alliance members (slot 0..5 our party, 6..17 the others; solo, just us).
 ---@return vana.Member[]
 function game.party() end
 
@@ -1052,7 +1058,7 @@ function game.treasure() end
 ---@return table?
 function game.event() end
 
---- The entity a target tag names (t, bt, pet, me, ht, scan, p0..p5, a10..a25, with or without <>), a player's name or a server id; nil when none.
+--- The entity a target tag names (t, st, stpc, stnpc, stpt, stal, bt, pet, me, ht, scan, p0..p5, a10..a25, with or without <>), a player's name or a server id; nil when none.
 ---@param tag string 
 ---@return vana.Entity?
 function game.entity_by_tag(tag) end
@@ -1130,6 +1136,14 @@ function game.raycast(from, to) end
 ---@param y? number 
 ---@return number?
 function game.floor(x, z, y) end
+
+--- True when the client is not blocked by an outstanding action ask, a cast bar, an event timer, or a cutscene event — safe to queue another spell, ability, weapon skill or item.
+---@return boolean
+function game.action_ready() end
+
+--- The outstanding spell, weapon skill, job ability or item use the client is waiting on: {kind, id, target, state ('waiting' | 'casting' | 'refused' | 'quiet'), why?, waiting, age}, or nil when none or still inside the short hide-after-ask window.
+---@return table?
+function game.pending() end
 
 --- Our cast bar while it shows: {spell (none for an event's bar), total and left (seconds), progress 0..1, event}.
 ---@return table?
@@ -1404,6 +1418,10 @@ function actions.stop() end
 --- Faces a heading (entity.heading's units).
 ---@param heading number 
 function actions.turn(heading) end
+
+--- Runs the function once after the current `game.pending()` ask completes: answered (finish packet for spells and weapon skills), interrupted, refused, quiet, or replaced. The argument is {state, kind?, id?, target?, why?}: state is answered, interrupted, refused, quiet, replaced, or idle when nothing was pending (also when the client refused the command itself and nothing was sent).
+---@param fn function 
+function actions.when_done(fn) end
 
 --- A zone's dialogue entry by its id in the install, as the file holds it: Shift-JIS bytes with the game's codes (text.from_shift_jis reads it); nil when there is none.
 ---@param zone integer 

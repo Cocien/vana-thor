@@ -1000,10 +1000,21 @@ impl LiveHost<'_> {
         }
     }
 
+    /// An entity that is a door: its model is an XiDoorActor (entity kind +0xee 3), which `w.actors` does not hold.
+    fn is_door(&self, id: u32) -> bool {
+        self.w.entities.get(&id).is_some_and(|e| e.door != 0)
+    }
+
     /// FUN_100b6980: `who` looks at `target`'s attach point `point` (look mode 1).
     /// Model vtable +0x29c (FUN_10084cc0 -> FUN_10056ef0) with both actors' models: an event start that has not
     /// begun loses its name, a running one stops where it is, and its effects side stops.
     fn stop_scheduler(&mut self, id: u32, target: u32, name: &str) {
+        // A door's +0x29c is the plain model's too: the zone file's scheduler of that name, as op 0x2c started it.
+        if self.is_door(id) {
+            let cc = u32::from_le_bytes(crate::dat::generator::fourcc(name));
+            self.w.effects.stop_zone_scheduler(id, target, cc);
+            return;
+        }
         let model = |w: &World, id: u32| w.actors.get(&id).is_some_and(|a| a.character.is_some());
         if !model(self.w, id) || !model(self.w, target) {
             return;
@@ -1185,10 +1196,20 @@ impl Host for LiveHost<'_> {
                 let id = self.wid(actor);
                 // FUN_100b5210: 4cc 0 or 'xxxx' only loads the file.
                 let name = if name == "xxxx" || name.trim_matches('\0').is_empty() { String::new() } else { name };
-                // FUN_100b2f80 (op 0x2c): vtable +0x298(4cc, actor@5's model), so the scheduler's second actor is the
+                // FUN_100b4c20 (op 0x2c): vtable +0x298(4cc, actor@5's model), so the scheduler's second actor is the
                 // target: the home point crystal (model 51) runs its 'bind' on the player when a home point is set.
                 if op != 0x2c && !name.is_empty() {
                     self.st.event_sched.insert(id, (name.clone(), self.wid(target)));
+                }
+                // A door's model is its XiDoorActor, whose +0x298 is the plain model's (FUN_10084c30): the scheduler
+                // of that name in the zone's file, on the door. Cutscenes swing a door this way ('open', 'clos')
+                // with its state, and so its box, left as it was.
+                if op == 0x2c && !name.is_empty() && self.is_door(id) {
+                    let cc = u32::from_le_bytes(crate::dat::generator::fourcc(&name));
+                    if !self.w.effects.zone_scheduler(id, self.wid(target), cc) {
+                        log::info!("door {id:#x}: no scheduler {name:?} in the zone's file");
+                    }
+                    return;
                 }
                 let target =
                     (op == 0x2c).then(|| self.wid(target)).filter(|t| *t != id && self.w.actors.contains_key(t));
@@ -1197,7 +1218,7 @@ impl Host for LiveHost<'_> {
                     a.pending =
                         Some(super::actmotion::Pending { files, name, kind: super::actmotion::Kind::Event, target });
                 }
-                // FUN_100b2f80 calls +0x298 at once: op 0x2c plays from files the actor already has, so it starts now.
+                // FUN_100b4c20 calls +0x298 at once: op 0x2c plays from files the actor already has, so it starts now.
                 // The home point's 'bind' is the event's last op before event_end, and finish() drops a motion still
                 // waiting in the pending slot, so a start left to the next frame never ran.
                 if op == 0x2c
@@ -2236,9 +2257,16 @@ impl Host for LiveHost<'_> {
                 super::actmotion::start_pending(self.w, id, &index, posed);
                 false
             }
-            // FUN_10083650: the scheduler task of that name still exists (or its files still load).
+            // FUN_10084d40 (model vtable +0x2a0, op 0x53 through FUN_100b4e10): the scheduler task of that name still
+            // exists (or its files still load).
             Busy::Playing { actor, name } => {
                 let id = self.wid(*actor);
+                // A door: the zone file's scheduler op 0x2c started on it. Retail's test also wants the op's second
+                // actor (@5) as the task's; the wait does not carry it, so any passes.
+                if self.is_door(id) {
+                    let cc = u32::from_le_bytes(crate::dat::generator::fourcc(name));
+                    return self.w.effects.zone_scheduler_running(id, None, cc);
+                }
                 let Some(a) = self.w.actors.get(&id) else { return false };
                 let n = name.trim_end_matches('?');
                 a.pending.as_ref().is_some_and(|p| p.name == *name)

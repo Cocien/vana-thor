@@ -290,10 +290,15 @@ impl Roster {
     /// number join it, the first other number makes party 1 (slots 6..11), the next party 2 (12..17). Every slot, ours included, takes its party number and leader bits from the record's flags
     /// (+0x34), which 0x0C8 writes too; our GAttr (G+0x97f8, 0x0DD / 0x0E2 only) is not read here.
     pub fn slots(&self) -> Slots {
+        self.slots_with(&self.recs[0])
+    }
+
+    /// `slots`, with `me` in place of record 0 (a view that lists us from our own state).
+    pub fn slots_with(&self, me: &Member) -> Slots {
         let mut s = Slots::default();
         let mut parties: [Option<u32>; 3] = [None; 3];
         let mut counts = [0usize; 3];
-        for r in self.members() {
+        for r in self.order.iter().map(|&i| if i == 0 { me } else { &self.recs[i] }).filter(|r| r.id != 0) {
             let num = r.flags & 3;
             let p = match parties.iter().position(|n| *n == Some(num)) {
                 Some(p) => p,
@@ -535,6 +540,21 @@ mod tests {
         r.table(&[(ME, 0x400, 0, 230), (0x3000, 0x98, 0, 230)]);
         let m = &r.recs[r.find(0x3000).unwrap()];
         assert_eq!((m.mon, m.name.as_str(), m.number), (0, "", 0));
+    }
+
+    /// A 0x0C8 that leaves us out zeroes record 0: `slots` starts with the others, `slots_with` puts the given us first.
+    #[test]
+    fn slots_with_us() {
+        let mut r = Roster::default();
+        r.refresh_self(ME, 0x400, "Me", 230);
+        r.table(&[(2, 1, 0, 230), (3, 2, 0, 230)]);
+        let ids = |s: Slots| s.slots[..3].iter().map(|m| m.as_ref().map(|m| m.id)).collect::<Vec<_>>();
+        assert_eq!(ids(r.slots()), [Some(2), Some(3), None]);
+        let mut me = Member::default();
+        (me.id, me.hp) = (ME, 900);
+        let s = r.slots_with(&me);
+        assert_eq!(s.slots[0].as_ref().map(|m| m.hp), Some(900));
+        assert_eq!(ids(s), [Some(ME), Some(2), Some(3)]);
     }
 
     /// Alliance: members of other party numbers go to slots 6.. and 12.. in order.
