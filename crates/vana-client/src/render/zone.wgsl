@@ -1362,7 +1362,8 @@ fn fs_bump(in: VertexOut) -> @location(0) vec4<f32> {
         r1 = r1 * w;
     }
     let t3 = clamp((min(boost(ambient), vec3<f32>(1.0)) * 0.5 + points) * in.color.rgb + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
-    let rgb = clamp(2.0 * (r1 * t2 + filled + t3) * to_gamma(t0.rgb), vec3<f32>(0.0), vec3<f32>(1.0)) * room_lit(slot, in.world, n);
+    // The fill joins t3, so with none the sum is as it was to the bit (r1 x t2 + t3 may be fused).
+    let rgb = clamp(2.0 * (r1 * t2 + (t3 + filled)) * to_gamma(t0.rgb), vec3<f32>(0.0), vec3<f32>(1.0)) * room_lit(slot, in.world, n);
     let f = clamp((fog.y - in.depth) / (fog.y - fog.x), 0.0, 1.0);
     let c = mix(fog_color, rgb, f);
     return vec4<f32>(select(pow(c, vec3<f32>(2.2)), c, u.fog.z > 0.5), 1.0);
@@ -1443,7 +1444,7 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     if (probe_u.info.x > 0.5 && !bg && !(slot != 0u && areas[slot].sun.w > 0.5)) {
         occ = min(occ, probe_ambient(in.world, s.nl));
     }
-    let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + filled + lamp)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + (lamp + filled))) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal mirrors the sky (the room's ambient without one), blurred by roughness and dimmed with the
     // light the actor stands in.
     let v = normalize(u.eye.xyz - in.world);
