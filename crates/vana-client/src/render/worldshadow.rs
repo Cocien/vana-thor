@@ -45,11 +45,10 @@ const EYE_STEP: f32 = 4.0;
 /// ambient term does not carry).
 pub const STRENGTH: f32 = 0.85;
 /// Indoors (a fixed-light environment whose light has no colour, as in every Mog House: straight down, black) the room
-/// gives no direct term to take, so the characters' shadows fall from the room's light direction and take this part of
-/// the surface's light (gamma space): half of retail's silhouette's (MODULATE2X of diffuse 0x40 into ZERO /
-/// INVSRCCOLOR, render/shadow.rs vs_ground, which keeps half the light), so a shadowed surface keeps three quarters of
-/// its light; the lamp shadows match it (lampshadow::STRENGTH).
-pub const INDOOR_STRENGTH: f32 = 64.0 / 255.0;
+/// gives no direct term to take, so the characters' shadow falls from the room's lamp (RoomLight) and takes this part of
+/// the surface's light (gamma space): retail's silhouette's (MODULATE2X of diffuse 0x40 into ZERO / INVSRCCOLOR,
+/// render/shadow.rs vs_ground, which keeps half the light), as it is the one shadow there (no lamp shadow beside it).
+pub const INDOOR_STRENGTH: f32 = 128.0 / 255.0;
 /// Each normal offset against acne, in map texels.
 const OFFSET_TEXELS: f32 = 1.5;
 /// The characters' map: half its side in world units (32 x 32 around the camera's target; characters beyond it keep
