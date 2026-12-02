@@ -188,24 +188,39 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
     });
     let c = s.clone();
     std::thread::spawn(move || {
-        let running = running_client_version();
-        let client = match latest_release() {
-            Ok(Some(r)) if newer_client(&r.tag, &running) && r.sig_url.is_none() && !cfg!(target_os = "android") => {
-                Client::Unsigned(r.tag)
-            }
-            Ok(Some(r)) if newer_client(&r.tag, &running) => Client::Available(r),
-            Ok(Some(_)) => Client::Current,
-            Ok(None) => Client::Unavailable("no release for this platform".into()),
-            Err(e) => Client::Unavailable(format!("{e:#}")),
-        };
-        match &client {
-            Client::Unsigned(tag) => log::warn!("update check: release {tag} has no {}.sig; not offered", asset_name()),
-            Client::Unavailable(why) => log::warn!("update check: no client release: {why}"),
-            Client::Current => log::info!("update check: client up to date ({running})"),
-            Client::Available(r) => log::info!("update check: client {} -> {}", running, r.tag),
-            _ => {}
+        // vana-thor installs beside vana-client (`org.vanaclient.thor`). An upstream APK is a different app
+        // and must not be offered here. Game-file checks above are unchanged.
+        #[cfg(target_os = "android")]
+        {
+            log::info!("update check: vana-thor does not install upstream APKs");
+            c.lock().unwrap().client = Client::Current;
+            return;
         }
-        c.lock().unwrap().client = client;
+        #[cfg(not(target_os = "android"))]
+        {
+            let running = running_client_version();
+            let client = match latest_release() {
+                Ok(Some(r))
+                    if newer_client(&r.tag, &running) && r.sig_url.is_none() && !cfg!(target_os = "android") =>
+                {
+                    Client::Unsigned(r.tag)
+                }
+                Ok(Some(r)) if newer_client(&r.tag, &running) => Client::Available(r),
+                Ok(Some(_)) => Client::Current,
+                Ok(None) => Client::Unavailable("no release for this platform".into()),
+                Err(e) => Client::Unavailable(format!("{e:#}")),
+            };
+            match &client {
+                Client::Unsigned(tag) => {
+                    log::warn!("update check: release {tag} has no {}.sig; not offered", asset_name())
+                }
+                Client::Unavailable(why) => log::warn!("update check: no client release: {why}"),
+                Client::Current => log::info!("update check: client up to date ({running})"),
+                Client::Available(r) => log::info!("update check: client {} -> {}", running, r.tag),
+                _ => {}
+            }
+            c.lock().unwrap().client = client;
+        }
     });
     s
 }

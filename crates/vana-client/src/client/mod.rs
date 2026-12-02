@@ -178,6 +178,7 @@ mod shop;
 mod status;
 mod synth;
 mod textcmd;
+mod thor;
 mod tilt;
 mod timers;
 mod trade;
@@ -20208,6 +20209,23 @@ impl App {
             gfx.window.request_redraw();
         }
         self.gfx = Some(gfx);
+        #[cfg(target_os = "android")]
+        self.thor_after_frame();
+    }
+
+    /// The second screen, after the main frame (or in its place while the main surface is down). When the main
+    /// surface is up the game loop already wakes itself; when it is not, the companion's next present is the wake.
+    #[cfg(target_os = "android")]
+    fn thor_after_frame(&mut self) {
+        let main_up = self.gfx.as_ref().is_some_and(|g| g.surface.is_some());
+        let due = {
+            let App { phase, cfg, gfx, .. } = self;
+            let Some(gfx) = gfx.as_mut() else { return };
+            thor::after_frame(phase, cfg, gfx)
+        };
+        if !main_up && let Some(due) = due {
+            self.next_frame = Some(due);
+        }
     }
 
     fn redraw(&mut self) {
@@ -20215,6 +20233,12 @@ impl App {
         self.scene_loads();
         self.frame_updates();
         if !self.frame_shown() {
+            // The opening movie (and a missing main surface) skip the game frame. The companion still draws
+            // while the main surface exists; without it, about_to_wait drives the companion on its own timer.
+            #[cfg(target_os = "android")]
+            if self.gfx.as_ref().is_some_and(|g| g.surface.is_some()) {
+                self.thor_after_frame();
+            }
             return;
         }
         let (shoot, dt) = self.frame_clock();
@@ -22063,6 +22087,15 @@ impl ApplicationHandler for App {
                 } else if let Some(g) = &self.gfx {
                     if g.surface.is_some() {
                         g.window.request_redraw();
+                    } else {
+                        // No main surface: draw the companion here and wait until it wants another frame.
+                        #[cfg(target_os = "android")]
+                        {
+                            self.thor_after_frame();
+                            if let Some(t) = self.next_frame {
+                                event_loop.set_control_flow(ControlFlow::WaitUntil(t));
+                            }
+                        }
                     }
                 }
             }

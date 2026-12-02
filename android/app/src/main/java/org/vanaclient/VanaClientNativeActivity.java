@@ -35,6 +35,13 @@ public class VanaClientNativeActivity extends NativeActivity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         applyImmersiveUi();
+        ThorScreen.onActivityCreated(this);
+    }
+
+    @Override
+    protected void onDestroy() {
+        ThorScreen.onActivityDestroyed();
+        super.onDestroy();
     }
 
     @Override
@@ -50,6 +57,7 @@ public class VanaClientNativeActivity extends NativeActivity {
         super.onResume();
         applyImmersiveUi();
         nativeAfterUiActivity();
+        ThorScreen.onResume(this);
     }
 
     /** Status and navigation bars hidden; a swipe from the edge shows them for a moment. */
@@ -120,6 +128,11 @@ public class VanaClientNativeActivity extends NativeActivity {
     /** Where the client downloads an update APK (cache; readable by FileProvider). */
     public String updateApkPath() {
         return new File(getCacheDir(), "vana-client-update.apk").getAbsolutePath();
+    }
+
+    /** Turns the second-screen companion on or off (client/thor.rs). Safe from the game thread. */
+    public void setSecondScreen(boolean on) {
+        ThorScreen.setEnabled(this, on);
     }
 
     /** Opens the system installer for an APK the client downloaded. */

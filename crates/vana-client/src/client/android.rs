@@ -79,6 +79,13 @@ pub(crate) fn android_run_on_ui_thread(f: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// Wakes the game loop from a JNI callback (the companion surface arrived or went away).
+pub(super) fn wake_loop() {
+    if let Some(app) = APP.lock().unwrap().as_ref() {
+        app.create_waker().wake();
+    }
+}
+
 /// Another activity handed back: the next wait refreshes the surface and draws.
 pub(crate) fn android_resume_after_activity() {
     RESUMED.store(true, Ordering::Relaxed);
@@ -135,6 +142,11 @@ impl App {
             self.android_refresh_surface();
         }
         if self.gfx.as_ref().is_some_and(|g| g.surface.is_none()) {
+            // The main window is gone. Keep the loop awake only when the companion has something to draw;
+            // `thor_after_frame` sets `next_frame` in that case, and leaves it alone when it does not.
+            if self.next_frame.is_none() {
+                self.next_frame = Some(Instant::now());
+            }
             return;
         }
         if self.next_frame.is_none() && (self.first_run.is_some() || self.game_data.is_some() || self.game_ui.is_none())

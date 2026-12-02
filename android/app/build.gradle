@@ -19,7 +19,7 @@ android {
     compileSdk 35
 
     defaultConfig {
-        applicationId "org.vanaclient"
+        applicationId "org.vanaclient.thor"
         minSdk 26
         targetSdk 35
         versionCode 2

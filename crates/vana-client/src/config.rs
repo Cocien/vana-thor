@@ -371,6 +371,11 @@ pub struct RestModel {
     pub period: f32,
 }
 
+/// serde default for options that stay on when an older config has no field for them.
+fn default_on() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -510,6 +515,10 @@ pub struct Config {
     /// The monitor full screen and borderless go on, by its name (empty = the first). Not retail: Wayland can't
     /// tell which monitor is the main one.
     pub monitor: String,
+    /// The AYN Thor's second screen (client/thor.rs): a companion view on a display other than the game's.
+    /// Default on, including configs saved before this field existed. Off leaves the app as a single screen.
+    #[serde(default = "default_on")]
+    pub second_screen: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -870,6 +879,7 @@ impl Default for Config {
             tool: Default::default(),
             retail_aspect: false,
             monitor: String::new(),
+            second_screen: true,
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,
