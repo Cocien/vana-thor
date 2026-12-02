@@ -21257,9 +21257,10 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
             }
             // The scene effects on it as on the frames around it, so they fade out with the shot.
             let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
-            if want.any() || w.air.shows() {
+            if want.any() || w.air.shows() || w.vol.shows() {
                 let sfx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
                 sfx.set_air(w.air);
+                sfx.set_volume(&w.vol);
                 sfx.prepare(&gfx.gpu, want, bg);
                 let frame = r.fx_frame(&cam, aspect);
                 sfx.draw(&gfx.gpu, &mut enc, target, &scene_depth, &frame);
@@ -22623,7 +22624,7 @@ fn world_overlays(
     // from the last scan), and all of it with the setting; drawn while it fades out after the setting goes off.
     if want.vol != 0 || w.vol.shows() {
         let tag = w.effects.weather_tag(event::weather(w));
-        w.vol.step(tag, w.zone, want.vol, &w.lamps.halos, (camera.eye, camera.target - camera.eye), wf.dt);
+        w.vol.step(tag, w.zone, want.vol, &w.lamps.halos, (camera.eye, camera.target - camera.eye), w.pos.y, wf.dt);
     }
     if want.any() || w.air.shows() || w.vol.shows() {
         let fx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));

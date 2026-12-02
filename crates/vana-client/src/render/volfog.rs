@@ -6,7 +6,7 @@
 //!   inverse-square light along the eye ray, cut where the scene's depth ends (a halo is never drawn through a wall in
 //!   front of it) and windowed to nothing at its reach: no marching. Only the NEAREST lamps to the eye count, so a
 //!   pixel's cost is bounded whatever the zone holds. Strong at night, faint by day; thicker in mist and rain.
-//! - Drifting ground mist: a short march through a low layer at the camera target's height (our character in play),
+//! - Drifting ground mist: a short march through a low layer a yalm above our character's feet (followed slowly),
 //!   its density from a small tiling noise volume that drifts slowly on a wind of the zone's own. Thicker in fog
 //!   weather and rain. Lit by the zone's fog colour this frame and, looking toward it, the sun or moon (the height
 //!   fog's forward-scattering lobe).
@@ -41,6 +41,12 @@ pub const SETTING_SECS: f32 = 1.5;
 const TURN_RISE: f32 = 0.3;
 const TURN_FALL: f32 = 0.5;
 const SWEEP: [f32; 2] = [0.4, 1.1];
+/// A halo leaving the nearest set (or dimming) falls at least this much a second (faster while many are fading out),
+/// so it is gone within seconds and the halos drawn stay within MAX_HALOS.
+const FALL_RATE: f32 = 0.6;
+/// The mist's reference height: this far above our character's feet (yalms), followed over REF_SECS (time constant).
+const REF_ABOVE: f32 = 1.0;
+const REF_SECS: f32 = 0.5;
 /// Two lamps (or a glow and a data light) closer than this are one halo.
 const MERGE: f32 = 1.5;
 
@@ -163,6 +169,9 @@ pub struct Volume {
     pub thick: f32,
     /// The setting, eased: 0 off .. 2 Strong.
     pub level: f32,
+    /// The mist's reference height (world y, down): REF_ABOVE over our character's feet, eased; None: the camera
+    /// target's (zone-shot).
+    pub reference: Option<f32>,
     /// The camera's turning (radians a second, eased: TURN_RISE, TURN_FALL) and its last forward.
     pub turn: f32,
     last_forward: Option<Vec3>,
@@ -171,8 +180,10 @@ pub struct Volume {
 
 impl Volume {
     /// `dt` seconds on: the weather `tag` in `zone`, the setting `strength` (0 off), the lamps `sources` (merged),
-    /// seen from `eye` looking along `forward`. A new zone starts with its weather's thickness and no halo (they come in
-    /// over HALO_SECS).
+    /// seen from `eye` looking along `forward`, our character's feet at height `feet` (world y; the mist lies round
+    /// them, not round where the camera looks, which swings with its pitch). A new zone starts with its weather's
+    /// thickness and no halo (they come in over HALO_SECS).
+    #[allow(clippy::too_many_arguments)]
     pub fn step(
         &mut self,
         tag: &str,
@@ -180,6 +191,7 @@ impl Volume {
         strength: u32,
         sources: &[Source],
         (eye, forward): (Vec3, Vec3),
+        feet: f32,
         dt: f32,
     ) {
         let dt = dt.clamp(0.0, 0.5);
@@ -191,7 +203,13 @@ impl Volume {
             self.halos.clear();
             self.turn = 0.0;
             self.last_forward = None;
+            self.reference = None;
         }
+        let want_ref = feet - REF_ABOVE;
+        self.reference = Some(match self.reference {
+            Some(r) if r.is_finite() => r + (want_ref - r) * (1.0 - (-dt / REF_SECS).exp()),
+            _ => want_ref,
+        });
         if let Some(f0) = self.last_forward.filter(|_| dt > 1e-4) {
             let a = f0.angle_between(forward);
             let rate = if a.is_finite() { (a / dt).min(10.0) } else { 0.0 };
@@ -233,10 +251,18 @@ impl Volume {
             }
         }
         let k = 1.0 - (-dt / HALO_SECS).exp();
+        // Those fading out fall faster as they crowd the room MAX_HALOS leaves beside the nearest set's, so the cap
+        // in halos() seldom has to leave one out.
+        let aimed = self.halos.iter().filter(|h| h.aim > 0.0).count();
+        let fading = self.halos.len() - aimed;
+        let room = MAX_HALOS.saturating_sub(aimed).max(1);
+        let fall = FALL_RATE * (2.0 * fading as f32 / room as f32).max(1.0);
         for h in &mut self.halos {
-            h.now += (h.aim - h.now) * k;
+            let eased = h.now + (h.aim - h.now) * k;
+            // Falling: at least `fall` a second, down to the aim (so one leaving reaches 0 within seconds).
+            h.now = if h.aim < h.now { eased.min(h.now - fall * dt).max(h.aim) } else { eased };
         }
-        self.halos.retain(|h| h.aim > 0.0 || h.now > 1e-3);
+        self.halos.retain(|h| h.aim > 0.0 || h.now > 0.0);
     }
 
     /// Whether anything shows (the setting on, or fading out).
@@ -244,10 +270,12 @@ impl Volume {
         self.level > 0.0
     }
 
-    /// The halos to draw: the brightest MAX_HALOS (position, reach, colour x brightness now).
+    /// The halos to draw (position, reach, colour x brightness now): those of the nearest lamps (at most NEAREST),
+    /// then the brightest of those fading out, MAX_HALOS in all. A lamp coming in is never left out, so it shows from
+    /// its first faint frame; one fading out is left out only past MAX_HALOS, when it is the faintest.
     pub fn halos(&self) -> Vec<([f32; 4], [f32; 3])> {
         let mut h: Vec<&HaloState> = self.halos.iter().filter(|h| h.now > 1e-3).collect();
-        h.sort_by(|a, b| b.now.total_cmp(&a.now));
+        h.sort_by(|a, b| (b.aim > 0.0).cmp(&(a.aim > 0.0)).then(b.now.total_cmp(&a.now)));
         h.iter()
             .take(MAX_HALOS)
             .map(|h| {
@@ -319,7 +347,8 @@ pub fn uniform(frame: &Frame, vol: &Volume) -> Option<[f32; UNIFORM_FLOATS]> {
     let halos = vol.halos();
     let mut u = [0.0f32; UNIFORM_FLOATS];
     u[..16].copy_from_slice(&frame.view_proj.inverse().to_cols_array());
-    u[16..20].copy_from_slice(&[frame.eye.x, frame.eye.y, frame.eye.z, frame.target.y]);
+    let reference = vol.reference.unwrap_or(frame.target.y);
+    u[16..20].copy_from_slice(&[frame.eye.x, frame.eye.y, frame.eye.z, reference]);
     let day = super::bloom::daylight(frame);
     // By day the mist thins to DAY_MIST, unless the weather is fog or rain (thick 1.8 and up keeps it all).
     let burn = 1.0 - (1.0 - DAY_MIST) * day * (1.0 - ((vol.thick - 1.0) / 0.8).clamp(0.0, 1.0));
@@ -808,7 +837,7 @@ mod tests {
         let sources: Vec<Source> = (0..80).map(|k| lamp(0.0, k as f32 * 2.0, 1.0)).collect();
         let mut v = Volume::default();
         for _ in 0..600 {
-            v.step("fine", Some(1), 2, &sources, (Vec3::ZERO, Vec3::Z), 1.0 / 60.0);
+            v.step("fine", Some(1), 2, &sources, (Vec3::ZERO, Vec3::Z), 0.0, 1.0 / 60.0);
         }
         let h = v.halos();
         assert_eq!(h.len(), NEAREST);
@@ -827,7 +856,7 @@ mod tests {
         let mut most_step = 0.0f32;
         for f in 0..900 {
             let s = [lamp(0.0, 5.0, if f % 2 == 0 { 2.0 } else { 0.0 })];
-            v.step("fine", Some(1), 2, &s, (Vec3::ZERO, Vec3::Z), 1.0 / 75.0);
+            v.step("fine", Some(1), 2, &s, (Vec3::ZERO, Vec3::Z), 0.0, 1.0 / 75.0);
             let now = v.halos().first().map_or(0.0, |h| h.1[0]);
             if f > 0 {
                 most_step = most_step.max((now - last).abs());
@@ -837,13 +866,37 @@ mod tests {
         assert!(most_step < 0.03, "{most_step}");
         let mut v = Volume::default();
         let s = [lamp(0.0, 5.0, 1.0)];
-        v.step("fine", Some(1), 2, &s, (Vec3::ZERO, Vec3::Z), 1.0 / 60.0);
+        v.step("fine", Some(1), 2, &s, (Vec3::ZERO, Vec3::Z), 0.0, 1.0 / 60.0);
         assert!(v.halos()[0].1[0] < 0.02);
         for _ in 0..60 {
-            v.step("fine", Some(1), 2, &s, (Vec3::ZERO, Vec3::Z), 1.0 / 60.0);
+            v.step("fine", Some(1), 2, &s, (Vec3::ZERO, Vec3::Z), 0.0, 1.0 / 60.0);
         }
         let one = v.halos()[0].1[0];
         assert!(one > 0.4 && one < 0.6, "{one}");
+    }
+
+    /// Lamps passed at a run come and go without a pop: a halo is drawn from its first faint frame, and one fading out
+    /// is left out (past MAX_HALOS) only once it is under a tenth of its lamp's light: here a lamp every 1.6 yalms passed
+    /// at 12 yalms a second, far more than any town has.
+    #[test]
+    fn passing_lamps_never_pop() {
+        let sources: Vec<Source> = (0..400).map(|k| lamp(2.0, k as f32 * 1.6, 1.0)).collect();
+        let mut v = Volume::default();
+        let mut last: Vec<([f32; 4], [f32; 3])> = Vec::new();
+        for f in 0..60 * 50 {
+            let eye = Vec3::new(0.0, -1.6, f as f32 / 60.0 * 12.0);
+            v.step("fine", Some(1), 2, &sources, (eye, Vec3::Z), 0.0, 1.0 / 60.0);
+            let now = v.halos();
+            assert!(now.len() <= MAX_HALOS);
+            let shown = |set: &[([f32; 4], [f32; 3])], h: &([f32; 4], [f32; 3])| {
+                set.iter().find(|x| x.0 == h.0).map_or(0.0, |x| x.1[0])
+            };
+            for h in now.iter().chain(&last) {
+                let (a, b) = (shown(&last, h), shown(&now, h));
+                assert!((a - b).abs() < 0.1, "frame {f}: a halo at {:?} went {a} -> {b}", h.0);
+            }
+            last = now;
+        }
     }
 
     /// The setting fades in and out; with it off and faded nothing is drawn; a new zone takes its weather at once.
@@ -852,14 +905,14 @@ mod tests {
         let mut v = Volume::default();
         let fr = frame(Vec3::new(0.0, -1.6, 0.0), Vec3::new(0.0, -1.0, 10.0));
         assert!(uniform(&fr, &v).is_none());
-        v.step("mist", Some(1), 2, &[], (Vec3::ZERO, Vec3::Z), 0.5);
+        v.step("mist", Some(1), 2, &[], (Vec3::ZERO, Vec3::Z), 0.0, 0.5);
         assert_eq!(v.thick, 3.0);
         assert!(v.level > 0.0 && v.level < 1.0 && v.shows());
         assert!(uniform(&fr, &v).is_some());
-        v.step("fine", Some(1), 0, &[], (Vec3::ZERO, Vec3::Z), 0.5);
+        v.step("fine", Some(1), 0, &[], (Vec3::ZERO, Vec3::Z), 0.0, 0.5);
         assert!(v.thick < 3.0 && v.thick > 2.5, "{}", v.thick);
         for _ in 0..10 {
-            v.step("fine", Some(1), 0, &[], (Vec3::ZERO, Vec3::Z), 0.5);
+            v.step("fine", Some(1), 0, &[], (Vec3::ZERO, Vec3::Z), 0.0, 0.5);
         }
         assert!(!v.shows() && uniform(&fr, &v).is_none());
         let mut no_fog = fr;
@@ -969,7 +1022,7 @@ mod tests {
                         })
                         .collect();
                     let (eye, target) = cam_at(t);
-                    v.step("mist", Some(7), 2, &lamps, (eye, target - eye), 1.0 / fps as f32);
+                    v.step("mist", Some(7), 2, &lamps, (eye, target - eye), 0.5, 1.0 / fps as f32);
                 };
                 // In the weather and the setting a while first (they ease in), the camera still.
                 for _ in 0..fps * 4 {
@@ -979,8 +1032,7 @@ mod tests {
                     let t = f as f32 / fps as f32;
                     step(&mut v, t, &mut rand);
                     let (eye, target) = cam_at(t);
-                    let mut fr = frame(eye, target);
-                    fr.target.y = -0.5;
+                    let fr = frame(eye, target);
                     for (k, (tex, view)) in [(&black, &black_view), (&white, &white_view)].into_iter().enumerate() {
                         let val = if k == 0 { 0u8 } else { 255 };
                         gpu.queue.write_texture(

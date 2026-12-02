@@ -16,15 +16,16 @@
   brightness: San d'Oria's torches are 2.1). Only the 24 lamps nearest the eye count (at most 32 drawn while some fade
   out), fading with distance from 0.65 of the 48-yalm reach. Full at night, a fifth by day, thicker by half the
   weather's thickness and where the mist is.
-- Drifting ground mist: 12 steps through the layer at the camera target's height (as Height Fog's reference), only
-  where the ray is inside it (4.6 layer heights above to 20 yalms below), out to 60 / 70 yalms. Density from a tiling
+- Drifting ground mist: 12 steps through the layer a yalm above our character's feet (followed over 0.5 s, so it
+  does not swing with the camera's pitch or a lock-on target; zone-shot uses the camera target), only where the ray is inside it (4.6 layer heights above to 20 yalms below), out to 60 / 70 yalms. Density from a tiling
   32^3 value-noise volume (three octaves, made once) drifting at 0.4 yalm a second on a wind of the zone's own and
   rising through the noise at 0.08, so patches change shape as they go; patches sit over a thinner floor (0.35). Lit by
   retail's fog colour this frame and the sun or moon's forward-scattering lobe (as Height Fog). Thicker in fog weather
   (x3), rain and squalls (x1.8), thunderstorms (x2), thunder and cloud (x1.25); by day outside fog or rain it thins to
   half (the sun burns it off).
 - Flash safety: a halo's brightness follows its lamp with a 1.5 s time constant (a lamp that strobes full / off every
-  frame moves its halo under 0.03 a frame); lamps entering or leaving the nearest set ease in and out; halos fade while
+  frame moves its halo under 0.03 a frame); lamps entering or leaving the nearest set ease in and out (one leaving falls at least 0.6 a second, faster while many fade out, the nearest
+  set's halos are always drawn, and one fading out is left out only past 32 halos, as the faintest); halos fade while
   the camera turns faster than 0.4 rad/s (gone by 1.1; the turning followed rising over 0.3 s and falling over 0.5 s),
   since a halo swept across the screen passes over a pixel more than once a second; the weather eases (fog's x3 over 20 s), the
   setting over 1.5 s; the march's dither is fixed to the pixel.
