@@ -1430,6 +1430,7 @@ mod tests {
             init_hidden: Default::default(),
             grips: [None; 2],
             blur: None,
+            env: None,
             log: Vec::new(),
             packed: None,
             skin: None,

@@ -145,6 +145,31 @@ pub struct Group {
     pub light: f32,
     /// The body part another mesh can hide (0x8010 record byte @15 low nibble; 0 never hidden).
     pub part: u8,
+    /// The material's shine (FUN_1002dc10, see [`Shine`]).
+    pub shine: Shine,
+}
+
+/// A material's shine fields (FUN_1002dc10 copies the 0x8010 record from +2 to esp+0x34): u16 @16 asks for the
+/// sphere map (the actor's `evev` image), f32 @42 != 0 for the light's highlight (`cubemap spec`), f32 @38 the
+/// strength, TFACTOR alpha = ftol(strength x 0.5) (asm 0x1002e254 / 0x1002e3ba).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shine {
+    pub sphere: bool,
+    pub highlight: bool,
+    pub strength: f32,
+}
+
+impl Shine {
+    fn parse(rec: &[u8]) -> Shine {
+        // fcomp against 0.0 then `test ah, 0x44; jnp`: only an exact 0 (either sign) is no highlight; NaN is one.
+        Shine { sphere: u16_at(rec, 16) != 0, highlight: f32_at(rec, 42) != 0.0, strength: f32_at(rec, 38) }
+    }
+
+    /// TFACTOR's alpha byte: __ftol truncates, and the shift to bits 24..31 keeps the low byte.
+    pub fn tf_alpha(&self) -> u8 {
+        let v = (self.strength * 0.5) as f64;
+        if v.is_finite() { (v.trunc() as i64 as u64 & 0xff) as u8 } else { 0 }
+    }
 }
 
 /// One drawable copy of a 0x2A mesh; mirrored meshes yield a second copy for the other side.
@@ -446,6 +471,7 @@ fn parse_polys(name: &str, p: &[u8]) -> Result<Vec<Group>> {
     let mut groups: Vec<Group> = Vec::new();
     let mut texture = String::new();
     let mut light = 1.0f32;
+    let mut shine = Shine::default();
     let (mut part, mut alt) = (0u8, false);
     let mut alts = Vec::new();
     // FUN_1002cb80's +0x69: any material record with a face part, drawn or not.
@@ -462,6 +488,7 @@ fn parse_polys(name: &str, p: &[u8]) -> Result<Vec<Group>> {
             need(46)?;
             light = Some(f32_at(p, at + 18)).filter(|f| f.is_finite()).unwrap_or(1.0);
             (part, alt) = (p[at + 15] & 0xf, u16_at(p, at + 30) != 0);
+            shine = Shine::parse(&p[at..at + 46]);
             face |= (1..=4).contains(&part);
             at += 46;
         } else if tag & 0x80F0 == 0x8000 {
@@ -483,7 +510,7 @@ fn parse_polys(name: &str, p: &[u8]) -> Result<Vec<Group>> {
                 }
                 tris.push(if i % 2 == 0 { [a, b, c] } else { [b, a, c] });
             }
-            groups.push(Group { texture: texture.clone(), triangles: tris, light, part });
+            groups.push(Group { texture: texture.clone(), triangles: tris, light, part, shine });
             alts.push(alt);
             at += 4 + 30 + n.saturating_sub(1) * 10;
         } else if tag == 0x0054 {
@@ -493,6 +520,7 @@ fn parse_polys(name: &str, p: &[u8]) -> Result<Vec<Group>> {
                 triangles: (0..n).map(|k| tri(at + 4 + k * 30)).collect(),
                 light,
                 part,
+                shine,
             });
             alts.push(alt);
             at += 4 + n * 30;
@@ -811,6 +839,8 @@ pub struct CharFile {
     pub schedulers: Vec<(String, Vec<u8>)>,
     /// The first kind 0x5e chunk: the blur effect.
     pub blur: Option<Blur>,
+    /// The texture name of the first IMG chunk named `evev`: the sphere-map shine's image.
+    pub env: Option<String>,
     pub warnings: Vec<String>,
 }
 
@@ -848,7 +878,12 @@ pub fn load_file(file: &[u8]) -> Result<CharFile> {
             0x29 => parse_skeleton(c.name(), c.data).map(|s| out.skeleton = Some(s)),
             0x2A => parse_mesh(&c.name(), c.data).map(|p| out.parts.extend(p)),
             0x2B => parse_animation(c.name(), c.data).map(|a| out.animations.push(a)),
-            0x20 => parse_img(c.data).map(|t| out.textures.push(t)),
+            0x20 => parse_img(c.data).map(|t| {
+                if out.env.is_none() && c.name() == "evev" {
+                    out.env = Some(t.name.clone());
+                }
+                out.textures.push(t)
+            }),
             0x07 => {
                 out.schedulers.push((c.name(), c.data.to_vec()));
                 Ok(())
@@ -1166,6 +1201,9 @@ pub struct Character {
     pub log: Vec<String>,
     /// The blur effect: the first kind 0x5e chunk of the model's files.
     pub blur: Option<Blur>,
+    /// The sphere-map shine's image (FUN_100d6d30: vtable +0x1ec, kind 10, `evev`, into +0x858 and DAT_1045860c): the
+    /// texture name of the first `evev` IMG in the part files, then the model's.
+    pub env: Option<String>,
     /// The animations as GPU words (`prepare`), else packed when first posed.
     pub packed: Option<std::sync::Arc<super::animpack::Packed>>,
     /// The skinned vertices for the GPU (`prepare`).
@@ -1321,6 +1359,7 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
         init_hidden: Default::default(),
         grips: [None; 2],
         blur: None,
+        env: None,
     };
     ch.merge_size_info(base.info);
     let (mut body_info, mut sub_info, mut main_info) = (None, None, None);
@@ -1340,6 +1379,9 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
         // vtable +0x1ec (FUN_100ce9b0) searches the meshes' files, then the model's: the first kind 0x5e chunk.
         if ch.blur.is_none() {
             ch.blur = f.blur;
+        }
+        if ch.env.is_none() {
+            ch.env = f.env;
         }
         ch.log.extend(f.warnings.into_iter().map(|w| format!("{slot} {id}: {w}")));
         match slot {
@@ -1368,6 +1410,9 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
     // Then the model's own file.
     if ch.blur.is_none() {
         ch.blur = base.blur;
+    }
+    if ch.env.is_none() {
+        ch.env = base.env;
     }
     // Motions are split by region: "xxx0" legs (skeleton file), "xxx1" upper body, "xxx2" skirt bones
     // 38-47. Client (FUN_100d0dc0 / FUN_100d0d00): upper = skeleton + 1 + sub info[5],
@@ -1461,6 +1506,49 @@ mod tests {
     }
 
     /// Point 2 of the PC skeletons anchors the name plate: bone 0, (0, -h, 0) with h by race.
+    /// FUN_1002dc10's reads of a material record: u16 @16 the sphere map, f32 @42 != 0 the highlight (NaN one too),
+    /// TFACTOR alpha ftol(f32 @38 / 2) in the low byte.
+    #[test]
+    fn shine_fields() {
+        let rec = |sphere: u16, strength: f32, hl: f32| {
+            let mut r = vec![0u8; 46];
+            r[16..18].copy_from_slice(&sphere.to_le_bytes());
+            r[38..42].copy_from_slice(&strength.to_le_bytes());
+            r[42..46].copy_from_slice(&hl.to_le_bytes());
+            super::Shine::parse(&r)
+        };
+        let s = rec(1, 128.0, 0.0);
+        assert!(s.sphere && !s.highlight);
+        assert_eq!(s.tf_alpha(), 64);
+        let s = rec(0, 35.0, 1.0);
+        assert!(!s.sphere && s.highlight);
+        assert_eq!(s.tf_alpha(), 17);
+        assert!(rec(0, 0.0, f32::NAN).highlight);
+        assert!(!rec(0, 0.0, -0.0).highlight);
+        assert_eq!(rec(0, 600.0, 1.0).tf_alpha(), 44);
+    }
+
+    /// The gold set's armour asks for the highlight; file 10969 (ROM/163/7, a Hume male's hands) carries an `evev`
+    /// image for its sphere-mapped material.
+    #[test]
+    fn gear_shine_data() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let gold =
+            super::Look { race: 1, face: 2, head: 25, body: 25, hands: 25, legs: 25, feet: 25, ..Default::default() };
+        let Ok(ch) = super::load_character(&index, &gold) else { return };
+        assert!(ch.parts.iter().flat_map(|p| &p.groups).any(|g| g.shine.highlight));
+        let want = std::path::Path::new("ROM").join("163").join("7.DAT");
+        if !index.path(10969).is_some_and(|p| p.ends_with(&want)) {
+            return;
+        }
+        let f = super::load_file(&index.read(10969).unwrap()).unwrap();
+        let env = f.env.expect("evev image");
+        let t = f.textures.iter().find(|t| t.name == env).expect("evev texture");
+        // Opaque (0x80, doubled to 255): the sphere map's alpha the test adds keeps the material drawn.
+        assert!(t.rgba().chunks(4).all(|p| p[3] == 255), "evev alpha");
+        assert!(f.parts.iter().flat_map(|p| &p.groups).any(|g| g.shine.sphere));
+    }
+
     #[test]
     fn plate_points() {
         let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };

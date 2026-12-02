@@ -35,6 +35,8 @@ struct Uniforms {
     // x: the textures' LOD bias while upscaling (render lod_bias), else 0. y, z: Model Detail (render/cull.rs
     // Detail): the LOD distances' scale squared (1 retail), and 1 to draw every placement at its high mesh.
     lod: vec4<f32>,
+    // The view matrix: the gear shine's camera space.
+    view: mat4x4<f32>,
 };
 
 // FUN_1000bf30 -> FUN_1000be50 on every SetLight while windowed: a diffuse colour all of whose parts are below 0.8 is
@@ -487,6 +489,8 @@ struct VertexOut {
     @location(11) range: f32,
     // Scenery: the transformed normal's length, which scales every N.L (NORMALIZENORMALS off); 1 for actors.
     @location(12) nscale: f32,
+    // Skinned actors' gear shine (shine_texgen): the sphere map's uv, or the highlight cube's direction.
+    @location(13) shine: vec3<f32>,
 };
 
 struct Surface {
@@ -812,6 +816,25 @@ fn qrot(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
 
 // As character::skin: p = sum(r * (s * pos) + t * w), n = normalize_or_zero(sum(r * normal)); pos and normal come
 // pre-weighted; s is the bone's accumulated scale (FUN_100339b0 pass 2).
+// The gear shine's texture coordinates, per vertex as fixed function makes them (FUN_1002dc10 stage 1): the sphere map
+// (TCI CAMERASPACENORMAL, TTFF COUNT3, D3DTS_TEXTURE1 = DAT_104582b8: identity with _33 0, _43 -1) reads (n.x, n.y) of
+// the camera-space normal; the highlight (CAMERASPACEREFLECTIONVECTOR, DAT_10458348 = diag(1, -1, -1)) the reflection
+// of the eye ray about it (LOCALVIEWER on), flipped in y and z.
+fn shine_texgen(shine: u32, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let kind = shine & 3u;
+    if (kind == 0u) {
+        return vec3<f32>(0.0);
+    }
+    let nc = normalize((u.view * vec4<f32>(n, 0.0)).xyz);
+    if (kind == 2u) {
+        return vec3<f32>(nc.x, nc.y, -1.0);
+    }
+    let pc = (u.view * vec4<f32>(world, 1.0)).xyz;
+    let e = -normalize(pc);
+    let r = 2.0 * dot(nc, e) * nc - e;
+    return vec3<f32>(r.x, -r.y, -r.z);
+}
+
 @vertex
 fn vs_skinned(v: SkinIn) -> VertexOut {
     return skin(v);
@@ -842,7 +865,8 @@ fn skin(v: SkinIn) -> VertexOut {
     out.clip = u.view_proj * world;
     // As the CPU path's Unorm8 colour: red the material light factor (0x80 = 1.0), green its cloth flag; alpha
     // 0x80 = opaque.
-    out.color = vec4<f32>(round(v.mat.x * 128.0) / 255.0, v.mat.y, 128.0 / 255.0, round(pose[4].x * 128.0) / 255.0);
+    let code = u32(v.mat.y + 0.5);
+    out.color = vec4<f32>(round(v.mat.x * 128.0) / 255.0, f32(code & 1u), 128.0 / 255.0, round(pose[4].x * 128.0) / 255.0);
     out.uv = v.uv;
     out.world = world.xyz;
     out.normal = normalize((model * vec4<f32>(nn, 0.0)).xyz);
@@ -850,7 +874,9 @@ fn skin(v: SkinIn) -> VertexOut {
     out.flash = pose[4].yz;
     let lamp = actor_lamp(bitcast<u32>(pose[4].w), model[3].xyz, out.normal);
     out.point = lamp.light;
-    out.lights = vec4<u32>(lamp.slot, 0u, 0u, 0u);
+    // lights.y: the material's shine (render::shine_code).
+    out.lights = vec4<u32>(lamp.slot, code >> 1u, 0u, 0u);
+    out.shine = shine_texgen(code >> 1u, world.xyz, out.normal);
     out.area = u32(pose[5].x);
     out.tint = pose[5].yzw;
     out.nscale = 1.0;
@@ -1124,24 +1150,59 @@ fn fs_opaque(in: VertexOut) -> @location(0) vec4<f32> {
     return shade(in, tex0(in) * in.color * 2.0);
 }
 
+// The gear shine's images (group 3 of the skinned actor passes): the actor's `evev` image (the sphere map) and the
+// `cubemap spec` cube (the highlight; every face black, alpha 0x80, but -Z), LINEAR, CLAMP, MIPFILTER NONE.
+@group(3) @binding(24) var shine_env: texture_2d<f32>;
+@group(3) @binding(25) var shine_cube: texture_cube<f32>;
+@group(3) @binding(26) var shine_samp: sampler;
+
+// FUN_1002dc10's shine stage for a material that has one: stage 0 alpha MODULATE2X(TEXTURE, TFACTOR) with TFACTOR's
+// alpha ftol(strength / 2) (our texture alpha comes doubled, so t.a x TF), stage 1 MODULATEALPHA_ADDCOLOR(CURRENT,
+// TEXTURE) and alpha ADD(CURRENT, TEXTURE): rgb + a0 x the shine texel (in the shaders' gamma space), a0 + its alpha
+// (the images' alpha doubled too). Stage 1 also leaves out the plain path's MODULATE2X x TFACTOR, whose rgb is 0x80.
+// Returns (what to add, the alpha the test sees); none: (0, the texel's alpha).
+fn gear_shine(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
+    let code = in.lights.y;
+    let kind = code & 3u;
+    if (kind == 0u) {
+        return vec4<f32>(0.0, 0.0, 0.0, t.a);
+    }
+    var s: vec4<f32>;
+    if (kind == 2u) {
+        s = textureSampleLevel(shine_env, shine_samp, in.shine.xy, 0.0);
+    } else {
+        s = textureSampleLevel(shine_cube, shine_samp, in.shine, 0.0);
+    }
+    let a0 = clamp(t.a * f32(code >> 2u) / 255.0, 0.0, 1.0);
+    return vec4<f32>(a0 * to_gamma(s.rgb), clamp(a0 + 0.5 * s.a, 0.0, 1.0));
+}
+
 // Characters carry no baked lighting: shade by the normal. Placeholder until the D3D8 light setup is known.
 @fragment
 fn fs_actor(in: VertexOut) -> @location(0) vec4<f32> {
-    return actor_colour(in);
+    return actor_colour(in, vec4<f32>(0.0, 0.0, 0.0, -1.0));
 }
 
-fn actor_colour(in: VertexOut) -> vec4<f32> {
+// The skinned actors: with the gear shine.
+@fragment
+fn fs_skin(in: VertexOut) -> @location(0) vec4<f32> {
+    return actor_colour(in, gear_shine(in, textureSampleBias(tex, samp, in.uv, u.lod.x)));
+}
+
+// `sh`: gear_shine's (add, test alpha), or test alpha -1 for none.
+fn actor_colour(in: VertexOut, sh: vec4<f32>) -> vec4<f32> {
     let texel = textureSampleBias(tex, samp, in.uv, u.lod.x);
-    if (texel.a < 0.3) {
+    if (select(sh.a, texel.a, sh.a < 0.0) < 0.3) {
         discard;
     }
     // Vertex alpha carries the model colour alpha (0x80 = 1.0).
     let alpha = clamp(in.color.a * 2.0, 0.0, 1.0);
     if (u.sun.w > 0.5) {
-        return vec4<f32>(lit_actor(in, texel).rgb, alpha);
+        return vec4<f32>(lit_actor(in, texel, sh.rgb).rgb, alpha);
     }
     let diffuse = max(dot(normalize(in.normal), normalize(-u.light.xyz)), 0.0);
-    let lit = texel.rgb * (u.light.w + (1.0 - u.light.w) * diffuse) * in.tint;
+    // This placeholder (no zone lighting yet) works in linear and unclamped: the shine goes in as a plain add there.
+    let lit = texel.rgb * (u.light.w + (1.0 - u.light.w) * diffuse) * in.tint + from_gamma(sh.rgb);
     return vec4<f32>(shade(in, vec4<f32>(lit, 1.0)).rgb, alpha);
 }
 
@@ -1149,7 +1210,7 @@ fn actor_colour(in: VertexOut) -> vec4<f32> {
 // TFACTOR alpha fixed 0x80), into a target cleared to 0; render_faded then blends it as one quad.
 @fragment
 fn fs_actor_solid(in: VertexOut) -> @location(0) vec4<f32> {
-    let c = actor_colour(in);
+    let c = actor_colour(in, gear_shine(in, textureSampleBias(tex, samp, in.uv, u.lod.x)));
     return vec4<f32>(c.rgb, 1.0);
 }
 
@@ -1223,6 +1284,10 @@ fn fs_blend_test(in: VertexOut) -> @location(0) vec4<f32> {
 
 fn to_gamma(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+}
+
+fn from_gamma(c: vec3<f32>) -> vec3<f32> {
+    return pow(max(c, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
 fn d3d_out(in: VertexOut, rgb: vec3<f32>) -> vec4<f32> {
@@ -1375,7 +1440,8 @@ const ACTOR_SHADE_AMBIENT: f32 = 0.5;
 // Actors: no vertex colour; material diffuse 0.5, ambient 0x80 / 128 = 1 (DAT_10346380, FUN_1002a8c0). Lit by the
 // zone, or by the area they stand in (the actor update FUN_1018b9a0 and draw FUN_1018b9e0 / FUN_1018ba20 with vtable
 // +0x188's area).
-fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
+// `shine`: gear_shine's add, before the fog.
+fn lit_actor(in: VertexOut, t: vec4<f32>, shine: vec3<f32>) -> vec4<f32> {
     let s = surface(in);
     // Area 0x10000: model +0xa8 set (event op 0x59 7 / 8), the scenery's lights (FUN_1018b9a0 mode 0).
     let bg = (in.area & 0x10000u) != 0u;
@@ -1458,7 +1524,8 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     // Indoors a character's own shading from the room's map at half its strength (worldshadow::INDOOR_STRENGTH is
     // retail's silhouette on the floor; retail's never darkened the character itself).
     let room = mix(1.0, room_lit(slot, in.world, normalize(in.normal)), 0.5);
-    let rgb = clamp(albedo * lit * 2.0 * (1.0 - 0.75 * s.metal) + spec * in.tint + mirror, vec3<f32>(0.0), vec3<f32>(1.0)) * room;
+    let base = clamp(albedo * lit * 2.0 * (1.0 - 0.75 * s.metal) + spec * in.tint + mirror, vec3<f32>(0.0), vec3<f32>(1.0)) * room;
+    let rgb = min(base + shine, vec3<f32>(1.0));
     let f = clamp((fog.y - in.depth) / (fog.y - fog.x), 0.0, 1.0);
     let c = mix(fog_color * in.flash.y, rgb, f);
     return vec4<f32>(select(pow(c, vec3<f32>(2.2)), c, u.fog.z > 0.5), 1.0);
