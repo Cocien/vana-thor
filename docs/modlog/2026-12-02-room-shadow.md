@@ -1,3 +1,7 @@
+## One character shadow in a fixed light's room (2026-12-02)
+
+<!-- dll-build: 30261102_0 -->
+
 - One character shadow in a fixed light's room (ours, 2026-12-02; render/worldshadow.rs `toward_light`, `RoomLight`):
   in a Mog House the characters' map fell straight down from the room's data direction while the room's data light
   also cast a lamp shadow, so a character had two shadows, the lamp's darker one fading in and out with its map. Retail
