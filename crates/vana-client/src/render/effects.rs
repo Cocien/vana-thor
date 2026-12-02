@@ -1751,7 +1751,7 @@ impl EffectsGpu {
 
     /// PS2 Accuracy's water layers (portfix's finding, as xi-on-anything carries it): a zone's sea can be layers drawn
     /// in order, such as Port Bastok's `down` (black), `1sea` (scrolling ripples, added with depth written) and `col1`
-    /// (the time-of-day tint, 0.023 under the ripples, LESSEQUAL). On the PC the tint fails its depth test under the
+    /// (the time-of-day tint, 0.03 under the ripples, LESSEQUAL). On the PC the tint fails its depth test under the
     /// ripples, so the sea goes black near the camera; on the PS2 the tint shows. A zone mesh drawn additive with depth
     /// written, followed in the order by a zone mesh in the same place just under it, draws after that one and without
     /// its depth write. Returns the order and the elements whose depth write is dropped. Of the zones with water checked
@@ -1776,7 +1776,11 @@ impl EffectsGpu {
         };
         // The layer under it: the same placement and scale, its origin at most LAYER_GAP below (y grows down).
         let under = |a: u32, b: u32| {
-            let (Some((ca, _)), Some((cb, _))) = (mesh(a), mesh(b)) else { return false };
+            let (Some((ca, _)), Some((cb, mb))) = (mesh(a), mesh(b)) else { return false };
+            // A known blend: an unknown one keeps the blend drawn before it, which the swap would change.
+            if blend_class(cb.blend, !mb.mmb).is_none() {
+                return false;
+            }
             let (Some(pa), Some(pb)) = (ca.back, cb.back) else { return false };
             cb.spec.is_none()
                 && glam::Vec2::new(pa.world.x - pb.world.x, pa.world.z - pb.world.z).length() < 1e-3

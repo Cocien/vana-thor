@@ -13,4 +13,5 @@
   towns), only Port Bastok's `1sea` / `col1` match; a looser first rule (any zone mesh after the ripples) also caught
   Bibiki Bay, Qufim's spray and the ferry, so the placement test stays.
 - Off: zone-shot of the harbour byte-identical to before. On: the harbour is navy with the moving sea texture instead of
-  black. Flash: 60 frames of the scrolling sea at 60 fps, at most 1 flash in any second on any pixel.
+  black; with Water and Reflections on as well, the reflections sit on the tinted sea (checked by zone-shot). The layer
+  under must have a known blend (an unknown one keeps the blend drawn before it, which the swap would change). Flash: 60 frames of the scrolling sea at 60 fps, at most 1 flash in any second on any pixel.
