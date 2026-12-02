@@ -32,11 +32,14 @@
     12 lamps each full or off at random every frame, standing, walking 6 units a second, turning 1.6 and 3 rad/s, over
     the sky and over a wall, counted over dark, middling and bright grey): worst 0.33 WCAG 2.3.1 flashes a second per
     pixel on average and 4 changes in any one second (turning 1.6).
-  - Real frames (zone-shot, 1600 x 900, 30 fps for 3 s, the eye walking 16 yalms toward Southern San d'Oria's auction
-    house torches at 22:00 while it swings 0.6 rad each way at 0.45 Hz, up to 1.7 rad/s): Off has 48,361 pixels over
-    one flash a second (the torches and edges sweeping), Strong 17,751; 96 pixels go over one a second that were not
-    (worst 1.33, scattered along roof and ground edges whose contrast the mist moves), none over 3 in any second that
-    Off was not.
+  - Real frames (zone-shot, 1600 x 900, 30 fps for 3 s, the halos faded by the turning as the client eases it, the
+    mist's clock running; counted per pixel as above, Off against Strong):
+    - Southern San d'Oria 22:00, the eye walking 16 yalms toward the auction house torches while it swings 0.6 rad
+      each way at 0.45 Hz (up to 1.7 rad/s): pixels over one flash a second 48,361 Off, 17,751 Strong; 96 go over
+      that were not (worst 1.33 a second) and 83 over three in some second that were not, all single pixels along
+      roof and ground edges sweeping past, whose contrast the mist moves.
+    - La Theine Plateau in fog at 07:00, the eye walking 13 yalms with the same swing: 459,729 Off, 224,878 Strong;
+      none goes over either limit that was not.
 - Cost (zone-shot FFXI_BENCH=1000, 1600 x 900, RTX 3060, which idles at 352 MHz through the bench, so every figure is
   slow; Height Fog Dense adds 0.040 ms measured the same way): Southern San d'Oria 22:00 off 0.158 ms, Subtle / Strong
   0.337 / 0.338 ms; La Theine in fog with 24 halos round the target off 0.241 ms, Subtle / Strong 0.434 / 0.439 ms.
