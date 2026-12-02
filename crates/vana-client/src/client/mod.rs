@@ -8818,6 +8818,8 @@ struct World {
     /// The ground's wetness in the rain (render/rain.rs), followed whether Wet Ground is on or not; a new login starts
     /// it afresh.
     wetness: crate::render::rain::Wetness,
+    /// The weather particles (render/weatherfx.rs), followed whether they are on or not.
+    air: crate::render::weatherfx::Air,
     /// Scheduler op 0x7e's env (fx::EnvOp::Static), retail's static env DAT_1065dc10: what the scene is lit by with
     /// no weather object (`weather_off`) or where the zone has no env for the weather. A zone change drops it.
     static_env: Option<crate::dat::weather::Env>,
@@ -11580,6 +11582,7 @@ impl App {
                             weather_chain: Vec::new(),
                             weather_off: false,
                             wetness: Default::default(),
+                            air: Default::default(),
                             static_env: None,
                             zone_weather: None,
                             light_ease: Default::default(),
@@ -21251,8 +21254,9 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
             }
             // The scene effects on it as on the frames around it, so they fade out with the shot.
             let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
-            if want.any() {
+            if want.any() || w.air.shows() {
                 let sfx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
+                sfx.set_air(w.air);
                 sfx.prepare(&gfx.gpu, want, bg);
                 let frame = r.fx_frame(&cam, aspect);
                 sfx.draw(&gfx.gpu, &mut enc, target, &scene_depth, &frame);
@@ -22601,8 +22605,20 @@ fn world_overlays(
     // Followed with the effect off too, so turning it on after a shower finds the ground as wet as it is.
     w.wetness.step(crate::render::rain::rains(event::weather(w)), wf.dt, w.zone);
     let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
-    if want.any() {
+    // The weather particles (render/weatherfx.rs) ease in and out with the weather (the tag table in force names
+    // it), the settings and the sky; they stay drawn while they fade out after the setting is turned off.
+    let view = crate::render::weatherfx::View {
+        eye: camera.eye,
+        forward: camera.target - camera.eye,
+        outdoors: r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed),
+    };
+    w.air.step(w.effects.weather_tag(event::weather(w)), w.zone, want.air, wf.dt, view);
+    if let Some(l) = &r.lighting {
+        w.air.light = crate::render::weatherfx::light_of(l);
+    }
+    if want.any() || w.air.shows() {
         let fx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
+        fx.set_air(w.air);
         fx.prepare(&gfx.gpu, want, bg);
         fx.set_rain(w.wetness);
         let frame = r.fx_frame(camera, fg.aspect);

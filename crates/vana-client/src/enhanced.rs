@@ -77,6 +77,9 @@ pub struct Enhanced {
     /// Depth of Field in percent of the most, 0 off.
     pub dof: u32,
     pub wet_ground: u32,
+    /// 0 Off, 1 Subtle, 2 Strong; the kinds shown (bit n render::weatherfx::LOOKS[n]).
+    pub weather_particles: u32,
+    pub weather_kinds: u32,
     pub grading: u32,
     pub antialias: u32,
     pub neural: bool,
@@ -109,6 +112,8 @@ impl Enhanced {
         god_rays: 0,
         dof: 0,
         wet_ground: 0,
+        weather_particles: 0,
+        weather_kinds: crate::render::weatherfx::ALL,
         grading: 0,
         antialias: 0,
         neural: false,
@@ -138,6 +143,8 @@ impl Enhanced {
             god_rays: c.god_rays,
             dof: c.depth_of_field,
             wet_ground: c.wet_ground,
+            weather_particles: c.weather_particles,
+            weather_kinds: c.weather_kinds,
             grading: c.grading,
             antialias: c.antialias,
             neural: c.neural,
@@ -209,6 +216,8 @@ impl Enhanced {
         num("GOD_RAYS", &mut e.god_rays)?;
         num("DOF", &mut e.dof)?;
         num("WET_GROUND", &mut e.wet_ground)?;
+        num("WEATHER_PARTICLES", &mut e.weather_particles)?;
+        num("WEATHER_KINDS", &mut e.weather_kinds)?;
         num("GRADING", &mut e.grading)?;
         num("ANTIALIAS", &mut e.antialias)?;
         flag("NEURAL", &mut e.neural)?;

@@ -47,6 +47,8 @@ pub struct Settings {
     pub god_rays: u32,
     pub dof: u32,
     pub wet_ground: u32,
+    pub weather_particles: u32,
+    pub weather_kinds: u32,
     pub timers_dock: u32,
     pub minimap_dock: u32,
     pub minimap_size: u32,
@@ -115,6 +117,8 @@ impl Settings {
             god_rays: c.god_rays,
             dof: c.depth_of_field,
             wet_ground: c.wet_ground,
+            weather_particles: c.weather_particles,
+            weather_kinds: c.weather_kinds,
             timers_dock: c.timers_dock,
             minimap_dock: c.minimap_dock,
             minimap_size: c.minimap_size,
@@ -178,6 +182,8 @@ impl Settings {
         c.god_rays = self.god_rays;
         c.depth_of_field = self.dof;
         c.wet_ground = self.wet_ground;
+        c.weather_particles = self.weather_particles;
+        c.weather_kinds = self.weather_kinds;
         c.timers_dock = self.timers_dock;
         c.minimap_dock = self.minimap_dock;
         c.minimap_size = self.minimap_size;
@@ -262,6 +268,10 @@ enum Val {
     GodRays,
     Dof,
     WetGround,
+    /// Enhanced Graphics' Weather Particles (config `weather_particles`).
+    WeatherParticles,
+    /// One kind of them (config `weather_kinds`, bit n render::weatherfx::LOOKS[n]).
+    WeatherKind(usize),
     TimersDock,
     MinimapDock,
     MinimapSize,
@@ -298,6 +308,7 @@ enum Sizes {
     Ui,
 }
 
+#[derive(Clone, Copy)]
 struct SRow {
     label: &'static str,
     help: &'static str,
@@ -608,7 +619,19 @@ const fn plant_rows<const N: usize>(first: usize) -> [SRow; N] {
     out
 }
 
-const TABS: [&str; 17] = [
+/// The Weather page's switches, a kind each (render/weatherfx.rs LOOKS).
+const fn weather_rows() -> [SRow; crate::render::weatherfx::KINDS] {
+    let mut out = [const { row("", "", Val::WeatherParticles, OFF_ON, When::Now) }; crate::render::weatherfx::KINDS];
+    let mut k = 0;
+    while k < crate::render::weatherfx::KINDS {
+        let l = &crate::render::weatherfx::LOOKS[k];
+        out[k] = row(l.name, l.help, Val::WeatherKind(k), OFF_ON, When::Now);
+        k += 1;
+    }
+    out
+}
+
+const TABS: [&str; 18] = [
     "General",
     "Screen",
     "Textures",
@@ -623,15 +646,16 @@ const TABS: [&str; 17] = [
     "Grass Library 1",
     "Grass Library 2",
     "Grass Library 3",
+    "Enhanced Weather",
     "Upscaling",
     "DAT Packs",
     "Mods",
 ];
 /// Enhanced Graphics' pages (crate::enhanced): left out on an adapter that can't run it.
-const ENHANCED: [usize; 6] = [8, 9, 10, 11, 12, 13];
+const ENHANCED: [usize; 7] = [8, 9, 10, 11, 12, 13, 14];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
-const PACKS: usize = 15;
-const MODS: usize = 16;
+const PACKS: usize = 16;
+const MODS: usize = 17;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
@@ -1020,6 +1044,23 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
     const GRASS_1: &[SRow] = &plant_rows::<7>(0);
     const GRASS_2: &[SRow] = &plant_rows::<7>(7);
     const GRASS_3: &[SRow] = &plant_rows::<{ crate::grasslib::COUNT - 14 }>(14);
+    // What the weather carries in the air (render/weatherfx.rs): the setting, then a switch a kind.
+    const WEATHER: &[SRow] = &{
+        let kinds = weather_rows();
+        let mut out = [row(
+            "Weather Particles",
+            "Small things the weather carries drift in the air around you outdoors: embers in the heat, dust and sand in storms, leaves and streaks of wind, snow, motes of light under auroras, and ash in gloom. They fade in and out slowly as the weather changes. Strong shows more of them, not brighter. Each kind has its own switch below (not retail).",
+            WeatherParticles,
+            &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ); 1 + crate::render::weatherfx::KINDS];
+        let mut k = 0;
+        while k < kinds.len() {
+            out[k + 1] = kinds[k];
+            k += 1;
+        }
+        out
+    };
     // Enhanced Graphics' effects over the 3D world (render/scenefx.rs, the screen pass).
     const ENHANCED_EFFECTS: &[SRow] = &[
         row(
@@ -1191,8 +1232,9 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             GRASS_1,
             GRASS_2,
             GRASS_3,
+            WEATHER,
             UPSCALING,
-        ][tab.min(14)],
+        ][tab.min(15)],
     }
 }
 
@@ -1569,6 +1611,8 @@ impl SettingsUi {
             Val::GodRays => self.s.god_rays,
             Val::Dof => self.s.dof,
             Val::WetGround => self.s.wet_ground,
+            Val::WeatherParticles => self.s.weather_particles,
+            Val::WeatherKind(i) => self.s.weather_kinds >> i & 1,
             Val::TimersDock => self.s.timers_dock,
             Val::MinimapDock => self.s.minimap_dock,
             Val::MinimapSize => self.s.minimap_size,
@@ -1678,6 +1722,8 @@ impl SettingsUi {
             Val::GodRays => self.s.god_rays = x,
             Val::Dof => self.s.dof = x,
             Val::WetGround => self.s.wet_ground = x,
+            Val::WeatherParticles => self.s.weather_particles = x,
+            Val::WeatherKind(i) => self.s.weather_kinds = self.s.weather_kinds & !(1 << i) | u32::from(x != 0) << i,
             Val::TimersDock => self.s.timers_dock = x,
             Val::MinimapDock => self.s.minimap_dock = x,
             Val::MinimapSize => self.s.minimap_size = x,

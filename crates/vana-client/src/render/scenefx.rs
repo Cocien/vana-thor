@@ -12,11 +12,12 @@ use super::dof::Dof;
 use super::fog::Fog;
 use super::godrays::GodRays;
 use super::rain::Rain;
+use super::weatherfx::WeatherFx;
 use glam::{Mat4, Vec3};
 
 /// What the settings turn on, each 0 = off (retail). `bloom`: config `bloom`, 1 Subtle, 2 Strong. `fog`: config
 /// `height_fog`, 1 Height, 2 Dense. `rays`: config `god_rays`, 1 Subtle, 2 Strong. `dof`: config `depth_of_field`, a percent
-/// (1..100). `wet`: config `wet_ground`, 1 Subtle, 2 Strong.
+/// (1..100). `wet`: config `wet_ground`, 1 Subtle, 2 Strong. `air`: config `weather_particles` and `weather_kinds`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Want {
     pub bloom: u32,
@@ -24,6 +25,7 @@ pub struct Want {
     pub rays: u32,
     pub dof: u32,
     pub wet: u32,
+    pub air: super::weatherfx::Want,
 }
 
 /// The frame the effects are drawn for.
@@ -80,14 +82,22 @@ impl Frame {
 }
 
 impl Want {
-    /// Enhanced Graphics' Bloom, Fog, Light Shafts, Depth of Field and Wet Ground as the frame draws them.
+    /// Enhanced Graphics' Bloom, Fog, Light Shafts, Depth of Field, Wet Ground and Weather Particles as the frame
+    /// draws them.
     pub fn of(e: &crate::enhanced::Enhanced) -> Self {
-        Self { bloom: e.bloom, fog: e.height_fog, rays: e.god_rays, dof: e.dof, wet: e.wet_ground }
+        Self {
+            bloom: e.bloom,
+            fog: e.height_fog,
+            rays: e.god_rays,
+            dof: e.dof,
+            wet: e.wet_ground,
+            air: super::weatherfx::Want { strength: e.weather_particles, kinds: e.weather_kinds },
+        }
     }
 
     /// zone-shot's switches: FFXI_BLOOM=1|2, FFXI_HEIGHT_FOG=1|2, FFXI_GOD_RAYS=1|2, FFXI_DOF=1..100 (percent),
-    /// FFXI_WET_GROUND=1|2
-    /// (drawn soaked, whatever the weather).
+    /// FFXI_WET_GROUND=1|2 (drawn soaked, whatever the weather), FFXI_WEATHER_PARTICLES=1|2 (with FFXI_WEATHER, the
+    /// weather's number or tag, whatever the zone's).
     pub fn from_env() -> Self {
         let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         Self {
@@ -96,12 +106,13 @@ impl Want {
             rays: n("FFXI_GOD_RAYS"),
             dof: n("FFXI_DOF"),
             wet: n("FFXI_WET_GROUND"),
+            air: super::weatherfx::Want { strength: n("FFXI_WEATHER_PARTICLES"), kinds: super::weatherfx::ALL },
         }
     }
 
     /// Whether any effect is on (the stage is made only then).
     pub fn any(&self) -> bool {
-        self.bloom != 0 || self.fog != 0 || self.rays != 0 || self.dof != 0 || self.wet != 0
+        self.bloom != 0 || self.fog != 0 || self.rays != 0 || self.dof != 0 || self.wet != 0 || self.air.any()
     }
 }
 
@@ -113,18 +124,35 @@ pub struct SceneFx {
     rays: Option<GodRays>,
     dof: Option<Dof>,
     rain: Option<Rain>,
+    air: Option<WeatherFx>,
     /// The ground's wetness this frame (render/rain.rs).
     wetness: super::rain::Wetness,
+    /// The weather particles' state this frame (render/weatherfx.rs).
+    air_state: super::weatherfx::Air,
+    /// The scene's size, as `prepare` was given it.
+    size: [u32; 2],
 }
 
 impl SceneFx {
     pub fn new(format: wgpu::TextureFormat) -> Self {
-        Self { format, bloom: None, fog: None, rays: None, dof: None, rain: None, wetness: Default::default() }
+        Self {
+            format,
+            bloom: None,
+            fog: None,
+            rays: None,
+            dof: None,
+            rain: None,
+            air: None,
+            wetness: Default::default(),
+            air_state: Default::default(),
+            size: [1, 1],
+        }
     }
 
     /// Makes what `want` turns on for a scene of `size` (made on first use or a size change) and lets go of what it
     /// turns off.
     pub fn prepare(&mut self, gpu: &Gpu, want: Want, size: [u32; 2]) {
+        self.size = size;
         if want.bloom == 0 {
             self.bloom = None;
         } else {
@@ -156,6 +184,19 @@ impl SceneFx {
         } else {
             self.rain.get_or_insert_with(|| Rain::new(gpu, self.format)).set_strength(want.wet);
         }
+        // Kept while the particles fade out after the setting goes off (Air::shows; never on a gated adapter, whose
+        // setting is always off, so none ever shows).
+        if want.air.any() || self.air_state.shows() {
+            self.air.get_or_insert_with(|| WeatherFx::new(gpu, self.format));
+        } else {
+            self.air = None;
+        }
+    }
+
+    /// The weather particles' state for the frames drawn next (set before `prepare`, which keeps the pass while any
+    /// show).
+    pub fn set_air(&mut self, air: super::weatherfx::Air) {
+        self.air_state = air;
     }
 
     /// The ground's wetness for the frames drawn next.
@@ -165,7 +206,8 @@ impl SceneFx {
 
     /// The effects turned on, over `scene` (the plain, not sRGB, view of the scene target, the size `prepare` was
     /// given) with its `depth`, in the order light travels: the wet ground's surface, the fog in the air, the shafts
-    /// through it, the glow of what is bright, then the lens's focus over all of it.
+    /// through it, what the weather carries close by (it fades in retail's fog itself), the glow of what is bright,
+    /// then the lens's focus over all of it.
     pub fn draw(
         &self,
         gpu: &Gpu,
@@ -182,6 +224,9 @@ impl SceneFx {
         }
         if let Some(r) = &self.rays {
             r.draw(gpu, encoder, scene, depth, frame);
+        }
+        if let Some(a) = &self.air {
+            a.draw(gpu, encoder, scene, depth, self.size, frame, &self.air_state);
         }
         if let Some(b) = &self.bloom {
             b.draw(gpu, encoder, scene, super::bloom::daylight(frame), frame.shade);

@@ -59,7 +59,7 @@ const ENHANCED: &str = "Enhanced Graphics";
 
 /// The topic pages: (group, name, lines). Every retail setting of the old list and every row of ours has one place
 /// (the test `every_setting_has_a_page`).
-const PAGES: [(&str, &str, &[Item]); 16] = [
+const PAGES: [(&str, &str, &[Item]); 17] = [
     (
         "Game",
         "Gameplay",
@@ -274,6 +274,21 @@ const PAGES: [(&str, &str, &[Item]); 16] = [
             Ours("Water"),
             Ours("Draw Distance"),
             Ours("Model Detail"),
+        ],
+    ),
+    (
+        ENHANCED,
+        "Weather",
+        &[
+            Head("Weather Particles"),
+            Ours("Weather Particles"),
+            Head("Kinds"),
+            Ours("Embers"),
+            Ours("Dust & Sand"),
+            Ours("Wind"),
+            Ours("Snow"),
+            Ours("Aurora Motes"),
+            Ours("Gloom Ash"),
         ],
     ),
     (
