@@ -1075,14 +1075,15 @@ pub struct LampScan {
     pub shells: usize,
 }
 
-/// A zone's data light (a kind 0x47 element) as last read back: where it is, its table slot, its range, and its
-/// intensity x its colour's brightness (0 = unlit).
+/// A zone's data light (a kind 0x47 element) as last read back: where it is, its table slot, its range, its
+/// intensity x its colour's brightness (0 = unlit), and its intensity alone.
 #[derive(Clone, Copy, Debug)]
 pub struct DataLight {
     pub pos: Vec3,
     pub slot: u32,
     pub range: f32,
     pub power: f32,
+    pub intensity: f32,
 }
 
 /// A colour's brightness (BGRA, 0x80 = 1.0).
@@ -3707,7 +3708,13 @@ impl Effects {
                     let key = u32::from_le_bytes(inst.name);
                     if let Some(s) = self.reg.light_keys.iter().position(|&k| k == key) {
                         let [int, range] = c.back.map_or([0.0; 2], |b| b.lit);
-                        scan.lights.push(DataLight { pos, slot: s as u32, range, power: int * brightness(colour) });
+                        scan.lights.push(DataLight {
+                            pos,
+                            slot: s as u32,
+                            range,
+                            power: int * brightness(colour),
+                            intensity: int,
+                        });
                     }
                 }
                 _ => {}

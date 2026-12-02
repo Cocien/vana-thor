@@ -754,6 +754,10 @@ pub struct ZoneRenderer {
     /// Enhanced Graphics' Night Shadows (config `night_shadows`): 0 As Day, 1 Moonlit (the moon's shadows fainter and
     /// filled by lamplight; worldshadow::night_share, zone.wgsl lamp_fill).
     pub night_shadows: u32,
+    /// Indoors, the light the characters' map falls from, eased as retail's silhouette's (step_room_light), and
+    /// whether it has had a point light to fall from.
+    room_light: Option<worldshadow::RoomLight>,
+    room_lamp_seen: bool,
     /// Indirect Light's daylight from the Vana'diel clock (probes::daylight; 0 by night).
     pub daylight: f32,
     refract_buf: wgpu::Buffer,
@@ -3475,6 +3479,8 @@ impl ZoneRenderer {
             shadow_level: 1.0,
             night: false,
             night_shadows: 0,
+            room_light: None,
+            room_lamp_seen: false,
             daylight: 1.0,
             refract_buf,
             refract_group,
@@ -5524,12 +5530,17 @@ impl ZoneRenderer {
     /// a room's fixed light. Outdoors the sun or moon, the cascades' direction (worldshadow::direction) so both shadows
     /// fall alike, at every strength: no hand-back to retail's shadows at dawn, dusk or under a dim moon, where the
     /// characters' shadow fades with the light as the scenery's does (worldshadow::strength, twilight).
-    /// Indoors (a fixed light, dark in every Mog House) the room's light always casts, from its data direction under
-    /// retail's silhouette rule (worldshadow::sun_direction) at the flat indoor strength.
+    /// Indoors (a fixed light, dark in every Mog House) the room's light always casts at the flat indoor strength,
+    /// from where retail's silhouette falls from (step_room_light: the room's lamp), else its data direction under
+    /// retail's silhouette rule (worldshadow::sun_direction).
     fn char_light(&self) -> Option<(Vec3, f32, bool)> {
         let l = self.lighting.as_ref()?;
         if l.fixed {
-            return Some((worldshadow::sun_direction(l.dir)?, worldshadow::INDOOR_STRENGTH, true));
+            let d = match self.room_light {
+                Some(r) => r.travel(),
+                None => worldshadow::sun_direction(l.dir)?,
+            };
+            return Some((d, worldshadow::INDOOR_STRENGTH, true));
         }
         Some((worldshadow::direction(l.dir)?, self.shadow_strength(l.diffuse), false))
     }
@@ -5611,6 +5622,34 @@ impl ZoneRenderer {
             }
         }
         self.bind_globals(gpu);
+    }
+
+    /// Indoors (a fixed light), `ticks` (1/60 s) on for the light the characters' map falls from: as retail's
+    /// silhouette for our character at `at` on a floor taking `floor` (worldshadow::toward_light), eased (RoomLight);
+    /// `ticks` None settles it there. Outdoors it is let go.
+    pub fn step_room_light(&mut self, lights: &[lampshadow::Light], floor: [u8; 4], at: Vec3, ticks: Option<f32>) {
+        let Some(l) = self.lighting.filter(|l| l.fixed) else {
+            self.room_light = None;
+            self.room_lamp_seen = false;
+            return;
+        };
+        let to = worldshadow::toward_light(lights, floor, at, l.actor_dir);
+        // On arriving the room's lights and our floor come a moment after the room (the effects' first readback): the
+        // first time a lamp is found the shadow settles on it instead of swinging over from the room's light.
+        let lamp = floor.iter().any(|&s| s != 0 && lights.iter().any(|l| l.slot + 1 == s as u32));
+        let first = lamp && !self.room_lamp_seen;
+        self.room_lamp_seen |= lamp;
+        match (self.room_light.as_mut(), ticks) {
+            (Some(r), Some(t)) if !first => r.step(to, t),
+            _ => self.room_light = Some(worldshadow::RoomLight::new(to)),
+        }
+    }
+
+    /// Whether the lamp shadows fall this frame: not in a fixed light's room, where the characters' map is the one
+    /// shadow, cast from the room's lamp (step_room_light) as retail's silhouette is; a lamp's own shadow beside it
+    /// doubled it.
+    pub fn lamp_shadows_fall(&self) -> bool {
+        !self.lighting.is_some_and(|l| l.fixed)
     }
 
     /// Lamp shadows (ours) at `level` (config `shadows`, as prepare_world_shadow): made at the first use or a level
@@ -7290,7 +7329,13 @@ mod faded_tests {
             up: glam::Vec3::NEG_Y,
             fov_y: 1.0,
         };
-        let light = super::lampshadow::Light { slot: 3, pos: glam::Vec3::new(1.0, -3.0, 0.0), range: 8.0, power: 10.0 };
+        let light = super::lampshadow::Light {
+            slot: 3,
+            pos: glam::Vec3::new(1.0, -3.0, 0.0),
+            range: 8.0,
+            power: 10.0,
+            intensity: 10.0,
+        };
         let caster =
             super::lampshadow::Caster { id: 1, centre: glam::Vec3::NEG_Y, radius: 1.2, lights: [4, 0, 0, 0], pose: 1 };
         let mut actor = r.new_skinned(&gpu, &quad());
@@ -7555,6 +7600,33 @@ mod dynamic_shadow_tests {
             assert!(err.is_none(), "indoors, level {level}: {err:?}");
             assert_eq!(r.world_shadow_stats().map(|s| s.0), Some(0.0), "level {level}: the scenery casts indoors");
         }
+        // A lamp lighting our floor: the map falls away from it as retail's silhouette, and no lamp shadow beside it.
+        assert!(!r.lamp_shadows_fall());
+        let lamp = super::lampshadow::Light {
+            slot: 0,
+            pos: Vec3::new(0.0, -3.2, 0.0),
+            range: 11.0,
+            power: 5.0,
+            intensity: 6.0,
+        };
+        let at = Vec3::new(4.0, 0.0, 0.0);
+        r.step_room_light(&[lamp], [1, 0, 0, 0], at, None);
+        let d = super::worldshadow::RoomLight::new(lamp.pos - at).travel();
+        let (m, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
+        assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, super::worldshadow::char_size(3)));
+        // Outdoors the room's light is let go, and the lamps cast again.
+        r.lighting = Some(light(false));
+        r.step_room_light(&[lamp], [1, 0, 0, 0], at, Some(1.0));
+        assert!(r.lamp_shadows_fall() && r.room_light.is_none());
+        // Back indoors with the lamp not yet read back: from the room's light; the lamp's first frame settles on it,
+        // not a swing over from straight down.
+        r.lighting = Some(room);
+        r.step_room_light(&[], [0; 4], at, Some(1.0));
+        let (down, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
+        r.step_room_light(&[lamp], [1, 0, 0, 0], at, Some(1.0));
+        let (m, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
+        assert_ne!(m, down);
+        assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, super::worldshadow::char_size(3)));
         // Config 0x3a off: none indoors either.
         r.char_shadows = false;
         assert!(r.char_shadow_light(camera.target).is_none());
@@ -7773,7 +7845,13 @@ mod actor_shade_tests {
             r.set_camera_list(&gpu, list, None);
         }
         let slot = r.light_keys.len() as u32;
-        let light = lampshadow::Light { slot, pos: feet + Vec3::new(0.0, -2.5, side), range: 8.0, power: 20.0 };
+        let light = lampshadow::Light {
+            slot,
+            pos: feet + Vec3::new(0.0, -2.5, side),
+            range: 8.0,
+            power: 20.0,
+            intensity: 20.0,
+        };
         let p = light.pos;
         gpu.queue.write_buffer(
             &r.lights,

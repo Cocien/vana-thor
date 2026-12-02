@@ -89,13 +89,14 @@ impl Lamps {
     /// The lights a lamp shadow may fall from: the data lights, and each lamp at its template's range and power (an OWN
     /// one at LAMP_WGSL's).
     pub fn shadow_lights(&self) -> Vec<Light> {
-        let data = |l: &DataLight| Light { slot: l.slot, pos: l.pos, range: l.range, power: l.power };
+        let data =
+            |l: &DataLight| Light { slot: l.slot, pos: l.pos, range: l.range, power: l.power, intensity: l.intensity };
         let lamp = |l: &Lamp| {
-            let (range, power) = match self.data.iter().find(|d| d.slot == l.template) {
-                Some(d) => (d.range, d.power),
-                None => (8.0, 20.0 * crate::fx::brightness(l.colour)),
+            let (range, power, intensity) = match self.data.iter().find(|d| d.slot == l.template) {
+                Some(d) => (d.range, d.power, d.intensity),
+                None => (8.0, 20.0 * crate::fx::brightness(l.colour), 20.0),
             };
-            Light { slot: l.slot, pos: l.pos, range, power }
+            Light { slot: l.slot, pos: l.pos, range, power, intensity }
         };
         self.data.iter().map(data).chain(self.list.iter().map(lamp)).collect()
     }

@@ -1455,7 +1455,9 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     let f90 = max(1.0 - s.rough, s.metal * 0.5);
     let fe = mix(albedo, vec3<f32>(f90), pow(1.0 - max(dot(s.n, v), 0.0), 5.0));
     let mirror = env * fe * s.metal * min(dot(lit, vec3<f32>(0.667)), 1.0) * in.tint;
-    let room = room_lit(slot, in.world, normalize(in.normal));
+    // Indoors a character's own shading from the room's map at half its strength (worldshadow::INDOOR_STRENGTH is
+    // retail's silhouette on the floor; retail's never darkened the character itself).
+    let room = mix(1.0, room_lit(slot, in.world, normalize(in.normal)), 0.5);
     let rgb = clamp(albedo * lit * 2.0 * (1.0 - 0.75 * s.metal) + spec * in.tint + mirror, vec3<f32>(0.0), vec3<f32>(1.0)) * room;
     let f = clamp((fog.y - in.depth) / (fog.y - fog.x), 0.0, 1.0);
     let c = mix(fog_color * in.flash.y, rgb, f);

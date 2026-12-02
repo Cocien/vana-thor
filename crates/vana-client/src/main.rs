@@ -579,6 +579,16 @@ enum Cmd {
         width: u32,
         #[arg(long, default_value_t = 900)]
         height: u32,
+        /// Run the zone's effects this many ticks first: its data lights light the scene and cast lamp shadows.
+        #[arg(long)]
+        effects: Option<u32>,
+        /// Walk from x0,z0 to x1,z1 (world) over --frames frames at --fps, the camera following; one PNG a frame.
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        walk: Option<Vec<f32>>,
+        #[arg(long, default_value_t = 120)]
+        frames: u32,
+        #[arg(long, default_value_t = 60.0)]
+        fps: f32,
     },
     /// Replay LSB-built 0x028 / 0x029 / 0x02D packets into the chat log, with the action menu, to a PNG.
     CombatShot {
@@ -2652,7 +2662,29 @@ fn main() -> Result<()> {
             clothshot::run(file, zone, hour, [v[0], v[1], v[2]], steps, &out_dir)
         }
         Cmd::GrassMap { zones, density, dry, out_dir } => grassmap::run(&zones, density, dry, &out_dir),
-        Cmd::ActorShot { case, place, zone, hour, camera, pos, yaw, weather, lamp, group, out_dir, width, height } => {
+        Cmd::ActorShot {
+            case,
+            place,
+            zone,
+            hour,
+            camera,
+            pos,
+            yaw,
+            weather,
+            lamp,
+            group,
+            out_dir,
+            width,
+            height,
+            effects,
+            walk,
+            frames,
+            fps,
+        } => {
+            let walk = match walk {
+                Some(v) => Some(<[f32; 4]>::try_from(v).map_err(|_| anyhow::anyhow!("--walk wants x0,z0,x1,z1"))?),
+                None => None,
+            };
             let lamps = lamp
                 .iter()
                 .map(|l| {
@@ -2682,6 +2714,10 @@ fn main() -> Result<()> {
                 out_dir,
                 width,
                 height,
+                effects,
+                walk,
+                frames,
+                fps,
             })
         }
         Cmd::CombatShot { out, mob, layout, width, height } => {
