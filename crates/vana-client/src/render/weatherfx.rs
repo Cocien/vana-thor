@@ -7,9 +7,9 @@
 //!
 //! One instanced draw a kind, no vertex buffer, no storage buffer and no compute: each particle is worked out in the
 //! vertex shader from its index and a few numbers a frame (where its kind has drifted to, how far its life cycles
-//! have run), so nothing is kept per particle and nothing grows with the scene. The particles fill a box around the
-//! camera, wrapped as the camera moves and fading out well inside the box's faces, so none pops in or out at the edge;
-//! the scene's depth hides those behind scenery.
+//! have run), so nothing is kept per particle and nothing grows with the scene. The particles fill a box centred a
+//! little ahead of the camera (where it sees most of them), wrapped as the camera moves and fading out well inside
+//! the box's faces, so none pops in or out at the edge; the scene's depth hides those behind scenery.
 //!
 //! Photosensitivity: nothing here flashes, twinkles or strobes. Each particle fades in and out over seconds of its
 //! life and keeps its colour; one is never drawn under 2.5 pixels across (a smaller one keeps its light, spread
@@ -52,7 +52,7 @@ pub struct Look {
     pub wobble_rate: f32,
     /// How much of what is behind its middle it covers, 0..1.
     pub cover: f32,
-    /// 1 gives its own light (not dimmed at night), 0 lit by the zone.
+    /// 1 gives its own light (not dimmed at night), 0 lit by the zone, between: some of each.
     pub glow: f32,
     /// Its colour (gamma space), and the other end of the spread each particle takes its own between.
     pub colour: [[f32; 3]; 2],
@@ -62,7 +62,7 @@ pub struct Look {
     pub streak_len: f32,
     /// Turns a second while it tumbles, 0 a round particle (a leaf otherwise).
     pub spin: f32,
-    /// The box around the camera it fills (half its side, units).
+    /// The box it fills (half its side, units), centred SHIFT of it ahead of the camera, where the eye sees most of it.
     pub radius: f32,
 }
 
@@ -70,9 +70,9 @@ pub const LOOKS: [Look; KINDS] = [
     Look {
         name: "Embers",
         help: "Glowing embers rise slowly on the air in a hot spell or a heat wave (not retail).",
-        count: 900,
+        count: 2500,
         light_share: 0.5,
-        size: 0.06,
+        size: 0.07,
         life: 7.0,
         fade: 2.5,
         fall: [-0.3, -0.45],
@@ -86,12 +86,12 @@ pub const LOOKS: [Look; KINDS] = [
         streaks: 0.0,
         streak_len: 0.0,
         spin: 0.0,
-        radius: 20.0,
+        radius: 12.0,
     },
     Look {
         name: "Dust & Sand",
         help: "Grains of dust blow past in a dust storm, thicker and faster sand in a sand storm (not retail).",
-        count: 2400,
+        count: 9000,
         light_share: 0.5,
         size: 0.05,
         life: 6.0,
@@ -107,56 +107,56 @@ pub const LOOKS: [Look; KINDS] = [
         streaks: 0.0,
         streak_len: 0.0,
         spin: 0.0,
-        radius: 18.0,
+        radius: 10.0,
     },
     Look {
         name: "Wind",
         help: "Leaves tumble past on the wind, with faint streaks of moving air; more in gales (not retail).",
-        count: 900,
+        count: 1800,
         light_share: 0.6,
-        size: 0.14,
+        size: 0.16,
         life: 8.0,
         fade: 2.5,
         fall: [0.2, 0.15],
         wind: [3.0, 5.0],
         wobble: 0.5,
         wobble_rate: 1.0,
-        cover: 0.7,
+        cover: 0.55,
         glow: 0.0,
         colour: [[0.42, 0.5, 0.22], [0.42, 0.5, 0.22]],
         spread: [[0.56, 0.42, 0.2], [0.56, 0.42, 0.2]],
         streaks: 0.35,
         streak_len: 2.5,
         spin: 0.25,
-        radius: 22.0,
+        radius: 14.0,
     },
     Look {
         name: "Snow",
         help: "Snowflakes drift down around you when it snows, and blow sideways, thicker, in a blizzard (not retail).",
-        count: 4000,
+        count: 9000,
         light_share: 0.45,
-        size: 0.06,
+        size: 0.08,
         life: 9.0,
         fade: 2.5,
         fall: [0.9, 1.3],
         wind: [0.4, 3.0],
         wobble: 0.35,
         wobble_rate: 1.0,
-        cover: 0.75,
+        cover: 0.65,
         glow: 0.0,
         colour: [[0.95, 0.96, 1.0], [0.95, 0.96, 1.0]],
         spread: [[0.84, 0.87, 0.94], [0.84, 0.87, 0.94]],
         streaks: 0.0,
         streak_len: 0.0,
         spin: 0.0,
-        radius: 22.0,
+        radius: 12.0,
     },
     Look {
         name: "Aurora Motes",
         help: "Soft motes of coloured light float slowly in the air under auroras and stellar glare (not retail).",
-        count: 600,
+        count: 1500,
         light_share: 1.0,
-        size: 0.07,
+        size: 0.08,
         life: 10.0,
         fade: 3.5,
         fall: [-0.06, -0.06],
@@ -170,14 +170,14 @@ pub const LOOKS: [Look; KINDS] = [
         streaks: 0.0,
         streak_len: 0.0,
         spin: 0.0,
-        radius: 18.0,
+        radius: 12.0,
     },
     Look {
         name: "Gloom Ash",
         help: "Dark flakes of ash drift down in gloom, more in darkness (not retail).",
-        count: 1500,
+        count: 5000,
         light_share: 0.5,
-        size: 0.06,
+        size: 0.07,
         life: 8.0,
         fade: 2.5,
         fall: [0.3, 0.4],
@@ -185,13 +185,13 @@ pub const LOOKS: [Look; KINDS] = [
         wobble: 0.4,
         wobble_rate: 0.9,
         cover: 0.55,
-        glow: 0.0,
-        colour: [[0.22, 0.2, 0.22], [0.16, 0.13, 0.18]],
-        spread: [[0.32, 0.3, 0.3], [0.24, 0.2, 0.28]],
+        glow: 0.35,
+        colour: [[0.36, 0.33, 0.36], [0.3, 0.26, 0.34]],
+        spread: [[0.46, 0.43, 0.43], [0.4, 0.34, 0.44]],
         streaks: 0.0,
         streak_len: 0.0,
         spin: 0.0,
-        radius: 20.0,
+        radius: 12.0,
     },
 ];
 
@@ -228,7 +228,10 @@ pub fn strength_share(strength: u32) -> f32 {
 }
 
 /// Instances a kind's draw can reach: kind k draws from k x SLOT.
-const SLOT: u32 = 4096;
+const SLOT: u32 = 16384;
+
+/// How far ahead of the eye a kind's box is centred, as a share of its `radius`.
+pub const SHIFT: f32 = 0.6;
 
 /// The share of the particles that fade in or out together as the density changes (each at its own place in it).
 const BAND: f32 = 0.15;
@@ -402,8 +405,10 @@ pub fn uniform(frame: &Frame, size: [u32; 2], air: &Air) -> Option<([f32; UNIFOR
         let l = &LOOKS[k];
         let o = HEAD + k * PER_KIND;
         let side = 2.0 * f64::from(l.radius);
-        // Where the box starts this frame: the drift less the eye, wrapped (in f64: the eye can be far out).
-        let base = (s.drift - eye.as_dvec3()).rem_euclid(DVec3::splat(side));
+        // Where the box starts this frame: the drift less the box's centre ahead of the eye, wrapped (in f64: the eye
+        // can be far out).
+        let centre = (eye + fwd * (SHIFT * l.radius)).as_dvec3();
+        let base = (s.drift - centre).rem_euclid(DVec3::splat(side));
         let cycles = (air.clock / f64::from(l.life)).rem_euclid(1024.0);
         u[o..o + 4].copy_from_slice(&[base.x as f32, base.y as f32, base.z as f32, cycles as f32]);
         let v = velocity(k, s.heavy, wind);
@@ -418,7 +423,8 @@ pub fn uniform(frame: &Frame, size: [u32; 2], air: &Air) -> Option<([f32; UNIFOR
         u[o + 12..o + 16].copy_from_slice(&[c2[0], c2[1], c2[2], l.glow]);
         u[o + 16..o + 20].copy_from_slice(&[l.size, l.life, l.fade, l.radius]);
         u[o + 20..o + 24].copy_from_slice(&[l.wobble, l.wobble_rate, l.streaks, l.streak_len]);
-        u[o + 24..o + 28].copy_from_slice(&[l.count as f32, l.spin, 0.0, 0.0]);
+        let lit = air.light.iter().fold(0.0f32, |a, b| a.max(*b));
+        u[o + 24..o + 28].copy_from_slice(&[l.count as f32, l.spin, lit, SHIFT * l.radius]);
         if s.density > 0.0 {
             let n = (s.density * (1.0 + BAND)).min(1.0) * l.count as f32;
             counts[k] = (n.ceil() as u32).min(l.count).min(SLOT);
@@ -436,7 +442,8 @@ pub fn light_of(l: &crate::dat::weather::Lighting) -> [f32; 3] {
 
 const WGSL: &str = r#"
 struct Kind {
-    // xyz: where the kind's box starts this frame (its drift less the eye, wrapped); w: its life cycles run (mod 1024).
+    // xyz: where the kind's box starts this frame (its drift less the box's centre, wrapped); w: its life cycles run
+    // (mod 1024).
     base: vec4<f32>,
     // xyz: its velocity (units a second); w: how many of the most show, 0..1.
     vel: vec4<f32>,
@@ -448,7 +455,8 @@ struct Kind {
     shape: vec4<f32>,
     // x: sway (units), y: sway rate (radians a second), z: the share drawn as streaks, w: their length (units).
     sway: vec4<f32>,
-    // x: the most drawn; y: turns a second (a leaf), 0 round.
+    // x: the most drawn; y: turns a second (a leaf), 0 round; z: the zone's light (a streak's brightness); w: how far
+    // ahead of the eye the box is centred (units).
     extra: vec4<f32>,
 };
 struct U {
@@ -468,14 +476,14 @@ struct U {
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var depth: texture_2d<f32>;
 
-const SLOT: u32 = 4096u;
+const SLOT: u32 = 16384u;
 const BAND: f32 = 0.15;
 // The least a particle is drawn across (pixels).
 const MIN_PX: f32 = 2.5;
 // Closer than NEAR.x it is gone, from NEAR.y it is whole (units).
-const NEAR: vec2<f32> = vec2<f32>(0.8, 2.5);
+const NEAR: vec2<f32> = vec2<f32>(0.6, 1.8);
 // Sweeping across the screen faster than SWEEP.x it starts to fade, by SWEEP.y it is gone (radians a second).
-const SWEEP: vec2<f32> = vec2<f32>(0.8, 2.0);
+const SWEEP: vec2<f32> = vec2<f32>(0.5, 1.5);
 // A wind streak's cover against a particle's.
 const STREAK_COVER: f32 = 0.22;
 
@@ -529,10 +537,12 @@ struct VOut {
     let own = 0.4 * (unit(h2 >> 16u) - 0.5);
     let w = kd.sway.y * (0.7 + 0.6 * unit(h3));
     let ph = 6.2831853 * vec3<f32>(unit(h3 >> 16u), unit(h1 ^ h3), unit(h2 ^ h3));
-    let sway = kd.sway.x * vec3<f32>(sin(w * age + ph.x), 0.35 * sin(1.37 * w * age + ph.y), cos(0.83 * w * age + ph.z));
+    let sway =
+        kd.sway.x * vec3<f32>(sin(w * age + ph.x), 0.35 * sin(1.37 * w * age + ph.y), cos(0.83 * w * age + ph.z));
     let p = start + kd.base.xyz + kd.vel.xyz * own * age + sway;
-    // Wrapped into the box around the eye.
-    let off = p - 2.0 * r * floor((p + r) / (2.0 * r));
+    // Wrapped into the box around its centre ahead of the eye; `off` from the eye.
+    let in_box = p - 2.0 * r * floor((p + r) / (2.0 * r));
+    let off = in_box + u.fwd.xyz * kd.extra.w;
     let dist = length(off);
     let ahead = dot(off, u.fwd.xyz);
     if (ahead < 0.05) { return o; }
@@ -540,7 +550,7 @@ struct VOut {
     // it sweeps across the screen fast.
     let fade = min(kd.shape.z, life * 0.5);
     var a = dens * smoothstep(0.0, fade, age) * smoothstep(0.0, fade, life - age);
-    a *= 1.0 - smoothstep(0.6 * r, 0.92 * r, dist);
+    a *= 1.0 - smoothstep(0.5 * r, 0.95 * r, length(in_box));
     a *= smoothstep(NEAR.x, NEAR.y, dist);
     a *= clamp((u.up.w - ahead) / max(u.up.w - u.right.w, 1e-3), 0.0, 1.0);
     let sweep = u.screen.w + (u.screen.z + length(kd.vel.xyz)) / max(dist, 0.5);
@@ -592,7 +602,7 @@ struct VOut {
     let world = u.eye.xyz + off + ax * (corner.x * half_l) + ay * (corner.y * half_w);
     var rgb = mix(kd.colour.rgb, kd.colour2.rgb, unit(h2 ^ 0x27d4eb2fu));
     if (shape == 1u) {
-        rgb = vec3<f32>(0.92) * max(max(kd.colour.r, kd.colour.g), kd.colour.b);
+        rgb = vec3<f32>(0.92 * kd.extra.z);
     }
     let c = min(cover * a, 1.0);
     o.pos = u.view_proj * vec4<f32>(world, 1.0);
@@ -856,7 +866,8 @@ mod tests {
         let far = frame(Vec3::new(30_000.123, -50.0, -12_345.678), Vec3::new(30_000.0, -50.0, 0.0));
         let (u, _) = uniform(&far, [64, 36], &a).unwrap();
         let o = HEAD + 3 * PER_KIND;
-        assert!(u[o..o + 3].iter().all(|x| (0.0..44.0).contains(x)), "{:?}", &u[o..o + 3]);
+        let side = 2.0 * LOOKS[3].radius;
+        assert!(u[o..o + 3].iter().all(|x| (0.0..side).contains(x)), "{:?}", &u[o..o + 3]);
     }
 
     /// WCAG 2.3.1's general flash counted on one pixel's light over time (relative luminance, linear): a change
@@ -1025,6 +1036,12 @@ mod tests {
                                 worst = (rate.max(worst.0), most.max(worst.1), grey, p);
                             }
                         }
+                    }
+                    if std::env::var_os("FFXI_FLASH_REPORT").is_some() {
+                        eprintln!(
+                            "{} heavy {heavy}, moving {speed}, turning {turn}: {} a second, {} changes in one second",
+                            LOOKS[kind].name, worst.0, worst.1
+                        );
                     }
                     assert!(
                         worst.0 <= 1.0 && worst.1 <= 6,
