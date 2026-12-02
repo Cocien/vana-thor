@@ -21341,9 +21341,9 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
     }
     let in_event = w.event.is_some() || w.event_pending.is_some();
-    // The gear highlight's cube (FUN_1002dc10): DAT 0's `cubemap spec`, once.
-    if !r.has_spec_cube()
-        && let Some(g) = w.effects.reg.global
+    // The gear highlight's cube (FUN_1002dc10): DAT 0's `cubemap spec`, looked for once DAT 0 is in.
+    if let Some(g) = w.effects.reg.global
+        && r.want_spec_cube()
         && let Some(i) = w.effects.reg.libs[g].img_named("cubemap spec")
         && let Some(t) = w.effects.reg.libs[g].texture_at(i)
     {

@@ -1201,8 +1201,9 @@ fn actor_colour(in: VertexOut, sh: vec4<f32>) -> vec4<f32> {
         return vec4<f32>(lit_actor(in, texel, sh.rgb).rgb, alpha);
     }
     let diffuse = max(dot(normalize(in.normal), normalize(-u.light.xyz)), 0.0);
-    let lit = texel.rgb * (u.light.w + (1.0 - u.light.w) * diffuse) * in.tint;
-    return vec4<f32>(shade(in, vec4<f32>(min(lit + from_gamma(sh.rgb), vec3<f32>(1.0)), 1.0)).rgb, alpha);
+    // This placeholder (no zone lighting yet) works in linear and unclamped: the shine goes in as a plain add there.
+    let lit = texel.rgb * (u.light.w + (1.0 - u.light.w) * diffuse) * in.tint + from_gamma(sh.rgb);
+    return vec4<f32>(shade(in, vec4<f32>(lit, 1.0)).rgb, alpha);
 }
 
 // A faded actor's offscreen pass (FUN_1002b6e0 with FUN_1001d240 on): drawn opaque, alpha test only (ALPHAREF 0x45,

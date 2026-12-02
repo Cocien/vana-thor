@@ -145,12 +145,12 @@ const LOW_LIMITS: wgpu::Limits = wgpu::Limits {
 };
 
 /// What the client needs of a device, every limit: LOW_LIMITS, where the whole test suite runs on GLES 3.1, with the
-/// effects update's 8 storage buffers in one stage (render/effects.rs). zone.wgsl's widest vertex output takes 13
+/// effects update's 8 storage buffers in one stage (render/effects.rs). zone.wgsl's widest vertex output takes 14
 /// inter-stage variables and the mip generator's solve pass 256 invocations in x (render/mipgen.rs), both within it.
 const NEEDED: wgpu::Limits = wgpu::Limits {
     max_storage_buffers_per_shader_stage: effects::STORAGE_NEEDED,
     max_texture_dimension_1d: 2048,
-    max_inter_stage_shader_variables: 13,
+    max_inter_stage_shader_variables: 14,
     ..LOW_LIMITS
 };
 
@@ -791,6 +791,8 @@ pub struct ZoneRenderer {
     gear_sampler: wgpu::Sampler,
     gear_black: wgpu::TextureView,
     gear_cube: Option<wgpu::TextureView>,
+    /// The cube was looked for (want_spec_cube): once per renderer, found or not.
+    gear_cube_tried: bool,
     gear_default: wgpu::BindGroup,
     /// This frame's pose regions (256-byte aligned), and the buffer they go up in with its bind group.
     poses: Vec<[f32; 4]>,
@@ -3638,6 +3640,7 @@ impl ZoneRenderer {
             gear_sampler,
             gear_black,
             gear_cube: None,
+            gear_cube_tried: false,
             poses: Vec::new(),
             pose_gpu: None,
             pose_frame: 0,
@@ -4934,9 +4937,10 @@ impl ZoneRenderer {
         f
     }
 
-    /// The gear highlight's cube is up (set_spec_cube).
-    pub fn has_spec_cube(&self) -> bool {
-        self.gear_cube.is_some()
+    /// True the first time it is asked: the caller looks for the gear highlight's cube then (set_spec_cube), and a
+    /// DAT 0 without one is not searched again every frame.
+    pub fn want_spec_cube(&mut self) -> bool {
+        !std::mem::replace(&mut self.gear_cube_tried, true)
     }
 
     /// DAT 0's `cubemap spec` image as the gear highlight's cube (spec_cube_faces); once per renderer.
@@ -6334,10 +6338,11 @@ impl ZoneRenderer {
         let whole_view = scene.map(|h| reflect::scene_mirror(camera.view(), camera.proj(aspect), camera.eye, h));
         for (k, (h, _)) in planes.iter().enumerate() {
             u = plain;
-            if let Some((svp, eye)) = whole_view.filter(|_| k == 0) {
+            if let (Some((svp, eye)), Some(h_scene)) = (whole_view.filter(|_| k == 0), scene) {
                 u.view_proj = svp.to_cols_array_2d();
                 u.inv_view_proj = svp.inverse().to_cols_array_2d();
                 u.eye = [eye.x, eye.y, eye.z, 1.0];
+                u.view = (camera.view() * reflect::mirror(h_scene)).to_cols_array_2d();
                 // Through a mirror: zone.wgsl turns the bumps' frame round.
                 u.lod[3] = 1.0;
             } else {

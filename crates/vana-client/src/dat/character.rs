@@ -1543,7 +1543,9 @@ mod tests {
         }
         let f = super::load_file(&index.read(10969).unwrap()).unwrap();
         let env = f.env.expect("evev image");
-        assert!(f.textures.iter().any(|t| t.name == env));
+        let t = f.textures.iter().find(|t| t.name == env).expect("evev texture");
+        // Opaque (0x80, doubled to 255): the sphere map's alpha the test adds keeps the material drawn.
+        assert!(t.rgba().chunks(4).all(|p| p[3] == 255), "evev alpha");
         assert!(f.parts.iter().flat_map(|p| &p.groups).any(|g| g.shine.sphere));
     }
 
