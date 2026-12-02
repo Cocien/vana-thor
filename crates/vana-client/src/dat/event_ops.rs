@@ -497,7 +497,7 @@ pub static OPS: [Option<Op>; 256] = {
         sub_jumps: &[],
         waits: false,
         stop: false,
-        desc: "FUN_100b2f80: actor u32@1 model vtable +0x298(4cc@9, target u32@5) (run the actor's scheduler/motion, inferred)",
+        desc: "FUN_100b4c20: actor u32@1 model vtable +0x298(4cc@9, target u32@5) (run the actor's scheduler/motion, inferred)",
     });
     t[0x2d] = Some(Op {
         name: "zone_sched",

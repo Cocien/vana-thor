@@ -663,6 +663,32 @@ impl Effects {
         self.kill_slots(hit, None);
     }
 
+    /// The tasks of the zone file's scheduler `name` (the one `zone_scheduler` starts) with `actor` as actor1 and,
+    /// when given, `target` as actor2.
+    fn zone_scheduler_slots(&self, actor: u32, target: Option<u32>, name: u32) -> Vec<usize> {
+        let Some(r) = self.zone_scheduler_ref(name) else { return Vec::new() };
+        let (a1, a2) = (Who::Actor(actor), target.map(Who::Actor));
+        (0..self.tasks.len())
+            .filter(|&i| {
+                self.tasks[i].as_ref().is_some_and(|t| t.res == r && t.a1 == a1 && a2.is_none_or(|a| t.a2 == a))
+            })
+            .collect()
+    }
+
+    /// FUN_10084d40 (model vtable +0x2a0) on a door: the scheduler `name` under its resource (the zone's file) has a
+    /// task on it (FUN_10057010: that resource, actor1 the door, actor2 the op's second actor). `target` None
+    /// passes any second actor.
+    pub fn zone_scheduler_running(&self, actor: u32, target: Option<u32>, name: u32) -> bool {
+        !self.zone_scheduler_slots(actor, target, name).is_empty()
+    }
+
+    /// FUN_10084cc0 (model vtable +0x29c) on a door: every task of that scheduler on (door, target) is deleted
+    /// (FUN_10056ef0).
+    pub fn stop_zone_scheduler(&mut self, actor: u32, target: u32, name: u32) {
+        let hit = self.zone_scheduler_slots(actor, Some(target), name);
+        self.kill_slots(hit, None);
+    }
+
     /// The actor's destructor (FUN_100c5c00 -> FUN_10082b10, its caster and target links): every scheduler task and
     /// generator clone linked to it goes with it (the links' callbacks FUN_10057cf0 delete the task, FUN_10054380 ->
     /// FUN_100543a0 the clone and its elements at once, no burst); a generator run as its template only forgets

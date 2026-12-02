@@ -686,8 +686,10 @@ pub enum NetEvent {
     MogMenu,
     /// s2c 0x0AE: the owned mounts, 64 bits (LSB: key items 3072 + n).
     Mounts(u64),
-    /// s2c 0x119 u32 @0xfc: the mount recast in seconds (one shared timer).
-    MountRecast(u32),
+    /// s2c 0x119 @0xfc: the mount recast, one more 8-byte recast slot after the 31 ability ones. FUN_10099430 copies
+    /// it whole and FUN_10226510 -> FUN_10226fd0 (30261006_0) takes only its low u16 as seconds (`(dword & 0xffff) *
+    /// 60` ticks); the bytes at 0xfe / 0xff are the slot's Calc1 and timer id, not part of the time.
+    MountRecast(u16),
     /// s2c 0x068 type 4 (LSB CPetSyncPacket): our pet (ActIndex u16 @0xc, HP% @0xe, MP% @0xf, TP u16 @0x10, its
     /// target u32 @0x14 while attacking), none without a pet.
     PetSync(Option<PetSync>),
@@ -2726,7 +2728,7 @@ impl Session<'_> {
             0x0AE => self.tx.send(NetEvent::Mounts(p.u32(4) as u64 | (p.u32(8) as u64) << 32))?,
             0x119
                 if {
-                    let _ = self.tx.send(NetEvent::MountRecast(p.u32(0xfc)));
+                    let _ = self.tx.send(NetEvent::MountRecast(p.u16(0xfc)));
                     false
                 } => {}
             0x068 if p.u8(4) & 0x3f == 4 => self.tx.send(NetEvent::PetSync((p.u16(0xc) != 0).then(|| PetSync {

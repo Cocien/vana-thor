@@ -2123,10 +2123,25 @@ pub(super) fn self_entity(lua: &Lua, w: &World) -> mlua::Result<Table> {
     Ok(t)
 }
 
+/// The party as mods see it: record 0 is us from our own state, as the party window's own row (the record can be
+/// empty after a 0x0C8 that leaves us out, and its vitals 0 until a 0x0DD / 0x0E2 / 0x0DF about us).
+pub(super) fn party_slots(w: &World) -> super::super::party::Slots {
+    let mut me = w.party.own().clone();
+    if me.id != w.my_id {
+        me = Default::default();
+        (me.id, me.index, me.name, me.zone, me.flags) =
+            (w.my_id, w.my_index, w.name.clone(), w.pos_zone, w.party.own_flags);
+    }
+    if let Some((hp, mp, tp, hpp, mpp)) = w.vitals {
+        (me.hp, me.mp, me.tp, me.hpp, me.mpp) = (hp, mp, tp, hpp, mpp);
+    }
+    w.party.slots_with(&me)
+}
+
 /// game.party(): every member of the party and alliance, by slot (0..5 our party, 6..17 the others).
 fn party(lua: &Lua) -> mlua::Result<Table> {
     let w = world(lua)?;
-    let s = w.party.slots();
+    let s = party_slots(w);
     let out = lua.create_table()?;
     for (slot, m) in s.slots.iter().enumerate() {
         let Some(m) = m else { continue };
@@ -2143,10 +2158,11 @@ fn party(lua: &Lua) -> mlua::Result<Table> {
         t.set("mpp", m.mpp)?;
         t.set("zone", m.zone)?;
         t.set("in_zone", m.away == 0)?;
-        t.set("main_job", m.jobs[0])?;
-        t.set("main_level", m.jobs[1])?;
-        t.set("sub_job", m.jobs[2])?;
-        t.set("sub_level", m.jobs[3])?;
+        let jobs = super::super::trusts::shown(w, m);
+        t.set("main_job", jobs[0])?;
+        t.set("main_level", jobs[1])?;
+        t.set("sub_job", jobs[2])?;
+        t.set("sub_level", jobs[3])?;
         t.set("leader", s.leaders.get(slot / 6).is_some_and(|l| *l == m.id))?;
         t.set("alliance_leader", s.alliance_leader == m.id)?;
         let buffs: Vec<u16> = w
@@ -2208,6 +2224,8 @@ fn player(lua: &Lua) -> mlua::Result<Table> {
         t.set("sub_level", s.sub.1)?;
     }
     t.set("target", w.target)?;
+    // The target a sub-target prompt gives back when it closes; the target itself otherwise.
+    t.set("main_target", super::super::target::main_target(w))?;
     // The focus target (/focustarget, one of our six) and the target before the current one, while here.
     t.set("focus_target", super::super::target::focus_member(w))?;
     t.set("last_target", super::super::target::last_target(w).map(|t| t.0))?;

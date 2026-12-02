@@ -91,7 +91,9 @@ fn vec3(lua: &Lua, v: glam::Vec3) -> mlua::Result<Table> {
 }
 
 /// A target tag ("t", "<st>", "bt", "pet", "me", "ht", "scan", "lastst", "p0".."p5", "a10".."a25"), a player's name or a server
-/// id: (id, index).
+/// id: (id, index). "st" is the sub-target cursor's pick while a prompt is up, and "stpc", "stnpc", "stpt" and "stal"
+/// the same while the cursor up is one a text command's own tag opened, not a menu's (text commands open a prompt
+/// for them instead, so they are resolved here).
 pub(super) fn by_tag(w: &World, tag: &str) -> Option<(u32, u16)> {
     let inner = tag.trim().trim_start_matches('<').trim_end_matches('>').to_ascii_lowercase();
     let slot = match inner.as_bytes() {
@@ -102,6 +104,9 @@ pub(super) fn by_tag(w: &World, tag: &str) -> Option<(u32, u16)> {
     if let Some(k) = slot {
         let m = w.party.slots().slots.get(k).cloned().flatten()?;
         return Some((m.id, m.index));
+    }
+    if ["st", "stpc", "stnpc", "stpt", "stal"].contains(&inner.as_str()) {
+        return super::super::target::subtarget_tagged(w, &inner);
     }
     let tagged = format!("<{inner}>");
     let probe = if ["t", "me", "bt", "scan", "pet", "ht", "lastst"].contains(&inner.as_str()) {
@@ -471,6 +476,19 @@ pub(super) fn install(lua: &Lua, game: &Table) -> mlua::Result<()> {
         lua.create_function(|lua, (x, z, y): (f32, f32, Option<f32>)| {
             let w = world(lua)?;
             Ok(w.ground.as_ref().and_then(|g| g.settle(x, z, y.unwrap_or(w.pos.y))))
+        })?,
+    )?;
+    game.set(
+        "action_ready",
+        lua.create_function(|lua, ()| Ok(super::super::pending::Tracker::action_ready(world(lua)?)))?,
+    )?;
+    game.set(
+        "pending",
+        lua.create_function(|lua, ()| {
+            let w = world(lua)?;
+            let now = std::time::Instant::now();
+            let Some(v) = w.pending_action.view(now) else { return Ok(None) };
+            super::super::pending::pending_to_lua(lua, &v).map(Some)
         })?,
     )?;
     game.set(

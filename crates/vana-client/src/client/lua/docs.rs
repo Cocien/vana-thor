@@ -883,9 +883,16 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "input",
         name: "pad",
-        doc: "The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1).",
+        doc: "The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1); move_x, move_y, cam_x, cam_y (the movement and camera sticks as the player's button settings and dead zone give them to the game, -1..1, up positive, taken ones too), map {confirm, cancel, menu} (the button each is on, absent when on none).",
         params: &[],
-        ret: "{connected: boolean, buttons: table<string, boolean>, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number}",
+        ret: "{connected: boolean, buttons: table<string, boolean>, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number, move_x: number, move_y: number, cam_x: number, cam_y: number, map: {confirm: string?, cancel: string?, menu: string?}}",
+    },
+    Func {
+        ns: "input",
+        name: "take_sticks",
+        doc: "Takes the game controller's movement and camera sticks from the game, or gives them back: a taken stick reads as centred to the game (input.pad still tells it), and buttons the player's button settings put on its directions are taken with it, until it is given back or the mod unloads. Needs input.capture.",
+        params: &[("movement", "boolean", ""), ("camera", "boolean", "")],
+        ret: "",
     },
     Func {
         ns: "input",
@@ -1021,7 +1028,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "game",
         name: "party",
-        doc: "The party and alliance members (slot 0..5 our party, 6..17 the others).",
+        doc: "The party and alliance members (slot 0..5 our party, 6..17 the others; solo, just us).",
         params: &[],
         ret: "vana.Member[]",
     },
@@ -1163,7 +1170,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "game",
         name: "entity_by_tag",
-        doc: "The entity a target tag names (t, bt, pet, me, ht, scan, p0..p5, a10..a25, with or without <>), a player's name or a server id; nil when none.",
+        doc: "The entity a target tag names (t, st, stpc, stnpc, stpt, stal, bt, pet, me, ht, scan, p0..p5, a10..a25, with or without <>), a player's name or a server id; nil when none.",
         params: &[("tag", "string", "")],
         ret: "vana.Entity?",
     },
@@ -1266,6 +1273,20 @@ pub const FUNCS: &[Func] = &[
         doc: "The height a character at (x, y, z) stands on (the first floor below, else the nearest surface); y defaults to ours.",
         params: &[("x", "number", ""), ("z", "number", ""), ("y?", "number", "")],
         ret: "number?",
+    },
+    Func {
+        ns: "game",
+        name: "action_ready",
+        doc: "True when the client is not blocked by an outstanding action ask, a cast bar, an event timer, or a cutscene event — safe to queue another spell, ability, weapon skill or item.",
+        params: &[],
+        ret: "boolean",
+    },
+    Func {
+        ns: "game",
+        name: "pending",
+        doc: "The outstanding spell, weapon skill, job ability or item use the client is waiting on: {kind, id, target, state ('waiting' | 'casting' | 'refused' | 'quiet'), why?, waiting, age}, or nil when none or still inside the short hide-after-ask window.",
+        params: &[],
+        ret: "table?",
     },
     Func {
         ns: "game",
@@ -1685,6 +1706,13 @@ pub const FUNCS: &[Func] = &[
         name: "turn",
         doc: "Faces a heading (entity.heading's units).",
         params: &[("heading", "number", "")],
+        ret: "",
+    },
+    Func {
+        ns: "actions",
+        name: "when_done",
+        doc: "Runs the function once after the current `game.pending()` ask completes: answered (finish packet for spells and weapon skills), interrupted, refused, quiet, or replaced. The argument is {state, kind?, id?, target?, why?}: state is answered, interrupted, refused, quiet, replaced, or idle when nothing was pending (also when the client refused the command itself and nothing was sent).",
+        params: &[("fn", "function", "")],
         ret: "",
     },
     Func {
@@ -2542,6 +2570,11 @@ pub const CLASSES: &[Class] = &[
             ("sub_job", "integer?", ""),
             ("sub_level", "integer?", ""),
             ("target", "integer?", "our target's server id"),
+            (
+                "main_target",
+                "integer?",
+                "our target as it stands apart from a sub-target prompt: while the prompt's cursor is the target, the one it gives back",
+            ),
             ("focus_target", "integer?", "the focus target's server id (/focustarget: one of our party, not us)"),
             ("last_target", "integer?", "the target before the current one, while it is here and can be targeted"),
             (
@@ -2620,8 +2653,8 @@ pub const CLASSES: &[Class] = &[
             ("mpp", "integer", ""),
             ("zone", "integer", ""),
             ("in_zone", "boolean", ""),
-            ("main_job", "integer", ""),
-            ("main_level", "integer", ""),
+            ("main_job", "integer", "if the server sends 0: ours from our stats, a trust's from the client's list"),
+            ("main_level", "integer", "0 for a trust's jobs from that list"),
             ("sub_job", "integer", ""),
             ("sub_level", "integer", ""),
             ("leader", "boolean", ""),

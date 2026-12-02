@@ -159,4 +159,40 @@ mod tests {
         assert!(fx.door_scheduler(1, id, super::four("clos")));
         assert!(!fx.door_scheduler(1, id, super::four("into")));
     }
+    /// Adoulin's castle hall (event area 584): three two-leaf doors, and one 'open' / 'clos' pair in the file, in
+    /// `_gi0`'s folder. Event op 0x2c plays them by name on the door (Eastern Adoulin event 0x5dc, actor 0x11010b3).
+    #[test]
+    fn castle_hall_door_schedulers() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let Ok(keys) = std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir()))
+            .map_err(anyhow::Error::from)
+            .and_then(|d| crate::dat::zone::Keys::from_ffximain(&d))
+        else {
+            return;
+        };
+        let file = index.read(crate::dat::zone::file_id(584)).unwrap();
+        let scene = crate::dat::zone::load_scene(&keys, &file).unwrap();
+        let geo = crate::render::ZoneGeometry::build(&scene);
+        for door in ["_gi0", "_gi1", "_gi2"] {
+            assert_eq!(geo.door_parts.get(&super::four(door)).map(Vec::len), Some(2), "{door}");
+        }
+        let mut fx = crate::fx::Effects::new();
+        fx.load_zone(crate::fx::lib::Library::load(crate::dat::zone::file_id(584), file).unwrap());
+        assert!(fx.zone_scheduler(1, 1, super::four("open")));
+        assert!(fx.zone_scheduler(1, 1, super::four("clos")));
+        assert!(!fx.zone_scheduler(1, 1, super::four("into")));
+        // Ops 0x53 / 0x50 on the door: the task of that scheduler on (door, target).
+        let open = super::four("open");
+        assert!(fx.zone_scheduler_running(1, None, open) && fx.zone_scheduler_running(1, Some(1), open));
+        assert!(!fx.zone_scheduler_running(1, Some(2), open) && !fx.zone_scheduler_running(2, None, open));
+        assert!(!fx.zone_scheduler_running(1, None, super::four("into")));
+        fx.stop_zone_scheduler(1, 2, open);
+        assert!(fx.zone_scheduler_running(1, None, open));
+        fx.stop_zone_scheduler(1, 1, open);
+        assert!(!fx.zone_scheduler_running(1, None, open) && fx.zone_scheduler_running(1, None, super::four("clos")));
+        // The folder search finds them for `_gi0` alone.
+        assert!(fx.door_scheduler(1, super::four("_gi0"), super::four("open")));
+        assert!(!fx.door_scheduler(1, super::four("_gi1"), super::four("open")));
+    }
 }

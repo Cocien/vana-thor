@@ -306,6 +306,7 @@ pub fn update(w: &mut World, dt: f32) {
         w.actors.keys().filter(|id| **id & ANIMAL != 0 && !w.rides.contains_key(&(**id & !ANIMAL))).copied().collect();
     for id in stray {
         w.actors.remove(&id);
+        w.effects.forget_actor(id);
     }
 }
 
@@ -372,6 +373,11 @@ fn step_leave(w: &mut World, id: u32, dt: f32) {
 fn finish(w: &mut World, id: u32) {
     let Some(r) = w.rides.remove(&id) else { return };
     w.actors.remove(&(ANIMAL | id));
+    // Its effects state goes with it: retail's next ride is a new actor object (FUN_1008f740 allocates it), so its
+    // footstep folder (+0x800) starts empty. Kept under the reused id, a mount with its own 'fses' (mounts 12, 14 and
+    // 32, footstep kind 35) left the next mount looking in that folder for names it lacks, and every step fell back to
+    // DAT 0's 'foot' tone.
+    w.effects.forget_actor(ANIMAL | id);
     if let Some(a) = w.actors.get_mut(&id) {
         (a.motion_names, a.rebase) = (None, true);
         if matches!(r.model, Model::Mount(_)) {

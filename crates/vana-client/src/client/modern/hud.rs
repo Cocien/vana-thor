@@ -119,6 +119,9 @@ fn jobs_text(main: (u8, u8), sub: (u8, u8)) -> String {
     let name = |j: u8| super::super::items::JOBS.get(j as usize).copied().unwrap_or("");
     match (name(main.0), name(sub.0)) {
         ("", _) => String::new(),
+        // A trust's jobs from data/trusts.txt come without levels.
+        (m, "") if main.1 == 0 => m.to_string(),
+        (m, s) if main.1 == 0 => format!("{m} / {s}"),
         (m, "") => format!("{m} {}", main.1),
         (m, s) => format!("{m} {} / {s} {}", main.1, sub.1),
     }
@@ -1386,11 +1389,12 @@ fn party_rows(p: Look, w: &World) -> (Vec<PartyRow>, [Option<Vec<PartyRow>>; 2])
     for (k, m) in (1..6).map_while(|k| slots.slots[k].as_ref().map(|m| (k, m))) {
         let (gh, gm) = gauge(k, m.hpp, m.mpp);
         let trust = m.index >= 0x700;
+        let jobs = super::super::trusts::shown(w, m);
         party.push(PartyRow {
             slot: k,
             name: if m.away == 0 { monstrosity::row_name(m) } else { &m.name }.to_string(),
-            icon: job_icon(m.jobs[0]),
-            sub_icon: job_icon(m.jobs[2]),
+            icon: job_icon(jobs[0]),
+            sub_icon: job_icon(jobs[2]),
             here: (m.away == 0 && m.zone == w.pos_zone).then(|| RowVitals {
                 hp: m.hp,
                 hp_max: hp_max(m.id, m.hp, m.hpp),
@@ -1405,8 +1409,8 @@ fn party_rows(p: Look, w: &World) -> (Vec<PartyRow>, [Option<Vec<PartyRow>>; 2])
             hand: hand_of(k),
             marks: marks(m.id, 0),
             effects: effects(m.id),
-            jobs: jobs_text((m.jobs[0], m.jobs[1]), (m.jobs[2], m.jobs[3])),
-            level: m.jobs[1],
+            jobs: jobs_text((jobs[0], jobs[1]), (jobs[2], jobs[3])),
+            level: jobs[1],
         });
     }
     let hidden = super::super::alliance_hidden(w);
@@ -1417,11 +1421,12 @@ fn party_rows(p: Look, w: &World) -> (Vec<PartyRow>, [Option<Vec<PartyRow>>; 2])
                     let s = 6 * (a + 1) + i;
                     let m = slots.slots[s].as_ref()?;
                     let gh = w.ally_gauges.get(s - 6).map_or(m.hpp, |g| g.1);
+                    let jobs = super::super::trusts::shown(w, m);
                     Some(PartyRow {
                         slot: s,
                         name: m.name.clone(),
-                        icon: job_icon(m.jobs[0]),
-                        sub_icon: job_icon(m.jobs[2]),
+                        icon: job_icon(jobs[0]),
+                        sub_icon: job_icon(jobs[2]),
                         here: (m.away == 0 && m.zone == w.pos_zone).then(|| RowVitals {
                             hp: m.hp,
                             hp_max: hp_max(m.id, m.hp, m.hpp),
@@ -1436,8 +1441,8 @@ fn party_rows(p: Look, w: &World) -> (Vec<PartyRow>, [Option<Vec<PartyRow>>; 2])
                         hand: hand_of(s),
                         marks: marks(m.id, a + 1),
                         effects: Vec::new(),
-                        jobs: jobs_text((m.jobs[0], m.jobs[1]), (m.jobs[2], m.jobs[3])),
-                        level: m.jobs[1],
+                        jobs: jobs_text((jobs[0], jobs[1]), (jobs[2], jobs[3])),
+                        level: jobs[1],
                     })
                 })
                 .collect()
