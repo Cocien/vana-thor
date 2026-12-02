@@ -188,6 +188,7 @@ fn load_model_depth(index: &DatIndex, model: u16, depth: u32) -> Result<Characte
             ch.files.insert(0, id);
             // The model-id file is searched first (vtable +0x1ec).
             ch.blur = f.blur.or(ch.blur.take());
+            ch.env = f.env.or(ch.env.take());
             apply_motion_ops(&mut ch, &init);
             return Ok(ch);
         }
@@ -195,6 +196,7 @@ fn load_model_depth(index: &DatIndex, model: u16, depth: u32) -> Result<Characte
         let mut ch = load_character(index, &look)?;
         ch.files.insert(0, id);
         ch.blur = f.blur.or(ch.blur.take());
+        ch.env = f.env.or(ch.env.take());
         prefer_size_info(&mut ch, f.info);
         apply_motion_ops(&mut ch, &init);
         ch.log.insert(0, format!("model {model} -> file {id}: init scheduler sets {look:?}"));
@@ -264,6 +266,7 @@ fn self_contained(
         init_hidden: Default::default(),
         grips: [None; 2],
         blur: f.blur,
+        env: f.env,
     };
     ch.merge_size_info(f.info);
     let init = init_scheduler(file);
@@ -527,6 +530,7 @@ mod tests {
             init_hidden: Default::default(),
             grips: [None; 2],
             blur: None,
+            env: None,
         };
         let mut later = [0xFFu8; 16];
         later[10..14].copy_from_slice(&[85, 100, 115, 140]);

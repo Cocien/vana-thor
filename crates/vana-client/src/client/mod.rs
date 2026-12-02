@@ -21341,6 +21341,14 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
     }
     let in_event = w.event.is_some() || w.event_pending.is_some();
+    // The gear highlight's cube (FUN_1002dc10): DAT 0's `cubemap spec`, once.
+    if !r.has_spec_cube()
+        && let Some(g) = w.effects.reg.global
+        && let Some(i) = w.effects.reg.libs[g].img_named("cubemap spec")
+        && let Some(t) = w.effects.reg.libs[g].texture_at(i)
+    {
+        r.set_spec_cube(&gfx.gpu, &w.effects.reg.libs[g].textures[t]);
+    }
     // Scheduler ops 0x40..0x47: shine images go up once; each actor's overlay this frame.
     for (id, (lib, node), u, v, tf) in w.effects.shines() {
         let key = (w.effects.reg.libs[lib].file_id, node);

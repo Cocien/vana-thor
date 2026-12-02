@@ -458,6 +458,8 @@ pub struct Uniforms {
     boost: [f32; 4],
     /// x: the textures' LOD bias (lod_bias); y, z: Model Detail (cull::Detail::uniform).
     lod: [f32; 4],
+    /// The view matrix (D3DXMatrixLookAtRH): the gear shine's camera space (D3DTSS_TCI_CAMERASPACE*).
+    view: [[f32; 4]; 4],
 }
 
 /// Windowed mode's light boost (FUN_1000be50, the SetLight wrapper FUN_1000bf30's helper; only while config 0034 !=
@@ -783,6 +785,13 @@ pub struct ZoneRenderer {
     /// Shine images by (effect file, IMG node).
     shine_tex: HashMap<(u32, usize), wgpu::BindGroup>,
     pose_layout: wgpu::BindGroupLayout,
+    /// The gear shine (zone.wgsl gear_shine): its group layout and sampler, a black stand-in image, DAT 0's
+    /// `cubemap spec` once the effects have it (set_spec_cube), and the group of actors without an `evev` image.
+    gear_shine_layout: wgpu::BindGroupLayout,
+    gear_sampler: wgpu::Sampler,
+    gear_black: wgpu::TextureView,
+    gear_cube: Option<wgpu::TextureView>,
+    gear_default: wgpu::BindGroup,
     /// This frame's pose regions (256-byte aligned), and the buffer they go up in with its bind group.
     poses: Vec<[f32; 4]>,
     pose_gpu: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
@@ -1278,6 +1287,9 @@ pub struct ActorGpu {
     pub pose_key: u64,
     /// Our own character or its mount: drawn into the near shadow map where there is one (render/worldshadow.rs).
     pub near_caster: bool,
+    /// The gear shine's sphere-map image (Character::env), and its group with the highlight cube (gear_group).
+    env: Option<wgpu::TextureView>,
+    env_group: std::sync::Arc<std::sync::OnceLock<wgpu::BindGroup>>,
 }
 
 impl ActorGpu {
@@ -1293,6 +1305,75 @@ impl ActorGpu {
     }
 }
 
+/// The gear shine's group 3: the sphere-map image, the highlight cube and their sampler.
+fn gear_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    env: &wgpu::TextureView,
+    cube: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gear shine"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(env) },
+            wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(cube) },
+            wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    })
+}
+
+/// A 1 x 1 sRGB texel as a 2D view (`layers` 1) or a cube (6).
+fn solid_view(gpu: &Gpu, layers: u32, rgba: [u8; 4]) -> wgpu::TextureView {
+    let data: Vec<u8> = (0..layers).flat_map(|_| rgba).collect();
+    let tex = gpu.device.create_texture_with_data(
+        &gpu.queue,
+        &wgpu::TextureDescriptor {
+            label: Some("gear shine stand-in"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &data,
+    );
+    let dimension = if layers == 6 { wgpu::TextureViewDimension::Cube } else { wgpu::TextureViewDimension::D2 };
+    tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), ..Default::default() })
+}
+
+/// The six faces of the gear highlight's cube from DAT 0's `cubemap spec` image (FUN_10039e50): every face rgb 0 with
+/// alpha 0x80 (0x80000000; our alpha doubled as the images', 255), the image in face 5 (-Z). Level 0 only: the stage
+/// samples no mips.
+pub fn spec_cube_faces(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let face = (w * h * 4) as usize;
+    let mut out = Vec::with_capacity(face * 6);
+    for _ in 0..5 {
+        out.extend((0..w * h).flat_map(|_| [0u8, 0, 0, 255]));
+    }
+    out.extend_from_slice(&rgba[..face.min(rgba.len())]);
+    out.resize(face * 6, 0);
+    out
+}
+
+/// A material's shine for the shader (FUN_1002dc10): bits 0..1 the pass (0 none, 1 the light's highlight from
+/// `cubemap spec`, 2 the sphere map from the actor's `evev` image), bits 2..9 TFACTOR's alpha. The sphere map needs the
+/// image; without it a material asking for one falls to the highlight test.
+pub fn shine_code(s: &crate::dat::character::Shine, env: bool) -> u32 {
+    let kind = if s.sphere && env {
+        2
+    } else if s.highlight {
+        1
+    } else {
+        return 0;
+    };
+    kind | (s.tf_alpha() as u32) << 2
+}
+
 /// Bind-pose corners with up to two weighted influences, skinned in vs_skinned.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -1304,7 +1385,7 @@ struct SkinVertex {
     bones: [u32; 2],
     w: [f32; 2],
     uv: [f32; 2],
-    /// The material's light factor and cloth flag (0 / 1).
+    /// The material's light factor, and its cloth flag (bit 0) with its shine (bits 1.., [`shine_code`]) as an integer.
     mat: [f32; 2],
     /// A cloth particle's position vec4 in the pose region (0 none; the normal follows); bit 31: a free particle,
     /// placed by the simulation rather than the skin.
@@ -1382,6 +1463,7 @@ impl SkinMesh {
             let wep = n.strip_prefix("wep").and_then(|d| d.parse::<u8>().ok()).filter(|d| *d < 16).unwrap_or(NO_WEP);
             for g in &part.groups {
                 let start = verts.len() as u32;
+                let code = part.cloth as u32 | shine_code(&g.shine, ch.env.is_some()) << 1;
                 for t in &g.triangles {
                     for c in t {
                         let inf = &part.vertices[c.vertex as usize];
@@ -1396,7 +1478,7 @@ impl SkinMesh {
                             bones: [slot_of(i0.bone), b1],
                             w: [i0.weight, w1],
                             uv: c.uv,
-                            mat: [g.light, part.cloth as u32 as f32],
+                            mat: [g.light, code as f32],
                             cloth: cloth_of(c.vertex),
                         });
                     }
@@ -1509,6 +1591,7 @@ pub struct ZonePipes {
     globals_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     pose_layout: wgpu::BindGroupLayout,
+    gear_shine_layout: wgpu::BindGroupLayout,
     /// Scenery by Draw::mode (opaque, cut out, blend, blend + cut out) and cull (none, back, front).
     scenery: [[wgpu::RenderPipeline; 3]; 4],
     scenery_furn: [[wgpu::RenderPipeline; 3]; 2],
@@ -1758,9 +1841,46 @@ impl ZonePipes {
                 count: None,
             }],
         });
+        // The gear shine's images (zone.wgsl shine_env / shine_cube / shine_samp): group 3 of the skinned passes.
+        let gear_shine_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gear shine"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 24,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 25,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 26,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let skin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("skinned"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout), Some(&pose_layout)],
+            bind_group_layouts: &[
+                Some(&globals_layout),
+                Some(&texture_layout),
+                Some(&pose_layout),
+                Some(&gear_shine_layout),
+            ],
             immediate_size: 0,
         });
         let skin_buffers = [Some(wgpu::VertexBufferLayout {
@@ -1788,7 +1908,7 @@ impl ZonePipes {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_actor"),
+                entry_point: Some("fs_skin"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
@@ -2545,6 +2665,7 @@ impl ZonePipes {
             globals_layout,
             texture_layout,
             pose_layout,
+            gear_shine_layout,
             scenery,
             scenery_furn,
             scenery_bump,
@@ -3252,6 +3373,18 @@ impl ZoneRenderer {
     ) -> Self {
         let device = &gpu.device;
         let p = gpu.pipes.zone(color_format);
+        // FUN_1002b6e0's stage 1: MAG / MIN LINEAR, MIPFILTER NONE, ADDRESSU / V CLAMP.
+        let gear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("gear shine"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let gear_black = solid_view(gpu, 1, [0, 0, 0, 255]);
+        let gear_black_cube = solid_view(gpu, 6, [0, 0, 0, 255]);
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -3500,6 +3633,11 @@ impl ZoneRenderer {
             color_format: p.color_format,
             shine_tex: HashMap::new(),
             pose_layout: p.pose_layout,
+            gear_default: gear_group(device, &p.gear_shine_layout, &gear_sampler, &gear_black, &gear_black_cube),
+            gear_shine_layout: p.gear_shine_layout,
+            gear_sampler,
+            gear_black,
+            gear_cube: None,
             poses: Vec::new(),
             pose_gpu: None,
             pose_frame: 0,
@@ -4334,6 +4472,9 @@ impl ZoneRenderer {
             let up = b.cur.get_or_insert_with(|| upload::TexUp::new(gpu, t, true));
             let Some(seq) = up.step(gpu, t, false) else { return false };
             let view = up.texture.create_view(&Default::default());
+            if b.actor.env.is_none() && b.ch.env.as_ref() == Some(&t.name) {
+                b.actor.env = Some(view.clone());
+            }
             b.actor.textures[b.tex + 1] =
                 material_bind_group(gpu, &self.texture_layout, &self.sampler, &view, t.material.as_deref());
             b.actor.mips = b.actor.mips.max(seq);
@@ -4441,6 +4582,8 @@ impl ZoneRenderer {
                 lamp_mask: 0,
                 pose_key: 0,
                 near_caster: false,
+                env: None,
+                env_group: Default::default(),
             };
             self.builds
                 .push((key, Build { ch: ch.clone(), mesh, actor, registered: false, vert_at: 0, tex: 0, cur: None }));
@@ -4732,9 +4875,13 @@ impl ZoneRenderer {
             vec![texture_bind_group(gpu, &self.texture_layout, &self.sampler, 1, 1, &[255, 0, 255, 255])];
         let mut slot = HashMap::new();
         let mut mips = 0;
+        let mut env = None;
         for t in &ch.textures {
             slot.entry(t.name.clone()).or_insert(textures.len());
             let (view, seq) = upload_texture_seq(gpu, t, true);
+            if env.is_none() && ch.env.as_ref() == Some(&t.name) {
+                env = Some(view.clone());
+            }
             mips = mips.max(seq);
             textures.push(material_bind_group(gpu, &self.texture_layout, &self.sampler, &view, t.material.as_deref()));
         }
@@ -4771,6 +4918,8 @@ impl ZoneRenderer {
             lamp_mask: 0,
             pose_key: 0,
             near_caster: false,
+            env,
+            env_group: Default::default(),
         }
     }
 
@@ -4783,6 +4932,48 @@ impl ZoneRenderer {
             f.shade = bloom::shade(ambient, self.light_boost);
         }
         f
+    }
+
+    /// The gear highlight's cube is up (set_spec_cube).
+    pub fn has_spec_cube(&self) -> bool {
+        self.gear_cube.is_some()
+    }
+
+    /// DAT 0's `cubemap spec` image as the gear highlight's cube (spec_cube_faces); once per renderer.
+    pub fn set_spec_cube(&mut self, gpu: &Gpu, t: &crate::dat::zone::Texture) {
+        let tex = gpu.device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("cubemap spec"),
+                size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 6 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &spec_cube_faces(&t.pixels(), t.width, t.height),
+        );
+        let cube = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        self.gear_default =
+            gear_group(&gpu.device, &self.gear_shine_layout, &self.gear_sampler, &self.gear_black, &cube);
+        self.gear_cube = Some(cube);
+    }
+
+    /// An actor's gear shine group: its `evev` image with the cube, made at its first draw once the cube is up;
+    /// without an image (or before the cube), the shared one.
+    fn gear_group<'a>(&'a self, gpu: &Gpu, a: &'a ActorGpu) -> &'a wgpu::BindGroup {
+        match (&a.env, &self.gear_cube) {
+            (Some(env), Some(cube)) => a
+                .env_group
+                .get_or_init(|| gear_group(&gpu.device, &self.gear_shine_layout, &self.gear_sampler, env, cube)),
+            _ => &self.gear_default,
+        }
     }
 
     /// A shine image goes up once (effect file, IMG node).
@@ -4879,6 +5070,7 @@ impl ZoneRenderer {
             ],
             boost: self.light_boost,
             lod: [lod_bias(), 1.0, 0.0, 0.0],
+            view: camera.view().to_cols_array_2d(),
         };
         u.set_detail(self.detail);
         let mut clear = self.fog_color;
@@ -5204,6 +5396,7 @@ impl ZoneRenderer {
             {
                 let Some(skin) = a.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { continue };
                 pass.set_bind_group(2, group, &[skin.offset]);
+                pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
                 for (tex, range, wep) in &a.draws {
                     if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
@@ -5356,6 +5549,7 @@ impl ZoneRenderer {
         pass.set_pipeline(&self.skin_pipeline);
         pass.set_bind_group(0, globals, &[]);
         pass.set_bind_group(2, poses, &[skin.offset]);
+        pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
         pass.set_vertex_buffer(0, skin.vertices.slice(..));
         for (tex, range, wep) in &a.draws {
             if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
@@ -5437,6 +5631,7 @@ impl ZoneRenderer {
                 pass.set_bind_group(2, group, &[skin.offset]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
                 pass.set_pipeline(&self.skin_solid_pipeline);
+                pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
                 for (tex, range, wep) in &a.draws {
                     if shown(*wep) {
                         pass.set_bind_group(1, &a.textures[*tex], &[]);
@@ -6147,6 +6342,7 @@ impl ZoneRenderer {
                 u.lod[3] = 1.0;
             } else {
                 u.view_proj = (vp * reflect::mirror(*h)).to_cols_array_2d();
+                u.view = (camera.view() * reflect::mirror(*h)).to_cols_array_2d();
             }
             gpu.queue.put(&self.mirror_globals[k].0, 0, bytemuck::bytes_of(&u));
         }
@@ -6191,6 +6387,7 @@ impl ZoneRenderer {
             for a in list {
                 let Some(skin) = a.skin.as_ref() else { continue };
                 pass.set_bind_group(2, pose_group, &[skin.offset]);
+                pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
                 for (tex, range, wep) in &a.draws {
                     if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
@@ -6416,6 +6613,7 @@ impl ZoneRenderer {
             pass.set_vertex_buffer(0, skin.vertices.slice(..));
             let shown = |wep: u8| wep == NO_WEP || a.hidden_weps & (1 << wep) == 0;
             pass.set_pipeline(&self.skin_pipeline);
+            pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
             for (tex, range, wep) in &a.draws {
                 if shown(*wep) {
                     pass.set_bind_group(1, &a.textures[*tex], &[]);
@@ -7142,6 +7340,7 @@ mod faded_tests {
             triangles: vec![[c(0), c(1), c(2)], [c(0), c(2), c(3)]],
             light: 1.0,
             part: 0,
+            shine: Default::default(),
         };
         crate::dat::character::Character {
             skeleton: Skeleton {
@@ -7176,6 +7375,7 @@ mod faded_tests {
             init_hidden: Default::default(),
             grips: [None; 2],
             blur: None,
+            env: None,
             log: Vec::new(),
             packed: None,
             skin: None,

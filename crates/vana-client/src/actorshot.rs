@@ -29,11 +29,28 @@ const fn look(race: u8, face: u16, head: u16, body: u16, rest: u16, main: u16) -
 
 /// The plan's cases (model ids from LSB's item_equipment MId): a Hume with a brimmed hat (Wool Hat 18, Doublet 21,
 /// leather 1), a Galka with a great sword (Claymore 66, bronze 15), a Mithra whose hair is alpha-cut cards (face 3,
-/// leather 1).
-const CASES: [Case; 3] = [
+/// leather 1); and for the gear shine a Hume in the gold set (Gold Armet / Cuirass 25) with Ridill (259), and a Hume
+/// woman whose hands (169, file 10969) carry an `evev` image for a sphere-mapped material.
+const CASES: [Case; 5] = [
     Case { name: "hume-hat", look: look(1, 2, 18, 21, 1, 0) },
     Case { name: "galka-sword", look: look(8, 1, 0, 15, 15, 66) },
     Case { name: "mithra-hair", look: look(7, 3, 0, 1, 1, 0) },
+    Case { name: "hume-gold", look: look(1, 2, 25, 25, 25, 259) },
+    Case {
+        name: "hume-sphere",
+        look: dat::character::Look {
+            race: 2,
+            face: 1,
+            head: 0,
+            body: 0,
+            hands: 169,
+            legs: 0,
+            feet: 0,
+            main: 0,
+            sub: 0,
+            range: 0,
+        },
+    },
 ];
 
 /// Where a case stands: the scene (zone number), the feet (snapped to the floor under them), the facing (radians
@@ -160,6 +177,11 @@ pub fn run(a: &Args) -> Result<()> {
     if let Some(t) = shadows::kage_texture(&index) {
         r.set_shadow_texture(&gpu, &t, format);
     }
+    // The gear highlight's cube, DAT 0's `cubemap spec`, as the client sets it.
+    let mut global = crate::fx::lib::Library::load(0, index.read(0)?)?;
+    if let Some(t) = global.img_named("cubemap spec").and_then(|i| global.texture_at(i)) {
+        r.set_spec_cube(&gpu, &global.textures[t]);
+    }
     // The passes behind each row as the client's shadow_setup sets them:
     // Shadows above Retail are the Dynamic shadows, outdoors and indoors. Config 0x3a (Shadows: 1 off, 2 High) as the
     // account-wide values hold it.
@@ -254,6 +276,17 @@ pub fn run(a: &Args) -> Result<()> {
     for case in cases {
         let ch = std::sync::Arc::new(
             dat::character::load_character(&index, &case.look).with_context(|| format!("loading {}", case.name))?,
+        );
+        let shiny = |kind: u32| {
+            let groups = ch.parts.iter().flat_map(|p| &p.groups);
+            groups.filter(|g| render::shine_code(&g.shine, ch.env.is_some()) & 3 == kind).count()
+        };
+        println!(
+            "{}: gear shine groups: {} highlight, {} sphere (env image {:?})",
+            case.name,
+            shiny(1),
+            shiny(2),
+            ch.env
         );
         let stand = |r: &render::ZoneRenderer, ch: &dat::character::Character, at: Vec3| {
             let mut actor = r.new_skinned(&gpu, ch);
