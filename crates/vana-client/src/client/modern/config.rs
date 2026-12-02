@@ -240,6 +240,8 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
         ENHANCED,
         "Lighting & Shadows",
         &[
+            Head("Quality"),
+            Ours("Graphics Quality"),
             Head("Lights"),
             Ours("Lighting"),
             Ours("Indirect Light"),

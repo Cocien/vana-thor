@@ -206,6 +206,55 @@ impl Settings {
     }
 }
 
+/// The Graphics Quality row's reading when the rows match no preset (shown, never picked).
+const CUSTOM: u32 = crate::enhanced::PRESETS.len() as u32;
+
+/// The rows a Graphics Quality preset sets (crate::enhanced::Preset; the struct literal fails to build when it gains a
+/// field not named here).
+macro_rules! preset_rows {
+    ($($f:ident),* $(,)?) => {
+        impl Settings {
+            /// The rows' values as a preset.
+            fn preset(&self) -> crate::enhanced::Preset {
+                crate::enhanced::Preset { $($f: self.$f),* }
+            }
+
+            /// A preset picked: its rows set, the others kept.
+            fn set_preset(&mut self, p: crate::enhanced::Preset) {
+                $(self.$f = p.$f;)*
+            }
+        }
+    };
+}
+preset_rows!(
+    lighting,
+    indirect_light,
+    shadows,
+    night_shadows,
+    ssao,
+    reflections,
+    reflect_floors,
+    water,
+    bloom,
+    height_fog,
+    volumetric_fog,
+    god_rays,
+    wet_ground,
+    antialias,
+    grass,
+    draw_distance,
+    model_detail,
+    weather_particles,
+);
+
+impl Settings {
+    /// The Graphics Quality row: the preset the rows match, else CUSTOM.
+    fn quality(&self) -> u32 {
+        let now = self.preset();
+        crate::enhanced::PRESETS.iter().position(|p| *p == now).map_or(CUSTOM, |i| i as u32)
+    }
+}
+
 /// Which page.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
@@ -245,6 +294,8 @@ enum Val {
     MoveRate,
     PartyTp,
     MaterialMaps,
+    /// Enhanced Graphics' Graphics Quality: the preset (crate::enhanced::PRESETS) the rows match, else CUSTOM; not saved.
+    Quality,
     /// Enhanced Graphics' Lighting (config `lighting`).
     Lighting,
     /// Enhanced Graphics' Shadows (config `shadows`).
@@ -636,9 +687,10 @@ const fn weather_rows() -> [SRow; crate::render::weatherfx::KINDS] {
     out
 }
 
-/// The Upscaling page's rows that are Enhanced Graphics' (left out on an adapter that can't run it).
+/// The rows on other pages that are Enhanced Graphics' (left out on an adapter that can't run it): Anti-aliasing and
+/// Neural Rendering on Upscaling, Material Maps on Textures (Enhanced World holds Graphics Quality in its place).
 fn enhanced_row(v: &Val) -> bool {
-    matches!(v, Val::Neural | Val::Antialias)
+    matches!(v, Val::Neural | Val::Antialias | Val::MaterialMaps)
 }
 
 const TABS: [&str; 18] = [
@@ -756,6 +808,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Tool("0036"),
             &[(0, "Compressed"), (1, "Full"), (2, "High")],
             Restart,
+        ),
+        row(
+            "Material Maps",
+            "Gives textures bumps and shine from a material pack (installed beside the game as materials), lit by the sun, the moon and lamps. Not retail.",
+            MaterialMaps,
+            OFF_ON,
+            NextZone,
         ),
     ];
     const EFFECTS: &[SRow] = &[
@@ -955,6 +1014,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
     // adapter that can run them (a page holds 7 rows).
     const ENHANCED_WORLD: &[SRow] = &[
         row(
+            "Graphics Quality",
+            "Sets the Enhanced Graphics rows together. Retail is the game's own look; Balanced, High and Ultra each look better and cost more speed and video memory. Any row can still be changed on its own, and this then shows Custom. Depth of Field, Colour Grading, Material Maps, Neural Rendering, the grass plants and the weather kinds are left as you set them (not retail).",
+            Quality,
+            &[(0, "Retail"), (1, "Balanced"), (2, "High"), (3, "Ultra")],
+            Now,
+        ),
+        row(
             "Lighting",
             "Retail keeps the lamplight painted onto the walls and lights the world from the corners of its triangles. Enhanced makes the lamps give off real light and lights every pixel, fading each light's edge out (not retail).",
             Lighting,
@@ -995,13 +1061,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Reflections,
             &[(0, "Off"), (1, "Water"), (2, "Water and Floors")],
             Now,
-        ),
-        row(
-            "Material Maps",
-            "Gives textures bumps and shine from a material pack (installed beside the game as materials), lit by the sun, the moon and lamps. Not retail.",
-            MaterialMaps,
-            OFF_ON,
-            NextZone,
         ),
     ];
     // How much of the world there is to see.
@@ -1609,6 +1668,7 @@ impl SettingsUi {
             Val::WorldVolume => self.s.world_volume,
             Val::AmbientVolume => self.s.ambient_volume,
             Val::InterfaceVolume => self.s.interface_volume,
+            Val::Quality => self.s.quality(),
             Val::Lighting => self.s.lighting,
             Val::MaterialMaps if !crate::material::gpu_supported() => 0,
             Val::MaterialMaps => self.s.material_maps,
@@ -1713,6 +1773,12 @@ impl SettingsUi {
             Val::WorldVolume => self.s.world_volume = x.min(100),
             Val::AmbientVolume => self.s.ambient_volume = x.min(100),
             Val::InterfaceVolume => self.s.interface_volume = x.min(100),
+            // Custom is shown, not picked: stepping onto it keeps the rows.
+            Val::Quality => {
+                if let Some(p) = crate::enhanced::PRESETS.get(x as usize) {
+                    self.s.set_preset(*p);
+                }
+            }
             Val::Lighting => self.s.lighting = x,
             Val::MaterialMaps if !crate::material::gpu_supported() => {}
             Val::MaterialMaps => self.s.material_maps = x,
@@ -2417,6 +2483,10 @@ impl SettingsUi {
 impl SettingsUi {
     /// A plant's share the config holds between the stops is a stop of its own while it is kept.
     fn own_stop(&self, r: &mut Row) {
+        // Graphics Quality reads Custom while the rows match no preset.
+        if matches!(r.val, Val::Quality) && self.get(r.val) == CUSTOM {
+            r.choices.push((CUSTOM, "Custom".into()));
+        }
         if matches!(r.val, Val::GrassPlant(_) | Val::Dof) {
             let x = self.get(r.val);
             if let Err(i) = r.choices.binary_search_by_key(&x, |c| c.0) {
@@ -3933,15 +4003,16 @@ mod tests {
         assert_eq!((ui.material_at(), ui.mods_rows(false).0.len()), (None, 0));
     }
 
-    /// Lighting is Enhanced World's first row and stores the `lighting` key alone; Lamp Lights and Light Shading are
-    /// gone from the pages, an older config's keys kept as they were (config migrate_enhanced reads them).
+    /// Lighting is Enhanced World's second row (after Graphics Quality) and stores the `lighting` key alone; Lamp
+    /// Lights and Light Shading are gone from the pages, an older config's keys kept as they were (config
+    /// migrate_enhanced reads them).
     #[test]
     fn lighting_row() {
         let c: Config = serde_json::from_str(r#"{"lamp_lights": true, "smooth_lights": false}"#).unwrap();
         let mut ui = SettingsUi::open(&c, [1280, 800]);
         assert!(ui.find("Lamp Lights").is_none() && ui.find("Light Shading").is_none());
-        ui.goto(ENHANCED[0], 1);
-        let row = ui.rows()[0].clone();
+        ui.goto(ENHANCED[0], 2);
+        let row = ui.rows()[1].clone();
         assert_eq!(row.label, "Lighting");
         assert_eq!(ui.stops(&row), (2, 0));
         // Enhanced picked on the row, as a player does.
@@ -3952,6 +4023,117 @@ mod tests {
         ui.s.store(&mut back);
         let old = |k: &str| back.unknown.get(k).and_then(|v| v.as_bool());
         assert_eq!((back.lighting, old("lamp_lights"), old("smooth_lights")), (1, Some(true), Some(false)));
+    }
+
+    /// Graphics Quality: Enhanced World's first row, Retail on a new config (whose values it leaves as they are).
+    #[test]
+    fn quality_row_retail_by_default() {
+        let c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.goto(ENHANCED[0], 1);
+        let row = ui.rows()[0].clone();
+        assert_eq!(row.label, "Graphics Quality");
+        let names: Vec<&str> = row.choices.iter().map(|c| c.1.as_str()).collect();
+        assert_eq!(names, ["Retail", "Balanced", "High", "Ultra"]);
+        assert_eq!(ui.stops(&row), (4, 0));
+        ui.item_set("Graphics Quality", 0, true);
+        assert!(!ui.dirty);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        assert!(crate::enhanced::Enhanced::saved(&back).is_retail());
+    }
+
+    /// Each preset sets its rows to the values listed, saved as their config keys.
+    #[test]
+    fn quality_presets_set_rows() {
+        type Want = [u32; 17];
+        // Lighting, Indirect Light, Shadows, Night Shadows, Ambient Occlusion, Reflections (0 Off, 1 Water, 2 and
+        // Floors), Water, Bloom, Fog, Volumetric Fog, Light Shafts, Wet Ground, Anti-aliasing, Grass, Draw Distance,
+        // Model Detail, Weather Particles.
+        let want: [Want; 4] = [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0],
+            [1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 150, 1, 1],
+            [1, 1, 2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 200, 2, 1],
+            [1, 1, 3, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 3, 300, 3, 1],
+        ];
+        let c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let at = |ui: &SettingsUi, label: &str| {
+            let r = ui.find(label).expect(label);
+            ui.get(r.val)
+        };
+        // From Ultra down too, so each preset sets every row it names whatever was there.
+        for k in [0usize, 1, 2, 3, 2, 1, 0, 3, 0] {
+            ui.item_set("Graphics Quality", k, true);
+            let got: Want = [
+                at(&ui, "Lighting"),
+                at(&ui, "Indirect Light"),
+                at(&ui, "Shadows"),
+                at(&ui, "Night Shadows"),
+                at(&ui, "Ambient Occlusion"),
+                at(&ui, "Reflections"),
+                at(&ui, "Water"),
+                at(&ui, "Bloom"),
+                at(&ui, "Fog"),
+                at(&ui, "Volumetric Fog"),
+                at(&ui, "Light Shafts"),
+                at(&ui, "Wet Ground"),
+                at(&ui, "Anti-aliasing"),
+                at(&ui, "Grass"),
+                at(&ui, "Draw Distance"),
+                at(&ui, "Model Detail"),
+                at(&ui, "Weather Particles"),
+            ];
+            assert_eq!(got, want[k], "preset {k}");
+            assert_eq!(at(&ui, "Graphics Quality"), k as u32);
+            let mut back = c.clone();
+            ui.s.store(&mut back);
+            let e = crate::enhanced::Enhanced::saved(&back);
+            assert_eq!(
+                (e.shadows, e.grass, e.draw_distance, e.model_detail),
+                (want[k][2], want[k][13], want[k][14], want[k][15])
+            );
+            assert_eq!(e.is_retail(), k == 0);
+        }
+    }
+
+    /// A row changed on its own reads Custom (a stop shown after the presets, which picks nothing); picking a preset
+    /// again sets the rows back to it.
+    #[test]
+    fn quality_custom_round_trip() {
+        let mut ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        for k in 0..4usize {
+            ui.item_set("Graphics Quality", k, true);
+            let shadows = ui.s.shadows;
+            // Any one row off the preset.
+            ui.item_set("Shadows", if shadows == 3 { 0 } else { 3 }, true);
+            let row = ui.find("Graphics Quality").unwrap();
+            assert_eq!(ui.get(row.val), CUSTOM, "preset {k}");
+            assert_eq!(row.choices.last().map(|c| c.1.as_str()), Some("Custom"));
+            assert_eq!(ui.stops(&row), (5, 4));
+            // Stepping onto Custom keeps the rows.
+            let before = ui.s.clone();
+            ui.item_set("Graphics Quality", 4, true);
+            assert_eq!(ui.s, before);
+            // The preset picked again puts the row back.
+            ui.item_set("Graphics Quality", k, true);
+            assert_eq!(ui.s.shadows, shadows);
+            let row = ui.find("Graphics Quality").unwrap();
+            assert_eq!((ui.get(row.val), ui.stops(&row)), (k as u32, (4, k)));
+        }
+    }
+
+    /// The rows a preset leaves alone keep the player's values, and don't make it Custom.
+    #[test]
+    fn quality_keeps_taste_rows() {
+        let c = Config { depth_of_field: 40, grading: 2, grass_height: 150, weather_kinds: 1, ..Config::default() };
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        assert_eq!(ui.get(Val::Quality), 0);
+        for k in [3usize, 1, 0] {
+            ui.item_set("Graphics Quality", k, true);
+            assert_eq!((ui.s.dof, ui.s.grading, ui.s.grass_height, ui.s.weather_kinds), (40, 2, 150, 1));
+            assert_eq!(ui.get(Val::Quality), k as u32);
+        }
     }
 
     /// Model Detail: Retail on a new config, its four stops, saved as config `model_detail`.
@@ -4048,14 +4230,15 @@ mod tests {
         let mut on = SettingsUi::open(&c, [1280, 800]);
         assert!(names(&on).contains(&"Enhanced World".to_string()) && on.find("Shadows").is_some());
         on.goto(ENHANCED[0], 1);
-        assert_eq!(on.rows()[2].label, "Shadows");
-        assert_eq!(on.stops(&on.rows()[2]), (4, 3));
+        assert_eq!(on.rows()[3].label, "Shadows");
+        assert_eq!(on.stops(&on.rows()[3]), (4, 3));
         assert!(!on.item("GPU").unwrap().1.contains(NO_ENHANCED));
         let mut off = SettingsUi::open(&c, [1280, 800]);
         off.enhanced = false;
         assert_eq!(names(&off).len(), TABS.len() - ENHANCED.len());
         assert!(!names(&off).iter().any(|t| t.starts_with("Enhanced")));
         for label in [
+            "Graphics Quality",
             "Lighting",
             "Shadows",
             "Bloom",

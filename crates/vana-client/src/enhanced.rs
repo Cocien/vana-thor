@@ -243,6 +243,120 @@ impl Enhanced {
     }
 }
 
+/// The Graphics Quality row's presets (ours): Retail, Balanced, High and Ultra, in that order. Each sets the rows that
+/// trade speed for looks. The taste rows (Depth of Field, Colour Grading), those that need something installed
+/// (Material Maps, Neural Rendering) and the grass library and weather kinds are left as the player set them by every
+/// preset. The row is not saved: it is the preset the rows match, else Custom (client/settings.rs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Preset {
+    pub lighting: u32,
+    pub indirect_light: bool,
+    pub shadows: u32,
+    pub night_shadows: u32,
+    pub ssao: bool,
+    pub reflections: bool,
+    pub reflect_floors: bool,
+    pub water: u32,
+    pub bloom: u32,
+    pub height_fog: u32,
+    pub volumetric_fog: u32,
+    pub god_rays: u32,
+    pub wet_ground: u32,
+    pub antialias: u32,
+    pub grass: u32,
+    pub draw_distance: u32,
+    pub model_detail: u32,
+    pub weather_particles: u32,
+}
+
+/// The intensity rows (Bloom, Light Shafts, Wet Ground, Weather Particles, Volumetric Fog) stay Subtle in every preset:
+/// Strong is a look, not more quality. Retail is Enhanced::RETAIL's values (the test `retail_preset_is_retail`).
+pub const PRESETS: [Preset; 4] = [
+    Preset {
+        lighting: 0,
+        indirect_light: false,
+        shadows: 0,
+        night_shadows: 0,
+        ssao: false,
+        reflections: false,
+        reflect_floors: false,
+        water: 0,
+        bloom: 0,
+        height_fog: 0,
+        volumetric_fog: 0,
+        god_rays: 0,
+        wet_ground: 0,
+        antialias: 0,
+        grass: 0,
+        draw_distance: 100,
+        model_detail: 0,
+        weather_particles: 0,
+    },
+    // Balanced: the cheap ones, Low shadows and grass, water reflections only.
+    Preset {
+        lighting: 1,
+        indirect_light: true,
+        shadows: 1,
+        night_shadows: 1,
+        ssao: false,
+        reflections: true,
+        reflect_floors: false,
+        water: 1,
+        bloom: 1,
+        height_fog: 0,
+        volumetric_fog: 0,
+        god_rays: 1,
+        wet_ground: 1,
+        antialias: 1,
+        grass: 1,
+        draw_distance: 150,
+        model_detail: 1,
+        weather_particles: 1,
+    },
+    // High: Medium shadows and grass, ambient occlusion, floor reflections, both fogs.
+    Preset {
+        lighting: 1,
+        indirect_light: true,
+        shadows: 2,
+        night_shadows: 1,
+        ssao: true,
+        reflections: true,
+        reflect_floors: true,
+        water: 1,
+        bloom: 1,
+        height_fog: 1,
+        volumetric_fog: 1,
+        god_rays: 1,
+        wet_ground: 1,
+        antialias: 1,
+        grass: 2,
+        draw_distance: 200,
+        model_detail: 2,
+        weather_particles: 1,
+    },
+    // Ultra: the most of each, short of Unlimited draw distance.
+    Preset {
+        lighting: 1,
+        indirect_light: true,
+        shadows: 3,
+        night_shadows: 1,
+        ssao: true,
+        reflections: true,
+        reflect_floors: true,
+        water: 2,
+        bloom: 1,
+        height_fog: 1,
+        volumetric_fog: 1,
+        god_rays: 1,
+        wet_ground: 1,
+        antialias: 1,
+        grass: 3,
+        draw_distance: 300,
+        model_detail: 3,
+        weather_particles: 1,
+    },
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +405,36 @@ mod tests {
     #[test]
     fn new_config_is_retail() {
         assert!(Enhanced::saved(&Config::default()).is_retail());
+    }
+
+    /// The Retail preset is every row it sets at retail's value, so a new config opens on it.
+    #[test]
+    fn retail_preset_is_retail() {
+        let r = Enhanced::RETAIL;
+        let p = PRESETS[0];
+        assert_eq!(
+            p,
+            Preset {
+                lighting: r.lighting,
+                indirect_light: r.indirect_light,
+                shadows: r.shadows,
+                night_shadows: r.night_shadows,
+                ssao: r.ssao,
+                reflections: r.reflections,
+                reflect_floors: r.reflect_floors,
+                water: r.water,
+                bloom: r.bloom,
+                height_fog: r.height_fog,
+                volumetric_fog: r.volumetric_fog,
+                god_rays: r.god_rays,
+                wet_ground: r.wet_ground,
+                antialias: r.antialias,
+                grass: r.grass,
+                draw_distance: r.draw_distance,
+                model_detail: r.model_detail,
+                weather_particles: r.weather_particles,
+            }
+        );
     }
 
     #[test]
