@@ -749,6 +749,11 @@ pub struct ZoneRenderer {
     clamp_sampler: wgpu::Sampler,
     /// The Dynamic shadows' level from the Vana'diel clock (worldshadow::twilight; 0 at the sun / moon change).
     pub shadow_level: f32,
+    /// Whether the zone's light is the moon now (worldshadow::night, from the Vana'diel clock).
+    pub night: bool,
+    /// Enhanced Graphics' Night Shadows (config `night_shadows`): 0 As Day, 1 Moonlit (the moon's shadows fainter and
+    /// filled by lamplight; worldshadow::night_share, zone.wgsl lamp_fill).
+    pub night_shadows: u32,
     /// Indirect Light's daylight from the Vana'diel clock (probes::daylight; 0 by night).
     pub daylight: f32,
     refract_buf: wgpu::Buffer,
@@ -3468,6 +3473,8 @@ impl ZoneRenderer {
             lamp_off,
             clamp_sampler,
             shadow_level: 1.0,
+            night: false,
+            night_shadows: 0,
             daylight: 1.0,
             refract_buf,
             refract_group,
@@ -5524,8 +5531,19 @@ impl ZoneRenderer {
         if l.fixed {
             return Some((worldshadow::sun_direction(l.dir)?, worldshadow::INDOOR_STRENGTH, true));
         }
-        let st = worldshadow::strength(l.diffuse, self.shadow_level);
-        Some((worldshadow::direction(l.dir)?, st, false))
+        Some((worldshadow::direction(l.dir)?, self.shadow_strength(l.diffuse), false))
+    }
+
+    /// The Dynamic shadows' strength this frame for the zone's light of colour `diffuse`: by its colour and the clock
+    /// (worldshadow::strength), the moon's at Night Shadows Moonlit a part of it.
+    fn shadow_strength(&self, diffuse: Vec3) -> f32 {
+        worldshadow::strength(diffuse, self.shadow_level) * worldshadow::night_share(self.night_shadows, self.night)
+    }
+
+    /// Whether the lamps fill the Dynamic shadows this frame: Night Shadows Moonlit by night, outdoors (a room's fixed
+    /// light casts only the characters', at the flat indoor strength).
+    fn lamp_fill(&self) -> bool {
+        self.night && self.night_shadows > 0 && self.lighting.as_ref().is_some_and(|l| !l.fixed)
     }
 
     /// Our own character's near map this frame (its matrix and half side): where the characters' map is drawn, at a
@@ -5673,6 +5691,7 @@ impl ZoneRenderer {
         done: u64,
     ) {
         let Some(ws) = &self.world_shadow else { return };
+        ws.set_fill(self.lamp_fill());
         // The characters, every frame, cut out as drawn; the depth pass binds the globals without the maps (this one
         // can't be bound while drawn into).
         let chars = self.char_shadow_light(camera.target).zip(self.pose_gpu.as_ref());
@@ -5727,7 +5746,7 @@ impl ZoneRenderer {
             }
         }
         let light = self.lighting.as_ref().filter(|l| !l.fixed).and_then(|l| {
-            let st = worldshadow::strength(l.diffuse, self.shadow_level);
+            let st = self.shadow_strength(l.diffuse);
             (st > 0.0).then_some((worldshadow::direction(l.dir)?, st))
         });
         // Not before the zone's geometry, textures and mips are all up: a map drawn from placeholders would stay.

@@ -31,6 +31,7 @@ pub struct Settings {
     pub lighting: u32,
     pub material_maps: u32,
     pub shadows: u32,
+    pub night_shadows: u32,
     pub ssao: bool,
     pub indirect_light: bool,
     pub grass: u32,
@@ -98,6 +99,7 @@ impl Settings {
             lighting: c.lighting,
             material_maps: c.material_maps,
             shadows: c.shadows,
+            night_shadows: c.night_shadows,
             ssao: c.ssao,
             indirect_light: c.indirect_light,
             grass: c.grass,
@@ -160,6 +162,7 @@ impl Settings {
         c.lighting = self.lighting;
         c.material_maps = self.material_maps;
         c.shadows = self.shadows;
+        c.night_shadows = self.night_shadows;
         c.ssao = self.ssao;
         c.indirect_light = self.indirect_light;
         c.grass = self.grass;
@@ -237,6 +240,8 @@ enum Val {
     Lighting,
     /// Enhanced Graphics' Shadows (config `shadows`).
     Shadows,
+    /// Enhanced Graphics' Night Shadows (config `night_shadows`).
+    NightShadows,
     Ssao,
     /// Enhanced Graphics' Indirect Light (config `indirect_light`).
     IndirectLight,
@@ -937,6 +942,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
+            "Night Shadows",
+            "With Shadows on, the moon casts shadows as dark as the sun's. Moonlit makes them fainter and lets lamplight fill them, so a lamp's pool of light is not cut by the moon's shadow (not retail).",
+            NightShadows,
+            &[(0, "As Day"), (1, "Moonlit")],
+            Now,
+        ),
+        row(
             "Ambient Occlusion",
             "Adds soft shade in corners and creases of the world, so buildings look more solid (not retail).",
             Ssao,
@@ -1542,6 +1554,7 @@ impl SettingsUi {
             Val::MaterialMaps if !crate::material::gpu_supported() => 0,
             Val::MaterialMaps => self.s.material_maps,
             Val::Shadows => self.s.shadows,
+            Val::NightShadows => self.s.night_shadows,
             Val::Ssao => self.s.ssao as u32,
             Val::IndirectLight => self.s.indirect_light as u32,
             Val::Grass => self.s.grass,
@@ -1642,6 +1655,7 @@ impl SettingsUi {
             Val::MaterialMaps if !crate::material::gpu_supported() => {}
             Val::MaterialMaps => self.s.material_maps = x,
             Val::Shadows => self.s.shadows = x,
+            Val::NightShadows => self.s.night_shadows = x,
             Val::Ssao => self.s.ssao = x != 0,
             Val::IndirectLight => self.s.indirect_light = x != 0,
             Val::Grass => self.s.grass = x,
@@ -3889,6 +3903,21 @@ mod tests {
             ui.s.store(&mut back);
             assert_eq!(back.model_detail, x as u32);
         }
+        assert!(ui.dirty);
+    }
+
+    /// Night Shadows: As Day on a new config, Moonlit saved as config `night_shadows` 1.
+    #[test]
+    fn night_shadows_row() {
+        let c = Config::default();
+        assert_eq!(c.night_shadows, 0);
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let row = ui.find("Night Shadows").expect("the row");
+        assert_eq!(ui.stops(&row), (2, 0));
+        ui.item_set("Night Shadows", 1, true);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        assert_eq!(back.night_shadows, 1);
         assert!(ui.dirty);
     }
 

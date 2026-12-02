@@ -166,6 +166,7 @@ pub fn run(a: &Args) -> Result<()> {
     }
     r.smooth_lights = eg.lighting != 0;
     r.detail = render::cull::Detail::of(eg.model_detail);
+    r.night_shadows = eg.night_shadows;
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;
     let want = render::scenefx::Want::of(&eg);
@@ -418,6 +419,7 @@ fn light_at(
     let l = dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0);
     r.lighting = Some(l);
     r.shadow_level = render::worldshadow::twilight(m);
+    r.night = render::worldshadow::night(m);
     r.daylight = render::probes::daylight(m);
     let lights = r
         .area_keys()

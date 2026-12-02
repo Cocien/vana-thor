@@ -21175,6 +21175,7 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
         // Dynamic shadows (render/worldshadow.rs): cast by the sun, or by the moon at night (fainter by its colour),
         // faded out around the change at 6:00 and 18:00.
         r.shadow_level = crate::render::worldshadow::twilight(minute);
+        r.night = crate::render::worldshadow::night(minute);
         r.daylight = crate::render::probes::daylight(minute);
         // FUN_1018b8f0: 100 before the env is up. Settings' Draw Distance scales it, or lifts it (0).
         let (d, k) = crate::dat::weather::clipping(r.lighting.map_or(100.0, |l| l.draw_dist), x, zone);
@@ -22246,6 +22247,8 @@ fn draw_scene(
     r.smooth_lights = eg.lighting != 0;
     // Model Detail (ours): how far the scenery keeps its detailed meshes.
     r.detail = crate::render::cull::Detail::of(eg.model_detail);
+    // Night Shadows (ours): the moon's shadows fainter and filled by lamplight.
+    r.night_shadows = eg.night_shadows;
     // Material Maps (ours): the pack (App::frame_updates) gives maps to textures loaded while it is open.
     r.material_maps = eg.material_maps != 0 && crate::material::available();
     r.material_strength = eg.material_maps as f32;

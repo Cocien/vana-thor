@@ -124,6 +124,9 @@ struct WorldShadowU {
     // Our own character's near map: its matrix; x 1 = on, y its normal offset in world units, w its taps' spread in uv.
     nvp: mat4x4<f32>,
     near: vec4<f32>,
+    // Lamp fill (Night Shadows Moonlit at night, lamp_fill): x 1 on, y the part of the shaded light (worldshadow::FILL)
+    // the lamps' light must reach for the shadow to be gone.
+    fill: vec4<f32>,
 };
 @group(0) @binding(6) var<uniform> wsh: WorldShadowU;
 @group(0) @binding(7) var wsh_map0: texture_depth_2d_array;
@@ -305,6 +308,33 @@ fn sun_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
         return 1.0;
     }
     return min(world_lit(p, n), chars_lit(p, n));
+}
+
+// Night Shadows Moonlit (ours, wsh.fill): the lamps fill the moon's shadows. `w` the shaded term's share left
+// (sun_lit), `light` that term unshaded and `lamp` the lamps' light on the same surface, both as they reach the colour:
+// the shadow fades out as the lamplight grows, gone where it reaches wsh.fill.y of the term. Off, `w` as it is.
+fn lamp_fill(w: f32, light: vec3<f32>, lamp: vec3<f32>) -> f32 {
+    if (wsh.fill.x <= 0.0 || w >= 1.0) {
+        return w;
+    }
+    let luma = vec3<f32>(0.299, 0.587, 0.114);
+    let d = dot(light, luma) * wsh.fill.y;
+    if (d <= 1e-4) {
+        return w;
+    }
+    return mix(w, 1.0, smoothstep(0.0, 1.0, dot(lamp, luma) / d));
+}
+
+// lamp_fill on a light's term `term` (as `light` is, before what both take after): what the shadow lets through
+// (w), and what the fill brings back in the lamps' colour `hue` (a light's colour, not a surface's), no brighter than
+// the term's own light: so a lamp's pool in a shadow is lit as by the lamp, not by the moon. Off, term x w.
+fn lamp_fill_rgb(term: vec3<f32>, w: f32, light: vec3<f32>, lamp: vec3<f32>, hue: vec3<f32>) -> vec3<f32> {
+    let wf = lamp_fill(w, light, lamp);
+    let m = max(max(hue.r, hue.g), hue.b);
+    if (wf <= w || m <= 1e-4) {
+        return term * wf;
+    }
+    return term * w + (wf - w) * dot(term, vec3<f32>(0.299, 0.587, 0.114)) * hue / m;
 }
 
 // Whether the sun's direct term takes the Dynamic shadows this frame (sun_lit): outdoors, with either map on.
@@ -1234,6 +1264,20 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     var d = in.range;
     // Dynamic shadows (ours): the zone's light only (an area's own light has no map; sun_lit).
     let shadowed = sun_shadowed();
+    // The baked vertex light shaded by the map against the key light (ours: retail's 0017 bump scales only the
+    // directional diffuse, but FFXI's light is mostly baked, so the maps would hardly show).
+    var key = -sun;
+    if (u.modes.x < 0.5) {
+        key = -u.two[0].xyz;
+    }
+    let geo = normalize(in.normal);
+    let relief = clamp(1.0 + 0.5 * u.modes.w * (dot(n, key) - dot(geo, key)), 0.3, 2.0);
+    // The lamps' light as it reaches the colour, for the lamp fill (lamp_fill; the direct terms take vc the same).
+    let points = point_lights(in.lights, in.world, n);
+    let vc = in.color.rgb * relief * in.nscale;
+    let lamp_in = vc * points + in.point;
+    // Their colour: the per-vertex part has the surface's colour in it, taken back out (not below 0.05 of it).
+    let lamp_hue = points + in.point / max(vc, vec3<f32>(0.05));
     if (u.modes.x < 0.5) {
         var two = u.two;
         if (slot != 0u && areas[slot].sun.w > 0.5) {
@@ -1249,11 +1293,11 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
             let w = sun_lit(slot, in.world, normalize(in.normal));
             let to_map = wsh.misc.yzw;
             if (dot(normalize(two[0].xyz), to_map) >= dot(normalize(two[2].xyz), to_map)) {
-                lit_sun = lit_sun * w;
-                spec_sun = spec_sun * w;
+                spec_sun = spec_sun * lamp_fill(w, vc * lit_sun, lamp_in);
+                lit_sun = lamp_fill_rgb(lit_sun, w, vc * lit_sun, lamp_in, lamp_hue);
             } else {
-                lit_moon = lit_moon * w;
-                spec_moon = spec_moon * w;
+                spec_moon = spec_moon * lamp_fill(w, vc * lit_moon, lamp_in);
+                lit_moon = lamp_fill_rgb(lit_moon, w, vc * lit_moon, lamp_in, lamp_hue);
             }
         }
         direct = lit_sun + lit_moon;
@@ -1261,19 +1305,11 @@ fn lit_zone(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
         d = in.depth;
     } else if (shadowed && any(direct > vec3<f32>(0.0))) {
         let w = sun_lit(slot, in.world, normalize(in.normal));
-        direct = direct * w;
-        spec = spec * w;
+        spec = spec * lamp_fill(w, vc * direct, lamp_in);
+        direct = lamp_fill_rgb(direct, w, vc * direct, lamp_in, lamp_hue);
     }
     // Every N.L takes the normal's length (NORMALIZENORMALS off).
-    // The baked vertex light shaded by the map against the key light (ours: retail's 0017 bump scales only the
-    // directional diffuse, but FFXI's light is mostly baked, so the maps would hardly show).
-    var key = -sun;
-    if (u.modes.x < 0.5) {
-        key = -u.two[0].xyz;
-    }
-    let geo = normalize(in.normal);
-    let relief = clamp(1.0 + 0.5 * u.modes.w * (dot(n, key) - dot(geo, key)), 0.3, 2.0);
-    let lit = clamp(in.color.rgb * relief * (ambient_rs(ambient) / 255.0 * s.sky + in.nscale * (direct + point_lights(in.lights, in.world, n))) + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lit = clamp(in.color.rgb * relief * (ambient_rs(ambient) / 255.0 * s.sky + in.nscale * (direct + points)) + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal takes half the diffuse (no reflections to stand in), specular under the baked vertex light.
     let shadow = clamp(in.color.rgb * 2.0, vec3<f32>(0.0), vec3<f32>(1.0)) * in.nscale;
     // Indoors the characters' shadows take a flat part of it all (room_lit).
@@ -1314,12 +1350,20 @@ fn fs_bump(in: VertexOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
     // Dynamic shadows (ours) take the sun's term, as lit_zone's; indoors a flat part of it all (room_lit).
     var r1 = clamp(dot(t1 * 2.0 - 1.0, in.tsl * 2.0 - 1.0), 0.0, 1.0);
-    if (r1 > 0.0 && sun_shadowed()) {
-        r1 = r1 * sun_lit(slot, in.world, n);
-    }
     let t2 = clamp(boost(sun_color) * in.color.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    let t3 = clamp((min(boost(ambient), vec3<f32>(1.0)) * 0.5 + point_lights(in.lights, in.world, n)) * in.color.rgb + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
-    let rgb = clamp(2.0 * (r1 * t2 + t3) * to_gamma(t0.rgb), vec3<f32>(0.0), vec3<f32>(1.0)) * room_lit(slot, in.world, n);
+    let points = point_lights(in.lights, in.world, n);
+    // Night Shadows Moonlit: what the fill brings back, in the lamps' colour on the surface's (lamp_fill_rgb).
+    var filled = vec3<f32>(0.0);
+    if (r1 > 0.0 && sun_shadowed()) {
+        let w = sun_lit(slot, in.world, n);
+        let hue = points + in.point / max(in.color.rgb, vec3<f32>(0.05));
+        let sun_term = r1 * min(boost(sun_color), vec3<f32>(1.0));
+        filled = (lamp_fill_rgb(sun_term, w, r1 * t2, points * in.color.rgb + in.point, hue) - sun_term * w) * in.color.rgb;
+        r1 = r1 * w;
+    }
+    let t3 = clamp((min(boost(ambient), vec3<f32>(1.0)) * 0.5 + points) * in.color.rgb + in.point, vec3<f32>(0.0), vec3<f32>(1.0));
+    // The fill joins t3, so with none the sum is as it was to the bit (r1 x t2 + t3 may be fused).
+    let rgb = clamp(2.0 * (r1 * t2 + (t3 + filled)) * to_gamma(t0.rgb), vec3<f32>(0.0), vec3<f32>(1.0)) * room_lit(slot, in.world, n);
     let f = clamp((fog.y - in.depth) / (fog.y - fog.x), 0.0, 1.0);
     let c = mix(fog_color, rgb, f);
     return vec4<f32>(select(pow(c, vec3<f32>(2.2)), c, u.fog.z > 0.5), 1.0);
@@ -1360,21 +1404,27 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     // lit. A character's shadow takes none of it: a collar under the chin would go dark below a face that, turned
     // edge-on to a high sun, had no sun term to lose. Indoors the characters' shadows take a flat part of it all
     // (room_lit), as the scenery's.
-    var shaded = 1.0;
-    var shade = 1.0;
-    if (sun_shadowed() && !(slot != 0u && areas[slot].sun.w > 0.5)) {
-        let gn = normalize(in.normal);
-        shade = world_lit(in.world, gn);
-        shaded = min(shade, chars_lit(in.world, gn));
-        ndl = ndl * shaded;
-        spec = spec * shaded;
-    }
     // Lamp shadows (ours): the actor's lamp less what the characters in its slot (itself included) take.
     var lamp = in.point;
     let lamp_j = lamp_slot(in.lights.x);
     if (lamp_j != 0u && any(lamp > vec3<f32>(0.0))) {
         let at = plights[2u * (in.lights.x - 1u)].xyz;
         lamp = lamp * mix(1.0, lamp_left(lamp_j, at, in.world, normalize(in.normal), true), lamp_sh.info[lamp_j - 1u].z);
+    }
+    // Night Shadows Moonlit: the lamp the actor stands in fills both (lamp_fill), against the moon's whole colour,
+    // not its term at this normal: the ambient share (shade) has no N.L, and one by N.L would jump at the lit edge.
+    // What the fill brings back of the direct term comes in the lamp's colour (lamp_fill_rgb).
+    var shade = 1.0;
+    var filled = vec3<f32>(0.0);
+    if (sun_shadowed() && !(slot != 0u && areas[slot].sun.w > 0.5)) {
+        let gn = normalize(in.normal);
+        let wl = world_lit(in.world, gn);
+        let w = min(wl, chars_lit(in.world, gn));
+        shade = lamp_fill(wl, color, lamp);
+        let shaded = lamp_fill(w, color, lamp);
+        filled = lamp_fill_rgb(color * ndl, w, color, lamp, lamp) - color * ndl * w;
+        ndl = ndl * w;
+        spec = spec * shaded;
     }
     // D3DRS_AMBIENT (ambient_rs); the target flash mixes those bytes toward 220 and scales the fog colour
     // (FUN_100c94a0).
@@ -1394,7 +1444,7 @@ fn lit_actor(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     if (probe_u.info.x > 0.5 && !bg && !(slot != 0u && areas[slot].sun.w > 0.5)) {
         occ = min(occ, probe_ambient(in.world, s.nl));
     }
-    let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + lamp)) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lit = clamp((ga * s.sky * occ + 0.5 * mf * (color * ndl + (lamp + filled))) * in.tint + em, vec3<f32>(0.0), vec3<f32>(1.0));
     // Material Maps: metal mirrors the sky (the room's ambient without one), blurred by roughness and dimmed with the
     // light the actor stands in.
     let v = normalize(u.eye.xyz - in.world);

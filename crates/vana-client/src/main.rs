@@ -1931,6 +1931,9 @@ fn main() -> Result<()> {
                 let eg = enhanced::Enhanced::from_env().map(|e| e.gated(caps)).unwrap_or(enhanced::Enhanced::RETAIL);
                 // FFXI_EG_MODEL_DETAIL=1..3: Enhanced Graphics' Model Detail.
                 r.detail = render::cull::Detail::of(eg.model_detail);
+                // FFXI_EG_NIGHT_SHADOWS=1: Night Shadows Moonlit, at --hour's night.
+                r.night_shadows = eg.night_shadows;
+                r.night = hour.is_some_and(|h| render::worldshadow::night(sky.minute(h * 60.0)));
                 if eg.grass != 0 {
                     // As the client: still with Environment Animation off; FFXI_SWAY_TICKS is its clock too, and
                     // FFXI_WET_GROUND's frames are soaked.
