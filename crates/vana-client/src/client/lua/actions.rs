@@ -826,7 +826,9 @@ pub(super) fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
     t.set(
         "when_done",
         lua.create_function(|lua, f: mlua::Function| {
-            super::api::need_action(lua)?;
+            if !super::api::need_action(lua)? {
+                return Ok(());
+            }
             let key = lua.create_registry_value(f)?;
             super::api::state(lua).borrow_mut().when_done.push(key);
             Ok(())
