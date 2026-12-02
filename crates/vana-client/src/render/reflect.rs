@@ -2171,6 +2171,14 @@ mod tests {
         assert!(m[0] < 8.0 * 0.1 && m[0] > 0.0, "{m:?}");
     }
 
+    /// The effect meshes' water takes off the bias the effects drew their depth with (render/effects.rs PROJ_BIAS).
+    #[test]
+    fn proj_bias_matches_the_effects() {
+        let want = format!("const PROJ_BIAS: f32 = {:?};", crate::render::effects::PROJ_BIAS);
+        assert!(WGSL.contains(&want), "reflect.wgsl must say {want}");
+        assert!(include_str!("effects.wgsl").contains(&want), "effects.wgsl must say {want}");
+    }
+
     /// The effect meshes' water reads the effects' per-element output with the effects' own stride.
     #[test]
     fn out_words_match_the_effects() {
