@@ -29,6 +29,8 @@ pub struct Lamps {
     pub list: Vec<Lamp>,
     /// The zone's data lights from the last scan: lamp shadows fall from these too.
     pub data: Vec<DataLight>,
+    /// What the volumetric fog's halos glow round, from the last scan (halo_sources).
+    pub halos: Vec<crate::render::volfog::Source>,
     at: Option<Instant>,
     /// The last scan's glows, data lights and shells (logged when they change).
     counts: (usize, usize, usize),
@@ -67,6 +69,7 @@ impl Lamps {
         // Logged when the lamps change, and once at the first scan that finds anything (zones whose glows are all lit).
         let counts = (scan.glows.len(), lights.len(), scan.shells);
         self.data = scan.lights;
+        self.halos = halo_sources(&scan.glows, &self.data);
         let first_seen = self.counts == (0, 0, 0) && counts != (0, 0, 0);
         self.counts = counts;
         if list == self.list && !first_seen {
@@ -100,6 +103,16 @@ impl Lamps {
         };
         self.data.iter().map(data).chain(self.list.iter().map(lamp)).collect()
     }
+}
+
+/// What the volumetric fog's halos glow round (render/volfog.rs): the lamp `glows` (a glow is a lit lamp), and the
+/// `data` lights (a town lamp is about power 2: intensity x its colour's brightness), merged where they stand together. Every lamp glow counts,
+/// whatever Lighting is.
+pub fn halo_sources(glows: &[(Vec3, u32)], data: &[DataLight]) -> Vec<crate::render::volfog::Source> {
+    use crate::render::volfog::{Source, merged};
+    let glows = glows.iter().map(|&(p, c)| Source::of(p, c, crate::fx::brightness(c), 0.0));
+    let data = data.iter().map(|d| Source::of(d.pos, d.colour, d.power / 2.0, d.range));
+    merged(glows.chain(data))
 }
 
 /// The lamps of `glows` not already lit by `lights` (position, slot), slots from `first`.

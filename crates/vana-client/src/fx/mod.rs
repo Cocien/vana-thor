@@ -1076,7 +1076,7 @@ pub struct LampScan {
 }
 
 /// A zone's data light (a kind 0x47 element) as last read back: where it is, its table slot, its range, its
-/// intensity x its colour's brightness (0 = unlit), and its intensity alone.
+/// intensity x its colour's brightness (0 = unlit), its intensity alone, and its colour (BGRA, 0x80 = 1.0).
 #[derive(Clone, Copy, Debug)]
 pub struct DataLight {
     pub pos: Vec3,
@@ -1084,6 +1084,7 @@ pub struct DataLight {
     pub range: f32,
     pub power: f32,
     pub intensity: f32,
+    pub colour: u32,
 }
 
 /// A colour's brightness (BGRA, 0x80 = 1.0).
@@ -3734,6 +3735,7 @@ impl Effects {
                             range,
                             power: int * brightness(colour),
                             intensity: int,
+                            colour,
                         });
                     }
                 }

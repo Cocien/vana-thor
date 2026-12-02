@@ -12,12 +12,14 @@ use super::dof::Dof;
 use super::fog::Fog;
 use super::godrays::GodRays;
 use super::rain::Rain;
+use super::volfog::VolFog;
 use super::weatherfx::WeatherFx;
 use glam::{Mat4, Vec3};
 
 /// What the settings turn on, each 0 = off (retail). `bloom`: config `bloom`, 1 Subtle, 2 Strong. `fog`: config
 /// `height_fog`, 1 Height, 2 Dense. `rays`: config `god_rays`, 1 Subtle, 2 Strong. `dof`: config `depth_of_field`, a percent
 /// (1..100). `wet`: config `wet_ground`, 1 Subtle, 2 Strong. `air`: config `weather_particles` and `weather_kinds`.
+/// `vol`: config `volumetric_fog`, 1 Subtle, 2 Strong.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Want {
     pub bloom: u32,
@@ -26,6 +28,7 @@ pub struct Want {
     pub dof: u32,
     pub wet: u32,
     pub air: super::weatherfx::Want,
+    pub vol: u32,
 }
 
 /// The frame the effects are drawn for.
@@ -92,12 +95,13 @@ impl Want {
             dof: e.dof,
             wet: e.wet_ground,
             air: super::weatherfx::Want { strength: e.weather_particles, kinds: e.weather_kinds },
+            vol: e.volumetric_fog,
         }
     }
 
     /// zone-shot's switches: FFXI_BLOOM=1|2, FFXI_HEIGHT_FOG=1|2, FFXI_GOD_RAYS=1|2, FFXI_DOF=1..100 (percent),
     /// FFXI_WET_GROUND=1|2 (drawn soaked, whatever the weather), FFXI_WEATHER_PARTICLES=1|2 (with FFXI_WEATHER, the
-    /// weather's number or tag, whatever the zone's).
+    /// weather's number or tag, whatever the zone's), FFXI_VOLUMETRIC_FOG=1|2.
     pub fn from_env() -> Self {
         let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         Self {
@@ -107,12 +111,19 @@ impl Want {
             dof: n("FFXI_DOF"),
             wet: n("FFXI_WET_GROUND"),
             air: super::weatherfx::Want { strength: n("FFXI_WEATHER_PARTICLES"), kinds: super::weatherfx::ALL },
+            vol: n("FFXI_VOLUMETRIC_FOG"),
         }
     }
 
     /// Whether any effect is on (the stage is made only then).
     pub fn any(&self) -> bool {
-        self.bloom != 0 || self.fog != 0 || self.rays != 0 || self.dof != 0 || self.wet != 0 || self.air.any()
+        self.bloom != 0
+            || self.fog != 0
+            || self.rays != 0
+            || self.dof != 0
+            || self.wet != 0
+            || self.air.any()
+            || self.vol != 0
     }
 }
 
@@ -125,6 +136,9 @@ pub struct SceneFx {
     dof: Option<Dof>,
     rain: Option<Rain>,
     air: Option<WeatherFx>,
+    vol: Option<VolFog>,
+    /// The volumetric fog's state this frame (render/volfog.rs).
+    vol_state: super::volfog::Volume,
     /// The ground's wetness this frame (render/rain.rs).
     wetness: super::rain::Wetness,
     /// The weather particles' state this frame (render/weatherfx.rs).
@@ -143,6 +157,8 @@ impl SceneFx {
             dof: None,
             rain: None,
             air: None,
+            vol: None,
+            vol_state: Default::default(),
             wetness: Default::default(),
             air_state: Default::default(),
             size: [1, 1],
@@ -191,6 +207,18 @@ impl SceneFx {
         } else {
             self.air = None;
         }
+        // Kept while it fades out after the setting goes off (Volume::shows).
+        if want.vol != 0 || self.vol_state.shows() {
+            self.vol.get_or_insert_with(|| VolFog::new(gpu, self.format)).resize(gpu, size);
+        } else {
+            self.vol = None;
+        }
+    }
+
+    /// The volumetric fog's state for the frames drawn next (set before `prepare`, which keeps the pass while it
+    /// fades out).
+    pub fn set_volume(&mut self, vol: &super::volfog::Volume) {
+        self.vol_state.clone_from(vol);
     }
 
     /// The weather particles' state for the frames drawn next (set before `prepare`, which keeps the pass while any
@@ -205,7 +233,8 @@ impl SceneFx {
     }
 
     /// The effects turned on, over `scene` (the plain, not sRGB, view of the scene target, the size `prepare` was
-    /// given) with its `depth`, in the order light travels: the wet ground's surface, the fog in the air, the shafts
+    /// given) with its `depth`, in the order light travels: the wet ground's surface, the fog in the air (the height
+    /// fog, then the volume's mist and lamp halos), the shafts
     /// through it, what the weather carries close by (it fades in retail's fog itself), the glow of what is bright,
     /// then the lens's focus over all of it.
     pub fn draw(
@@ -221,6 +250,9 @@ impl SceneFx {
         }
         if let Some(f) = &self.fog {
             f.draw(gpu, encoder, scene, depth, frame);
+        }
+        if let Some(v) = &self.vol {
+            v.draw(gpu, encoder, scene, depth, frame, &self.vol_state);
         }
         if let Some(r) = &self.rays {
             r.draw(gpu, encoder, scene, depth, frame);
@@ -414,5 +446,33 @@ pub(super) mod test_util {
         gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
         let d = buf.slice(..).get_mapped_range().unwrap();
         (0..h).flat_map(|y| d[(y * row) as usize..(y * row + w * 4) as usize].as_chunks::<4>().0.to_vec()).collect()
+    }
+
+    /// WCAG 2.3.1's general flash counted on one pixel's light over time (relative luminance, linear): a change
+    /// counts once the light has moved 0.1 from its last extreme the other way while the darker is under 0.8 (as
+    /// render/reflect.rs counts the water's). Returns the changes.
+    pub fn changes(light: &[f32]) -> u32 {
+        let (mut lo, mut hi, mut dir, mut n) = (light[0], light[0], 0i32, 0u32);
+        for &l in &light[1..] {
+            lo = lo.min(l);
+            hi = hi.max(l);
+            if dir >= 0 && hi - l >= 0.1 && l < 0.8 {
+                (n, dir, lo) = (n + 1, -1, l);
+            } else if dir <= 0 && l - lo >= 0.1 && lo < 0.8 {
+                (n, dir, hi) = (n + 1, 1, l);
+            }
+            if dir < 0 {
+                hi = l;
+            } else if dir > 0 {
+                lo = l;
+            }
+        }
+        n
+    }
+
+    /// Relative luminance (linear) of a gamma-space colour.
+    pub fn luminance(c: [f32; 3]) -> f32 {
+        let l = |x: f32| x.clamp(0.0, 1.0).powf(2.2);
+        0.2126 * l(c[0]) + 0.7152 * l(c[1]) + 0.0722 * l(c[2])
     }
 }

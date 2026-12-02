@@ -834,6 +834,7 @@ impl WeatherFx {
 
 #[cfg(test)]
 mod tests {
+    use super::super::scenefx::test_util::{changes, luminance};
     use super::*;
 
     #[test]
@@ -963,28 +964,6 @@ mod tests {
         assert!(u[o..o + 3].iter().all(|x| (0.0..side).contains(x)), "{:?}", &u[o..o + 3]);
     }
 
-    /// WCAG 2.3.1's general flash counted on one pixel's light over time (relative luminance, linear): a change
-    /// counts once the light has moved 0.1 from its last extreme the other way while the darker is under 0.8 (as
-    /// render/reflect.rs counts the water's). Returns the changes.
-    fn changes(light: &[f32]) -> u32 {
-        let (mut lo, mut hi, mut dir, mut n) = (light[0], light[0], 0i32, 0u32);
-        for &l in &light[1..] {
-            lo = lo.min(l);
-            hi = hi.max(l);
-            if dir >= 0 && hi - l >= 0.1 && l < 0.8 {
-                (n, dir, lo) = (n + 1, -1, l);
-            } else if dir <= 0 && l - lo >= 0.1 && lo < 0.8 {
-                (n, dir, hi) = (n + 1, 1, l);
-            }
-            if dir < 0 {
-                hi = l;
-            } else if dir > 0 {
-                lo = l;
-            }
-        }
-        n
-    }
-
     /// The count catches a strobe: 5 flashes a second of a white dot over grey, none for a slow fade.
     #[test]
     fn counts_a_strobe() {
@@ -994,11 +973,6 @@ mod tests {
         assert_eq!(changes(&strobe), 19);
         let fade: Vec<f32> = (0..fps * 2).map(|f| (f as f32 / (fps * 2) as f32).powf(2.2)).collect();
         assert_eq!(changes(&fade), 1);
-    }
-
-    fn luminance(c: [f32; 3]) -> f32 {
-        let l = |x: f32| x.clamp(0.0, 1.0).powf(2.2);
-        0.2126 * l(c[0]) + 0.7152 * l(c[1]) + 0.0722 * l(c[2])
     }
 
     /// No pixel flashes (photosensitive epilepsy): the pass's own frames on the GPU, 75 a second for 6 seconds, for

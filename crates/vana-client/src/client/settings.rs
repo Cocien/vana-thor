@@ -44,6 +44,7 @@ pub struct Settings {
     pub water: u32,
     pub bloom: u32,
     pub height_fog: u32,
+    pub volumetric_fog: u32,
     pub god_rays: u32,
     pub dof: u32,
     pub wet_ground: u32,
@@ -114,6 +115,7 @@ impl Settings {
             water: c.water,
             bloom: c.bloom,
             height_fog: c.height_fog,
+            volumetric_fog: c.volumetric_fog,
             god_rays: c.god_rays,
             dof: c.depth_of_field,
             wet_ground: c.wet_ground,
@@ -179,6 +181,7 @@ impl Settings {
         c.water = self.water;
         c.bloom = self.bloom;
         c.height_fog = self.height_fog;
+        c.volumetric_fog = self.volumetric_fog;
         c.god_rays = self.god_rays;
         c.depth_of_field = self.dof;
         c.wet_ground = self.wet_ground;
@@ -265,6 +268,8 @@ enum Val {
     Water,
     Bloom,
     HeightFog,
+    /// Enhanced Graphics' Volumetric Fog (config `volumetric_fog`).
+    VolumetricFog,
     GodRays,
     Dof,
     WetGround,
@@ -629,6 +634,11 @@ const fn weather_rows() -> [SRow; crate::render::weatherfx::KINDS] {
         k += 1;
     }
     out
+}
+
+/// The Upscaling page's rows that are Enhanced Graphics' (left out on an adapter that can't run it).
+fn enhanced_row(v: &Val) -> bool {
+    matches!(v, Val::Neural | Val::Antialias)
 }
 
 const TABS: [&str; 18] = [
@@ -1078,6 +1088,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
+            "Volumetric Fog",
+            "Light in the air: lamps glow with a soft halo, strongest at night, and a low mist drifts slowly over the ground around you, lit by the sun or moon when you look toward it. Both are thicker in fog and rain. Retail's own fog is kept (not retail).",
+            VolumetricFog,
+            &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ),
+        row(
             "Light Shafts",
             "Sunlight streams through gaps in trees and buildings when you look toward the sun. Strong also gives faint moonlight shafts. Outdoors only (not retail).",
             GodRays,
@@ -1103,13 +1120,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Gives the 3D world a colour tint. Menus and text keep their colours (not retail).",
             Grading,
             &[(0, "Off"), (1, "Vivid"), (2, "Warm"), (3, "Cool"), (4, "Film")],
-            Now,
-        ),
-        row(
-            "Anti-aliasing",
-            "Smooths jagged edges in the 3D world. Menus and text are left alone (not retail). For even smoother edges, set Background higher than the window.",
-            Antialias,
-            &[(0, "Off"), (1, "SMAA")],
             Now,
         ),
     ];
@@ -1144,6 +1154,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "How much the upscaled picture is sharpened (AMD FidelityFX RCAS). Off leaves it soft (not retail).",
             UpscaleSharpness,
             &[(0, "Off"), (25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")],
+            Now,
+        ),
+        row(
+            "Anti-aliasing",
+            "Smooths jagged edges in the 3D world. Menus and text are left alone (not retail). For even smoother edges, set Background higher than the window.",
+            Antialias,
+            &[(0, "Off"), (1, "SMAA")],
             Now,
         ),
         row(
@@ -1507,8 +1524,8 @@ impl SettingsUi {
                 out.insert(place.min(out.len()), r);
             }
         }
-        // Neural Rendering is Enhanced Graphics' too, on the Upscaling page it works with.
-        out.retain(|r| self.enhanced || !matches!(r.val, Val::Neural));
+        // Anti-aliasing and Neural Rendering are Enhanced Graphics' too, on the Upscaling page they work with.
+        out.retain(|r| self.enhanced || !enhanced_row(&r.val));
         for r in out.iter_mut().filter(|r| matches!(r.val, Val::Neural)) {
             neural_row(r, self.s.modern_ui);
         }
@@ -1608,6 +1625,7 @@ impl SettingsUi {
             Val::Water => self.s.water,
             Val::Bloom => self.s.bloom,
             Val::HeightFog => self.s.height_fog,
+            Val::VolumetricFog => self.s.volumetric_fog,
             Val::GodRays => self.s.god_rays,
             Val::Dof => self.s.dof,
             Val::WetGround => self.s.wet_ground,
@@ -1719,6 +1737,7 @@ impl SettingsUi {
             Val::Water => self.s.water = x,
             Val::Bloom => self.s.bloom = x,
             Val::HeightFog => self.s.height_fog = x,
+            Val::VolumetricFog => self.s.volumetric_fog = x,
             Val::GodRays => self.s.god_rays = x,
             Val::Dof => self.s.dof = x,
             Val::WetGround => self.s.wet_ground = x,
@@ -2413,7 +2432,7 @@ impl SettingsUi {
             .chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
         let ours = pages
             .flat_map(|(k, t)| rows(k, t, self.in_game, self.s.modern_ui).iter())
-            .find(|r| r.label == label && (self.enhanced || !matches!(r.val, Val::Neural)))
+            .find(|r| r.label == label && (self.enhanced || !enhanced_row(&r.val)))
             .map(Row::from)
             .map(|mut r| {
                 if matches!(r.val, Val::Neural) {
