@@ -97,7 +97,7 @@ impl Want {
 
     /// zone-shot's switches: FFXI_BLOOM=1|2, FFXI_HEIGHT_FOG=1|2, FFXI_GOD_RAYS=1|2, FFXI_DOF=1..100 (percent),
     /// FFXI_WET_GROUND=1|2 (drawn soaked, whatever the weather), FFXI_WEATHER_PARTICLES=1|2 (with FFXI_WEATHER, the
-    /// weather's number, whatever the zone's).
+    /// weather's number or tag, whatever the zone's).
     pub fn from_env() -> Self {
         let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         Self {

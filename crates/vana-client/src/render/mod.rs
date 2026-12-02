@@ -6765,9 +6765,11 @@ pub fn render_pngs_post(
         fx.prepare(&gpu, fx_want, [width, height]);
         // FFXI_WET_GROUND's frames are soaked, the ripples caught at a fixed moment (the same picture each run).
         fx.set_rain(rain::Wetness::soaked(1.3));
-        // FFXI_WEATHER_PARTICLES's frames show the kind FFXI_WEATHER (the weather's number) brings, in full, at a
-        // fixed moment, lit by the first frame's light.
-        let weather = std::env::var("FFXI_WEATHER").ok().and_then(|v| v.parse::<u16>().ok());
+        // FFXI_WEATHER_PARTICLES's frames show the kind FFXI_WEATHER (the weather's number or tag, as zone-shot's
+        // --weather) brings, in full, at a fixed moment, lit by the first frame's light.
+        let weather = std::env::var("FFXI_WEATHER").ok().and_then(|v| {
+            v.parse::<u16>().ok().or_else(|| crate::dat::weather::table_find(0, v.as_bytes().try_into().ok()?))
+        });
         if let Some((kind, heavy)) = weather.and_then(weatherfx::kind_of).filter(|_| fx_want.air.any()) {
             let mut air = weatherfx::Air::full(kind, heavy, 37.0);
             if let Some(l) = frames.first().and_then(|f| f.2.as_ref()) {
