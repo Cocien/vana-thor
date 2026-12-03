@@ -104,6 +104,8 @@ struct TouchEv {
     id: i32,
     x: f32,
     y: f32,
+    /// 1 finger, 2 stylus.
+    tool: u8,
 }
 
 #[cfg(target_os = "android")]
@@ -122,6 +124,9 @@ struct Pointers {
     long_armed: bool,
     /// The long press ran a command. The release is not also a tap.
     long_sent: bool,
+    tool: HashMap<i32, u8>,
+    /// Finger pointers ignored because a stylus is down. Their later moves must not become a pinch.
+    swallowed: std::collections::HashSet<i32>,
 }
 
 #[cfg(target_os = "android")]
@@ -139,6 +144,8 @@ impl Default for Pointers {
             down_at: None,
             long_armed: false,
             long_sent: false,
+            tool: HashMap::new(),
+            swallowed: std::collections::HashSet::new(),
         }
     }
 }
@@ -175,6 +182,8 @@ struct Shared {
     /// Companion zoom while the saved minimap span is outside the companion's range. Kept off `minimap_span`
     /// so a pinch does not replace a main-map zoom of 52 with 192.
     span_hold: Option<f32>,
+    /// L2 or R2 is held, so the zoom is not written until it lifts.
+    pad_zoom: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -189,6 +198,7 @@ impl Shared {
             view: None,
             model: super::thor_ui::Model::new(),
             span_hold: None,
+            pad_zoom: false,
         }
     }
 }
@@ -255,6 +265,7 @@ pub(super) fn after_frame(
     gfx: &mut Gfx,
     gu: Option<&mut super::game_ui::GameUi>,
 ) -> Option<Instant> {
+    maybe_probe_ink();
     sync_enabled(cfg.second_screen, cfg.second_screen_user);
     if !cfg.second_screen {
         push_wiki(&super::thor_ui::WikiCmd {
@@ -295,6 +306,16 @@ pub(super) fn after_frame(
         }
     }
     let now = Instant::now();
+    let (ink_state, ink_text) = take_ink();
+    if ink_state.is_some() || ink_text.is_some() {
+        if let Some(s) = ink_state {
+            g.model.note_ink(s);
+        }
+        if let Some(t) = ink_text {
+            g.model.note_ink_text(t);
+        }
+        g.hot_until = Some(now + Duration::from_millis(400));
+    }
     let pending = touch_pending();
     let hot = g.hot_until.is_some_and(|t| now < t);
     // A finger still down (held Backspace) is touched, even after the 400 ms hot window.
@@ -360,6 +381,9 @@ pub(super) fn after_frame(
             g.view.as_mut().unwrap().pointers.long_sent = true;
         }
     }
+    // Stylus ink is recognised even when the gamepad is on the game. The call only posts to the UI thread.
+    let ink = take_ink_job(&mut g.model, [width, height], layout.size);
+    send_ink(&ink, cfg.thor_ink_wifi);
     if g.model.tab != tab0 {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
@@ -378,6 +402,7 @@ pub(super) fn after_frame(
         }
     }
     let tab_now = g.model.tab;
+    let pad_zoom = g.pad_zoom;
     let wiki = g.model.take_wiki([width, height], layout.size, layout.menu);
     let region = g.view.as_ref().and_then(|v| v.map_region);
     let hashed = state_hash(phase, &g.model, span, region, screen, g.density) ^ view_key(g.view.as_ref());
@@ -391,7 +416,7 @@ pub(super) fn after_frame(
         if zoomed {
             view.span_dirty = true;
         }
-        let save_zoom = view.span_dirty && !gesturing && !view.pointers.down;
+        let save_zoom = view.span_dirty && !gesturing && !view.pointers.down && !pad_zoom;
         if save_zoom {
             view.span_dirty = false;
         }
@@ -783,6 +808,7 @@ fn paint_side(
                     Phase::World(w) => Some(w.as_ref()),
                     _ => None,
                 };
+                model.hand = super::thor_focus::focused();
                 model.draw(world, gu, layout, screen, span, map, set_name.as_deref(), external);
             },
         );
@@ -894,9 +920,38 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
     }
     for t in batch {
         let p = egui::pos2(t.x, t.y);
+        // A stylus is drawing. A finger beside it is a palm: it does not pinch, scroll, or start a tap.
+        let palm = t.tool != 2 && pointers.tool.values().any(|tool| *tool == 2);
+        if palm && matches!(t.action, 0 | 5) {
+            pointers.swallowed.insert(t.id);
+            continue;
+        }
+        if pointers.swallowed.contains(&t.id) && t.action != 3 {
+            if matches!(t.action, 1 | 6) {
+                pointers.swallowed.remove(&t.id);
+            }
+            continue;
+        }
         match t.action {
             0 | 5 => {
+                // The stylus replaces a finger that was already down, so the palm does not own the gesture.
+                if t.tool == 2 && pointers.primary.is_some_and(|id| pointers.tool.get(&id).copied() != Some(2)) {
+                    let fingers: Vec<i32> =
+                        pointers.pos.keys().copied().filter(|id| pointers.tool.get(id).copied() != Some(2)).collect();
+                    for id in fingers {
+                        pointers.swallowed.insert(id);
+                    }
+                    pointers.pos.clear();
+                    pointers.tool.retain(|_, tool| *tool == 2);
+                    pointers.primary = None;
+                    pointers.down = false;
+                    pointers.pinch = None;
+                    pointers.pinch_ids = None;
+                    pointers.moved = false;
+                    gesture.cancelled = true;
+                }
                 pointers.pos.insert(t.id, p);
+                pointers.tool.insert(t.id, t.tool);
                 if pointers.primary.is_none() {
                     pointers.primary = Some(t.id);
                     pointers.down = true;
@@ -924,6 +979,7 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
             }
             1 | 6 => {
                 pointers.pos.remove(&t.id);
+                pointers.tool.remove(&t.id);
                 if pointers.primary == Some(t.id) {
                     // A long press already did its job. Releasing it must not also tap.
                     if pointers.down && !pointers.moved && !pointers.long_sent && !gesture.cancelled {
@@ -978,6 +1034,8 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
         gesture.long = true;
     }
     gesture.moved = pointers.moved;
+    gesture.tool = pointers.primary.and_then(|id| pointers.tool.get(&id).copied()).unwrap_or(0);
+    gesture.stylus = pointers.tool.values().any(|t| *t == 2);
     if pointers.down {
         gesture.held_ms = pointers.down_at.map(|t| t.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
     }
@@ -1308,8 +1366,162 @@ fn on_destroyed() {
 }
 
 #[cfg(target_os = "android")]
-fn on_touch(action: i32, id: i32, x: f32, y: f32) {
-    push_touch(TouchEv { action, id, x, y });
+fn on_touch(action: i32, id: i32, x: f32, y: f32, tool: u8) {
+    push_touch(TouchEv { action, id, x, y, tool });
+}
+
+#[cfg(target_os = "android")]
+/// One pad frame for the companion. True when B at the top level hands focus back to the game.
+#[cfg(target_os = "android")]
+pub(super) fn on_pad(
+    phase: &mut Phase,
+    cfg: &mut crate::config::Config,
+    buttons: &[u8],
+    axes: [f32; 6],
+    entered: bool,
+    dt: f32,
+) -> bool {
+    let mut g = shared();
+    if g.width == 0 || g.height == 0 {
+        return false;
+    }
+    let (ink_state, ink_text) = take_ink();
+    if let Some(s) = ink_state {
+        g.model.note_ink(s);
+    }
+    if let Some(t) = ink_text {
+        g.model.note_ink_text(t);
+    }
+    let layout = super::thor_logic::screen_layout([g.width, g.height], g.density);
+    let stored = stored_span(phase, cfg);
+    let outside = !span_in_range(stored);
+    let mut span = if outside { g.span_hold.unwrap_or_else(|| companion_span(stored)) } else { companion_span(stored) };
+    let before = span;
+    let world = match phase {
+        Phase::World(w) => Some(w.as_mut()),
+        _ => None,
+    };
+    let release = g.model.apply_pad(buttons, axes, entered, dt, world, &layout, &mut span);
+    g.pad_zoom = g.model.tab == 0 && (buttons.contains(&9u8) || buttons.contains(&12u8));
+    if (span - before).abs() > 0.01 {
+        if outside {
+            g.span_hold = Some(span.clamp(MAP_SPAN.0, MAP_SPAN.1));
+        } else {
+            apply_span(phase, cfg, span, false);
+            if let Some(view) = g.view.as_mut() {
+                view.span_dirty = true;
+            }
+        }
+    }
+    let busy = entered
+        || !buttons.is_empty()
+        || axes.iter().any(|a| a.abs() > 0.2)
+        || g.model.wiki_key.is_some()
+        || g.model.wiki_scroll != [0, 0];
+    if busy {
+        g.hot_until = Some(Instant::now() + Duration::from_millis(400));
+    }
+    let key = g.model.wiki_key.take();
+    let scroll = std::mem::take(&mut g.model.wiki_scroll);
+    let screen = [g.width, g.height];
+    let ink = take_ink_job(&mut g.model, screen, layout.size);
+    let wifi = cfg.thor_ink_wifi;
+    drop(g);
+    if let Some(k) = key {
+        let _ = call_activity("wikiKey", "(I)V", &[jni::objects::JValue::from(k)]);
+    }
+    if scroll != [0, 0] {
+        let _ = call_activity(
+            "wikiScroll",
+            "(II)V",
+            &[jni::objects::JValue::from(scroll[0]), jni::objects::JValue::from(scroll[1])],
+        );
+    }
+    send_ink(&ink, wifi);
+    release
+}
+
+#[cfg(target_os = "android")]
+struct InkJob {
+    want: bool,
+    drop: bool,
+    xy: Vec<f32>,
+}
+
+/// Layout points become device pixels with the same ratio `to_layout` used on the way in.
+#[cfg(target_os = "android")]
+fn take_ink_job(model: &mut super::thor_ui::Model, screen: [u32; 2], layout: [u32; 2]) -> InkJob {
+    let want = std::mem::take(&mut model.ink_want);
+    let drop = std::mem::take(&mut model.ink_drop);
+    let recognize = std::mem::take(&mut model.recognize);
+    let mut xy = if recognize { model.ink_xy() } else { Vec::new() };
+    if recognize {
+        let sx = screen[0] as f32 / layout[0].max(1) as f32;
+        let sy = screen[1] as f32 / layout[1].max(1) as f32;
+        let mut i = 0;
+        while i + 1 < xy.len() {
+            if xy[i].is_finite() && xy[i + 1].is_finite() {
+                xy[i] *= sx;
+                xy[i + 1] *= sy;
+            }
+            i += 2;
+        }
+    }
+    InkJob { want, drop, xy }
+}
+
+#[cfg(target_os = "android")]
+fn send_ink(job: &InkJob, wifi: bool) {
+    if job.drop {
+        let _ = call_activity("inkCancel", "()V", &[]);
+    }
+    if job.want {
+        let _ = call_activity("inkDownload", "(Z)V", &[jni::objects::JValue::from(wifi)]);
+    }
+    if !job.xy.is_empty() {
+        let _ = ink_recognize(&job.xy);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn maybe_probe_ink() {
+    static ONCE: AtomicBool = AtomicBool::new(false);
+    if ONCE.load(Ordering::Relaxed) {
+        return;
+    }
+    if call_activity("inkProbe", "()V", &[]).is_ok() {
+        ONCE.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn call_activity(name: &str, sig: &str, args: &[jni::objects::JValue<'_, '_>]) -> anyhow::Result<()> {
+    crate::android_fs::with_activity(|env, activity| {
+        env.call_method(activity, name, sig, args)?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "android")]
+fn ink_recognize(xy: &[f32]) -> anyhow::Result<()> {
+    crate::android_fs::with_activity(|env, activity| {
+        let arr = env.new_float_array(xy.len() as i32)?;
+        env.set_float_array_region(&arr, 0, xy)?;
+        env.call_method(activity, "inkRecognize", "([F)V", &[jni::objects::JValue::from(&arr)])?;
+        Ok(())
+    })
+}
+
+#[cfg(target_os = "android")]
+static INK_STATE: Mutex<Option<u8>> = Mutex::new(None);
+#[cfg(target_os = "android")]
+static INK_TEXT: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+fn take_ink() -> (Option<u8>, Option<Vec<String>>) {
+    let state = INK_STATE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let text = INK_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    (state, text)
 }
 
 #[cfg(target_os = "android")]
@@ -1374,8 +1586,9 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeTouch(
     pointer_id: i32,
     x: f32,
     y: f32,
+    tool: i32,
 ) {
-    jni_guard(|| on_touch(action, pointer_id, x, y));
+    jni_guard(|| on_touch(action, pointer_id, x, y, tool as u8));
     // Touch has to wake an idle companion (5 Hz) without waiting for the next game frame.
     super::android::wake_loop();
 }
@@ -1390,6 +1603,39 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeWikiExternal(
 ) {
     WIKI_EXTERNAL.store(external != 0, Ordering::Relaxed);
     super::android::wake_loop();
+}
+
+#[cfg(target_os = "android")]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeInkState(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    state: i32,
+) {
+    jni_guard(|| {
+        *INK_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clamp(0, 5) as u8);
+        super::android::wake_loop();
+    });
+}
+
+#[cfg(target_os = "android")]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeInkText(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    text: jni::objects::JString<'_>,
+) {
+    let owned = env.get_string(&text).ok().map(|raw| raw.to_string_lossy().into_owned());
+    jni_guard(|| {
+        let Some(raw) = owned else {
+            return;
+        };
+        let lines: Vec<String> = raw.lines().map(|s| s.to_string()).collect();
+        *INK_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(lines);
+        super::android::wake_loop();
+    });
 }
 
 #[cfg(test)]
@@ -1455,7 +1701,7 @@ mod tests {
     #[cfg(target_os = "android")]
     #[test]
     fn touch_queue_keeps_downs_and_ups() {
-        let move_ev = |x| TouchEv { action: 2, id: 1, x, y: 0.0 };
+        let move_ev = |x| TouchEv { action: 2, id: 1, x, y: 0.0, tool: 1 };
         let mut q = Vec::new();
         for i in 0..70 {
             note_touch(&mut q, move_ev(i as f32));
@@ -1465,20 +1711,20 @@ mod tests {
         assert_eq!(q[0].x, 69.0);
         q.clear();
         for i in 0..70 {
-            note_touch(&mut q, TouchEv { action: 2, id: i, x: 0.0, y: 0.0 });
+            note_touch(&mut q, TouchEv { action: 2, id: i, x: 0.0, y: 0.0, tool: 1 });
         }
-        note_touch(&mut q, TouchEv { action: 1, id: 3, x: 1.0, y: 1.0 });
+        note_touch(&mut q, TouchEv { action: 1, id: 3, x: 1.0, y: 1.0, tool: 1 });
         assert!(q.len() <= TOUCH_CAP);
         assert!(q.iter().any(|e| e.action == 1 && e.id == 3));
         // No MOVE left to drop. Past the cap the queue is cleared and the caller must reset pointers.
-        let mut ups: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0 }).collect();
-        let reset = note_touch(&mut ups, TouchEv { action: 0, id: 70, x: 0.0, y: 0.0 });
+        let mut ups: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1 }).collect();
+        let reset = note_touch(&mut ups, TouchEv { action: 0, id: 70, x: 0.0, y: 0.0, tool: 1 });
         assert!(reset);
         assert_eq!(ups.len(), 1);
         assert_eq!(ups[0].action, 0);
         assert_eq!(ups[0].id, 70);
-        let mut ups2: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0 }).collect();
-        assert!(note_touch(&mut ups2, TouchEv { action: 1, id: 70, x: 0.0, y: 0.0 }));
+        let mut ups2: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1 }).collect();
+        assert!(note_touch(&mut ups2, TouchEv { action: 1, id: 70, x: 0.0, y: 0.0, tool: 1 }));
         assert!(ups2.is_empty());
     }
 
@@ -1486,8 +1732,8 @@ mod tests {
     #[test]
     fn cancel_and_overflow_drop_the_press() {
         clear_touches();
-        push_touch(TouchEv { action: 0, id: 1, x: 10.0, y: 10.0 });
-        push_touch(TouchEv { action: 3, id: 1, x: 10.0, y: 10.0 });
+        push_touch(TouchEv { action: 0, id: 1, x: 10.0, y: 10.0, tool: 1 });
+        push_touch(TouchEv { action: 3, id: 1, x: 10.0, y: 10.0, tool: 1 });
         let mut pointers = Pointers::default();
         let mut span = 160.0;
         let ev = take_touches(&mut pointers, Some(&mut span));
@@ -1498,7 +1744,7 @@ mod tests {
 
         clear_touches();
         for i in 0..(TOUCH_CAP as i32 + 8) {
-            push_touch(TouchEv { action: 1, id: i, x: 0.0, y: 0.0 });
+            push_touch(TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1 });
         }
         let mut pointers = Pointers::default();
         pointers.down = true;

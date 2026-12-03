@@ -63,6 +63,10 @@ pub struct Gesture {
     pub held_ms: Option<u32>,
     /// The finger has slid. A slide is a scroll, not a key.
     pub moved: bool,
+    /// 1 finger, 2 stylus, 0 unknown.
+    pub tool: u8,
+    /// A stylus is down, so a finger on the handwriting pad is a palm.
+    pub stylus: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -95,6 +99,11 @@ enum Kind {
     Search,
     Filter(u8),
     Status,
+    Pad,
+    Mode(u8),
+    Undo,
+    Clear,
+    Cand(u8),
 }
 
 pub struct WikiCmd {
@@ -113,6 +122,8 @@ pub struct Model {
     gear: Option<u8>,
     help: Option<(u16, u8, u8, bool)>,
     help_page: usize,
+    help_rows: usize,
+    help_pages: usize,
     pub(super) bag: u8,
     sort_name: bool,
     scroll: f32,
@@ -157,6 +168,32 @@ pub struct Model {
     wiki_back: bool,
     wiki_fwd: bool,
     wiki_home: bool,
+    wiki_external: bool,
+    /// The retail hand is drawn when the pad is on this screen.
+    pub(super) hand: bool,
+    focus: Option<super::thor_focus::Wid>,
+    web_focus: bool,
+    write: bool,
+    /// 0 unknown, 1 no Play services, 2 needs the model, 3 waiting for Wi-Fi, 4 downloading, 5 ready.
+    pub(super) ink_state: u8,
+    ink_text: String,
+    cands: Vec<String>,
+    strokes: Vec<Vec<[f32; 2]>>,
+    live: Vec<[f32; 2]>,
+    inking: bool,
+    pad_rect: [f32; 4],
+    pub(super) recognize: bool,
+    pub(super) ink_want: bool,
+    /// An in-flight recognition should be ignored (clear, undo to empty, or a chosen candidate).
+    pub(super) ink_drop: bool,
+    pub(super) wiki_key: Option<i32>,
+    pub(super) wiki_scroll: [i32; 2],
+    map_pan: [f32; 2],
+    party_n: usize,
+    bag_n: usize,
+    bag_ids: Vec<u8>,
+    hold: super::thor_focus::Hold,
+    prev_pad: Vec<u8>,
     /// The map texture last given to the UI. The previous one is released when the zone changes.
     map_tex: String,
     /// Companion item icons, oldest first, capped so a long session does not keep every icon.
@@ -172,6 +209,8 @@ impl Model {
             gear: None,
             help: None,
             help_page: 0,
+            help_rows: 4,
+            help_pages: 1,
             bag: 0,
             sort_name: false,
             scroll: 0.0,
@@ -211,6 +250,30 @@ impl Model {
             wiki_back: false,
             wiki_fwd: false,
             wiki_home: false,
+            wiki_external: false,
+            hand: false,
+            focus: None,
+            web_focus: false,
+            write: false,
+            ink_state: 0,
+            ink_text: String::new(),
+            cands: Vec::new(),
+            strokes: Vec::new(),
+            live: Vec::new(),
+            inking: false,
+            pad_rect: [0.0; 4],
+            recognize: false,
+            ink_want: false,
+            /// An in-flight recognition should be ignored (clear, undo to empty, or a chosen candidate).
+            ink_drop: false,
+            wiki_key: None,
+            wiki_scroll: [0; 2],
+            map_pan: [0.0; 2],
+            party_n: 0,
+            bag_n: 1,
+            bag_ids: Vec::new(),
+            hold: super::thor_focus::Hold::fresh(),
+            prev_pad: Vec::new(),
             map_tex: String::new(),
             icons: Vec::new(),
         }
@@ -233,6 +296,22 @@ impl Model {
         h ^= (self.gear_scroll as u32) as u64 ^ ((self.bag_scroll as u32) as u64) << 8;
         h ^= (self.status_scroll as u32) as u64;
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
+        h ^= (self.write as u64) << 21 ^ (self.web_focus as u64) << 22 ^ self.ink_state as u64;
+        h ^= self.ink_text.len() as u64
+            ^ (self.cands.len() as u64) << 8
+            ^ self.strokes.len() as u64
+            ^ self.live.len() as u64;
+        if self.ink_state == 4 {
+            let phase = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() / 200)
+                .unwrap_or(0);
+            h ^= phase as u64;
+        }
+        h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
+        if let Some(id) = self.focus {
+            h ^= wid_bits(id);
+        }
         // The caret blinks on the keyboard only. The map tab stays idle while nothing else changes.
         if self.tab == 4 || self.search_on {
             let phase = std::time::SystemTime::now()
@@ -285,8 +364,51 @@ impl Model {
             self.press = None;
         }
         let at = |px: [f32; 2]| thor_logic::to_layout(px, screen, layout);
+        // A stylus landing on a finger throws that stroke away and starts its own. The finger was a palm.
+        let stylus_takes = self.inking && g.cancelled && g.tool == 2 && g.down.is_some();
+        if stylus_takes {
+            self.live.clear();
+            self.inking = false;
+            self.press = None;
+        }
+        if self.inking {
+            if let Some(delta) = g.drag {
+                let last = self.live.last().copied().unwrap_or([0.0; 2]);
+                let sx = layout[0] as f32 / screen[0].max(1) as f32;
+                let sy = layout[1] as f32 / screen[1].max(1) as f32;
+                self.live.push([last[0] + delta[0] * sx, last[1] + delta[1] * sy]);
+            }
+            let finger_up = g.held_ms.is_none() && g.down.is_none();
+            if g.cancelled || g.tap.is_some() || finger_up {
+                if self.live.len() == 1 {
+                    let p = self.live[0];
+                    self.live.push([p[0] + 0.5, p[1]]);
+                }
+                if self.live.len() >= 2 {
+                    self.strokes.push(std::mem::take(&mut self.live));
+                    self.strokes.truncate(32);
+                    self.recognize = true;
+                } else {
+                    self.live.clear();
+                }
+                self.inking = false;
+                self.press = None;
+            }
+            return false;
+        }
         if let Some(px) = g.down {
-            self.press = self.hit(at(px));
+            let p = at(px);
+            let on_pad = self.write && self.tab == 4 && in_rect(p, self.pad_rect);
+            let palm = on_pad && g.stylus && g.tool != 2;
+            if on_pad && !palm {
+                self.press = Some(Kind::Pad);
+                self.inking = true;
+                self.live = vec![p];
+            } else if palm {
+                self.press = Some(Kind::Pad);
+            } else {
+                self.press = self.hit(p);
+            }
         }
         if let Some(delta) = g.drag
             && self.help.is_none()
@@ -378,6 +500,203 @@ impl Model {
         took_long
     }
 
+    /// Pad edges, through the same actions a tap uses. True when B leaves the companion.
+    pub fn apply_pad(
+        &mut self,
+        buttons: &[u8],
+        axes: [f32; 6],
+        entered: bool,
+        dt: f32,
+        mut w: Option<&mut super::World>,
+        layout: &thor_logic::ScreenLayout,
+        span: &mut f32,
+    ) -> bool {
+        self.hand = true;
+        self.wiki_key = None;
+        self.wiki_scroll = [0; 2];
+        if entered {
+            self.prev_pad = buttons.to_vec();
+            self.hold = super::thor_focus::Hold::default();
+            self.web_focus = false;
+            self.focus = None;
+            return false;
+        }
+        let dt_ms = (dt.max(0.0) * 1000.0).min(250.0) as u32;
+        let cmds = super::thor_focus::commands(
+            buttons,
+            &self.prev_pad,
+            axes,
+            &mut self.hold,
+            self.tab,
+            self.write,
+            self.web_focus,
+            dt_ms,
+        );
+        self.prev_pad = buttons.to_vec();
+        let ws = super::thor_focus::widgets(layout, &self.focus_in());
+        let mut release = false;
+        for c in cmds {
+            match c {
+                super::thor_focus::Cmd::Move(d) => {
+                    let i = self.focus.and_then(|id| ws.iter().position(|w| w.id == id)).unwrap_or(0);
+                    if let Some(n) = super::thor_focus::step(&ws, i, d) {
+                        self.focus = Some(ws[n].id);
+                    }
+                }
+                super::thor_focus::Cmd::Activate => self.activate(w.as_deref_mut(), span, layout, &ws),
+                super::thor_focus::Cmd::Back => release = self.pad_back(),
+                super::thor_focus::Cmd::Tab(d) => {
+                    let n = self.tab as i16 + d as i16;
+                    let n = if n < 0 {
+                        6
+                    } else if n > 6 {
+                        0
+                    } else {
+                        n as u8
+                    };
+                    self.act(Kind::Tab(n), w.as_deref_mut(), span);
+                }
+                super::thor_focus::Cmd::Zoom(n) if self.tab == 0 => {
+                    *span = super::thor::zoom_span(*span, n as f32);
+                }
+                super::thor_focus::Cmd::Zoom(_) => {}
+                super::thor_focus::Cmd::Backspace => self.backspace(w.as_deref_mut()),
+                super::thor_focus::Cmd::Space => self.type_char(w.as_deref_mut(), ' '),
+                super::thor_focus::Cmd::Send => self.enter(w.as_deref_mut()),
+                super::thor_focus::Cmd::Web(d) => {
+                    self.wiki_key = Some(match d {
+                        super::thor_focus::Dir::Up => 19,
+                        super::thor_focus::Dir::Down => 20,
+                        super::thor_focus::Dir::Left => 21,
+                        super::thor_focus::Dir::Right => 22,
+                    });
+                }
+                super::thor_focus::Cmd::WebOpen => self.wiki_key = Some(66),
+                super::thor_focus::Cmd::Scroll(rx, ry) => self.pad_scroll(rx, ry, dt),
+            }
+        }
+        release
+    }
+
+    fn pad_back(&mut self) -> bool {
+        if self.web_focus {
+            self.web_focus = false;
+            return false;
+        }
+        if self.help.is_some() || self.gear.is_some() {
+            self.help = None;
+            self.gear = None;
+            return false;
+        }
+        if self.search_on {
+            self.search_on = false;
+            return false;
+        }
+        if self.write {
+            self.write = false;
+            return false;
+        }
+        if self.menu_open {
+            self.menu_open = false;
+            return false;
+        }
+        true
+    }
+
+    fn activate(
+        &mut self,
+        w: Option<&mut super::World>,
+        span: &mut f32,
+        layout: &thor_logic::ScreenLayout,
+        ws: &[super::thor_focus::Widget],
+    ) {
+        let Some(id) = self.focus.or_else(|| ws.first().map(|w| w.id)) else { return };
+        self.focus = Some(id);
+        use super::thor_focus::Wid;
+        match id {
+            Wid::Web => self.web_focus = true,
+            Wid::Item(row) => {
+                let Some(world) = w else { return };
+                let mut rows = world.inv.viewed(self.bag);
+                if self.bag == 0 {
+                    rows.retain(|s| s.index != 0);
+                }
+                if self.sort_name {
+                    rows.sort_by(|a, b| item_name(world, a.id).cmp(&item_name(world, b.id)));
+                }
+                if let Some(slot) = rows.get(row as usize) {
+                    self.act(Kind::Item(self.bag, slot.index), Some(world), span);
+                }
+            }
+            Wid::Bag(i) => {
+                if let Some(c) = self.bag_ids.get(i as usize).copied() {
+                    self.act(Kind::Bag(c), w, span);
+                }
+            }
+            Wid::Key(i) => {
+                if let Some(k) = self.key_kind_at(layout, i) {
+                    self.act(k, w, span);
+                }
+            }
+            other => {
+                if let Some(k) = kind_of(other, self.pins.len()) {
+                    self.act(k, w, span);
+                }
+            }
+        }
+    }
+
+    fn key_kind_at(&self, layout: &thor_logic::ScreenLayout, index: u16) -> Option<Kind> {
+        let (area, search) = if self.tab == 5 && self.search_on {
+            let wiki = thor_logic::wiki_layout(layout, self.links.len(), true, false);
+            (wiki.keys.unwrap_or(layout.body), true)
+        } else if self.ink_on() {
+            (thor_logic::key_mode_row(layout).2, false)
+        } else {
+            (layout.body, false)
+        };
+        let chips = if search { 0 } else { self.pins.len() + self.recent.len() };
+        let placed = thor_logic::keys_layout(layout, area, search, self.sym, chips);
+        let (id, _) = placed.keys.get(index as usize)?;
+        Some(key_kind(*id, self.shift || self.caps))
+    }
+
+    fn pad_scroll(&mut self, rx: f32, ry: f32, dt: f32) {
+        let dy = -ry * 180.0 * dt;
+        let dx = rx * 180.0 * dt;
+        match self.tab {
+            0 => {
+                self.map_pan[0] = (self.map_pan[0] + dx).clamp(-400.0, 400.0);
+                self.map_pan[1] = (self.map_pan[1] + dy).clamp(-400.0, 400.0);
+            }
+            1 => match self.focus {
+                Some(super::thor_focus::Wid::Status) => {
+                    self.status_scroll = (self.status_scroll + dy).clamp(0.0, self.status_max);
+                }
+                _ => self.gear_scroll = (self.gear_scroll + dy).clamp(0.0, self.gear_max),
+            },
+            2 => self.party_scroll = (self.party_scroll + dy).clamp(0.0, self.party_max),
+            3 => {
+                if matches!(self.focus, Some(super::thor_focus::Wid::Bag(_))) && self.bag_rail {
+                    self.bag_scroll = (self.bag_scroll + dy).clamp(0.0, self.bag_max);
+                } else if matches!(self.focus, Some(super::thor_focus::Wid::Bag(_))) {
+                    self.bag_scroll = (self.bag_scroll + dx).clamp(0.0, self.bag_max);
+                } else {
+                    let max = (self.list_len as f32 - self.list_rows).max(0.0);
+                    self.scroll = (self.scroll + dy / self.row_h.max(1.0)).clamp(0.0, max);
+                }
+            }
+            4 => self.key_scroll = (self.key_scroll + dy).clamp(0.0, self.key_max),
+            5 if self.search_on => self.key_scroll = (self.key_scroll + dy).clamp(0.0, self.key_max),
+            5 => {
+                let px = (rx * 360.0 * dt) as i32;
+                let py = (-ry * 360.0 * dt) as i32;
+                self.wiki_scroll = [px, py];
+            }
+            _ => {}
+        }
+    }
+
     fn hit(&self, p: [f32; 2]) -> Option<Kind> {
         self.hits
             .iter()
@@ -428,6 +747,11 @@ impl Model {
                 self.menu_scroll = 0.0;
                 self.search_on = false;
                 self.tell = None;
+                self.web_focus = false;
+                self.map_pan = [0.0; 2];
+                if t != 4 {
+                    self.write = false;
+                }
                 if t != 5 {
                     self.wiki_url = None;
                 }
@@ -528,7 +852,22 @@ impl Model {
                 self.tell = None;
             }
             Kind::Filter(i) => self.filters ^= 1 << i,
-            Kind::List | Kind::Zoom(_) | Kind::Status => {}
+            Kind::Mode(1) => {
+                self.write = self.ink_state != 1;
+                if self.write && self.ink_state != 5 {
+                    self.ink_want = true;
+                }
+            }
+            Kind::Mode(0) => self.write = false,
+            Kind::Undo => self.undo_stroke(),
+            Kind::Clear => self.clear_ink(),
+            Kind::Cand(i) => {
+                if let Some(t) = self.cands.get(i as usize) {
+                    self.ink_text = t.clone();
+                    self.ink_drop = true;
+                }
+            }
+            Kind::List | Kind::Zoom(_) | Kind::Status | Kind::Pad | Kind::Mode(_) => {}
         }
     }
 
@@ -571,7 +910,43 @@ impl Model {
         self.key(w, egui::Key::Backspace);
     }
 
-    fn enter(&mut self, w: Option<&mut super::World>) {
+    fn commit_ink(&mut self, mut w: Option<&mut super::World>) {
+        if self.ink_text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.ink_text);
+        self.strokes.clear();
+        self.live.clear();
+        self.cands.clear();
+        for ch in text.chars() {
+            self.type_char(w.as_deref_mut(), ch);
+        }
+    }
+
+    fn undo_stroke(&mut self) {
+        self.live.clear();
+        self.inking = false;
+        self.strokes.pop();
+        if self.strokes.is_empty() {
+            self.ink_text.clear();
+            self.cands.clear();
+            self.ink_drop = true;
+        } else {
+            self.recognize = true;
+        }
+    }
+
+    fn clear_ink(&mut self) {
+        self.strokes.clear();
+        self.live.clear();
+        self.inking = false;
+        self.ink_text.clear();
+        self.cands.clear();
+        self.ink_drop = true;
+    }
+
+    fn enter(&mut self, mut w: Option<&mut super::World>) {
+        self.commit_ink(w.as_deref_mut());
         if self.typing_search() {
             let q = self.search.trim().to_string();
             if !q.is_empty() {
@@ -644,6 +1019,7 @@ impl Model {
         set_name: Option<&str>,
         external: bool,
     ) {
+        self.wiki_external = external;
         self.hits.clear();
         self.keys_overflow = false;
         self.row_h = layout.target;
@@ -656,7 +1032,7 @@ impl Model {
             1 => self.gear_page(gu, w, layout, set_name),
             2 => self.party_page(gu, w, layout.body),
             3 => self.items_page(gu, w, layout),
-            4 => self.keys_page(gu, w, layout, layout.body, false),
+            4 => self.keyboard_page(gu, w, layout),
             5 => self.wiki_page(gu, w, layout, external),
             _ => {
                 let body = layout.body;
@@ -670,6 +1046,86 @@ impl Model {
             self.tab_menu(gu, &frame);
         }
         self.help_window(gu, w, layout);
+        if self.hand {
+            self.draw_hand(gu, layout);
+        }
+    }
+
+    fn focus_in(&self) -> super::thor_focus::FocusIn {
+        super::thor_focus::FocusIn {
+            tab: self.tab,
+            menu_open: self.menu_open,
+            help: self.help.is_some() || self.gear.is_some(),
+            help_rows: self.help_rows.max(1),
+            help_pages: self.help_pages,
+            search: self.search_on,
+            write: self.write,
+            ink: self.ink_on(),
+            sym: self.sym,
+            external: self.wiki_external,
+            bags: self.bag_n.max(1),
+            party: self.party_n,
+            items: self.list_len,
+            chips: self.pins.len() + self.recent.len(),
+            quests: self.links.len(),
+            cands: self.cands.len().min(4),
+            menu_scroll: self.menu_scroll,
+            gear_scroll: self.gear_scroll,
+            bag_scroll: self.bag_scroll,
+            key_scroll: self.key_scroll,
+            party_scroll: self.party_scroll,
+            list_scroll: self.scroll,
+        }
+    }
+
+    fn ink_on(&self) -> bool {
+        matches!(self.ink_state, 2 | 3 | 4 | 5)
+    }
+
+    pub(super) fn note_ink(&mut self, state: u8) {
+        let was = self.ink_state;
+        self.ink_state = state;
+        if state == 1 {
+            self.write = false;
+        }
+        // Strokes drawn while the model was still downloading are recognised once it is ready.
+        if state == 5 && was != 5 && !self.strokes.is_empty() {
+            self.recognize = true;
+        }
+    }
+
+    pub(super) fn note_ink_text(&mut self, cands: Vec<String>) {
+        self.ink_text = cands.first().cloned().unwrap_or_default();
+        self.cands = cands.into_iter().take(4).collect();
+        self.recognize = false;
+    }
+
+    /// Stroke points in layout units, strokes split by a NaN pair.
+    pub(super) fn ink_xy(&self) -> Vec<f32> {
+        let mut v = Vec::new();
+        for s in &self.strokes {
+            if !v.is_empty() {
+                v.extend([f32::NAN, f32::NAN]);
+            }
+            for p in s {
+                v.push(p[0]);
+                v.push(p[1]);
+            }
+        }
+        v
+    }
+
+    fn draw_hand(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
+        let ws = super::thor_focus::widgets(layout, &self.focus_in());
+        let known = self.focus.is_some_and(|id| ws.iter().any(|w| w.id == id));
+        if !known {
+            self.focus = ws.first().map(|w| w.id);
+        }
+        if let Some(id) = self.focus
+            && let Some(w) = ws.iter().find(|w| w.id == id)
+        {
+            gu.cursor(w.rect[0] + 2.0, w.rect[1] + w.rect[3] * 0.5);
+        }
     }
 
     fn draw_bars(&mut self, gu: &mut GameUi, frame: &thor_logic::Bars) {
@@ -728,8 +1184,8 @@ impl Model {
         let s = super::minimap::px_per_unit(&map.region);
         let (cx, cy) = (area[0] + area[2] / 2.0, area[1] + area[3] / 2.0);
         let (px, py) = (map.pos.0 * s, -map.pos.1 * s);
-        let origin_x = cx + (map.region.ox as f32 - px) * z;
-        let origin_y = cy + (map.region.oy as f32 - py) * z;
+        let origin_x = cx + (map.region.ox as f32 - px) * z - self.map_pan[0];
+        let origin_y = cy + (map.region.oy as f32 - py) * z - self.map_pan[1];
         // `modern_image` is the sharpest source the overlay has (an HD pack replaces the DAT). Nearest
         // sampling keeps a 512 map from smearing when the panel shows it larger than a texel.
         gu.image_rect_sharp(map.name, origin_x, origin_y, 512.0 * z, 512.0 * z, [1.0; 4]);
@@ -738,7 +1194,7 @@ impl Model {
             if !dot_shown(d.kind, d.nm.is_some(), self.filters) {
                 continue;
             }
-            let at = [cx + (d.x * s - px) * z, cy + (-d.z * s - py) * z];
+            let at = [cx + (d.x * s - px) * z - self.map_pan[0], cy + (-d.z * s - py) * z - self.map_pan[1]];
             if at[0] < area[0] - 8.0
                 || at[1] < area[1] - 8.0
                 || at[0] > area[0] + area[2] + 8.0
@@ -764,9 +1220,10 @@ impl Model {
         let (fx, fz) = (map.facing.cos(), -map.facing.sin());
         let dir = [fx, -fz];
         let side_v = [-dir[1], dir[0]];
-        let tip = [cx + dir[0] * 10.0, cy + dir[1] * 10.0];
-        let left = [cx - dir[0] * 5.0 + side_v[0] * 5.0, cy - dir[1] * 5.0 + side_v[1] * 5.0];
-        let right = [cx - dir[0] * 5.0 - side_v[0] * 5.0, cy - dir[1] * 5.0 - side_v[1] * 5.0];
+        let (ax, ay) = (cx - self.map_pan[0], cy - self.map_pan[1]);
+        let tip = [ax + dir[0] * 10.0, ay + dir[1] * 10.0];
+        let left = [ax - dir[0] * 5.0 + side_v[0] * 5.0, ay - dir[1] * 5.0 + side_v[1] * 5.0];
+        let right = [ax - dir[0] * 5.0 - side_v[0] * 5.0, ay - dir[1] * 5.0 - side_v[1] * 5.0];
         let orange = [0.86, 0.43, 0.16, 1.0];
         {
             let (b, _, _, _) = gu.parts();
@@ -965,6 +1422,7 @@ impl Model {
         }
         let rows = thor_logic::party_rows_clip(body);
         let members: Vec<_> = world.party.party().take(6).collect();
+        self.party_n = members.len();
         if members.is_empty() {
             gu.companion_text("No party", body[0] + 4.0, body[1] + 18.0, 0, GREY);
             gu.parts().0.set_clip(None);
@@ -1024,6 +1482,8 @@ impl Model {
             return;
         };
         let bags = thor_logic::open_bags(&world.inv.sizes, world.inv.sizes2[4] != 0, world.mh_floors);
+        self.bag_n = bags.len().max(1);
+        self.bag_ids = bags.iter().map(|b| b.container).collect();
         if !bags.iter().any(|b| b.container == self.bag) {
             self.bag = bags.first().map(|b| b.container).unwrap_or(0);
         }
@@ -1093,6 +1553,85 @@ impl Model {
         let _ = bags;
     }
 
+    fn keyboard_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let mut area = layout.body;
+        if self.ink_on() {
+            let (keys, write, rest) = thor_logic::key_mode_row(layout);
+            self.key_face(gu, keys, "Keys", Kind::Mode(0), if self.write { WHITE } else { YELLOW });
+            self.key_face(gu, write, "Write", Kind::Mode(1), if self.write { YELLOW } else { WHITE });
+            area = rest;
+        }
+        if self.write && self.ink_on() {
+            self.write_page(gu, w, layout, area);
+        } else {
+            self.keys_page(gu, w, layout, area, false);
+        }
+    }
+
+    fn write_page(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        layout: &thor_logic::ScreenLayout,
+        area: [f32; 4],
+    ) {
+        let placed = thor_logic::keys_layout(layout, area, false, false, 0);
+        let preview = self.preview_line(w, false);
+        gu.plain_frame(placed.preview[0], placed.preview[1], placed.preview[2], placed.preview[3]);
+        let shown = tail(gu, &preview, placed.preview[2] - 12.0);
+        let py = placed.preview[1] + (placed.preview[3] - 16.0) / 2.0;
+        gu.companion_text(&shown, placed.preview[0] + 4.0, py, 0, WHITE);
+        let below = [
+            area[0],
+            placed.preview[1] + placed.preview[3],
+            area[2],
+            (area[1] + area[3] - placed.preview[1] - placed.preview[3]).max(1.0),
+        ];
+        let pad = thor_logic::write_layout(below, layout.target, layout.gap, self.cands.len().min(4));
+        self.pad_rect = pad.pad;
+        gu.plain_frame(pad.pad[0], pad.pad[1], pad.pad[2], pad.pad[3]);
+        let note = match self.ink_state {
+            3 => "Waiting for Wi-Fi to download handwriting.",
+            4 => "Downloading handwriting model…",
+            2 => "Handwriting model downloads on first use.",
+            _ => "",
+        };
+        if !note.is_empty() && self.strokes.is_empty() && self.live.is_empty() {
+            gu.companion_text(note, pad.pad[0] + 6.0, pad.pad[1] + 6.0, 0, GREY);
+        }
+        if self.ink_state == 4 {
+            let phase = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| (d.as_millis() / 200) % 8)
+                .unwrap_or(0) as f32;
+            let bw = (pad.pad[2] * (phase + 1.0) / 8.0).max(4.0);
+            gu.rect(
+                pad.pad[0] + 4.0,
+                pad.pad[1] + pad.pad[3] - 8.0,
+                bw.min(pad.pad[2] - 8.0),
+                4.0,
+                [0.85, 0.7, 0.3, 1.0],
+            );
+        }
+        self.draw_ink(gu, &self.strokes);
+        let live = self.live.clone();
+        self.draw_ink(gu, &[live]);
+        self.button(gu, pad.undo, "Undo", Kind::Undo);
+        self.button(gu, pad.clear, "Clear", Kind::Clear);
+        for (i, r) in pad.cands.iter().enumerate() {
+            let label = self.cands.get(i).map(|s| fit_label(gu, s, r[2] - 6.0)).unwrap_or_default();
+            self.key_face(gu, *r, &label, Kind::Cand(i as u8), YELLOW);
+        }
+    }
+
+    fn draw_ink(&self, gu: &mut GameUi, strokes: &[Vec<[f32; 2]>]) {
+        for stroke in strokes {
+            for p in stroke {
+                gu.rect(p[0] - 1.5, p[1] - 1.5, 3.0, 3.0, [0.95, 0.9, 0.75, 1.0]);
+            }
+        }
+    }
+
     fn keys_page(
         &mut self,
         gu: &mut GameUi,
@@ -1158,7 +1697,7 @@ impl Model {
         }
         let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
         let channel = CHANNELS.get(self.channel as usize).copied().unwrap_or("Say");
-        format!("{channel}: {body}")
+        format!("{channel}: {body}{}", self.ink_text)
     }
 
     fn wiki_page(
@@ -1238,6 +1777,8 @@ impl Model {
         let pages = info.pages.len().max(1);
         self.help_page = self.help_page.min(pages - 1);
         let rows = iteminfo::rows(&info, self.help_page);
+        self.help_rows = rows.max(1);
+        self.help_pages = pages;
         let card = thor_logic::help_frame(layout.body, layout.target, rows);
         let [x, y, fw, fh] = card;
         // The card is drawn last. This hit sits under Close and the page buttons, and above the tab bar.
@@ -1404,6 +1945,82 @@ fn dot_shown(kind: Mark, nm: bool, filters: u8) -> bool {
         Mark::Mob | Mark::Ours | Mark::Other | Mark::Aggro | Mark::Dead => 4,
     };
     filters & bit != 0
+}
+
+/// Small retail frame on the game screen while the pad is on the companion.
+pub fn companion_badge(gu: &mut GameUi) {
+    let w = gu.text_width("Companion") + 16.0;
+    gu.frame(6.0, 6.0, w.max(24.0), 22.0);
+    gu.text("Companion", 14.0, 8.0, 0, WHITE);
+}
+
+fn in_rect(p: [f32; 2], r: [f32; 4]) -> bool {
+    p[0] >= r[0] && p[1] >= r[1] && p[0] < r[0] + r[2] && p[1] < r[1] + r[3]
+}
+
+fn wid_bits(id: super::thor_focus::Wid) -> u64 {
+    use super::thor_focus::Wid;
+    match id {
+        Wid::Tab(t) => t as u64,
+        Wid::Menu => 1 << 8,
+        Wid::Zoom(i) => 2 << 8 | i as u64,
+        Wid::Filter(i) => 3 << 8 | i as u64,
+        Wid::Map => 4 << 8,
+        Wid::Gear(s) => 5 << 8 | s as u64,
+        Wid::Status => 6 << 8,
+        Wid::Bag(i) => 7 << 8 | i as u64,
+        Wid::Sort => 8 << 8,
+        Wid::Item(i) => 9 << 8 | i as u64,
+        Wid::List => 10 << 8,
+        Wid::Party(i) => 11 << 8 | i as u64,
+        Wid::Channel(i) => 12 << 8 | i as u64,
+        Wid::Key(i) => 13 << 8 | i as u64,
+        Wid::Chip(i) => 14 << 8 | i as u64,
+        Wid::Search => 15 << 8,
+        Wid::Wiki(i) => 16 << 8 | i as u64,
+        Wid::Quest(i) => 17 << 8 | i as u64,
+        Wid::Web => 18 << 8,
+        Wid::Mode(i) => 19 << 8 | i as u64,
+        Wid::Pad => 20 << 8,
+        Wid::Undo => 21 << 8,
+        Wid::Clear => 22 << 8,
+        Wid::Cand(i) => 23 << 8 | i as u64,
+        Wid::Close => 24 << 8,
+        Wid::Page(i) => 25 << 8 | i as u64,
+    }
+}
+
+fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
+    use super::thor_focus::Wid;
+    Some(match id {
+        Wid::Tab(t) => Kind::Tab(t),
+        Wid::Menu => Kind::Menu,
+        Wid::Zoom(i) => Kind::Zoom(if i == 0 { -1 } else { 1 }),
+        Wid::Filter(i) => Kind::Filter(i),
+        Wid::Gear(s) => Kind::Gear(s),
+        Wid::Sort => Kind::Sort,
+        Wid::Channel(c) => Kind::Channel(c),
+        Wid::Chip(i) => {
+            if (i as usize) < pins {
+                Kind::Pin(i)
+            } else {
+                Kind::Recent(i.saturating_sub(pins as u8))
+            }
+        }
+        Wid::Search => Kind::Search,
+        Wid::Wiki(0) => Kind::WikiBack,
+        Wid::Wiki(1) => Kind::WikiFwd,
+        Wid::Wiki(2) => Kind::WikiHome,
+        Wid::Wiki(_) => Kind::WikiGo,
+        Wid::Quest(i) => Kind::Quest(i),
+        Wid::Mode(m) => Kind::Mode(m),
+        Wid::Undo => Kind::Undo,
+        Wid::Clear => Kind::Clear,
+        Wid::Cand(i) => Kind::Cand(i),
+        Wid::Close => Kind::Close,
+        Wid::Page(i) => Kind::Page(if i == 0 { -1 } else { 1 }),
+        _ => return None,
+    })
 }
 
 fn key_kind(id: thor_logic::KeyId, upper: bool) -> Kind {

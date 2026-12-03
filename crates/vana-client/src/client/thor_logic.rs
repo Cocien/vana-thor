@@ -551,6 +551,45 @@ fn external_banner(search: [f32; 4], web: &mut [f32; 4], keys: Option<[f32; 4]>)
     None
 }
 
+/// Keys / Write, above the keyboard page, and the rectangle left under them.
+pub fn key_mode_row(layout: &ScreenLayout) -> ([f32; 4], [f32; 4], [f32; 4]) {
+    let b = layout.body;
+    let h = layout.target.min(b[3]).max(1.0);
+    let keys = [b[0], b[1], b[2] * 0.5, h];
+    let write = [b[0] + b[2] * 0.5, b[1], b[2] - keys[2], h];
+    let rest = [b[0], b[1] + h, b[2], (b[3] - h).max(1.0)];
+    (keys, write, rest)
+}
+
+/// The handwriting pad and its buttons, inside the rectangle under the Keys / Write row.
+pub struct WriteLayout {
+    pub pad: [f32; 4],
+    pub undo: [f32; 4],
+    pub clear: [f32; 4],
+    pub cands: Vec<[f32; 4]>,
+}
+
+pub fn write_layout(area: [f32; 4], target: f32, gap: f32, cands: usize) -> WriteLayout {
+    let cands = cands.min(4);
+    let tools = target.min(area[3]).max(1.0);
+    let y = (area[1] + area[3] - tools).max(area[1]);
+    let pad_h = (y - area[1] - gap).max(1.0);
+    let pad = [area[0], area[1], area[2].max(1.0), pad_h.min((area[3] - tools).max(1.0))];
+    let bw = target.max(area[2] * 0.18).min(area[2] * 0.34).max(1.0);
+    let undo = [area[0], y, bw, tools];
+    let clear = [undo[0] + undo[2] + gap, y, bw, tools];
+    let mut row = Vec::new();
+    let x0 = clear[0] + clear[2] + gap;
+    let room = area[0] + area[2] - x0;
+    if cands > 0 && room > 8.0 {
+        let w = ((room - gap * (cands.saturating_sub(1) as f32)) / cands as f32).max(1.0);
+        for i in 0..cands {
+            row.push([x0 + i as f32 * (w + gap), y, w, tools]);
+        }
+    }
+    WriteLayout { pad, undo, clear, cands: row }
+}
+
 /// Preview, channel chips, keys and shortcut chips for one keyboard page.
 pub struct KeysLayout {
     pub preview: [f32; 4],

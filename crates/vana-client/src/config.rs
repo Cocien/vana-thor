@@ -532,6 +532,13 @@ pub struct Config {
     /// Companion keyboard: the last slash commands sent, newest first, at most 8.
     #[serde(default)]
     pub thor_recent: Vec<String>,
+    /// How the gamepad moves focus onto the companion. 0 is Select+R3 (Select hides windows and R3 is
+    /// first person on their own; nothing uses them together). 1 is Select held for about 600 ms.
+    #[serde(default)]
+    pub thor_focus_combo: u8,
+    /// The handwriting model downloads on Wi-Fi only. Ink is recognised on the device and is not sent anywhere.
+    #[serde(default = "default_on")]
+    pub thor_ink_wifi: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -905,6 +912,8 @@ impl Default for Config {
             thor_fps_migrated: true,
             thor_pins: Vec::new(),
             thor_recent: Vec::new(),
+            thor_focus_combo: 0,
+            thor_ink_wifi: true,
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,

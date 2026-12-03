@@ -151,6 +151,36 @@ public class VanaClientNativeActivity extends NativeActivity {
         ThorScreen.setWiki(this, show, url, back, forward, home, x, y, w, h);
     }
 
+    /** D-pad or Enter for the wiki page. Safe from the game thread. */
+    public void wikiKey(int keyCode) {
+        ThorScreen.wikiKey(this, keyCode);
+    }
+
+    /** Right-stick scroll of the wiki page. Safe from the game thread. */
+    public void wikiScroll(int dx, int dy) {
+        ThorScreen.wikiScroll(this, dx, dy);
+    }
+
+    /** Whether handwriting can run on this device. Safe from the game thread. */
+    public void inkProbe() {
+        ThorScreen.inkProbe(this);
+    }
+
+    /** Download the handwriting model. Safe from the game thread. */
+    public void inkDownload(boolean wifiOnly) {
+        ThorScreen.inkDownload(this, wifiOnly);
+    }
+
+    /** Recognise a stroke. Safe from the game thread. Ink stays on the device. */
+    public void inkRecognize(float[] xy) {
+        ThorScreen.inkRecognize(this, xy);
+    }
+
+    /** Ignore a recognition that is still running. Safe from the game thread. */
+    public void inkCancel() {
+        ThorScreen.inkCancel(this);
+    }
+
     /** Opens the system installer for an APK the client downloaded. */
     public void installApk(String path) {
         runOnUiThread(() -> {

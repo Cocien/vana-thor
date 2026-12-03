@@ -4,6 +4,9 @@ import android.app.Activity;
 import android.app.Presentation;
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -33,6 +36,18 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import com.google.android.gms.common.ConnectionResult;
+import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.mlkit.common.MlKitException;
+import com.google.mlkit.common.model.DownloadConditions;
+import com.google.mlkit.common.model.RemoteModelManager;
+import com.google.mlkit.vision.digitalink.DigitalInkRecognition;
+import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModel;
+import com.google.mlkit.vision.digitalink.DigitalInkRecognitionModelIdentifier;
+import com.google.mlkit.vision.digitalink.DigitalInkRecognizer;
+import com.google.mlkit.vision.digitalink.DigitalInkRecognizerOptions;
+import com.google.mlkit.vision.digitalink.Ink;
+import com.google.mlkit.vision.digitalink.RecognitionCandidate;
 import java.io.ByteArrayInputStream;
 import java.util.ArrayDeque;
 import java.util.HashSet;
@@ -273,6 +288,54 @@ public final class ThorScreen {
         });
     }
 
+    /** D-pad or Enter into the wiki page while that page has the hand cursor. */
+    public static void wikiKey(Activity a, int keyCode) {
+        a.runOnUiThread(() -> {
+            Screen screen = presentation;
+            if (screen != null) {
+                screen.injectKey(keyCode);
+            }
+        });
+    }
+
+    /** Right-stick scroll of the wiki page, in pixels. */
+    public static void wikiScroll(Activity a, int dx, int dy) {
+        a.runOnUiThread(() -> {
+            Screen screen = presentation;
+            if (screen != null) {
+                screen.injectScroll(dx, dy);
+            }
+        });
+    }
+
+    /** Asks once whether handwriting is available. The model is not downloaded until the player opens Write. */
+    public static void inkProbe(Activity a) {
+        a.runOnUiThread(() -> inkLook(a, false));
+    }
+
+    /** Starts the one-time on-device model download. Wi-Fi only waits instead of using mobile data. */
+    public static void inkDownload(Activity a, boolean wifiOnly) {
+        a.runOnUiThread(() -> {
+            inkWifi = wifiOnly;
+            inkWaiting = wifiOnly && !onWifi(a);
+            if (inkWaiting) {
+                nativeInkState(3);
+            }
+            // requireWifi keeps the download queued until Wi-Fi. It is not abandoned.
+            inkLook(a, true);
+        });
+    }
+
+    /** Drops a recognition that is still running, so its text cannot replace a later stroke or a chosen candidate. */
+    public static void inkCancel(Activity a) {
+        a.runOnUiThread(() -> inkGen++);
+    }
+
+    /** Recognises the pad's ink on the device. Points are device pixels; a NaN pair starts the next stroke. */
+    public static void inkRecognize(Activity a, float[] xy) {
+        a.runOnUiThread(() -> inkRead(xy));
+    }
+
     private static void listen(Activity a) {
         if (listener != null) {
             return;
@@ -464,12 +527,24 @@ public final class ThorScreen {
         int masked = e.getActionMasked();
         if (masked == MotionEvent.ACTION_MOVE) {
             for (int i = 0; i < e.getPointerCount(); i++) {
-                nativeTouch(MotionEvent.ACTION_MOVE, e.getPointerId(i), e.getX(i), e.getY(i));
+                nativeTouch(MotionEvent.ACTION_MOVE, e.getPointerId(i), e.getX(i), e.getY(i), toolOf(e, i));
             }
             return;
         }
         int index = e.getActionIndex();
-        nativeTouch(masked, e.getPointerId(index), e.getX(index), e.getY(index));
+        nativeTouch(masked, e.getPointerId(index), e.getX(index), e.getY(index), toolOf(e, index));
+    }
+
+    /** 1 finger, 2 stylus (or eraser). A stylus on the write pad makes Rust ignore a finger there. */
+    private static int toolOf(MotionEvent e, int index) {
+        int t = e.getToolType(index);
+        if (t == MotionEvent.TOOL_TYPE_STYLUS || t == MotionEvent.TOOL_TYPE_ERASER) {
+            return 2;
+        }
+        if (t == MotionEvent.TOOL_TYPE_FINGER) {
+            return 1;
+        }
+        return 0;
     }
 
     private static native void nativeSurfaceCreated(Surface surface, int width, int height, float density);
@@ -478,9 +553,150 @@ public final class ThorScreen {
 
     private static native void nativeSurfaceDestroyed();
 
-    private static native void nativeTouch(int action, int pointerId, float x, float y);
+    private static native void nativeTouch(int action, int pointerId, float x, float y, int tool);
 
     private static native void nativeWikiExternal(byte external);
+
+    private static native void nativeInkState(int state);
+
+    private static native void nativeInkText(String text);
+
+    private static DigitalInkRecognizer inkClient;
+    private static boolean inkWifi = true;
+    private static boolean inkWaiting;
+    private static boolean inkTold;
+    private static int inkGen;
+
+    private static void inkLook(Activity a, boolean download) {
+        int gps = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(a);
+        if (gps != ConnectionResult.SUCCESS) {
+            if (!inkTold) {
+                inkTold = true;
+                Toast.makeText(
+                        a,
+                        "Handwriting needs Google Play services, which this device does not have.",
+                        Toast.LENGTH_LONG)
+                        .show();
+            }
+            nativeInkState(1);
+            return;
+        }
+        DigitalInkRecognitionModelIdentifier id = inkLanguage();
+        if (id == null) {
+            nativeInkState(1);
+            return;
+        }
+        DigitalInkRecognitionModel model = DigitalInkRecognitionModel.builder(id).build();
+        RemoteModelManager.getInstance().isModelDownloaded(model).addOnSuccessListener(have -> {
+            if (Boolean.TRUE.equals(have)) {
+                inkWaiting = false;
+                inkClient = DigitalInkRecognition.getClient(DigitalInkRecognizerOptions.builder(model).build());
+                nativeInkState(5);
+            } else if (download) {
+                inkFetch(model);
+            } else {
+                nativeInkState(2);
+            }
+        }).addOnFailureListener(e -> {
+            Log.w("ThorScreen", "ink model", e);
+            nativeInkState(1);
+        });
+    }
+
+    private static void inkFetch(DigitalInkRecognitionModel model) {
+        if (!inkWaiting) {
+            nativeInkState(4);
+        }
+        DownloadConditions.Builder conditions = new DownloadConditions.Builder();
+        if (inkWifi) {
+            conditions.requireWifi();
+        }
+        RemoteModelManager.getInstance().download(model, conditions.build()).addOnSuccessListener(unused -> {
+            inkWaiting = false;
+            inkClient = DigitalInkRecognition.getClient(DigitalInkRecognizerOptions.builder(model).build());
+            nativeInkState(5);
+        }).addOnFailureListener(e -> {
+            Log.w("ThorScreen", "ink download", e);
+            nativeInkState(2);
+        });
+    }
+
+    private static void inkRead(float[] xy) {
+        DigitalInkRecognizer client = inkClient;
+        if (client == null || xy == null || xy.length < 2) {
+            return;
+        }
+        final int gen = ++inkGen;
+        Ink.Builder ink = Ink.builder();
+        Ink.Stroke.Builder stroke = null;
+        long t = android.os.SystemClock.uptimeMillis();
+        for (int i = 0; i + 1 < xy.length; i += 2) {
+            float x = xy[i];
+            float y = xy[i + 1];
+            if (Float.isNaN(x) || Float.isNaN(y)) {
+                if (stroke != null) {
+                    ink.addStroke(stroke.build());
+                    stroke = null;
+                }
+                continue;
+            }
+            if (stroke == null) {
+                stroke = Ink.Stroke.builder();
+            }
+            stroke.addPoint(Ink.Point.create(x, y, t));
+            t += 16;
+        }
+        if (stroke != null) {
+            ink.addStroke(stroke.build());
+        }
+        client.recognize(ink.build()).addOnSuccessListener(result -> {
+            if (gen != inkGen) {
+                return;
+            }
+            StringBuilder text = new StringBuilder();
+            int n = 0;
+            for (RecognitionCandidate c : result.getCandidates()) {
+                if (n > 0) {
+                    text.append('\n');
+                }
+                text.append(c.getText());
+                if (++n == 4) {
+                    break;
+                }
+            }
+            nativeInkText(text.toString());
+        }).addOnFailureListener(e -> Log.w("ThorScreen", "ink recognize", e));
+    }
+
+    private static DigitalInkRecognitionModelIdentifier inkLanguage() {
+        try {
+            DigitalInkRecognitionModelIdentifier id =
+                    DigitalInkRecognitionModelIdentifier.fromLanguageTag(Locale.getDefault().toLanguageTag());
+            if (id != null) {
+                return id;
+            }
+        } catch (MlKitException ignored) {
+        }
+        try {
+            return DigitalInkRecognitionModelIdentifier.fromLanguageTag("en-US");
+        } catch (MlKitException e) {
+            return null;
+        }
+    }
+
+    private static boolean onWifi(Activity a) {
+        Object service = a.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (!(service instanceof ConnectivityManager)) {
+            return false;
+        }
+        ConnectivityManager cm = (ConnectivityManager) service;
+        Network network = cm.getActiveNetwork();
+        if (network == null) {
+            return false;
+        }
+        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+    }
 
     private static final class Screen extends Presentation implements SurfaceHolder.Callback {
         private FrameLayout root;
@@ -642,6 +858,22 @@ public final class ThorScreen {
                 }
             }
             return super.dispatchKeyEvent(event);
+        }
+
+        void injectKey(int keyCode) {
+            if (web == null || !wikiShown) {
+                return;
+            }
+            long now = android.os.SystemClock.uptimeMillis();
+            web.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0));
+            web.dispatchKeyEvent(new KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0));
+        }
+
+        void injectScroll(int dx, int dy) {
+            if (web == null || !wikiShown) {
+                return;
+            }
+            web.scrollBy(dx, dy);
         }
 
         void applyWiki(boolean show, String url, boolean back, boolean forward, boolean home, int x, int y, int w, int h) {

@@ -1,0 +1,1029 @@
+//! Gamepad focus for the companion. Pure: layouts in, a direction out. The game's pad word is decided
+//! here too, so a test can show the game receives nothing while the companion has the pad.
+//!
+//! Select+R3 is the default chord. Retail binds those buttons on their own (Select hides windows, R3 is
+//! first person) and neither the retail map nor this client uses them together. Holding Select is the
+//! other choice (`Config::thor_focus_combo`).
+
+use super::gamepad;
+use super::thor_logic::{self, ScreenLayout};
+
+/// Select (virtual 15) and R3 (virtual 13) on an XInput, SDL or Android pad.
+pub const SELECT: u8 = 15;
+pub const R3: u8 = 13;
+/// Slots those buttons take on the default maps (R3 first person, Select hide windows).
+const SLOT_R3: u8 = 14;
+const SLOT_SELECT: u8 = 16;
+
+const REPEAT_DELAY: u32 = 280;
+const REPEAT_EVERY: u32 = 140;
+const STICK_MOVE: f32 = 0.55;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Combo {
+    /// Select held and R3 pressed.
+    SelectR3,
+    /// Select held for about 600 ms.
+    LongSelect,
+}
+
+impl Combo {
+    pub fn from_config(v: u8) -> Self {
+        if v == 1 { Self::LongSelect } else { Self::SelectR3 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Wid {
+    Tab(u8),
+    Menu,
+    Zoom(u8),
+    Filter(u8),
+    Map,
+    Gear(u8),
+    Status,
+    Bag(u8),
+    Sort,
+    Item(u16),
+    List,
+    Party(u8),
+    Channel(u8),
+    Key(u16),
+    Chip(u8),
+    Search,
+    Wiki(u8),
+    Quest(u8),
+    Web,
+    Mode(u8),
+    Pad,
+    Undo,
+    Clear,
+    Cand(u8),
+    Close,
+    Page(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Widget {
+    pub id: Wid,
+    pub rect: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// What the companion should do with one pad edge. Scrolling is the right stick, still in -1 ..= 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Cmd {
+    Move(Dir),
+    Activate,
+    Back,
+    Tab(i8),
+    Zoom(i8),
+    Backspace,
+    Space,
+    Send,
+    Web(Dir),
+    WebOpen,
+    Scroll(f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Hold {
+    dir: Option<Dir>,
+    dir_ms: u32,
+    zoom: i8,
+    zoom_ms: u32,
+}
+
+impl Hold {
+    pub const fn fresh() -> Self {
+        Self { dir: None, dir_ms: 0, zoom: 0, zoom_ms: 0 }
+    }
+}
+
+/// One companion page, as the layout functions already describe it.
+#[derive(Clone, Copy, Debug)]
+pub struct FocusIn {
+    pub tab: u8,
+    pub menu_open: bool,
+    pub help: bool,
+    pub help_rows: usize,
+    /// More than one page shows the < and > buttons. The row count only sizes the card.
+    pub help_pages: usize,
+    pub search: bool,
+    pub write: bool,
+    pub ink: bool,
+    pub sym: bool,
+    pub external: bool,
+    pub bags: usize,
+    pub party: usize,
+    pub items: usize,
+    pub chips: usize,
+    pub quests: usize,
+    pub cands: usize,
+    pub menu_scroll: f32,
+    pub gear_scroll: f32,
+    pub bag_scroll: f32,
+    pub key_scroll: f32,
+    pub party_scroll: f32,
+    pub list_scroll: f32,
+}
+
+impl Default for FocusIn {
+    fn default() -> Self {
+        Self {
+            tab: 0,
+            menu_open: false,
+            help: false,
+            help_rows: 4,
+            help_pages: 1,
+            search: false,
+            write: false,
+            ink: false,
+            sym: false,
+            external: false,
+            bags: 6,
+            party: 6,
+            items: 8,
+            chips: 4,
+            quests: 3,
+            cands: 0,
+            menu_scroll: 0.0,
+            gear_scroll: 0.0,
+            bag_scroll: 0.0,
+            key_scroll: 0.0,
+            party_scroll: 0.0,
+            list_scroll: 0.0,
+        }
+    }
+}
+
+/// The pad the game is allowed to see this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Route {
+    pub pad: u64,
+    pub stick: [f32; 4],
+    pub drop_events: bool,
+    pub focused: bool,
+    /// Focus moved to the companion on this frame. Held buttons are not presses.
+    pub entered: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Gate {
+    companion: bool,
+    select_ms: u32,
+    /// The chord is down. It toggles once per hold.
+    latched: bool,
+    /// B just left the companion. Cancel stays out of the game until B is released.
+    mute_b: bool,
+    /// Select is held. Its slot stays out of the game until the chord fires or Select is released.
+    armed: bool,
+    /// This Select hold already toggled focus, so releasing it must not also hide windows.
+    fired: bool,
+    /// One frame of Select after a hold that never became the chord.
+    replay: u64,
+}
+
+impl Gate {
+    pub const fn new() -> Self {
+        Self { companion: false, select_ms: 0, latched: false, mute_b: false, armed: false, fired: false, replay: 0 }
+    }
+
+    /// B at the top of the companion. The game does not also see that B as cancel.
+    pub fn give_back(&mut self) {
+        self.companion = false;
+        self.mute_b = true;
+    }
+
+    pub fn focused(&self) -> bool {
+        self.companion
+    }
+
+    /// `screen_up`: the companion has a window. `capture`: the Controller window is waiting for a button,
+    /// and it keeps the pad. `chord_slots`: the pad-word bits Select and R3 currently own.
+    pub fn step(
+        &mut self,
+        buttons: &[u8],
+        di: bool,
+        pad: u64,
+        stick: [f32; 4],
+        chord_slots: u64,
+        select_slots: u64,
+        combo: Combo,
+        dt_ms: u32,
+        screen_up: bool,
+        capture: bool,
+    ) -> Route {
+        if !screen_up {
+            *self = Self::new();
+            return pass(pad, stick, false);
+        }
+        if capture {
+            return pass(pad, stick, self.companion);
+        }
+        let both = chord_down(buttons, di, pad);
+        let select = select_down(buttons, di, pad);
+        let mut entered = false;
+        let mut toggled = false;
+        match combo {
+            Combo::SelectR3 => {
+                if both && !self.latched {
+                    self.companion = !self.companion;
+                    self.latched = true;
+                    entered = self.companion;
+                    toggled = true;
+                }
+                if !both {
+                    self.latched = false;
+                }
+            }
+            Combo::LongSelect => {
+                if select {
+                    self.select_ms = self.select_ms.saturating_add(dt_ms);
+                    if self.select_ms >= 600 && !self.latched {
+                        self.companion = !self.companion;
+                        self.latched = true;
+                        entered = self.companion;
+                        toggled = true;
+                    }
+                } else {
+                    self.select_ms = 0;
+                    self.latched = false;
+                }
+            }
+        }
+        if toggled {
+            self.fired = true;
+        }
+        // Select alone hides windows. Hold it back until this press is clearly not the chord.
+        if select {
+            self.armed = true;
+        } else if self.armed {
+            if !self.fired && !self.companion && select_slots != 0 {
+                self.replay = select_slots;
+            }
+            self.armed = false;
+            self.fired = false;
+        }
+        if self.companion {
+            return Route { pad: 0, stick: [0.0; 4], drop_events: true, focused: true, entered };
+        }
+        let b_held = if di { pad & gamepad::bit(gamepad::slot::CANCEL) != 0 } else { buttons.contains(&0) };
+        if self.mute_b && !b_held {
+            self.mute_b = false;
+        }
+        // The chord, and Select while it might still become the chord, must not hide windows or enter first person.
+        let mut strip = if self.latched || self.armed {
+            chord_slots | gamepad::bit(SLOT_R3) | gamepad::bit(SLOT_SELECT)
+        } else {
+            0
+        };
+        if self.mute_b {
+            strip |= gamepad::bit(gamepad::slot::CANCEL);
+        }
+        let mut pad = pad & !strip;
+        if self.replay != 0 {
+            pad |= self.replay;
+            self.replay = 0;
+        }
+        Route { pad, stick, drop_events: self.mute_b, focused: false, entered: false }
+    }
+}
+
+fn pass(pad: u64, stick: [f32; 4], focused: bool) -> Route {
+    Route { pad, stick, drop_events: focused, focused, entered: false }
+}
+
+fn chord_down(buttons: &[u8], di: bool, pad: u64) -> bool {
+    if di {
+        pad & gamepad::bit(SLOT_R3) != 0 && pad & gamepad::bit(SLOT_SELECT) != 0
+    } else {
+        buttons.contains(&R3) && buttons.contains(&SELECT)
+    }
+}
+
+fn select_down(buttons: &[u8], di: bool, pad: u64) -> bool {
+    if di { pad & gamepad::bit(SLOT_SELECT) != 0 } else { buttons.contains(&SELECT) }
+}
+
+/// The process-wide gate. The game thread is the only caller.
+fn gate() -> std::sync::MutexGuard<'static, Gate> {
+    static GATE: std::sync::Mutex<Gate> = std::sync::Mutex::new(Gate::new());
+    GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn focused() -> bool {
+    gate().focused()
+}
+
+pub fn give_back() {
+    gate().give_back();
+}
+
+pub fn route(
+    buttons: &[u8],
+    di: bool,
+    pad: u64,
+    stick: [f32; 4],
+    chord_slots: u64,
+    select_slots: u64,
+    combo: u8,
+    dt: f32,
+    screen_up: bool,
+    capture: bool,
+) -> Route {
+    let dt_ms = (dt * 1000.0).clamp(0.0, 500.0) as u32;
+    gate().step(
+        buttons,
+        di,
+        pad,
+        stick,
+        chord_slots,
+        select_slots,
+        Combo::from_config(combo),
+        dt_ms,
+        screen_up,
+        capture,
+    )
+}
+
+/// Buttons and sticks into companion commands. `prev` is last frame's buttons. `web` is page focus.
+pub fn commands(
+    buttons: &[u8],
+    prev: &[u8],
+    axes: [f32; 6],
+    hold: &mut Hold,
+    tab: u8,
+    write: bool,
+    web: bool,
+    dt_ms: u32,
+) -> Vec<Cmd> {
+    let down = |b: u8| buttons.contains(&b);
+    let was = |b: u8| prev.contains(&b);
+    let edge = |b: u8| down(b) && !was(b);
+    let mut out = Vec::new();
+    if web {
+        if edge(3) {
+            out.push(Cmd::WebOpen);
+        }
+        if edge(0) {
+            out.push(Cmd::Back);
+        }
+        let dir = if down(6) {
+            Some(Dir::Up)
+        } else if down(7) {
+            Some(Dir::Down)
+        } else if down(5) {
+            Some(Dir::Left)
+        } else if down(4) {
+            Some(Dir::Right)
+        } else {
+            None
+        };
+        match dir {
+            Some(d) if hold.dir == Some(d) => {
+                hold.dir_ms = hold.dir_ms.saturating_add(dt_ms);
+                if hold.dir_ms >= REPEAT_DELAY {
+                    out.push(Cmd::Web(d));
+                    hold.dir_ms = REPEAT_DELAY.saturating_sub(REPEAT_EVERY);
+                }
+            }
+            Some(d) => {
+                hold.dir = Some(d);
+                hold.dir_ms = 0;
+                out.push(Cmd::Web(d));
+            }
+            None => {
+                hold.dir = None;
+                hold.dir_ms = 0;
+            }
+        }
+        push_scroll(&mut out, axes);
+        return out;
+    }
+    if edge(8) {
+        out.push(Cmd::Tab(-1));
+    }
+    if edge(11) {
+        out.push(Cmd::Tab(1));
+    }
+    if edge(0) {
+        out.push(Cmd::Back);
+    }
+    if edge(3) {
+        out.push(Cmd::Activate);
+    }
+    if tab == 4 && !write {
+        if edge(1) {
+            out.push(Cmd::Backspace);
+        }
+        if edge(2) {
+            out.push(Cmd::Space);
+        }
+        if edge(14) {
+            out.push(Cmd::Send);
+        }
+    } else if tab == 4 && edge(14) {
+        out.push(Cmd::Send);
+    }
+    let dir = if down(6) {
+        Some(Dir::Up)
+    } else if down(7) {
+        Some(Dir::Down)
+    } else if down(5) {
+        Some(Dir::Left)
+    } else if down(4) {
+        Some(Dir::Right)
+    } else {
+        stick_dir(axes[0], axes[1])
+    };
+    match dir {
+        Some(d) if hold.dir == Some(d) => {
+            hold.dir_ms = hold.dir_ms.saturating_add(dt_ms);
+            if hold.dir_ms >= REPEAT_DELAY {
+                out.push(Cmd::Move(d));
+                hold.dir_ms = REPEAT_DELAY.saturating_sub(REPEAT_EVERY);
+            }
+        }
+        Some(d) => {
+            hold.dir = Some(d);
+            hold.dir_ms = 0;
+            out.push(Cmd::Move(d));
+        }
+        None => {
+            hold.dir = None;
+            hold.dir_ms = 0;
+        }
+    }
+    let zoom = if down(9) {
+        -1
+    } else if down(12) {
+        1
+    } else {
+        0
+    };
+    if tab == 0 {
+        match zoom {
+            z if z != 0 && hold.zoom == z => {
+                hold.zoom_ms = hold.zoom_ms.saturating_add(dt_ms);
+                if hold.zoom_ms >= REPEAT_DELAY {
+                    out.push(Cmd::Zoom(z));
+                    hold.zoom_ms = REPEAT_DELAY.saturating_sub(REPEAT_EVERY);
+                }
+            }
+            z if z != 0 => {
+                hold.zoom = z;
+                hold.zoom_ms = 0;
+                out.push(Cmd::Zoom(z));
+            }
+            _ => {
+                hold.zoom = 0;
+                hold.zoom_ms = 0;
+            }
+        }
+    }
+    push_scroll(&mut out, axes);
+    out
+}
+
+fn push_scroll(out: &mut Vec<Cmd>, axes: [f32; 6]) {
+    let (rx, ry) = (axes[2], axes[3]);
+    if rx.abs() > 0.2 || ry.abs() > 0.2 {
+        out.push(Cmd::Scroll(rx, ry));
+    }
+}
+
+fn stick_dir(x: f32, y: f32) -> Option<Dir> {
+    if x.abs().max(y.abs()) < STICK_MOVE {
+        return None;
+    }
+    if x.abs() > y.abs() {
+        Some(if x > 0.0 { Dir::Right } else { Dir::Left })
+    } else {
+        Some(if y > 0.0 { Dir::Up } else { Dir::Down })
+    }
+}
+
+/// Nearest widget in `dir`. Android's focus finder: a widget in the beam beats one outside it.
+pub fn step(widgets: &[Widget], from: usize, dir: Dir) -> Option<usize> {
+    let src = widgets.get(from)?.rect;
+    let mut best: Option<usize> = None;
+    for (i, w) in widgets.iter().enumerate() {
+        if i == from || w.rect[2] < 1.0 || w.rect[3] < 1.0 || !is_candidate(src, w.rect, dir) {
+            continue;
+        }
+        if best.is_none_or(|b| better(dir, src, w.rect, widgets[b].rect)) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+fn center(r: [f32; 4]) -> [f32; 2] {
+    [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5]
+}
+
+fn is_candidate(src: [f32; 4], dst: [f32; 4], dir: Dir) -> bool {
+    let (sl, st, sr, sb) = (src[0], src[1], src[0] + src[2], src[1] + src[3]);
+    let (dl, dt, dr, db) = (dst[0], dst[1], dst[0] + dst[2], dst[1] + dst[3]);
+    match dir {
+        Dir::Left => (sr > dr || sl >= dr) && sl > dl,
+        Dir::Right => (sl < dl || sr <= dl) && sr < dr,
+        Dir::Up => (sb > db || st >= db) && st > dt,
+        Dir::Down => (st < dt || sb <= dt) && sb < db,
+    }
+}
+
+fn beams(dir: Dir, src: [f32; 4], dst: [f32; 4]) -> bool {
+    match dir {
+        Dir::Left | Dir::Right => src[1] < dst[1] + dst[3] && dst[1] < src[1] + src[3],
+        Dir::Up | Dir::Down => src[0] < dst[0] + dst[2] && dst[0] < src[0] + src[2],
+    }
+}
+
+fn major(dir: Dir, src: [f32; 4], dst: [f32; 4]) -> f32 {
+    match dir {
+        Dir::Left => src[0] - (dst[0] + dst[2]),
+        Dir::Right => dst[0] - (src[0] + src[2]),
+        Dir::Up => src[1] - (dst[1] + dst[3]),
+        Dir::Down => dst[1] - (src[1] + src[3]),
+    }
+    .max(0.0)
+}
+
+fn minor(dir: Dir, src: [f32; 4], dst: [f32; 4]) -> f32 {
+    let (s, d) = (center(src), center(dst));
+    match dir {
+        Dir::Left | Dir::Right => (s[1] - d[1]).abs(),
+        Dir::Up | Dir::Down => (s[0] - d[0]).abs(),
+    }
+}
+
+fn weighted(dir: Dir, src: [f32; 4], dst: [f32; 4]) -> f32 {
+    let (a, b) = (major(dir, src, dst), minor(dir, src, dst));
+    13.0 * a * a + b * b
+}
+
+fn to_direction(dir: Dir, src: [f32; 4], dst: [f32; 4]) -> bool {
+    match dir {
+        Dir::Left => dst[0] + dst[2] <= src[0] + 0.5,
+        Dir::Right => dst[0] >= src[0] + src[2] - 0.5,
+        Dir::Up => dst[1] + dst[3] <= src[1] + 0.5,
+        Dir::Down => dst[1] >= src[1] + src[3] - 0.5,
+    }
+}
+
+fn far(dir: Dir, src: [f32; 4], dst: [f32; 4]) -> f32 {
+    match dir {
+        Dir::Left => src[0] - dst[0],
+        Dir::Right => (dst[0] + dst[2]) - (src[0] + src[2]),
+        Dir::Up => src[1] - dst[1],
+        Dir::Down => (dst[1] + dst[3]) - (src[1] + src[3]),
+    }
+    .max(0.0)
+}
+
+/// True when `a` is a better next focus than `b`.
+fn better(dir: Dir, src: [f32; 4], a: [f32; 4], b: [f32; 4]) -> bool {
+    if beam_beats(dir, src, a, b) {
+        return true;
+    }
+    if beam_beats(dir, src, b, a) {
+        return false;
+    }
+    weighted(dir, src, a) < weighted(dir, src, b)
+}
+
+fn beam_beats(dir: Dir, src: [f32; 4], a: [f32; 4], b: [f32; 4]) -> bool {
+    let a_beam = beams(dir, src, a);
+    let b_beam = beams(dir, src, b);
+    if b_beam || !a_beam {
+        return false;
+    }
+    if !to_direction(dir, src, b) {
+        return true;
+    }
+    if matches!(dir, Dir::Left | Dir::Right) {
+        return true;
+    }
+    major(dir, src, a) < far(dir, src, b)
+}
+
+fn inside(r: [f32; 4], clip: [f32; 4]) -> bool {
+    r[2] > 1.0
+        && r[3] > 1.0
+        && r[1] >= clip[1] - 0.4
+        && r[1] + r[3] <= clip[1] + clip[3] + 0.4
+        && r[0] >= clip[0] - 0.4
+        && r[0] + r[2] <= clip[0] + clip[2] + 0.4
+}
+
+fn overlap(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+    let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+    (x1 - x0 > 1.0 && y1 - y0 > 1.0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+fn push(out: &mut Vec<Widget>, id: Wid, rect: [f32; 4]) {
+    if rect[2] > 1.0 && rect[3] > 1.0 {
+        out.push(Widget { id, rect });
+    }
+}
+
+/// Focusable widgets for one page. Only what is on screen: a scrolled-away key is reached by the stick.
+pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
+    let mut out = Vec::new();
+    let frame = thor_logic::bars(layout);
+    if let Some(r) = frame.menu_button {
+        push(&mut out, Wid::Menu, r);
+    }
+    if page.menu_open && layout.menu {
+        for (id, r) in frame.visible_menu(page.menu_scroll) {
+            push(&mut out, Wid::Tab(id), r);
+        }
+        return out;
+    }
+    for (id, r) in &frame.tabs {
+        push(&mut out, Wid::Tab(*id), *r);
+    }
+    if page.help {
+        let card = thor_logic::help_frame(layout.body, layout.target, page.help_rows.max(1));
+        let bh = layout.target.min(card[3]).max(1.0);
+        let bw = bh.min(card[2]);
+        let close_h = (bh * 0.85).min((card[3] - 4.0).max(1.0));
+        push(&mut out, Wid::Close, [(card[0] + card[2] - bw - 2.0).max(card[0]), card[1] + 2.0, bw, close_h]);
+        if page.help_pages > 1 {
+            let by = (card[1] + card[3] - bh).max(card[1]);
+            push(&mut out, Wid::Page(0), [card[0] + 4.0, by, bw, close_h]);
+            let next_x = card[0] + bw + 8.0;
+            if next_x + bw <= card[0] + card[2] + 0.4 {
+                push(&mut out, Wid::Page(1), [next_x, by, bw, close_h]);
+            }
+        }
+        return out;
+    }
+    match page.tab {
+        0 => map_widgets(&mut out, layout),
+        1 => gear_widgets(&mut out, layout, page),
+        2 => party_widgets(&mut out, layout, page),
+        3 => item_widgets(&mut out, layout, page),
+        4 => key_widgets(&mut out, layout, page),
+        5 => wiki_widgets(&mut out, layout, page),
+        _ => {}
+    }
+    out
+}
+
+fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
+    let m = thor_logic::map_layout(layout);
+    push(out, Wid::Zoom(0), m.zoom[0]);
+    push(out, Wid::Zoom(1), m.zoom[1]);
+    for (i, r) in m.filters.iter().enumerate() {
+        push(out, Wid::Filter(i as u8), *r);
+    }
+    push(out, Wid::Map, m.map);
+}
+
+fn gear_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    let g = thor_logic::gear_layout(layout);
+    for (slot, r) in g.visible(page.gear_scroll) {
+        push(out, Wid::Gear(slot as u8), r);
+    }
+    push(out, Wid::Status, g.status);
+}
+
+fn party_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    let body = layout.body;
+    let clip = thor_logic::party_rows_clip(body);
+    let step = thor_logic::party_step(body[2]);
+    if page.party == 0 {
+        push(out, Wid::List, clip);
+        return;
+    }
+    for i in 0..page.party.min(6) {
+        let y = thor_logic::party_member_y(body, i, page.party_scroll);
+        if let Some(r) = overlap([body[0], y, body[2], step], clip) {
+            push(out, Wid::Party(i as u8), r);
+        }
+    }
+}
+
+fn item_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    let items = thor_logic::items_layout(layout, page.bags.max(1));
+    push(out, Wid::Sort, items.sort);
+    for (i, r) in items.visible_bags(page.bag_scroll) {
+        push(out, Wid::Bag(i as u8), r);
+    }
+    let row_h = layout.target;
+    if page.items == 0 || items.list[3] < row_h * 0.5 {
+        push(out, Wid::List, items.list);
+        return;
+    }
+    let mut y = items.list[1];
+    let mut n = 0.0;
+    let rows = (items.list[3] / row_h).floor().max(1.0);
+    for i in page.list_scroll.floor() as usize..page.items {
+        if y + row_h > items.list[1] + items.list[3] + 0.4 || n >= rows {
+            break;
+        }
+        push(out, Wid::Item(i as u16), [items.list[0], y, items.list[2], (row_h - 1.0).max(1.0)]);
+        y += row_h;
+        n += 1.0;
+    }
+}
+
+fn key_area(layout: &ScreenLayout, page: &FocusIn) -> [f32; 4] {
+    if !page.ink {
+        return layout.body;
+    }
+    let (_, _, rest) = thor_logic::key_mode_row(layout);
+    rest
+}
+
+fn key_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    if page.ink {
+        let (keys, write, _) = thor_logic::key_mode_row(layout);
+        push(out, Wid::Mode(0), keys);
+        push(out, Wid::Mode(1), write);
+    }
+    let area = key_area(layout, page);
+    if page.write && page.ink {
+        let preview = thor_logic::keys_layout(layout, area, false, false, 0).preview;
+        let below = [area[0], preview[1] + preview[3], area[2], (area[1] + area[3] - preview[1] - preview[3]).max(1.0)];
+        let w = thor_logic::write_layout(below, layout.target, layout.gap, page.cands);
+        push(out, Wid::Pad, w.pad);
+        push(out, Wid::Undo, w.undo);
+        push(out, Wid::Clear, w.clear);
+        for (i, r) in w.cands.iter().enumerate() {
+            push(out, Wid::Cand(i as u8), *r);
+        }
+        return;
+    }
+    let placed = thor_logic::keys_layout(layout, area, false, page.sym, page.chips);
+    let scroll = page.key_scroll;
+    for (i, r) in placed.visible_channels(scroll) {
+        push(out, Wid::Channel(i as u8), r);
+    }
+    for (i, (_, home)) in placed.keys.iter().enumerate() {
+        let rect = [home[0], home[1] - scroll, home[2], home[3]];
+        if inside(rect, placed.clip) {
+            push(out, Wid::Key(i as u16), rect);
+        }
+    }
+    for (i, r) in placed.visible_chips(scroll) {
+        push(out, Wid::Chip(i as u8), r);
+    }
+}
+
+fn wiki_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    let w = thor_logic::wiki_layout(layout, page.quests, page.search, page.external);
+    if w.search[3] >= 1.0 {
+        push(out, Wid::Search, w.search);
+    }
+    if w.back[3] >= 1.0 {
+        push(out, Wid::Wiki(0), w.back);
+        push(out, Wid::Wiki(1), w.forward);
+        push(out, Wid::Wiki(2), w.home);
+        push(out, Wid::Wiki(3), w.go);
+    }
+    for (i, r) in w.links.iter().enumerate().take(page.quests) {
+        push(out, Wid::Quest(i as u8), *r);
+    }
+    push(out, Wid::Web, w.web);
+    if let Some(band) = w.keys {
+        let placed = thor_logic::keys_layout(layout, band, true, false, 0);
+        for (i, (_, home)) in placed.keys.iter().enumerate() {
+            let rect = [home[0], home[1] - page.key_scroll, home[2], home[3]];
+            if inside(rect, placed.clip) {
+                push(out, Wid::Key(i as u16), rect);
+            }
+        }
+    }
+}
+
+/// Every widget can be reached from the first by the four directions.
+pub fn connected(widgets: &[Widget]) -> bool {
+    if widgets.is_empty() {
+        return true;
+    }
+    let mut seen = vec![false; widgets.len()];
+    let mut q = vec![0usize];
+    seen[0] = true;
+    while let Some(i) = q.pop() {
+        for d in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+            if let Some(n) = step(widgets, i, d)
+                && !seen[n]
+            {
+                seen[n] = true;
+                q.push(n);
+            }
+        }
+    }
+    seen.into_iter().all(|s| s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sizes() -> [[u32; 2]; 6] {
+        [[1240, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]]
+    }
+
+    #[test]
+    fn spatial_nav_reaches_every_control_on_each_tab() {
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in sizes() {
+                let layout = thor_logic::screen_layout(px, density);
+                for tab in 0..7 {
+                    let mut page = FocusIn { tab, ink: true, ..FocusIn::default() };
+                    if tab == 4 {
+                        page.write = false;
+                    }
+                    let ws = widgets(&layout, &page);
+                    assert!(!ws.is_empty(), "no widgets tab {tab} {px:?} d={density}");
+                    assert!(connected(&ws), "focus graph tab {tab} {px:?} d={density} n={}", ws.len());
+                    assert_moves_forward(&ws, &format!("tab {tab} {px:?} d={density}"));
+                    if tab == 4 {
+                        page.write = true;
+                        page.cands = 4;
+                        let ws = widgets(&layout, &page);
+                        assert!(connected(&ws), "write graph {px:?} d={density}");
+                        assert_moves_forward(&ws, &format!("write {px:?} d={density}"));
+                    }
+                }
+                if layout.menu {
+                    let page = FocusIn { menu_open: true, ..FocusIn::default() };
+                    let ws = widgets(&layout, &page);
+                    assert!(ws.len() > 1, "menu rows {px:?} d={density}");
+                    assert!(connected(&ws), "menu graph {px:?} d={density}");
+                }
+            }
+        }
+    }
+
+    fn assert_moves_forward(ws: &[Widget], label: &str) {
+        for i in 0..ws.len() {
+            for d in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
+                let Some(n) = step(ws, i, d) else { continue };
+                assert_ne!(n, i, "{label}");
+                let (s, t) = (center(ws[i].rect), center(ws[n].rect));
+                let ok = match d {
+                    Dir::Right => t[0] + 1.0 >= s[0],
+                    Dir::Left => t[0] <= s[0] + 1.0,
+                    Dir::Down => t[1] + 1.0 >= s[1],
+                    Dir::Up => t[1] <= s[1] + 1.0,
+                };
+                assert!(ok, "{label} {d:?} {:?} -> {:?}", ws[i].id, ws[n].id);
+            }
+        }
+    }
+
+    #[test]
+    fn tabs_move_along_the_bar() {
+        let layout = thor_logic::screen_layout([1920, 1080], 2.0);
+        assert!(!layout.menu);
+        let ws = widgets(&layout, &FocusIn::default());
+        let at = |id: Wid| ws.iter().position(|w| w.id == id).unwrap();
+        assert_eq!(ws[step(&ws, at(Wid::Tab(0)), Dir::Right).unwrap()].id, Wid::Tab(1));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(1)), Dir::Left).unwrap()].id, Wid::Tab(0));
+        assert!(step(&ws, at(Wid::Tab(3)), Dir::Right).is_none(), "the last top tab does not wrap");
+        assert_eq!(ws[step(&ws, at(Wid::Tab(4)), Dir::Right).unwrap()].id, Wid::Tab(5));
+    }
+
+    #[test]
+    fn companion_focus_gives_the_game_no_pad() {
+        let mut g = Gate::new();
+        let slots = gamepad::bit(SLOT_R3) | gamepad::bit(SLOT_SELECT);
+        let stick = [0.8, -0.4, 0.2, 0.1];
+        let pad = slots | gamepad::bit(0);
+        let chord = [SELECT, R3];
+        let on = g.step(&chord, false, pad, stick, slots, gamepad::bit(SLOT_SELECT), Combo::SelectR3, 16, true, false);
+        assert!(on.focused && on.entered && on.drop_events);
+        assert_eq!(on.pad, 0);
+        assert_eq!(on.stick, [0.0; 4]);
+        // Still held, and a face button the player presses next, still never reach the game.
+        let held =
+            g.step(&chord, false, pad, stick, slots, gamepad::bit(SLOT_SELECT), Combo::SelectR3, 16, true, false);
+        assert!(held.focused && !held.entered);
+        assert_eq!((held.pad, held.stick), (0, [0.0; 4]));
+        let press = g.step(
+            &[3, 6],
+            false,
+            gamepad::bit(0) | gamepad::bit(6),
+            [1.0, 0.2, 0.0, 0.0],
+            slots,
+            gamepad::bit(SLOT_SELECT),
+            Combo::SelectR3,
+            16,
+            true,
+            false,
+        );
+        assert!(press.focused);
+        assert_eq!(press.pad, 0);
+        assert_eq!(press.stick, [0.0; 4]);
+        assert!(press.drop_events);
+        // The chord again returns focus. Those two buttons are stripped so the game does not hide
+        // windows and enter first person on the way back. The stick is the game's again.
+        let back =
+            g.step(&chord, false, slots, stick, slots, gamepad::bit(SLOT_SELECT), Combo::SelectR3, 16, true, false);
+        assert!(!back.focused && !back.drop_events);
+        assert_eq!(back.pad & slots, 0);
+        assert_eq!(back.stick, stick);
+        // Once the chord is released, a normal press is the game's.
+        let up = g.step(&[], false, 0, [0.0; 4], slots, gamepad::bit(SLOT_SELECT), Combo::SelectR3, 16, true, false);
+        assert!(!up.focused);
+        let a = g.step(
+            &[3],
+            false,
+            gamepad::bit(0),
+            [0.3, 0.0, 0.0, 0.0],
+            slots,
+            gamepad::bit(SLOT_SELECT),
+            Combo::SelectR3,
+            16,
+            true,
+            false,
+        );
+        assert!(!a.focused && !a.drop_events);
+        assert_eq!(a.pad, gamepad::bit(0));
+        assert_eq!(a.stick[0], 0.3);
+    }
+
+    #[test]
+    fn no_companion_window_never_takes_the_pad() {
+        let mut g = Gate::new();
+        let slots = gamepad::bit(SLOT_R3) | gamepad::bit(SLOT_SELECT);
+        let r = g.step(
+            &[SELECT, R3],
+            false,
+            slots,
+            [0.5, 0.0, 0.0, 0.0],
+            slots,
+            gamepad::bit(SLOT_SELECT),
+            Combo::SelectR3,
+            16,
+            false,
+            false,
+        );
+        assert!(!r.focused && !r.drop_events);
+        assert_eq!(r.pad, slots);
+    }
+
+    #[test]
+    fn long_select_is_the_other_combo() {
+        let mut g = Gate::new();
+        let slots = gamepad::bit(SLOT_SELECT);
+        let early = g.step(
+            &[SELECT],
+            false,
+            slots,
+            [0.0; 4],
+            slots,
+            gamepad::bit(SLOT_SELECT),
+            Combo::LongSelect,
+            200,
+            true,
+            false,
+        );
+        assert!(!early.focused);
+        // Select is not hide-windows while it might still be the chord.
+        assert_eq!(early.pad, 0);
+        let on = g.step(
+            &[SELECT],
+            false,
+            slots,
+            [0.2, 0.0, 0.0, 0.0],
+            slots,
+            gamepad::bit(SLOT_SELECT),
+            Combo::LongSelect,
+            450,
+            true,
+            false,
+        );
+        assert!(on.focused);
+        assert_eq!(on.pad, 0);
+        assert_eq!(on.stick, [0.0; 4]);
+    }
+
+    #[test]
+    fn a_short_select_reaches_the_game_when_it_is_released() {
+        let mut g = Gate::new();
+        let slots = gamepad::bit(SLOT_SELECT);
+        let down = g.step(&[SELECT], false, slots, [0.0; 4], slots, slots, Combo::SelectR3, 16, true, false);
+        assert!(!down.focused);
+        assert_eq!(down.pad, 0);
+        let up = g.step(&[], false, 0, [0.0; 4], slots, slots, Combo::SelectR3, 16, true, false);
+        assert!(!up.focused);
+        assert_eq!(up.pad, slots);
+    }
+}

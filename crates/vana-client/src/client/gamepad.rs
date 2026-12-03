@@ -289,6 +289,12 @@ pub struct Frame {
     pub used: bool,
     /// While the Controller window waits for a button (`Ctx::capture`): what the pad did, and nothing else is sent.
     pub capture: Option<Capture>,
+    /// Virtual buttons held (or a DirectInput device's own numbers when `di`).
+    pub buttons: Vec<u8>,
+    /// Sticks and triggers before the field gate: lx, ly, rx, ry, lt, rt.
+    pub axes: [f32; 6],
+    /// `buttons` are a DirectInput device's own numbers.
+    pub di: bool,
 }
 
 /// The pad as the Controller window assigns from it (modern/padwin.rs).
@@ -675,6 +681,7 @@ impl Gamepad {
         buttons.retain(|b| !self.mute.contains(b));
         // Mods read XInput's button numbers (lua/input.rs pad_filter): a DirectInput device's own numbers are not
         // given to them, so its buttons all go to the game.
+        let raw_buttons = buttons.clone();
         let taken = if di.is_some() { mods(&[], [0.0; 6], false) } else { mods(&buttons, axes, true) };
         buttons.retain(|b| !taken.contains(b));
         let axis = |code: u8| match (di, code) {
@@ -703,6 +710,9 @@ impl Gamepad {
             if keyboard { (Vec::new(), held) } else { keys_of(held, menu, palette || party_cursor, tabs && menu) };
         let mut f = self.step(held, &keys, dt);
         self.prev = held;
+        f.buttons = raw_buttons;
+        f.axes = axes;
+        f.di = di.is_some();
         f.pad = pad_bits;
         f.used = held != 0 || v.iter().any(|&a| a != 0.0);
         // Outside the field the sticks do nothing (they never drive menus).
@@ -719,6 +729,12 @@ impl Gamepad {
         if let Some(level) = self.rumble.frame(if on { sum } else { 0 }, n as i32) {
             self.motors(level);
         }
+    }
+
+    /// Pad-word bits the given button numbers own in the map last parsed.
+    pub fn slots_of(&self, buttons: &[u8]) -> u64 {
+        let Some((_, _, map, _)) = &self.maps else { return 0 };
+        buttons.iter().fold(0, |bits, &b| bits | map.buttons.get(b as usize).copied().unwrap_or(0))
     }
 
     /// Both motors at `level` (XInputSetState's scale).

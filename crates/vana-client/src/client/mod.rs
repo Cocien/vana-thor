@@ -151,6 +151,7 @@ mod missions;
 mod modupdates;
 mod moogle;
 mod mousecur;
+mod nmcat;
 mod party;
 mod partymenu;
 mod partyreq;
@@ -178,8 +179,8 @@ mod shop;
 mod status;
 mod synth;
 mod textcmd;
-mod nmcat;
 mod thor;
+mod thor_focus;
 mod thor_logic;
 mod thor_ui;
 mod tilt;
@@ -9471,11 +9472,10 @@ impl App {
         let bootstrap = firstrun::before_title(&cfg.game_dir, &cfg.ffxi_dir(), cfg.installed);
         let first_run_dir = cfg.game_dir.clone();
         // Config 0022 (FUN_10010d20 state 1): the opening movie before the title; in a test drive only with FFXI_OPENING.
-        let opening = (!bootstrap
-            && cfg.tool("0022") != 0
-            && (!drive.driven() || std::env::var_os("FFXI_OPENING").is_some()))
-            .then(|| opening::Opening::open(&cfg.ffxi_dir().join("mov")))
-            .flatten();
+        let opening =
+            (!bootstrap && cfg.tool("0022") != 0 && (!drive.driven() || std::env::var_os("FFXI_OPENING").is_some()))
+                .then(|| opening::Opening::open(&cfg.ffxi_dir().join("mov")))
+                .flatten();
         let installed = crate::dat::installed(&cfg.ffxi_dir());
         let monitor = cfg.monitor.clone();
         // The executable's path while it is still the running file (a restart after an update needs it).
@@ -19152,9 +19152,15 @@ impl App {
         let capture = matches!(&self.phase, Phase::World(w) if w.padcfg.open && w.padcfg.listening.is_some());
         let ctx = gamepad::Ctx { menu, palette, tabs, field, keyboard, party_cursor, capture };
         let phase = &mut self.phase;
-        let mut to_mods = |b: &[u8], a: [f32; 6], on: bool| match phase {
-            Phase::World(w) => lua::input::pad_filter(w, b, a, on),
-            _ => Vec::new(),
+        let pad_away = thor_focus::focused();
+        let mut to_mods = |b: &[u8], a: [f32; 6], on: bool| {
+            if pad_away {
+                return Vec::new();
+            }
+            match phase {
+                Phase::World(w) => lua::input::pad_filter(w, b, a, on),
+                _ => Vec::new(),
+            }
         };
         #[cfg(windows)]
         self.gamepad.set_window(&gfx.window);
@@ -19165,18 +19171,53 @@ impl App {
         if let Phase::World(w) = &mut self.phase {
             Self::controller_window(&mut self.cfg, &mut self.gamepad, w, pad.capture.as_ref(), dt);
         }
-        self.input.set_pad(pad.pad);
-        self.input.set_stick(pad.stick);
+        #[cfg(target_os = "android")]
+        let screen_up = thor::has_window() && self.cfg.second_screen;
+        #[cfg(not(target_os = "android"))]
+        let screen_up = false;
+        let (chord_slots, select_slots) = if pad.di {
+            (gamepad::bit(14) | gamepad::bit(16), gamepad::bit(16))
+        } else {
+            let chord = self.gamepad.slots_of(&[13, 15]);
+            let select = self.gamepad.slots_of(&[15]);
+            (
+                if chord == 0 { gamepad::bit(14) | gamepad::bit(16) } else { chord },
+                if select == 0 { gamepad::bit(16) } else { select },
+            )
+        };
+        let routed = thor_focus::route(
+            &pad.buttons,
+            pad.di,
+            pad.pad,
+            pad.stick,
+            chord_slots,
+            select_slots,
+            self.cfg.thor_focus_combo,
+            dt,
+            screen_up,
+            capture,
+        );
+        #[cfg(target_os = "android")]
+        if routed.focused || routed.entered {
+            let release = thor::on_pad(&mut self.phase, &mut self.cfg, &pad.buttons, pad.axes, routed.entered, dt);
+            if release {
+                thor_focus::give_back();
+            }
+        }
+        self.input.set_pad(routed.pad);
+        self.input.set_stick(routed.stick);
         self.keep_awake.update(pad.used);
-        if pad.pressed && !self.dragging && !self.left_down {
+        if !routed.drop_events && pad.pressed && !self.dragging && !self.left_down {
             self.mouse.visible = false;
         }
         // The pad's menu slot is the numpad's minus.
-        if minus_pressed(&pad.events) {
-            self.numpad_minus = true;
+        if !routed.drop_events {
+            if minus_pressed(&pad.events) {
+                self.numpad_minus = true;
+            }
+            twin_presses(&mut self.numpad_presses, &pad.events);
+            raw.events.extend(pad.events);
         }
-        twin_presses(&mut self.numpad_presses, &pad.events);
-        raw.events.extend(pad.events);
         // What the software keyboard typed, as the keys a field reads.
         if let Phase::World(w) = &mut self.phase {
             raw.events.append(&mut w.swkbd_out);
@@ -19993,6 +20034,9 @@ impl App {
                     .map_or((x as f32 * self.ui_k.0, y as f32 * self.ui_k.1 + dy), |pw| pw.shifted(dy).drawn);
                 // Over the modern layer too: drawn after its pass.
                 lu.start_top();
+                if thor_focus::focused() {
+                    thor_ui::companion_badge(lu);
+                }
                 self.mouse.draw(lu, self.index.as_ref(), at.0, at.1, dt, s, fs);
             }
             g.counts.ui_vertices = lu.vertex_count();
@@ -22410,11 +22454,7 @@ impl ApplicationHandler for App {
             WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
                 if gfx.window.fullscreen().is_none() {
                     let lock = if self.first_run.is_some() {
-                        if cfg!(target_os = "android") {
-                            None
-                        } else {
-                            Some(firstrun::WINDOW)
-                        }
+                        if cfg!(target_os = "android") { None } else { Some(firstrun::WINDOW) }
                     } else {
                         Some(self.cfg.window_size())
                     };
