@@ -23,6 +23,14 @@
             android:windowSoftInputMode="adjustNothing"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
             <meta-data android:name="android.app.lib_name" android:value="vana_client" />
+        </activity>
+        <!-- Launcher entry: starts the game on the top display (Thor launchers start apps on the bottom one). -->
+        <activity
+            android:name="org.vanaclient.ThorLaunch"
+            android:exported="true"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.NoDisplay">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

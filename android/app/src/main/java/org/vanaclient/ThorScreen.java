@@ -213,8 +213,10 @@ public final class ThorScreen {
         if (all == null) {
             return null;
         }
+        // Never the default (top) display: a Presentation there is refused. With the game itself on the bottom
+        // display, there is no companion (ThorLaunch normally prevents that).
         for (Display d : all) {
-            if (d.getDisplayId() != mine && d.isValid()) {
+            if (d.getDisplayId() != mine && d.getDisplayId() != Display.DEFAULT_DISPLAY && d.isValid()) {
                 return d;
             }
         }
