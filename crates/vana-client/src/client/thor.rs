@@ -255,7 +255,7 @@ pub(super) fn after_frame(
     gfx: &mut Gfx,
     gu: Option<&mut super::game_ui::GameUi>,
 ) -> Option<Instant> {
-    sync_enabled(cfg.second_screen);
+    sync_enabled(cfg.second_screen, cfg.second_screen_user);
     if !cfg.second_screen {
         push_wiki(&super::thor_ui::WikiCmd {
             show: false,
@@ -297,8 +297,10 @@ pub(super) fn after_frame(
     let now = Instant::now();
     let pending = touch_pending();
     let hot = g.hot_until.is_some_and(|t| now < t);
+    // A finger still down (held Backspace) is touched, even after the 400 ms hot window.
+    let finger = g.view.as_ref().is_some_and(|v| v.pointers.down);
     // The game calls this every frame. Skip the entity walk until this companion frame is actually due.
-    if !pending && !hot {
+    if !pending && !hot && !finger {
         if let Some(view) = g.view.as_ref()
             && let Some(at) = view.presented
         {
@@ -319,8 +321,8 @@ pub(super) fn after_frame(
     let screen = [width, height];
     let region = g.view.as_ref().and_then(|v| v.map_region);
     let hash = state_hash(phase, &g.model, span_now, region, screen, g.density) ^ view_key(g.view.as_ref());
-    let dirty = pending || hot || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
-    let interval = if pending || hot {
+    let dirty = pending || hot || finger || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
+    let interval = if pending || hot || finger {
         ACTIVE
     } else if dirty {
         MOVING
@@ -384,7 +386,8 @@ pub(super) fn after_frame(
         view.hash = Some(hashed);
         view.presented = Some(Instant::now());
         let zoomed = (span - span_now).abs() > 0.01;
-        view.idle = !(dirty || tab_now != tab0 || zoomed);
+        let held = view.pointers.down;
+        view.idle = !(dirty || tab_now != tab0 || zoomed || held);
         if zoomed {
             view.span_dirty = true;
         }
@@ -401,31 +404,37 @@ pub(super) fn after_frame(
     if outside && (span - span_now).abs() > 0.01 {
         g.span_hold = Some(span.clamp(MAP_SPAN.0, MAP_SPAN.1));
     }
+    let held = g.view.as_ref().is_some_and(|v| v.pointers.down);
     drop(g);
     // JNI after the companion mutex is released. setSecondScreen and setWiki both hop to the UI thread.
     push_wiki(&wiki);
-    let next = if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 { ACTIVE } else { IDLE };
+    let next = if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 || held { ACTIVE } else { IDLE };
     Some(Instant::now() + next)
 }
 
 #[cfg(target_os = "android")]
-fn sync_enabled(on: bool) {
-    static APPLIED: Mutex<Option<bool>> = Mutex::new(None);
+fn sync_enabled(on: bool, asked: bool) {
+    static APPLIED: Mutex<Option<(bool, bool)>> = Mutex::new(None);
     {
         let applied = APPLIED.lock().unwrap_or_else(|e| e.into_inner());
-        if *applied == Some(on) {
+        if *applied == Some((on, asked)) {
             return;
         }
     }
-    if set_java(on).is_ok() {
-        *APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(on);
+    if set_java(on, asked).is_ok() {
+        *APPLIED.lock().unwrap_or_else(|e| e.into_inner()) = Some((on, asked));
     }
 }
 
 #[cfg(target_os = "android")]
-fn set_java(on: bool) -> anyhow::Result<()> {
+fn set_java(on: bool, asked: bool) -> anyhow::Result<()> {
     crate::android_fs::with_activity(|env, activity| {
-        env.call_method(activity, "setSecondScreen", "(Z)V", &[jni::objects::JValue::from(on)])?;
+        env.call_method(
+            activity,
+            "setSecondScreen",
+            "(ZZ)V",
+            &[jni::objects::JValue::from(on), jni::objects::JValue::from(asked)],
+        )?;
         Ok(())
     })
 }
@@ -802,9 +811,9 @@ fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2], density: 
     if ppu <= 0.0 {
         return None;
     }
-    let body = super::thor_logic::screen_layout(screen, density).body;
+    let map = super::thor_logic::map_layout(&super::thor_logic::screen_layout(screen, density)).map;
     let half_w = span * 0.5 / ppu + 1.0;
-    let half_h = half_w * body[3] / body[2].max(1.0);
+    let half_h = half_w * map[3] / map[2].max(1.0);
     Some((half_w, half_h))
 }
 
@@ -967,6 +976,10 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
     {
         pointers.long_armed = true;
         gesture.long = true;
+    }
+    gesture.moved = pointers.moved;
+    if pointers.down {
+        gesture.held_ms = pointers.down_at.map(|t| t.elapsed().as_millis().min(u128::from(u32::MAX)) as u32);
     }
     gesture
 }

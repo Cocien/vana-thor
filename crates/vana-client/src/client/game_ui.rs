@@ -325,6 +325,8 @@ pub struct GameUi {
     pub modern_scale: f32,
     /// The game font's text in the TrueType face in the classic UI too (client.set_option ttf_text).
     pub ttf_text: bool,
+    /// Set around a companion frame so `text` skips the atlas cell for a space (that cell is an underscore).
+    companion: bool,
     /// The lobby's help line for the modern layer's help bar (the login form sets it).
     pub modern_help: Option<(String, [u8; 4])>,
     started: Instant,
@@ -474,6 +476,7 @@ impl GameUi {
             skin_on: false,
             modern_scale: 1.0,
             ttf_text: false,
+            companion: false,
             modern_help: None,
             started: Instant::now(),
             pending: Vec::new(),
@@ -895,8 +898,52 @@ impl GameUi {
         let sjis = encode_sjis(s);
         let x = if align == 1 { x - self.data.font.text_width(&sjis) as f32 / 2.0 } else { x };
         let mut quads = Vec::new();
-        self.data.font.layout_line(&sjis, x.round() as i32, y.round() as i32, color, [1.0, 1.0], &mut quads);
+        if self.companion {
+            self.data.font.layout_line_blank_space(
+                &sjis,
+                x.round() as i32,
+                y.round() as i32,
+                color,
+                [1.0, 1.0],
+                &mut quads,
+            );
+        } else {
+            self.data.font.layout_line(&sjis, x.round() as i32, y.round() as i32, color, [1.0, 1.0], &mut quads);
+        }
         self.batch.push_text(&quads, ATLAS);
+    }
+
+    /// Companion labels. A space advances and paints nothing: the retail atlas draws byte 0x20 as the cursor bar.
+    pub fn companion_text(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4]) {
+        let was = self.companion;
+        self.companion = true;
+        self.text(s, x, y, align, color);
+        self.companion = was;
+    }
+
+    /// One equipment-window slot frame, scaled into the cell. An empty slot is that frame and nothing else.
+    pub fn equip_slot(&mut self, x: f32, y: f32, size: f32, slot: usize) {
+        let child = crate::inventory::SLOT_CHILD.get(slot).copied().unwrap_or(1) as usize;
+        let sprite = self.data.lobby.menu("menu    equip").and_then(|m| m.elements.get(child)).map(|e| {
+            let w = (e.w as f32).max(1.0);
+            let refs: Vec<_> = e.refs.iter().filter(|r| r.kind == 0).cloned().collect();
+            (w, refs)
+        });
+        let Some((ew, refs)) = sprite.filter(|(_, refs)| !refs.is_empty()) else {
+            self.plain_frame(x, y, size, size);
+            return;
+        };
+        let scale = size / ew;
+        {
+            let (b, ui, _, _) = self.parts();
+            b.set_clip(Some([x, y, size, size]));
+            for r in &refs {
+                if let Some(lib) = ui.lib(&r.lib) {
+                    b.push_sprite(ui, lib, r.index as usize, x, y, scale, scale, 0x8080_8080, 0);
+                }
+            }
+            b.set_clip(None);
+        }
     }
 
     /// A line of game text scaled about its top left (the modern skin's: its font at `scale` times the em).
@@ -2681,7 +2728,10 @@ impl GameUi {
         let saved = std::mem::take(&mut self.batch);
         self.batch.modern = None;
         self.batch.ttf = false;
+        let was_companion = self.companion;
+        self.companion = true;
         draw(self);
+        self.companion = was_companion;
         let pending = std::mem::take(&mut self.pending);
         if let Some(r) = self.renderer.as_mut() {
             for (name, w, h, rgba) in &pending {

@@ -137,8 +137,8 @@ public class VanaClientNativeActivity extends NativeActivity {
     }
 
     /** Turns the second-screen companion on or off (client/thor.rs). Safe from the game thread. */
-    public void setSecondScreen(boolean on) {
-        ThorScreen.setEnabled(this, on);
+    public void setSecondScreen(boolean on, boolean asked) {
+        ThorScreen.setEnabled(this, on, asked);
     }
 
     /** Display and input report for Config → Export diagnostics. Called on the game thread. */

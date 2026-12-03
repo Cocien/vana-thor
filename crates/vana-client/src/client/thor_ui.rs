@@ -12,11 +12,7 @@ const TABS: [&str; 7] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "G
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
-const LETTERS: &str = "1234567890qwertyuiopasdfghjklzxcvbnm";
-const SYMBOLS: &[&str] = &[
-    "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "-", "=", "[", "]", "\\", ";", "'", ",", ".", "/", "<", ">", "?",
-    "{", "}", "|", "_", "+", "~", "`",
-];
+const FILTERS: [&str; 4] = ["PC", "NPC", "Mob", "NM"];
 
 /// Who a map dot is, in retail name-colour order. Shapes differ so the colours are not the only cue.
 #[derive(Clone, Copy, PartialEq)]
@@ -63,6 +59,10 @@ pub struct Gesture {
     pub drag: Option<[f32; 2]>,
     pub long: bool,
     pub cancelled: bool,
+    /// How long the finger has been down, when it still is. Backspace repeats from this.
+    pub held_ms: Option<u32>,
+    /// The finger has slid. A slide is a scroll, not a key.
+    pub moved: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -93,6 +93,7 @@ enum Kind {
     WikiGo,
     Quest(u8),
     Search,
+    Filter(u8),
 }
 
 pub struct WikiCmd {
@@ -114,12 +115,26 @@ pub struct Model {
     pub(super) bag: u8,
     sort_name: bool,
     scroll: f32,
+    /// Party member scroll is in layout pixels. The item list uses `scroll` in rows, and a tab change clears it.
+    party_scroll: f32,
+    party_max: f32,
     /// List row height from the last layout (at least a 7 mm target). Drag uses it.
     row_h: f32,
     menu_open: bool,
     key_scroll: f32,
     key_max: f32,
     keys_overflow: bool,
+    gear_scroll: f32,
+    gear_max: f32,
+    bag_scroll: f32,
+    bag_max: f32,
+    bag_rail: bool,
+    menu_scroll: f32,
+    menu_max: f32,
+    /// Map dot filters, bits PC, NPC, Mob, NM. All on until the player turns one off.
+    filters: u8,
+    /// When the last backspace landed, so a held key can repeat.
+    back_at: Option<std::time::Instant>,
     /// Visible rows, and how many rows the list has. Drag clamps to `list_len - list_rows`.
     list_rows: f32,
     list_len: usize,
@@ -157,11 +172,22 @@ impl Model {
             bag: 0,
             sort_name: false,
             scroll: 0.0,
+            party_scroll: 0.0,
+            party_max: 0.0,
             row_h: 16.0,
             menu_open: false,
             key_scroll: 0.0,
             key_max: 0.0,
             keys_overflow: false,
+            gear_scroll: 0.0,
+            gear_max: 0.0,
+            bag_scroll: 0.0,
+            bag_max: 0.0,
+            bag_rail: false,
+            menu_scroll: 0.0,
+            menu_max: 0.0,
+            filters: 0x0f,
+            back_at: None,
             list_rows: 1.0,
             list_len: 0,
             channel: 0,
@@ -189,6 +215,7 @@ impl Model {
         let mut h = self.tab as u64;
         h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(self.bag as u64);
         h ^= (self.scroll as u32) as u64;
+        h ^= (self.party_scroll as u32) as u64;
         h ^= self.gear.unwrap_or(99) as u64;
         h ^= (self.help.map(|h| h.0).unwrap_or(0) as u64) << 16;
         h ^= self.help_page as u64;
@@ -197,6 +224,17 @@ impl Model {
         h ^= self.search.len() as u64 ^ self.tell.as_ref().map(|s| s.len() as u64).unwrap_or(0) << 8;
         h ^= self.recent.len() as u64 ^ (self.pins.len() as u64) << 4 ^ (self.search_on as u64) << 12;
         h ^= (self.menu_open as u64) << 20;
+        h ^= self.filters as u64;
+        h ^= (self.gear_scroll as u32) as u64 ^ ((self.bag_scroll as u32) as u64) << 8;
+        h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
+        // The caret blinks on the keyboard only. The map tab stays idle while nothing else changes.
+        if self.tab == 4 || self.search_on {
+            let phase = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() / 500)
+                .unwrap_or(0);
+            h ^= phase as u64;
+        }
         h
     }
 
@@ -230,7 +268,7 @@ impl Model {
 
     pub fn apply(
         &mut self,
-        w: Option<&mut super::World>,
+        mut w: Option<&mut super::World>,
         cfg: &mut crate::config::Config,
         g: &Gesture,
         layout: [u32; 2],
@@ -245,31 +283,58 @@ impl Model {
             self.press = self.hit(at(px));
         }
         if let Some(delta) = g.drag
-            && matches!(self.press, Some(Kind::List | Kind::Item(_, _)))
             && self.help.is_none()
         {
             let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
-            let max = (self.list_len as f32 - self.list_rows).max(0.0);
-            self.scroll = (self.scroll - dy / self.row_h.max(1.0)).clamp(0.0, max);
+            if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
+                self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
+            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) {
+                let max = (self.list_len as f32 - self.list_rows).max(0.0);
+                self.scroll = (self.scroll - dy / self.row_h.max(1.0)).clamp(0.0, max);
+            }
         }
-        if let Some(delta) = g.drag
-            && self.keys_overflow
-            && matches!(
-                self.press,
+        if let Some(delta) = g.drag {
+            let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
+            let dx = delta[0] * layout[0] as f32 / screen[0].max(1) as f32;
+            match self.press {
                 Some(
                     Kind::Char(_)
-                        | Kind::Shift
-                        | Kind::Caps
-                        | Kind::Sym
-                        | Kind::Space
-                        | Kind::Back
-                        | Kind::Enter
-                        | Kind::Channel(_)
-                )
-            )
+                    | Kind::Shift
+                    | Kind::Caps
+                    | Kind::Sym
+                    | Kind::Space
+                    | Kind::Back
+                    | Kind::Enter
+                    | Kind::Channel(_)
+                    | Kind::Recent(_)
+                    | Kind::Pin(_),
+                ) if self.keys_overflow => {
+                    self.key_scroll = (self.key_scroll - dy).clamp(0.0, self.key_max);
+                }
+                Some(Kind::Gear(_)) => self.gear_scroll = (self.gear_scroll - dy).clamp(0.0, self.gear_max),
+                Some(Kind::Bag(_)) if self.bag_rail => {
+                    self.bag_scroll = (self.bag_scroll - dy).clamp(0.0, self.bag_max);
+                }
+                Some(Kind::Bag(_)) => self.bag_scroll = (self.bag_scroll - dx).clamp(0.0, self.bag_max),
+                Some(Kind::Tab(_)) if self.menu_open => {
+                    self.menu_scroll = (self.menu_scroll - dy).clamp(0.0, self.menu_max);
+                }
+                _ => {}
+            }
+        }
+        // A held Backspace types on the down frame and then repeats. The release is not a second delete.
+        if !g.cancelled
+            && !g.moved
+            && matches!(self.press, Some(Kind::Back))
+            && (g.down.is_some() || g.held_ms.is_some())
         {
-            let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
-            self.key_scroll = (self.key_scroll - dy).clamp(0.0, self.key_max);
+            let repeat = g.down.is_none();
+            let waited = self.back_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(70));
+            let due = !repeat || g.held_ms.unwrap_or(0) >= 380 && waited;
+            if due {
+                self.backspace(w.as_deref_mut());
+                self.back_at = Some(std::time::Instant::now());
+            }
         }
         let mut took_long = false;
         if g.long
@@ -294,7 +359,9 @@ impl Model {
             && let Some(px) = g.tap
             && let Some(kind) = self.press.take().or_else(|| self.hit(at(px)))
         {
-            self.act(kind, w, span);
+            if !matches!(kind, Kind::Back) {
+                self.act(kind, w, span);
+            }
         }
         took_long
     }
@@ -341,7 +408,11 @@ impl Model {
                 self.help = None;
                 self.gear = None;
                 self.scroll = 0.0;
+                self.party_scroll = 0.0;
                 self.key_scroll = 0.0;
+                self.gear_scroll = 0.0;
+                self.bag_scroll = 0.0;
+                self.menu_scroll = 0.0;
                 self.search_on = false;
                 self.tell = None;
                 if t != 5 {
@@ -443,6 +514,7 @@ impl Model {
                 self.search_on = true;
                 self.tell = None;
             }
+            Kind::Filter(i) => self.filters ^= 1 << i,
             Kind::List | Kind::Zoom(_) => {}
         }
     }
@@ -526,7 +598,8 @@ impl Model {
     }
 
     pub fn take_wiki(&mut self, screen: [u32; 2], layout: [u32; 2]) -> WikiCmd {
-        let show = self.tab == 5;
+        // The native WebView sits above the companion surface. Hide it while a menu or an item card is up.
+        let show = self.tab == 5 && !self.menu_open && self.help.is_none();
         let url = self.wiki_url.take().unwrap_or_default();
         let cmd = WikiCmd {
             show,
@@ -558,73 +631,44 @@ impl Model {
         self.row_h = layout.target;
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
         gu.plain_frame(0.0, 0.0, lw, lh);
-        self.tabs(gu, layout);
-        let body = layout.body;
+        let frame = thor_logic::bars(layout);
+        self.draw_bars(gu, &frame);
         match self.tab {
-            0 => self.map_page(gu, w, body, span, map, layout.target),
-            1 => self.gear_page(gu, w, body, set_name, layout.target),
-            2 => self.party_page(gu, w, body),
-            3 => self.items_page(gu, w, body, layout.target),
-            4 => self.keys_page(gu, w, body, false, layout.target),
-            5 => self.wiki_page(gu, w, body, external, layout.target),
+            0 => self.map_page(gu, w, layout, span, map),
+            1 => self.gear_page(gu, w, layout, set_name),
+            2 => self.party_page(gu, w, layout.body),
+            3 => self.items_page(gu, w, layout),
+            4 => self.keys_page(gu, w, layout, layout.body, false),
+            5 => self.wiki_page(gu, w, layout, external),
             _ => {
-                gu.plain_frame(body[0] + 8.0, body[1] + 24.0, 160.0, 36.0);
-                gu.text("coming soon", body[0] + 88.0, body[1] + 34.0, 1, WHITE);
+                let body = layout.body;
+                gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
             }
         }
-        if self.tab != 4 && self.typing_search() {
-            let h = (layout.target * 5.0).min(body[3] * 0.55).max(layout.target * 2.0);
-            let kb = [body[0], body[1] + body[3] - h, body[2], h];
-            self.keys_page(gu, w, kb, true, layout.target);
+        if layout.menu && self.menu_open {
+            self.tab_menu(gu, &frame);
         }
-        if self.menu_open && matches!(layout.tabs, thor_logic::TabMode::Menu) {
-            self.tab_menu(gu, layout);
-        }
-        self.help_window(gu, w, lw, lh, layout.target);
+        self.help_window(gu, w, layout);
     }
 
-    fn tabs(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
-        let t = layout.target;
-        let lw = layout.size[0] as f32;
-        match layout.tabs {
-            thor_logic::TabMode::Menu => {
-                let label = format!("{}  …", TABS[self.tab as usize]);
-                let w = (gu.text_width(&label) + t).clamp(t * 3.0, lw - 8.0);
-                let r = [4.0, 2.0, w, t - 2.0];
-                gu.plain_frame(r[0], r[1], r[2], r[3]);
-                let ink = if self.menu_open { YELLOW } else { WHITE };
-                gu.text(&label, r[0] + r[2] / 2.0, r[1] + (t - 16.0).max(1.0) / 2.0, 1, ink);
-                self.hits.push((r, Kind::Menu));
-            }
-            thor_logic::TabMode::Wrap { rows, cols } => {
-                let w = (lw - 8.0) / cols as f32;
-                for i in 0..TABS.len() {
-                    let row = i as u32 / cols;
-                    let col = i as u32 % cols;
-                    if row >= rows {
-                        break;
-                    }
-                    let r = [4.0 + col as f32 * w, 2.0 + row as f32 * t, w - 2.0, t - 2.0];
-                    gu.plain_frame(r[0], r[1], r[2], r[3]);
-                    let ink = if self.tab == i as u8 { YELLOW } else { WHITE };
-                    gu.text(TABS[i], r[0] + r[2] / 2.0, r[1] + (t - 16.0).max(1.0) / 2.0, 1, ink);
-                    self.hits.push((r, Kind::Tab(i as u8)));
-                }
-            }
+    fn draw_bars(&mut self, gu: &mut GameUi, frame: &thor_logic::Bars) {
+        if let Some(r) = frame.menu_button {
+            let label = format!("{}  …", TABS[self.tab as usize]);
+            let ink = if self.menu_open { YELLOW } else { WHITE };
+            self.key_face(gu, r, &label, Kind::Menu, ink);
+        }
+        for (id, r) in &frame.tabs {
+            let ink = if self.tab == *id { YELLOW } else { WHITE };
+            self.key_face(gu, *r, TABS[*id as usize], Kind::Tab(*id), ink);
         }
     }
 
-    fn tab_menu(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
-        let t = layout.target;
-        let body = layout.body;
-        let h = t * TABS.len() as f32;
-        let w = body[2].min(t * 8.0);
-        gu.plain_frame(body[0], body[1], w, h);
-        for (i, name) in TABS.iter().enumerate() {
-            let r = [body[0] + 2.0, body[1] + i as f32 * t, w - 4.0, t - 2.0];
-            let ink = if self.tab == i as u8 { YELLOW } else { WHITE };
-            gu.text(name, r[0] + t * 0.4, r[1] + (t - 16.0).max(1.0) / 2.0, 0, ink);
-            self.hits.push((r, Kind::Tab(i as u8)));
+    fn tab_menu(&mut self, gu: &mut GameUi, frame: &thor_logic::Bars) {
+        self.menu_max = frame.menu_max;
+        self.menu_scroll = self.menu_scroll.clamp(0.0, self.menu_max);
+        for (id, r) in frame.visible_menu(self.menu_scroll) {
+            let ink = if self.tab == id { YELLOW } else { WHITE };
+            self.key_face(gu, r, TABS[id as usize], Kind::Tab(id), ink);
         }
     }
 
@@ -632,23 +676,22 @@ impl Model {
         &mut self,
         gu: &mut GameUi,
         w: Option<&super::World>,
-        body: [f32; 4],
+        layout: &thor_logic::ScreenLayout,
         span: f32,
         map: Option<MapIn<'_>>,
-        target: f32,
     ) {
-        // The map fills the panel. North stays up and the player stays in the middle. Zoom sits on top.
-        let area = body;
+        let placed = thor_logic::map_layout(layout);
+        let area = placed.map;
         if w.is_none() {
             self.watch_map(gu, "");
-            gu.text("The map is here once you are in game.", area[0] + 4.0, area[1] + target, 0, WHITE);
-            self.zoom_controls(gu, area, span, target);
+            gu.companion_text("The map is here once you are in game.", area[0] + 4.0, area[1] + 4.0, 0, WHITE);
+            self.zoom_controls(gu, &placed, span);
             return;
         }
         let Some(map) = map else {
             self.watch_map(gu, "");
-            gu.text("No map for this area.", area[0] + 4.0, area[1] + target, 0, WHITE);
-            self.zoom_controls(gu, area, span, target);
+            gu.companion_text("No map for this area.", area[0] + 4.0, area[1] + 4.0, 0, WHITE);
+            self.zoom_controls(gu, &placed, span);
             return;
         };
         self.watch_map(gu, map.name);
@@ -671,6 +714,9 @@ impl Model {
         gu.image_rect_sharp(map.name, origin_x, origin_y, 512.0 * z, 512.0 * z, [1.0; 4]);
         let mut labels = Vec::new();
         for d in map.dots {
+            if !dot_shown(d.kind, d.nm.is_some(), self.filters) {
+                continue;
+            }
             let at = [cx + (d.x * s - px) * z, cy + (-d.z * s - py) * z];
             if at[0] < area[0] - 8.0
                 || at[1] < area[1] - 8.0
@@ -685,13 +731,13 @@ impl Model {
                 labels.push((at[0], at[1], dist, gu.text_width(name), name));
             }
         }
-        let placed = thor_logic::place_labels(
+        let label_at = thor_logic::place_labels(
             &labels.iter().map(|(x, y, dist, w, _)| (*x, *y, *dist, *w)).collect::<Vec<_>>(),
             13.0,
         );
         for (i, (_, _, _, _, name)) in labels.iter().enumerate() {
-            if let Some((x, y)) = placed.get(i).copied().flatten() {
-                gu.text(name, x, y, 0, YELLOW);
+            if let Some((x, y)) = label_at.get(i).copied().flatten() {
+                gu.companion_text(name, x, y, 0, YELLOW);
             }
         }
         let (fx, fz) = (map.facing.cos(), -map.facing.sin());
@@ -706,16 +752,20 @@ impl Model {
             b.push_corners([tip, left, right, right], [orange; 4]);
             b.set_clip(None);
         }
-        self.zoom_controls(gu, area, span, target);
+        self.zoom_controls(gu, &placed, span);
     }
 
-    fn zoom_controls(&mut self, gu: &mut GameUi, area: [f32; 4], span: f32, target: f32) {
+    fn zoom_controls(&mut self, gu: &mut GameUi, placed: &thor_logic::MapLayout, span: f32) {
         // Retail zoom is a factor of the whole map (fit = ×1, closest = ×4), not a raw pixel span.
-        let s = target;
-        self.button(gu, [area[0] + 4.0, area[1] + 4.0, s, s], "−", Kind::Zoom(-1));
-        self.button(gu, [area[0] + s + 6.0, area[1] + 4.0, s, s], "+", Kind::Zoom(1));
+        self.button(gu, placed.zoom[0], "−", Kind::Zoom(-1));
+        self.button(gu, placed.zoom[1], "+", Kind::Zoom(1));
         let label = format!("×{:.1}", 512.0 / span.max(1.0));
-        gu.text(&label, area[0] + s * 2.0 + 12.0, area[1] + (s - 13.0).max(4.0) / 2.0, 0, WHITE);
+        let map = placed.map;
+        gu.companion_text(&label, map[0] + 4.0, map[1] + 4.0, 0, WHITE);
+        for (i, r) in placed.filters.iter().enumerate() {
+            let on = self.filters & (1 << i) != 0;
+            self.key_face(gu, *r, FILTERS[i], Kind::Filter(i as u8), if on { YELLOW } else { GREY });
+        }
     }
 
     fn watch_map(&mut self, gu: &mut GameUi, name: &str) {
@@ -732,35 +782,42 @@ impl Model {
         &mut self,
         gu: &mut GameUi,
         w: Option<&super::World>,
-        body: [f32; 4],
+        layout: &thor_logic::ScreenLayout,
         set_name: Option<&str>,
-        target: f32,
     ) {
+        let placed = thor_logic::gear_layout(layout);
         let Some(world) = w else {
-            gu.text("Equipment is here once you are in game.", body[0], body[1], 0, WHITE);
+            gu.companion_text("Equipment is here once you are in game.", placed.name[0], placed.name[1], 0, WHITE);
             return;
         };
-        let (grid, status) = thor_logic::gear_place(body, target);
-        let cell = grid[2] / 4.0;
-        for slot in 0..16u8 {
-            let (col, row) = super::thor::grid_cell(slot as usize);
-            let r = [grid[0] + col as f32 * cell, grid[1] + row as f32 * cell, cell - 1.0, cell - 1.0];
-            gu.plain_frame(r[0], r[1], r[2], r[3]);
-            if let Some(id) = worn(world, slot as usize) {
+        let label = set_name.unwrap_or("No equip set matches");
+        let ny = placed.name[1] + (placed.name[3] - 16.0).max(0.0) / 2.0;
+        gu.companion_text(label, placed.name[0] + 4.0, ny, 0, if set_name.is_some() { YELLOW } else { GREY });
+        self.gear_max = placed.max_scroll;
+        self.gear_scroll = self.gear_scroll.clamp(0.0, self.gear_max);
+        for (slot, r) in placed.visible(self.gear_scroll) {
+            gu.equip_slot(r[0], r[1], r[2], slot);
+            if self.gear == Some(slot as u8) {
+                let c = [0.95, 0.78, 0.25, 1.0];
+                gu.rect(r[0], r[1], r[2], 2.0, c);
+                gu.rect(r[0], r[1] + r[3] - 2.0, r[2], 2.0, c);
+                gu.rect(r[0], r[1], 2.0, r[3], c);
+                gu.rect(r[0] + r[2] - 2.0, r[1], 2.0, r[3], c);
+            }
+            if let Some(id) = worn(world, slot) {
+                let icon = (r[2] * 0.62).min(32.0);
                 self.icon(
                     gu,
                     world.item_info.as_deref().map(|c| c as &dyn ItemInfo),
                     id,
-                    r[0] + (r[2] - cell * 0.55) / 2.0,
-                    r[1] + (r[3] - cell * 0.55) / 2.0,
-                    cell * 0.55,
+                    r[0] + (r[2] - icon) / 2.0,
+                    r[1] + (r[3] - icon) / 2.0,
+                    icon,
                 );
             }
-            self.hits.push((r, Kind::Gear(slot)));
+            self.hits.push((r, Kind::Gear(slot as u8)));
         }
-        let label = set_name.unwrap_or("No equip set matches");
-        gu.text(label, body[0], body[1], 0, if set_name.is_some() { YELLOW } else { GREY });
-        self.status(gu, world, status);
+        self.status(gu, world, placed.status, placed.stat_cols);
         if let Some(slot) = self.gear {
             self.help = worn(world, slot as usize).and_then(|id| {
                 let (c, i) = world.inv.equip.get(slot as usize).copied().flatten()?;
@@ -769,14 +826,19 @@ impl Model {
         }
     }
 
-    fn status(&mut self, gu: &mut GameUi, w: &super::World, area: [f32; 4]) {
+    fn status(&mut self, gu: &mut GameUi, w: &super::World, area: [f32; 4], cols: u32) {
         gu.plain_frame(area[0], area[1], area[2], area[3]);
+        gu.parts().0.set_clip(Some(area));
         let p = super::items::persona(w);
+        // The font cell is 16. 18 keeps the next line off this one.
+        let step = 18.0;
         let mut y = area[1] + 4.0;
         let x = area[0] + 6.0;
-        gu.text(&p.name, x, y, 0, WHITE);
-        y += 14.0;
+        let col_w = if cols >= 2 { area[2] / 2.0 } else { area[2] };
+        gu.companion_text(&p.name, x, y, 0, WHITE);
+        y += step;
         if !p.ready {
+            gu.parts().0.set_clip(None);
             return;
         }
         let job = |slot: &Option<(String, u8)>| {
@@ -791,119 +853,150 @@ impl Model {
             _ => String::new(),
         };
         let ink = if p.main_blue { [0xa0, 0x60, 0x20, 0x80] } else { WHITE };
-        gu.text(&line, x, y, 0, ink);
-        y += 14.0;
-        gu.text(&format!("HP {}{}", p.hp.0, p.hp.1), x, y, 0, WHITE);
-        y += 12.0;
+        gu.companion_text(&line, x, y, 0, ink);
+        y += step;
+        gu.companion_text(&format!("HP {}{}", p.hp.0, p.hp.1), x, y, 0, WHITE);
+        y += step;
         let hp_frac = frac(&p.hp.0, &p.hp.1);
         gu.retail_gauge(x, y, hp_frac);
-        y += 14.0;
-        gu.text(&format!("MP {}{}", p.mp.0, p.mp.1), x, y, 0, WHITE);
-        y += 12.0;
+        y += step;
+        gu.companion_text(&format!("MP {}{}", p.mp.0, p.mp.1), x, y, 0, WHITE);
+        y += step;
         gu.retail_gauge(x, y, frac(&p.mp.0, &p.mp.1));
-        y += 14.0;
-        gu.text(&format!("TP {}", p.tp.trim()), x, y, 0, WHITE);
-        y += 14.0;
+        y += step;
+        gu.companion_text(&format!("TP {}", p.tp.trim()), x, y, 0, WHITE);
+        y += step;
         for (i, (base, bonus)) in p.stats.iter().enumerate() {
-            gu.text(STATS[i], x, y, 0, WHITE);
-            gu.text(base.trim(), x + 36.0, y, 0, WHITE);
+            let col = if cols >= 2 { i % 2 } else { 0 };
+            let row = if cols >= 2 { i / 2 } else { i };
+            let sx = x + col as f32 * col_w;
+            let sy = y + row as f32 * step;
+            gu.companion_text(STATS[i], sx, sy, 0, WHITE);
+            gu.companion_text(base.trim(), sx + 36.0, sy, 0, WHITE);
             if let Some((s, tint)) = bonus {
-                gu.text(s.trim(), x + 64.0, y, 0, tint.to_le_bytes());
+                gu.companion_text(s.trim(), sx + 64.0, sy, 0, tint.to_le_bytes());
             }
-            y += 12.0;
         }
+        let stat_rows = if cols >= 2 { 4 } else { 7 };
+        y += stat_rows as f32 * step;
         if let Some(st) = w.stats.as_ref() {
-            y += 2.0;
-            gu.text(&format!("Atk {}", st.atk), x, y, 0, WHITE);
-            gu.text(&format!("Def {}", st.def), x + area[2] / 2.0, y, 0, WHITE);
-            y += 13.0;
+            gu.companion_text(&format!("Atk {}", st.atk), x, y, 0, WHITE);
+            gu.companion_text(&format!("Def {}", st.def), x + col_w, y, 0, WHITE);
+            y += step;
+            let elem_cols = cols.max(1);
             for (i, name) in ELEMS.iter().enumerate() {
-                let col = i % 2;
-                let row = i / 2;
-                gu.text(
+                let col = i % elem_cols as usize;
+                let row = i / elem_cols as usize;
+                gu.companion_text(
                     &format!("{name} {}", st.elem[i]),
-                    x + col as f32 * area[2] / 2.0,
-                    y + row as f32 * 12.0,
+                    x + col as f32 * col_w,
+                    y + row as f32 * step,
                     0,
                     WHITE,
                 );
             }
         }
+        gu.parts().0.set_clip(None);
     }
 
     fn party_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4]) {
+        gu.parts().0.set_clip(Some(body));
         let Some(world) = w else {
-            gu.text("Party and status are here once you are in game.", body[0], body[1], 0, WHITE);
+            gu.companion_text("Party and status are here once you are in game.", body[0], body[1], 0, WHITE);
+            gu.parts().0.set_clip(None);
             return;
         };
-        let mut y = body[1];
+        let wide = body[2] >= 280.0;
+        let step = thor_logic::party_step(body[2]);
         if let Some((name, hpp)) = world.target.and_then(|id| world.entities.get(&id).map(|e| (e.name.clone(), e.hpp)))
         {
             let shown = if name.is_empty() { format!("{hpp}%") } else { format!("{name}  {hpp}%") };
-            gu.text(&format!("Target  {shown}"), body[0], y, 0, YELLOW);
+            let line = fit_label(gu, &format!("Target  {shown}"), body[2] - 8.0);
+            gu.companion_text(&line, body[0] + 4.0, body[1], 0, YELLOW);
         } else {
-            gu.text("No target", body[0], y, 0, GREY);
+            gu.companion_text("No target", body[0] + 4.0, body[1], 0, GREY);
         }
-        y += 18.0;
         let members: Vec<_> = world.party.party().take(6).collect();
         if members.is_empty() {
-            gu.text("No party", body[0], y, 0, GREY);
+            gu.companion_text("No party", body[0] + 4.0, body[1] + 18.0, 0, GREY);
+            gu.parts().0.set_clip(None);
             return;
         }
-        for m in members {
-            let away = m.away != 0 || m.zone != world.pos_zone;
+        self.party_max = thor_logic::party_max_scroll(body, members.len());
+        self.party_scroll = self.party_scroll.clamp(0.0, self.party_max);
+        let zone = world.pos_zone;
+        for (i, m) in members.iter().enumerate() {
+            let y = thor_logic::party_member_y(body, i, self.party_scroll);
+            if y + step < body[1] + 17.0 || y > body[1] + body[3] {
+                continue;
+            }
+            let away = m.away != 0 || m.zone != zone;
+            let ink = if away { GREY } else { WHITE };
             let name = if m.name.is_empty() { format!("{:#x}", m.id) } else { m.name.clone() };
-            gu.text(&name, body[0], y, 0, if away { GREY } else { WHITE });
-            gu.text(&format!("HP {:>3}%", m.hpp), body[0] + 90.0, y, 0, WHITE);
-            gu.retail_gauge(body[0] + 140.0, y + 2.0, m.hpp as f32 / 100.0);
-            gu.text(
-                &format!("MP {:>3}%  TP {:>4}", m.mpp, m.tp),
-                body[0] + 200.0,
-                y,
-                0,
-                if away { GREY } else { WHITE },
-            );
-            y += 20.0;
+            let hp = format!("HP {:>3}%", m.hpp);
+            let mp = format!("MP {:>3}%  TP {:>4}", m.mpp, m.tp);
+            let right = body[0] + body[2] - 4.0;
+            let hp_w = gu.text_width(&hp);
+            let mp_w = gu.text_width(&mp);
+            if wide {
+                let mp_x = (right - mp_w).max(body[0] + 4.0);
+                let gauge_x = mp_x - 56.0;
+                let hp_x = gauge_x - 4.0 - hp_w;
+                let name_w = (hp_x - body[0] - 8.0).max(8.0);
+                gu.companion_text(&fit_label(gu, &name, name_w), body[0] + 4.0, y, 0, ink);
+                if hp_x >= body[0] {
+                    gu.companion_text(&hp, hp_x, y, 0, WHITE);
+                }
+                if gauge_x >= body[0] {
+                    gu.retail_gauge(gauge_x, y + 2.0, m.hpp as f32 / 100.0);
+                }
+                gu.companion_text(&mp, mp_x, y, 0, ink);
+            } else {
+                let hp_x = (right - hp_w).max(body[0] + 4.0);
+                let name_w = (hp_x - body[0] - 8.0).max(8.0);
+                gu.companion_text(&fit_label(gu, &name, name_w), body[0] + 4.0, y, 0, ink);
+                gu.companion_text(&hp, hp_x, y, 0, WHITE);
+                let mp_x = (right - mp_w).max(body[0] + 4.0);
+                let gauge_x = mp_x - 56.0;
+                if gauge_x >= body[0] {
+                    gu.retail_gauge(gauge_x, y + 18.0, m.hpp as f32 / 100.0);
+                }
+                gu.companion_text(&mp, mp_x, y + 16.0, 0, ink);
+            }
         }
+        gu.parts().0.set_clip(None);
+        // The page itself is the drag target. A tap does nothing; the list scrolls.
+        self.hits.push((body, Kind::List));
     }
 
-    fn items_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4], target: f32) {
+    fn items_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let Some(world) = w else {
-            gu.text("Items are here once you are in game.", body[0], body[1], 0, WHITE);
+            gu.companion_text("Items are here once you are in game.", layout.body[0], layout.body[1], 0, WHITE);
             return;
         };
         let bags = thor_logic::open_bags(&world.inv.sizes, world.inv.sizes2[4] != 0, world.mh_floors);
         if !bags.iter().any(|b| b.container == self.bag) {
             self.bag = bags.first().map(|b| b.container).unwrap_or(0);
         }
-        let mut x = body[0];
-        let mut y = body[1];
-        let chip_h = target;
-        for b in &bags {
-            let tw = (gu.text_width(b.name) + target * 0.6).max(target);
-            if x + tw > body[0] + body[2] && x > body[0] {
-                x = body[0];
-                y += chip_h;
-            }
-            let r = [x, y, tw, chip_h - 2.0];
-            gu.plain_frame(r[0], r[1], r[2], r[3]);
-            let ink = if b.container == self.bag { YELLOW } else { WHITE };
-            gu.text(b.name, r[0] + r[2] / 2.0, r[1] + (chip_h - 16.0).max(1.0) / 2.0, 1, ink);
-            self.hits.push((r, Kind::Bag(b.container)));
-            x += tw + 2.0;
-        }
-        y += chip_h;
-        let gil = inventory::gil_text(world.inv.gil() as i64);
-        gu.text(&gil, body[0] + body[2] - gu.text_width(&gil), body[1], 0, YELLOW);
+        let placed = thor_logic::items_layout(layout, bags.len());
+        self.bag_rail = placed.rail;
+        self.bag_max = placed.bag_max;
+        self.bag_scroll = self.bag_scroll.clamp(0.0, self.bag_max);
         let used = used_of(&world.inv, self.bag);
         let max = world.inv.sizes.get(self.bag as usize).copied().unwrap_or(0).saturating_sub(1);
-        gu.text(&format!("{used}/{max}"), body[0], y, 0, WHITE);
+        let count = format!("{used}/{max}");
+        let gil = inventory::gil_text(world.inv.gil() as i64);
+        let mid = |r: [f32; 4]| r[1] + (r[3] - 16.0) / 2.0;
+        gu.companion_text(&count, placed.count[0] + 4.0, mid(placed.count), 0, WHITE);
+        gu.companion_text(&gil, placed.gil[0] + placed.gil[2] - gu.text_width(&gil) - 4.0, mid(placed.gil), 0, YELLOW);
         let sort = if self.sort_name { "By name" } else { "As stored" };
-        let sw = (gu.text_width(sort) + target * 0.5).max(target);
-        let sr = [body[0] + target * 3.2, y, sw, chip_h - 2.0];
-        self.button(gu, sr, sort, Kind::Sort);
-        y += chip_h;
-        self.item_list(gu, world, &bags, [body[0], y, body[2], body[1] + body[3] - y]);
+        self.button(gu, placed.sort, sort, Kind::Sort);
+        for (i, r) in placed.visible_bags(self.bag_scroll) {
+            let Some(b) = bags.get(i) else { continue };
+            let ink = if b.container == self.bag { YELLOW } else { WHITE };
+            self.key_face(gu, r, b.name, Kind::Bag(b.container), ink);
+        }
+        self.item_list(gu, world, &bags, placed.list);
     }
 
     fn item_list(&mut self, gu: &mut GameUi, w: &super::World, bags: &[Bag], area: [f32; 4]) {
@@ -922,7 +1015,7 @@ impl Model {
         let start = self.scroll.floor() as usize;
         self.hits.push((area, Kind::List));
         if rows.is_empty() {
-            gu.text("Empty", area[0], area[1], 0, GREY);
+            gu.companion_text("Empty", area[0], area[1], 0, GREY);
             return;
         }
         let mut y = area[1];
@@ -934,7 +1027,7 @@ impl Model {
             let icon = (self.row_h * 0.7).min(24.0);
             self.icon(gu, w.item_info.as_deref().map(|c| c as &dyn ItemInfo), slot.id, r[0], r[1], icon);
             let name = item_name(w, slot.id);
-            gu.text(
+            gu.companion_text(
                 &name,
                 r[0] + icon + 4.0,
                 r[1] + (self.row_h - 16.0).max(1.0) / 2.0,
@@ -943,7 +1036,7 @@ impl Model {
             );
             if slot.count > 1 {
                 let c = slot.count.to_string();
-                gu.text(&c, r[0] + r[2] - gu.text_width(&c) - 4.0, r[1] + 2.0, 0, WHITE);
+                gu.companion_text(&c, r[0] + r[2] - gu.text_width(&c) - 4.0, r[1] + 2.0, 0, WHITE);
             }
             self.hits.push((r, Kind::Item(self.bag, slot.index)));
             y += self.row_h;
@@ -951,144 +1044,115 @@ impl Model {
         let _ = bags;
     }
 
-    fn keys_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4], search: bool, target: f32) {
-        let preview = if self.tell.is_some() {
-            format!("Tell to: {}", self.tell.as_deref().unwrap_or(""))
-        } else if search {
-            format!("Search: {}", self.search)
-        } else {
-            w.map(|world| world.chat_input.clone()).unwrap_or_default()
-        };
-        let mut y = body[1];
-        if !search {
-            let mut x = body[0];
-            for (i, name) in CHANNELS.iter().enumerate() {
-                let tw = (gu.text_width(name) + target * 0.45).max(target);
-                if x + tw > body[0] + body[2] && x > body[0] {
-                    x = body[0];
-                    y += target;
-                }
-                let r = [x, y, tw, target - 2.0];
-                gu.plain_frame(r[0], r[1], r[2], r[3]);
-                let ink = if self.channel == i as u8 { YELLOW } else { WHITE };
-                gu.text(name, r[0] + r[2] / 2.0, r[1] + (target - 16.0).max(1.0) / 2.0, 1, ink);
-                self.hits.push((r, Kind::Channel(i as u8)));
-                x += tw + 2.0;
-            }
-            y += target;
+    fn keys_page(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        layout: &thor_logic::ScreenLayout,
+        area: [f32; 4],
+        search: bool,
+    ) {
+        // Pins are capped at 16 and recents at 8. Both get a chip; a short page scrolls them.
+        let chips = if search { 0 } else { self.pins.len() + self.recent.len() };
+        let placed = thor_logic::keys_layout(layout, area, search, self.sym, chips);
+        let preview = self.preview_line(w, search);
+        gu.plain_frame(placed.preview[0], placed.preview[1], placed.preview[2], placed.preview[3]);
+        let shown = tail(gu, &preview, placed.preview[2] - 12.0);
+        let py = placed.preview[1] + (placed.preview[3] - 16.0) / 2.0;
+        gu.companion_text(&shown, placed.preview[0] + 4.0, py, 0, WHITE);
+        if caret_on() {
+            let right = placed.preview[0] + placed.preview[2] - 6.0;
+            let cx = (placed.preview[0] + 4.0 + gu.text_width(&shown)).min(right);
+            gu.rect(cx, py, 2.0, 14.0, [0.95, 0.9, 0.75, 1.0]);
         }
-        gu.plain_frame(body[0], y, body[2], target - 2.0);
-        gu.text(&tail(gu, &preview, body[2] - 8.0), body[0] + 4.0, y + (target - 16.0).max(1.0) / 2.0, 0, WHITE);
-        y += target;
-        let retail = if self.sym { symbol_rows() } else { letter_rows(self.shift || self.caps) };
-        let widest = retail.iter().map(|r| r.len()).max().unwrap_or(1) as u32;
-        let fits = widest as f32 * target <= body[2] + 1.0;
-        let rows = if fits {
-            retail
-        } else {
-            let (per, _) = thor_logic::key_plan(body[2], body[3], target, 36);
-            let flat: Vec<_> = retail.into_iter().flatten().collect();
-            chunk_keys(flat, per as usize)
-        };
-        let avail = (body[1] + body[3] - y).max(target);
-        let block = rows.len() as f32 * target;
-        self.keys_overflow = block > avail + 0.5;
-        self.key_max = (block - avail).max(0.0);
+        self.key_max = placed.max_scroll;
+        self.keys_overflow = placed.max_scroll > 0.5;
         self.key_scroll = self.key_scroll.clamp(0.0, self.key_max);
-        let top = y - self.key_scroll;
-        for (ri, row) in rows.iter().enumerate() {
-            let gap = 2.0;
-            let kw = ((body[2] - gap * (row.len().saturating_sub(1) as f32)) / row.len().max(1) as f32).max(target);
-            let ry = top + ri as f32 * target;
-            if ry + target < y || ry > body[1] + body[3] {
-                continue;
-            }
-            for (ci, (label, kind)) in row.iter().enumerate() {
-                let r = [body[0] + ci as f32 * (kw + gap), ry, kw.min(body[2]), target - 2.0];
-                let ink = match kind {
-                    Kind::Shift if self.shift => YELLOW,
-                    Kind::Caps if self.caps => YELLOW,
-                    Kind::Sym if self.sym => YELLOW,
-                    _ => WHITE,
-                };
-                gu.plain_frame(r[0], r[1], r[2], r[3]);
-                gu.text(label, r[0] + r[2] / 2.0, r[1] + (target - 16.0).max(1.0) / 2.0, 1, ink);
-                self.hits.push((r, *kind));
-            }
+        let scroll = self.key_scroll;
+        for (i, r) in placed.visible_channels(scroll) {
+            let ink = if self.channel == i as u8 { YELLOW } else { WHITE };
+            self.key_face(gu, r, CHANNELS[i], Kind::Channel(i as u8), ink);
         }
-        if search || self.keys_overflow {
-            return;
+        for (id, r) in placed.visible(scroll) {
+            let kind = key_kind(id, self.shift || self.caps);
+            let label = key_label(id, self.shift || self.caps, self.sym);
+            let ink = match kind {
+                Kind::Shift if self.shift => YELLOW,
+                Kind::Caps if self.caps => YELLOW,
+                Kind::Sym if self.sym => YELLOW,
+                _ => WHITE,
+            };
+            self.key_face(gu, r, &label, kind, ink);
         }
-        let chips_y = y + block + 2.0;
-        self.chips(gu, body[0], chips_y, body[2], &self.pins.clone(), true, target);
-        self.chips(gu, body[0], chips_y + target, body[2], &self.recent.clone(), false, target);
-    }
-
-    fn chips(&mut self, gu: &mut GameUi, x0: f32, y: f32, width: f32, cmds: &[String], pinned: bool, target: f32) {
-        let mut x = x0;
-        let mut y = y;
-        for (i, cmd) in cmds.iter().take(8).enumerate() {
-            let label: String = cmd.chars().take(18).collect();
-            let tw = (gu.text_width(&label) + target * 0.4).max(target);
-            if x + tw > x0 + width && x > x0 {
-                x = x0;
-                y += target;
+        let pins = self.pins.clone();
+        let recent = self.recent.clone();
+        for (i, r) in placed.visible_chips(scroll) {
+            if i < pins.len() {
+                let label = fit_label(gu, &pins[i], r[2] - 8.0);
+                self.key_face(gu, r, &label, Kind::Pin(i as u8), YELLOW);
+            } else {
+                let j = i - pins.len();
+                if j < recent.len() {
+                    let label = fit_label(gu, &recent[j], r[2] - 8.0);
+                    self.key_face(gu, r, &label, Kind::Recent(j as u8), WHITE);
+                }
             }
-            let r = [x, y, tw, target - 2.0];
-            gu.plain_frame(r[0], r[1], r[2], r[3]);
-            gu.text(&label, r[0] + 4.0, r[1] + (target - 16.0).max(1.0) / 2.0, 0, if pinned { YELLOW } else { WHITE });
-            let kind = if pinned { Kind::Pin(i as u8) } else { Kind::Recent(i as u8) };
-            self.hits.push((r, kind));
-            x += tw + 2.0;
         }
     }
 
-    fn wiki_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4], external: bool, target: f32) {
-        gu.text("BG-Wiki describes retail; this server can differ.", body[0], body[1], 0, GREY);
-        let y = body[1] + target * 0.7;
-        let btn = target;
-        let go = [body[0] + body[2] - btn * 1.4, y, btn * 1.3, btn];
-        let home = [go[0] - btn * 1.6, y, btn * 1.5, btn];
-        let field_w = (home[0] - body[0] - 4.0).max(btn);
-        let field = [body[0], y, field_w, btn];
-        gu.plain_frame(field[0], field[1], field[2], field[3]);
+    fn preview_line(&self, w: Option<&super::World>, search: bool) -> String {
+        if let Some(name) = self.tell.as_deref() {
+            return format!("Tell: {name}");
+        }
+        if search {
+            return format!("Search: {}", self.search);
+        }
+        let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
+        let channel = CHANNELS.get(self.channel as usize).copied().unwrap_or("Say");
+        format!("{channel}: {body}")
+    }
+
+    fn wiki_page(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        layout: &thor_logic::ScreenLayout,
+        external: bool,
+    ) {
+        self.links = quest_titles(w);
+        let placed = thor_logic::wiki_layout(layout, self.links.len(), self.search_on);
+        let mid = |r: [f32; 4]| r[1] + (r[3] - 16.0) / 2.0;
+        gu.plain_frame(placed.search[0], placed.search[1], placed.search[2], placed.search[3]);
         let shown = if self.search.is_empty() { "Search".to_string() } else { self.search.clone() };
-        gu.text(
+        gu.companion_text(
             &shown,
-            field[0] + 4.0,
-            field[1] + (btn - 16.0).max(1.0) / 2.0,
+            placed.search[0] + 6.0,
+            mid(placed.search),
             0,
             if self.search.is_empty() { GREY } else { WHITE },
         );
-        self.hits.push((field, Kind::Search));
-        self.button(gu, go, "Go", Kind::WikiGo);
-        self.button(gu, home, "Home", Kind::WikiHome);
-        let nav_y = y + btn + 2.0;
-        self.button(gu, [body[0], nav_y, btn, btn], "<", Kind::WikiBack);
-        self.button(gu, [body[0] + btn + 4.0, nav_y, btn, btn], ">", Kind::WikiFwd);
-        self.links = quest_titles(w);
-        let mut ly = nav_y + btn + 4.0;
-        let list_w = (body[2] * 0.34).clamp(target * 3.0, body[2] * 0.5);
-        for (i, title) in self.links.iter().take(12).enumerate() {
-            if ly + target > body[1] + body[3] {
+        self.hits.push((placed.search, Kind::Search));
+        self.button(gu, placed.back, "<", Kind::WikiBack);
+        self.button(gu, placed.forward, ">", Kind::WikiFwd);
+        self.button(gu, placed.home, "Home", Kind::WikiHome);
+        self.button(gu, placed.go, "Go", Kind::WikiGo);
+        for (i, r) in placed.links.iter().enumerate() {
+            if i >= self.links.len() {
                 break;
             }
-            let r = [body[0], ly, list_w, target - 2.0];
-            let shown: String = title.chars().take(22).collect();
-            gu.text(&shown, r[0], r[1] + (target - 16.0).max(0.0) / 2.0, 0, YELLOW);
-            self.hits.push((r, Kind::Quest(i as u8)));
-            ly += target;
+            let label = fit_label(gu, &self.links[i], r[2] - 8.0);
+            self.key_face(gu, *r, &label, Kind::Quest(i as u8), YELLOW);
         }
-        let web_top = nav_y + btn + 4.0;
-        let kb = if self.search_on { target * 5.0 } else { 0.0 };
-        let side = body[0] + list_w + 4.0;
-        self.web = [side, web_top, (body[0] + body[2] - side).max(1.0), (body[1] + body[3] - web_top - kb).max(target)];
+        self.web = placed.web;
+        if let Some(band) = placed.keys {
+            self.keys_page(gu, w, layout, band, true);
+        }
         if external {
-            gu.text("External site", self.web[0], (self.web[1] - 14.0).max(body[1]), 0, YELLOW);
+            gu.companion_text("External site", self.web[0] + 4.0, self.web[1] + 2.0, 0, YELLOW);
         }
     }
 
-    fn help_window(&mut self, gu: &mut GameUi, w: Option<&super::World>, lw: f32, lh: f32, target: f32) {
+    fn help_window(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let Some(world) = w else { return };
         let Some((mut id, c, i, equipped)) = self.help else { return };
         if id == 0 {
@@ -1117,23 +1181,41 @@ impl Model {
         let pages = info.pages.len().max(1);
         self.help_page = self.help_page.min(pages - 1);
         let rows = iteminfo::rows(&info, self.help_page);
-        let (fw, fh) = ((lw - 8.0).min(target * 12.0), 8.0 + 16.0 * rows as f32 + target);
-        let x = (lw - fw).max(4.0) / 2.0;
-        let y = (lh - fh - target).max(target);
+        let card = thor_logic::help_frame(layout.body, layout.target, rows);
+        let [x, y, fw, fh] = card;
+        // The card is drawn last. This hit sits under Close and the page buttons, and above the tab bar.
+        self.hits.push((card, Kind::List));
+        gu.parts().0.set_clip(Some(card));
         gu.plain_frame(x, y, fw, fh);
         let icon = self.cache_icon(gu, Some(cache.as_ref() as &dyn ItemInfo), id);
         iteminfo::draw(gu, &info, self.help_page, icon.as_deref(), x, y);
-        let close = [x + fw - target - 2.0, y + 2.0, target, target * 0.85];
+        let bh = layout.target.min(fh).max(1.0);
+        let bw = bh.min(fw);
+        let close_h = (bh * 0.85).min((fh - 4.0).max(1.0));
+        let close = [(x + fw - bw - 2.0).max(x), y + 2.0, bw, close_h];
         self.button(gu, close, "x", Kind::Close);
         if pages > 1 {
-            self.button(gu, [x + 4.0, y + fh - target, target, target * 0.85], "<", Kind::Page(-1));
-            self.button(gu, [x + target + 8.0, y + fh - target, target, target * 0.85], ">", Kind::Page(1));
+            let by = (y + fh - bh).max(y);
+            self.button(gu, [x + 4.0, by, bw, close_h], "<", Kind::Page(-1));
+            let next_x = x + bw + 8.0;
+            if next_x + bw <= x + fw + 0.4 {
+                self.button(gu, [next_x, by, bw, close_h], ">", Kind::Page(1));
+            }
         }
+        gu.parts().0.set_clip(None);
     }
 
     fn button(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind) {
+        self.key_face(gu, r, label, kind, WHITE);
+    }
+
+    fn key_face(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind, ink: [u8; 4]) {
         gu.plain_frame(r[0], r[1], r[2], r[3]);
-        gu.text(label, r[0] + r[2] / 2.0, r[1] + 1.0, 1, WHITE);
+        if self.press == Some(kind) {
+            gu.rect(r[0] + 2.0, r[1] + 2.0, (r[2] - 4.0).max(1.0), (r[3] - 4.0).max(1.0), [1.0, 0.92, 0.55, 0.28]);
+        }
+        let y = r[1] + (r[3] - 16.0) / 2.0;
+        gu.companion_text(label, r[0] + r[2] / 2.0, y, 1, ink);
         self.hits.push((r, kind));
     }
 
@@ -1248,52 +1330,78 @@ fn tail(gu: &GameUi, s: &str, max_w: f32) -> String {
     String::new()
 }
 
-fn chunk_keys(keys: Vec<(String, Kind)>, per: usize) -> Vec<Vec<(String, Kind)>> {
-    let n = per.max(1);
-    keys.chunks(n).map(|c| c.to_vec()).collect()
+fn caret_on() -> bool {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| (d.as_millis() / 500) % 2 == 0)
+        .unwrap_or(true)
 }
 
-fn letter_rows(upper: bool) -> Vec<Vec<(String, Kind)>> {
-    let case = |ch: char| if upper { ch.to_ascii_uppercase() } else { ch };
-    let chars: Vec<char> = LETTERS.chars().map(case).collect();
-    let mut rows = Vec::new();
-    let mut at = 0;
-    for n in [10, 10, 9, 7] {
-        let row = chars[at..at + n].iter().map(|ch| (ch.to_string(), Kind::Char(*ch))).collect();
-        rows.push(row);
-        at += n;
+fn dot_shown(kind: Mark, nm: bool, filters: u8) -> bool {
+    if nm && filters & 8 == 0 {
+        return false;
     }
-    rows.push(vec![
-        ("Shift".into(), Kind::Shift),
-        ("Caps".into(), Kind::Caps),
-        ("#&".into(), Kind::Sym),
-        ("space".into(), Kind::Space),
-        ("del".into(), Kind::Back),
-        ("Enter".into(), Kind::Enter),
-    ]);
-    rows
+    let bit = match kind {
+        Mark::Party | Mark::Alliance | Mark::Pc => 1,
+        Mark::Npc => 2,
+        Mark::Mob | Mark::Ours | Mark::Other | Mark::Aggro | Mark::Dead => 4,
+    };
+    filters & bit != 0
 }
 
-fn symbol_rows() -> Vec<Vec<(String, Kind)>> {
-    let chars: Vec<(String, Kind)> =
-        SYMBOLS.iter().map(|s| (s.to_string(), Kind::Char(s.chars().next().unwrap_or('?')))).collect();
-    let mut rows = Vec::new();
-    let mut at = 0;
-    for n in [10, 10, 10] {
-        let end = (at + n).min(chars.len());
-        if at >= end {
+fn key_kind(id: thor_logic::KeyId, upper: bool) -> Kind {
+    match id {
+        thor_logic::KeyId::Char(ch) => {
+            let ch = if upper && ch.is_ascii_alphabetic() { ch.to_ascii_uppercase() } else { ch };
+            Kind::Char(ch)
+        }
+        thor_logic::KeyId::Shift => Kind::Shift,
+        thor_logic::KeyId::Caps => Kind::Caps,
+        thor_logic::KeyId::Sym => Kind::Sym,
+        thor_logic::KeyId::Space => Kind::Space,
+        thor_logic::KeyId::Back => Kind::Back,
+        thor_logic::KeyId::Enter => Kind::Enter,
+    }
+}
+
+fn key_label(id: thor_logic::KeyId, upper: bool, sym: bool) -> String {
+    match id {
+        thor_logic::KeyId::Char(ch) => {
+            let ch = if upper && ch.is_ascii_alphabetic() { ch.to_ascii_uppercase() } else { ch };
+            ch.to_string()
+        }
+        thor_logic::KeyId::Shift => "Shift".into(),
+        thor_logic::KeyId::Caps => "Caps".into(),
+        thor_logic::KeyId::Sym => if sym { "abc" } else { "#&" }.into(),
+        thor_logic::KeyId::Space => "Space".into(),
+        thor_logic::KeyId::Back => "Back".into(),
+        thor_logic::KeyId::Enter => "Enter".into(),
+    }
+}
+
+fn preview_body(input: &str) -> &str {
+    let s = input.trim_start();
+    let (cmd, rest) = s.split_once(' ').unwrap_or((s, ""));
+    match cmd.to_ascii_lowercase().as_str() {
+        "/s" | "/say" | "/p" | "/party" | "/l" | "/linkshell" | "/l2" | "/linkshell2" | "/sh" | "/shout" => rest,
+        "/t" | "/tell" => rest.split_once(' ').map(|(_, m)| m).unwrap_or(""),
+        _ => s,
+    }
+}
+
+fn fit_label(gu: &GameUi, s: &str, max_w: f32) -> String {
+    if gu.text_width(s) <= max_w {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        let next = format!("{out}{ch}");
+        if gu.text_width(&next) > max_w {
             break;
         }
-        rows.push(chars[at..end].to_vec());
-        at = end;
+        out.push(ch);
     }
-    rows.push(vec![
-        ("ABC".into(), Kind::Sym),
-        ("space".into(), Kind::Space),
-        ("del".into(), Kind::Back),
-        ("Enter".into(), Kind::Enter),
-    ]);
-    rows
+    out
 }
 
 pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
@@ -1325,4 +1433,24 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
     }
     out.truncate(12);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Model;
+
+    #[test]
+    fn wiki_hides_while_the_menu_or_help_is_open() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.web = [1.0, 2.0, 10.0, 10.0];
+        let up = m.take_wiki([100, 100], [100, 100]);
+        assert!(up.show);
+        m.tab = 5;
+        m.menu_open = true;
+        assert!(!m.take_wiki([100, 100], [100, 100]).show);
+        m.menu_open = false;
+        m.help = Some((1, 0, 0, false));
+        assert!(!m.take_wiki([100, 100], [100, 100]).show);
+    }
 }

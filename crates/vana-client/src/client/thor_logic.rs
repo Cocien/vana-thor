@@ -14,17 +14,25 @@ pub fn mm_to_px(mm: f32, density: f32) -> f32 {
     mm / 25.4 * (d * 160.0)
 }
 
-/// How the tab strip fits. Narrow and portrait panels wrap, or drop to a menu when wrapping would
-/// eat the page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TabMode {
-    /// `rows` strips. `cols` is a full row; the last row can be short.
-    Wrap { rows: u32, cols: u32 },
-    /// One Menu button. The tab names are a second level.
-    Menu,
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Wiki, GM.
+pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
+pub const BOTTOM_TABS: [u8; 3] = [4, 5, 6];
+
+/// One key on the companion keyboard.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum KeyId {
+    Char(char),
+    Shift,
+    Caps,
+    Sym,
+    Space,
+    Back,
+    Enter,
 }
 
 /// Layout for one second-display size. Coordinates are layout units; `scale` is device pixels per unit.
+/// Tabs frame the panel (top and bottom). A side rail is allowed only on a wide landscape panel.
+/// A panel too small for two thumb-high bars falls back to one Menu button.
 #[derive(Clone, Copy, Debug)]
 pub struct ScreenLayout {
     /// Device pixels per layout unit. The layout test checks `scale * target` against 7 mm.
@@ -33,15 +41,27 @@ pub struct ScreenLayout {
     pub size: [u32; 2],
     /// Minimum control, in layout units. `scale * target` is at least 7 mm.
     pub target: f32,
-    pub tabs: TabMode,
-    /// Height of the tab strip. The page starts under it.
+    /// Gap between keys, about 5 device pixels (inside 4–6).
+    pub gap: f32,
+    /// Preferred key width, about 8 mm, still at least `target` when the row has room.
+    pub key: f32,
+    /// Top bar, full width, one target tall.
+    #[allow(dead_code)]
+    pub top: [f32; 4],
+    /// Bottom bar. Height 0 in the menu fallback (there is no second bar).
+    #[allow(dead_code)]
+    pub bottom: [f32; 4],
+    /// Middle rectangle between the bars. Pages fill this.
+    pub body: [f32; 4],
+    /// Height of the top bar.
     #[allow(dead_code)]
     pub tab_h: f32,
-    /// Page under the tab strip (x, y, w, h). The map fills this rectangle.
-    pub body: [f32; 4],
-    /// Taller than wide. The layout test checks portrait panels wrap or use the menu.
     #[allow(dead_code)]
     pub portrait: bool,
+    /// A side rail fits: landscape, not the menu fallback, and wide enough for a rail plus content.
+    pub rails: bool,
+    /// One Menu button. The seven tabs are columns inside `body` (scrolled if they still will not fit).
+    pub menu: bool,
 }
 
 /// Layout for a panel of `px` device pixels at `density`. Any second display: the scale comes from
@@ -56,61 +76,617 @@ pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
     let size = [(pw / scale).round().max(1.0) as u32, (ph / scale).round().max(1.0) as u32];
     let (lw, lh) = (size[0] as f32, size[1] as f32);
     let portrait = ph > pw + 1.0;
-    let tabs = choose_tabs(lw, lh, target, portrait);
-    let tab_h = match tabs {
-        TabMode::Wrap { rows, .. } => rows as f32 * target,
-        TabMode::Menu => target,
+    // Two bars of `target` leave a page only when the panel is at least four targets tall, and four
+    // top tabs are each at least a target wide. Otherwise one Menu button, and the list fits in the page.
+    let menu = lh < target * 4.0 || lw < target * 4.0;
+    let top = [0.0, 0.0, lw, target];
+    let (bottom, body) = if menu {
+        ([0.0, lh, lw, 0.0], [0.0, target, lw, (lh - target).max(1.0)])
+    } else {
+        ([0.0, lh - target, lw, target], [0.0, target, lw, (lh - target * 2.0).max(1.0)])
     };
-    let margin = 4.0_f32.min(target * 0.25);
-    let body = [margin, tab_h + margin, (lw - margin * 2.0).max(1.0), (lh - tab_h - margin * 2.0).max(1.0)];
-    ScreenLayout { scale, size, target, tabs, tab_h, body, portrait }
+    let gap = (5.0 / scale).clamp(4.0 / scale, 6.0 / scale);
+    let key = (mm_to_px(8.0, density) / scale).max(target);
+    let rails = !portrait && !menu && lw >= target * 10.0;
+    ScreenLayout { scale, size, target, gap, key, top, bottom, body, tab_h: target, portrait, rails, menu }
 }
 
-fn choose_tabs(lw: f32, lh: f32, target: f32, portrait: bool) -> TabMode {
-    let min_w = target * 2.2;
-    let cols = ((lw - 8.0) / min_w).floor().max(1.0) as u32;
-    let cols = cols.min(TAB_COUNT).max(1);
-    let rows = TAB_COUNT.div_ceil(cols);
-    let strip = rows as f32 * target;
-    let body_h = lh - strip - 8.0;
-    let narrow = lw < target * 8.0;
-    if portrait || narrow {
-        if rows <= 3 && body_h >= target * 3.0 {
-            return TabMode::Wrap { rows, cols };
+/// The shared search-keyboard height. The wiki page and the drawn keys both use this, so the page
+/// is not left with an empty band under the WebView.
+pub fn search_keyboard_h(area_h: f32, target: f32) -> f32 {
+    let room = area_h.max(1.0);
+    let h = (target * 5.0).min(room * 0.55).max(target * 2.0).min(room);
+    // Leave the page a sliver so the WebView and the keyboard only meet, they do not cover each other.
+    if room > h + 1.0 { h } else { (room - 1.0).max(1.0).min(room) }
+}
+
+fn grid_flow(n: usize, origin: [f32; 2], width: f32, cell: f32, gap: f32) -> (Vec<[f32; 4]>, f32) {
+    if n == 0 || width < 1.0 {
+        return (Vec::new(), 0.0);
+    }
+    let cols = ((width + gap) / (cell + gap)).floor().max(1.0) as usize;
+    let cols = cols.min(n).max(1);
+    let mut rects = Vec::with_capacity(n);
+    for i in 0..n {
+        let (col, row) = (i % cols, i / cols);
+        rects.push([origin[0] + col as f32 * (cell + gap), origin[1] + row as f32 * (cell + gap), cell, cell]);
+    }
+    let rows = n.div_ceil(cols);
+    let h = rows as f32 * cell + rows.saturating_sub(1) as f32 * gap;
+    (rects, h)
+}
+
+/// Top and bottom tab buttons, or the Menu button and its column list.
+pub struct Bars {
+    pub tabs: Vec<(u8, [f32; 4])>,
+    pub menu_button: Option<[f32; 4]>,
+    /// Menu rows in unscrolled coordinates (y grows past the clip). Empty unless `menu`.
+    pub menu: Vec<(u8, [f32; 4])>,
+    pub menu_clip: [f32; 4],
+    pub menu_max: f32,
+}
+
+impl Bars {
+    pub fn visible_menu(&self, scroll: f32) -> Vec<(u8, [f32; 4])> {
+        let s = scroll.clamp(0.0, self.menu_max);
+        self.menu
+            .iter()
+            .filter_map(|(id, r)| {
+                let y = r[1] - s;
+                let rect = [r[0], y, r[2], r[3]];
+                fully_inside(rect, self.menu_clip).then_some((*id, rect))
+            })
+            .collect()
+    }
+}
+
+fn fully_inside(r: [f32; 4], clip: [f32; 4]) -> bool {
+    r[1] >= clip[1] - 0.4
+        && r[1] + r[3] <= clip[1] + clip[3] + 0.4
+        && r[0] >= clip[0] - 0.4
+        && r[0] + r[2] <= clip[0] + clip[2] + 0.4
+}
+
+pub fn bars(layout: &ScreenLayout) -> Bars {
+    let t = layout.target;
+    let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+    if !layout.menu {
+        let mut tabs = Vec::with_capacity(7);
+        let top_w = lw / TOP_TABS.len() as f32;
+        for (i, id) in TOP_TABS.iter().enumerate() {
+            tabs.push((*id, [i as f32 * top_w, 0.0, top_w, t]));
         }
-        return TabMode::Menu;
+        let bot_w = lw / BOTTOM_TABS.len() as f32;
+        let y = lh - t;
+        for (i, id) in BOTTOM_TABS.iter().enumerate() {
+            tabs.push((*id, [i as f32 * bot_w, y, bot_w, t]));
+        }
+        return Bars { tabs, menu_button: None, menu: Vec::new(), menu_clip: layout.body, menu_max: 0.0 };
     }
-    if rows == 1 {
-        return TabMode::Wrap { rows: 1, cols: TAB_COUNT };
+    let button = [0.0, 0.0, (t * 4.0).min(lw), t];
+    let body = layout.body;
+    let cols = ((body[2] / t).floor() as u32).clamp(1, TAB_COUNT);
+    let mut cols = cols;
+    while cols < TAB_COUNT && TAB_COUNT.div_ceil(cols) as f32 * t > body[3] + 0.5 {
+        cols += 1;
     }
-    if body_h >= target * 3.0 { TabMode::Wrap { rows, cols } } else { TabMode::Menu }
+    let cell_w = body[2] / cols as f32;
+    let mut menu = Vec::with_capacity(7);
+    for i in 0..TAB_COUNT {
+        let col = i % cols;
+        let row = i / cols;
+        menu.push((i as u8, [body[0] + col as f32 * cell_w, body[1] + row as f32 * t, cell_w, t]));
+    }
+    let rows = TAB_COUNT.div_ceil(cols);
+    let block = rows as f32 * t;
+    let menu_max = (block - body[3]).max(0.0);
+    Bars { tabs: Vec::new(), menu_button: Some(button), menu, menu_clip: body, menu_max }
 }
 
-/// Where the 4×4 gear grid and the status panel sit. Side by side when both fit, otherwise stacked.
-pub fn gear_place(body: [f32; 4], target: f32) -> ([f32; 4], [f32; 4]) {
-    let cell = if body[2] >= target * 4.0 { target } else { (body[2] / 4.0).max(1.0) };
+/// Map controls and the rectangle the map picture fills.
+pub struct MapLayout {
+    pub zoom: [[f32; 4]; 2],
+    pub filters: [[f32; 4]; 4],
+    pub map: [f32; 4],
+}
+
+pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
+    let t = layout.target;
+    let g = layout.gap;
+    let body = layout.body;
+    let rail_w = t * 2.0 + g;
+    let controls_h = t + g + 2.0 * (t + g);
+    if layout.rails && body[2] >= rail_w + t * 4.0 && body[3] >= controls_h {
+        let rail = [body[0], body[1], rail_w, body[3]];
+        let zoom = [[rail[0], rail[1], t, t], [rail[0] + t + g, rail[1], t, t]];
+        let mut filters = [[0.0; 4]; 4];
+        for i in 0..4 {
+            let col = i % 2;
+            let row = i / 2;
+            filters[i] = [rail[0] + col as f32 * (t + g), rail[1] + t + g + row as f32 * (t + g), t, t];
+        }
+        let map = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
+        return MapLayout { zoom, filters, map };
+    }
+    let mut zoom = [[body[0], body[1], t, t], [body[0] + t + g, body[1], t, t]];
+    let mut filters = [[0.0; 4]; 4];
+    let mut x = body[0] + (t + g) * 2.0 + t;
+    let mut y = body[1];
+    let mut rows = 1u32;
+    for i in 0..4 {
+        if x + t > body[0] + body[2] && x > body[0] {
+            x = body[0];
+            y += t + g;
+            rows += 1;
+        }
+        filters[i] = [x, y, t, t];
+        x += t + g;
+    }
+    let used = rows as f32 * t + rows.saturating_sub(1) as f32 * g;
+    // The zoom pair stays on the first row. A wrapped filter row is below it.
+    if rows > 1 {
+        zoom[0][1] = body[1];
+        zoom[1][1] = body[1];
+    }
+    let map_y = body[1] + used;
+    let map_h = (body[1] + body[3] - map_y).max(0.0);
+    let map = [body[0], map_y.min(body[1] + body[3]), body[2], map_h];
+    MapLayout { zoom, filters, map }
+}
+
+/// Gear: the set name on its own row, a 4×4 of thumb-sized cells, stats beside or below.
+pub struct GearLayout {
+    pub name: [f32; 4],
+    /// Slot rects at scroll 0. A short page scrolls; every cell stays `target` on a side.
+    pub cells: [[f32; 4]; 16],
+    pub clip: [f32; 4],
+    pub max_scroll: f32,
+    pub status: [f32; 4],
+    /// 2 when the status panel is wide enough for two attribute columns.
+    pub stat_cols: u32,
+}
+
+impl GearLayout {
+    pub fn visible(&self, scroll: f32) -> Vec<(usize, [f32; 4])> {
+        let s = scroll.clamp(0.0, self.max_scroll);
+        self.cells
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let rect = [r[0], r[1] - s, r[2], r[3]];
+                fully_inside(rect, self.clip).then_some((i, rect))
+            })
+            .collect()
+    }
+}
+
+pub fn gear_layout(layout: &ScreenLayout) -> GearLayout {
+    let t = layout.target;
+    let body = layout.body;
+    let line = 16.0_f32;
+    let name = [body[0], body[1], body[2], line.min(body[3])];
+    let rest_y = name[1] + name[3];
+    let rest_h = (body[1] + body[3] - rest_y).max(1.0);
+    let cell = t;
     let grid_w = cell * 4.0;
     let grid_h = cell * 4.0;
-    let top = body[1] + target * 0.45;
-    if body[2] >= grid_w + target * 3.0 && body[3] >= grid_h {
-        let grid = [body[0], top, grid_w, grid_h];
-        let status = [body[0] + grid_w + 6.0, body[1], (body[2] - grid_w - 8.0).max(1.0), body[3]];
-        (grid, status)
+    let (clip, status) = if body[2] >= grid_w + t * 3.0 + 6.0 {
+        let clip = [body[0], rest_y, grid_w, rest_h];
+        let status = [body[0] + grid_w + 6.0, rest_y, (body[2] - grid_w - 6.0).max(1.0), rest_h];
+        (clip, status)
     } else {
-        let grid = [body[0], top, grid_w.min(body[2]), grid_h];
-        let y = top + grid_h + 4.0;
+        let status_h = line.min(rest_h * 0.45).max(1.0);
+        let gh = (rest_h - status_h).max(1.0);
+        let clip = [body[0], rest_y, grid_w.min(body[2]), gh];
+        let y = clip[1] + clip[3];
         let status = [body[0], y, body[2], (body[1] + body[3] - y).max(1.0)];
-        (grid, status)
+        (clip, status)
+    };
+    let mut cells = [[0.0; 4]; 16];
+    for slot in 0..16 {
+        let (col, row) = crate::client::thor::grid_cell(slot);
+        cells[slot] = [clip[0] + col as f32 * cell, clip[1] + row as f32 * cell, cell, cell];
+    }
+    let max_scroll = (grid_h - clip[3]).max(0.0);
+    let stat_cols = if status[2] >= t * 5.0 { 2 } else { 1 };
+    GearLayout { name, cells, clip, max_scroll, status, stat_cols }
+}
+
+pub struct ItemsLayout {
+    pub count: [f32; 4],
+    pub gil: [f32; 4],
+    pub sort: [f32; 4],
+    pub bags: Vec<[f32; 4]>,
+    pub bag_clip: [f32; 4],
+    pub bag_max: f32,
+    pub list: [f32; 4],
+    pub rail: bool,
+}
+
+impl ItemsLayout {
+    pub fn visible_bags(&self, scroll: f32) -> Vec<(usize, [f32; 4])> {
+        let s = scroll.clamp(0.0, self.bag_max);
+        self.bags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let rect = if self.rail { [r[0], r[1] - s, r[2], r[3]] } else { [r[0] - s, r[1], r[2], r[3]] };
+                fully_inside(rect, self.bag_clip).then_some((i, rect))
+            })
+            .collect()
     }
 }
 
-/// Letter keys per row, and whether the key block is taller than `avail_h` (the page scrolls).
-pub fn key_plan(body_w: f32, avail_h: f32, target: f32, letters: u32) -> (u32, bool) {
-    let per = ((body_w - 4.0) / target.max(1.0)).floor().max(1.0) as u32;
-    let per = per.min(10).max(1);
-    let rows = letters.div_ceil(per) + 1;
-    let scroll = rows as f32 * target > avail_h + 0.5;
-    (per, scroll)
+pub fn items_layout(layout: &ScreenLayout, bags: usize) -> ItemsLayout {
+    let t = layout.target;
+    let g = layout.gap;
+    let body = layout.body;
+    let rail_w = t * 3.2;
+    let rail = layout.rails && body[2] >= rail_w + t * 4.0;
+    let sort_w = t * 2.4;
+    if rail {
+        let header_h = t * 2.0 + g;
+        let count = [body[0], body[1], rail_w, t];
+        let gil = [body[0], body[1] + t, rail_w, t];
+        let clip = [body[0], body[1] + header_h, rail_w, (body[3] - header_h).max(1.0)];
+        let mut bag_rects = Vec::with_capacity(bags);
+        for i in 0..bags {
+            bag_rects.push([clip[0], clip[1] + i as f32 * t, rail_w, t]);
+        }
+        let bag_max = (bags as f32 * t - clip[3]).max(0.0);
+        let list = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
+        // Sort sits in the content's top-left so the rail stays a bag list. It is target-tall.
+        let sort = [list[0], list[1], sort_w.min(list[2]), t];
+        let list = [list[0], list[1] + t, list[2], (list[3] - t).max(1.0)];
+        return ItemsLayout { count, gil, sort, bags: bag_rects, bag_clip: clip, bag_max, list, rail: true };
+    }
+    // Three rows (count, sort, bags) only when the list still has room under them.
+    // A short page puts count, gil and sort on one row, then the bags, then the list.
+    let stacked = body[3] >= t * 3.0 + g;
+    let (count, gil, sort, clip) = if stacked {
+        (
+            [body[0], body[1], (body[2] * 0.45).max(t), t],
+            [body[0] + body[2] * 0.55, body[1], (body[2] * 0.45).max(1.0), t],
+            [body[0], body[1] + t, sort_w.min(body[2]), t],
+            [body[0], body[1] + t * 2.0, body[2], t],
+        )
+    } else {
+        let w3 = body[2] / 3.0;
+        (
+            [body[0], body[1], w3, t],
+            [body[0] + w3, body[1], w3, t],
+            [body[0] + w3 * 2.0, body[1], (body[2] - w3 * 2.0).max(1.0), t],
+            [body[0], body[1] + t, body[2], t.min((body[3] - t).max(0.0))],
+        )
+    };
+    let cell = (t * 2.4).max(t);
+    let mut bag_rects = Vec::with_capacity(bags);
+    for i in 0..bags {
+        bag_rects.push([clip[0] + i as f32 * (cell + g), clip[1], cell, t]);
+    }
+    let bag_max = (bags as f32 * (cell + g) - g - clip[2]).max(0.0);
+    let list_y = clip[1] + clip[3];
+    let list_h = (body[1] + body[3] - list_y).max(0.0);
+    let list = [body[0], list_y.min(body[1] + body[3]), body[2], list_h];
+    ItemsLayout { count, gil, sort, bags: bag_rects, bag_clip: clip, bag_max, list, rail: false }
+}
+
+pub struct WikiLayout {
+    pub search: [f32; 4],
+    pub back: [f32; 4],
+    pub forward: [f32; 4],
+    pub home: [f32; 4],
+    pub go: [f32; 4],
+    pub links: Vec<[f32; 4]>,
+    pub web: [f32; 4],
+    pub keys: Option<[f32; 4]>,
+}
+
+pub fn wiki_layout(layout: &ScreenLayout, links: usize, search_on: bool) -> WikiLayout {
+    let t = layout.target;
+    let g = layout.gap;
+    let body = layout.body;
+    let rail_w = t * 2.0;
+    let rail = layout.rails && body[2] >= rail_w + t * 4.0 && body[3] >= t * 5.0;
+    let (back, forward, home, go, search, content) = if rail {
+        let x = body[0];
+        let step = t + g;
+        let btn = |i: f32| [x, body[1] + i * step, rail_w, t];
+        let (back, forward, home, go) = (btn(0.0), btn(1.0), btn(2.0), btn(3.0));
+        let content = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
+        let search = [content[0], content[1], content[2], t];
+        (back, forward, home, go, search, [content[0], content[1] + t, content[2], (content[3] - t).max(1.0)])
+    } else {
+        // Search on its own row, then four thumb-sized buttons. Narrow panels cannot share one row.
+        let search = [body[0], body[1], body[2], t];
+        let y = body[1] + t;
+        let bw = body[2] / 4.0;
+        let back = [body[0], y, bw, t];
+        let forward = [body[0] + bw, y, bw, t];
+        let home = [body[0] + bw * 2.0, y, bw, t];
+        let go = [body[0] + bw * 3.0, y, bw, t];
+        let top = t * 2.0;
+        (back, forward, home, go, search, [body[0], body[1] + top, body[2], (body[3] - top).max(1.0)])
+    };
+    let show_links = links > 0 && content[3] >= t * 4.0;
+    let (links, after) = if show_links {
+        let clip = [content[0], content[1], content[2], t];
+        let cell = (t * 3.0).max(t);
+        let mut rects = Vec::new();
+        let mut x = clip[0];
+        for _ in 0..links {
+            let room = clip[0] + clip[2] - x;
+            if room + 0.4 < t {
+                break;
+            }
+            rects.push([x, clip[1], cell.min(room), t]);
+            x += cell + g;
+        }
+        let y = clip[1] + t;
+        (rects, [content[0], y, content[2], (content[1] + content[3] - y).max(1.0)])
+    } else {
+        (Vec::new(), content)
+    };
+    let keys = if search_on {
+        let h = search_keyboard_h(after[3], t);
+        Some([after[0], after[1] + after[3] - h, after[2], h])
+    } else {
+        None
+    };
+    let web = match keys {
+        Some(k) => [after[0], after[1], after[2], (k[1] - after[1]).max(0.0)],
+        None => after,
+    };
+    WikiLayout { search, back, forward, home, go, links, web, keys }
+}
+
+/// Preview, channel chips, keys and shortcut chips for one keyboard page.
+pub struct KeysLayout {
+    pub preview: [f32; 4],
+    pub channels: Vec<[f32; 4]>,
+    /// False: channel rects scroll with the keys (y is in the key coordinate).
+    pub channels_pinned: bool,
+    /// Unscrolled key rects. `visible` drops any key that is not fully inside the clip.
+    pub keys: Vec<(KeyId, [f32; 4])>,
+    pub clip: [f32; 4],
+    pub max_scroll: f32,
+    /// Chip rects. Pinned ones are on screen. Otherwise they scroll with the keys.
+    pub chips: Vec<[f32; 4]>,
+    pub chips_pinned: bool,
+    /// Letter page uses the QWERTY stagger. The layout test reads this.
+    #[allow(dead_code)]
+    pub stagger: bool,
+    /// Key width actually used (8 mm when a row fits, otherwise `target`).
+    #[allow(dead_code)]
+    pub key: f32,
+}
+
+impl KeysLayout {
+    pub fn visible(&self, scroll: f32) -> Vec<(KeyId, [f32; 4])> {
+        let s = scroll.clamp(0.0, self.max_scroll);
+        self.keys
+            .iter()
+            .filter_map(|(id, r)| {
+                let rect = [r[0], r[1] - s, r[2], r[3]];
+                fully_inside(rect, self.clip).then_some((*id, rect))
+            })
+            .collect()
+    }
+
+    pub fn visible_channels(&self, scroll: f32) -> Vec<(usize, [f32; 4])> {
+        if self.channels_pinned {
+            return self.channels.iter().copied().enumerate().collect();
+        }
+        let s = scroll.clamp(0.0, self.max_scroll);
+        self.channels
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let rect = [r[0], r[1] - s, r[2], r[3]];
+                fully_inside(rect, self.clip).then_some((i, rect))
+            })
+            .collect()
+    }
+
+    pub fn visible_chips(&self, scroll: f32) -> Vec<(usize, [f32; 4])> {
+        if self.chips_pinned {
+            return self.chips.iter().copied().enumerate().collect();
+        }
+        let s = scroll.clamp(0.0, self.max_scroll);
+        self.chips
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let rect = [r[0], r[1] - s, r[2], r[3]];
+                fully_inside(rect, self.clip).then_some((i, rect))
+            })
+            .collect()
+    }
+}
+
+const ROW_NUM: &str = "1234567890";
+const ROW_Q: &str = "qwertyuiop";
+const ROW_A: &str = "asdfghjkl";
+const ROW_Z: &str = "zxcvbnm";
+
+fn letter_ids(sym: bool) -> Vec<KeyId> {
+    if !sym {
+        let mut ids: Vec<KeyId> =
+            ROW_NUM.chars().chain(ROW_Q.chars()).chain(ROW_A.chars()).chain(ROW_Z.chars()).map(KeyId::Char).collect();
+        ids.extend([KeyId::Shift, KeyId::Caps, KeyId::Sym, KeyId::Space, KeyId::Back, KeyId::Enter]);
+        return ids;
+    }
+    let symbols = [
+        '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '<', '>',
+        '?', '{', '}', '|', '_', '+', '~', '`',
+    ];
+    let mut ids: Vec<KeyId> = symbols.into_iter().map(KeyId::Char).collect();
+    ids.extend([KeyId::Sym, KeyId::Space, KeyId::Back, KeyId::Enter]);
+    ids
+}
+
+fn place_row(ids: &[KeyId], widths: &[f32], x: f32, y: f32, h: f32, gap: f32) -> Vec<(KeyId, [f32; 4])> {
+    let mut out = Vec::with_capacity(ids.len());
+    let mut x = x;
+    for (id, w) in ids.iter().zip(widths) {
+        out.push((*id, [x, y, *w, h]));
+        x += *w + gap;
+    }
+    out
+}
+
+pub fn keys_layout(layout: &ScreenLayout, area: [f32; 4], search: bool, sym: bool, chips: usize) -> KeysLayout {
+    let t = layout.target;
+    let g = layout.gap;
+    let preview_h = t.min(area[3]);
+    let preview = [area[0], area[1], area[2], preview_h];
+    let below = [area[0], preview[1] + preview[3], area[2], (area[3] - preview_h).max(1.0)];
+    let channel_w = t * 2.2;
+    let chip_w = t * 3.2;
+    let stagger_w = t * 10.0 + g * 9.0;
+    let channel_rail = !search && layout.rails && below[2] >= channel_w + stagger_w + g && below[3] >= t * 6.0;
+    let (mut channels, channels_pinned, content) = if search {
+        (Vec::new(), true, below)
+    } else if channel_rail {
+        let mut channels = Vec::with_capacity(6);
+        for i in 0..6 {
+            channels.push([below[0], below[1] + i as f32 * t, channel_w, t]);
+        }
+        let content = [below[0] + channel_w, below[1], (below[2] - channel_w).max(1.0), below[3]];
+        (channels, true, content)
+    } else {
+        (Vec::new(), false, below)
+    };
+    let chip_rail =
+        !search && chips > 0 && layout.rails && content[2] >= chip_w + stagger_w + g && content[3] >= chips as f32 * t;
+    // A pinned chip row only when a key row still fits under it.
+    let chip_row = !search && chips > 0 && !chip_rail && content[3] >= t * 2.0;
+    let (clip, mut chip_list, chips_pinned) = if chip_rail {
+        let clip = [content[0], content[1], (content[2] - chip_w).max(1.0), content[3]];
+        let mut list = Vec::with_capacity(chips);
+        for i in 0..chips {
+            list.push([clip[0] + clip[2], content[1] + i as f32 * t, chip_w, t]);
+        }
+        (clip, list, true)
+    } else if chip_row {
+        let clip = [content[0], content[1], content[2], (content[3] - t).max(t)];
+        let cell = t.max(chip_w.min(content[2]));
+        let mut list = Vec::with_capacity(chips);
+        let y = content[1] + content[3] - t;
+        for i in 0..chips {
+            list.push([content[0] + i as f32 * (cell + g), y, cell.min(content[2]), t]);
+        }
+        // Wider than the row: stack them into the key scroll instead of hanging off the side.
+        let fits = list.last().is_none_or(|r| r[0] + r[2] <= content[0] + content[2] + 0.4);
+        if fits { (clip, list, true) } else { (content, Vec::new(), false) }
+    } else {
+        (content, Vec::new(), false)
+    };
+    let fit = (clip[2] - 9.0 * g) / 10.0;
+    let stagger = !sym && fit + 0.05 >= t;
+    let kw = if stagger { fit.min(layout.key.max(t)).max(t) } else { t };
+    // Square when the page is tall enough. A short page keeps the width and uses a shorter key that
+    // is still at least a target, so a row can sit fully inside the clip.
+    let kh = if clip[3] + 0.4 >= t { kw.min(clip[3]) } else { t.min(clip[3]).max(1.0) };
+    let mut keys = Vec::new();
+    if stagger {
+        let row_w = 10.0 * kw + 9.0 * g;
+        let x0 = clip[0] + (clip[2] - row_w).max(0.0) / 2.0;
+        let mut y = clip[1];
+        let nums: Vec<KeyId> = ROW_NUM.chars().map(KeyId::Char).collect();
+        let qs: Vec<KeyId> = ROW_Q.chars().map(KeyId::Char).collect();
+        let a_s: Vec<KeyId> = ROW_A.chars().map(KeyId::Char).collect();
+        let zs: Vec<KeyId> = ROW_Z.chars().map(KeyId::Char).collect();
+        keys.extend(place_row(&nums, &vec![kw; 10], x0, y, kh, g));
+        y += kh + g;
+        keys.extend(place_row(&qs, &vec![kw; 10], x0, y, kh, g));
+        y += kh + g;
+        keys.extend(place_row(&a_s, &vec![kw; 9], x0 + kw * 0.5, y, kh, g));
+        y += kh + g;
+        let z_ids = std::iter::once(KeyId::Shift).chain(zs).chain(std::iter::once(KeyId::Back)).collect::<Vec<_>>();
+        let mut z_w = vec![kw; z_ids.len()];
+        // Nine keys and eight gaps, widened so the row matches the ten-key row.
+        z_w[0] = kw * 1.5 + g * 0.5;
+        *z_w.last_mut().unwrap() = kw * 1.5 + g * 0.5;
+        keys.extend(place_row(&z_ids, &z_w, x0, y, kh, g));
+        y += kh + g;
+        let bot = [KeyId::Sym, KeyId::Caps, KeyId::Space, KeyId::Enter];
+        let space = 5.0 * kw + 6.0 * g;
+        let bot_w = [kw * 1.5, kw * 1.5, space, kw * 2.0];
+        keys.extend(place_row(&bot, &bot_w, x0, y, kh, g));
+    } else {
+        let ids = letter_ids(sym);
+        let per = ((clip[2] + g) / (t + g)).floor().max(1.0) as usize;
+        let per = per.max(1);
+        let mut y = clip[1];
+        for chunk in ids.chunks(per) {
+            let widths = vec![t; chunk.len()];
+            keys.extend(place_row(chunk, &widths, clip[0], y, kh, g));
+            y += kh + g;
+        }
+    }
+    if !channels_pinned && !search {
+        let (rects, h) = grid_flow(6, [clip[0], clip[1]], clip[2], t, g);
+        channels = rects;
+        if h > 0.0 {
+            for (_, r) in &mut keys {
+                r[1] += h + g;
+            }
+        }
+    }
+    if !chips_pinned && chips > 0 {
+        let y = keys.iter().map(|(_, r)| r[1] + r[3]).fold(clip[1], f32::max) + g;
+        let cell_w = t.max(chip_w.min(clip[2]));
+        for i in 0..chips {
+            chip_list.push([clip[0], y + i as f32 * (t + g), cell_w, t]);
+        }
+    }
+    let block_bottom = keys
+        .iter()
+        .map(|(_, r)| r[1] + r[3])
+        .chain(channels.iter().filter(|_| !channels_pinned).map(|r| r[1] + r[3]))
+        .chain(chip_list.iter().filter(|_| !chips_pinned).map(|r| r[1] + r[3]))
+        .fold(clip[1], f32::max);
+    let max_scroll = (block_bottom - (clip[1] + clip[3])).max(0.0);
+    KeysLayout {
+        preview,
+        channels,
+        channels_pinned,
+        keys,
+        clip,
+        max_scroll,
+        chips: chip_list,
+        chips_pinned,
+        stagger,
+        key: if stagger { kw } else { t },
+    }
+}
+
+/// One party row is a single line on a wide page, and two lines when the page is too narrow for HP and MP.
+pub fn party_step(width: f32) -> f32 {
+    if width >= 280.0 { 20.0 } else { 36.0 }
+}
+
+/// How far the member list scrolls. The target line stays put; members move under it.
+pub fn party_max_scroll(body: [f32; 4], members: usize) -> f32 {
+    let content = 18.0 + members as f32 * party_step(body[2]);
+    (content - body[3]).max(0.0)
+}
+
+/// Y of member `i` before the page clip. `scroll` is already clamped to `party_max_scroll`.
+pub fn party_member_y(body: [f32; 4], index: usize, scroll: f32) -> f32 {
+    body[1] + 18.0 + index as f32 * party_step(body[2]) - scroll.max(0.0)
+}
+
+/// The item card, kept inside the page so it cannot cover a tab bar.
+pub fn help_frame(body: [f32; 4], target: f32, rows: usize) -> [f32; 4] {
+    let natural = 8.0 + 16.0 * rows as f32 + target;
+    let cap = (target * 12.0).max(target);
+    let fw = (body[2] - 8.0).max(1.0).min(cap).min(body[2].max(1.0));
+    let fh = natural.min(body[3]).max(1.0);
+    let x = body[0] + (body[2] - fw).max(0.0) / 2.0;
+    let y = body[1] + (body[3] - fh).max(0.0) / 2.0;
+    [x, y, fw, fh]
 }
 
 pub fn to_layout(px: [f32; 2], screen: [u32; 2], layout: [u32; 2]) -> [f32; 2] {
@@ -277,6 +853,40 @@ pub fn place_labels(dots: &[(f32, f32, f32, f32)], line_h: f32) -> Vec<Option<(f
 mod tests {
     use super::*;
 
+    fn inside_panel(r: [f32; 4], l: &ScreenLayout) -> bool {
+        let (w, h) = (l.size[0] as f32, l.size[1] as f32);
+        r[2] > 0.0 && r[3] > 0.0 && r[0] >= -0.6 && r[1] >= -0.6 && r[0] + r[2] <= w + 0.6 && r[1] + r[3] <= h + 0.6
+    }
+
+    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] - 0.4 && b[0] < a[0] + a[2] - 0.4 && a[1] < b[1] + b[3] - 0.4 && b[1] < a[1] + a[3] - 0.4
+    }
+
+    fn no_overlap(rects: &[[f32; 4]]) {
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                assert!(!overlaps(rects[i], rects[j]), "{:?} overlaps {:?}", rects[i], rects[j]);
+            }
+        }
+    }
+
+    fn big(r: [f32; 4], target: f32) -> bool {
+        r[2] + 0.6 >= target && r[3] + 0.6 >= target
+    }
+
+    /// Scroll samples that bring every unscrolled rect fully into `clip` when the rect fits.
+    fn scrolls(max: f32, step: f32) -> Vec<f32> {
+        let mut out = vec![0.0];
+        let step = step.max(1.0);
+        let mut s = step;
+        while s < max {
+            out.push(s);
+            s += step;
+        }
+        out.push(max);
+        out
+    }
+
     #[test]
     fn layouts_keep_a_7mm_target_and_fill_the_page() {
         let sizes = [[1240u32, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]];
@@ -286,25 +896,251 @@ mod tests {
                 let touch = l.scale * l.target;
                 let need = mm_to_px(7.0, density);
                 assert!(touch + 0.6 >= need, "{px:?} d={density} touch={touch} need={need} {l:?}");
-                assert!(l.body[2] + 8.0 >= l.size[0] as f32, "map width {l:?}");
-                assert!(l.body[1] + 0.1 >= l.tab_h, "body below tabs {l:?}");
-                assert!(l.body[1] + l.body[3] <= l.size[1] as f32 + 1.0, "body inside panel {l:?}");
-                let portrait = px[1] > px[0];
-                let narrow = px[0] <= 720;
-                if portrait || narrow {
-                    match l.tabs {
-                        TabMode::Menu => {}
-                        TabMode::Wrap { rows, .. } => assert!(rows >= 2, "portrait/narrow wraps {px:?} {l:?}"),
-                    }
+                assert!(l.body[2] + 0.6 >= l.size[0] as f32, "page fills the width {l:?}");
+                assert!(l.body[1] + 0.1 >= l.tab_h, "body below the top bar {l:?}");
+                assert!(l.body[1] + l.body[3] <= l.size[1] as f32 + 0.6, "body inside {l:?}");
+                assert_eq!(l.portrait, px[1] > px[0]);
+                if l.portrait {
+                    assert!(!l.rails, "portrait has no side rail {px:?}");
+                }
+                if !l.menu {
+                    assert!(l.bottom[3] + 0.1 >= l.target, "bottom bar {l:?}");
+                    assert!((l.body[1] + l.body[3] - l.bottom[1]).abs() < 0.6, "body meets the bottom bar");
                 }
             }
         }
         let wide = screen_layout([1920, 1080], 2.5);
-        assert_eq!(wide.tabs, TabMode::Wrap { rows: 1, cols: TAB_COUNT }, "{wide:?}");
+        assert!(!wide.menu && !wide.portrait && wide.rails, "{wide:?}");
         let tall = screen_layout([1080, 1920], 2.5);
-        assert!(tall.portrait && matches!(tall.tabs, TabMode::Wrap { rows: 2, .. } | TabMode::Menu));
-        let square = screen_layout([720, 720], 3.0);
-        assert!(matches!(square.tabs, TabMode::Menu | TabMode::Wrap { rows: 2.., .. }), "{square:?}");
+        assert!(tall.portrait && !tall.rails && !tall.menu, "{tall:?}");
+        let phone = screen_layout([800, 480], 3.0);
+        assert!(phone.menu, "a short panel uses the menu {phone:?}");
+    }
+
+    #[test]
+    fn every_tab_stays_inside_and_targets_are_thumb_sized() {
+        let sizes = [[1240u32, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]];
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in sizes {
+                let l = screen_layout(px, density);
+                let t = l.target;
+                let frame = bars(&l);
+                let mut chrome = Vec::new();
+                if let Some(b) = frame.menu_button {
+                    assert!(big(b, t) && inside_panel(b, &l), "menu button {b:?} {l:?}");
+                    chrome.push(b);
+                }
+                for (_, r) in &frame.tabs {
+                    assert!(big(*r, t) && inside_panel(*r, &l), "tab {r:?} {px:?} d={density}");
+                    chrome.push(*r);
+                }
+                for s in scrolls(frame.menu_max, t) {
+                    let rows = frame.visible_menu(s);
+                    let mut rects = chrome.clone();
+                    for (_, r) in &rows {
+                        assert!(big(*r, t.min(l.body[2])) && inside_panel(*r, &l), "menu row {r:?}");
+                        // A short menu fallback can be narrower than a target only when the page is.
+                        if l.body[2] + 0.6 >= t {
+                            assert!(r[2] + 0.6 >= t && r[3] + 0.6 >= t, "menu target {r:?}");
+                        }
+                        rects.push(*r);
+                    }
+                    no_overlap(&rects);
+                }
+                if !frame.menu.is_empty() {
+                    let mut seen = vec![false; frame.menu.len()];
+                    for s in scrolls(frame.menu_max, t * 0.5) {
+                        for (id, _) in frame.visible_menu(s) {
+                            seen[id as usize] = true;
+                        }
+                    }
+                    assert!(seen.iter().all(|on| *on), "menu entries reachable {px:?} d={density} {seen:?}");
+                }
+
+                for tab in 0..TAB_COUNT {
+                    let mut rects = chrome.clone();
+                    let mut web = None;
+                    match tab {
+                        0 => {
+                            let m = map_layout(&l);
+                            for r in m.zoom.iter().chain(m.filters.iter()) {
+                                assert!(big(*r, t) && inside_panel(*r, &l), "map control {r:?}");
+                                rects.push(*r);
+                            }
+                            assert!(inside_panel(m.map, &l), "map picture outside {px:?}");
+                            rects.push(m.map);
+                        }
+                        2 => {
+                            let n = 6;
+                            let max = party_max_scroll(l.body, n);
+                            let step = party_step(l.body[2]);
+                            for i in 0..n {
+                                let align = (party_member_y(l.body, i, 0.0) - (l.body[1] + 18.0)).clamp(0.0, max);
+                                let y = party_member_y(l.body, i, align);
+                                let room = (l.body[1] + l.body[3] - y).min(step);
+                                assert!(room > 8.0 || l.body[3] < 28.0, "party member {i} off the page {px:?}");
+                                let shown = [l.body[0], y.max(l.body[1]), l.body[2], room.max(0.0)];
+                                if shown[3] > 0.5 {
+                                    assert!(inside_panel(shown, &l), "party row {shown:?}");
+                                }
+                            }
+                        }
+                        1 => {
+                            let g = gear_layout(&l);
+                            assert!(inside_panel(g.name, &l) && inside_panel(g.status, &l));
+                            rects.push(g.name);
+                            rects.push(g.status);
+                            let mut seen = [false; 16];
+                            for s in scrolls(g.max_scroll, t * 0.5) {
+                                for (i, r) in g.visible(s) {
+                                    assert!(big(r, t) && inside_panel(r, &l), "gear {r:?}");
+                                    rects.push(r);
+                                    seen[i] = true;
+                                }
+                                no_overlap(&rects);
+                                rects.truncate(chrome.len() + 2);
+                            }
+                            assert!(seen.iter().all(|on| *on), "gear slots reachable {px:?} d={density}");
+                            continue;
+                        }
+                        3 => {
+                            let items = items_layout(&l, 6);
+                            for r in [items.count, items.gil, items.sort] {
+                                assert!(big(r, t) && inside_panel(r, &l), "items chrome {r:?}");
+                                rects.push(r);
+                            }
+                            let mut seen = 0;
+                            for s in scrolls(items.bag_max, t * 0.5) {
+                                for (_, r) in items.visible_bags(s) {
+                                    assert!(r[2] + 0.6 >= t && r[3] + 0.6 >= t && inside_panel(r, &l));
+                                    seen += 1;
+                                }
+                            }
+                            assert!(seen >= 6, "bags reachable {px:?}");
+                            assert!(inside_panel(items.list, &l));
+                            rects.push(items.list);
+                        }
+                        4 => {
+                            let k = keys_layout(&l, l.body, false, false, 2);
+                            assert!(inside_panel(k.preview, &l), "preview");
+                            rects.push(k.preview);
+                            assert!(k.key + 0.6 >= t, "key size {}", k.key);
+                            let mut seen = vec![false; k.keys.len()];
+                            for (n, (_, home)) in k.keys.iter().enumerate() {
+                                let top = (home[1] - k.clip[1]).clamp(0.0, k.max_scroll);
+                                let bot = (home[1] + home[3] - (k.clip[1] + k.clip[3])).clamp(0.0, k.max_scroll);
+                                for s in [top, bot] {
+                                    if let Some((_, hit)) = k
+                                        .visible(s)
+                                        .into_iter()
+                                        .find(|(_, r)| (r[0] - home[0]).abs() < 0.2 && (r[2] - home[2]).abs() < 0.2)
+                                    {
+                                        seen[n] = true;
+                                        assert!(big(hit, t), "key {hit:?} clip {:?}", k.clip);
+                                        break;
+                                    }
+                                }
+                            }
+                            for s in scrolls(k.max_scroll, (k.key * 0.5).max(1.0)) {
+                                let mut at = rects.clone();
+                                for (_, r) in k.visible_channels(s) {
+                                    assert!(big(r, t) && inside_panel(r, &l), "channel {r:?}");
+                                    at.push(r);
+                                }
+                                for (_, r) in k.visible_chips(s) {
+                                    assert!(r[2] + 0.6 >= t && r[3] + 0.6 >= t && inside_panel(r, &l), "chip {r:?}");
+                                    at.push(r);
+                                }
+                                for (_, r) in k.visible(s) {
+                                    assert!(inside_panel(r, &l));
+                                    at.push(r);
+                                }
+                                no_overlap(&at);
+                            }
+                            assert!(
+                                seen.iter().all(|on| *on),
+                                "keys reachable {px:?} d={density} stagger {}",
+                                k.stagger
+                            );
+                            let chips_seen = k
+                                .chips
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, home)| {
+                                    if k.chips_pinned {
+                                        return true;
+                                    }
+                                    let top = (home[1] - k.clip[1]).clamp(0.0, k.max_scroll);
+                                    k.visible_chips(top).iter().any(|(n, _)| n == i)
+                                })
+                                .count();
+                            assert_eq!(chips_seen, k.chips.len(), "chips reachable {px:?} d={density}");
+                            let ch_seen = k
+                                .channels
+                                .iter()
+                                .enumerate()
+                                .filter(|(i, home)| {
+                                    if k.channels_pinned {
+                                        return true;
+                                    }
+                                    let top = (home[1] - k.clip[1]).clamp(0.0, k.max_scroll);
+                                    k.visible_channels(top).iter().any(|(n, _)| n == i)
+                                })
+                                .count();
+                            assert_eq!(ch_seen, k.channels.len(), "channels reachable {px:?} d={density}");
+                            if px == [1240, 1080] && density <= 2.5 {
+                                assert!(k.stagger, "Thor panel should stagger keys at density {density}");
+                            }
+                            continue;
+                        }
+                        5 => {
+                            let w = wiki_layout(&l, 3, false);
+                            for r in [w.search, w.back, w.forward, w.home, w.go] {
+                                assert!(big(r, t) && inside_panel(r, &l), "wiki {r:?}");
+                                rects.push(r);
+                            }
+                            assert!(inside_panel(w.web, &l), "web");
+                            web = Some(w.web);
+                            let typing = wiki_layout(&l, 3, true);
+                            let band = typing.keys.expect("search keyboard");
+                            assert!((band[3] - search_keyboard_h(w.web[3], t)).abs() < 0.6, "keyboard height");
+                            assert!(inside_panel(band, &l) && inside_panel(typing.web, &l));
+                            assert!(!overlaps(typing.web, band), "web covers keys");
+                            for bar in [l.top, l.bottom] {
+                                if bar[3] > 1.0 {
+                                    assert!(!overlaps(w.web, bar), "web covers a bar");
+                                    assert!(!overlaps(typing.web, bar), "web covers a bar while searching");
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(web) = web {
+                        for r in &rects {
+                            assert!(!overlaps(web, *r), "web covers {r:?}");
+                        }
+                    }
+                    no_overlap(&rects);
+                }
+                let card = help_frame(l.body, t, 12);
+                assert!(inside_panel(card, &l), "item card {card:?} body {:?}", l.body);
+                assert!(!overlaps(card, l.top), "item card covers the top bar");
+                if l.bottom[3] > 1.0 {
+                    assert!(!overlaps(card, l.bottom), "item card covers the bottom bar");
+                }
+                let bh = t.min(card[3]).max(1.0);
+                let bw = bh.min(card[2]);
+                let close = [
+                    (card[0] + card[2] - bw - 2.0).max(card[0]),
+                    card[1] + 2.0,
+                    bw,
+                    (bh * 0.85).min((card[3] - 4.0).max(1.0)),
+                ];
+                assert!(inside_panel(close, &l), "close {close:?}");
+                let page = [card[0] + 4.0, (card[1] + card[3] - bh).max(card[1]), bw, close[3]];
+                assert!(inside_panel(page, &l), "page button {page:?}");
+            }
+        }
     }
 
     #[test]

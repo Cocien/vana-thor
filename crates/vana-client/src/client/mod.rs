@@ -17160,10 +17160,11 @@ impl App {
                                     s.dirty = false;
                                     let was_second = self.cfg.second_screen;
                                     s.s.store(&mut self.cfg);
-                                    if self.cfg.second_screen != was_second
-                                        && let Err(e) = self.cfg.save()
-                                    {
-                                        log::warn!("saving the config: {e:#}");
+                                    if self.cfg.second_screen != was_second {
+                                        self.cfg.second_screen_user = true;
+                                        if let Err(e) = self.cfg.save() {
+                                            log::warn!("saving the config: {e:#}");
+                                        }
                                     }
                                     // The lobby has one volume (0xa8): the row changed sets both.
                                     let old = self.lobby_values.get(0xa8);
@@ -18198,10 +18199,11 @@ impl App {
                     let was_second = self.cfg.second_screen;
                     s.s.store(&mut self.cfg);
                     // The toggle has to hit disk before a recents swipe can kill the process.
-                    if self.cfg.second_screen != was_second
-                        && let Err(e) = self.cfg.save()
-                    {
-                        log::warn!("saving the config: {e:#}");
+                    if self.cfg.second_screen != was_second {
+                        self.cfg.second_screen_user = true;
+                        if let Err(e) = self.cfg.save() {
+                            log::warn!("saving the config: {e:#}");
+                        }
                     }
                     apply = true;
                     // UI Setup's Reset: this character's saved places go; From: another setup copied in; the row reads As
@@ -22143,7 +22145,10 @@ impl ApplicationHandler for App {
         #[cfg(target_os = "android")]
         {
             // Recents swipe pauses the activity, then kills the process. Flush before that.
-            if let Err(e) = self.cfg.save() {
+            // An unreadable file is left alone until something in this session changed it.
+            if self.cfg.save_on_suspend()
+                && let Err(e) = self.cfg.save()
+            {
                 log::warn!("saving the config: {e:#}");
             }
             self.android_drop_surface();

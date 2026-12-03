@@ -519,6 +519,10 @@ pub struct Config {
     /// Default on, including configs saved before this field existed. Off leaves the app as a single screen.
     #[serde(default = "default_on")]
     pub second_screen: bool,
+    /// The player turned Second screen on or off. A phone that never touched the row does not toast about a
+    /// missing display. Default off, so an older config (the feature already on) stays quiet.
+    #[serde(default)]
+    pub second_screen_user: bool,
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
@@ -537,6 +541,12 @@ pub struct Config {
     /// (client/screen.rs).
     #[serde(skip)]
     pub first_start: bool,
+    /// The file was read, or there was no file. An unreadable file stays put until the player changes something.
+    #[serde(skip)]
+    pub loaded_ok: bool,
+    /// `for_disk` JSON just after load. A pause saves only when this differs or `loaded_ok` is set.
+    #[serde(skip)]
+    pub suspend_baseline: String,
     /// FFXiMain's options by config id (the in-game and lobby Config menus).
     pub game: crate::gamecfg::GameConfig,
     /// DAT overlays (not retail; dat::overlay): folders under mods_dir(), highest priority first.
@@ -891,12 +901,15 @@ impl Default for Config {
             retail_aspect: false,
             monitor: String::new(),
             second_screen: true,
+            second_screen_user: false,
             thor_fps_migrated: true,
             thor_pins: Vec::new(),
             thor_recent: Vec::new(),
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,
+            loaded_ok: true,
+            suspend_baseline: String::new(),
             game: Default::default(),
         }
     }
@@ -919,21 +932,46 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Drops password, token, login, username and server fields, and rest-tick models keyed by server.
-fn redact_value(v: &mut serde_json::Value) {
+/// Command history and favourite lists. The text is something the player typed, including /tell targets.
+const HISTORY_KEYS: &[&str] = &["thor_recent", "thor_pins", "modern_recent", "modern_favourites"];
+/// Maps whose keys are character names. The keys are blanked; the values stay.
+const NAMED_MAPS: &[&str] = &["modern_places", "window_opacity", "modern_folded"];
+
+/// Drops secrets and command history, blanks character-name keys, then redacts secrets inside string values.
+/// Numbers are left alone, so a pol id of "1234" cannot rewrite `minimap_span`.
+fn redact_value(v: &mut serde_json::Value, secrets: &[String]) {
     match v {
         serde_json::Value::Object(map) => {
-            map.retain(|k, _| !secret_key(k) && k != "rest_models");
+            map.retain(|k, _| !secret_key(k) && k != "rest_models" && !HISTORY_KEYS.contains(&k.as_str()));
+            if let Some(game) = map.get_mut("game")
+                && let Some(chars) = game.get_mut("characters")
+            {
+                blank_keys(chars);
+            }
+            for key in NAMED_MAPS {
+                if let Some(child) = map.get_mut(*key) {
+                    blank_keys(child);
+                }
+            }
             for child in map.values_mut() {
-                redact_value(child);
+                redact_value(child, secrets);
             }
         }
         serde_json::Value::Array(items) => {
             for child in items {
-                redact_value(child);
+                redact_value(child, secrets);
             }
         }
+        serde_json::Value::String(s) => *s = redact_secrets(s, secrets),
         _ => {}
+    }
+}
+
+fn blank_keys(v: &mut serde_json::Value) {
+    let serde_json::Value::Object(map) = v else { return };
+    let old = std::mem::take(map);
+    for (i, (_, val)) in old.into_iter().enumerate() {
+        map.insert(format!("c{}", i + 1), val);
     }
 }
 
@@ -1019,18 +1057,27 @@ impl Config {
     /// `load`, from `path` (tests). A bad file is copied aside and the defaults are used.
     pub fn load_from(path: &std::path::Path) -> Self {
         let mut c: Self = match std::fs::read(path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                // Copied aside first, so the save that follows can't lose it.
-                let aside = path.with_extension("json.bad");
-                log::error!("{}: {e}; copied to {} and the defaults used", path.display(), aside.display());
-                let _ = std::fs::copy(&path, &aside);
-                Self::default()
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self { first_start: true, ..Self::default() },
+            Ok(b) => serde_json::from_slice(&b).map_or_else(
+                |e| {
+                    // Copied aside first, so the save that follows can't lose it.
+                    let aside = path.with_extension("json.bad");
+                    log::error!("{}: {e}; copied to {} and the defaults used", path.display(), aside.display());
+                    let _ = std::fs::copy(&path, &aside);
+                    Self { loaded_ok: true, ..Self::default() }
+                },
+                |mut parsed: Self| {
+                    // `loaded_ok` is not stored. A successful read may be saved.
+                    parsed.loaded_ok = true;
+                    parsed
+                },
+            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self { first_start: true, loaded_ok: true, ..Self::default() }
+            }
             // There but unreadable: not a first start, so nothing saves over it unprompted.
             Err(e) => {
                 log::error!("{}: {e}; the defaults used", path.display());
-                Self::default()
+                Self { loaded_ok: false, ..Self::default() }
             }
         };
         // A config from before the lists: its one login starts them.
@@ -1051,7 +1098,16 @@ impl Config {
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
         }
+        c.suspend_baseline = serde_json::to_string(&c.for_disk()).unwrap_or_default();
         c
+    }
+
+    /// A pause may write the file when it was read, or when a later change made it differ from that read.
+    pub fn save_on_suspend(&self) -> bool {
+        if self.loaded_ok {
+            return true;
+        }
+        serde_json::to_string(&self.for_disk()).ok().is_some_and(|s| s != self.suspend_baseline)
     }
 
     /// `language` as the client's (an unknown value is English).
@@ -1284,10 +1340,8 @@ impl Config {
     /// config.json for Download, with passwords, tokens, logins, usernames and server addresses removed.
     pub fn redacted_json(&self) -> String {
         let mut v = serde_json::to_value(self.for_disk()).unwrap_or(serde_json::Value::Null);
-        let secrets = self.secret_strings();
-        redact_value(&mut v);
+        redact_value(&mut v, &self.secret_strings());
         let mut text = serde_json::to_string_pretty(&v).unwrap_or_default();
-        text = redact_secrets(&text, &secrets);
         text.push('\n');
         text
     }
@@ -1348,6 +1402,42 @@ mod tests {
         c.set_tool("0034", 3);
         c.low_spec_defaults(GpuClass::LowSpec, [1280, 800], Some([720, 720]));
         assert_eq!((c.tool("0003"), c.tool("0004")), (0, 0));
+    }
+
+    #[test]
+    fn export_keeps_json_and_drops_history_and_names() {
+        let mut c = Config::default();
+        c.pol_id = "1234".into();
+        c.minimap_span = 1234.0;
+        c.thor_recent = vec!["/tell Friend hi".into()];
+        c.thor_pins = vec!["/say hello there".into()];
+        c.modern_places.insert("Character Name".into(), Default::default());
+        c.game.characters.insert("Character Name".into(), Default::default());
+        let red = c.redacted_json();
+        let v: serde_json::Value = serde_json::from_str(&red).expect("export is json");
+        assert_eq!(v["minimap_span"], serde_json::json!(1234.0));
+        assert!(v.get("thor_recent").is_none());
+        assert!(v.get("thor_pins").is_none());
+        assert!(v.get("pol_id").is_none());
+        let places = v["modern_places"].as_object().unwrap();
+        assert!(!places.keys().any(|k| k.contains("Character")));
+        let chars = v["game"]["characters"].as_object().unwrap();
+        assert!(!chars.keys().any(|k| k.contains("Character")));
+        assert!(!red.contains("/tell Friend"));
+    }
+
+    #[test]
+    fn unreadable_config_is_not_a_first_save() {
+        let dir = std::env::temp_dir().join(format!("vana-thor-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.json");
+        let fresh = Config::load_from(&missing);
+        assert!(fresh.loaded_ok && fresh.first_start && fresh.save_on_suspend());
+        let blocked = Config::load_from(&dir);
+        assert!(!blocked.loaded_ok && !blocked.first_start);
+        assert!(!blocked.save_on_suspend());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 2026-11-16: Per Character turned off on Nine's RDM (on there, off everywhere else) left the mod off, the new

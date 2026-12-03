@@ -27,12 +27,16 @@ import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import java.io.ByteArrayInputStream;
 import java.util.ArrayDeque;
 import java.util.HashSet;
+import java.util.Locale;
 
 /**
  * The AYN Thor's second display. Android reports it as another {@link Display}; a {@link Presentation} on that
@@ -45,6 +49,8 @@ public final class ThorScreen {
     private static Activity activity;
     /** Off until Rust has read `Config::second_screen` and called `setSecondScreen`. */
     private static boolean enabled = false;
+    /** The player turned Second screen on. A default-on phone that never touched the row stays quiet. */
+    private static boolean asked = false;
     private static boolean loggedNone;
     private static boolean logged;
     private static DisplayManager displays;
@@ -60,6 +66,85 @@ public final class ThorScreen {
     private static final ArrayDeque<String> LOGS = new ArrayDeque<>();
 
     private ThorScreen() {}
+
+    /** A Thor or an AYN handheld. An ordinary phone does not match. */
+    private static boolean thorLike() {
+        String s = (Build.BRAND + " " + Build.MANUFACTURER + " " + Build.MODEL + " " + Build.DEVICE + " " + Build.PRODUCT)
+                .toLowerCase(Locale.US);
+        return s.contains("thor") || s.contains("ayn");
+    }
+
+    private static final String AD_CSS =
+            "(function(){var s=document.getElementById('thor-ad');if(!s){s=document.createElement('style');s.id='thor-ad';"
+                    + "(document.head||document.documentElement).appendChild(s);}s.textContent="
+                    + "'.ad,.ads,.adsbygoogle,.ad-slot,.top-ad,.ad-banner,[id^=google_ads],[id^=div-gpt],"
+                    + "iframe[src*=\"doubleclick\"],iframe[src*=\"googlesyndication\"]{display:none!important}';})();";
+
+    private static final String[] BLOCKED_HOSTS = {
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "googletagservices.com",
+        "google-analytics.com",
+        "googletagmanager.com",
+        "adservice.google.com",
+        "fundingchoicesmessages.google.com",
+        "connect.facebook.net",
+        "facebook.net",
+        "scorecardresearch.com",
+        "quantserve.com",
+        "amazon-adsystem.com",
+        "adnxs.com",
+        "pubmatic.com",
+        "rubiconproject.com",
+        "criteo.com",
+        "taboola.com",
+        "outbrain.com",
+        "moatads.com",
+        "adsafeprotected.com",
+        "2mdn.net",
+        "media.net",
+        "serving-sys.com",
+        "chartbeat.com",
+        "hotjar.com",
+        "cloudflareinsights.com",
+        "analytics.tiktok.com",
+        "ads.tiktok.com",
+        "ads-twitter.com",
+        "play.google.com",
+    };
+
+    private static boolean blockedHost(String host) {
+        if (host == null) {
+            return false;
+        }
+        String h = host.toLowerCase(Locale.US);
+        for (String b : BLOCKED_HOSTS) {
+            if (h.equals(b) || h.endsWith("." + b)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** intent:// and market:// never leave the companion. Other non-http schemes are dropped too. */
+    private static boolean blockedNavigation(android.net.Uri uri) {
+        if (uri == null) {
+            return true;
+        }
+        String scheme = uri.getScheme();
+        if (scheme == null) {
+            return true;
+        }
+        String s = scheme.toLowerCase(Locale.US);
+        if (s.equals("intent") || s.equals("market")) {
+            return true;
+        }
+        if (s.equals("http") || s.equals("https") || s.equals("about") || s.equals("data") || s.equals("blob")) {
+            return false;
+        }
+        return true;
+    }
 
     private static void logi(String m) {
         note("I", m);
@@ -124,10 +209,11 @@ public final class ThorScreen {
     }
 
     /** Called from the game thread; the window is created on the UI thread. */
-    public static void setEnabled(Activity a, boolean on) {
+    public static void setEnabled(Activity a, boolean on, boolean userAsked) {
         a.runOnUiThread(() -> {
             activity = a;
             enabled = on;
+            asked = userAsked;
             if (!logged) {
                 logDisplays(a);
             }
@@ -201,7 +287,7 @@ public final class ThorScreen {
                 logi("no second display");
                 loggedNone = true;
             }
-            if (!notedMissing) {
+            if (!notedMissing && (asked || thorLike())) {
                 notedMissing = true;
                 Toast.makeText(a, "No second screen found: Config → Export diagnostics", Toast.LENGTH_LONG).show();
             }
@@ -606,6 +692,25 @@ public final class ThorScreen {
                 public void onPageStarted(WebView view, String url, Bitmap favicon) {
                     setIme(false);
                     nativeWikiExternal(externalHost(url) ? (byte) 1 : (byte) 0);
+                }
+
+                @Override
+                public void onPageFinished(WebView view, String url) {
+                    view.evaluateJavascript(AD_CSS, null);
+                }
+
+                @Override
+                public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                    return blockedNavigation(request.getUrl());
+                }
+
+                @Override
+                public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                    android.net.Uri uri = request.getUrl();
+                    if (blockedNavigation(uri) || blockedHost(uri.getHost())) {
+                        return new WebResourceResponse("text/plain", "utf-8", new ByteArrayInputStream(new byte[0]));
+                    }
+                    return null;
                 }
             });
             web.getSettings().setJavaScriptEnabled(true);

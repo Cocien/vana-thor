@@ -391,6 +391,33 @@ impl Font {
         scale: [f32; 2],
         out: &mut Vec<Quad>,
     ) -> i32 {
+        self.layout_line_mode(sjis, x, y, color, scale, out, false)
+    }
+
+    /// The companion's line. Glyph 0 is the atlas cell for byte 0x20, and that cell is the cursor
+    /// underscore. A space still advances (`advance(0)`) and paints nothing.
+    pub fn layout_line_blank_space(
+        &self,
+        sjis: &[u8],
+        x: i32,
+        y: i32,
+        color: [u8; 4],
+        scale: [f32; 2],
+        out: &mut Vec<Quad>,
+    ) -> i32 {
+        self.layout_line_mode(sjis, x, y, color, scale, out, true)
+    }
+
+    fn layout_line_mode(
+        &self,
+        sjis: &[u8],
+        x: i32,
+        y: i32,
+        color: [u8; 4],
+        scale: [f32; 2],
+        out: &mut Vec<Quad>,
+        blank_space: bool,
+    ) -> i32 {
         let mut pen = x;
         let mut color = color;
         let base = color;
@@ -416,6 +443,11 @@ impl Font {
             // French layout pulls the full-width opening quote 8 px left.
             if g == 0x87 && self.lang == 2 && pen >= 8 {
                 pen -= 8;
+            }
+            // Space is glyph 0. The cell is an underscore; the companion draws a blank advance instead.
+            if blank_space && g == 0 {
+                pen += (self.advance(g) as f32 * scale[0] + 0.5) as i32;
+                continue;
             }
             if (0..COLUMNS * ROWS).contains(&g) {
                 let (col, row) = ((g % COLUMNS) as f32, (g / COLUMNS) as f32);
@@ -852,5 +884,55 @@ mod tests {
         assert_eq!(quads.iter().map(|q| q.color).collect::<Vec<_>>(), [base, nine, nine, base]);
         // the codes take no room
         assert_eq!(end, font.layout_line(b"abcd", 0, 0, base, [1.0, 1.0], &mut Vec::new()));
+    }
+
+    /// Space is glyph 0. It still takes its advance, and the companion paints no quad for it.
+    #[test]
+    fn space_is_a_blank_advance() {
+        let sjis = encode_sjis("No equip set");
+        let gs = glyphs(&sjis);
+        let spaces = gs.iter().filter(|g| **g == 0).count();
+        assert!(spaces >= 2, "{gs:?}");
+        let pen = |blank: bool| {
+            let mut p = 0i32;
+            let mut painted = 0usize;
+            for g in &gs {
+                if *g < 0 {
+                    continue;
+                }
+                if !(blank && *g == 0) {
+                    painted += 1;
+                }
+                p += 4;
+            }
+            (p, painted)
+        };
+        let (with, painted) = pen(true);
+        let (raw, raw_painted) = pen(false);
+        assert_eq!(with, raw, "a space still advances");
+        assert_eq!(painted + spaces, raw_painted);
+        assert!(with > 4 * (gs.len() as i32 - spaces as i32));
+    }
+
+    /// On the installed font, "A B" keeps the same end pen and drops the underscore cell.
+    #[test]
+    fn space_quad_is_not_drawn() {
+        let cfg = crate::config::Config::load();
+        let (Ok(index), Ok(dll)) =
+            (DatIndex::open(&cfg.ffxi_dir()), std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())))
+        else {
+            return;
+        };
+        let Ok(font) = Font::load(&index, &dll, 1, Quality::Compressed) else { return };
+        let mut plain = Vec::new();
+        let mut blank = Vec::new();
+        let end_plain = font.layout_line(b"A B", 0, 0, [0x80; 4], [1.0, 1.0], &mut plain);
+        let end_blank = font.layout_line_blank_space(b"A B", 0, 0, [0x80; 4], [1.0, 1.0], &mut blank);
+        assert_eq!(end_plain, end_blank);
+        assert!(end_blank > font.layout_line(b"AB", 0, 0, [0x80; 4], [1.0, 1.0], &mut Vec::new()));
+        let underscore = |q: &Quad| q.uv[0] == 0.0 && q.uv[1] == 0.0;
+        assert!(plain.iter().any(underscore));
+        assert!(blank.iter().all(|q| !underscore(q)));
+        assert_eq!(blank.len(), 2);
     }
 }
