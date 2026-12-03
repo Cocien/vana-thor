@@ -8229,6 +8229,10 @@ struct AreaSwitch {
 
 struct World {
     net: NetHandle,
+    /// Tone Mapping (config `tone_mapping`, render/tonemap.rs) as the world was entered: the world draws into the
+    /// float target while it is on. Fixed for the session, as the effects' and the zones' pipelines are made for that
+    /// target; the row's change shows from the next log-in.
+    tone_mapping: u32,
     /// The zone number (NPC names, events, dialogue) and the scene drawn: its map number (the Mog House's in one,
     /// LAB_100facf0), and the scene loading.
     zone: Option<u16>,
@@ -9818,6 +9822,8 @@ pub struct App {
     ui_k: (f32, f32),
     /// The offscreen scene target and its scaling pass (background resolution other than the window's).
     scene_scale: Option<crate::render::scale::SceneScale>,
+    /// The format the world's passes (post_fx, scene_fx, the world's screen effects) were made for.
+    world_fmt: Option<wgpu::TextureFormat>,
     /// The temporal upscaler's frame state (config `upscaler`, render/upscale), and whether the device can run it.
     upscale: Option<crate::render::upscale::Upscale>,
     upscale_supported: Option<bool>,
@@ -10145,6 +10151,7 @@ impl App {
             exit_requested: false,
             close_asked: false,
             scene_scale: None,
+            world_fmt: None,
             upscale: None,
             upscale_supported: None,
             cursor_in: false,
@@ -11323,6 +11330,7 @@ impl App {
                         // World starts a new registry, so the old session's cache would draw the wrong ones.
                         self.effects_gpu = None;
                         self.phase = Phase::World(Box::new(World {
+                            tone_mapping: crate::enhanced::Enhanced::of(&self.cfg).tone_mapping,
                             features,
                             net,
                             zone: None,
@@ -12108,7 +12116,7 @@ impl App {
                                 &gfx.gpu,
                                 geometry,
                                 std::mem::take(&mut scene.textures),
-                                gfx.config.format.remove_srgb_suffix(),
+                                crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format),
                             ));
                         }
                         world.ground = Some(ground);
@@ -12315,7 +12323,7 @@ impl App {
                     &gfx.gpu,
                     geometry.clone(),
                     std::mem::take(&mut scene.textures),
-                    gfx.config.format.remove_srgb_suffix(),
+                    crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format),
                 );
                 log::info!("preload: zone {zone_id} loaded in {ms:.0} ms; streaming to the GPU");
                 p.ready = Some(preload::Ready { data: (scene, ground, weather, geometry, fx), gpu: (r, names) });
@@ -12394,7 +12402,7 @@ impl App {
                             &gfx.gpu,
                             geometry,
                             std::mem::take(&mut scene.textures),
-                            gfx.config.format.remove_srgb_suffix(),
+                            crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format),
                         ),
                     });
                     world.zone_uploading = Some(Instant::now());
@@ -20144,6 +20152,12 @@ impl App {
             // Even on a frame it does not run (its upscaler failed to start).
             u.drop_neural();
         }
+        // Tone Mapping (render/tonemap.rs): the world draws into the float target, as the world was entered with it on.
+        let hdr = match &self.phase {
+            Phase::World(w) => crate::render::tonemap::op(w.tone_mapping) > 0.0,
+            _ => false,
+        };
+        let world_fmt = if hdr { crate::render::tonemap::HDR_FORMAT } else { gfx.config.format };
         let (mut target_size, mut jitter, mut snaps, mut motion) = (bg, glam::Vec2::ZERO, None, None);
         if upscaling {
             let up = self.upscale.get_or_insert_with(|| crate::render::upscale::Upscale::new(&gfx.gpu));
@@ -20151,7 +20165,7 @@ impl App {
                 &gfx.gpu,
                 size,
                 self.cfg.upscale_quality,
-                gfx.config.format,
+                world_fmt,
                 crate::render::upscale::temporal(self.cfg.upscaler),
             );
             snaps = up.targets.as_ref().map(|t| [t.snap_opaque.clone(), t.snap_blend.clone(), t.snap_pre_fx.clone()]);
@@ -20167,13 +20181,24 @@ impl App {
         let (scene_view, scene_depth, scene_tex) = if scaled {
             self.scene_scale
                 .get_or_insert_with(|| crate::render::scale::SceneScale::new(&gfx.gpu, gfx.config.format))
-                .target(&gfx.gpu, bg)
+                .target(&gfx.gpu, bg, hdr)
         } else {
             (view.clone(), gfx.depth.clone(), frame.texture.clone())
         };
         let scene_raw = if world_phase { self.scene_scale.as_ref().and_then(|s| s.raw_view()) } else { None }
             .unwrap_or_else(|| scene_view.clone());
-        let scene_fmt = gfx.config.format.remove_srgb_suffix();
+        let scene_fmt = world_fmt.remove_srgb_suffix();
+        // The world's passes are made for the scene's format: a new one (the world entered with Tone Mapping turned
+        // on or off) makes them anew.
+        if self.world_fmt != Some(scene_fmt) {
+            if self.world_fmt.is_some() {
+                self.post_fx = None;
+                self.scene_fx = None;
+                self.screen_fx_world = None;
+                self.screen_fx_zone = None;
+            }
+            self.world_fmt = Some(scene_fmt);
+        }
         let m_acquire = Instant::now();
         let m_actors = m_acquire;
         let counts = perf::Counts::default();
@@ -20438,6 +20463,12 @@ impl App {
             }
             _ => None,
         };
+        // Tone Mapping's curve: the row as set now (Neutral and Filmic swap at once), on a world drawn into the float
+        // target; turned off since, the float scene is only clamped.
+        let tone = match &self.phase {
+            Phase::World(w) if crate::render::tonemap::op(w.tone_mapping) > 0.0 => eg.tone_mapping,
+            _ => 0,
+        };
         if g.drew_world
             && scaled
             && let Some(sc) = &mut self.scene_scale
@@ -20453,6 +20484,7 @@ impl App {
                 eg.grading,
                 g.fsr1.then_some(self.cfg.upscale_sharpness),
                 upscaled.as_ref().map(|(v, s)| (v, *s)),
+                tone,
             );
         }
         (ui_level, scene_level)
@@ -22971,7 +23003,13 @@ impl ApplicationHandler for App {
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default());
         // Zone, posing and mip pipelines are compiled now, off this thread.
-        gpu.warm(&[config.format]);
+        // Tone Mapping's float world (render/tonemap.rs) too while the row is on: its zone pipelines are not compiled on
+        // the first zone's frame.
+        if crate::enhanced::Enhanced::of(&self.cfg).tone_mapping != 0 {
+            gpu.warm(&[config.format, crate::render::tonemap::HDR_FORMAT]);
+        } else {
+            gpu.warm(&[config.format]);
+        }
         window.request_redraw();
         self.next_frame = Some(Instant::now());
         self.gfx = Some(Gfx { window, gpu, surface, config, depth, egui_ctx, egui_state, egui_renderer });

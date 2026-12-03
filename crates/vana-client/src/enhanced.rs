@@ -83,6 +83,8 @@ pub struct Enhanced {
     /// 0 Off, 1 Subtle, 2 Strong.
     pub volumetric_fog: u32,
     pub grading: u32,
+    /// 0 Off, 1 Neutral, 2 Filmic.
+    pub tone_mapping: u32,
     pub antialias: u32,
     pub neural: bool,
     /// Percent of retail's distance, 0 no limit (retail is 100).
@@ -122,6 +124,7 @@ impl Enhanced {
         weather_kinds: crate::render::weatherfx::ALL,
         volumetric_fog: 0,
         grading: 0,
+        tone_mapping: 0,
         antialias: 0,
         neural: false,
         draw_distance: 100,
@@ -157,6 +160,7 @@ impl Enhanced {
             weather_kinds: c.weather_kinds,
             volumetric_fog: c.volumetric_fog,
             grading: c.grading,
+            tone_mapping: c.tone_mapping,
             antialias: c.antialias,
             neural: c.neural,
             draw_distance: c.draw_distance,
@@ -234,6 +238,7 @@ impl Enhanced {
         num("WEATHER_KINDS", &mut e.weather_kinds)?;
         num("VOLUMETRIC_FOG", &mut e.volumetric_fog)?;
         num("GRADING", &mut e.grading)?;
+        num("TONE_MAPPING", &mut e.tone_mapping)?;
         num("ANTIALIAS", &mut e.antialias)?;
         flag("NEURAL", &mut e.neural)?;
         num("DRAW_DISTANCE", &mut e.draw_distance)?;

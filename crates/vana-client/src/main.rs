@@ -2124,7 +2124,7 @@ fn main() -> Result<()> {
                                     zr: &mut render::ZoneRenderer|
                      -> anyhow::Result<()> {
                         if eg_keep.is_none() {
-                            eg_keep = Some(render::effects::EffectsGpu::new(gpu, wgpu::TextureFormat::Rgba8Unorm)?);
+                            eg_keep = Some(render::effects::EffectsGpu::new(gpu, color_tex.format())?);
                         }
                         let Some(eg) = eg_keep.as_mut() else { unreachable!() };
                         eg.set_lights(&zr.lights);
@@ -4301,7 +4301,7 @@ fn fx_shot(
                     zr: &mut render::ZoneRenderer|
      -> anyhow::Result<()> {
         if eg.is_none() {
-            eg = Some(render::effects::EffectsGpu::new(gpu, wgpu::TextureFormat::Rgba8Unorm)?);
+            eg = Some(render::effects::EffectsGpu::new(gpu, color_tex.format())?);
         }
         let Some(eg) = eg.as_mut() else { unreachable!() };
         eg.set_lights(&zr.lights);

@@ -2124,9 +2124,24 @@ fn dist_mirror(i: i32, n: i32) -> i32 {
     return m;
 }
 
+// The region's colour at pixel i: RGBA8, or (DIST_HDR, Tone Mapping's float scene; ours) four halves in two words,
+// so what is above white survives the write-back.
+fn dscene_get(i: u32) -> vec4<f32> {
+    if (DIST_HDR) { return vec4<f32>(unpack2x16float(dscene[2u * i]), unpack2x16float(dscene[2u * i + 1u])); }
+    return unpack4x8unorm(dscene[i]);
+}
+fn dscene_set(i: u32, v: vec4<f32>) {
+    if (DIST_HDR) {
+        dscene[2u * i] = pack2x16float(v.xy);
+        dscene[2u * i + 1u] = pack2x16float(v.zw);
+    } else {
+        dscene[i] = pack4x8unorm(v);
+    }
+}
+
 fn dist_scene_tap(x: i32, y: i32) -> vec3<f32> {
     let w = i32(d.clip.z);
-    let v = unpack4x8unorm(dscene[u32(dist_mirror(y, i32(d.clip.w)) * w + dist_mirror(x, w))]);
+    let v = dscene_get(u32(dist_mirror(y, i32(d.clip.w)) * w + dist_mirror(x, w)));
     return dist_dec(v.rgb);
 }
 
@@ -2298,7 +2313,7 @@ fn dist_load(@builtin(global_invocation_id) g: vec3<u32>) {
     let p = vec2<i32>(r.x + i32(g.x), r.y + i32(g.y));
     if (p.x >= r.z || p.y >= r.w) { return; }
     let i = u32(p.y * i32(d.clip.z) + p.x);
-    dscene[i] = pack4x8unorm(textureLoad(dsrc, p, 0));
+    dscene_set(i, textureLoad(dsrc, p, 0));
     ddepth[i] = textureLoad(dsrc_depth, p, 0).x;
 }
 
@@ -2363,9 +2378,9 @@ fn dist_fan(@builtin(global_invocation_id) g: vec3<u32>) {
             let k = d.clip.y / (d.clip.x - d.clip.y);
             a = a * sat(d.clip.x * k / (sz + k) - uvd.z);
         }
-        let dst = unpack4x8unorm(dscene[idx]);
+        let dst = dscene_get(idx);
         let c = rgb * a + dist_dec(dst.rgb) * (1.0 - a);
-        dscene[idx] = pack4x8unorm(vec4<f32>(dist_enc(c), dst.a));
+        dscene_set(idx, vec4<f32>(dist_enc(c), dst.a));
         if ((flags & 0x1000u) != 0u) { ddepth[idx] = z; }
         return;
     }
@@ -2375,6 +2390,6 @@ fn dist_fan(@builtin(global_invocation_id) g: vec3<u32>) {
 @fragment
 fn fs_dist_put(i: VOut) -> @location(0) vec4<f32> {
     let p = vec2<i32>(i.clip.xy);
-    let v = unpack4x8unorm(dscene[u32(p.y * i32(d.clip.z) + p.x)]);
+    let v = dscene_get(u32(p.y * i32(d.clip.z) + p.x));
     return vec4<f32>(dist_dec(v.rgb), 1.0);
 }

@@ -283,6 +283,9 @@ struct DistIter {
     copy_buf: wgpu::Buffer,
     /// The screen region's colour and depth for `pixels` pixels.
     pixels: u64,
+    /// Bytes of a pixel's colour in `scene`: 4 (RGBA8), or 8 (four halves) on Tone Mapping's float scene
+    /// (render/tonemap.rs), so the region written back keeps what is above white.
+    colour_bytes: u64,
     scene: wgpu::Buffer,
     depth: wgpu::Buffer,
 }
@@ -412,9 +415,18 @@ impl DistIter {
             args: buf("effects dist args", 32, U::STORAGE | U::INDIRECT),
             copy_buf: buf("effects dist copy", 256 * 256 * 4, U::STORAGE),
             pixels: 0,
-            scene: buf("effects dist scene", 4, U::STORAGE),
+            colour_bytes: if format == super::tonemap::HDR_FORMAT { 8 } else { 4 },
+            scene: buf("effects dist scene", 8, U::STORAGE),
             depth: buf("effects dist depth", 4, U::STORAGE),
         }
+    }
+
+    /// Whether a `size` screen's colour and depth fit one storage binding (the device's limit; Tone Mapping's halves
+    /// need twice the colour's). Past it the elements take the render-pass copies instead of the compute iteration.
+    fn fits(&self, device: &wgpu::Device, size: [u32; 2]) -> bool {
+        let l = device.limits();
+        let bytes = size[0] as u64 * size[1] as u64 * self.colour_bytes;
+        bytes <= l.max_storage_buffer_binding_size as u64 && bytes <= l.max_buffer_size
     }
 
     /// Room for `count` elements and a `size` screen; then this frame's bind groups (region, repeats, write-back) over
@@ -441,7 +453,7 @@ impl DistIter {
         }
         let pixels = size[0] as u64 * size[1] as u64;
         if pixels > self.pixels {
-            self.scene = buf("effects dist scene", pixels * 4, U::STORAGE);
+            self.scene = buf("effects dist scene", pixels * self.colour_bytes, U::STORAGE);
             self.depth = buf("effects dist depth", pixels * 4, U::STORAGE);
             self.pixels = pixels;
         }
@@ -725,6 +737,11 @@ pub struct EffectsGpu {
     trail_layout: wgpu::BindGroupLayout,
     trail_group: Option<wgpu::BindGroup>,
     trail_pipe: wgpu::RenderPipeline,
+    /// Tone Mapping's float scene only (render/tonemap.rs; ours): max(scene, 0) over the view. An 8-bit target clamps
+    /// every subtractive blend (class 4) at black; a float one does not, so the next non-subtractive element would add
+    /// to a value below black. Drawn before it, after a run of subtractive ones (a run needs one: clamping at the end
+    /// of it equals clamping after each).
+    floor_pipe: Option<wgpu::RenderPipeline>,
     update_group: Option<wgpu::BindGroup>,
     /// The depth `update_group` binds.
     update_depth: Option<wgpu::TextureView>,
@@ -785,7 +802,12 @@ impl EffectsGpu {
             "the effects need {STORAGE_NEEDED} storage buffers per shader stage; this GPU has {n}"
         );
         let device = &gpu.device;
-        let consts = crate::fx::elem::wgsl_consts();
+        // DIST_HDR: the distortion region's colour as halves (DistIter colour_bytes).
+        let consts = format!(
+            "{}const DIST_HDR: bool = {};\n",
+            crate::fx::elem::wgsl_consts(),
+            format == super::tonemap::HDR_FORMAT
+        );
         let src = include_str!("effects.wgsl");
         let (compute_src, draw_src) = src.split_once("// ---- Drawing ----").unwrap();
         let cmod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1400,7 +1422,9 @@ impl EffectsGpu {
                 view_formats: &[],
             })
             .create_view(&Default::default());
+        let floor_pipe = (format == super::tonemap::HDR_FORMAT).then(|| floor_pipeline(device, format));
         Ok(Self {
+            floor_pipe,
             update,
             update_layout,
             depth: None,
@@ -2439,6 +2463,7 @@ impl EffectsGpu {
         let dist_groups = color_tex
             .filter(|t| {
                 has_dist
+                    && self.dist_iter.fits(&gpu.device, target.2)
                     && t.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
                     && target.1.texture().usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
             })
@@ -2598,7 +2623,37 @@ impl EffectsGpu {
         let mut class = 2usize;
         let mut bound: Option<(bool, usize, bool)> = None;
         let mut next_break = 0;
+        // floor_pipe: a subtractive element drawn since the last floor (only on the float scene).
+        let floor = self.floor_pipe.clone();
+        let mut below = false;
         for (key, e) in items {
+            // A subtractive element (class 4, the blend its draw picks) continues a run; anything else after one, or a
+            // break, is drawn over the floored scene.
+            if let Some(fp) = &floor {
+                // The distortions read the scene (copied, squeezed or loaded): drawn over the floored scene whatever
+                // their own blend.
+                let sub = e & crate::fx::TRAIL_ITEM == 0
+                    && fx.elems.get(e as usize).and_then(|c| c.as_ref()).is_some_and(|c| {
+                        !matches!(
+                            c.draw,
+                            Draw::Dist | Draw::VuDist(..) | Draw::DistRing | Draw::DistModel(_) | Draw::DistMorph(_)
+                        ) && {
+                            let b = match (&c.draw, c.gp.as_ref()) {
+                                (Draw::GroundProj(_), Some(gp)) => gp.blend,
+                                _ => c.blend,
+                            };
+                            blend_class(b, false).unwrap_or(class) == 4
+                        }
+                    });
+                let breaking = break_before(breaks, next_break, key).is_some();
+                if below && (!sub || breaking) {
+                    pass.set_pipeline(fp);
+                    pass.draw(0..3, 0..1);
+                    bound = None;
+                    below = false;
+                }
+                below |= sub;
+            }
             // Another transparent thing farther than this item: it goes first, outside the pass.
             while let Some(i) = break_before(breaks, next_break, key) {
                 drop(pass);
@@ -2943,6 +2998,10 @@ impl EffectsGpu {
                 Draw::None => {}
             }
         }
+        if below && let Some(fp) = &floor {
+            pass.set_pipeline(fp);
+            pass.draw(0..3, 0..1);
+        }
         // FUN_100125c0: the flares' glare over the whole view, once the effects are drawn.
         if !flares.is_empty() {
             pass.set_pipeline(&self.glare_pipe);
@@ -2953,6 +3012,64 @@ impl EffectsGpu {
         }
         next_break
     }
+}
+
+/// EffectsGpu::floor_pipe: a full-view triangle of zero under BlendOperation::Max (alpha too, as the 8-bit target
+/// clamped it), with no bindings, so
+/// the element passes' groups stay bound.
+fn floor_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("effects floor"),
+        source: wgpu::ShaderSource::Wgsl(
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+                let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+                return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+            }
+            @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(0.0); }"
+                .into(),
+        ),
+    });
+    let max = wgpu::BlendComponent {
+        src_factor: wgpu::BlendFactor::One,
+        dst_factor: wgpu::BlendFactor::One,
+        operation: wgpu::BlendOperation::Max,
+    };
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("effects floor"),
+        bind_group_layouts: &[],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("effects floor"),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(false),
+            depth_compare: Some(wgpu::CompareFunction::Always),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(wgpu::BlendState { color: max, alpha: max }),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
 }
 
 /// The next break (from `next`) farther than an item at `key`, if any: breaks are back to front, so it is `next`

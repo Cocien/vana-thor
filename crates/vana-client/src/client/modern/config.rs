@@ -268,6 +268,7 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Ours("Wet Ground"),
             Head("Picture"),
             Ours("Colour Grading"),
+            Ours("Tone Mapping"),
             Ours("Anti-aliasing"),
             Ours("Neural Rendering"),
             Head("World"),

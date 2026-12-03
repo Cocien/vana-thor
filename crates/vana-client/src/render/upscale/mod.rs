@@ -393,7 +393,10 @@ impl Upscale {
         temporal: bool,
     ) -> ([u32; 2], Vec2) {
         let render = if temporal { render_size(output, quality) } else { output };
-        if self.targets.as_ref().is_none_or(|t| t.size != render) || self.output != output {
+        // A new scene format too (Tone Mapping's float world, render/tonemap.rs): the snapshots are copies of it.
+        if self.targets.as_ref().is_none_or(|t| t.size != render || t.snap_opaque.format() != scene)
+            || self.output != output
+        {
             self.targets = Some(Targets::new(gpu, render, scene));
             self.reset = true;
         }
@@ -534,6 +537,8 @@ impl Upscale {
         u.extend_from_slice(&vp.to_cols_array());
         u.extend_from_slice(&prev_vp.to_cols_array());
         u.extend_from_slice(&[size[0] as f32, size[1] as f32, REACTIVE_SCALE, COMPOSITION_SCALE]);
+        let hdr = scene.texture().format() == crate::render::tonemap::HDR_FORMAT;
+        u.extend_from_slice(&[hdr as u32 as f32, 0.0, 0.0, 0.0]);
         gpu.queue.put(&self.prep_uniform, 0, bytemuck::cast_slice(&u));
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
