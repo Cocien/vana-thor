@@ -19,6 +19,8 @@ pub struct Settings {
     pub antialias: u32,
     pub grading: u32,
     pub tone_mapping: u32,
+    pub tone_exposure: u32,
+    pub tone_white: u32,
     pub upscaler: u32,
     pub upscale_quality: u32,
     pub upscale_sharpness: u32,
@@ -94,6 +96,9 @@ impl Settings {
             antialias: c.antialias,
             grading: c.grading,
             tone_mapping: c.tone_mapping,
+            // As drawn (crate::enhanced): a hand-edited value outside the rows' range shows clamped.
+            tone_exposure: c.tone_exposure.clamp(50, 200),
+            tone_white: c.tone_white.clamp(150, 400),
             upscaler: c.upscaler,
             upscale_quality: c.upscale_quality,
             upscale_sharpness: c.upscale_sharpness,
@@ -164,6 +169,8 @@ impl Settings {
         c.antialias = self.antialias;
         c.grading = self.grading;
         c.tone_mapping = self.tone_mapping;
+        c.tone_exposure = self.tone_exposure;
+        c.tone_white = self.tone_white;
         c.upscaler = self.upscaler;
         c.upscale_quality = self.upscale_quality;
         c.upscale_sharpness = self.upscale_sharpness;
@@ -295,6 +302,8 @@ enum Val {
     Antialias,
     Grading,
     ToneMapping,
+    ToneExposure,
+    ToneWhite,
     /// The upscaler and its quality in one: 0 off, 1..5 FSR 3.1 at quality 0..4, 6 the external engine, 7..10 FSR 1
     /// at quality 1..4, 11..15 DLSS at quality 0..4.
     Upscaler,
@@ -653,6 +662,35 @@ const GRASS_SIZES: &[(u32, &str)] = &[
     (300, "300%"),
 ];
 
+/// Tone Mapping's exposure, in percent of the scene's light.
+const TONE_EXPOSURES: &[(u32, &str)] = &[
+    (50, "50%"),
+    (60, "60%"),
+    (70, "70%"),
+    (80, "80%"),
+    (90, "90%"),
+    (100, "100%"),
+    (110, "110%"),
+    (120, "120%"),
+    (130, "130%"),
+    (140, "140%"),
+    (150, "150%"),
+    (175, "175%"),
+    (200, "200%"),
+];
+
+/// Tone Mapping's white point, in percent of retail's white.
+const TONE_WHITES: &[(u32, &str)] = &[
+    (150, "150%"),
+    (175, "175%"),
+    (200, "200%"),
+    (225, "225%"),
+    (250, "250%"),
+    (300, "300%"),
+    (350, "350%"),
+    (400, "400%"),
+];
+
 /// Depth of Field, in percent of the most.
 const DOF_AMOUNTS: &[(u32, &str)] = &[
     (0, "Off"),
@@ -710,7 +748,16 @@ const fn weather_rows() -> [SRow; crate::render::weatherfx::KINDS] {
 /// The rows on other pages that are Enhanced Graphics' (left out on an adapter that can't run it): Anti-aliasing, Tone
 /// Mapping and Neural Rendering on Upscaling, Material Maps on Textures, PS2 Accuracy on Effects (Enhanced World holds Graphics Quality in its place).
 fn enhanced_row(v: &Val) -> bool {
-    matches!(v, Val::Neural | Val::Antialias | Val::ToneMapping | Val::MaterialMaps | Val::Ps2Accuracy)
+    matches!(
+        v,
+        Val::Neural
+            | Val::Antialias
+            | Val::ToneMapping
+            | Val::ToneExposure
+            | Val::ToneWhite
+            | Val::MaterialMaps
+            | Val::Ps2Accuracy
+    )
 }
 
 const TABS: [&str; 19] = [
@@ -1291,6 +1338,20 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
+            "Exposure",
+            "With Tone Mapping on (from your next log-in if it was just turned on): how much light the 3D world is shown with. Above 100% brightens the whole picture, below darkens it; 100% is as drawn (not retail).",
+            ToneExposure,
+            TONE_EXPOSURES,
+            Now,
+        ),
+        row(
+            "White Point",
+            "With Tone Mapping on (from your next log-in if it was just turned on): how bright a part of the 3D world must be to show as white, in steps of retail's white. Lower makes bright spells and lights reach white sooner; higher keeps more colour in them (not retail).",
+            ToneWhite,
+            TONE_WHITES,
+            Now,
+        ),
+        row(
             "Neural Rendering",
             "Runs a neural network over the 3D world each frame, before the upscaling. Costs a lot of GPU time (not retail).",
             Neural,
@@ -1654,6 +1715,8 @@ impl SettingsUi {
         }
         // Anti-aliasing and Neural Rendering are Enhanced Graphics' too, on the Upscaling page they work with.
         out.retain(|r| self.enhanced || !enhanced_row(&r.val));
+        // Exposure and White Point only while Tone Mapping is on.
+        out.retain(|r| !matches!(r.val, Val::ToneExposure | Val::ToneWhite) || self.s.tone_mapping != 0);
         for r in out.iter_mut().filter(|r| matches!(r.val, Val::Neural)) {
             neural_row(r, self.s.modern_ui);
         }
@@ -1704,6 +1767,8 @@ impl SettingsUi {
             Val::Antialias => self.s.antialias,
             Val::Grading => self.s.grading,
             Val::ToneMapping => self.s.tone_mapping,
+            Val::ToneExposure => self.s.tone_exposure,
+            Val::ToneWhite => self.s.tone_white,
             // As the frame draws it: FSR 3.1 where it can't run is FSR 1 (client frame_targets), External where it
             // can't run is Off.
             Val::Upscaler => {
@@ -1814,6 +1879,8 @@ impl SettingsUi {
             Val::Antialias => self.s.antialias = x,
             Val::Grading => self.s.grading = x,
             Val::ToneMapping => self.s.tone_mapping = x,
+            Val::ToneExposure => self.s.tone_exposure = x,
+            Val::ToneWhite => self.s.tone_white = x,
             // A choice that can't run here is ignored; FSR 1 (7..10) runs everywhere.
             Val::Upscaler
                 if match x {
@@ -2564,10 +2631,12 @@ impl SettingsUi {
         if matches!(r.val, Val::Quality) && self.get(r.val) == CUSTOM {
             r.choices.push((CUSTOM, "Custom".into()));
         }
-        if matches!(r.val, Val::GrassPlant(_) | Val::Dof) {
+        if matches!(r.val, Val::GrassPlant(_) | Val::Dof | Val::ToneExposure | Val::ToneWhite) {
             let x = self.get(r.val);
             if let Err(i) = r.choices.binary_search_by_key(&x, |c| c.0) {
-                r.choices.insert(i, (x, x.to_string()));
+                let label =
+                    if matches!(r.val, Val::ToneExposure | Val::ToneWhite) { format!("{x}%") } else { x.to_string() };
+                r.choices.insert(i, (x, label));
             }
         }
     }
@@ -2580,6 +2649,8 @@ impl SettingsUi {
         let ours = pages
             .flat_map(|(k, t)| rows(k, t, self.in_game, self.s.modern_ui).iter())
             .find(|r| r.label == label && (self.enhanced || !enhanced_row(&r.val)))
+            // Exposure and White Point only while Tone Mapping is on (as on the Upscaling page).
+            .filter(|r| !matches!(r.val, Val::ToneExposure | Val::ToneWhite) || self.s.tone_mapping != 0)
             .map(Row::from)
             .map(|mut r| {
                 if matches!(r.val, Val::Neural) {
@@ -3582,6 +3653,27 @@ mod tests {
         assert_eq!(r.choices.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Use It", "Open Folder"]);
         assert!(r.help.contains("the one in Example Game"), "{}", r.help);
         set_for_test(State::Absent, vec![]);
+    }
+
+    /// Exposure and White Point show (on the Upscaling page and to the modern menu) only while Tone Mapping is on.
+    #[test]
+    fn tone_sliders_follow_the_row() {
+        let ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        assert!(ui.find("Tone Mapping").is_some());
+        assert!(ui.find("Exposure").is_none() && ui.find("White Point").is_none());
+        let on = Config { tone_mapping: 1, tone_exposure: 120, ..Config::default() };
+        let ui = SettingsUi::open(&on, [1280, 800]);
+        assert!(ui.find("Exposure").is_some() && ui.find("White Point").is_some());
+        assert_eq!((ui.s.tone_exposure, ui.s.tone_white), (120, 250));
+        // A hand-edited value off the stops shows as its own, clamped; and is saved back.
+        let odd = Config { tone_mapping: 1, tone_exposure: 115, tone_white: 9000, ..Config::default() };
+        let ui = SettingsUi::open(&odd, [1280, 800]);
+        let r = ui.find("Exposure").unwrap();
+        assert!(r.choices.iter().any(|c| c.0 == 115 && c.1 == "115%"), "{:?}", r.choices);
+        assert_eq!(ui.s.tone_white, 400);
+        let mut c = Config::default();
+        ui.s.store(&mut c);
+        assert_eq!((c.tone_exposure, c.tone_white), (115, 400));
     }
 
     /// A page's frame holds 7 rows; at the title the Client page leaves out UI Setup and nothing else.

@@ -405,6 +405,10 @@ pub struct Config {
     /// HDR scene and tone mapping: 0 off (retail: the scene's 8-bit target clips at white), 1 Neutral, 2 Filmic
     /// (render/tonemap.rs). Not a retail option.
     pub tone_mapping: u32,
+    /// Tone Mapping's exposure in percent of the scene's light (100 as drawn; 50..200) and its white point, the scene
+    /// level that becomes white, in percent of retail's white (250 by default; 150..400). Not retail options.
+    pub tone_exposure: u32,
+    pub tone_white: u32,
     /// The scene's upscaler: 0 off (the scaling pass alone), 1 AMD FSR 3.1 (render/upscale), 2 an external engine fed
     /// the same inputs (the neural pass, through the raw Vulkan handles), 3 AMD FSR 1 (render/fsr1.rs: spatial, every
     /// backend; FSR 3.1 falls back to it where the device can't run it), 4 NVIDIA DLSS (render/upscale/dlss.rs: the
@@ -884,6 +888,8 @@ impl Default for Config {
             antialias: 0,
             grading: 0,
             tone_mapping: 0,
+            tone_exposure: 100,
+            tone_white: 250,
             upscaler: 0,
             upscale_quality: 1,
             upscale_sharpness: 50,

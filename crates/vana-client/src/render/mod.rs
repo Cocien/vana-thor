@@ -7059,9 +7059,12 @@ pub fn render_pngs_post(
     let format = wgpu::TextureFormat::Rgba8Unorm;
     // FFXI_EG_TONE_MAPPING=1|2 (ours): the scene drawn into Tone Mapping's float target and mapped to the frame by the
     // scaling pass with Neutral or Filmic, as the client does (render/tonemap.rs).
-    let tone =
-        crate::enhanced::Enhanced::from_env().map_or(0, |e| e.gated(crate::enhanced::Caps::running()).tone_mapping);
-    let hdr = tonemap::op(tone) > 0.0;
+    // FFXI_EG_TONE_EXPOSURE / FFXI_EG_TONE_WHITE: its Exposure and White Point in percent.
+    let tone = crate::enhanced::Enhanced::from_env().map_or(tonemap::Tone::from(0), |e| {
+        let e = e.gated(crate::enhanced::Caps::running());
+        tonemap::Tone { curve: e.tone_mapping, exposure: e.tone_exposure, white: e.tone_white }
+    });
+    let hdr = tonemap::op(tone.curve) > 0.0;
     let scene_format = if hdr { tonemap::HDR_FORMAT } else { format };
     let mut renderer = ZoneRenderer::new(&gpu, scene, scene_format);
     // FFXI_WORLD_SHADOWS=1|2 (ours): world sun shadows at Low / High (render/worldshadow.rs); FFXI_WS_REDRAW draws
