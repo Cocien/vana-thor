@@ -5786,7 +5786,18 @@ impl ZoneRenderer {
             // FUN_1002b6e0 between the two: the blur effect's copy and halo (FUN_10038a80, FUN_10038e10).
             if let Some(b) = &a.blur {
                 let wh = [size.width, size.height];
-                self.blurfx.draw(gpu, encoder, color, rt, [sx, sy, sw, sh], wh, b, k, self.encode_gamma);
+                self.blurfx.draw(
+                    gpu,
+                    encoder,
+                    color,
+                    rt,
+                    [sx, sy, sw, sh],
+                    wh,
+                    b,
+                    k,
+                    self.encode_gamma,
+                    self.ps2_accuracy,
+                );
             }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("faded actor composite"),

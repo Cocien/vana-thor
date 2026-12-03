@@ -2309,6 +2309,7 @@ fn main() -> Result<()> {
                         }
                         let (fog_color, fog) =
                             l.map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
+                        eg.ps2_accuracy = enhanced::Enhanced::from_env().is_ok_and(|e| e.gated(caps).ps2_accuracy);
                         eg.draw(
                             gpu,
                             enc,
