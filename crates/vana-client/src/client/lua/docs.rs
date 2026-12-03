@@ -629,7 +629,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "render",
         name: "set_photo",
-        doc: "Turns photo mode on (true) or off (false), or changes it (a table: on, then any of x, y, z (all three), yaw, pitch, roll, focal, speed). While it is on the movement keys or left stick fly a free camera, the camera keys, right stick or a mouse drag turn it, Q / E go down / up, the wheel zooms and Shift / B held flies slowly; the character stands and nothing is sent to the server. The eye stays within 50 of the character. Only the mod that turned it on changes it; any mod may turn it off. It ends on its own at an event or talk, zoning, K.O., fishing, the Mog House layout and when the mod is unloaded. Applied after the mod's code runs (render.photo() shows it from the next call on).",
+        doc: "Turns photo mode on (true) or off (false), or changes it (a table: on, then any of x, y, z (all three), yaw, pitch, roll, focal, speed). While it is on the movement keys or left stick fly a free camera, the camera keys, right stick or a mouse drag turn it, Q / E go down / up (with the default control type), the wheel zooms and Shift / B held flies slowly; the character stands and nothing is sent to the server. The eye stays within 50 of the character. Only the mod that turned it on changes it; any mod may turn it off. Setting a pose field stops playback (the speed alone does not). It ends on its own at an event or talk, zoning, K.O., fishing, the Mog House layout or garden, and when the mod is unloaded or suspended. Applied after the mod's code runs (render.photo() shows it from the next frame on).",
         params: &[(
             "photo",
             "boolean|{on: boolean?, x: number?, y: number?, z: number?, yaw: number?, pitch: number?, roll: number?, focal: number?, speed: number?}",
@@ -647,7 +647,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "render",
         name: "set_photo_shots",
-        doc: "Replaces photo mode's shots (at most 64): each {x, y, z, yaw, pitch, roll, focal, secs} (degrees; secs 0.5..60, default 4). Stops playback.",
+        doc: "Replaces photo mode's shots (at most 64): each {x, y, z, yaw, pitch, roll, focal, secs} (degrees; secs 0.5..60, default 4). Kept as given: a shot farther than 50 from the character is drawn with the eye held 50 from it. Stops playback.",
         params: &[(
             "shots",
             "{x: number, y: number, z: number, yaw: number?, pitch: number?, roll: number?, focal: number?, secs: number?}[]",
@@ -658,7 +658,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "render",
         name: "photo_play",
-        doc: "Plays the shots: the camera moves along a smooth path through them, starting and ending at rest (looped, it goes round from the last to the first). true plays from the first, {from (1-based), loop} from a shot, false stops. Flying the camera stops it too.",
+        doc: "Plays the shots (two or more): the camera moves along a smooth path through them, starting at rest and, not looped, ending at rest (looped, it goes round from the last to the first). true plays from the first, {from (1-based), loop} from a shot, false stops. Flying the camera stops it too.",
         params: &[("play", "boolean|{from: integer?, loop: boolean?}", "")],
         ret: "",
     },

@@ -26,6 +26,9 @@ timer.every = function() return 1 end
 timer.cancel = function() end
 game.zone = function() return 230 end
 chat.add = function(t) said[#said + 1] = t end
+game.player = function() return { pos = { x = 0, y = 0, z = 0 } } end
+local shown = true
+ui.native = { interface = function(v) shown = v end }
 local C = {}
 commands.register = function(n, f) C[n] = f end
 load(TEST.source("init.lua"), "@init.lua")()
@@ -55,5 +58,14 @@ assert(#storage.account.shots["230"] == 1)
 handler("photo", { kind = "press", id = "play", index = 1 })
 assert(said[#said]:find("two shots"), "playback needs two shots")
 
+handler("photo", { kind = "press", id = "leave", index = 1 })
+assert(shown == false, "Hide Interface hides it")
 handler("photo", { kind = "close" })
 assert(on == false and not open, "closing the window ends photo mode")
+assert(shown == true, "and shows the interface again")
+
+-- A shot far from where we stand now is kept, with a word that the camera stops short of it.
+C.photo()
+storage.account.shots["230"] = { { x = 0, y = 0, z = 0, secs = 4 }, { x = 200, y = 0, z = 0, secs = 4 } }
+C.photo("play")
+assert(said[#said]:find("shot 2 is more than 50 away"), said[#said])

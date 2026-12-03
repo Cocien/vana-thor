@@ -375,14 +375,15 @@ Photo mode is a free camera apart from the game's, for screenshots and camera mo
 Photo Mode mod does with `//photo`). While it is on:
 
 - the movement keys or left stick fly the camera along the view, the camera keys, right stick or a mouse drag turn it,
-  Q / E move it down / up, the wheel zooms, and Shift / B held flies at a quarter speed;
+  Q / E move it down / up (with the default control type, where Q / E turn), the wheel zooms, and Shift / B held flies
+  at a quarter speed;
 - your character stands where it is: the inputs go to the photo camera, and nothing is sent to the server for it;
 - the eye stays within 50 of your character, so the view stays where the zone is loaded around you.
 
 The game camera keeps running underneath, so it is where it was when photo mode ends. Photo mode ends on its own when
 an event or a talk starts, on zoning, at K.O., when fishing, in the Mog House layout or the garden, and when the mod
-that turned it on is unloaded. Only that mod can move it; any mod can turn it off. Requests are queued like the
-camera's: applied after the mod phase.
+that turned it on is unloaded or suspended. Only that mod can move it; any mod can turn it off. Requests are queued like the
+camera's: applied after the mod phase, so `render.photo()` shows them from the next frame.
 
 Poses use the world's coordinates (Y is down, as `game.player()` gives positions), angles in degrees (yaw as
 `math.atan(x, z)` of the view, pitch up positive, roll), and `focal`, the zoom as the game camera's focal length
@@ -416,7 +417,7 @@ render.set_photo(photo) -> nothing
 `true` turns photo mode on, starting from where the game camera is; `false` turns it off. A table changes it: `on`
 first (`true` / `false`), then any of `x`, `y`, `z` (the eye, all three), `yaw`, `pitch`, `roll`, `focal` and `speed`
 (the flying speed's scale, 0.1..5). Values are kept in range: pitch within 86 degrees, roll within 45, the eye within
-50 of your character. Setting the pose stops playback. Photo mode does not start during an event, while K.O., fishing
+50 of your character. Setting a pose field stops playback; `speed` alone does not. Photo mode does not start during an event, while K.O., fishing
 or zoning.
 
 **Example**
@@ -441,7 +442,9 @@ render.set_photo_shots(shots) -> nothing
 ```
 
 Replaces the shots (at most 64): each `{x, y, z, yaw, pitch, roll, focal, secs}` (`secs` 0.5..60, default 4). Stops
-playback. Shots last while photo mode is on; keep them in your mod's storage to bring them back.
+playback. Shots are kept as given, also when they lie farther than 50 from your character (a zone's saved shots,
+for instance): while one plays or is gone to, the eye is held 50 from your character. Shots last while photo mode is
+on; keep them in your mod's storage to bring them back.
 
 **Example**
 
@@ -459,7 +462,9 @@ render.set_photo_shots(shots)
 render.photo_play(play) -> nothing
 ```
 
-Plays the shots: the camera moves along a smooth path through each of them in turn, starting and ending at rest, the
-turn, zoom and roll eased with it (yaw the short way round). `true` plays from the first shot, `{from = n, loop =
+Plays the shots (two or more): the camera moves along a smooth path through each of them in turn, starting at rest
+and (not looped) ending at rest, the turn, zoom and roll eased with it (yaw the short way round). The path is timed:
+each shot's `secs` is how long the camera takes to the next, and legs of different lengths join without a jump in
+speed. `true` plays from the first shot, `{from = n, loop =
 true}` from shot `n` (1-based), looping from the last back to the first, and `false` stops. Flying the camera stops
 playback too.

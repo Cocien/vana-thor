@@ -683,7 +683,7 @@ function render.set_camera(camera) end
 ---@return {x: number, y: number, z: number, yaw: number, pitch: number, roll: number, focal: number, speed: number, shots: integer, playing: boolean, looped: boolean, at: number, length: number, mine: boolean}?
 function render.photo() end
 
---- Turns photo mode on (true) or off (false), or changes it (a table: on, then any of x, y, z (all three), yaw, pitch, roll, focal, speed). While it is on the movement keys or left stick fly a free camera, the camera keys, right stick or a mouse drag turn it, Q / E go down / up, the wheel zooms and Shift / B held flies slowly; the character stands and nothing is sent to the server. The eye stays within 50 of the character. Only the mod that turned it on changes it; any mod may turn it off. It ends on its own at an event or talk, zoning, K.O., fishing, the Mog House layout and when the mod is unloaded. Applied after the mod's code runs (render.photo() shows it from the next call on).
+--- Turns photo mode on (true) or off (false), or changes it (a table: on, then any of x, y, z (all three), yaw, pitch, roll, focal, speed). While it is on the movement keys or left stick fly a free camera, the camera keys, right stick or a mouse drag turn it, Q / E go down / up (with the default control type), the wheel zooms and Shift / B held flies slowly; the character stands and nothing is sent to the server. The eye stays within 50 of the character. Only the mod that turned it on changes it; any mod may turn it off. Setting a pose field stops playback (the speed alone does not). It ends on its own at an event or talk, zoning, K.O., fishing, the Mog House layout or garden, and when the mod is unloaded or suspended. Applied after the mod's code runs (render.photo() shows it from the next frame on).
 ---@param photo boolean|{on: boolean?, x: number?, y: number?, z: number?, yaw: number?, pitch: number?, roll: number?, focal: number?, speed: number?} 
 function render.set_photo(photo) end
 
@@ -691,11 +691,11 @@ function render.set_photo(photo) end
 ---@return {x: number, y: number, z: number, yaw: number, pitch: number, roll: number, focal: number, secs: number}[]
 function render.photo_shots() end
 
---- Replaces photo mode's shots (at most 64): each {x, y, z, yaw, pitch, roll, focal, secs} (degrees; secs 0.5..60, default 4). Stops playback.
+--- Replaces photo mode's shots (at most 64): each {x, y, z, yaw, pitch, roll, focal, secs} (degrees; secs 0.5..60, default 4). Kept as given: a shot farther than 50 from the character is drawn with the eye held 50 from it. Stops playback.
 ---@param shots {x: number, y: number, z: number, yaw: number?, pitch: number?, roll: number?, focal: number?, secs: number?}[] 
 function render.set_photo_shots(shots) end
 
---- Plays the shots: the camera moves along a smooth path through them, starting and ending at rest (looped, it goes round from the last to the first). true plays from the first, {from (1-based), loop} from a shot, false stops. Flying the camera stops it too.
+--- Plays the shots (two or more): the camera moves along a smooth path through them, starting at rest and, not looped, ending at rest (looped, it goes round from the last to the first). true plays from the first, {from (1-based), loop} from a shot, false stops. Flying the camera stops it too.
 ---@param play boolean|{from: integer?, loop: boolean?} 
 function render.photo_play(play) end
 

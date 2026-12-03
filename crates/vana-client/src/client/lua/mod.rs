@@ -1396,8 +1396,8 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         release_options(w);
     }
     if w.photo.is_some() {
-        let loaded = w.lua.mod_ids();
-        super::photo::release(w, &loaded);
+        let running = w.lua.vms.iter().filter(|v| v.suspended.is_none()).map(|v| v.manifest.id.clone()).collect();
+        super::photo::release(w, &running);
     }
     fire_pending_idle_waiters(w);
     let now = std::time::Instant::now();

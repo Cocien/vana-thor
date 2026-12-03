@@ -9,7 +9,8 @@ local SPEED_NAMES = { "1/4", "1/2", "1", "2", "4" }
 local SECS = { 1, 2, 3, 4, 6, 8, 10, 15, 20, 30 }
 local SECS_DEFAULT = 4
 
-local sel, zone, ticker, starting = 1, nil, nil, false
+local sel, zone, ticker, starting, hid = 1, nil, nil, false, false
+local RANGE = 50
 
 local function say(t) chat.add("Photo Mode: " .. t) end
 
@@ -60,12 +61,18 @@ local function status(p)
   return n == 0 and "No shots in this zone yet: Add saves the view." or ("%d shot%s in this zone."):format(n, n == 1 and "" or "s")
 end
 
-local function refresh()
+-- The window from the photo camera's state; `keep` names a slider just moved (its new value is applied after this
+-- mod phase, so render.photo() still has the old one).
+local function refresh(keep)
   local p = render.photo()
   if not p then return end
-  ui.update(WIN, "zoom", { at = zoom_at(p.focal), shown = ("%d"):format(math.floor(p.focal + 0.5)) })
-  local r = math.floor(p.roll / ROLL_STEP + 0.5)
-  ui.update(WIN, "roll", { at = r + (ROLL_STEPS + 1) / 2, shown = ("%d"):format(r * ROLL_STEP) })
+  if keep ~= "zoom" then
+    ui.update(WIN, "zoom", { at = zoom_at(p.focal), shown = ("%d"):format(math.floor(p.focal + 0.5)) })
+  end
+  if keep ~= "roll" then
+    local r = math.floor(p.roll / ROLL_STEP + 0.5)
+    ui.update(WIN, "roll", { at = r + (ROLL_STEPS + 1) / 2, shown = ("%d"):format(r * ROLL_STEP) })
+  end
   local list = shots()
   sel = math.max(1, math.min(sel, #list))
   ui.update(WIN, "shots", { rows = rows(), at = sel })
@@ -100,6 +107,10 @@ local function stop()
     ticker = nil
   end
   starting = false
+  if hid then
+    hid = false
+    ui.native.interface(true)
+  end
   if ui.is_open(WIN) then ui.close(WIN) end
   local p = render.photo()
   if p and p.mine then render.set_photo(false) end
@@ -127,12 +138,41 @@ local function start()
   if not ticker then ticker = timer.every(0.2, tick) end
 end
 
+-- Whether shot s lies farther from us than the photo camera may go (it is drawn held in range).
+local function far(s)
+  local me = game.player()
+  local at = me and me.pos
+  if not at then return false end
+  local dx, dy, dz = s.x - at.x, s.y - at.y, s.z - at.z
+  return dx * dx + dy * dy + dz * dz > RANGE * RANGE
+end
+
+local function warn_far(list)
+  for i, s in ipairs(list) do
+    if far(s) then
+      say(("shot %d is more than %d away: the camera stops %d from you. Stand nearer for it."):format(i, RANGE, RANGE))
+      return
+    end
+  end
+end
+
+local function play(loop)
+  local list = shots()
+  if #list < 2 then
+    say("playback needs two shots or more.")
+    return
+  end
+  warn_far(list)
+  render.photo_play({ from = 1, loop = loop })
+end
+
 local function go(n)
   local s = shots()[n]
   if not s then
     say(("this zone has no shot %d."):format(n))
     return
   end
+  warn_far({ s })
   sel = n
   render.set_photo({ x = s.x, y = s.y, z = s.z, yaw = s.yaw, pitch = s.pitch, roll = s.roll, focal = s.focal })
 end
@@ -153,8 +193,10 @@ ui.on(WIN, function(_, e)
   local list = shots()
   if e.id == "zoom" and e.kind == "set" then
     render.set_photo({ focal = zoom_focal(e.index) })
+    ui.update(WIN, "zoom", { shown = ("%d"):format(math.floor(zoom_focal(e.index) + 0.5)) })
   elseif e.id == "roll" and e.kind == "set" then
     render.set_photo({ roll = (e.index - (ROLL_STEPS + 1) / 2) * ROLL_STEP })
+    ui.update(WIN, "roll", { shown = ("%d"):format((e.index - (ROLL_STEPS + 1) / 2) * ROLL_STEP) })
   elseif e.id == "speed" and e.kind == "set" then
     render.set_photo({ speed = SPEEDS[e.index] or 1 })
   elseif e.id == "shots" and e.kind == "select" then
@@ -179,19 +221,18 @@ ui.on(WIN, function(_, e)
   elseif e.id == "play" and e.kind == "press" then
     if e.index == 3 then
       render.photo_play(false)
-    elseif #list < 2 then
-      say("playback needs two shots or more.")
     else
-      render.photo_play({ from = 1, loop = e.index == 2 })
+      play(e.index == 2)
     end
   elseif e.id == "leave" and e.kind == "press" then
     if e.index == 1 then
+      hid = true
       ui.native.interface(false)
     else
       stop()
     end
   end
-  refresh()
+  refresh(e.kind == "set" and e.id or nil)
 end)
 
 commands.register("photo", function(cmd, arg)
@@ -209,11 +250,7 @@ commands.register("photo", function(cmd, arg)
     go(math.floor(n))
   elseif cmd == "play" then
     start()
-    if #shots() < 2 then
-      say("playback needs two shots or more.")
-      return
-    end
-    render.photo_play({ from = 1, loop = (arg or ""):lower() == "loop" })
+    play((arg or ""):lower() == "loop")
   elseif cmd == "stop" then
     render.photo_play(false)
   else

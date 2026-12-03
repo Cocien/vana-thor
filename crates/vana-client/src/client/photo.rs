@@ -64,11 +64,17 @@ impl Pose {
         Camera { jitter: glam::Vec2::ZERO, eye: self.eye, target, up, fov_y: crate::dat::title::fov_y(self.focal) }
     }
 
-    /// Kept in range: pitch, roll and zoom in their limits and the eye within RANGE of `anchor`.
-    fn clamp(&mut self, anchor: Vec3) {
+    /// Pitch, roll and zoom in their limits, yaw within (-pi, pi].
+    fn limit(&mut self) {
+        self.yaw = std::f32::consts::PI - (std::f32::consts::PI - self.yaw).rem_euclid(std::f32::consts::TAU);
         self.pitch = self.pitch.clamp(-PITCH_MAX, PITCH_MAX);
         self.roll = self.roll.clamp(-ROLL_MAX, ROLL_MAX);
         self.focal = self.focal.clamp(FOCAL.0, FOCAL.1);
+    }
+
+    /// Limited, and the eye within RANGE of `anchor`.
+    fn clamp(&mut self, anchor: Vec3) {
+        self.limit();
         let off = self.eye - anchor;
         if off.length() > RANGE {
             self.eye = anchor + off.normalize() * RANGE;
@@ -83,11 +89,14 @@ pub struct Shot {
     pub secs: f32,
 }
 
-/// Playback: seconds since the start, and whether it goes round from the last shot to the first.
+/// Playback: seconds from the first shot, whether it goes round from the last shot to the first, the leg it started
+/// on (eased from rest), and whether it has gone round yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Play {
     pub at: f32,
     pub looped: bool,
+    pub from: usize,
+    pub round: bool,
 }
 
 pub struct Photo {
@@ -171,6 +180,10 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
     let Some(p) = w.photo.as_mut().filter(|p| p.owner == owner) else { return };
     match req {
         Req::Set { eye, yaw, pitch, roll, focal, speed } => {
+            // A pose field stops playback; the speed alone does not.
+            if eye.is_some() || yaw.is_some() || pitch.is_some() || roll.is_some() || focal.is_some() {
+                p.play = None;
+            }
             let q = &mut p.pose;
             q.eye = eye.filter(|e| e.is_finite()).unwrap_or(q.eye);
             q.yaw = yaw.filter(|v| v.is_finite()).unwrap_or(q.yaw);
@@ -181,7 +194,6 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
             if let Some(s) = speed.filter(|v| v.is_finite()) {
                 p.speed = s.clamp(0.1, 5.0);
             }
-            p.play = None;
         }
         Req::Shots(mut shots) => {
             shots.retain(|s| {
@@ -189,8 +201,10 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
                     && [s.pose.yaw, s.pose.pitch, s.pose.roll, s.pose.focal].iter().all(|v| v.is_finite())
             });
             shots.truncate(MAX_SHOTS);
+            // Kept as given (a zone's shots may lie beyond RANGE of where we stand now): the drawn eye is held in
+            // range instead.
             for s in &mut shots {
-                s.pose.clamp(anchor);
+                s.pose.limit();
                 s.secs = if s.secs.is_finite() { s.secs.clamp(SECS.0, SECS.1) } else { SECS_DEFAULT };
             }
             p.shots = shots;
@@ -198,10 +212,14 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
         }
         Req::Play(None) => p.play = None,
         Req::Play(Some((from, looped))) => {
-            if from < p.shots.len() {
+            // Playback needs two shots; it starts at shot `from` (the last one, not looped: nowhere to go).
+            let n = p.shots.len();
+            if n >= 2 && from < n && (looped || from + 1 < n) {
                 let at = p.shots[..from].iter().map(|s| s.secs).sum();
-                p.play = Some(Play { at, looped });
-                if let Some(q) = sample(&p.shots, at, looped) {
+                let play = Play { at, looped, from, round: false };
+                p.play = Some(play);
+                if let Some(mut q) = sample(&p.shots, &play) {
+                    q.clamp(anchor);
                     p.pose = q;
                 }
             }
@@ -225,19 +243,25 @@ pub fn step(w: &mut World, inp: &Fly, dt: f32) {
     if inp.any() {
         p.play = None;
     }
-    if let Some(play) = p.play.as_mut() {
+    if let Some(mut play) = p.play {
         play.at += dt;
-        let (at, looped) = (play.at, play.looped);
-        let total = length(&p.shots, looped);
-        if !looped && at >= total {
+        let total = length(&p.shots, play.looped);
+        if total <= 0.0 {
             p.play = None;
-        } else if looped && total > 0.0 && at >= total {
-            p.play = Some(Play { at: at % total, looped });
+            return;
         }
-        let at = p.play.map_or(total, |q| q.at);
-        if let Some(q) = sample(&p.shots, at, looped) {
+        if play.at >= total {
+            if play.looped {
+                (play.at, play.round) = (play.at % total, true);
+            } else {
+                play.at = total;
+            }
+        }
+        if let Some(mut q) = sample(&p.shots, &play) {
+            q.clamp(anchor);
             p.pose = q;
         }
+        p.play = (play.looped || play.at < total).then_some(play);
         return;
     }
     let ticks = dt * 60.0;
@@ -262,7 +286,8 @@ pub fn look(w: &mut World, yaw: f32, pitch: f32) {
     if let Some(p) = w.photo.as_mut() {
         p.play = None;
         p.pose.yaw += yaw;
-        p.pose.pitch = (p.pose.pitch + pitch).clamp(-PITCH_MAX, PITCH_MAX);
+        p.pose.pitch += pitch;
+        p.pose.limit();
     }
 }
 
@@ -271,7 +296,7 @@ pub fn camera(w: &World) -> Option<Camera> {
     w.photo.as_ref().map(|p| p.pose.camera())
 }
 
-/// Ends photo mode when its mod is no longer loaded.
+/// Ends photo mode when its mod is no longer running (unloaded or suspended).
 pub fn release(w: &mut World, loaded: &std::collections::HashSet<String>) {
     if w.photo.as_ref().is_some_and(|p| !loaded.contains(&p.owner)) {
         w.photo = None;
@@ -286,10 +311,10 @@ pub fn length(shots: &[Shot], looped: bool) -> f32 {
     }
 }
 
-/// Uniform Catmull-Rom between b and c (a before, d after) at u in 0..1.
-fn catmull(a: f32, b: f32, c: f32, d: f32, u: f32) -> f32 {
+/// Cubic Hermite from b to c with end tangents mb, mc (per leg), at u in 0..1.
+fn hermite(b: f32, c: f32, mb: f32, mc: f32, u: f32) -> f32 {
     let (u2, u3) = (u * u, u * u * u);
-    0.5 * (2.0 * b + (c - a) * u + (2.0 * a - 5.0 * b + 4.0 * c - d) * u2 + (3.0 * b - a - 3.0 * c + d) * u3)
+    (2.0 * u3 - 3.0 * u2 + 1.0) * b + (u3 - 2.0 * u2 + u) * mb + (-2.0 * u3 + 3.0 * u2) * c + (u3 - u2) * mc
 }
 
 /// Eases: from rest to the path's own speed (a start), from it to rest (an end), and both (a single leg). Each meets
@@ -306,36 +331,43 @@ fn smooth(u: f32) -> f32 {
     u * u * (3.0 - 2.0 * u)
 }
 
-/// The pose `at` seconds into playback: a smooth path through the shots (eye, turn, zoom alike), starting and ending
-/// at rest; looped, it goes round without stopping. Yaw takes the short way between shots.
-pub fn sample(shots: &[Shot], at: f32, looped: bool) -> Option<Pose> {
+/// The pose `play.at` seconds after the first shot: a Catmull-Rom path through the shots in time (each point's
+/// velocity from its neighbours over both legs' seconds, so legs of different lengths join at one speed), eye, turn,
+/// zoom alike. It starts at rest on the leg it started from (looped: the first time round) and, not looped, ends at
+/// rest. Yaw takes the short way between shots.
+pub fn sample(shots: &[Shot], play: &Play) -> Option<Pose> {
     let n = shots.len();
     let first = shots.first()?;
     if n == 1 {
         return Some(first.pose);
     }
+    let looped = play.looped;
     let legs = if looped { n } else { n - 1 };
-    let mut t = at.max(0.0);
+    let mut t = play.at.max(0.0);
     let mut i = 0;
     while i + 1 < legs && t >= shots[i].secs {
         t -= shots[i].secs;
         i += 1;
     }
     let u = (t / shots[i].secs.max(1e-3)).clamp(0.0, 1.0);
-    let u = match (looped, legs, i) {
-        (true, ..) => u,
-        (false, 1, _) => smooth(u),
-        (false, _, 0) => ease_in(u),
-        (false, l, i) if i + 1 == l => ease_out(u),
+    let start = i == play.from && !play.round;
+    let end = !looped && i + 1 == legs;
+    let u = match (start, end) {
+        (true, true) => smooth(u),
+        (true, false) => ease_in(u),
+        (false, true) => ease_out(u),
         _ => u,
     };
-    // The four poses around leg i (clamped at the ends, wrapped when looped), yaw unwrapped from shot i's.
-    let at_k = |k: isize| -> Pose {
-        let j = if looped { k.rem_euclid(n as isize) as usize } else { k.clamp(0, n as isize - 1) as usize };
-        shots[j].pose
+    // The four poses around leg i (clamped at the ends, wrapped when looped), yaw unwrapped from shot i's, and the
+    // legs' seconds before, on and after it.
+    let wrap = |k: isize| -> usize {
+        if looped { k.rem_euclid(n as isize) as usize } else { k.clamp(0, n as isize - 1) as usize }
     };
     let i = i as isize;
-    let ps = [at_k(i - 1), at_k(i), at_k(i + 1), at_k(i + 2)];
+    let ps = [-1, 0, 1, 2].map(|d| shots[wrap(i + d)].pose);
+    let secs = |k: isize| shots[wrap(k)].secs.max(1e-3);
+    let (t0, t1, t2) = (secs(i - 1), secs(i), secs(i + 1));
+    let (has_prev, has_next) = (looped || i > 0, looped || i + 2 < n as isize);
     let mut yaws = [ps[1].yaw; 4];
     for k in [0usize, 2, 3] {
         let from = if k == 0 { 1 } else { k - 1 };
@@ -343,15 +375,22 @@ pub fn sample(shots: &[Shot], at: f32, looped: bool) -> Option<Pose> {
             (ps[k].yaw - yaws[from] + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
         yaws[k] = yaws[from] + d;
     }
-    let cm = |f: &dyn Fn(&Pose) -> f32| catmull(f(&ps[0]), f(&ps[1]), f(&ps[2]), f(&ps[3]), u);
-    Some(Pose {
+    let curve = |a: f32, b: f32, c: f32, d: f32| {
+        let mb = if has_prev { (c - a) / (t0 + t1) } else { (c - b) / t1 };
+        let mc = if has_next { (d - b) / (t1 + t2) } else { (c - b) / t1 };
+        hermite(b, c, mb * t1, mc * t1, u)
+    };
+    let cm = |f: &dyn Fn(&Pose) -> f32| curve(f(&ps[0]), f(&ps[1]), f(&ps[2]), f(&ps[3]));
+    let mut pose = Pose {
         eye: Vec3::new(cm(&|p| p.eye.x), cm(&|p| p.eye.y), cm(&|p| p.eye.z)),
-        yaw: catmull(yaws[0], yaws[1], yaws[2], yaws[3], u),
-        pitch: cm(&|p| p.pitch).clamp(-PITCH_MAX, PITCH_MAX),
-        roll: cm(&|p| p.roll).clamp(-ROLL_MAX, ROLL_MAX),
+        yaw: curve(yaws[0], yaws[1], yaws[2], yaws[3]),
+        pitch: cm(&|p| p.pitch),
+        roll: cm(&|p| p.roll),
         // Zoom in log space: a doubling takes as long either way.
-        focal: cm(&|p| p.focal.ln()).exp().clamp(FOCAL.0, FOCAL.1),
-    })
+        focal: cm(&|p| p.focal.ln()).exp(),
+    };
+    pose.limit();
+    Some(pose)
 }
 
 #[cfg(test)]
@@ -364,6 +403,27 @@ mod tests {
 
     fn shot(x: f32, yaw: f32, secs: f32) -> Shot {
         Shot { pose: pose(x, yaw), secs }
+    }
+
+    fn play_at(shots: &[Shot], at: f32, looped: bool) -> Option<Pose> {
+        sample(shots, &Play { at, looped, from: 0, round: false })
+    }
+
+    /// The speed along x over a play, frame by frame at 60 fps: (start speed, end speed, largest change a frame).
+    fn speeds(shots: &[Shot], from: usize) -> (f32, f32, f32) {
+        let start: f32 = shots[..from].iter().map(|s| s.secs).sum();
+        let end = length(shots, false);
+        let x = |t: f32| sample(shots, &Play { at: t, looped: false, from, round: false }).unwrap().eye.x;
+        let dt = 1.0 / 60.0;
+        let (mut t, mut last, mut jump) = (start + dt, 0.0f32, 0.0f32);
+        let v0 = (x(start + dt) - x(start)) / dt;
+        while t <= end + 1e-4 {
+            let v = (x(t) - x(t - dt)) / dt;
+            jump = jump.max((v - last).abs());
+            last = v;
+            t += dt;
+        }
+        (v0, last, jump)
     }
 
     /// A game camera's pose gives the same camera back.
@@ -387,7 +447,7 @@ mod tests {
     fn playback_hits_each_shot() {
         let shots = [shot(0.0, 0.0, 2.0), shot(10.0, 1.0, 3.0), shot(20.0, 2.0, 4.0)];
         for (at, want) in [(0.0, 0.0), (2.0, 10.0), (5.0, 20.0), (9.0, 20.0)] {
-            let p = sample(&shots, at, false).unwrap();
+            let p = play_at(&shots, at, false).unwrap();
             assert!((p.eye.x - want).abs() < 1e-4, "at {at}: {}", p.eye.x);
         }
         assert_eq!(length(&shots, false), 5.0);
@@ -398,7 +458,7 @@ mod tests {
     #[test]
     fn playback_is_smooth() {
         let shots = [shot(0.0, 0.0, 2.0), shot(10.0, 0.0, 2.0), shot(20.0, 0.0, 2.0), shot(30.0, 0.0, 2.0)];
-        let x = |t: f32| sample(&shots, t, false).unwrap().eye.x;
+        let x = |t: f32| play_at(&shots, t, false).unwrap().eye.x;
         let dt = 1.0 / 60.0;
         assert!(x(dt) - x(0.0) < 0.01, "starts at rest");
         assert!(x(6.0) - x(6.0 - dt) < 0.01, "ends at rest");
@@ -413,11 +473,34 @@ mod tests {
         }
     }
 
+    /// Legs of different lengths join at one speed: a 1 s leg then a 10 s leg slow down smoothly, not in a step.
+    #[test]
+    fn uneven_legs_join_smoothly() {
+        let shots = [shot(0.0, 0.0, 1.0), shot(10.0, 0.0, 10.0), shot(20.0, 0.0, 2.0), shot(30.0, 0.0, 2.0)];
+        let x = |t: f32| play_at(&shots, t, false).unwrap().eye.x;
+        let h = 1e-3;
+        for joint in [1.0, 11.0] {
+            let (before, after) = ((x(joint) - x(joint - h)) / h, (x(joint + h) - x(joint)) / h);
+            assert!((before - after).abs() < 0.05 * before.abs().max(1.0), "at {joint}: {before} -> {after}");
+        }
+        let (v0, v1, _) = speeds(&shots, 0);
+        assert!(v0.abs() < 1.0 && v1.abs() < 1.0, "rest at both ends: {v0} {v1}");
+    }
+
+    /// Played from a later shot, it starts there at rest.
+    #[test]
+    fn starts_at_rest_from_any_shot() {
+        let shots = [shot(0.0, 0.0, 2.0), shot(10.0, 0.0, 2.0), shot(20.0, 0.0, 2.0), shot(30.0, 0.0, 2.0)];
+        let (v0, _, jump) = speeds(&shots, 1);
+        assert!(v0.abs() < 0.2, "start speed {v0}");
+        assert!(jump < 0.4, "largest change a frame {jump}");
+    }
+
     /// Yaw goes the short way round: from just under +pi to just over -pi is a small turn.
     #[test]
     fn yaw_takes_the_short_way() {
         let shots = [shot(0.0, 3.0, 2.0), shot(1.0, -3.0, 2.0)];
-        let mid = sample(&shots, 1.0, false).unwrap();
+        let mid = play_at(&shots, 1.0, false).unwrap();
         let d = (mid.yaw - std::f32::consts::PI).rem_euclid(std::f32::consts::TAU);
         assert!(!(0.2..std::f32::consts::TAU - 0.2).contains(&d), "mid yaw {}", mid.yaw);
     }
@@ -426,9 +509,9 @@ mod tests {
     #[test]
     fn loop_returns_to_the_first_shot() {
         let shots = [shot(0.0, 0.0, 1.0), shot(10.0, 0.0, 1.0)];
-        let p = sample(&shots, 1.5, true).unwrap();
+        let p = play_at(&shots, 1.5, true).unwrap();
         assert!(p.eye.x > 0.0 && p.eye.x < 10.0);
-        assert!((sample(&shots, 2.0, true).unwrap().eye.x - 0.0).abs() < 1e-4);
+        assert!((play_at(&shots, 2.0, true).unwrap().eye.x - 0.0).abs() < 1e-4);
     }
 
     /// The eye stays within range of the character, and the view never turns over.

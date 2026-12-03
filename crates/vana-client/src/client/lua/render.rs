@@ -378,7 +378,7 @@ fn photo_api(lua: &Lua, t: &Table) -> mlua::Result<()> {
                 Value::Boolean(false) => photo::Req::Play(None),
                 Value::Nil | Value::Boolean(true) => photo::Req::Play(Some((0, false))),
                 Value::Table(t) => {
-                    let from = t.get::<Option<usize>>("from")?.unwrap_or(1).max(1) - 1;
+                    let from = (t.get::<Option<i64>>("from")?.unwrap_or(1).max(1) - 1) as usize;
                     photo::Req::Play(Some((from, t.get::<Option<bool>>("loop")?.unwrap_or(false))))
                 }
                 _ => return Err(mlua::Error::runtime("photo_play takes true, false or {from, loop}")),

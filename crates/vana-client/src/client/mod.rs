@@ -15033,6 +15033,8 @@ impl App {
         if self.keys.contains(&KeyCode::KeyW) || (self.left_down && self.dragging) {
             ay = -1.0;
         }
+        // Photo mode flies on the axes as given, before resting, a root or a move lock holds the character.
+        let photo_mv = (ax, ay);
         // FUN_10157fa0 (config 0x46, on by default): a push past 0.5 on a movement axis stands a resting character
         // up once per push: "/heal off" healing (which also ends a logout), "/sit off", "/sitchair off". The body
         // stays down until the server stands it.
@@ -15084,12 +15086,12 @@ impl App {
             }
             (ax, ay, cx, cy, px, py) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         }
-        // Photo mode (ours) takes the movement and camera inputs, Q / E (down / up), the wheel and Shift / B held
-        // (slow): the character stands, nothing carries it, and the game camera rests under the photo camera.
+        // Photo mode (ours) takes the movement and camera inputs, Q / E (0xa9 / 0xaa: down / up), the wheel and
+        // Shift / B held (slow): the character stands, nothing carries it, and the game camera rests under the photo camera.
         if world.photo.is_some() {
             let (up, down, slow) = (
-                self.input.test(0xa9, input::mode::HELD),
                 self.input.test(0xaa, input::mode::HELD),
+                self.input.test(0xa9, input::mode::HELD),
                 self.input.test(0x9c, input::mode::HELD),
             );
             let sense = |id: u16, ours: u8| match ours {
@@ -15100,7 +15102,7 @@ impl App {
             };
             let larger = |k: f32, ks: f32, p: f32, ps: f32| if k.abs() >= p.abs() { k * ks } else { p * ps };
             let fly = photo::Fly {
-                mv: (ax, ay),
+                mv: photo_mv,
                 look: (
                     larger(cx, sense(0x8b, world.cam_keys[1]), px, sense(0x8b, 0)),
                     larger(cy, sense(0x8c, world.cam_keys[0]), py, sense(0x8c, 0)),
@@ -15374,9 +15376,10 @@ impl App {
             v7: if still { 0.0 } else { v7 },
             turn: turn_delta,
             face_cam,
-            zoom_in: self.input.test(0x4f, input::mode::HELD),
-            zoom_out: self.input.test(0x50, input::mode::HELD),
-            home: self.input.test(0x51, input::mode::HELD),
+            // Not in photo mode: the zoom and home keys would move the game camera unseen under it.
+            zoom_in: world.photo.is_none() && self.input.test(0x4f, input::mode::HELD),
+            zoom_out: world.photo.is_none() && self.input.test(0x50, input::mode::HELD),
+            home: world.photo.is_none() && self.input.test(0x51, input::mode::HELD),
             wheel: std::mem::take(&mut self.wheel),
             ..Default::default()
         };
@@ -16382,10 +16385,10 @@ impl App {
         match () {
             // The map's input context (0x26) has no camera functions; its drag scrolls the map.
             _ if world.map.is_some() || world.cnq.is_some() => {}
-            // Photo mode: the drag turns its camera, in the third-person camera's sense.
+            // Photo mode: the drag turns its camera, in the third-person camera's sense and turning speed.
             _ if world.photo.is_some() => {
                 let (ix, iy) = (inv(world, 0x8b), inv(world, 0x8c));
-                photo::look(world, -(dx * 0.004 * ix) as f32, (dy * 0.004 * iy) as f32);
+                photo::look(world, -(dx * 0.008 * ix) as f32, (dy * 0.005 * iy) as f32);
             }
             // Mouse/Cam. 0x8b / 0x8c invert the third-person camera's X / Y (FUN_1001e030).
             // Down is positive as retail's mode-5 axis 7 (FUN_10122590, the pointer below the drag's start); with

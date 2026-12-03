@@ -2573,8 +2573,8 @@
       "files": [
         {
           "path": "init.lua",
-          "sha256": "851446efdb452c83242471c53001f8d3c11cd1908132237f8a205a8b6d723719",
-          "size": 7528,
+          "sha256": "00fcf57600f7cd347a0425714e429dd261ee5979c335bf114fbf6e44e5679db8",
+          "size": 8643,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/photo-mode/init.lua"
         },
         {
