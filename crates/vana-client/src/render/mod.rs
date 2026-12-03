@@ -809,6 +809,8 @@ pub struct ZoneRenderer {
     poses: Vec<[f32; 4]>,
     pose_gpu: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     pose_frame: u64,
+    /// This frame's poses have gone up (upload_poses): a row written after it would never reach the GPU.
+    poses_up: bool,
     /// Motions evaluated on the GPU into the pose regions (render/anim.rs).
     anim: anim::GpuAnim,
     /// The actors' cloth, stepped on the GPU after the bones (render/cloth.rs).
@@ -3673,6 +3675,7 @@ impl ZoneRenderer {
             poses: Vec::new(),
             pose_gpu: None,
             pose_frame: 0,
+            poses_up: false,
             anim: anim::GpuAnim::new(gpu),
             cloth: cloth::ClothGpu::new(gpu),
             models: HashMap::new(),
@@ -4629,6 +4632,7 @@ impl ZoneRenderer {
     pub fn begin_poses(&mut self) {
         self.poses.clear();
         self.pose_frame += 1;
+        self.poses_up = false;
         self.anim.begin();
         self.cloth.begin();
     }
@@ -4716,6 +4720,7 @@ impl ZoneRenderer {
 
     /// Writes the frame's poses in one upload (the buffer grows as needed), then runs the GPU posing.
     pub fn upload_poses(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
+        self.poses_up = true;
         if self.poses.is_empty() {
             return;
         }
@@ -6004,12 +6009,14 @@ impl ZoneRenderer {
     }
 
     /// Indoors, actor `id`'s shadow cast along its own room light (step_room_casters) into the characters' map, which
-    /// falls along ours: the shear (worldshadow::room_shear, about its feet) written into its pose this frame, for the
-    /// map's depth (zone.wgsl vs_char_shadow) and its own surface's lookups (lit_actor). Zero, as everywhere else,
-    /// outdoors, without its own light, or posed in another frame.
-    pub fn set_room_shear(&mut self, id: u32, actor: &ActorGpu) {
+    /// falls along ours: the shear (worldshadow::room_shear, about its floor at `floor_y`, where it stands: a rider's
+    /// model sits up on the saddle) written into its pose this frame, before upload_poses, for the map's depth
+    /// (zone.wgsl vs_char_shadow) and its own surface's lookups (lit_actor). Zero, as everywhere else, outdoors,
+    /// without its own light, or posed in another frame.
+    pub fn set_room_shear(&mut self, id: u32, actor: &ActorGpu, floor_y: f32) {
+        debug_assert!(!self.poses_up, "set_room_shear after upload_poses");
         let Some(skin) = actor.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { return };
-        let s = self.room_shear(id, actor.origin.y);
+        let s = self.room_shear(id, floor_y);
         if let Some(row) = self.poses.get_mut(skin.offset as usize / 16 + POSE_ROOM) {
             *row = s;
         }

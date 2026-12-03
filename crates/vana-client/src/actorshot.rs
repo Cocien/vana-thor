@@ -408,8 +408,8 @@ pub fn run(a: &Args) -> Result<()> {
                             let layers = render::anim::plain_layers(ch, &idle);
                             r.pose_actor_gpu(o, ch, &layers, [0.0; 2], *model, None, &[]);
                         }
-                        for (id, (o, _, _)) in (2u32..).zip(&others) {
-                            r.set_room_shear(id, o);
+                        for ((id, (o, _, _)), at) in (2u32..).zip(&others).zip(&spots[1..]) {
+                            r.set_room_shear(id, o, at.y);
                         }
                         // The lamps' shadows: wholly faded in for a still shot, a frame's fade on a walk.
                         if let Some(ls) = &mut r.lamp_shadow {
