@@ -1118,7 +1118,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "Character Distance",
-            "How far away players, NPCs and monsters still appear. Same follows Draw Distance; the others set their own, nearer for speed in crowds or farther (not retail). Targeting keeps the game's range.",
+            "How far away players, NPCs and monsters still appear. Same follows Draw Distance; the others set their own, so characters can reach farther than the scenery or stay nearer than a far Draw Distance for speed in crowds (not retail). Targeting keeps the game's range.",
             CharacterDistance,
             &[
                 (crate::enhanced::SAME_DISTANCE, "Same"),
