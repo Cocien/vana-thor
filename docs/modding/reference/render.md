@@ -427,7 +427,8 @@ Local looks, drawn by this client alone and never sent (`false` gives each back)
 | Field | Type | Description |
 | --- | --- | --- |
 | `weather` | `integer` or `false` | A zone weather number (0 clear, 1 sunshine, 2 clouds, 3 fog, 4 hot spells, 5 heat wave, 6 rain, 7 squall, 8 dust storm, 9 sand storm, 10 wind, 11 gales, 12 snow, 13 blizzards, 14 thunder, 15 thunderstorms, 16 auroras, 17 stellar glare, 18 gloom, 19 darkness): the light, sky, wet ground, footsteps, swaying grass and the weather's effects (rain, snow and their sounds) as in that weather; in a zone without that weather's data, as in sunshine. A change is drawn at most once a second. |
-| `hour` | `number` or `false` | A fixed time of day, 0..24: the light, the sky and the effects that follow the hour, as when a cutscene holds the clock. The hour drawn sweeps to a new one (six hours a second) rather than jumping, and back to the real hour when given back. The clock, the music and everything else keep the real time. |
+| `hour` | `number` or `false` | A fixed time of day, 0..24: the light, the sky and the effects that follow the hour, as when a cutscene holds the clock. The hour drawn sweeps to a new one (six hours a second) rather than jumping, and back to the real hour when given back (at once when photo mode ends). `render.photo()` gives the weather and hour asked
+for; the ones drawn follow them. The clock, the music and everything else keep the real time. |
 | `dof` | `number` or `false` | A depth of field strength, 0..100, in place of the setting's; only on an adapter that runs Enhanced Graphics. |
 | `pause` | `boolean` | `true` holds your character's animation where it is; `false` lets it go on from there. Other actors keep moving. |
 | `frame` | `number` | While held: shows the pose this many seconds past the hold (0..4), as a frame slider (ignored while not held). |

@@ -8556,6 +8556,8 @@ struct World {
     /// Photo mode (photo.rs, ours): a mod's free camera while it is on, and the local weather whose effects it set.
     photo: Option<photo::Photo>,
     photo_fx: Option<u16>,
+    /// The weather folder the effects loaded for it.
+    photo_fx_tag: Option<[u8; 4]>,
     /// The wet ground as it was before photo mode's weather, and whether our animation was held last frame.
     photo_wet: Option<(f32, f32)>,
     photo_held: bool,
@@ -11439,6 +11441,7 @@ impl App {
                             camst: camera::State::new(),
                             photo: None,
                             photo_fx: None,
+                            photo_fx_tag: None,
                             photo_wet: None,
                             photo_held: false,
                             last_status: 0,

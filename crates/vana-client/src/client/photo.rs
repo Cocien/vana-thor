@@ -447,12 +447,14 @@ pub fn sync_weather(w: &mut World) {
             (w.wetness.wet, w.wetness.fall) = (v, v);
             let tag = w.effects.weather_tag(n);
             w.effects.set_weather(tag, 1.0);
+            // What the effects loaded: the zone may lack that weather's folder and load sunshine's.
+            w.photo_fx_tag = w.effects.weather_now();
         }
         None => {
             if let Some((wet, fall)) = w.photo_wet.take() {
                 (w.wetness.wet, w.wetness.fall) = (wet, fall);
             }
-            let ours = was.map(|n| crate::dat::generator::fourcc(w.effects.weather_tag(n)));
+            let ours = w.photo_fx_tag.take().filter(|_| was.is_some());
             if ours.is_some() && w.effects.weather_now() == ours {
                 let tag = w.effects.weather_tag(super::event::weather(w));
                 w.effects.set_weather(tag, 1.0);

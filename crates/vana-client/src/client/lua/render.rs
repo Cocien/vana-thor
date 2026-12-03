@@ -341,8 +341,9 @@ fn photo_api(lua: &Lua, t: &Table) -> mlua::Result<()> {
             out.set("at", p.play.map_or(0.0, |q| q.at))?;
             out.set("length", photo::length(&p.shots, p.play.is_some_and(|q| q.looped)))?;
             out.set("mine", p.owner == super::api::mod_id(lua)?)?;
-            out.set("weather", p.weather)?;
-            out.set("hour", p.minute.map(|m| m as f32 / 60.0))?;
+            // As asked: the drawn ones ease toward these.
+            out.set("weather", p.weather_want)?;
+            out.set("hour", p.minute_want.map(|m| m as f32 / 60.0))?;
             out.set("dof", p.dof)?;
             out.set("paused", p.anim.paused)?;
             out.set("frame", p.anim.at / 60.0)?;
