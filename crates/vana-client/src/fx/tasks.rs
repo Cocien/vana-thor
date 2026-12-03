@@ -4180,6 +4180,42 @@ impl Effects {
         self.color_drives.push(crate::fx::ColorDrive { actor: id, owner, left: ticks, target, snap });
     }
 
+    /// PS2 Accuracy's disintegrate (render/disint.rs): the spheres element update op 0x65 marks, as (actor, centre
+    /// and radius). The PC's interpreter sends 0x65 to its no-op case (0x1004b87e); on the PS2 the body breaks up
+    /// inside them. Each live element of a generator with the op marks one on its actor1 (gen +0x3c), centred on the
+    /// element's world position (the readback's) with the record's radius (+0xc). Update op 0x6a (0x1004c05c) keys
+    /// that radius by the element's t (op 0x0e) when emission op 0x93 bound its slot (0x10050b70: S[s+2] = the op
+    /// 0x65 record) to a keyframe that resolves (FUN_10072fb0), linear or eased by S[s+1] & 0xf.
+    pub fn dis_spheres(&self) -> Vec<(u32, [f32; 4])> {
+        let mut out = Vec::new();
+        for inst in self.insts.iter().flatten() {
+            let Some(rec) = inst.streams[2].iter().find(|o| o.code == 0x65) else { continue };
+            let Some(actor) = inst.actors[0].id() else { continue };
+            let keyed = inst.streams[2]
+                .iter()
+                .find(|o| o.code == 0x6a)
+                .and_then(|k| inst.streams[1].iter().find(|o| o.code == 0x93 && o.slot == k.slot))
+                .and_then(|b| {
+                    let r = self.reg.resolve(inst.src.0, inst.src.1, kind::KEYFRAME, b.u32(2))?;
+                    Some((self.reg.keyframe(r)?, b.u32(3) & 0xf != 0))
+                });
+            for &e in &inst.live {
+                let Some(Some(c)) = self.elems.get(e as usize) else { continue };
+                let Some(at) = c.back.as_ref().map(|b| b.world) else { continue };
+                let r = match keyed {
+                    Some((k, eased)) => {
+                        k.sample(if c.max_life == 0.0 { 0.0 } else { 1.0 - c.life / c.max_life }, eased)
+                    }
+                    None => rec.f32(3),
+                };
+                if r > 0.0 && r <= 1000.0 {
+                    out.push((actor, [at.x, at.y, at.z, r]));
+                }
+            }
+        }
+        out
+    }
+
     /// Actors with the refraction pass on, and its level.
     pub fn refractions(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
         self.shine.iter().filter(|(_, s)| s.refract).map(|(id, s)| (*id, s.level))

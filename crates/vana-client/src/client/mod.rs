@@ -21373,6 +21373,13 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     }
     // Ops 0x48 / 0x49: the refraction level per actor.
     refracts.extend(w.effects.refractions());
+    // PS2 Accuracy's disintegrate: the spheres effects mark on actors (render/disint.rs).
+    let mut dis: HashMap<u32, Vec<[f32; 4]>> = HashMap::new();
+    if r.ps2_accuracy {
+        for (id, s) in w.effects.dis_spheres() {
+            dis.entry(id).or_default().push(s);
+        }
+    }
     let hold_now = Instant::now();
     // FUN_100cb400: each linked follower's leader frames, per region the leader's newest entry (its region 0 one
     // where it has none; last frame's: one frame behind at most).
@@ -22014,6 +22021,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         if drawn {
             r.pose_actor_gpu(g, &ch, &job, over, model, look, &held);
+            r.disint_actor(&gfx.gpu, g, &ch, dis.get(id).map_or(&[], Vec::as_slice));
             fg.counts.posed += 1;
             // vt+0x1c4 for the heads looking at this actor: its points on the pose drawn, head look included.
             for &k in look_targets.get(id).into_iter().flatten() {

@@ -4044,6 +4044,63 @@ mod tests {
         assert!(!fx.quakes.is_empty() && fx.rumble > 0, "no kick in the frame it was made");
     }
 
+    /// PS2 Accuracy's disintegrate: g000 of file 5069 (Kam'lanaut, ROM2/23/93) marks a sphere per live element on
+    /// its actor1 at the element's readback position, the radius keyed by 'brk0' over the element's t (update op
+    /// 0x6a, its slot bound by emission op 0x93); g000 of file 51230 (ROM/128/76) has no 0x6a: the record's radius.
+    #[test]
+    fn disintegrate_spheres() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::new(0.0, -2.0, -10.0),
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        for (file, keyed) in [(5069u32, true), (51230, false)] {
+            let Ok(bytes) = index.read(file) else { return };
+            let mut fx = Effects::new();
+            let lib = lib::Library::load(file, bytes).unwrap();
+            let node = lib.gens.iter().find(|g| &g.name == b"g000").unwrap().node;
+            let l = fx.reg.add(lib);
+            let i = fx.start((l, node), Owner::Zone).unwrap();
+            fx.insts[i].as_mut().unwrap().actors[0] = sched::Who::Actor(0x1234);
+            for _ in 0..20 {
+                fx.tick(&f, &NoActors);
+            }
+            use elem::{BACK_WORDS, back};
+            let mut words = vec![0u32; fx.elems.len() * BACK_WORDS];
+            for (e, c) in fx.elems.iter().enumerate() {
+                if let Some(c) = c {
+                    let r = &mut words[e * BACK_WORDS..][..BACK_WORDS];
+                    r[back::SERIAL] = c.serial;
+                    r[back::WORLD..back::WORLD + 3].copy_from_slice(&[1.0f32, 2.0, e as f32].map(f32::to_bits));
+                }
+            }
+            fx.take_back(&words);
+            let s = fx.dis_spheres();
+            assert!(!s.is_empty(), "file {file}: no sphere");
+            let x = fx.insts[i].as_ref().unwrap();
+            let base = x.streams[2].iter().find(|o| o.code == 0x65).unwrap().f32(3);
+            let key =
+                fx.reg.resolve(l, node, kind::KEYFRAME, u32::from_le_bytes(*b"brk0")).and_then(|r| fx.reg.keyframe(r));
+            assert_eq!(key.is_some(), keyed);
+            for (id, [x, y, z, r]) in s {
+                assert_eq!((id, x, y), (0x1234, 1.0, 2.0));
+                let c = fx.elems[z as usize].as_ref().unwrap();
+                let want = key.map_or(base, |k| k.sample(1.0 - c.life / c.max_life, false));
+                assert_eq!(r, want, "file {file}");
+            }
+        }
+    }
+
     /// Op 0x46: the clone's axes come out as the view's (it faces the camera), at the element's world position.
     #[test]
     fn clone_follow_faces_camera() {
