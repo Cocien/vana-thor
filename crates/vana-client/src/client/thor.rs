@@ -378,7 +378,7 @@ pub(super) fn after_frame(
         }
     }
     let tab_now = g.model.tab;
-    let wiki = g.model.take_wiki([width, height], layout.size);
+    let wiki = g.model.take_wiki([width, height], layout.size, layout.menu);
     let region = g.view.as_ref().and_then(|v| v.map_region);
     let hashed = state_hash(phase, &g.model, span, region, screen, g.density) ^ view_key(g.view.as_ref());
     {

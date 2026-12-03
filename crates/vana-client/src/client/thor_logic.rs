@@ -92,12 +92,15 @@ pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
 }
 
 /// The shared search-keyboard height. The wiki page and the drawn keys both use this, so the page
-/// is not left with an empty band under the WebView.
+/// is not left with an empty band under the WebView. When the region can hold it, the band is at
+/// least the preview line plus one key row (`2 * target`); a shorter band draws keys under 7 mm.
 pub fn search_keyboard_h(area_h: f32, target: f32) -> f32 {
     let room = area_h.max(1.0);
-    let h = (target * 5.0).min(room * 0.55).max(target * 2.0).min(room);
+    let min_h = (target * 2.0).min(room);
+    let h = (target * 5.0).min(room * 0.55).max(min_h).min(room);
     // Leave the page a sliver so the WebView and the keyboard only meet, they do not cover each other.
-    if room > h + 1.0 { h } else { (room - 1.0).max(1.0).min(room) }
+    // Do not shave that sliver off a band that is exactly the preview and one key row.
+    if room > h + 1.0 { h } else { h.max(min_h).min(room) }
 }
 
 fn grid_flow(n: usize, origin: [f32; 2], width: f32, cell: f32, gap: f32) -> (Vec<[f32; 4]>, f32) {
@@ -234,7 +237,45 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     MapLayout { zoom, filters, map }
 }
 
+/// Retail font cell. Status lines step by this so one glyph does not sit on the next.
+pub const STATUS_LINE: f32 = 16.0;
+
+/// How many status rows `cols` attribute columns need: name, job, HP, MP, TP, the attributes,
+/// attack and defence, then the eight elements. The HP and MP gauges share those rows.
+pub fn status_rows(cols: u32) -> usize {
+    let cols = cols.max(1);
+    let stat_rows = if cols >= 2 { 4 } else { 7 };
+    let atk_rows = if cols >= 2 { 1 } else { 2 };
+    let elem_rows = 8usize.div_ceil(cols as usize);
+    5 + stat_rows + atk_rows + elem_rows
+}
+
+/// Height of every status row stacked at `STATUS_LINE`, with no padding above the name.
+pub fn status_content_h(cols: u32) -> f32 {
+    status_rows(cols) as f32 * STATUS_LINE
+}
+
+/// One status row per entry of `lines`, in unscrolled coordinates. `visible` is each row brought
+/// fully inside `clip` by a scroll in `0..=max_scroll`.
+pub struct StatusLayout {
+    pub clip: [f32; 4],
+    pub max_scroll: f32,
+    pub lines: Vec<[f32; 4]>,
+}
+
+pub fn status_layout(area: [f32; 4], cols: u32) -> StatusLayout {
+    let n = status_rows(cols);
+    let mut lines = Vec::with_capacity(n);
+    for i in 0..n {
+        lines.push([area[0], area[1] + i as f32 * STATUS_LINE, area[2].max(1.0), STATUS_LINE]);
+    }
+    let max_scroll = (status_content_h(cols) - area[3]).max(0.0);
+    StatusLayout { clip: area, max_scroll, lines }
+}
+
 /// Gear: the set name on its own row, a 4×4 of thumb-sized cells, stats beside or below.
+/// A stacked page gives the stats the height the lines need and scrolls the grid. The status
+/// block scrolls when the lines still do not fit, including beside the grid.
 pub struct GearLayout {
     pub name: [f32; 4],
     /// Slot rects at scroll 0. A short page scrolls; every cell stays `target` on a side.
@@ -263,7 +304,7 @@ impl GearLayout {
 pub fn gear_layout(layout: &ScreenLayout) -> GearLayout {
     let t = layout.target;
     let body = layout.body;
-    let line = 16.0_f32;
+    let line = STATUS_LINE;
     let name = [body[0], body[1], body[2], line.min(body[3])];
     let rest_y = name[1] + name[3];
     let rest_h = (body[1] + body[3] - rest_y).max(1.0);
@@ -275,10 +316,20 @@ pub fn gear_layout(layout: &ScreenLayout) -> GearLayout {
         let status = [body[0] + grid_w + 6.0, rest_y, (body[2] - grid_w - 6.0).max(1.0), rest_h];
         (clip, status)
     } else {
-        let status_h = line.min(rest_h * 0.45).max(1.0);
-        let gh = (rest_h - status_h).max(1.0);
+        // The grid scrolls. Status takes the lines it needs, and at least one gear row stays on screen.
+        let cols = if body[2] >= t * 5.0 { 2 } else { 1 };
+        let want = status_content_h(cols);
+        let gh = if rest_h >= want + grid_h {
+            grid_h
+        } else if rest_h > cell + STATUS_LINE {
+            let status_h = want.min(rest_h - cell);
+            (rest_h - status_h).max(cell).min(grid_h)
+        } else {
+            (rest_h * 0.45).max(1.0)
+        };
+        let gh = gh.min(rest_h).max(1.0);
         let clip = [body[0], rest_y, grid_w.min(body[2]), gh];
-        let y = clip[1] + clip[3];
+        let y = clip[1] + gh;
         let status = [body[0], y, body[2], (body[1] + body[3] - y).max(1.0)];
         (clip, status)
     };
@@ -380,36 +431,72 @@ pub struct WikiLayout {
     pub links: Vec<[f32; 4]>,
     pub web: [f32; 4],
     pub keys: Option<[f32; 4]>,
+    /// "External site", outside `web`, so the native WebView cannot cover it.
+    pub banner: Option<[f32; 4]>,
 }
 
-pub fn wiki_layout(layout: &ScreenLayout, links: usize, search_on: bool) -> WikiLayout {
+pub fn wiki_layout(layout: &ScreenLayout, links: usize, search_on: bool, external: bool) -> WikiLayout {
     let t = layout.target;
     let g = layout.gap;
     let body = layout.body;
     let rail_w = t * 2.0;
     let rail = layout.rails && body[2] >= rail_w + t * 4.0 && body[3] >= t * 5.0;
+    // The search keyboard needs the preview line and one key row. Drop the link row, then the
+    // nav row, then the search field, until that band fits. The WebView keeps whatever is left.
+    let min_kb = (t * 2.0).min(body[3].max(1.0));
+    let mut show_nav = true;
+    let mut show_search = true;
+    let mut show_links = false;
+    if search_on {
+        let used = |nav: bool, search_row: bool, link_row: bool| -> f32 {
+            let links_h = if link_row { t } else { 0.0 };
+            if rail {
+                (if search_row { t } else { 0.0 }) + links_h
+            } else {
+                (if search_row { t } else { 0.0 }) + (if nav { t } else { 0.0 }) + links_h
+            }
+        };
+        show_links = links > 0 && body[3] - used(true, true, true) + 0.4 >= min_kb;
+        if body[3] - used(show_nav, show_search, show_links) + 0.4 < min_kb {
+            show_nav = false;
+            show_links = links > 0 && body[3] - used(false, true, true) + 0.4 >= min_kb;
+        }
+        if body[3] - used(show_nav, show_search, show_links) + 0.4 < min_kb {
+            show_search = false;
+            show_links = false;
+        }
+    }
     let (back, forward, home, go, search, content) = if rail {
         let x = body[0];
         let step = t + g;
-        let btn = |i: f32| [x, body[1] + i * step, rail_w, t];
+        let btn = |i: f32| {
+            if show_nav { [x, body[1] + i * step, rail_w, t] } else { [x, body[1], 0.0, 0.0] }
+        };
         let (back, forward, home, go) = (btn(0.0), btn(1.0), btn(2.0), btn(3.0));
-        let content = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
-        let search = [content[0], content[1], content[2], t];
-        (back, forward, home, go, search, [content[0], content[1] + t, content[2], (content[3] - t).max(1.0)])
+        let used_rail = if show_nav { rail_w } else { 0.0 };
+        let column = [body[0] + used_rail, body[1], (body[2] - used_rail).max(1.0), body[3]];
+        let search_h = if show_search { t } else { 0.0 };
+        let search = [column[0], column[1], column[2], search_h];
+        let content = [column[0], column[1] + search_h, column[2], (column[3] - search_h).max(0.0)];
+        (back, forward, home, go, search, content)
     } else {
         // Search on its own row, then four thumb-sized buttons. Narrow panels cannot share one row.
-        let search = [body[0], body[1], body[2], t];
-        let y = body[1] + t;
-        let bw = body[2] / 4.0;
-        let back = [body[0], y, bw, t];
-        let forward = [body[0] + bw, y, bw, t];
-        let home = [body[0] + bw * 2.0, y, bw, t];
-        let go = [body[0] + bw * 3.0, y, bw, t];
-        let top = t * 2.0;
-        (back, forward, home, go, search, [body[0], body[1] + top, body[2], (body[3] - top).max(1.0)])
+        // While searching, a short page hides the nav row (and the search field) so the keys fit.
+        let search_h = if show_search { t } else { 0.0 };
+        let nav_h = if show_nav { t } else { 0.0 };
+        let search = [body[0], body[1], body[2], search_h];
+        let y = body[1] + search_h;
+        let bw = if show_nav { body[2] / 4.0 } else { 0.0 };
+        let back = [body[0], y, bw, nav_h];
+        let forward = [body[0] + bw, y, bw, nav_h];
+        let home = [body[0] + bw * 2.0, y, bw, nav_h];
+        let go = [body[0] + bw * 3.0, y, bw, nav_h];
+        let top = search_h + nav_h;
+        (back, forward, home, go, search, [body[0], body[1] + top, body[2], (body[3] - top).max(0.0)])
     };
-    let show_links = links > 0 && content[3] >= t * 4.0;
-    let (links, after) = if show_links {
+    let link_row =
+        if search_on { show_links && content[3] + 0.4 >= t + min_kb } else { links > 0 && content[3] >= t * 4.0 };
+    let (links, after) = if link_row {
         let clip = [content[0], content[1], content[2], t];
         let cell = (t * 3.0).max(t);
         let mut rects = Vec::new();
@@ -423,21 +510,53 @@ pub fn wiki_layout(layout: &ScreenLayout, links: usize, search_on: bool) -> Wiki
             x += cell + g;
         }
         let y = clip[1] + t;
-        (rects, [content[0], y, content[2], (content[1] + content[3] - y).max(1.0)])
+        (rects, [content[0], y, content[2], (content[1] + content[3] - y).max(0.0)])
     } else {
         (Vec::new(), content)
     };
     let keys = if search_on {
-        let h = search_keyboard_h(after[3], t);
+        let mut h = search_keyboard_h(after[3], t);
+        if after[3] + 0.4 >= min_kb {
+            h = h.max(min_kb).min(after[3]);
+        }
+        let h = h.min(after[3]).max(0.0);
         Some([after[0], after[1] + after[3] - h, after[2], h])
     } else {
         None
     };
-    let web = match keys {
+    let mut web = match keys {
         Some(k) => [after[0], after[1], after[2], (k[1] - after[1]).max(0.0)],
         None => after,
     };
-    WikiLayout { search, back, forward, home, go, links, web, keys }
+    let banner = if external { external_banner(search, &mut web, keys) } else { None };
+    WikiLayout { search, back, forward, home, go, links, web, keys, banner }
+}
+
+/// The warning sits in the search row when that row is on screen. Otherwise it takes a line off
+/// the top of the WebView, or the top of the key band, and never the rectangle the WebView covers.
+fn external_banner(search: [f32; 4], web: &mut [f32; 4], keys: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    if search[3] >= 16.0 && search[2] >= 32.0 {
+        let w = (search[2] * 0.48).clamp(16.0, search[2]);
+        return Some([search[0] + search[2] - w, search[1], w, search[3]]);
+    }
+    let line = 16.0;
+    if web[3] > line + 8.0 {
+        let banner = [web[0], web[1], web[2], line];
+        *web = [web[0], web[1] + line, web[2], (web[3] - line).max(0.0)];
+        return Some(banner);
+    }
+    if let Some(k) = keys
+        && k[3] >= line
+        && k[2] >= 32.0
+    {
+        let w = (k[2] * 0.48).clamp(16.0, k[2]);
+        return Some([k[0] + k[2] - w, k[1], w, line]);
+    }
+    if web[1] >= line {
+        let y = web[1] - line;
+        return Some([web[0], y, web[2].max(1.0), line]);
+    }
+    None
 }
 
 /// Preview, channel chips, keys and shortcut chips for one keyboard page.
@@ -678,6 +797,12 @@ pub fn party_member_y(body: [f32; 4], index: usize, scroll: f32) -> f32 {
     body[1] + 18.0 + index as f32 * party_step(body[2]) - scroll.max(0.0)
 }
 
+/// Member rows, under the pinned target line. The clip starts 18 units below the page top and
+/// ends at the page bottom, so a scrolled name cannot draw over "Target".
+pub fn party_rows_clip(body: [f32; 4]) -> [f32; 4] {
+    [body[0], body[1] + 18.0, body[2], (body[3] - 18.0).max(0.0)]
+}
+
 /// The item card, kept inside the page so it cannot cover a tab bar.
 pub fn help_frame(body: [f32; 4], target: f32, rows: usize) -> [f32; 4] {
     let natural = 8.0 + 16.0 * rows as f32 + target;
@@ -860,6 +985,14 @@ mod tests {
 
     fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
         a[0] < b[0] + b[2] - 0.4 && b[0] < a[0] + a[2] - 0.4 && a[1] < b[1] + b[3] - 0.4 && b[1] < a[1] + a[3] - 0.4
+    }
+
+    fn rect_meet(a: [f32; 4], b: [f32; 4]) -> Option<[f32; 4]> {
+        let x0 = a[0].max(b[0]);
+        let y0 = a[1].max(b[1]);
+        let x1 = (a[0] + a[2]).min(b[0] + b[2]);
+        let y1 = (a[1] + a[3]).min(b[1] + b[3]);
+        (x1 - x0 > 0.5 && y1 - y0 > 0.5).then_some([x0, y0, x1 - x0, y1 - y0])
     }
 
     fn no_overlap(rects: &[[f32; 4]]) {
@@ -1094,17 +1227,25 @@ mod tests {
                             continue;
                         }
                         5 => {
-                            let w = wiki_layout(&l, 3, false);
+                            let w = wiki_layout(&l, 3, false, false);
                             for r in [w.search, w.back, w.forward, w.home, w.go] {
                                 assert!(big(r, t) && inside_panel(r, &l), "wiki {r:?}");
                                 rects.push(r);
                             }
                             assert!(inside_panel(w.web, &l), "web");
                             web = Some(w.web);
-                            let typing = wiki_layout(&l, 3, true);
+                            let typing = wiki_layout(&l, 3, true, false);
                             let band = typing.keys.expect("search keyboard");
-                            assert!((band[3] - search_keyboard_h(w.web[3], t)).abs() < 0.6, "keyboard height");
-                            assert!(inside_panel(band, &l) && inside_panel(typing.web, &l));
+                            let region = typing.web[3] + band[3];
+                            assert!(
+                                (band[3] - search_keyboard_h(region, t)).abs() < 0.6,
+                                "keyboard height band {} region {region}",
+                                band[3]
+                            );
+                            assert!(inside_panel(band, &l), "keys {band:?}");
+                            if typing.web[3] > 0.5 {
+                                assert!(inside_panel(typing.web, &l), "web {:?}", typing.web);
+                            }
                             assert!(!overlaps(typing.web, band), "web covers keys");
                             for bar in [l.top, l.bottom] {
                                 if bar[3] > 1.0 {
@@ -1184,6 +1325,119 @@ mod tests {
         assert!(command_chip("/say hello").is_none());
         assert!(command_chip("/tell Maat hi").is_none());
         assert!(command_chip("hello").is_none());
+    }
+
+    /// THOR4R2: the search keyboard, gear stats, the external-site line, and party rows.
+    #[test]
+    fn thor4r2_layouts_hold() {
+        let sizes = [[1240u32, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]];
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in sizes {
+                let l = screen_layout(px, density);
+                let t = l.target;
+
+                for sym in [false, true] {
+                    let typing = wiki_layout(&l, 3, true, false);
+                    let band = typing.keys.expect("search keyboard");
+                    assert!(band[3] + 0.6 >= (t * 2.0).min(l.body[3]), "search band {band:?} {px:?} d={density}");
+                    assert!(inside_panel(band, &l), "search band outside {band:?}");
+                    if typing.web[3] > 0.5 {
+                        assert!(inside_panel(typing.web, &l) && !overlaps(typing.web, band), "web covers keys");
+                    }
+                    for bar in [l.top, l.bottom] {
+                        if bar[3] > 1.0 {
+                            assert!(!overlaps(band, bar), "keys cover a bar");
+                        }
+                    }
+                    let k = keys_layout(&l, band, true, sym, 0);
+                    assert!(k.preview[3] + 0.6 >= t.min(band[3]), "preview");
+                    assert!(k.clip[3] + 0.6 >= t || band[3] + 0.6 < t * 2.0, "key clip {:?}", k.clip);
+                    assert!(!k.keys.is_empty(), "no search keys {px:?} d={density} sym {sym}");
+                    for (n, (_, home)) in k.keys.iter().enumerate() {
+                        let top = (home[1] - k.clip[1]).clamp(0.0, k.max_scroll);
+                        let bot = (home[1] + home[3] - (k.clip[1] + k.clip[3])).clamp(0.0, k.max_scroll);
+                        let mut hit = None;
+                        for s in [top, bot] {
+                            if let Some((_, r)) = k
+                                .visible(s)
+                                .into_iter()
+                                .find(|(_, r)| (r[0] - home[0]).abs() < 0.2 && (r[2] - home[2]).abs() < 0.2)
+                            {
+                                hit = Some(r);
+                                break;
+                            }
+                        }
+                        let Some(hit) = hit else {
+                            panic!("search key {n} unreachable {home:?} clip {:?} {px:?} d={density}", k.clip);
+                        };
+                        assert!(big(hit, t), "search key {hit:?} under a target ({t}) {px:?} d={density}");
+                        assert!(inside_panel(hit, &l));
+                    }
+                }
+
+                let warned = wiki_layout(&l, 3, false, true);
+                let banner = warned.banner.expect("external label");
+                assert!(inside_panel(banner, &l), "banner {banner:?}");
+                assert!(!overlaps(banner, warned.web), "banner sits in the WebView {banner:?} web {:?}", warned.web);
+                if let Some(keys) = warned.keys {
+                    assert!(!overlaps(banner, keys), "banner under the keys");
+                }
+                let warned_search = wiki_layout(&l, 0, true, true);
+                if let Some(banner) = warned_search.banner {
+                    assert!(inside_panel(banner, &l));
+                    if warned_search.web[3] > 0.5 {
+                        assert!(!overlaps(banner, warned_search.web), "search banner in the WebView");
+                    }
+                }
+
+                let g = gear_layout(&l);
+                let st = status_layout(g.status, g.stat_cols);
+                assert_eq!(st.lines.len(), status_rows(g.stat_cols));
+                assert!(st.lines.len() >= 14, "status rows");
+                for (i, line) in st.lines.iter().enumerate() {
+                    let scroll = (line[1] - st.clip[1]).clamp(0.0, st.max_scroll);
+                    let shown = [line[0], line[1] - scroll, line[2], line[3]];
+                    assert!(
+                        super::fully_inside(shown, st.clip),
+                        "stat row {i} unreachable {px:?} d={density} status {:?} line {line:?}",
+                        g.status
+                    );
+                }
+                // 1240x1080 at 2.0 and 2.5 holds every line at once (the Thor panel in the review).
+                if px == [1240, 1080] && density <= 2.51 {
+                    assert!(
+                        st.max_scroll < 0.5,
+                        "Thor clips stats d={density} status {:?} content {}",
+                        g.status,
+                        status_content_h(g.stat_cols)
+                    );
+                    for line in &st.lines {
+                        assert!(super::fully_inside(*line, g.status), "Thor line {line:?} status {:?}", g.status);
+                    }
+                }
+                let stacked = g.status[1] > g.clip[1] + 1.0;
+                if stacked && l.body[3] > t + STATUS_LINE {
+                    assert!(
+                        g.status[3] > STATUS_LINE + 0.5,
+                        "stacked status is only the name {:?} {px:?} d={density}",
+                        g.status
+                    );
+                }
+
+                let header = [l.body[0], l.body[1], l.body[2], 18.0];
+                let rows = party_rows_clip(l.body);
+                assert!((rows[1] - (l.body[1] + 18.0)).abs() < 0.1, "rows start under Target");
+                assert!((rows[1] + rows[3] - (l.body[1] + l.body[3])).abs() < 0.6, "rows end at the page");
+                assert!(!overlaps(header, rows), "member clip covers Target {header:?} {rows:?}");
+                let step = party_step(l.body[2]);
+                // A row whose top is still in the header used to be drawn: y+step was past the old skip.
+                let crossing = [l.body[0], l.body[1] + 10.0, l.body[2], step];
+                assert!(crossing[1] + crossing[3] >= l.body[1] + 17.0, "the old skip would have drawn this row");
+                if let Some(vis) = rect_meet(crossing, rows) {
+                    assert!(!overlaps(vis, header), "scrolled member covers Target {vis:?}");
+                }
+            }
+        }
     }
 
     #[test]

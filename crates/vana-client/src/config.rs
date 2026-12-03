@@ -937,24 +937,29 @@ const HISTORY_KEYS: &[&str] = &["thor_recent", "thor_pins", "modern_recent", "mo
 /// Maps whose keys are character names. The keys are blanked; the values stay.
 const NAMED_MAPS: &[&str] = &["modern_places", "window_opacity", "modern_folded"];
 
-/// Drops secrets and command history, blanks character-name keys, then redacts secrets inside string values.
-/// Numbers are left alone, so a pol id of "1234" cannot rewrite `minimap_span`.
+/// Drops secrets and command history, blanks character-name keys (a mod's `on` map included),
+/// then redacts secrets inside object keys and string values. Numbers are left alone, so a pol
+/// id of "1234" cannot rewrite `minimap_span`.
 fn redact_value(v: &mut serde_json::Value, secrets: &[String]) {
     match v {
         serde_json::Value::Object(map) => {
-            map.retain(|k, _| !secret_key(k) && k != "rest_models" && !HISTORY_KEYS.contains(&k.as_str()));
-            if let Some(game) = map.get_mut("game")
-                && let Some(chars) = game.get_mut("characters")
-            {
-                blank_keys(chars);
-            }
-            for key in NAMED_MAPS {
-                if let Some(child) = map.get_mut(*key) {
-                    blank_keys(child);
+            let old = std::mem::take(map);
+            // A mod entry is `name` + `enabled`, and `on` is keyed by "<World>-<Name>" or "<World>-<Name>/WHM".
+            let mod_switch = old.contains_key("name") && old.contains_key("enabled");
+            for (k, mut child) in old {
+                if secret_key(&k) || k == "rest_models" || HISTORY_KEYS.contains(&k.as_str()) {
+                    continue;
                 }
-            }
-            for child in map.values_mut() {
-                redact_value(child, secrets);
+                if NAMED_MAPS.contains(&k.as_str()) || (mod_switch && k == "on") {
+                    blank_keys(&mut child);
+                }
+                if k == "game"
+                    && let Some(chars) = child.get_mut("characters")
+                {
+                    blank_keys(chars);
+                }
+                redact_value(&mut child, secrets);
+                put_key(map, redact_secrets(&k, secrets), child);
             }
         }
         serde_json::Value::Array(items) => {
@@ -964,6 +969,22 @@ fn redact_value(v: &mut serde_json::Value, secrets: &[String]) {
         }
         serde_json::Value::String(s) => *s = redact_secrets(s, secrets),
         _ => {}
+    }
+}
+
+fn put_key(map: &mut serde_json::Map<String, serde_json::Value>, key: String, val: serde_json::Value) {
+    if !map.contains_key(&key) {
+        map.insert(key, val);
+        return;
+    }
+    let mut n = 2u32;
+    loop {
+        let next = format!("{key}#{n}");
+        if !map.contains_key(&next) {
+            map.insert(next, val);
+            return;
+        }
+        n = n.saturating_add(1);
     }
 }
 
@@ -1424,6 +1445,34 @@ mod tests {
         let chars = v["game"]["characters"].as_object().unwrap();
         assert!(!chars.keys().any(|k| k.contains("Character")));
         assert!(!red.contains("/tell Friend"));
+    }
+
+    /// Mod `on` keys are character names, and a username, server or IP in any object key is redacted.
+    #[test]
+    fn export_blanks_mod_switches_and_redacts_keys() {
+        let mut c = Config::default();
+        c.username = "Keeper".into();
+        c.server = "secret.example".into();
+        let mut hotbar = ModRef::new("hotbar", true);
+        hotbar.per_character = true;
+        hotbar.on.insert("Asura-Nine".into(), true);
+        hotbar.on.insert("Asura-Nine/WHM".into(), false);
+        c.mods = vec![hotbar];
+        c.unknown.insert("Keeper-notes".into(), serde_json::json!({"host": "ok"}));
+        c.unknown.insert("edge-10.9.8.7-x".into(), serde_json::json!(true));
+        let red = c.redacted_json();
+        let v: serde_json::Value = serde_json::from_str(&red).expect("export is json");
+        assert!(!red.contains("Asura-Nine"), "{red}");
+        assert!(!red.contains("Keeper"), "{red}");
+        assert!(!red.contains("10.9.8.7"), "{red}");
+        assert!(!red.contains("secret.example"), "{red}");
+        let on = v["mods"][0]["on"].as_object().unwrap();
+        assert!(on.keys().all(|k| k.starts_with('c') && !k.contains('-')));
+        assert!(on.values().any(|v| v.as_bool() == Some(true)));
+        let unknown_keys: Vec<&String> =
+            v.as_object().unwrap().keys().filter(|k| k.contains("notes") || k.contains("edge")).collect();
+        assert!(unknown_keys.iter().any(|k| k.contains("[redacted]")));
+        assert!(unknown_keys.iter().all(|k| !k.contains("Keeper") && !k.contains("10.9.8.7")));
     }
 
     #[test]

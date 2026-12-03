@@ -94,6 +94,7 @@ enum Kind {
     Quest(u8),
     Search,
     Filter(u8),
+    Status,
 }
 
 pub struct WikiCmd {
@@ -126,6 +127,8 @@ pub struct Model {
     keys_overflow: bool,
     gear_scroll: f32,
     gear_max: f32,
+    status_scroll: f32,
+    status_max: f32,
     bag_scroll: f32,
     bag_max: f32,
     bag_rail: bool,
@@ -181,6 +184,8 @@ impl Model {
             keys_overflow: false,
             gear_scroll: 0.0,
             gear_max: 0.0,
+            status_scroll: 0.0,
+            status_max: 0.0,
             bag_scroll: 0.0,
             bag_max: 0.0,
             bag_rail: false,
@@ -226,6 +231,7 @@ impl Model {
         h ^= (self.menu_open as u64) << 20;
         h ^= self.filters as u64;
         h ^= (self.gear_scroll as u32) as u64 ^ ((self.bag_scroll as u32) as u64) << 8;
+        h ^= (self.status_scroll as u32) as u64;
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
         // The caret blinks on the keyboard only. The map tab stays idle while nothing else changes.
         if self.tab == 4 || self.search_on {
@@ -312,6 +318,7 @@ impl Model {
                     self.key_scroll = (self.key_scroll - dy).clamp(0.0, self.key_max);
                 }
                 Some(Kind::Gear(_)) => self.gear_scroll = (self.gear_scroll - dy).clamp(0.0, self.gear_max),
+                Some(Kind::Status) => self.status_scroll = (self.status_scroll - dy).clamp(0.0, self.status_max),
                 Some(Kind::Bag(_)) if self.bag_rail => {
                     self.bag_scroll = (self.bag_scroll - dy).clamp(0.0, self.bag_max);
                 }
@@ -322,15 +329,12 @@ impl Model {
                 _ => {}
             }
         }
-        // A held Backspace types on the down frame and then repeats. The release is not a second delete.
-        if !g.cancelled
-            && !g.moved
-            && matches!(self.press, Some(Kind::Back))
-            && (g.down.is_some() || g.held_ms.is_some())
-        {
-            let repeat = g.down.is_none();
-            let waited = self.back_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(70));
-            let due = !repeat || g.held_ms.unwrap_or(0) >= 380 && waited;
+        // A tap deletes once, on release. A hold starts repeating at 380 ms and only while the
+        // finger has not moved, so a drag that begins on Back does not erase a character first.
+        if !g.cancelled && !g.moved && matches!(self.press, Some(Kind::Back)) {
+            let held = g.held_ms.unwrap_or(0);
+            let gap = self.back_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(70));
+            let due = if g.tap.is_some() { self.back_at.is_none() } else { g.held_ms.is_some() && held >= 380 && gap };
             if due {
                 self.backspace(w.as_deref_mut());
                 self.back_at = Some(std::time::Instant::now());
@@ -362,6 +366,14 @@ impl Model {
             if !matches!(kind, Kind::Back) {
                 self.act(kind, w, span);
             }
+        }
+        // A drag release is not a tap, so `press` would otherwise stay set and the key keeps its highlight.
+        let finger_up = g.held_ms.is_none() && g.down.is_none();
+        if g.cancelled || (finger_up && g.tap.is_none()) {
+            self.press = None;
+        }
+        if g.cancelled || finger_up {
+            self.back_at = None;
         }
         took_long
     }
@@ -411,6 +423,7 @@ impl Model {
                 self.party_scroll = 0.0;
                 self.key_scroll = 0.0;
                 self.gear_scroll = 0.0;
+                self.status_scroll = 0.0;
                 self.bag_scroll = 0.0;
                 self.menu_scroll = 0.0;
                 self.search_on = false;
@@ -515,7 +528,7 @@ impl Model {
                 self.tell = None;
             }
             Kind::Filter(i) => self.filters ^= 1 << i,
-            Kind::List | Kind::Zoom(_) => {}
+            Kind::List | Kind::Zoom(_) | Kind::Status => {}
         }
     }
 
@@ -597,9 +610,13 @@ impl Model {
         world.swkbd_out.extend([ev(true), ev(false)]);
     }
 
-    pub fn take_wiki(&mut self, screen: [u32; 2], layout: [u32; 2]) -> WikiCmd {
-        // The native WebView sits above the companion surface. Hide it while a menu or an item card is up.
-        let show = self.tab == 5 && !self.menu_open && self.help.is_none();
+    pub fn take_wiki(&mut self, screen: [u32; 2], layout: [u32; 2], menu: bool) -> WikiCmd {
+        // The menu is only drawn in the menu fallback. A size change that drops the Menu button
+        // must not leave the WebView hidden.
+        if !menu {
+            self.menu_open = false;
+        }
+        let show = self.tab == 5 && !(self.menu_open && menu) && self.help.is_none();
         let url = self.wiki_url.take().unwrap_or_default();
         let cmd = WikiCmd {
             show,
@@ -644,6 +661,9 @@ impl Model {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
             }
+        }
+        if !layout.menu {
+            self.menu_open = false;
         }
         if layout.menu && self.menu_open {
             self.tab_menu(gu, &frame);
@@ -827,18 +847,23 @@ impl Model {
     }
 
     fn status(&mut self, gu: &mut GameUi, w: &super::World, area: [f32; 4], cols: u32) {
+        let laid = thor_logic::status_layout(area, cols);
+        self.status_max = laid.max_scroll;
+        self.status_scroll = self.status_scroll.clamp(0.0, self.status_max);
+        let scroll = self.status_scroll;
         gu.plain_frame(area[0], area[1], area[2], area[3]);
         gu.parts().0.set_clip(Some(area));
         let p = super::items::persona(w);
-        // The font cell is 16. 18 keeps the next line off this one.
-        let step = 18.0;
-        let mut y = area[1] + 4.0;
+        let step = thor_logic::STATUS_LINE;
+        let y_of = |row: u32| area[1] + row as f32 * step - scroll;
         let x = area[0] + 6.0;
         let col_w = if cols >= 2 { area[2] / 2.0 } else { area[2] };
-        gu.companion_text(&p.name, x, y, 0, WHITE);
-        y += step;
+        let mut row = 0u32;
+        gu.companion_text(&p.name, x, y_of(row), 0, WHITE);
+        row += 1;
         if !p.ready {
             gu.parts().0.set_clip(None);
+            self.hits.push((area, Kind::Status));
             return;
         }
         let job = |slot: &Option<(String, u8)>| {
@@ -853,50 +878,58 @@ impl Model {
             _ => String::new(),
         };
         let ink = if p.main_blue { [0xa0, 0x60, 0x20, 0x80] } else { WHITE };
-        gu.companion_text(&line, x, y, 0, ink);
-        y += step;
-        gu.companion_text(&format!("HP {}{}", p.hp.0, p.hp.1), x, y, 0, WHITE);
-        y += step;
-        let hp_frac = frac(&p.hp.0, &p.hp.1);
-        gu.retail_gauge(x, y, hp_frac);
-        y += step;
-        gu.companion_text(&format!("MP {}{}", p.mp.0, p.mp.1), x, y, 0, WHITE);
-        y += step;
-        gu.retail_gauge(x, y, frac(&p.mp.0, &p.mp.1));
-        y += step;
-        gu.companion_text(&format!("TP {}", p.tp.trim()), x, y, 0, WHITE);
-        y += step;
+        gu.companion_text(&line, x, y_of(row), 0, ink);
+        row += 1;
+        let hp = format!("HP {}{}", p.hp.0, p.hp.1);
+        gu.companion_text(&hp, x, y_of(row), 0, WHITE);
+        let hp_gauge = (x + gu.text_width(&hp) + 8.0).min(area[0] + area[2] - 8.0);
+        gu.retail_gauge(hp_gauge, y_of(row), frac(&p.hp.0, &p.hp.1));
+        row += 1;
+        let mp = format!("MP {}{}", p.mp.0, p.mp.1);
+        gu.companion_text(&mp, x, y_of(row), 0, WHITE);
+        let mp_gauge = (x + gu.text_width(&mp) + 8.0).min(area[0] + area[2] - 8.0);
+        gu.retail_gauge(mp_gauge, y_of(row), frac(&p.mp.0, &p.mp.1));
+        row += 1;
+        gu.companion_text(&format!("TP {}", p.tp.trim()), x, y_of(row), 0, WHITE);
+        row += 1;
+        let stat_rows = if cols >= 2 { 4 } else { 7 };
         for (i, (base, bonus)) in p.stats.iter().enumerate() {
             let col = if cols >= 2 { i % 2 } else { 0 };
-            let row = if cols >= 2 { i / 2 } else { i };
+            let line_i = if cols >= 2 { i / 2 } else { i };
             let sx = x + col as f32 * col_w;
-            let sy = y + row as f32 * step;
+            let sy = y_of(row + line_i as u32);
             gu.companion_text(STATS[i], sx, sy, 0, WHITE);
             gu.companion_text(base.trim(), sx + 36.0, sy, 0, WHITE);
             if let Some((s, tint)) = bonus {
                 gu.companion_text(s.trim(), sx + 64.0, sy, 0, tint.to_le_bytes());
             }
         }
-        let stat_rows = if cols >= 2 { 4 } else { 7 };
-        y += stat_rows as f32 * step;
+        row += stat_rows as u32;
         if let Some(st) = w.stats.as_ref() {
-            gu.companion_text(&format!("Atk {}", st.atk), x, y, 0, WHITE);
-            gu.companion_text(&format!("Def {}", st.def), x + col_w, y, 0, WHITE);
-            y += step;
+            gu.companion_text(&format!("Atk {}", st.atk), x, y_of(row), 0, WHITE);
+            if cols >= 2 {
+                gu.companion_text(&format!("Def {}", st.def), x + col_w, y_of(row), 0, WHITE);
+                row += 1;
+            } else {
+                row += 1;
+                gu.companion_text(&format!("Def {}", st.def), x, y_of(row), 0, WHITE);
+                row += 1;
+            }
             let elem_cols = cols.max(1);
             for (i, name) in ELEMS.iter().enumerate() {
                 let col = i % elem_cols as usize;
-                let row = i / elem_cols as usize;
+                let line_i = i / elem_cols as usize;
                 gu.companion_text(
                     &format!("{name} {}", st.elem[i]),
                     x + col as f32 * col_w,
-                    y + row as f32 * step,
+                    y_of(row + line_i as u32),
                     0,
                     WHITE,
                 );
             }
         }
         gu.parts().0.set_clip(None);
+        self.hits.push((area, Kind::Status));
     }
 
     fn party_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4]) {
@@ -916,6 +949,7 @@ impl Model {
         } else {
             gu.companion_text("No target", body[0] + 4.0, body[1], 0, GREY);
         }
+        let rows = thor_logic::party_rows_clip(body);
         let members: Vec<_> = world.party.party().take(6).collect();
         if members.is_empty() {
             gu.companion_text("No party", body[0] + 4.0, body[1] + 18.0, 0, GREY);
@@ -925,9 +959,10 @@ impl Model {
         self.party_max = thor_logic::party_max_scroll(body, members.len());
         self.party_scroll = self.party_scroll.clamp(0.0, self.party_max);
         let zone = world.pos_zone;
+        gu.parts().0.set_clip(Some(rows));
         for (i, m) in members.iter().enumerate() {
             let y = thor_logic::party_member_y(body, i, self.party_scroll);
-            if y + step < body[1] + 17.0 || y > body[1] + body[3] {
+            if y + step <= rows[1] + 0.4 || y >= rows[1] + rows[3] - 0.4 {
                 continue;
             }
             let away = m.away != 0 || m.zone != zone;
@@ -1120,22 +1155,30 @@ impl Model {
         external: bool,
     ) {
         self.links = quest_titles(w);
-        let placed = thor_logic::wiki_layout(layout, self.links.len(), self.search_on);
+        let placed = thor_logic::wiki_layout(layout, self.links.len(), self.search_on, external);
         let mid = |r: [f32; 4]| r[1] + (r[3] - 16.0) / 2.0;
-        gu.plain_frame(placed.search[0], placed.search[1], placed.search[2], placed.search[3]);
-        let shown = if self.search.is_empty() { "Search".to_string() } else { self.search.clone() };
-        gu.companion_text(
-            &shown,
-            placed.search[0] + 6.0,
-            mid(placed.search),
-            0,
-            if self.search.is_empty() { GREY } else { WHITE },
-        );
-        self.hits.push((placed.search, Kind::Search));
-        self.button(gu, placed.back, "<", Kind::WikiBack);
-        self.button(gu, placed.forward, ">", Kind::WikiFwd);
-        self.button(gu, placed.home, "Home", Kind::WikiHome);
-        self.button(gu, placed.go, "Go", Kind::WikiGo);
+        if placed.search[3] >= 1.0 {
+            gu.plain_frame(placed.search[0], placed.search[1], placed.search[2], placed.search[3]);
+            let shown = if self.search.is_empty() { "Search".to_string() } else { self.search.clone() };
+            let room = match placed.banner {
+                Some(b) if (b[1] - placed.search[1]).abs() < 1.0 => (b[0] - placed.search[0] - 8.0).max(4.0),
+                _ => placed.search[2] - 12.0,
+            };
+            gu.companion_text(
+                &tail(gu, &shown, room),
+                placed.search[0] + 6.0,
+                mid(placed.search),
+                0,
+                if self.search.is_empty() { GREY } else { WHITE },
+            );
+            self.hits.push((placed.search, Kind::Search));
+        }
+        if placed.back[3] >= 1.0 {
+            self.button(gu, placed.back, "<", Kind::WikiBack);
+            self.button(gu, placed.forward, ">", Kind::WikiFwd);
+            self.button(gu, placed.home, "Home", Kind::WikiHome);
+            self.button(gu, placed.go, "Go", Kind::WikiGo);
+        }
         for (i, r) in placed.links.iter().enumerate() {
             if i >= self.links.len() {
                 break;
@@ -1147,8 +1190,8 @@ impl Model {
         if let Some(band) = placed.keys {
             self.keys_page(gu, w, layout, band, true);
         }
-        if external {
-            gu.companion_text("External site", self.web[0] + 4.0, self.web[1] + 2.0, 0, YELLOW);
+        if let Some(b) = placed.banner {
+            gu.companion_text("External site", b[0] + 4.0, mid(b), 0, YELLOW);
         }
     }
 
@@ -1437,20 +1480,94 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Model;
+    use super::{Gesture, Kind, Model};
 
     #[test]
     fn wiki_hides_while_the_menu_or_help_is_open() {
         let mut m = Model::new();
         m.tab = 5;
         m.web = [1.0, 2.0, 10.0, 10.0];
-        let up = m.take_wiki([100, 100], [100, 100]);
+        let up = m.take_wiki([100, 100], [100, 100], false);
         assert!(up.show);
         m.tab = 5;
         m.menu_open = true;
-        assert!(!m.take_wiki([100, 100], [100, 100]).show);
+        assert!(!m.take_wiki([100, 100], [100, 100], true).show);
+        assert!(m.menu_open);
+        // A layout with no Menu button does not keep the WebView hidden.
+        assert!(m.take_wiki([100, 100], [100, 100], false).show);
+        assert!(!m.menu_open);
         m.menu_open = false;
         m.help = Some((1, 0, 0, false));
-        assert!(!m.take_wiki([100, 100], [100, 100]).show);
+        assert!(!m.take_wiki([100, 100], [100, 100], false).show);
+    }
+
+    #[test]
+    fn backspace_waits_for_a_tap_or_a_held_repeat() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.search = "abcd".into();
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Back));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let layout = [100, 100];
+        let screen = [100, 100];
+        let apply = |m: &mut Model, g: Gesture, cfg: &mut crate::config::Config, span: &mut f32| {
+            m.apply(None, cfg, &g, layout, screen, span);
+        };
+        apply(&mut m, Gesture { down: Some([2.0, 2.0]), held_ms: Some(16), ..Default::default() }, &mut cfg, &mut span);
+        assert_eq!(m.search, "abcd", "finger-down does not delete");
+        apply(
+            &mut m,
+            Gesture { drag: Some([0.0, -30.0]), moved: true, held_ms: Some(40), ..Default::default() },
+            &mut cfg,
+            &mut span,
+        );
+        assert_eq!(m.search, "abcd", "a drag off Back does not delete");
+        apply(&mut m, Gesture { moved: true, ..Default::default() }, &mut cfg, &mut span);
+        assert_eq!(m.search, "abcd");
+        assert!(m.press.is_none(), "a drag release clears the pressed key");
+
+        apply(&mut m, Gesture { down: Some([2.0, 2.0]), held_ms: Some(10), ..Default::default() }, &mut cfg, &mut span);
+        apply(&mut m, Gesture { tap: Some([2.0, 2.0]), ..Default::default() }, &mut cfg, &mut span);
+        assert_eq!(m.search, "abc", "a tap deletes once");
+
+        apply(&mut m, Gesture { down: Some([2.0, 2.0]), held_ms: Some(10), ..Default::default() }, &mut cfg, &mut span);
+        apply(&mut m, Gesture { held_ms: Some(100), ..Default::default() }, &mut cfg, &mut span);
+        assert_eq!(m.search, "abc", "a short hold does not delete");
+        apply(&mut m, Gesture { held_ms: Some(400), ..Default::default() }, &mut cfg, &mut span);
+        assert_eq!(m.search, "ab", "repeat starts at 380 ms");
+        apply(&mut m, Gesture { held_ms: Some(450), ..Default::default() }, &mut cfg, &mut span);
+        assert_eq!(m.search, "ab", "the repeat waits out its gap");
+    }
+
+    #[test]
+    fn press_clears_when_the_finger_lifts() {
+        let mut m = Model::new();
+        m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Char('q')));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let layout = [100, 100];
+        let screen = [100, 100];
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture { down: Some([4.0, 4.0]), held_ms: Some(20), ..Default::default() },
+            layout,
+            screen,
+            &mut span,
+        );
+        assert!(matches!(m.press, Some(Kind::Char('q'))));
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture { drag: Some([0.0, -20.0]), moved: true, held_ms: Some(80), ..Default::default() },
+            layout,
+            screen,
+            &mut span,
+        );
+        assert!(matches!(m.press, Some(Kind::Char('q'))));
+        m.apply(None, &mut cfg, &Gesture { moved: true, ..Default::default() }, layout, screen, &mut span);
+        assert!(m.press.is_none());
     }
 }

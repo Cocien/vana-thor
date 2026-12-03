@@ -69,9 +69,37 @@ public final class ThorScreen {
 
     /** A Thor or an AYN handheld. An ordinary phone does not match. */
     private static boolean thorLike() {
-        String s = (Build.BRAND + " " + Build.MANUFACTURER + " " + Build.MODEL + " " + Build.DEVICE + " " + Build.PRODUCT)
-                .toLowerCase(Locale.US);
-        return s.contains("thor") || s.contains("ayn");
+        String brand = norm(Build.BRAND);
+        String maker = norm(Build.MANUFACTURER);
+        // Brand and manufacturer match exactly, so "rayn" is not AYN.
+        if (brand.equals("ayn") || maker.equals("ayn")) {
+            return true;
+        }
+        String blob = brand + " " + maker + " " + norm(Build.MODEL) + " " + norm(Build.DEVICE) + " " + norm(Build.PRODUCT);
+        // Word boundaries, so "author" is not a Thor and "rayn" is not an AYN.
+        return hasWord(blob, "ayn") || hasWord(blob, "thor");
+    }
+
+    private static String norm(String s) {
+        return s == null ? "" : s.toLowerCase(Locale.US).trim();
+    }
+
+    private static boolean hasWord(String blob, String word) {
+        int from = 0;
+        while (from <= blob.length() - word.length()) {
+            int at = blob.indexOf(word, from);
+            if (at < 0) {
+                return false;
+            }
+            boolean left = at == 0 || !Character.isLetterOrDigit(blob.charAt(at - 1));
+            int end = at + word.length();
+            boolean right = end >= blob.length() || !Character.isLetterOrDigit(blob.charAt(end));
+            if (left && right) {
+                return true;
+            }
+            from = at + 1;
+        }
+        return false;
     }
 
     private static final String AD_CSS =
