@@ -37,6 +37,8 @@ struct Uniforms {
     lod: vec4<f32>,
     // The view matrix: the gear shine's camera space.
     view: mat4x4<f32>,
+    // x: 1 with PS2 Accuracy (ours) on.
+    ps2: vec4<f32>,
 };
 
 // FUN_1000bf30 -> FUN_1000be50 on every SetLight while windowed: a diffuse colour all of whose parts are below 0.8 is
@@ -826,12 +828,22 @@ fn shine_texgen(shine: u32, world: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
         return vec3<f32>(0.0);
     }
     let nc = normalize((u.view * vec4<f32>(n, 0.0)).xyz);
+    let ps2 = u.ps2.x > 0.5;
     if (kind == 2u) {
+        // PS2 Accuracy: the PS2's mapping, the whole image across the hemisphere (u = 0.5 + 0.5 n.x, v = 0.5 - 0.5
+        // n.y).
+        if (ps2) {
+            return vec3<f32>(0.5 + 0.5 * nc.x, 0.5 - 0.5 * nc.y, -1.0);
+        }
         return vec3<f32>(nc.x, nc.y, -1.0);
     }
     let pc = (u.view * vec4<f32>(world, 1.0)).xyz;
     let e = -normalize(pc);
     let r = 2.0 * dot(nc, e) * nc - e;
+    // PS2 Accuracy: the reflection unflipped (gear_shine maps it onto the spot).
+    if (ps2) {
+        return r;
+    }
     return vec3<f32>(r.x, -r.y, -r.z);
 }
 
@@ -1170,11 +1182,51 @@ fn gear_shine(in: VertexOut, t: vec4<f32>) -> vec4<f32> {
     var s: vec4<f32>;
     if (kind == 2u) {
         s = textureSampleLevel(shine_env, shine_samp, in.shine.xy, 0.0);
+    } else if (u.ps2.x > 0.5) {
+        s = textureSampleLevel(shine_cube, shine_samp, ps2_spot(in.shine), 0.0);
     } else {
         s = textureSampleLevel(shine_cube, shine_samp, in.shine, 0.0);
     }
     let a0 = clamp(t.a * f32(code >> 2u) / 255.0, 0.0, 1.0);
-    return vec4<f32>(a0 * to_gamma(s.rgb), clamp(a0 + 0.5 * s.a, 0.0, 1.0));
+    let a = clamp(a0 + 0.5 * s.a, 0.0, 1.0);
+    if (u.ps2.x > 0.5) {
+        // PS2 Accuracy: the PC reads the PS2's alpha (0x80 = 1.0) as 0xff = 1.0, half the shine. The sphere map at
+        // twice the strength; the highlight white light at TFACTOR half light 0's diffuse, x 4 (as portfix measured).
+        if (kind == 2u) {
+            return vec4<f32>(min(2.0 * a0 * to_gamma(s.rgb), vec3<f32>(1.0)), a);
+        }
+        return vec4<f32>(a0 * min(2.0 * to_gamma(s.rgb) * actor_light(in), vec3<f32>(1.0)), a);
+    }
+    return vec4<f32>(a0 * to_gamma(s.rgb), a);
+}
+
+// PS2 Accuracy's highlight: the spot image spread over the whole sphere of directions about -z, as portfix rebuilt the
+// cube from it. A reflection at angle th from -z reads the image at radius 0.6 sin(th / 2), 0.5 its edge (the image
+// reaches 112 degrees out, the PC's face 45); past the image's square, the black of the cube's other faces. The
+// reflection is unflipped, so the spot sits on reflections that run away from the camera. Returns the cube direction of that texel of face -Z (D3D: u = (1 - x / |z|) / 2, v = (1 - y /
+// |z|) / 2).
+fn ps2_spot(r: vec3<f32>) -> vec3<f32> {
+    let d = r / max(length(r), 1e-6);
+    let th = acos(clamp(-d.z, -1.0, 1.0));
+    let rad = 0.6 * sin(0.5 * th);
+    let side = vec2<f32>(-d.x, -d.y);
+    let len = length(side);
+    let uv = vec2<f32>(0.5) + select(vec2<f32>(0.0), side / len, len > 1e-6) * rad;
+    if (any(abs(uv - 0.5) > vec2<f32>(0.5))) {
+        return vec3<f32>(1.0, 0.0, 0.0);
+    }
+    return vec3<f32>(1.0 - 2.0 * uv.x, 1.0 - 2.0 * uv.y, -1.0);
+}
+
+// Light 0 of an actor (lit_actor's): the zone's or its area's actor light, or the scenery's for one lit as the scenery.
+fn actor_light(in: VertexOut) -> vec3<f32> {
+    let bg = (in.area & 0x10000u) != 0u;
+    let slot = in.area & 0xffffu;
+    var color = select(u.actor_color.rgb, u.sun_color.rgb, bg);
+    if (slot != 0u && areas[slot].sun.w > 0.5) {
+        color = select(areas[slot].actor_color.rgb, areas[slot].sun_color.rgb, bg);
+    }
+    return boost(color);
 }
 
 // Characters carry no baked lighting: shade by the normal. Placeholder until the D3D8 light setup is known.

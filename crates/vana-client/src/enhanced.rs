@@ -91,6 +91,7 @@ pub struct Enhanced {
     pub model_detail: u32,
     /// 0 As Day, 1 Moonlit.
     pub night_shadows: u32,
+    pub ps2_accuracy: bool,
 }
 
 impl Enhanced {
@@ -123,6 +124,7 @@ impl Enhanced {
         draw_distance: 100,
         model_detail: 0,
         night_shadows: 0,
+        ps2_accuracy: false,
     };
 
     /// The values as saved, whatever the adapter.
@@ -155,6 +157,7 @@ impl Enhanced {
             draw_distance: c.draw_distance,
             model_detail: c.model_detail,
             night_shadows: c.night_shadows,
+            ps2_accuracy: c.ps2_accuracy,
         }
     }
 
@@ -229,6 +232,7 @@ impl Enhanced {
         num("DRAW_DISTANCE", &mut e.draw_distance)?;
         num("MODEL_DETAIL", &mut e.model_detail)?;
         num("NIGHT_SHADOWS", &mut e.night_shadows)?;
+        flag("PS2_ACCURACY", &mut e.ps2_accuracy)?;
         Ok(e)
     }
 
@@ -391,11 +395,12 @@ mod tests {
             model_detail: 3,
             night_shadows: 1,
             water: 1,
+            ps2_accuracy: true,
             ..Config::default()
         };
         let on = Enhanced::effective(&c, Caps { enhanced: true });
         assert_eq!((on.shadows, on.lighting, on.bloom, on.ssao, on.draw_distance), (3, 1, 2, true, 0));
-        assert_eq!((on.model_detail, on.water, on.night_shadows), (3, 1, 1));
+        assert_eq!((on.model_detail, on.water, on.night_shadows, on.ps2_accuracy), (3, 1, 1, true));
         let off = Enhanced::effective(&c, Caps { enhanced: false });
         assert!(off.is_retail() && off.draw_distance == 100 && off.model_detail == 0 && off.night_shadows == 0);
         assert_eq!((c.shadows, c.lighting), (3, 1));

@@ -252,6 +252,7 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Head("Surfaces"),
             Ours("Reflections"),
             Ours("Material Maps"),
+            Ours("PS2 Accuracy"),
         ],
     ),
     (

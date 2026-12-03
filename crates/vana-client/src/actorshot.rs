@@ -198,6 +198,7 @@ pub fn run(a: &Args) -> Result<()> {
     r.detail = render::cull::Detail::of(eg.model_detail);
     r.night_shadows = eg.night_shadows;
     r.material_maps = eg.material_maps != 0 && crate::material::available();
+    r.ps2_accuracy = eg.ps2_accuracy;
     r.material_strength = eg.material_maps as f32;
     let want = render::scenefx::Want::of(&eg);
     let mut fx = want.any().then(|| render::scenefx::SceneFx::new(format));

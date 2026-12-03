@@ -22300,6 +22300,8 @@ fn draw_scene(
     r.night_shadows = eg.night_shadows;
     // Material Maps (ours): the pack (App::frame_updates) gives maps to textures loaded while it is open.
     r.material_maps = eg.material_maps != 0 && crate::material::available();
+    // PS2 Accuracy (ours): the gear shine as the PS2 draws it.
+    r.ps2_accuracy = eg.ps2_accuracy;
     r.material_strength = eg.material_maps as f32;
     // Windowed (0034 != 0, no gamma ramp): lights boosted by the channels' ramps (render::light_boost),
     // gamma base 0028 + 1 + Gameplay R / G / B / 100 (FUN_101aa650).

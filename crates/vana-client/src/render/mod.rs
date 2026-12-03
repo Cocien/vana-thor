@@ -460,6 +460,8 @@ pub struct Uniforms {
     lod: [f32; 4],
     /// The view matrix (D3DXMatrixLookAtRH): the gear shine's camera space (D3DTSS_TCI_CAMERASPACE*).
     view: [[f32; 4]; 4],
+    /// x: 1 with PS2 Accuracy on.
+    ps2: [f32; 4],
 }
 
 /// Windowed mode's light boost (FUN_1000be50, the SetLight wrapper FUN_1000bf30's helper; only while config 0034 !=
@@ -666,6 +668,8 @@ pub struct ZoneRenderer {
     /// Settings' Material Maps (ours, material.rs): textures' normal / roughness / metal maps light the scenery and
     /// actors.
     pub material_maps: bool,
+    /// Enhanced Graphics' PS2 Accuracy: the gear shine as the PS2 draws it (zone.wgsl gear_shine).
+    pub ps2_accuracy: bool,
     /// Their strength: the normal maps' tilt and the relief they put on the baked light (1 = as generated).
     pub material_strength: f32,
     /// Windowed mode's light boost (light_boost; zero = off).
@@ -3533,6 +3537,7 @@ impl ZoneRenderer {
             bump_mode: true,
             smooth_lights: false,
             material_maps: false,
+            ps2_accuracy: false,
             material_strength: 1.0,
             light_boost: [0.0; 4],
             scenery_bump: p.scenery_bump,
@@ -5075,6 +5080,7 @@ impl ZoneRenderer {
             boost: self.light_boost,
             lod: [lod_bias(), 1.0, 0.0, 0.0],
             view: camera.view().to_cols_array_2d(),
+            ps2: [self.ps2_accuracy as u32 as f32, 0.0, 0.0, 0.0],
         };
         u.set_detail(self.detail);
         let mut clear = self.fog_color;
@@ -5665,7 +5671,18 @@ impl ZoneRenderer {
             // FUN_1002b6e0 between the two: the blur effect's copy and halo (FUN_10038a80, FUN_10038e10).
             if let Some(b) = &a.blur {
                 let wh = [size.width, size.height];
-                self.blurfx.draw(gpu, encoder, color, rt, [sx, sy, sw, sh], wh, b, k, self.encode_gamma);
+                self.blurfx.draw(
+                    gpu,
+                    encoder,
+                    color,
+                    rt,
+                    [sx, sy, sw, sh],
+                    wh,
+                    b,
+                    k,
+                    self.encode_gamma,
+                    self.ps2_accuracy,
+                );
             }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("faded actor composite"),
