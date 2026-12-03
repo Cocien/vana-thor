@@ -280,6 +280,10 @@ public final class ThorScreen {
             if (w != null) {
                 // Keys stay with the game. Touch still arrives here, and is not forwarded to the activity.
                 w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                // The bottom panel defaults to 120 Hz. The companion draws at 10-30 fps: ask for 60.
+                WindowManager.LayoutParams lp = w.getAttributes();
+                lp.preferredRefreshRate = 60f;
+                w.setAttributes(lp);
             }
             SurfaceView sv = new SurfaceView(getContext());
             sv.getHolder().addCallback(this);
@@ -300,6 +304,14 @@ public final class ThorScreen {
             Surface surface = holder.getSurface();
             if (surface == null || !surface.isValid()) {
                 return;
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                try {
+                    // A hint for the panel: this surface never needs more than 30 fps.
+                    surface.setFrameRate(30f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "setFrameRate", e);
+                }
             }
             nativeSurfaceCreated(surface, frame.width(), frame.height(), density);
         }

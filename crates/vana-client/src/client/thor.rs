@@ -72,6 +72,9 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 const ACTIVE: Duration = Duration::from_millis(33);
+/// The world moved (mobs walking, bars ticking) but nobody is touching the panel: 10 Hz is plenty for dots.
+#[cfg(target_os = "android")]
+const MOVING: Duration = Duration::from_millis(100);
 #[cfg(target_os = "android")]
 const IDLE: Duration = Duration::from_millis(200);
 #[cfg(target_os = "android")]
@@ -249,7 +252,7 @@ pub(super) fn after_frame(phase: &mut Phase, cfg: &mut crate::config::Config, gf
         if let Some(view) = g.view.as_ref()
             && let Some(at) = view.presented
         {
-            let interval = if view.idle { IDLE } else { ACTIVE };
+            let interval = if view.idle { IDLE } else { MOVING };
             if at.elapsed() < interval {
                 return Some(at + interval);
             }
@@ -258,7 +261,13 @@ pub(super) fn after_frame(phase: &mut Phase, cfg: &mut crate::config::Config, gf
     let span_now = span_of(phase, cfg);
     let hash = state_hash(phase, g.tab, span_now);
     let dirty = pending || hot || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
-    let interval = if dirty { ACTIVE } else { IDLE };
+    let interval = if pending || hot {
+        ACTIVE
+    } else if dirty {
+        MOVING
+    } else {
+        IDLE
+    };
     if let Some(at) = g.view.as_ref().and_then(|v| v.presented)
         && at.elapsed() < interval
     {
@@ -480,6 +489,14 @@ fn prepare_map(phase: &mut Phase, view: &mut View) {
         _ => super::map::Overlay::open(w, &regions),
     };
     let has = overlay.has_map();
+    // The pixels are copied only when the image changed: `modern_image` clones the whole RGBA picture (up to
+    // ~16 MB with an HD map pack), and this runs on every companion frame.
+    let fresh = has && overlay.modern_image_name().is_some_and(|n| n != view.map_key);
+    let unchanged = has && !fresh && overlay.modern_image_name().is_some();
+    if unchanged {
+        view.overlay = Some(overlay);
+        return;
+    }
     // `modern_image` borrows the overlay. Take the pixels, then store the overlay, then the texture.
     let img = if has { overlay.modern_image() } else { None };
     view.overlay = Some(overlay);
