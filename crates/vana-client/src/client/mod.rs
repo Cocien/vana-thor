@@ -22292,6 +22292,20 @@ fn shadow_setup(
     let own = w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref()).map_or([0; 4], |g| g.lights);
     let at = seen.get(&w.my_id).map_or(w.pos, |s| s.pos);
     r.step_room_light(&shadow_lights, own, at, Some(dt * 60.0));
+    // Every other character casts along its own room light, from where it stands (retail keeps a light per silhouette):
+    // another one standing still keeps its shadow while ours turns. Our mount stands under us and casts with us.
+    let mine = |id: u32| id == w.my_id || id == w.my_id | ride::ANIMAL;
+    let others: Vec<(u32, [u8; 4], Vec3)> = seen
+        .iter()
+        .filter(|(id, _)| !mine(**id))
+        .filter_map(|(id, s)| Some((*id, w.actors.get(id)?.gpu.as_ref()?.lights, s.pos)))
+        .collect();
+    r.step_room_casters(&shadow_lights, &others, Some(dt * 60.0));
+    for (id, _, _) in &others {
+        if let Some(g) = w.actors.get(id).and_then(|a| a.gpu.as_ref()) {
+            r.set_room_shear(*id, g);
+        }
+    }
     // A fixed light's room has no lamp shadows: its map is the one shadow.
     let lamps_fall = r.lamp_shadows_fall();
     if let Some(ls) = &mut r.lamp_shadow {

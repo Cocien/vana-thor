@@ -490,7 +490,7 @@ impl Disint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::{POSE_BINDING, SkinVertex};
+    use crate::render::{POSE_BINDING, POSE_HEAD, SkinVertex};
 
     #[test]
     fn uniform_fits_its_stride() {
@@ -553,8 +553,8 @@ mod tests {
         let mut pose = vec![[0.0f32; 4]; (POSE_BINDING / 16) as usize];
         pose[..4].copy_from_slice(&glam::Mat4::from_translation(glam::Vec3::new(10.0, 0.0, 0.0)).to_cols_array_2d());
         for b in 0..2 {
-            pose[6 + 3 * b] = [0.0, 0.0, 0.0, 1.0];
-            pose[8 + 3 * b] = [1.0, 1.0, 1.0, 0.0];
+            pose[POSE_HEAD + 3 * b] = [0.0, 0.0, 0.0, 1.0];
+            pose[POSE_HEAD + 2 + 3 * b] = [1.0, 1.0, 1.0, 0.0];
         }
         let poses = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,

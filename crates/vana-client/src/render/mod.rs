@@ -769,10 +769,12 @@ pub struct ZoneRenderer {
     /// Enhanced Graphics' Night Shadows (config `night_shadows`): 0 As Day, 1 Moonlit (the moon's shadows fainter and
     /// filled by lamplight; worldshadow::night_share, zone.wgsl lamp_fill).
     pub night_shadows: u32,
-    /// Indoors, the light the characters' map falls from, eased as retail's silhouette's (step_room_light), and
-    /// whether it has had a point light to fall from.
-    room_light: Option<worldshadow::RoomLight>,
-    room_lamp_seen: bool,
+    /// Indoors, the light the characters' map falls from: our character's, eased as retail's silhouette's
+    /// (step_room_light).
+    room_light: Option<worldshadow::RoomCaster>,
+    /// Indoors, every other character's own room light by actor id (step_room_casters): each casts along it, sheared
+    /// into the map (set_room_shear).
+    room_casters: HashMap<u32, worldshadow::RoomCaster>,
     /// Indirect Light's daylight from the Vana'diel clock (probes::daylight; 0 by night).
     pub daylight: f32,
     refract_buf: wgpu::Buffer,
@@ -1585,9 +1587,13 @@ struct MotionPrev {
 
 /// Bones a pose region holds; influences on later bones read the identity slot after them.
 const MAX_BONES: usize = 255;
-/// Pose region in vec4s: model matrix columns, (alpha, flash ambient, flash fog, 0), then (quat, translation, scale)
-/// per bone, the identity slot, then two per cloth particle (position, normal).
-const POSE_HEAD: usize = 6;
+/// Pose region in vec4s: model matrix columns, (alpha, flash ambient, flash fog, 0), (area, model colour), the room
+/// shear (POSE_ROOM), then (quat, translation, scale) per bone, the identity slot, then two per cloth particle
+/// (position, normal).
+const POSE_HEAD: usize = 7;
+/// The pose's room shear row: indoors (k.x, k.z, floor y, 0) casting the actor along its own room light
+/// (ZoneRenderer::set_room_shear), zero otherwise.
+const POSE_ROOM: usize = 6;
 pub const POSE_PER_BONE: usize = 3;
 const POSE_BINDING: u64 = ((POSE_HEAD + POSE_PER_BONE * (MAX_BONES + 1) + 2 * MAX_CLOTH) * 16) as u64;
 
@@ -2265,7 +2271,7 @@ impl ZonePipes {
         };
         // Dynamic shadows (render/worldshadow.rs, render/lampshadow.rs): the characters' depth from the sun or a lamp, cut
         // out by the actors' alpha test.
-        let char_depth = shadow_depth("character shadow depth", "vs_skinned_silhouette", Some("fs_char_cut"));
+        let char_depth = shadow_depth("character shadow depth", "vs_char_shadow", Some("fs_char_cut"));
         // Our own character's near map (render/worldshadow.rs): its square erased from the characters' map.
         let char_erase = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("character shadow erase"),
@@ -3643,7 +3649,7 @@ impl ZoneRenderer {
             night: false,
             night_shadows: 0,
             room_light: None,
-            room_lamp_seen: false,
+            room_casters: HashMap::new(),
             daylight: 1.0,
             refract_buf,
             refract_group,
@@ -4673,6 +4679,7 @@ impl ZoneRenderer {
         self.poses.extend(model.to_cols_array_2d());
         self.poses.push([alpha, flash[0], flash[1], f32::from_bits(u32::from_le_bytes(actor.lights))]);
         self.poses.push([area, tint[0], tint[1], tint[2]]);
+        self.poses.push([0.0; 4]);
         for i in 0..skin.bones {
             let b = bones.get(i).copied().unwrap_or(crate::dat::character::BoneXf::IDENTITY);
             self.poses.push(b.q.to_array());
@@ -5878,7 +5885,7 @@ impl ZoneRenderer {
         let l = self.lighting.as_ref()?;
         if l.fixed {
             let d = match self.room_light {
-                Some(r) => r.travel(),
+                Some(r) => r.light.travel(),
                 None => worldshadow::sun_direction(l.dir)?,
             };
             return Some((d, worldshadow::INDOOR_STRENGTH, true));
@@ -5966,23 +5973,54 @@ impl ZoneRenderer {
     }
 
     /// Indoors (a fixed light), `ticks` (1/60 s) on for the light the characters' map falls from: as retail's
-    /// silhouette for our character at `at` on a floor taking `floor` (worldshadow::toward_light), eased (RoomLight);
-    /// `ticks` None settles it there. Outdoors it is let go.
+    /// silhouette for our character at `at` on a floor taking `floor` (worldshadow::RoomCaster), eased; `ticks` None
+    /// settles it there. Outdoors it is let go.
     pub fn step_room_light(&mut self, lights: &[lampshadow::Light], floor: [u8; 4], at: Vec3, ticks: Option<f32>) {
         let Some(l) = self.lighting.filter(|l| l.fixed) else {
             self.room_light = None;
-            self.room_lamp_seen = false;
             return;
         };
-        let to = worldshadow::toward_light(lights, floor, at, l.actor_dir);
-        // On arriving the room's lights and our floor come a moment after the room (the effects' first readback): the
-        // first time a lamp is found the shadow settles on it instead of swinging over from the room's light.
-        let lamp = floor.iter().any(|&s| s != 0 && lights.iter().any(|l| l.slot + 1 == s as u32));
-        let first = lamp && !self.room_lamp_seen;
-        self.room_lamp_seen |= lamp;
-        match (self.room_light.as_mut(), ticks) {
-            (Some(r), Some(t)) if !first => r.step(to, t),
-            _ => self.room_light = Some(worldshadow::RoomLight::new(to)),
+        self.room_light = Some(worldshadow::RoomCaster::step(self.room_light, lights, floor, at, l.actor_dir, ticks));
+    }
+
+    /// Indoors, `ticks` (1/60 s) on for each other character's own room light, as step_room_light's for ours: `casters`
+    /// (actor id, the floor's lights, where it stands) this frame; those gone are dropped, new ones settle on their
+    /// light (retail's silhouette keeps a light state per caster). Outdoors all are let go.
+    pub fn step_room_casters(
+        &mut self,
+        lights: &[lampshadow::Light],
+        casters: &[(u32, [u8; 4], Vec3)],
+        ticks: Option<f32>,
+    ) {
+        let Some(l) = self.lighting.filter(|l| l.fixed) else {
+            self.room_casters.clear();
+            return;
+        };
+        self.room_casters.retain(|id, _| casters.iter().any(|c| c.0 == *id));
+        for &(id, floor, at) in casters {
+            let c = self.room_casters.get(&id).copied();
+            self.room_casters.insert(id, worldshadow::RoomCaster::step(c, lights, floor, at, l.actor_dir, ticks));
+        }
+    }
+
+    /// Indoors, actor `id`'s shadow cast along its own room light (step_room_casters) into the characters' map, which
+    /// falls along ours: the shear (worldshadow::room_shear, about its feet) written into its pose this frame, for the
+    /// map's depth (zone.wgsl vs_char_shadow) and its own surface's lookups (lit_actor). Zero, as everywhere else,
+    /// outdoors, without its own light, or posed in another frame.
+    pub fn set_room_shear(&mut self, id: u32, actor: &ActorGpu) {
+        let Some(skin) = actor.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { return };
+        let s = self.room_shear(id, actor.origin.y);
+        if let Some(row) = self.poses.get_mut(skin.offset as usize / 16 + POSE_ROOM) {
+            *row = s;
+        }
+    }
+
+    /// set_room_shear's shear for actor `id` standing on floor y `floor_y`.
+    fn room_shear(&self, id: u32, floor_y: f32) -> [f32; 4] {
+        let map = self.char_light().filter(|l| l.2).map(|l| l.0);
+        match (map, self.room_casters.get(&id)) {
+            (Some(map), Some(c)) => worldshadow::room_shear(map, c.light.travel(), floor_y),
+            _ => [0.0; 4],
         }
     }
 
@@ -8028,6 +8066,36 @@ mod dynamic_shadow_tests {
         let (m, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
         assert_ne!(m, down);
         assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, super::worldshadow::char_size(3)));
+        // The moogle standing still while we walk about: its shadow falls along its own light all the way (the map's
+        // direction turns with ours, its shear with it), and ours casts unsheared.
+        let still = Vec3::new(-3.0, 0.0, 1.0);
+        r.step_room_casters(&[lamp], &[(9, [1, 0, 0, 0], still)], Some(1.0));
+        let own_light = |r: &super::ZoneRenderer| {
+            let map = r.char_light().unwrap().0;
+            let s = r.room_shear(9, 0.0);
+            (map / map.y + Vec3::new(s[0], 0.0, s[1])).normalize()
+        };
+        let first = own_light(&r);
+        assert!(first.angle_between(super::worldshadow::RoomLight::new(lamp.pos - still).travel()) < 1e-5);
+        let mut turned = 0.0f32;
+        for k in 0..120 {
+            let p = Vec3::new(4.0, 0.0, 4.0 - 8.0 * k as f32 / 120.0);
+            let map = r.char_light().unwrap().0;
+            r.step_room_light(&[lamp], [1, 0, 0, 0], p, Some(1.0));
+            turned = turned.max(r.char_light().unwrap().0.angle_between(map));
+            r.step_room_casters(&[lamp], &[(9, [1, 0, 0, 0], still)], Some(1.0));
+            assert!(own_light(&r).angle_between(first) < 1e-4, "frame {k}");
+        }
+        assert!(turned > 0.0);
+        assert_eq!(r.room_shear(1, 0.0), [0.0; 4], "one without its own light");
+        // Gone: dropped; outdoors all are let go.
+        r.step_room_casters(&[lamp], &[], Some(1.0));
+        assert!(r.room_casters.is_empty());
+        r.step_room_casters(&[lamp], &[(9, [1, 0, 0, 0], still)], Some(1.0));
+        r.lighting = Some(light(false));
+        r.step_room_casters(&[lamp], &[(9, [1, 0, 0, 0], still)], Some(1.0));
+        assert!(r.room_casters.is_empty() && r.room_shear(9, 0.0) == [0.0; 4]);
+        r.lighting = Some(room);
         // Config 0x3a off: none indoors either.
         r.char_shadows = false;
         assert!(r.char_shadow_light(camera.target).is_none());

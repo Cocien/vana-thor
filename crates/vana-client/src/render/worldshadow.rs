@@ -423,6 +423,59 @@ impl RoomLight {
     }
 }
 
+/// One character's room light indoors (RoomLight), kept per character as retail keeps a light state per silhouette
+/// caster (render/shadow.rs `state`): each one's shadow falls from the lamp as seen from where it stands, so another
+/// character walking about never turns it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoomCaster {
+    pub light: RoomLight,
+    /// Whether its floor has had a point light to fall from.
+    lamp_seen: bool,
+}
+
+impl RoomCaster {
+    /// `this` `ticks` (1/60 s) on for a character at `at` on a floor taking `floor` (toward_light); a new one, `ticks`
+    /// None, or the first time a lamp is found settles on its light. The room's lights and the floor come a moment
+    /// after the room (the effects' first readback), so the shadow settles on the lamp instead of swinging over from
+    /// the room's light.
+    pub fn step(
+        this: Option<Self>,
+        lights: &[super::lampshadow::Light],
+        floor: [u8; 4],
+        at: Vec3,
+        actor_dir: Vec3,
+        ticks: Option<f32>,
+    ) -> Self {
+        let to = toward_light(lights, floor, at, actor_dir);
+        let lamp = floor.iter().any(|&s| s != 0 && lights.iter().any(|l| l.slot + 1 == s as u32));
+        match (this, ticks) {
+            (Some(mut c), Some(t)) if c.lamp_seen || !lamp => {
+                c.light.step(to, t);
+                c
+            }
+            (c, _) => Self { light: RoomLight::new(to), lamp_seen: lamp || c.is_some_and(|c| c.lamp_seen) },
+        }
+    }
+}
+
+/// Indoors, the shear that casts a character along its own light `mine` though the characters' map is drawn along
+/// `map` (both the directions they travel, falling: y > 0): each point moved across by its height over its floor at
+/// `floor_y`, so that along `map` it lands on that floor where along `mine` it would. As (k.x, k.z, floor_y, 0) for the
+/// pose's room row (zone.wgsl room_sheared); all zero when the two agree.
+pub fn room_shear(map: Vec3, mine: Vec3, floor_y: f32) -> [f32; 4] {
+    if mine == map || map.y <= 0.0 || mine.y <= 0.0 {
+        return [0.0; 4];
+    }
+    let k = mine / mine.y - map / map.y;
+    [k.x, k.z, floor_y, 0.0]
+}
+
+/// Point `p` through room_shear's `s`, as zone.wgsl room_sheared (the tests' copy).
+#[cfg(test)]
+fn room_sheared(p: Vec3, s: [f32; 4]) -> Vec3 {
+    p + Vec3::new(s[0], 0.0, s[1]) * (s[2] - p.y)
+}
+
 /// How much of the shadow shows at Vana'diel `minute`: none at 6:00 and 18:00, when the light changes between sun
 /// and moon, rising to full over the 45 minutes either side, so the change of direction is never seen.
 pub fn twilight(minute: f32) -> f32 {
@@ -1534,6 +1587,54 @@ mod tests {
         }
         assert!(most < 3.0, "turned {most} degrees in a frame");
         assert!(r.travel().angle_between(down).to_degrees() < 1.0, "{}", r.travel());
+    }
+
+    /// A character whose own light differs from the map's: sheared, its points land on its floor along the map's
+    /// light where its own light would put them, its feet stay put, and one whose light is the map's is left alone.
+    #[test]
+    fn room_shear_casts_along_the_characters_own_light() {
+        let map = RoomLight::new(Vec3::new(-2.0, -3.2, 0.0)).travel();
+        let mine = RoomLight::new(Vec3::new(1.5, -3.2, 2.0)).travel();
+        let floor = 0.4;
+        let s = room_shear(map, mine, floor);
+        let on_floor = |p: Vec3, d: Vec3| p + d * (floor - p.y) / d.y;
+        for p in [Vec3::new(1.0, -1.2, 2.0), Vec3::new(-0.5, -0.3, 0.7), Vec3::new(3.0, floor, -1.0)] {
+            let q = room_sheared(p, s);
+            assert_eq!(q.y, p.y);
+            assert!(on_floor(q, map).distance(on_floor(p, mine)) < 1e-5, "{p}");
+        }
+        assert_eq!(room_sheared(Vec3::new(3.0, floor, -1.0), s), Vec3::new(3.0, floor, -1.0));
+        assert_eq!(room_shear(map, map, floor), [0.0; 4]);
+    }
+
+    /// Each character's room light from where it stands: a new one settles on its lamp, one standing still stays put
+    /// whatever another does, and the first lamp found settles at once.
+    #[test]
+    fn room_casters_are_each_their_own() {
+        let lamp = crate::render::lampshadow::Light {
+            slot: 0,
+            pos: Vec3::new(0.0, -3.2, -0.1),
+            range: 11.0,
+            power: 5.0,
+            intensity: 6.0,
+        };
+        let down = Vec3::Y;
+        let still = Vec3::new(-3.0, 0.0, 1.0);
+        let mut moogle = RoomCaster::step(None, &[lamp], [1, 0, 0, 0], still, down, Some(1.0));
+        assert_eq!(moogle.light, RoomLight::new(lamp.pos - still));
+        let first = moogle.light.travel();
+        let mut walker = RoomCaster::step(None, &[lamp], [1, 0, 0, 0], Vec3::new(4.0, 0.0, 0.0), down, Some(1.0));
+        for k in 0..120 {
+            let p = Vec3::new(4.0 - 8.0 * k as f32 / 120.0, 0.0, 2.0);
+            walker = RoomCaster::step(Some(walker), &[lamp], [1, 0, 0, 0], p, down, Some(1.0));
+            moogle = RoomCaster::step(Some(moogle), &[lamp], [1, 0, 0, 0], still, down, Some(1.0));
+        }
+        assert!(moogle.light.travel().angle_between(first) < 1e-5);
+        assert!(walker.light.travel().angle_between(first) > 0.1);
+        // Without a lamp yet, from the room's light; the lamp's first frame settles on it.
+        let bare = RoomCaster::step(None, &[], [0; 4], still, down, Some(1.0));
+        let lit = RoomCaster::step(Some(bare), &[lamp], [1, 0, 0, 0], still, down, Some(1.0));
+        assert_eq!(lit.light, RoomLight::new(lamp.pos - still));
     }
 
     #[test]
