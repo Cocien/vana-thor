@@ -1927,6 +1927,18 @@ impl GameUi {
         self.images.contains(name)
     }
 
+    /// Drops `name` on a later main-UI render, unless that frame's batch still draws it. The companion map uses
+    /// this when the zone changes so old map textures do not stay resident, and a minimap still showing the same
+    /// image keeps it.
+    pub fn release_image(&mut self, name: &str) {
+        if name.is_empty() || !self.images.contains(name) {
+            return;
+        }
+        if !self.stale.iter().any(|n| n == name) {
+            self.stale.push(name.to_string());
+        }
+    }
+
     /// The batch with the menu file, window style and font, for the window builders in render/invwin.rs.
     pub fn parts(&mut self) -> (&mut UiBatch, &UiFile, &SpriteLib, &Font) {
         (&mut self.batch, &self.data.lobby, &self.data.style, &self.data.font)
@@ -2350,6 +2362,13 @@ impl GameUi {
         self.batch.push_image(name, x, y, w, h, rgba);
     }
 
+    /// `image_rect` sampled nearest, so a magnified map stays a grid of texels instead of a smear.
+    pub fn image_rect_sharp(&mut self, name: &str, x: f32, y: f32, w: f32, h: f32, rgba: [f32; 4]) {
+        self.batch.set_sharp(true);
+        self.batch.push_image(name, x, y, w, h, rgba);
+        self.batch.set_sharp(false);
+    }
+
     /// A menu window with every child's sprite, the child `sel` highlighted with the hand (FUN_101144b0).
     pub fn menu_sel(&mut self, name: &str, w: f32, h: f32, sel: u16) -> Option<(f32, f32)> {
         let (fx, fy, fw, fh) = screens::frame_rect(self.data.lobby.menu(name)?, w, h, 1.0, 1.0);
@@ -2626,7 +2645,6 @@ impl GameUi {
         }
     }
 
-    /// Draws this frame's batch, over the lobby clear colour or (`over`) on top of the 3D scene.
     /// A classic window frame (the menu style library) at (x, y), size w x h, with no window-manager gate.
     pub fn plain_frame(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let ui = &self.data.lobby;
@@ -2680,7 +2698,8 @@ impl GameUi {
         true
     }
 
-    /// Draws the batch; `fade` is the 2D layer level, `scene` the lobby scene level the clear colour takes.
+    /// Draws this frame's batch, over the lobby clear colour or (`over`) on top of the 3D scene.
+    /// `fade` is the 2D layer level, `scene` the lobby scene level the clear colour takes.
     /// `layout`: the menu size the batch was laid out at; `size`: the target's pixels.
     pub fn render(
         &mut self,

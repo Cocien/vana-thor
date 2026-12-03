@@ -5,8 +5,6 @@ use super::game_ui::GameUi;
 use super::iteminfo::{self, Ctx};
 use super::thor_logic::{self, Bag};
 use crate::inventory::{self, ItemInfo};
-use crate::render::invwin::icon_texture;
-
 const WHITE: [u8; 4] = [0x80, 0x80, 0x80, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
@@ -21,11 +19,29 @@ const SYMBOLS: &[&str] = &[
     "{", "}", "|", "_", "+", "~", "`",
 ];
 
+/// Who a map dot is, in retail name-colour order. Shapes differ so the colours are not the only cue.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mark {
+    Party,
+    Alliance,
+    Pc,
+    Npc,
+    /// Unclaimed monster.
+    Mob,
+    /// Claimed by us or our party.
+    Ours,
+    /// Claimed by someone else.
+    Other,
+    /// Call for help.
+    Aggro,
+    Dead,
+}
+
 #[derive(Clone, Copy)]
 pub struct Dot {
     pub x: f32,
     pub z: f32,
-    pub colour: u32,
+    pub kind: Mark,
     pub target: bool,
     pub nm: Option<&'static str>,
 }
@@ -95,10 +111,12 @@ pub struct Model {
     gear: Option<u8>,
     help: Option<(u16, u8, u8, bool)>,
     help_page: usize,
-    bag: u8,
+    pub(super) bag: u8,
     sort_name: bool,
     scroll: f32,
+    /// Visible rows, and how many rows the list has. Drag clamps to `list_len - list_rows`.
     list_rows: f32,
+    list_len: usize,
     channel: u8,
     shift: bool,
     caps: bool,
@@ -115,6 +133,10 @@ pub struct Model {
     wiki_back: bool,
     wiki_fwd: bool,
     wiki_home: bool,
+    /// The map texture last given to the UI. The previous one is released when the zone changes.
+    map_tex: String,
+    /// Companion item icons, oldest first, capped so a long session does not keep every icon.
+    icons: Vec<String>,
 }
 
 impl Model {
@@ -130,6 +152,7 @@ impl Model {
             sort_name: false,
             scroll: 0.0,
             list_rows: 1.0,
+            list_len: 0,
             channel: 0,
             shift: false,
             caps: false,
@@ -146,6 +169,8 @@ impl Model {
             wiki_back: false,
             wiki_fwd: false,
             wiki_home: false,
+            map_tex: String::new(),
+            icons: Vec::new(),
         }
     }
 
@@ -173,7 +198,8 @@ impl Model {
             self.loaded = true;
         }
         let mut changed = false;
-        for c in cmds {
+        // `note_command` stores newest first. Inserting that order at index 0 would leave the oldest on top.
+        for c in cmds.into_iter().rev() {
             if self.recent.first().is_some_and(|r| r == &c) {
                 continue;
             }
@@ -198,7 +224,7 @@ impl Model {
         layout: [u32; 2],
         screen: [u32; 2],
         span: &mut f32,
-    ) {
+    ) -> bool {
         if g.cancelled {
             self.press = None;
         }
@@ -211,20 +237,35 @@ impl Model {
             && self.help.is_none()
         {
             let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
-            let max = (self.list_rows - 1.0).max(0.0);
+            let max = (self.list_len as f32 - self.list_rows).max(0.0);
             self.scroll = (self.scroll - dy / ROW).clamp(0.0, max);
         }
+        let mut took_long = false;
         if g.long
-            && let Some(Kind::Recent(i)) = self.press
+            && let Some(kind) = self.press
         {
-            self.pin(i, cfg);
-            self.press = None;
+            took_long = match kind {
+                Kind::Recent(i) => {
+                    self.pin(i, cfg);
+                    true
+                }
+                Kind::Pin(i) => {
+                    self.unpin(i, cfg);
+                    true
+                }
+                _ => false,
+            };
+            if took_long {
+                self.press = None;
+            }
         }
-        if let Some(px) = g.tap
+        if !took_long
+            && let Some(px) = g.tap
             && let Some(kind) = self.press.take().or_else(|| self.hit(at(px)))
         {
             self.act(kind, w, span);
         }
+        took_long
     }
 
     fn hit(&self, p: [f32; 2]) -> Option<Kind> {
@@ -248,6 +289,18 @@ impl Model {
         }
     }
 
+    fn unpin(&mut self, i: u8, cfg: &mut crate::config::Config) {
+        let i = i as usize;
+        if i >= self.pins.len() {
+            return;
+        }
+        self.pins.remove(i);
+        cfg.thor_pins = self.pins.clone();
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving pinned commands: {e:#}");
+        }
+    }
+
     fn act(&mut self, kind: Kind, w: Option<&mut super::World>, span: &mut f32) {
         match kind {
             Kind::Tab(t) => {
@@ -256,6 +309,7 @@ impl Model {
                 self.gear = None;
                 self.scroll = 0.0;
                 self.search_on = false;
+                self.tell = None;
                 if t != 5 {
                     self.wiki_url = None;
                 }
@@ -351,7 +405,10 @@ impl Model {
                     self.search_on = false;
                 }
             }
-            Kind::Search => self.search_on = true,
+            Kind::Search => {
+                self.search_on = true;
+                self.tell = None;
+            }
             Kind::List | Kind::Zoom(_) => {}
         }
     }
@@ -361,17 +418,17 @@ impl Model {
     }
 
     fn type_char(&mut self, w: Option<&mut super::World>, ch: char) {
+        if self.typing_search() {
+            if self.search.chars().count() < 48 {
+                self.search.push(ch);
+            }
+            return;
+        }
         if self.tell.is_some() {
             if let Some(t) = self.tell.as_mut()
                 && t.chars().count() < 20
             {
                 t.push(ch);
-            }
-            return;
-        }
-        if self.typing_search() {
-            if self.search.chars().count() < 48 {
-                self.search.push(ch);
             }
             return;
         }
@@ -384,18 +441,26 @@ impl Model {
     }
 
     fn backspace(&mut self, w: Option<&mut super::World>) {
-        if let Some(t) = self.tell.as_mut() {
-            t.pop();
-            return;
-        }
         if self.typing_search() {
             self.search.pop();
+            return;
+        }
+        if let Some(t) = self.tell.as_mut() {
+            t.pop();
             return;
         }
         self.key(w, egui::Key::Backspace);
     }
 
     fn enter(&mut self, w: Option<&mut super::World>) {
+        if self.typing_search() {
+            let q = self.search.trim().to_string();
+            if !q.is_empty() {
+                self.wiki_url = Some(thor_logic::search_url(&q));
+            }
+            self.search_on = false;
+            return;
+        }
         if let Some(name) = self.tell.take() {
             let name = name.trim().to_string();
             if let Some(world) = w
@@ -408,14 +473,6 @@ impl Model {
                 world.chat_anchor = None;
                 world.typing = true;
             }
-            return;
-        }
-        if self.typing_search() {
-            let q = self.search.trim().to_string();
-            if !q.is_empty() {
-                self.wiki_url = Some(thor_logic::search_url(&q));
-            }
-            self.search_on = false;
             return;
         }
         self.key(w, egui::Key::Enter);
@@ -466,7 +523,7 @@ impl Model {
         let (lw, lh) = (layout[0] as f32, layout[1] as f32);
         gu.plain_frame(0.0, 0.0, lw, lh);
         self.tabs(gu, lw);
-        let body = [4.0, 40.0, lw - 8.0, lh - 44.0];
+        let body = thor_logic::page_body(layout);
         match self.tab {
             0 => self.map_page(gu, w, body, span, map),
             1 => self.gear_page(gu, w, body, set_name),
@@ -509,67 +566,49 @@ impl Model {
         span: f32,
         map: Option<MapIn<'_>>,
     ) {
-        let minus = [body[0], body[1], 28.0, 16.0];
-        let plus = [body[0] + 30.0, body[1], 28.0, 16.0];
-        self.button(gu, minus, "−", Kind::Zoom(-1));
-        self.button(gu, plus, "+", Kind::Zoom(1));
-        gu.text(&format!("{span:.0} px"), body[0] + 64.0, body[1] + 1.0, 0, WHITE);
-        let area = [body[0], body[1] + 20.0, body[2], body[3] - 20.0];
+        // The map fills the panel. North stays up and the player stays in the middle. Zoom sits on top.
+        let area = body;
         if w.is_none() {
-            gu.text("The map is here once you are in game.", area[0], area[1], 0, WHITE);
+            self.watch_map(gu, "");
+            gu.text("The map is here once you are in game.", area[0] + 4.0, area[1] + 30.0, 0, WHITE);
+            self.zoom_controls(gu, area, span);
             return;
         }
         let Some(map) = map else {
-            gu.text("No map for this area.", area[0], area[1], 0, WHITE);
+            self.watch_map(gu, "");
+            gu.text("No map for this area.", area[0] + 4.0, area[1] + 30.0, 0, WHITE);
+            self.zoom_controls(gu, area, span);
             return;
         };
+        self.watch_map(gu, map.name);
         if !gu.has_image(map.name) {
             gu.image(map.name, map.size[0] as u32, map.size[1] as u32, map.rgba.to_vec());
         }
-        let side = area[2].min(area[3]).max(1.0);
-        let inner = [area[0] + (area[2] - side) / 2.0, area[1] + (area[3] - side) / 2.0, side, side];
         {
             let (b, _, _, _) = gu.parts();
-            b.set_clip(Some(inner));
-            b.push_rect(inner[0], inner[1], inner[2], inner[3], [0.09, 0.08, 0.06, 1.0]);
+            b.set_clip(Some(area));
+            b.push_rect(area[0], area[1], area[2], area[3], [0.09, 0.08, 0.06, 1.0]);
         }
-        let z = side / span.max(1.0);
+        let z = area[2] / span.max(1.0);
         let s = super::minimap::px_per_unit(&map.region);
-        let (cx, cy) = (inner[0] + side / 2.0, inner[1] + side / 2.0);
+        let (cx, cy) = (area[0] + area[2] / 2.0, area[1] + area[3] / 2.0);
         let (px, py) = (map.pos.0 * s, -map.pos.1 * s);
         let origin_x = cx + (map.region.ox as f32 - px) * z;
         let origin_y = cy + (map.region.oy as f32 - py) * z;
-        gu.image_rect(map.name, origin_x, origin_y, 512.0 * z, 512.0 * z, [1.0; 4]);
+        // `modern_image` is the sharpest source the overlay has (an HD pack replaces the DAT). Nearest
+        // sampling keeps a 512 map from smearing when the panel shows it larger than a texel.
+        gu.image_rect_sharp(map.name, origin_x, origin_y, 512.0 * z, 512.0 * z, [1.0; 4]);
         let mut labels = Vec::new();
         for d in map.dots {
             let at = [cx + (d.x * s - px) * z, cy + (-d.z * s - py) * z];
-            if at[0] < inner[0] - 8.0
-                || at[1] < inner[1] - 8.0
-                || at[0] > inner[0] + side + 8.0
-                || at[1] > inner[1] + side + 8.0
+            if at[0] < area[0] - 8.0
+                || at[1] < area[1] - 8.0
+                || at[0] > area[0] + area[2] + 8.0
+                || at[1] > area[1] + area[3] + 8.0
             {
                 continue;
             }
-            let (n, rgba) = if d.nm.is_some() {
-                (5.0, [0.9, 0.8, 0.2, 1.0])
-            } else if d.target {
-                (4.0, rgb(d.colour))
-            } else {
-                (2.0, rgb(d.colour))
-            };
-            {
-                let (b, _, _, _) = gu.parts();
-                if d.target {
-                    b.push_rect(
-                        at[0] - n - 1.0,
-                        at[1] - n - 1.0,
-                        (n + 1.0) * 2.0,
-                        (n + 1.0) * 2.0,
-                        [0.7, 0.1, 0.1, 1.0],
-                    );
-                }
-                b.push_rect(at[0] - n / 2.0, at[1] - n / 2.0, n, n, rgba);
-            }
+            draw_mark(gu, at, d.kind, d.target, d.nm.is_some());
             if let Some(name) = d.nm {
                 let dist = (d.x - map.pos.0).hypot(d.z - map.pos.1);
                 labels.push((at[0], at[1], dist, gu.text_width(name), name));
@@ -596,6 +635,25 @@ impl Model {
             b.push_corners([tip, left, right, right], [orange; 4]);
             b.set_clip(None);
         }
+        self.zoom_controls(gu, area, span);
+    }
+
+    fn zoom_controls(&mut self, gu: &mut GameUi, area: [f32; 4], span: f32) {
+        // Retail zoom is a factor of the whole map (fit = ×1, closest = ×4), not a raw pixel span.
+        self.button(gu, [area[0] + 4.0, area[1] + 4.0, 28.0, 22.0], "−", Kind::Zoom(-1));
+        self.button(gu, [area[0] + 34.0, area[1] + 4.0, 28.0, 22.0], "+", Kind::Zoom(1));
+        let label = format!("×{:.1}", 512.0 / span.max(1.0));
+        gu.text(&label, area[0] + 66.0, area[1] + 8.0, 0, WHITE);
+    }
+
+    fn watch_map(&mut self, gu: &mut GameUi, name: &str) {
+        if self.map_tex == name {
+            return;
+        }
+        if !self.map_tex.is_empty() {
+            gu.release_image(&self.map_tex);
+        }
+        self.map_tex = name.to_string();
     }
 
     fn gear_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4], set_name: Option<&str>) {
@@ -735,7 +793,7 @@ impl Model {
             gu.text("Items are here once you are in game.", body[0], body[1], 0, WHITE);
             return;
         };
-        let bags = thor_logic::open_bags(&world.inv.sizes, world.inv.sizes2[4] != 0);
+        let bags = thor_logic::open_bags(&world.inv.sizes, world.inv.sizes2[4] != 0, world.mh_floors);
         if !bags.iter().any(|b| b.container == self.bag) {
             self.bag = bags.first().map(|b| b.container).unwrap_or(0);
         }
@@ -777,7 +835,8 @@ impl Model {
             rows.sort_by(|a, b| item_name(w, a.id).cmp(&item_name(w, b.id)));
         }
         self.list_rows = (area[3] / ROW).max(1.0);
-        let max = (rows.len() as f32 - self.list_rows).max(0.0);
+        self.list_len = rows.len();
+        let max = (self.list_len as f32 - self.list_rows).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
         let start = self.scroll.floor() as usize;
         self.hits.push((area, Kind::List));
@@ -937,7 +996,7 @@ impl Model {
         let x = (lw - fw).max(4.0) / 2.0;
         let y = (lh - fh - 20.0).max(40.0);
         gu.plain_frame(x, y, fw, fh);
-        let icon = icon_of(gu, cache.as_ref(), id);
+        let icon = self.cache_icon(gu, Some(cache.as_ref() as &dyn ItemInfo), id);
         iteminfo::draw(gu, &info, self.help_page, icon.as_deref(), x, y);
         let close = [x + fw - 20.0, y + 2.0, 16.0, 14.0];
         self.button(gu, close, "x", Kind::Close);
@@ -953,29 +1012,81 @@ impl Model {
         self.hits.push((r, kind));
     }
 
-    fn icon(&self, gu: &mut GameUi, cache: Option<&dyn ItemInfo>, id: u16, x: f32, y: f32, size: f32) {
-        let name = icon_texture(id);
-        if !gu.has_image(&name)
-            && let Some(rgba) = cache.and_then(|c| c.icon(id))
-            && rgba.len() == 32 * 32 * 4
-        {
-            gu.image(&name, 32, 32, rgba);
-        }
-        if gu.has_image(&name) {
+    fn icon(&mut self, gu: &mut GameUi, cache: Option<&dyn ItemInfo>, id: u16, x: f32, y: f32, size: f32) {
+        if let Some(name) = self.cache_icon(gu, cache, id) {
             gu.image_rect(&name, x, y, size, size, [1.0; 4]);
         }
     }
+
+    /// Uploads an item icon once, under a companion name, and drops the oldest past the cap. The main UI's
+    /// own icons are left alone.
+    fn cache_icon(&mut self, gu: &mut GameUi, cache: Option<&dyn ItemInfo>, id: u16) -> Option<String> {
+        const CAP: usize = 128;
+        let name = format!("thor-icon {id}");
+        if !gu.has_image(&name) {
+            let rgba = cache.and_then(|c| c.icon(id))?;
+            if rgba.len() != 32 * 32 * 4 {
+                return None;
+            }
+            gu.image(&name, 32, 32, rgba);
+        }
+        if let Some(i) = self.icons.iter().position(|n| n == &name) {
+            let kept = self.icons.remove(i);
+            self.icons.push(kept);
+        } else {
+            while self.icons.len() >= CAP {
+                let old = self.icons.remove(0);
+                gu.release_image(&old);
+            }
+            self.icons.push(name.clone());
+        }
+        Some(name)
+    }
 }
 
-fn icon_of(gu: &mut GameUi, cache: &dyn ItemInfo, id: u16) -> Option<String> {
-    let name = icon_texture(id);
-    if !gu.has_image(&name)
-        && let Some(rgba) = cache.icon(id)
-        && rgba.len() == 32 * 32 * 4
-    {
-        gu.image(&name, 32, 32, rgba);
+fn draw_mark(gu: &mut GameUi, at: [f32; 2], kind: Mark, target: bool, nm: bool) {
+    let [x, y] = at;
+    let k = if nm { 1.45 } else { 1.0 };
+    let edge = [0.05, 0.04, 0.02, 0.95];
+    if target {
+        gu.rect(x - 7.0 * k, y - 7.0 * k, 14.0 * k, 14.0 * k, [0.75, 0.12, 0.1, 1.0]);
     }
-    gu.has_image(&name).then(|| name)
+    if nm {
+        gu.rect(x - 6.2 * k, y - 6.2 * k, 12.4 * k, 12.4 * k, [0.95, 0.78, 0.2, 1.0]);
+    }
+    match kind {
+        Mark::Party => diamond(gu, x, y, 5.0 * k, [0.35, 0.9, 1.0, 1.0], edge),
+        Mark::Alliance => {
+            diamond(gu, x, y, 4.6 * k, [0.45, 0.55, 1.0, 1.0], edge);
+            diamond(gu, x, y, 2.0 * k, [0.95, 0.95, 0.95, 1.0], edge);
+        }
+        Mark::Pc => diamond(gu, x, y, 3.0 * k, [0.95, 0.95, 0.95, 1.0], edge),
+        Mark::Npc => triangle(gu, x, y, 4.2 * k, [0.25, 0.82, 0.32, 1.0], edge),
+        Mark::Mob => square(gu, x, y, 2.4 * k, [0.93, 0.88, 0.4, 1.0], edge),
+        Mark::Ours => square(gu, x, y, 3.2 * k, [0.9, 0.18, 0.14, 1.0], edge),
+        Mark::Other => square(gu, x, y, 3.2 * k, [0.82, 0.28, 0.75, 1.0], edge),
+        Mark::Aggro => triangle(gu, x, y, 5.0 * k, [1.0, 0.52, 0.12, 1.0], edge),
+        Mark::Dead => square(gu, x, y, 1.6, [0.4, 0.4, 0.4, 1.0], edge),
+    }
+}
+
+fn square(gu: &mut GameUi, x: f32, y: f32, s: f32, rgba: [f32; 4], edge: [f32; 4]) {
+    gu.rect(x - s - 0.8, y - s - 0.8, (s + 0.8) * 2.0, (s + 0.8) * 2.0, edge);
+    gu.rect(x - s, y - s, s * 2.0, s * 2.0, rgba);
+}
+
+fn diamond(gu: &mut GameUi, x: f32, y: f32, s: f32, rgba: [f32; 4], edge: [f32; 4]) {
+    let mut d = |s: f32, c: [f32; 4]| gu.quad([[x, y - s], [x + s, y], [x - s, y], [x, y + s]], [c; 4]);
+    d(s + 0.9, edge);
+    d(s, rgba);
+}
+
+fn triangle(gu: &mut GameUi, x: f32, y: f32, s: f32, rgba: [f32; 4], edge: [f32; 4]) {
+    let mut tri = |s: f32, c: [f32; 4]| {
+        gu.quad([[x, y - s], [x + s, y + s * 0.75], [x - s, y + s * 0.75], [x - s, y + s * 0.75]], [c; 4]);
+    };
+    tri(s + 0.9, edge);
+    tri(s, rgba);
 }
 
 fn worn(w: &super::World, slot: usize) -> Option<u16> {
@@ -996,10 +1107,6 @@ fn frac(cur: &str, max: &str) -> f32 {
     let c: f32 = cur.chars().filter(|ch| ch.is_ascii_digit()).collect::<String>().parse().unwrap_or(0.0);
     let m: f32 = max.chars().filter(|ch| ch.is_ascii_digit()).collect::<String>().parse().unwrap_or(0.0);
     if m <= 0.0 { 0.0 } else { (c / m).clamp(0.0, 1.0) }
-}
-
-fn rgb(c: u32) -> [f32; 4] {
-    [((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0, 1.0]
 }
 
 fn tail(gu: &GameUi, s: &str, max_w: f32) -> String {

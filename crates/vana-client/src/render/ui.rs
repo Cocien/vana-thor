@@ -80,6 +80,8 @@ struct Run {
     count: u32,
     /// Scissor (x, y, w, h) in pixels, as the log's FUN_1015b390 viewport.
     clip: Option<[f32; 4]>,
+    /// Nearest sample. A magnified map stays crisp; the linear sampler smears it.
+    point: bool,
 }
 
 /// Quads collected in draw order, split into runs by texture, blend and clip.
@@ -101,6 +103,8 @@ pub struct UiBatch {
     opacity: Option<f32>,
     /// The hand drawn last (the focused window's cursor): the window, its cursor child and that child's rect.
     pub hand: Option<(String, u16, [f32; 4])>,
+    /// Quads pushed while set sample with the nearest filter (the companion map).
+    sharp: bool,
 }
 
 impl UiBatch {
@@ -534,11 +538,24 @@ impl UiBatch {
             && r.texture.as_deref() == texture
             && r.blend == blend
             && r.clip == self.clip
+            && r.point == self.sharp
         {
             r.count += 6;
             return;
         }
-        self.runs.push(Run { texture: texture.map(str::to_string), blend, first, count: 6, clip: self.clip });
+        self.runs.push(Run {
+            texture: texture.map(str::to_string),
+            blend,
+            first,
+            count: 6,
+            clip: self.clip,
+            point: self.sharp,
+        });
+    }
+
+    /// Quads pushed from now on use nearest filtering. The companion map sets this; everything else stays linear.
+    pub fn set_sharp(&mut self, sharp: bool) {
+        self.sharp = sharp;
     }
 
     /// Quads pushed from now on are drawn by [`UiRenderer::render_top`], after the modern layer.
@@ -1047,6 +1064,12 @@ fn blend_pipelines(
     pipelines
 }
 
+/// One uploaded image bound twice: linear for the UI, nearest for a magnified map. The texture is shared.
+struct Sampled {
+    linear: wgpu::BindGroup,
+    point: wgpu::BindGroup,
+}
+
 pub struct UiRenderer {
     /// One vertex buffer kept across frames; written only when the batch changed.
     vertices: Option<(wgpu::Buffer, u64)>,
@@ -1054,6 +1077,8 @@ pub struct UiRenderer {
     pipelines: HashMap<Blend, wgpu::RenderPipeline>,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    /// Nearest, clamp-to-edge. Map quads use this so a magnified 512 image does not smear.
+    point_sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
     globals_layout: wgpu::BindGroupLayout,
     globals: wgpu::BindGroup,
@@ -1061,8 +1086,8 @@ pub struct UiRenderer {
     globals_depth: wgpu::TextureView,
     /// Bound when no scene depth is given (nothing is depth tested then).
     no_depth: wgpu::TextureView,
-    textures: HashMap<String, wgpu::BindGroup>,
-    white: wgpu::BindGroup,
+    textures: HashMap<String, Sampled>,
+    white: Sampled,
     /// The 2D layer's fade level (multiplies colour and alpha).
     pub fade: f32,
     /// The format `pipelines` targets. Other formats (the companion surface) get their own set.
@@ -1147,13 +1172,21 @@ impl UiRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let white = Self::bind(gpu, &texture_layout, &sampler, 1, 1, &[255; 4]);
+        let point_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        let white = Self::sampled(gpu, &texture_layout, &sampler, &point_sampler, 1, 1, &[255; 4]);
         Self {
             vertices: None,
             uploaded: Vec::new(),
             pipelines,
             texture_layout,
             sampler,
+            point_sampler,
             uniforms,
             globals_layout,
             globals,
@@ -1222,14 +1255,32 @@ impl UiRenderer {
         }
     }
 
-    fn bind(
+    fn group(
         gpu: &Gpu,
         layout: &wgpu::BindGroupLayout,
         sampler: &wgpu::Sampler,
+        view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        })
+    }
+
+    /// One texture, two samplers. The point group is the companion map; every other quad uses linear.
+    fn sampled(
+        gpu: &Gpu,
+        layout: &wgpu::BindGroupLayout,
+        linear: &wgpu::Sampler,
+        point: &wgpu::Sampler,
         w: u32,
         h: u32,
         rgba: &[u8],
-    ) -> wgpu::BindGroup {
+    ) -> Sampled {
         let texture = gpu.device.create_texture_with_data(
             &gpu.queue,
             &wgpu::TextureDescriptor {
@@ -1247,14 +1298,7 @@ impl UiRenderer {
             rgba,
         );
         let view = texture.create_view(&Default::default());
-        gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
-            ],
-        })
+        Sampled { linear: Self::group(gpu, layout, linear, &view), point: Self::group(gpu, layout, point, &view) }
     }
 
     /// Uploads every image of a UI file (once per name).
@@ -1266,20 +1310,16 @@ impl UiRenderer {
 
     /// Binds an existing texture view (e.g. an offscreen frame) under `name`, replacing any old one.
     pub fn insert_view(&mut self, gpu: &Gpu, name: &str, view: &wgpu::TextureView) {
-        let bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &self.texture_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-            ],
-        });
-        self.textures.insert(name.to_string(), bg);
+        let sampled = Sampled {
+            linear: Self::group(gpu, &self.texture_layout, &self.sampler, view),
+            point: Self::group(gpu, &self.texture_layout, &self.point_sampler, view),
+        };
+        self.textures.insert(name.to_string(), sampled);
     }
 
     /// Uploads one RGBA8 image under `name`, replacing any old one (window style changes).
     pub fn replace_image(&mut self, gpu: &Gpu, name: &str, width: u32, height: u32, rgba: &[u8]) {
-        let bg = Self::bind(gpu, &self.texture_layout, &self.sampler, width, height, rgba);
+        let bg = Self::sampled(gpu, &self.texture_layout, &self.sampler, &self.point_sampler, width, height, rgba);
         self.textures.insert(name.to_string(), bg);
     }
 
@@ -1291,7 +1331,7 @@ impl UiRenderer {
     /// Uploads one RGBA8 image under `name` unless one is already there.
     pub fn load_image(&mut self, gpu: &Gpu, name: &str, width: u32, height: u32, rgba: &[u8]) {
         if !self.textures.contains_key(name) {
-            let bg = Self::bind(gpu, &self.texture_layout, &self.sampler, width, height, rgba);
+            let bg = Self::sampled(gpu, &self.texture_layout, &self.sampler, &self.point_sampler, width, height, rgba);
             self.textures.insert(name.to_string(), bg);
         }
     }
@@ -1425,7 +1465,7 @@ impl UiRenderer {
             pass.set_scissor_rect(x, y, w, h);
             pass.set_pipeline(&self.pipelines[&r.blend]);
             let tex = r.texture.as_ref().and_then(|t| self.textures.get(t)).unwrap_or(&self.white);
-            pass.set_bind_group(1, tex, &[]);
+            pass.set_bind_group(1, if r.point { &tex.point } else { &tex.linear }, &[]);
             pass.draw(r.first..r.first + r.count, 0..1);
         }
     }

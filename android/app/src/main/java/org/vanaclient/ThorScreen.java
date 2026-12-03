@@ -11,6 +11,8 @@ import android.util.Log;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.view.Display;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -18,6 +20,9 @@ import android.view.SurfaceView;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
@@ -303,8 +308,14 @@ public final class ThorScreen {
 
     private static final class Screen extends Presentation implements SurfaceHolder.Callback {
         private FrameLayout root;
-        private WebView web;
+        private WikiView web;
         private boolean wikiShown;
+        /** A text field on the wiki page wants the keyboard. Otherwise keys stay on the game. */
+        private boolean ime;
+        /** When a text field last created an input connection. A tap that is not a field waits briefly for this. */
+        private long textAt;
+        /** Set while a key is being handed to the activity, so that path cannot call back in here. */
+        private boolean routing;
 
         Screen(Context outer, Display display) {
             super(outer, display);
@@ -359,10 +370,38 @@ public final class ThorScreen {
             }
         }
 
+        @Override
+        public boolean dispatchKeyEvent(KeyEvent event) {
+            if (routing) {
+                return super.dispatchKeyEvent(event);
+            }
+            // Back leaves the field and returns the keys to the game. The keyboard hiding on its own does not.
+            if (ime && event.getKeyCode() == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
+                setIme(false);
+                return true;
+            }
+            // Gamepad and keys stay with the game. A wiki text field is the exception, and even then a pad
+            // press still fights rather than typing into the page.
+            if (!ime || gamepad(event)) {
+                Activity a = activity;
+                if (a != null) {
+                    routing = true;
+                    try {
+                        a.dispatchKeyEvent(event);
+                    } finally {
+                        routing = false;
+                    }
+                    return true;
+                }
+            }
+            return super.dispatchKeyEvent(event);
+        }
+
         void applyWiki(boolean show, String url, boolean back, boolean forward, boolean home, int x, int y, int w, int h) {
             wikiShown = show;
             Window window = getWindow();
             if (!show) {
+                setIme(false);
                 if (web != null) {
                     web.setVisibility(View.GONE);
                     pauseWeb();
@@ -380,10 +419,7 @@ public final class ThorScreen {
             web.setVisibility(View.VISIBLE);
             web.onResume();
             web.resumeTimers();
-            if (window != null) {
-                // A field on the page can take the keyboard, and it belongs to this display, not the game.
-                window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
-            }
+            // The window stays not-focusable until a text field actually wants the keyboard. Touch still arrives.
             String current = web.getUrl();
             boolean blank = current == null || current.isEmpty() || current.equals("about:blank");
             if (home || (blank && (url == null || url.isEmpty()))) {
@@ -398,14 +434,51 @@ public final class ThorScreen {
             }
         }
 
+        /**
+         * Clears FLAG_NOT_FOCUSABLE only while a page field wants the IME, and puts it back afterwards.
+         * Showing the keyboard always asks again: the first request is often before the window is focused.
+         */
+        void setIme(boolean on) {
+            Window window = getWindow();
+            if (window == null || web == null) {
+                return;
+            }
+            InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (on) {
+                ime = true;
+                window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                web.requestFocus();
+                web.post(() -> {
+                    if (!ime || web == null) {
+                        return;
+                    }
+                    InputMethodManager later =
+                            (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (later != null) {
+                        later.showSoftInput(web, InputMethodManager.SHOW_IMPLICIT);
+                    }
+                });
+                if (imm != null) {
+                    imm.showSoftInput(web, InputMethodManager.SHOW_IMPLICIT);
+                }
+            } else if (ime) {
+                ime = false;
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(web.getWindowToken(), 0);
+                }
+                window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            }
+        }
+
         private void ensureWeb() {
             if (web != null) {
                 return;
             }
-            web = new WebView(getContext());
+            web = new WikiView(getContext());
             web.setWebViewClient(new WebViewClient() {
                 @Override
                 public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                    setIme(false);
                     nativeWikiExternal(externalHost(url) ? (byte) 1 : (byte) 0);
                 }
             });
@@ -413,6 +486,61 @@ public final class ThorScreen {
             web.getSettings().setDomStorageEnabled(true);
             web.setVisibility(View.GONE);
             root.addView(web, new FrameLayout.LayoutParams(1, 1));
+        }
+
+        private static boolean gamepad(KeyEvent e) {
+            int src = e.getSource();
+            if ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                    || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+                    || (src & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD) {
+                return true;
+            }
+            int k = e.getKeyCode();
+            return (k >= KeyEvent.KEYCODE_DPAD_UP && k <= KeyEvent.KEYCODE_DPAD_CENTER)
+                    || (k >= KeyEvent.KEYCODE_BUTTON_A && k <= KeyEvent.KEYCODE_BUTTON_MODE);
+        }
+
+        private final class WikiView extends WebView {
+            WikiView(Context context) {
+                super(context);
+            }
+
+            @Override
+            public boolean onTouchEvent(MotionEvent event) {
+                boolean handled = super.onTouchEvent(event);
+                if (event.getAction() == MotionEvent.ACTION_UP) {
+                    HitTestResult hit = getHitTestResult();
+                    int type = hit == null ? HitTestResult.UNKNOWN_TYPE : hit.getType();
+                    if (type == HitTestResult.EDIT_TEXT_TYPE) {
+                        setIme(true);
+                    } else if (type != HitTestResult.UNKNOWN_TYPE) {
+                        // A link or an image. Keys go back to the game.
+                        setIme(false);
+                    } else {
+                        // Body text reports nothing. A real field still opens a connection in this tap.
+                        postDelayed(() -> {
+                            if (android.os.SystemClock.uptimeMillis() - textAt > 200) {
+                                setIme(false);
+                            }
+                        }, 120);
+                    }
+                }
+                return handled;
+            }
+
+            @Override
+            public InputConnection onCreateInputConnection(EditorInfo outAttrs) {
+                InputConnection ic = super.onCreateInputConnection(outAttrs);
+                boolean text = ic != null
+                        && outAttrs != null
+                        && (outAttrs.inputType & EditorInfo.TYPE_MASK_CLASS) == EditorInfo.TYPE_CLASS_TEXT;
+                // Only a text connection turns the keyboard on. Ask again after focus; the tap's request is early.
+                if (text) {
+                    textAt = android.os.SystemClock.uptimeMillis();
+                    post(() -> setIme(true));
+                }
+                return ic;
+            }
         }
 
         private static boolean externalHost(String url) {

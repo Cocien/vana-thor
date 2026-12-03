@@ -4,11 +4,23 @@
 //! the server. With no second display, or with `second_screen` off, the game loop is unchanged.
 
 use super::equipsets::Set;
-use super::minimap::SPAN;
 
-/// One wheel notch, the same factor the minimap mod uses (`span * 1.25 ^ -notches`).
+/// Map pixels across the companion map. 512 is the whole image (retail's fit). 128 is the closest
+/// zoom, retail's 4×, which still reads on the panel. Closer than that smears a 512 map.
+pub(super) const MAP_SPAN: (f32, f32) = (128.0, 512.0);
+/// The view a too-close saved span opens at. About a third of the map, wide enough to read.
+pub(super) const MAP_SPAN_DEFAULT: f32 = 192.0;
+
+/// A saved minimap span. Anything closer than [`MAP_SPAN`] opens at the wide default; anything
+/// wider than the whole image clamps to it.
+pub(super) fn companion_span(span: f32) -> f32 {
+    if span < MAP_SPAN.0 { MAP_SPAN_DEFAULT } else { span.min(MAP_SPAN.1) }
+}
+
+/// One wheel notch, the same factor the minimap mod uses (`span * 1.25 ^ -notches`), kept inside
+/// the companion's readable range.
 pub(super) fn zoom_span(span: f32, notches: f32) -> f32 {
-    (span * 1.25_f32.powf(-notches)).clamp(SPAN.0, SPAN.1)
+    (span * 1.25_f32.powf(-notches)).clamp(MAP_SPAN.0, MAP_SPAN.1)
 }
 
 /// Equipment slot to the retail 4×4 grid (column, row). Child id is `1 + col * 4 + row` (`equipwin`'s grid).
@@ -106,6 +118,9 @@ struct Pointers {
     last: egui::Pos2,
     moved: bool,
     down_at: Option<Instant>,
+    /// The hold already crossed 450 ms, so it is not offered again until the finger lifts.
+    long_armed: bool,
+    /// The long press ran a command. The release is not also a tap.
     long_sent: bool,
 }
 
@@ -122,6 +137,7 @@ impl Default for Pointers {
             last: egui::Pos2::ZERO,
             moved: false,
             down_at: None,
+            long_armed: false,
             long_sent: false,
         }
     }
@@ -156,6 +172,9 @@ struct Shared {
     hot_until: Option<Instant>,
     view: Option<View>,
     model: super::thor_ui::Model,
+    /// Companion zoom while the saved minimap span is outside the companion's range. Kept off `minimap_span`
+    /// so a pinch does not replace a main-map zoom of 52 with 192.
+    span_hold: Option<f32>,
 }
 
 #[cfg(target_os = "android")]
@@ -169,6 +188,7 @@ impl Shared {
             hot_until: None,
             view: None,
             model: super::thor_ui::Model::new(),
+            span_hold: None,
         }
     }
 }
@@ -288,8 +308,17 @@ pub(super) fn after_frame(
             }
         }
     }
-    let span_now = span_of(phase, cfg);
-    let hash = state_hash(phase, &g.model, span_now);
+    let stored = stored_span(phase, cfg);
+    // A saved span outside 128..512 is shown wide, and a later pinch stays on the companion. It is not written
+    // back onto the minimap. A span already in range still is: the two zooms share one number, as before.
+    let outside = !span_in_range(stored);
+    if !outside {
+        g.span_hold = None;
+    }
+    let span_now = g.span_hold.unwrap_or_else(|| companion_span(stored));
+    let screen = [width, height];
+    let region = g.view.as_ref().and_then(|v| v.map_region);
+    let hash = state_hash(phase, &g.model, span_now, region, screen);
     let dirty = pending || hot || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
     let interval = if pending || hot {
         ACTIVE
@@ -324,7 +353,10 @@ pub(super) fn after_frame(
             Phase::World(w) => Some(w.as_mut()),
             _ => None,
         };
-        g.model.apply(world, cfg, &gesture, layout, [width, height], &mut span);
+        if g.model.apply(world, cfg, &gesture, layout, [width, height], &mut span) {
+            // Only a control that did something with the hold swallows the tap.
+            g.view.as_mut().unwrap().pointers.long_sent = true;
+        }
     }
     if g.model.tab != tab0 {
         g.hot_until = Some(now + Duration::from_millis(400));
@@ -345,21 +377,29 @@ pub(super) fn after_frame(
     }
     let tab_now = g.model.tab;
     let wiki = g.model.take_wiki([width, height], layout);
-    let hashed = state_hash(phase, &g.model, span);
+    let region = g.view.as_ref().and_then(|v| v.map_region);
+    let hashed = state_hash(phase, &g.model, span, region, screen);
     {
         let view = g.view.as_mut().unwrap();
         view.hash = Some(hashed);
         view.presented = Some(Instant::now());
-        view.idle = !(dirty || tab_now != tab0 || (span - span_now).abs() > 0.01);
-        if (span - span_now).abs() > 0.01 {
+        let zoomed = (span - span_now).abs() > 0.01;
+        view.idle = !(dirty || tab_now != tab0 || zoomed);
+        if zoomed {
             view.span_dirty = true;
         }
-        if view.span_dirty && !gesturing && !view.pointers.down {
+        let save_zoom = view.span_dirty && !gesturing && !view.pointers.down;
+        if save_zoom {
             view.span_dirty = false;
+        }
+        if !outside && save_zoom {
             apply_span(phase, cfg, span, true);
-        } else if (span - span_now).abs() > 0.01 {
+        } else if !outside && zoomed {
             apply_span(phase, cfg, span, false);
         }
+    }
+    if outside && (span - span_now).abs() > 0.01 {
+        g.span_hold = Some(span.clamp(MAP_SPAN.0, MAP_SPAN.1));
     }
     drop(g);
     // JNI after the companion mutex is released. setSecondScreen and setWiki both hop to the UI thread.
@@ -391,17 +431,21 @@ fn set_java(on: bool) -> anyhow::Result<()> {
 }
 
 #[cfg(target_os = "android")]
-fn span_of(phase: &Phase, cfg: &crate::config::Config) -> f32 {
-    let span = match phase {
+fn stored_span(phase: &Phase, cfg: &crate::config::Config) -> f32 {
+    match phase {
         Phase::World(w) => w.minimap_span,
         _ => cfg.minimap_span,
-    };
-    span.clamp(SPAN.0, SPAN.1)
+    }
+}
+
+/// True when the saved minimap span is already a legal companion zoom, so a companion pinch may update it.
+fn span_in_range(span: f32) -> bool {
+    span >= MAP_SPAN.0 && span <= MAP_SPAN.1
 }
 
 #[cfg(target_os = "android")]
 fn apply_span(phase: &mut Phase, cfg: &mut crate::config::Config, span: f32, save: bool) {
-    let span = span.clamp(SPAN.0, SPAN.1);
+    let span = span.clamp(MAP_SPAN.0, MAP_SPAN.1);
     if let Phase::World(w) = phase {
         w.minimap_span = span;
         if save {
@@ -416,40 +460,129 @@ fn apply_span(phase: &mut Phase, cfg: &mut crate::config::Config, span: f32, sav
 }
 
 #[cfg(target_os = "android")]
-fn state_hash(phase: &Phase, model: &super::thor_ui::Model, span: f32) -> u64 {
+fn state_hash(
+    phase: &Phase,
+    model: &super::thor_ui::Model,
+    span: f32,
+    region: Option<super::map::Region>,
+    screen: [u32; 2],
+) -> u64 {
+    // Only what the open tab draws. A mob walking off the map, or anywhere while another tab is up,
+    // must not keep the panel dirty (that holds it at 10 Hz).
     let mut h = (model.tab as u64) << 56 | (span.round() as u64) ^ model.stamp();
     h ^= WIKI_EXTERNAL.load(Ordering::Relaxed) as u64;
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
+    match model.tab {
+        0 => hash_map(h, w, span, region, screen),
+        1 => hash_gear(h, w),
+        2 => hash_party(h, w),
+        3 => hash_items(h, w, model.bag),
+        4 => hash_keys(h, w),
+        _ => h,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn hash_map(mut h: u64, w: &super::World, span: f32, region: Option<super::map::Region>, screen: [u32; 2]) -> u64 {
     h ^= w.pos_zone as u64;
     h = mix(h, (w.pos.x * 10.0) as i32 as u64);
     h = mix(h, (w.pos.z * 10.0) as i32 as u64);
+    let face = w.net.me.lock().ok().map(|m| super::event::rad_of(m.dir)).unwrap_or(0.0);
+    h = mix(h, (face * 8.0) as i32 as u64);
+    h = mix(h, w.target.unwrap_or(0) as u64);
+    h = mix(h, w.party.own_flags as u64);
+    for m in w.party.members() {
+        h = mix(h, m.id as u64 ^ (m.flags as u64) << 32);
+    }
+    let Some(region) = region else { return h };
+    let Some(half) = map_halves(span, region, screen) else { return h };
+    // XOR so a spawn outside the window cannot reshuffle the hash.
+    let mut acc = 0u64;
+    for (id, e) in &w.entities {
+        if *id == w.my_id || !super::radar::shown(e) || !in_view(w, e, half) {
+            continue;
+        }
+        let mut eh = mix(0, *id as u64);
+        eh = mix(eh, (e.pos.x * 10.0) as i32 as u64);
+        eh = mix(eh, (e.pos.z * 10.0) as i32 as u64);
+        eh = mix(eh, e.claim as u64);
+        eh = mix(
+            eh,
+            e.motion.status as u64 ^ ((e.marks.yell as u64) << 8) ^ ((e.flags as u64) << 16) ^ ((e.mob as u64) << 24),
+        );
+        acc ^= eh;
+    }
+    mix(h, acc)
+}
+
+#[cfg(target_os = "android")]
+fn hash_gear(mut h: u64, w: &super::World) -> u64 {
     if let Some((hp, mp, tp, _, _)) = w.vitals {
         h = mix(h, hp as u64);
         h = mix(h, mp as u64);
         h = mix(h, tp as u64);
     }
-    h = mix(h, w.target.unwrap_or(0) as u64);
     for slot in 0..16 {
-        let id = worn_id(w, slot).unwrap_or(0) as u64;
-        h = mix(h, id);
+        h = mix(h, worn_id(w, slot).unwrap_or(0) as u64);
+    }
+    if let Some(st) = w.stats.as_ref() {
+        h = mix(h, st.atk as u64);
+        h = mix(h, st.def as u64);
+        for (i, v) in st.base.iter().enumerate() {
+            h = mix(h, *v as u64 ^ (st.adj[i] as u64) << 16 ^ i as u64);
+        }
+        for (i, v) in st.elem.iter().enumerate() {
+            h = mix(h, *v as u64 ^ i as u64);
+        }
+    }
+    h
+}
+
+#[cfg(target_os = "android")]
+fn hash_party(mut h: u64, w: &super::World) -> u64 {
+    h = mix(h, w.target.unwrap_or(0) as u64);
+    if let Some(e) = w.target.and_then(|id| w.entities.get(&id)) {
+        h = mix(h, e.hpp as u64 ^ (e.name.len() as u64) << 8);
     }
     for (i, m) in w.party.party().enumerate().take(6) {
-        h = mix(h, m.id as u64 ^ ((m.hpp as u64) << 24) ^ ((m.mpp as u64) << 16) ^ m.tp as u64 ^ i as u64);
+        h = mix(
+            h,
+            m.id as u64
+                ^ ((m.hpp as u64) << 24)
+                ^ ((m.mpp as u64) << 16)
+                ^ m.tp as u64
+                ^ (m.zone as u64) << 40
+                ^ i as u64,
+        );
     }
-    for (id, e) in &w.entities {
-        if *id == w.my_id {
+    h
+}
+
+#[cfg(target_os = "android")]
+fn hash_items(mut h: u64, w: &super::World, bag: u8) -> u64 {
+    h = mix(h, w.inv.gil() as u64);
+    h ^= w.mh_floors as u64;
+    h = mix(h, w.inv.sizes2.get(4).copied().unwrap_or(0) as u64);
+    for (i, s) in w.inv.sizes.iter().enumerate() {
+        h = mix(h, (*s as u64) << 8 ^ i as u64);
+    }
+    // The open bag only. A change in another container is not on this page.
+    let mut acc = 0u64;
+    for (&(c, i), &(id, count)) in &w.inv.slots {
+        if c != bag {
             continue;
         }
-        h = mix(h, *id as u64 ^ (e.pos.x * 10.0) as i32 as u64 ^ (e.pos.z * 10.0) as i32 as u64 ^ e.hpp as u64);
+        acc ^= mix(0, (i as u64) << 16 ^ id as u64 ^ count as u64);
     }
-    h = mix(h, w.inv.gil() as u64);
+    mix(h, acc)
+}
+
+#[cfg(target_os = "android")]
+fn hash_keys(mut h: u64, w: &super::World) -> u64 {
     h ^= w.typing as u64;
     h = mix(h, w.chat_input.len() as u64);
     for b in w.chat_input.bytes().take(64) {
         h = mix(h, b as u64);
-    }
-    for (&(c, i), &(id, count)) in &w.inv.slots {
-        h = mix(h, (c as u64) << 24 ^ (i as u64) << 16 ^ id as u64 ^ count as u64);
     }
     h
 }
@@ -492,7 +625,7 @@ fn paint_side(
         };
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let format = view.config.format;
-        let dots = dots_for(phase, view, span);
+        let dots = dots_for(phase, view, span, screen);
         let set_name = view.set_name.clone();
         let map_name = view.map_key.clone();
         let map_size = view.map_size;
@@ -552,26 +685,73 @@ fn facing_of(phase: &Phase) -> f32 {
     w.net.me.lock().ok().map(|m| super::event::rad_of(m.dir)).unwrap_or(0.0)
 }
 
+/// Half-width and half-height of the map window, in world units, plus a yalm so an edge marker is not popped.
 #[cfg(target_os = "android")]
-fn dots_for(phase: &Phase, view: &View, span: f32) -> Vec<super::thor_ui::Dot> {
-    let Some(region) = view.map_region else { return Vec::new() };
-    let Phase::World(w) = phase else { return Vec::new() };
+fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2]) -> Option<(f32, f32)> {
     let ppu = super::minimap::px_per_unit(&region);
     if ppu <= 0.0 {
-        return Vec::new();
+        return None;
     }
-    let reach = span / 2.0 / ppu * 1.5 + 10.0;
+    let body = super::thor_logic::page_body(super::thor_logic::layout_of(screen));
+    let half_w = span * 0.5 / ppu + 1.0;
+    let half_h = half_w * body[3] / body[2].max(1.0);
+    Some((half_w, half_h))
+}
+
+#[cfg(target_os = "android")]
+fn in_view(w: &super::World, e: &super::Entity, half: (f32, f32)) -> bool {
+    (e.pos.x - w.pos.x).abs() <= half.0 && (e.pos.z - w.pos.z).abs() <= half.1
+}
+
+/// Retail name colours, as distinct shapes: party cyan, alliance blue, other players white, NPCs green,
+/// mobs pale yellow / red / magenta / orange (unclaimed, our claim, someone else's, call for help).
+#[cfg(target_os = "android")]
+fn mark_of(w: &super::World, id: u32, e: &super::Entity) -> super::thor_ui::Mark {
+    use super::thor_ui::Mark;
+    // Same order as the name plate: dead, then claim, then party, then call for help.
+    if matches!(e.motion.status, 2 | 3) {
+        return Mark::Dead;
+    }
+    let monster = e.flags & 1 != 0 || e.mob;
+    if monster && e.claim != 0 {
+        let own = w.party.own_flags & 3;
+        if e.claim == w.my_id {
+            return Mark::Ours;
+        }
+        return match w.party.members().find(|m| m.id == e.claim) {
+            Some(m) if m.flags & 3 == own => Mark::Ours,
+            _ => Mark::Other,
+        };
+    }
+    if id >> 24 == 0 {
+        if w.party.party().any(|m| m.id == id) {
+            return Mark::Party;
+        }
+        if w.party.members().any(|m| m.id == id) {
+            return Mark::Alliance;
+        }
+        return Mark::Pc;
+    }
+    if e.marks.yell {
+        return Mark::Aggro;
+    }
+    if monster { Mark::Mob } else { Mark::Npc }
+}
+
+#[cfg(target_os = "android")]
+fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2]) -> Vec<super::thor_ui::Dot> {
+    let Some(region) = view.map_region else { return Vec::new() };
+    let Phase::World(w) = phase else { return Vec::new() };
+    let Some(half) = map_halves(span, region, screen) else { return Vec::new() };
     let mut dots = Vec::new();
     for (id, e) in &w.entities {
-        if *id == w.my_id || !super::radar::shown(e) || e.pos.distance(w.pos) > reach {
+        if *id == w.my_id || !super::radar::shown(e) || !in_view(w, e, half) {
             continue;
         }
-        let bits = super::radar::kind_bits(w, *id, e);
-        let Some(colour) = super::radar::colour(bits, e.monstrosity, e.motion.status, true) else { continue };
         dots.push(super::thor_ui::Dot {
             x: e.pos.x,
             z: e.pos.z,
-            colour,
+            kind: mark_of(w, *id, e),
             target: w.target == Some(*id),
             nm: super::nmcat::name(*id),
         });
@@ -605,6 +785,7 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
                     pointers.last = p;
                     pointers.moved = false;
                     pointers.down_at = Some(Instant::now());
+                    pointers.long_armed = false;
                     pointers.long_sent = false;
                     gesture.down = Some([t.x, t.y]);
                 } else if pointers.down && pointers.pos.len() >= 2 {
@@ -666,12 +847,15 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
             _ => {}
         }
     }
+    // Offer the long press once. The page decides whether this control has one; if it does not, the
+    // release is still a tap (`long_sent` stays clear).
     if pointers.down
         && !pointers.moved
+        && !pointers.long_armed
         && !pointers.long_sent
         && pointers.down_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
     {
-        pointers.long_sent = true;
+        pointers.long_armed = true;
         gesture.long = true;
     }
     gesture
@@ -1083,8 +1267,23 @@ mod tests {
     fn zoom_matches_the_minimap_wheel() {
         assert!((zoom_span(160.0, 1.0) - 128.0).abs() < 0.01);
         assert!((zoom_span(160.0, -1.0) - 200.0).abs() < 0.01);
-        assert_eq!(zoom_span(48.0, 1.0), 48.0);
+        // Closer than 128 map pixels across is not readable on the panel. 512 is the whole image.
+        assert_eq!(zoom_span(48.0, 1.0), 128.0);
         assert_eq!(zoom_span(512.0, -1.0), 512.0);
+        assert!((zoom_span(192.0, 0.0) - 192.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_too_close_saved_span_opens_wide() {
+        assert_eq!(companion_span(52.0), 192.0);
+        assert_eq!(companion_span(160.0), 160.0);
+        assert_eq!(companion_span(512.0), 512.0);
+        assert_eq!(companion_span(900.0), 512.0);
+        // Zooming the companion must not write a stand-in span back over a minimap that is outside this range.
+        assert!(!span_in_range(52.0));
+        assert!(span_in_range(160.0));
+        assert!(span_in_range(512.0));
+        assert!(!span_in_range(900.0));
     }
 
     #[cfg(target_os = "android")]

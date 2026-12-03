@@ -519,7 +519,7 @@ pub struct Config {
     /// Default on, including configs saved before this field existed. Off leaves the app as a single screen.
     #[serde(default = "default_on")]
     pub second_screen: bool,
-    /// Companion keyboard: `/` commands pinned with a long press, newest last.
+    /// Companion keyboard: `/` commands pinned with a long press, newest first. A long press on a pin removes it.
     #[serde(default)]
     pub thor_pins: Vec<String>,
     /// Companion keyboard: the last slash commands sent, newest first, at most 8.

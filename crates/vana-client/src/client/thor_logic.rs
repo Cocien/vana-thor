@@ -4,6 +4,12 @@
 /// game font (about 13 px) lands near 40 px, which can be read at arm's length on the 3.9" screen.
 const SCALE: f32 = 3.0;
 
+/// The page under the tab strip (x, y, w, h), in layout pixels. The map fills this rectangle.
+pub fn page_body(layout: [u32; 2]) -> [f32; 4] {
+    let (lw, lh) = (layout[0] as f32, layout[1] as f32);
+    [4.0, 40.0, (lw - 8.0).max(1.0), (lh - 44.0).max(1.0)]
+}
+
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
 pub fn layout_of(px: [u32; 2]) -> [u32; 2] {
@@ -53,17 +59,23 @@ const BAGS: &[Bag] = &[
     Bag { container: 16, name: "Wardrobe 8" },
 ];
 
-/// Containers the player has actually unlocked. Inventory's size counts the gil slot, so a size of 1
-/// is not a bag. The locker also needs its lease (`sizes2`).
-pub fn open_bags(sizes: &[u8], locker_leased: bool) -> Vec<Bag> {
+/// Containers the player can use, matching `items::usable` for what is actually unlocked. Every size
+/// counts an extra slot (Inventory's is the gil slot), so size <= 1 is locked. Satchel needs at least
+/// 30, Mog Safe 2 needs the mog-house floors, and the locker needs its lease (`sizes2`).
+pub fn open_bags(sizes: &[u8], locker_leased: bool, mh_floors: bool) -> Vec<Bag> {
     BAGS.iter()
         .copied()
         .filter(|b| {
             let n = sizes.get(b.container as usize).copied().unwrap_or(0);
-            if b.container == 4 && !locker_leased {
+            if n <= 1 {
                 return false;
             }
-            if b.container == 0 { n > 1 } else { n > 0 }
+            match b.container {
+                4 => locker_leased,
+                5 => n >= 0x1e,
+                9 => mh_floors,
+                _ => true,
+            }
         })
         .collect()
 }
@@ -186,12 +198,21 @@ mod tests {
         sizes[1] = 81;
         sizes[4] = 81;
         sizes[8] = 81;
-        let bags = open_bags(&sizes, false);
+        let bags = open_bags(&sizes, false, false);
         let names: Vec<_> = bags.iter().map(|b| b.name).collect();
         assert_eq!(names, ["Inventory", "Mog Safe", "Wardrobe 1"]);
-        assert!(open_bags(&sizes, true).iter().any(|b| b.name == "Locker"));
+        assert!(open_bags(&sizes, true, false).iter().any(|b| b.name == "Locker"));
         sizes[0] = 1;
-        assert!(!open_bags(&sizes, true).iter().any(|b| b.container == 0));
+        assert!(!open_bags(&sizes, true, true).iter().any(|b| b.container == 0));
+        sizes[5] = 10;
+        assert!(!open_bags(&sizes, true, true).iter().any(|b| b.container == 5));
+        sizes[5] = 0x1e;
+        assert!(open_bags(&sizes, true, true).iter().any(|b| b.container == 5));
+        sizes[9] = 81;
+        assert!(!open_bags(&sizes, true, false).iter().any(|b| b.container == 9));
+        assert!(open_bags(&sizes, true, true).iter().any(|b| b.container == 9));
+        sizes[1] = 1;
+        assert!(!open_bags(&sizes, true, true).iter().any(|b| b.container == 1));
     }
 
     #[test]

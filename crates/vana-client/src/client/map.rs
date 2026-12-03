@@ -2912,7 +2912,6 @@ impl Overlay {
         }
     }
 
-    /// The modern layer's map: the image once decoded, and the region.
     /// The decoded image's texture name, without copying its pixels (a caller that keeps its own copy checks this
     /// every frame and asks for `modern_image` only when it changed).
     pub fn modern_image_name(&mut self) -> Option<String> {
@@ -2923,6 +2922,7 @@ impl Overlay {
         }
     }
 
+    /// The modern layer's map: the image once decoded, and the region.
     pub fn modern_image(&mut self) -> Option<MapImage> {
         self.receive();
         let (Some(name), Some((size, rgba)), Some(region)) = (&self.texture, &self.image, self.region) else {
