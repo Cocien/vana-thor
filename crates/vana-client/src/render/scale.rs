@@ -979,4 +979,88 @@ mod tests {
         }
         assert!(warm[0] - off[0] > warm[2] - off[2], "{warm:?}");
     }
+
+    /// An f32 as an IEEE half (normal values and zero; the test's colours).
+    fn half(x: f32) -> u16 {
+        if x == 0.0 {
+            return 0;
+        }
+        let b = x.to_bits();
+        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        let man = (b >> 13) & 0x3ff;
+        let round = (b >> 12) & 1;
+        ((((b >> 31) as u16) << 15) | ((exp as u16) << 10) | man as u16) + round as u16
+    }
+
+    /// Tone Mapping's float target (render/tonemap.rs): above white survives to the curve. Neutral keeps a colour
+    /// under the knee as it is and fits twice-over orange under white with its hue; off, the float scene is clipped as
+    /// the 8-bit one would be. The same through SMAA's passes made for the float target, and on an sRGB surface.
+    #[test]
+    fn tone_mapping_on_the_float_target() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let (bright, dim) = ([2.0f32, 1.2, 0.4], [0.5f32, 0.25, 0.1]);
+        for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb] {
+            let mut s = SceneScale::new(&gpu, format);
+            let n = 16u32;
+            let (_, _, tex) = s.target(&gpu, [n, n], true);
+            assert_eq!(tex.format(), super::super::tonemap::HDR_FORMAT);
+            // Left half bright, right half dim (flat areas: SMAA leaves them).
+            let texels: Vec<u16> = (0..n * n)
+                .flat_map(|i| {
+                    let c = if i % n < n / 2 { bright } else { dim };
+                    [half(c[0]), half(c[1]), half(c[2]), half(1.0)]
+                })
+                .collect();
+            gpu.queue.write_texture(
+                tex.as_image_copy(),
+                bytemuck::cast_slice(&texels),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(n * 8), rows_per_image: Some(n) },
+                wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+            );
+            let out = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            // An sRGB surface stores the encoded value: the bytes are gamma space on either.
+            for (smaa, tone) in [(false, 0), (false, 1), (true, 1)] {
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                s.blit(
+                    &gpu,
+                    &mut enc,
+                    &out.create_view(&Default::default()),
+                    [n, n],
+                    [1.0; 3],
+                    None,
+                    smaa,
+                    0,
+                    None,
+                    None,
+                    tone,
+                );
+                gpu.queue.submit([enc.finish()]);
+                let px = read(&gpu, &out, n, n);
+                let at = |x: u32| {
+                    let i = ((n / 2 * n + x) * 4) as usize;
+                    [px[i] as f32, px[i + 1] as f32, px[i + 2] as f32]
+                };
+                let want = |c: [f32; 3]| {
+                    let c = if tone == 1 { super::super::tonemap::neutral(c) } else { c.map(|v| v.min(1.0)) };
+                    c.map(|v| (v * 255.0).round())
+                };
+                for (x, c) in [(1, bright), (n - 2, dim)] {
+                    let (got, w) = (at(x), want(c));
+                    assert!(
+                        got.iter().zip(w).all(|(g, w)| (g - w).abs() <= 2.0),
+                        "{format:?} smaa {smaa} tone {tone} x {x}: {got:?}, want {w:?}"
+                    );
+                }
+            }
+        }
+    }
 }

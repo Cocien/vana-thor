@@ -69,7 +69,7 @@ pub fn world_format(tone_mapping: u32, surface: wgpu::TextureFormat) -> wgpu::Te
 
 /// Neutral on the CPU (the tests' reference; the WGSL above is what draws).
 #[cfg(test)]
-fn neutral(c: [f32; 3]) -> [f32; 3] {
+pub(super) fn neutral(c: [f32; 3]) -> [f32; 3] {
     let c = c.map(|x| x.max(0.0));
     let m = c[0].max(c[1]).max(c[2]);
     if m <= KNEE {
