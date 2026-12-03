@@ -89,6 +89,7 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "android")]
+#[derive(Clone, Copy)]
 struct TouchEv {
     action: i32,
     id: i32,
@@ -223,6 +224,9 @@ pub(super) fn after_frame(phase: &mut Phase, cfg: &mut crate::config::Config, gf
             Ok(v) => g.view = Some(v),
             Err(e) => {
                 log::warn!("thor: creating the companion surface: {e}");
+                // Queued touches would make about_to_wait wake at once instead of waiting for this retry.
+                drop(g);
+                clear_touches();
                 return Some(Instant::now() + Duration::from_millis(500));
             }
         }
@@ -829,6 +833,21 @@ fn raw_input(width: u32, height: u32, ppp: f32, events: Vec<egui::Event>) -> egu
 }
 
 #[cfg(target_os = "android")]
+/// Lets go of egui's press without a click: egui 0.37's PointerGone alone keeps the button down (and any
+/// drag), so release it far off screen, where no widget is, then drop the pointer.
+#[cfg(target_os = "android")]
+fn release_off_screen(ev: &mut Vec<egui::Event>) {
+    let off = egui::pos2(-10_000.0, -10_000.0);
+    ev.push(egui::Event::PointerMoved(off));
+    ev.push(egui::Event::PointerButton {
+        pos: off,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    ev.push(egui::Event::PointerGone);
+}
+
 fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::Event> {
     let (batch, reset) = {
         let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
@@ -837,11 +856,11 @@ fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::
         (std::mem::take(&mut q.ev), reset)
     };
     let mut ev = Vec::new();
-    // Overflow threw the queue away, including DOWN and UP. Drop egui's press without a release (a release
-    // is a click) and forget every finger so the next event starts clean.
+    // Overflow threw the queue away, including DOWN and UP. Let go of egui's press off screen (a release over a
+    // widget is a click) and forget every finger so the next event starts clean.
     if reset {
         *pointers = Pointers::default();
-        ev.push(egui::Event::PointerGone);
+        release_off_screen(&mut ev);
     }
     for t in batch {
         let p = egui::pos2(t.x / ppp, t.y / ppp);
@@ -871,10 +890,10 @@ fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::
                 }
                 pinch(pointers, span);
             }
-            // ACTION_CANCEL is one event for the gesture. A release here is a click on whatever is under
-            // the finger. PointerGone drops the press without one, and every finger goes with it.
+            // ACTION_CANCEL is one event for the gesture. A release under the finger would be a click, so the
+            // press is let go off screen, and every finger goes with it.
             3 => {
-                ev.push(egui::Event::PointerGone);
+                release_off_screen(&mut ev);
                 *pointers = Pointers::default();
             }
             1 | 6 => {
@@ -1114,6 +1133,10 @@ fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) -> bool {
     }
     if q.len() > TOUCH_CAP {
         q.clear();
+        // The finger that just went down starts the next gesture after the reset.
+        if matches!(ev.action, 0 | 5) {
+            q.push(ev);
+        }
         return true;
     }
     false
@@ -1304,7 +1327,12 @@ mod tests {
         let mut ups: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0 }).collect();
         let reset = note_touch(&mut ups, TouchEv { action: 0, id: 70, x: 0.0, y: 0.0 });
         assert!(reset);
-        assert!(ups.is_empty());
+        assert_eq!(ups.len(), 1);
+        assert_eq!(ups[0].action, 0);
+        assert_eq!(ups[0].id, 70);
+        let mut ups2: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0 }).collect();
+        assert!(note_touch(&mut ups2, TouchEv { action: 1, id: 70, x: 0.0, y: 0.0 }));
+        assert!(ups2.is_empty());
     }
 
     #[cfg(target_os = "android")]
@@ -1317,7 +1345,11 @@ mod tests {
         let mut span = 160.0;
         let ev = take_touches(1.0, &mut pointers, &mut span);
         assert!(ev.iter().any(|e| matches!(e, egui::Event::PointerGone)));
-        assert!(!ev.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })));
+        // The press is let go, but only off screen, so nothing is clicked.
+        assert!(ev.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })));
+        assert!(
+            !ev.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, pos, .. } if pos.x > -1000.0))
+        );
         assert!(!pointers.down && pointers.primary.is_none() && pointers.pos.is_empty());
 
         clear_touches();
@@ -1329,7 +1361,8 @@ mod tests {
         pointers.primary = Some(1);
         pointers.pos.insert(1, egui::pos2(1.0, 1.0));
         let ev = take_touches(1.0, &mut pointers, &mut span);
-        assert!(matches!(ev.first(), Some(egui::Event::PointerGone)));
+        assert!(matches!(ev.first(), Some(egui::Event::PointerMoved(p)) if p.x < -1000.0));
+        assert!(ev.iter().any(|e| matches!(e, egui::Event::PointerGone)));
         assert!(!pointers.down && pointers.primary.is_none() && pointers.pos.is_empty());
         assert!(ev.len() <= TOUCH_CAP);
         clear_touches();
