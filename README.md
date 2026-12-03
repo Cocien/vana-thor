@@ -4,7 +4,8 @@
 
 A private build of [vana-client](https://github.com/lenonk/vana-client) for the **AYN Thor**, the dual-screen
 Android handheld. The game runs on the top screen as usual. The bottom screen becomes an FFXI companion that reads
-the game's own state directly: no server add-on, no network calls, no lag.
+the game's own state directly: no server add-on, no lag. The Wiki tab is the only one that uses the
+network, and only while it is open.
 
 This repo is a copy of [arusiasotto/vana-client](https://github.com/arusiasotto/vana-client) (the Android port of
 lenonk's client), branch `android`. Everything the client itself does (login, zones, menus, mods, controls) is
@@ -17,10 +18,16 @@ documented in the upstream README, kept here as [docs/vana-client-README.md](doc
 
 | Tab | Shows |
 |---|---|
-| **Map** | The zone map from the game's DATs (including map packs installed through Settings → Mods), north up and centred on you, with your facing, party members, your target and nearby mobs and NPCs. Pinch or +/- to zoom. Same floor choice and map key-item rule as the in-game map. |
-| **Gear** | Your 16 equipped slots in the retail 4×4 grid, with icons and names, plus the name of the equipment set that matches. |
-| **Party** | Your HP/MP/TP, job and level, your target's name and HP%, and every party member's HP%, MP% and TP. Members in another zone are dimmed. |
+| **Map** | The zone map from the game's DATs (including map packs installed through Settings → Mods), north up and centred on you, with your facing, party members, your target and nearby mobs and NPCs. A notable monster's name is drawn by its dot. Pinch or +/- to zoom. Same floor choice and map key-item rule as the in-game map. |
+| **Gear** | Equipped slots as icons in the retail 4×4 grid. Tap a slot for the item's description. Beside it, the status panel: jobs, HP/MP, attributes, attack, defence and elemental resistances. The matching equipment set's name stays. |
+| **Party** | Your target, and every party member's HP, MP and TP on retail gauges. Members in another zone are dimmed. |
+| **Items** | Each unlocked bag (inventory, mog safe, storage, locker, satchel, sack, case, wardrobes), with used/max, a gil total, and a read-only item list. Tap an item for its description. |
+| **Keyboard** | An on-screen keyboard that types into the chat line on the top screen. Say, party, linkshell, shout and tell, plus recent and pinned `/` commands. |
+| **Wiki** | BG-Wiki, in a page on this screen, with the quests and missions from your log as quick links. It uses the network only while this tab is open. BG-Wiki describes retail; this server can differ. |
 | **GM** | Placeholder. Coming in a later version. |
+
+The tabs are two rows, drawn like the game's own menus. The app already has the `INTERNET` permission; only the Wiki
+tab uses it, and the page is paused when you leave the tab or switch the second screen off.
 
 Taps on the bottom screen stay there: they never move your character or reach the game. With no second display,
 or with the companion switched off, the app behaves exactly like vana-client.
@@ -69,10 +76,12 @@ the character; switching apps and coming back keeps both screens working.
 ## How it works
 
 - `android/app/src/main/java/org/vanaclient/ThorScreen.java` finds the other display with `DisplayManager`, shows a
-  `Presentation` holding a `SurfaceView` there, and hands the surface and touch events to Rust over JNI.
+  `Presentation` holding a `SurfaceView` there, and hands the surface and touch events to Rust over JNI. The Wiki
+  tab adds a `WebView` beside that surface, only while the tab is open.
 - `crates/vana-client/src/client/thor.rs` turns that surface into a second wgpu surface on the game's own GPU device
-  and draws the tabs with egui after each game frame: 30 fps while something changes or you're touching it, 5 fps
-  when idle. It reuses the client's map (`map.rs`, `minimap.rs`), equipment sets (`equipsets.rs`) and party roster.
+  and draws the tabs with the client's menu frames and font after each game frame: 30 fps while something changes
+  or you're touching it, 5 fps when idle. It reuses the client's map (`map.rs`, `minimap.rs`), equipment sets
+  (`equipsets.rs`), inventory and party roster.
 - The hooks into the client are small: `mod.rs` (calls after each frame), `android.rs` (wakes and surface
   lifecycle), `config.rs` (`second_screen`), the settings rows and `updater.rs` (no upstream APKs).
 

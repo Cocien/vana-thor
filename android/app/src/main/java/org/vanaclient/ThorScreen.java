@@ -8,13 +8,19 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
+import android.graphics.Bitmap;
+import android.net.Uri;
 import android.view.Display;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
 import java.util.HashSet;
 
 /**
@@ -47,6 +53,17 @@ public final class ThorScreen {
     static void onResume(Activity a) {
         activity = a;
         apply();
+        Screen screen = presentation;
+        if (screen != null) {
+            screen.resumeWeb();
+        }
+    }
+
+    static void onPause() {
+        Screen screen = presentation;
+        if (screen != null) {
+            screen.pauseWeb();
+        }
     }
 
     static void onActivityDestroyed() {
@@ -68,6 +85,20 @@ public final class ThorScreen {
                 logDisplays(a);
             }
             apply();
+        });
+    }
+
+    /**
+     * The wiki tab's page. Posted to the UI thread, like {@link #setEnabled}. The WebView exists only while that
+     * tab is up, and it is paused whenever it is hidden or the activity pauses.
+     */
+    public static void setWiki(
+            Activity a, boolean show, String url, boolean back, boolean forward, boolean home, int x, int y, int w, int h) {
+        a.runOnUiThread(() -> {
+            Screen screen = presentation;
+            if (screen != null) {
+                screen.applyWiki(show, url, back, forward, home, x, y, w, h);
+            }
         });
     }
 
@@ -268,7 +299,13 @@ public final class ThorScreen {
 
     private static native void nativeTouch(int action, int pointerId, float x, float y);
 
+    private static native void nativeWikiExternal(byte external);
+
     private static final class Screen extends Presentation implements SurfaceHolder.Callback {
+        private FrameLayout root;
+        private WebView web;
+        private boolean wikiShown;
+
         Screen(Context outer, Display display) {
             super(outer, display);
         }
@@ -280,14 +317,110 @@ public final class ThorScreen {
             if (w != null) {
                 // Keys stay with the game. Touch still arrives here, and is not forwarded to the activity.
                 w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
             }
+            root = new FrameLayout(getContext());
             SurfaceView sv = new SurfaceView(getContext());
             sv.getHolder().addCallback(this);
             sv.setOnTouchListener((v, event) -> {
                 dispatch(event);
                 return true;
             });
-            setContentView(sv);
+            root.addView(sv, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+            setContentView(root);
+        }
+
+        @Override
+        public void dismiss() {
+            pauseWeb();
+            if (web != null) {
+                web.destroy();
+                web = null;
+            }
+            super.dismiss();
+        }
+
+        void pauseWeb() {
+            if (web != null) {
+                web.onPause();
+                web.pauseTimers();
+            }
+        }
+
+        void resumeWeb() {
+            if (web != null && wikiShown) {
+                web.onResume();
+                web.resumeTimers();
+            }
+        }
+
+        void applyWiki(boolean show, String url, boolean back, boolean forward, boolean home, int x, int y, int w, int h) {
+            wikiShown = show;
+            Window window = getWindow();
+            if (!show) {
+                if (web != null) {
+                    web.setVisibility(View.GONE);
+                    pauseWeb();
+                }
+                if (window != null) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                }
+                return;
+            }
+            ensureWeb();
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(Math.max(w, 1), Math.max(h, 1));
+            lp.leftMargin = Math.max(x, 0);
+            lp.topMargin = Math.max(y, 0);
+            web.setLayoutParams(lp);
+            web.setVisibility(View.VISIBLE);
+            web.onResume();
+            web.resumeTimers();
+            if (window != null) {
+                // A field on the page can take the keyboard, and it belongs to this display, not the game.
+                window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+            }
+            String current = web.getUrl();
+            boolean blank = current == null || current.isEmpty() || current.equals("about:blank");
+            if (home || (blank && (url == null || url.isEmpty()))) {
+                web.loadUrl("https://www.bg-wiki.com");
+            } else if (url != null && !url.isEmpty()) {
+                web.loadUrl(url);
+            }
+            if (back && web.canGoBack()) {
+                web.goBack();
+            } else if (forward && web.canGoForward()) {
+                web.goForward();
+            }
+        }
+
+        private void ensureWeb() {
+            if (web != null) {
+                return;
+            }
+            web = new WebView(getContext());
+            web.setWebViewClient(new WebViewClient() {
+                @Override
+                public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                    nativeWikiExternal(externalHost(url) ? (byte) 1 : (byte) 0);
+                }
+            });
+            web.getSettings().setJavaScriptEnabled(true);
+            web.getSettings().setDomStorageEnabled(true);
+            web.setVisibility(View.GONE);
+            root.addView(web, new FrameLayout.LayoutParams(1, 1));
+        }
+
+        private static boolean externalHost(String url) {
+            if (url == null) {
+                return false;
+            }
+            String host = Uri.parse(url).getHost();
+            if (host == null) {
+                return false;
+            }
+            host = host.toLowerCase();
+            return !host.equals("bg-wiki.com") && !host.equals("www.bg-wiki.com");
         }
 
         @Override

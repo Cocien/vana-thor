@@ -519,6 +519,12 @@ pub struct Config {
     /// Default on, including configs saved before this field existed. Off leaves the app as a single screen.
     #[serde(default = "default_on")]
     pub second_screen: bool,
+    /// Companion keyboard: `/` commands pinned with a long press, newest last.
+    #[serde(default)]
+    pub thor_pins: Vec<String>,
+    /// Companion keyboard: the last slash commands sent, newest first, at most 8.
+    #[serde(default)]
+    pub thor_recent: Vec<String>,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -880,6 +886,8 @@ impl Default for Config {
             retail_aspect: false,
             monitor: String::new(),
             second_screen: true,
+            thor_pins: Vec::new(),
+            thor_recent: Vec::new(),
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,

@@ -39,6 +39,12 @@ public class VanaClientNativeActivity extends NativeActivity {
     }
 
     @Override
+    protected void onPause() {
+        ThorScreen.onPause();
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
         ThorScreen.onActivityDestroyed();
         super.onDestroy();
@@ -133,6 +139,11 @@ public class VanaClientNativeActivity extends NativeActivity {
     /** Turns the second-screen companion on or off (client/thor.rs). Safe from the game thread. */
     public void setSecondScreen(boolean on) {
         ThorScreen.setEnabled(this, on);
+    }
+
+    /** The companion's wiki tab. Safe from the game thread; the page lives on the bottom display. */
+    public void setWiki(boolean show, String url, boolean back, boolean forward, boolean home, int x, int y, int w, int h) {
+        ThorScreen.setWiki(this, show, url, back, forward, home, x, y, w, h);
     }
 
     /** Opens the system installer for an APK the client downloaded. */

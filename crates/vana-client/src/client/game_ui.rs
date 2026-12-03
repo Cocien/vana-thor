@@ -2627,6 +2627,59 @@ impl GameUi {
     }
 
     /// Draws this frame's batch, over the lobby clear colour or (`over`) on top of the 3D scene.
+    /// A classic window frame (the menu style library) at (x, y), size w x h, with no window-manager gate.
+    pub fn plain_frame(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let ui = &self.data.lobby;
+        let style = &self.data.style;
+        self.batch.push_frame(ui, style, x, y, w, h, 1.0, 1.0, 0x8080_8080, 0, false, false);
+    }
+
+    /// The retail gauge on `menu windowps` (frame 38, fill 97), the one the status and cast bars use.
+    pub fn retail_gauge(&mut self, x: f32, y: f32, fraction: f32) {
+        let (b, ui, _, _) = self.parts();
+        if let Some(l) = ui.lib("menu    windowps") {
+            screens::push_gauge(b, ui, l, x, y, 38, 97, fraction);
+        }
+    }
+
+    /// Draws `draw` with the classic frames and the retail font into a side batch, then presents that batch
+    /// on `target` with the same renderer (and so the same menu textures and font atlas) as the main UI.
+    /// The HUD batch is restored. Returns false when that renderer does not exist yet: this does not create
+    /// it, so a companion surface with another format cannot steal the main surface's pipelines.
+    pub fn render_side(
+        &mut self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        layout: [u32; 2],
+        size: [u32; 2],
+        clear: wgpu::Color,
+        draw: impl FnOnce(&mut Self),
+    ) -> bool {
+        if self.renderer.is_none() {
+            return false;
+        }
+        let saved = std::mem::take(&mut self.batch);
+        self.batch.modern = None;
+        self.batch.ttf = false;
+        draw(self);
+        let pending = std::mem::take(&mut self.pending);
+        if let Some(r) = self.renderer.as_mut() {
+            for (name, w, h, rgba) in &pending {
+                r.load_image(gpu, name, *w, *h, rgba);
+            }
+        }
+        let side = std::mem::replace(&mut self.batch, saved);
+        if let Some(r) = self.renderer.as_mut() {
+            let fade = r.fade;
+            r.fade = 1.0;
+            r.render_format(gpu, format, encoder, target, layout, size, Some(clear), &side);
+            r.fade = fade;
+        }
+        true
+    }
+
     /// Draws the batch; `fade` is the 2D layer level, `scene` the lobby scene level the clear colour takes.
     /// `layout`: the menu size the batch was laid out at; `size`: the target's pixels.
     pub fn render(

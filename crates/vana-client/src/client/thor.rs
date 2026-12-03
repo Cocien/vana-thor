@@ -1,7 +1,7 @@
-//! The AYN Thor's second screen (JOB_THOR2). Android's other display gets a `Presentation` and a `SurfaceView`
-//! (`ThorScreen.java`). Its `ANativeWindow` becomes a second wgpu surface on the game's device, drawn with egui
-//! after the main frame. Nothing here talks to the server. With no second display, or with `second_screen` off,
-//! the game loop is unchanged.
+//! The AYN Thor's second screen. Android's other display gets a `Presentation` and a `SurfaceView`
+//! (`ThorScreen.java`). Its `ANativeWindow` becomes a second wgpu surface on the game's device. The pages are
+//! drawn with the client's own menu frames and font (`thor_ui`), after the main frame. Nothing here talks to
+//! the server. With no second display, or with `second_screen` off, the game loop is unchanged.
 
 use super::equipsets::Set;
 use super::minimap::SPAN;
@@ -62,11 +62,11 @@ pub(super) fn best_set_name(sets: impl Iterator<Item = Set>, worn: &[Option<u16>
 #[cfg(target_os = "android")]
 use super::{Gfx, Phase};
 #[cfg(target_os = "android")]
-use crate::inventory::ItemInfo;
-#[cfg(target_os = "android")]
 use std::collections::HashMap;
 #[cfg(target_os = "android")]
 use std::sync::Mutex;
+#[cfg(target_os = "android")]
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "android")]
 use std::time::{Duration, Instant};
 
@@ -74,12 +74,6 @@ use std::time::{Duration, Instant};
 const ACTIVE: Duration = Duration::from_millis(33);
 #[cfg(target_os = "android")]
 const IDLE: Duration = Duration::from_millis(200);
-#[cfg(target_os = "android")]
-const SLOT_NAME: [&str; 16] = [
-    "Main", "Sub", "Range", "Ammo", "Head", "Body", "Hands", "Legs", "Feet", "Neck", "Waist", "Ear L", "Ear R",
-    "Ring L", "Ring R", "Back",
-];
-
 #[cfg(target_os = "android")]
 #[link(name = "android")]
 #[cfg(target_os = "android")]
@@ -105,12 +99,28 @@ struct Pointers {
     pinch: Option<f32>,
     pinch_ids: Option<(i32, i32)>,
     down: bool,
+    origin: egui::Pos2,
+    last: egui::Pos2,
+    moved: bool,
+    down_at: Option<Instant>,
+    long_sent: bool,
 }
 
 #[cfg(target_os = "android")]
 impl Default for Pointers {
     fn default() -> Self {
-        Self { pos: HashMap::new(), primary: None, pinch: None, pinch_ids: None, down: false }
+        Self {
+            pos: HashMap::new(),
+            primary: None,
+            pinch: None,
+            pinch_ids: None,
+            down: false,
+            origin: egui::Pos2::ZERO,
+            last: egui::Pos2::ZERO,
+            moved: false,
+            down_at: None,
+            long_sent: false,
+        }
     }
 }
 
@@ -119,13 +129,11 @@ struct View {
     window: usize,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
-    egui: egui::Context,
-    renderer: egui_wgpu::Renderer,
     overlay: Option<super::map::Overlay>,
     map_key: String,
-    map_tex: Option<egui::TextureHandle>,
+    map_size: [usize; 2],
+    map_rgba: Option<std::sync::Arc<Vec<u8>>>,
     map_region: Option<super::map::Region>,
-    icons: HashMap<u16, egui::TextureHandle>,
     pointers: Pointers,
     hash: Option<u64>,
     /// The last frame had nothing new, so the next ones can wait out the idle gap before hashing again.
@@ -142,15 +150,23 @@ struct Shared {
     width: u32,
     height: u32,
     density: f32,
-    tab: u8,
     hot_until: Option<Instant>,
     view: Option<View>,
+    model: super::thor_ui::Model,
 }
 
 #[cfg(target_os = "android")]
 impl Shared {
     const fn empty() -> Self {
-        Self { window: 0, width: 0, height: 0, density: 1.0, tab: 0, hot_until: None, view: None }
+        Self {
+            window: 0,
+            width: 0,
+            height: 0,
+            density: 1.0,
+            hot_until: None,
+            view: None,
+            model: super::thor_ui::Model::new(),
+        }
     }
 }
 
@@ -206,12 +222,26 @@ fn drop_surface(g: &mut Shared) {
     g.width = 0;
     g.height = 0;
     clear_touches();
+    reset_wiki();
 }
 
 #[cfg(target_os = "android")]
-pub(super) fn after_frame(phase: &mut Phase, cfg: &mut crate::config::Config, gfx: &mut Gfx) -> Option<Instant> {
+pub(super) fn after_frame(
+    phase: &mut Phase,
+    cfg: &mut crate::config::Config,
+    gfx: &mut Gfx,
+    gu: Option<&mut super::game_ui::GameUi>,
+) -> Option<Instant> {
     sync_enabled(cfg.second_screen);
     if !cfg.second_screen {
+        push_wiki(&super::thor_ui::WikiCmd {
+            show: false,
+            url: String::new(),
+            back: false,
+            forward: false,
+            home: false,
+            rect: [0; 4],
+        });
         return None;
     }
     let mut g = shared();
@@ -256,7 +286,7 @@ pub(super) fn after_frame(phase: &mut Phase, cfg: &mut crate::config::Config, gf
         }
     }
     let span_now = span_of(phase, cfg);
-    let hash = state_hash(phase, g.tab, span_now);
+    let hash = state_hash(phase, &g.model, span_now);
     let dirty = pending || hot || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
     let interval = if dirty { ACTIVE } else { IDLE };
     if let Some(at) = g.view.as_ref().and_then(|v| v.presented)
@@ -265,57 +295,53 @@ pub(super) fn after_frame(phase: &mut Phase, cfg: &mut crate::config::Config, gf
         return Some(at + interval);
     }
 
-    let ppp = g.density.max(0.75);
     let mut span = span_now;
-    let tab0 = g.tab;
-    let events = {
+    let tab0 = g.model.tab;
+    let gesture = {
+        // Pinch zoom is the map. A pinch on another tab must not change the minimap span.
+        let zoom = g.model.tab == 0;
         let view = g.view.as_mut().unwrap();
-        take_touches(ppp, &mut view.pointers, &mut span)
+        take_touches(&mut view.pointers, if zoom { Some(&mut span) } else { None })
     };
     let gesturing = g.view.as_ref().is_some_and(|v| v.pointers.pinch.is_some() || v.pointers.down);
-    if !events.is_empty() {
+    if gesture.down.is_some() || gesture.tap.is_some() || gesture.drag.is_some() || gesture.long || gesture.cancelled {
+        g.hot_until = Some(now + Duration::from_millis(400));
+    }
+    let layout = super::thor_logic::layout_of([width, height]);
+    let noted = drain_noted();
+    g.model.absorb(noted, cfg);
+    {
+        let world = match phase {
+            Phase::World(w) => Some(w.as_mut()),
+            _ => None,
+        };
+        g.model.apply(world, cfg, &gesture, layout, [width, height], &mut span);
+    }
+    if g.model.tab != tab0 {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
     prepare_map(phase, g.view.as_mut().unwrap());
     refresh_set(phase, g.view.as_mut().unwrap());
-    ensure_icons(phase, g.view.as_mut().unwrap());
-    let snap = snapshot(phase, g.view.as_ref().unwrap(), span);
-    let mut tab = tab0;
-    let ctx = g.view.as_ref().unwrap().egui.clone();
-    let raw = raw_input(width, height, ppp, events);
-    let output = ctx.run_ui(raw, |ui| {
-        egui::CentralPanel::default().show(ui, |ui| {
-            tabs(ui, &mut tab);
-            match tab {
-                0 => map_page(ui, &snap, &mut span),
-                1 => gear_page(ui, &snap),
-                2 => party_page(ui, &snap),
-                _ => {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(24.0);
-                        ui.label(egui::RichText::new("coming soon").size(22.0));
-                    });
-                }
-            }
-        });
-    });
-    if tab != tab0 {
-        g.hot_until = Some(now + Duration::from_millis(400));
+    let paint = paint_side(&mut g, gfx, gu, phase, span, [width, height], layout);
+    match paint {
+        Ok(true) => {}
+        // The menu renderer is created by the main UI. Keep this surface and try again shortly.
+        Ok(false) => return Some(Instant::now() + Duration::from_millis(50)),
+        Err(e) => {
+            log::warn!("thor: companion frame: {e}");
+            // The window stays. The surface is dropped and rebuilt on a later frame.
+            g.view = None;
+            return Some(Instant::now() + Duration::from_millis(500));
+        }
     }
-    let paint = {
-        let view = g.view.as_mut().unwrap();
-        paint_view(view, gfx, &ctx, output, width, height)
-    };
-    if let Err(e) = paint {
-        log::warn!("thor: companion frame: {e}");
-        g.view = None;
-        return Some(Instant::now() + Duration::from_millis(500));
-    }
+    let tab_now = g.model.tab;
+    let wiki = g.model.take_wiki([width, height], layout);
+    let hashed = state_hash(phase, &g.model, span);
     {
         let view = g.view.as_mut().unwrap();
-        view.hash = Some(state_hash(phase, tab, span));
+        view.hash = Some(hashed);
         view.presented = Some(Instant::now());
-        view.idle = !(dirty || tab != tab0 || (span - span_now).abs() > 0.01);
+        view.idle = !(dirty || tab_now != tab0 || (span - span_now).abs() > 0.01);
         if (span - span_now).abs() > 0.01 {
             view.span_dirty = true;
         }
@@ -326,8 +352,10 @@ pub(super) fn after_frame(phase: &mut Phase, cfg: &mut crate::config::Config, gf
             apply_span(phase, cfg, span, false);
         }
     }
-    g.tab = tab;
-    let next = if dirty || tab != tab0 || (span - span_now).abs() > 0.01 { ACTIVE } else { IDLE };
+    drop(g);
+    // JNI after the companion mutex is released. setSecondScreen and setWiki both hop to the UI thread.
+    push_wiki(&wiki);
+    let next = if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 { ACTIVE } else { IDLE };
     Some(Instant::now() + next)
 }
 
@@ -379,8 +407,9 @@ fn apply_span(phase: &mut Phase, cfg: &mut crate::config::Config, span: f32, sav
 }
 
 #[cfg(target_os = "android")]
-fn state_hash(phase: &Phase, tab: u8, span: f32) -> u64 {
-    let mut h = (tab as u64) << 56 | (span.round() as u64);
+fn state_hash(phase: &Phase, model: &super::thor_ui::Model, span: f32) -> u64 {
+    let mut h = (model.tab as u64) << 56 | (span.round() as u64) ^ model.stamp();
+    h ^= WIKI_EXTERNAL.load(Ordering::Relaxed) as u64;
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
     h ^= w.pos_zone as u64;
     h = mix(h, (w.pos.x * 10.0) as i32 as u64);
@@ -404,6 +433,15 @@ fn state_hash(phase: &Phase, tab: u8, span: f32) -> u64 {
         }
         h = mix(h, *id as u64 ^ (e.pos.x * 10.0) as i32 as u64 ^ (e.pos.z * 10.0) as i32 as u64 ^ e.hpp as u64);
     }
+    h = mix(h, w.inv.gil() as u64);
+    h ^= w.typing as u64;
+    h = mix(h, w.chat_input.len() as u64);
+    for b in w.chat_input.bytes().take(64) {
+        h = mix(h, b as u64);
+    }
+    for (&(c, i), &(id, count)) in &w.inv.slots {
+        h = mix(h, (c as u64) << 24 ^ (i as u64) << 16 ^ id as u64 ^ count as u64);
+    }
     h
 }
 
@@ -425,47 +463,283 @@ fn worn_ids(w: &super::World) -> [Option<u16>; 16] {
 }
 
 #[cfg(target_os = "android")]
-struct Dot {
-    x: f32,
-    z: f32,
-    colour: u32,
-    target: bool,
+fn paint_side(
+    g: &mut Shared,
+    gfx: &mut Gfx,
+    gu: Option<&mut super::game_ui::GameUi>,
+    phase: &Phase,
+    span: f32,
+    screen: [u32; 2],
+    layout: [u32; 2],
+) -> Result<bool, String> {
+    let Some(gu) = gu else { return Ok(false) };
+    // The frame borrows the surface inside `g`. The page model is lifted out so the draw can borrow it too.
+    let mut model = std::mem::replace(&mut g.model, super::thor_ui::Model::new());
+    let result = (|| {
+        let view = g.view.as_mut().ok_or("no companion view")?;
+        let frame = match view.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
+            other => return Err(format!("no frame ({other:?})")),
+        };
+        let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let format = view.config.format;
+        let dots = dots_for(phase, view, span);
+        let set_name = view.set_name.clone();
+        let map_name = view.map_key.clone();
+        let map_size = view.map_size;
+        let map_rgba = view.map_rgba.clone();
+        let map_region = view.map_region;
+        let facing = facing_of(phase);
+        let pos = match phase {
+            Phase::World(w) => (w.pos.x, w.pos.z),
+            _ => (0.0, 0.0),
+        };
+        let external = WIKI_EXTERNAL.load(Ordering::Relaxed);
+        let mut encoder =
+            gfx.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thor") });
+        let drawn = gu.render_side(
+            &gfx.gpu,
+            format,
+            &mut encoder,
+            &target,
+            layout,
+            screen,
+            wgpu::Color { r: 0.05, g: 0.04, b: 0.03, a: 1.0 },
+            |gu| {
+                let map = match (map_rgba.as_ref(), map_region) {
+                    (Some(rgba), Some(region)) if !map_name.is_empty() => Some(super::thor_ui::MapIn {
+                        name: &map_name,
+                        size: map_size,
+                        rgba,
+                        region,
+                        pos,
+                        facing,
+                        dots: &dots,
+                    }),
+                    _ => None,
+                };
+                let world = match phase {
+                    Phase::World(w) => Some(w.as_ref()),
+                    _ => None,
+                };
+                model.draw(world, gu, layout, screen, span, map, set_name.as_deref(), external);
+            },
+        );
+        if !drawn {
+            drop(frame);
+            return Ok(false);
+        }
+        gfx.gpu.queue.submit(std::iter::once(encoder.finish()));
+        gfx.gpu.queue.present(frame);
+        Ok(true)
+    })();
+    g.model = model;
+    result
 }
 
 #[cfg(target_os = "android")]
-struct Gear {
-    name: String,
-    tex: Option<egui::TextureId>,
+fn facing_of(phase: &Phase) -> f32 {
+    let Phase::World(w) = phase else { return 0.0 };
+    w.net.me.lock().ok().map(|m| super::event::rad_of(m.dir)).unwrap_or(0.0)
 }
 
 #[cfg(target_os = "android")]
-struct Snap {
-    in_world: bool,
-    map: Option<MapSnap>,
-    no_map: bool,
-    loading: bool,
-    gear: Vec<Gear>,
-    set_name: Option<String>,
-    vitals: Option<(u32, u32, u32, u8, u8)>,
-    job: String,
-    target: Option<(String, u8)>,
-    party: Vec<(String, u8, u8, u32, bool)>,
+fn dots_for(phase: &Phase, view: &View, span: f32) -> Vec<super::thor_ui::Dot> {
+    let Some(region) = view.map_region else { return Vec::new() };
+    let Phase::World(w) = phase else { return Vec::new() };
+    let ppu = super::minimap::px_per_unit(&region);
+    if ppu <= 0.0 {
+        return Vec::new();
+    }
+    let reach = span / 2.0 / ppu * 1.5 + 10.0;
+    let mut dots = Vec::new();
+    for (id, e) in &w.entities {
+        if *id == w.my_id || !super::radar::shown(e) || e.pos.distance(w.pos) > reach {
+            continue;
+        }
+        let bits = super::radar::kind_bits(w, *id, e);
+        let Some(colour) = super::radar::colour(bits, e.monstrosity, e.motion.status, true) else { continue };
+        dots.push(super::thor_ui::Dot {
+            x: e.pos.x,
+            z: e.pos.z,
+            colour,
+            target: w.target == Some(*id),
+            nm: super::nmcat::name(*id),
+        });
+    }
+    dots
 }
 
 #[cfg(target_os = "android")]
-struct MapSnap {
-    tex: egui::TextureId,
-    region: super::map::Region,
-    pos: (f32, f32),
-    facing: f32,
-    dots: Vec<Dot>,
+fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::thor_ui::Gesture {
+    let (batch, reset) = {
+        let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
+        let reset = q.reset;
+        q.reset = false;
+        (std::mem::take(&mut q.ev), reset)
+    };
+    let mut gesture = super::thor_ui::Gesture::default();
+    // Overflow threw the queue away. Forget every finger so the next event starts clean, and do not click.
+    if reset {
+        *pointers = Pointers::default();
+        gesture.cancelled = true;
+    }
+    for t in batch {
+        let p = egui::pos2(t.x, t.y);
+        match t.action {
+            0 | 5 => {
+                pointers.pos.insert(t.id, p);
+                if pointers.primary.is_none() {
+                    pointers.primary = Some(t.id);
+                    pointers.down = true;
+                    pointers.origin = p;
+                    pointers.last = p;
+                    pointers.moved = false;
+                    pointers.down_at = Some(Instant::now());
+                    pointers.long_sent = false;
+                    gesture.down = Some([t.x, t.y]);
+                } else if pointers.down && pointers.pos.len() >= 2 {
+                    // A second finger is a pinch, not a click.
+                    pointers.down = false;
+                    pointers.moved = true;
+                    gesture.down = None;
+                    if let Some(span) = span.as_deref_mut() {
+                        pinch(pointers, span);
+                    }
+                }
+            }
+            // ACTION_CANCEL is one event for the gesture. It is not a tap.
+            3 => {
+                *pointers = Pointers::default();
+                gesture = super::thor_ui::Gesture { cancelled: true, ..Default::default() };
+            }
+            1 | 6 => {
+                pointers.pos.remove(&t.id);
+                if pointers.primary == Some(t.id) {
+                    // A long press already did its job. Releasing it must not also tap.
+                    if pointers.down && !pointers.moved && !pointers.long_sent && !gesture.cancelled {
+                        gesture.tap = Some([t.x, t.y]);
+                    }
+                    pointers.down = false;
+                    pointers.primary = None;
+                }
+                let pair_gone = pointers
+                    .pinch_ids
+                    .is_some_and(|(a, b)| !pointers.pos.contains_key(&a) || !pointers.pos.contains_key(&b));
+                if pointers.pos.len() < 2 || pair_gone {
+                    pointers.pinch = None;
+                    pointers.pinch_ids = None;
+                }
+            }
+            2 => {
+                pointers.pos.insert(t.id, p);
+                if pointers.pos.len() >= 2 {
+                    if pointers.down {
+                        pointers.down = false;
+                        pointers.moved = true;
+                        gesture.down = None;
+                    }
+                    if let Some(span) = span.as_deref_mut() {
+                        pinch(pointers, span);
+                    }
+                } else if pointers.primary == Some(t.id) && pointers.down {
+                    if (p - pointers.origin).length() > 12.0 {
+                        pointers.moved = true;
+                    }
+                    let d = p - pointers.last;
+                    pointers.last = p;
+                    if pointers.moved {
+                        let prev = gesture.drag.unwrap_or([0.0, 0.0]);
+                        gesture.drag = Some([prev[0] + d.x, prev[1] + d.y]);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if pointers.down
+        && !pointers.moved
+        && !pointers.long_sent
+        && pointers.down_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(450))
+    {
+        pointers.long_sent = true;
+        gesture.long = true;
+    }
+    gesture
 }
 
+#[cfg(target_os = "android")]
+static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A sent line whose first token is a `/` command, other than a chat channel. Hardware and companion
+/// Enter both come through here.
+#[cfg(target_os = "android")]
+pub(super) fn note_command(line: &str) {
+    let Some(cmd) = super::thor_logic::command_chip(line) else { return };
+    let mut v = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+    v.retain(|c| c != &cmd);
+    v.insert(0, cmd);
+    v.truncate(8);
+}
+
+#[cfg(target_os = "android")]
+fn drain_noted() -> Vec<String> {
+    std::mem::take(&mut *NOTED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(target_os = "android")]
+static WIKI_EXTERNAL: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "android")]
+static WIKI_SENT: Mutex<Option<(bool, String, [i32; 4])>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+fn reset_wiki() {
+    *WIKI_SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    WIKI_EXTERNAL.store(false, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "android")]
+fn push_wiki(cmd: &super::thor_ui::WikiCmd) {
+    let key = (cmd.show, cmd.url.clone(), cmd.rect);
+    let mut sent = WIKI_SENT.lock().unwrap_or_else(|e| e.into_inner());
+    let same = sent.as_ref().is_some_and(|s| *s == key) && !cmd.back && !cmd.forward && !cmd.home;
+    if same {
+        return;
+    }
+    if set_wiki(cmd).is_ok() {
+        *sent = Some(key);
+    }
+}
+
+#[cfg(target_os = "android")]
+fn set_wiki(cmd: &super::thor_ui::WikiCmd) -> anyhow::Result<()> {
+    crate::android_fs::with_activity(|env, activity| {
+        let url = env.new_string(&cmd.url)?;
+        env.call_method(
+            activity,
+            "setWiki",
+            "(ZLjava/lang/String;ZZZIIII)V",
+            &[
+                jni::objects::JValue::from(cmd.show),
+                jni::objects::JValue::from(&url),
+                jni::objects::JValue::from(cmd.back),
+                jni::objects::JValue::from(cmd.forward),
+                jni::objects::JValue::from(cmd.home),
+                jni::objects::JValue::from(cmd.rect[0]),
+                jni::objects::JValue::from(cmd.rect[1]),
+                jni::objects::JValue::from(cmd.rect[2]),
+                jni::objects::JValue::from(cmd.rect[3]),
+            ],
+        )?;
+        Ok(())
+    })
+}
 #[cfg(target_os = "android")]
 fn prepare_map(phase: &mut Phase, view: &mut View) {
     let Phase::World(w) = phase else {
         view.overlay = None;
-        view.map_tex = None;
+        view.map_rgba = None;
         view.map_key.clear();
         view.map_region = None;
         return;
@@ -484,95 +758,24 @@ fn prepare_map(phase: &mut Phase, view: &mut View) {
     let img = if has { overlay.modern_image() } else { None };
     view.overlay = Some(overlay);
     if !has {
-        view.map_tex = None;
+        view.map_rgba = None;
         view.map_key.clear();
         view.map_region = None;
         return;
     }
     let Some(img) = img else {
         if view.map_region.as_ref().is_some_and(|r| r.zone as u16 != zone) {
-            view.map_tex = None;
+            view.map_rgba = None;
             view.map_key.clear();
         }
         return;
     };
     view.map_region = Some(img.region);
     if view.map_key != img.name {
-        let image = egui::ColorImage::from_rgba_unmultiplied(img.size, &img.rgba);
-        view.map_tex = Some(view.egui.load_texture(&img.name, image, egui::TextureOptions::LINEAR));
+        view.map_size = img.size;
+        view.map_rgba = Some(img.rgba);
         view.map_key = img.name;
     }
-}
-
-#[cfg(target_os = "android")]
-fn ensure_icons(phase: &Phase, view: &mut View) {
-    let Phase::World(w) = phase else { return };
-    let Some(info) = w.item_info.clone() else { return };
-    for id in worn_ids(w).into_iter().flatten() {
-        if view.icons.contains_key(&id) {
-            continue;
-        }
-        let Some(rgba) = info.icon(id) else { continue };
-        if rgba.len() != 32 * 32 * 4 {
-            continue;
-        }
-        let image = egui::ColorImage::from_rgba_unmultiplied([32, 32], &rgba);
-        let tex = view.egui.load_texture(format!("thor-item-{id}"), image, egui::TextureOptions::NEAREST);
-        view.icons.insert(id, tex);
-    }
-}
-
-#[cfg(target_os = "android")]
-fn snapshot(phase: &Phase, view: &View, span: f32) -> Snap {
-    let Phase::World(w) = phase else {
-        return Snap {
-            in_world: false,
-            map: None,
-            no_map: true,
-            loading: false,
-            gear: Vec::new(),
-            set_name: None,
-            vitals: None,
-            job: String::new(),
-            target: None,
-            party: Vec::new(),
-        };
-    };
-    let no_map = view.overlay.as_ref().is_none_or(|o| !o.has_map());
-    let loading = !no_map && view.map_tex.is_none();
-    let facing = w.net.me.lock().ok().map(|m| super::event::rad_of(m.dir)).unwrap_or(0.0);
-    let map = view.map_tex.as_ref().zip(view.map_region).map(|(tex, region)| {
-        let dots = dots_of(w, &region, span);
-        MapSnap { tex: tex.id(), region, pos: (w.pos.x, w.pos.z), facing, dots }
-    });
-    let worn = worn_ids(w);
-    let gear = (0..16)
-        .map(|slot| {
-            let id = worn[slot];
-            let name = id
-                .and_then(|id| w.item_info.as_ref().and_then(|c| c.item(id)).map(|it| it.name.clone()))
-                .unwrap_or_default();
-            let tex = id.and_then(|id| view.icons.get(&id).map(|t| t.id()));
-            Gear { name, tex }
-        })
-        .collect();
-    let set_name = view.set_name.clone();
-    let job = job_line(w);
-    let target = w.target.and_then(|id| {
-        let e = w.entities.get(&id)?;
-        let name = if e.name.is_empty() { format!("{id:#x}") } else { e.name.clone() };
-        Some((name, e.hpp))
-    });
-    let party = w
-        .party
-        .party()
-        .map(|m| {
-            let away = m.away != 0 || m.zone != w.pos_zone;
-            let name = if m.name.is_empty() { format!("{:#x}", m.id) } else { m.name.clone() };
-            (name, m.hpp, m.mpp, m.tp, away)
-        })
-        .collect();
-    Snap { in_world: true, map, no_map, loading, gear, set_name, vitals: w.vitals, job, target, party }
 }
 
 #[cfg(target_os = "android")]
@@ -589,357 +792,6 @@ fn refresh_set(phase: &Phase, view: &mut View) {
     view.worn_key = Some(key);
     let worn = worn_ids(w);
     view.set_name = w.equipsets.as_ref().and_then(|sets| best_set_name((0..200).filter_map(|id| sets.get(id)), &worn));
-}
-
-#[cfg(target_os = "android")]
-fn job_line(w: &super::World) -> String {
-    let Some(st) = w.stats.as_ref() else { return String::new() };
-    let main = job_text(st.main.0, st.main.1);
-    if st.sub.0 == 0 { main } else { format!("{main} / {}", job_text(st.sub.0, st.sub.1)) }
-}
-
-#[cfg(target_os = "android")]
-fn job_text(job: u8, level: u8) -> String {
-    let name = super::items::JOBS.get(job as usize).copied().filter(|s| !s.is_empty()).unwrap_or("—");
-    format!("{name} {level}")
-}
-
-#[cfg(target_os = "android")]
-fn dots_of(w: &super::World, region: &super::map::Region, span: f32) -> Vec<Dot> {
-    let ppu = super::minimap::px_per_unit(region);
-    if ppu <= 0.0 {
-        return Vec::new();
-    }
-    // The minimap mod's reach: half the span in yalms, the diagonal, and a margin.
-    let reach = span / 2.0 / ppu * 1.5 + 10.0;
-    let mut dots = Vec::new();
-    for (id, e) in &w.entities {
-        if *id == w.my_id || !super::radar::shown(e) {
-            continue;
-        }
-        if e.pos.distance(w.pos) > reach {
-            continue;
-        }
-        let bits = super::radar::kind_bits(w, *id, e);
-        let Some(colour) = super::radar::colour(bits, e.monstrosity, e.motion.status, true) else {
-            continue;
-        };
-        dots.push(Dot { x: e.pos.x, z: e.pos.z, colour, target: w.target == Some(*id) });
-    }
-    dots
-}
-
-#[cfg(target_os = "android")]
-fn tabs(ui: &mut egui::Ui, tab: &mut u8) {
-    ui.horizontal(|ui| {
-        for (i, name) in ["Map", "Gear", "Party", "GM"].into_iter().enumerate() {
-            if ui.selectable_label(*tab == i as u8, name).clicked() {
-                *tab = i as u8;
-            }
-        }
-    });
-}
-
-#[cfg(target_os = "android")]
-fn map_page(ui: &mut egui::Ui, snap: &Snap, span: &mut f32) {
-    ui.horizontal(|ui| {
-        if ui.button("−").clicked() {
-            *span = zoom_span(*span, -1.0);
-        }
-        if ui.button("+").clicked() {
-            *span = zoom_span(*span, 1.0);
-        }
-        ui.label(format!("{:.0} px", *span));
-    });
-    // The buttons may have changed the span after the snapshot. Draw with the live one.
-    let shown = (*span).clamp(SPAN.0, SPAN.1);
-    *span = shown;
-    if !snap.in_world {
-        ui.label("The map is here once you are in game.");
-        return;
-    }
-    if snap.no_map {
-        ui.label("No map for this area.");
-        return;
-    }
-    if snap.loading || snap.map.is_none() {
-        ui.label("Loading map…");
-        return;
-    }
-    let Some(map) = &snap.map else { return };
-    let rect = ui.available_rect_before_wrap();
-    ui.allocate_rect(rect, egui::Sense::hover());
-    draw_map(ui.painter(), rect, map, shown);
-}
-
-#[cfg(target_os = "android")]
-fn draw_map(painter: &egui::Painter, rect: egui::Rect, map: &MapSnap, span: f32) {
-    let side = rect.width().min(rect.height()).max(1.0);
-    let inner = egui::Rect::from_center_size(rect.center(), egui::vec2(side, side));
-    painter.rect_filled(inner, 0.0, egui::Color32::from_rgb(24, 20, 16));
-    let painter = painter.with_clip_rect(inner);
-    let z = side / span.max(1.0);
-    let s = super::minimap::px_per_unit(&map.region);
-    let (cx, cy) = (inner.center().x, inner.center().y);
-    let (px, py) = (map.pos.0 * s, -map.pos.1 * s);
-    let origin = egui::pos2(cx + (map.region.ox as f32 - px) * z, cy + (map.region.oy as f32 - py) * z);
-    let map_rect = egui::Rect::from_min_size(origin, egui::vec2(512.0 * z, 512.0 * z));
-    painter.image(
-        map.tex,
-        map_rect,
-        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        egui::Color32::WHITE,
-    );
-    for d in &map.dots {
-        let at = egui::pos2(cx + (d.x * s - px) * z, cy + (-d.z * s - py) * z);
-        if !inner.expand(8.0).contains(at) {
-            continue;
-        }
-        let colour = egui::Color32::from_rgb((d.colour >> 16) as u8, (d.colour >> 8) as u8, d.colour as u8);
-        let n = if d.target { 7.0 } else { 4.0 };
-        if d.target {
-            painter.rect_filled(
-                egui::Rect::from_center_size(at, egui::vec2(n + 4.0, n + 4.0)),
-                1.0,
-                egui::Color32::from_rgb(210, 40, 40),
-            );
-        } else {
-            painter.rect_filled(
-                egui::Rect::from_center_size(at, egui::vec2(n + 2.0, n + 2.0)),
-                0.0,
-                egui::Color32::BLACK,
-            );
-        }
-        painter.rect_filled(egui::Rect::from_center_size(at, egui::vec2(n, n)), 0.0, colour);
-    }
-    // Facing: world forward (cos θ, −sin θ) is screen (forward.x, −forward.z), north up.
-    let (fx, fz) = (map.facing.cos(), -map.facing.sin());
-    let dir = egui::vec2(fx, -fz);
-    let side_v = egui::vec2(-dir.y, dir.x);
-    let c = inner.center();
-    let tip = c + dir * 16.0;
-    let left = c - dir * 7.0 + side_v * 7.0;
-    let right = c - dir * 7.0 - side_v * 7.0;
-    painter.add(egui::Shape::convex_polygon(
-        vec![tip, left, right],
-        egui::Color32::from_rgb(220, 110, 40),
-        egui::Stroke::new(1.5, egui::Color32::BLACK),
-    ));
-}
-
-#[cfg(target_os = "android")]
-fn gear_page(ui: &mut egui::Ui, snap: &Snap) {
-    if !snap.in_world {
-        ui.label("Equipment is here once you are in game.");
-        return;
-    }
-    match &snap.set_name {
-        Some(name) => ui.label(egui::RichText::new(name).strong()),
-        None => ui.label("No equip set matches"),
-    };
-    let rect = ui.available_rect_before_wrap();
-    ui.allocate_rect(rect, egui::Sense::hover());
-    if snap.gear.len() < 16 {
-        return;
-    }
-    let cell = egui::vec2(rect.width() / 4.0, rect.height() / 4.0);
-    for slot in 0..16 {
-        let (col, row) = grid_cell(slot);
-        let r = egui::Rect::from_min_size(rect.min + egui::vec2(col as f32 * cell.x, row as f32 * cell.y), cell);
-        let painter = ui.painter();
-        painter.rect_stroke(
-            r.shrink(2.0),
-            2.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(70, 64, 52)),
-            egui::StrokeKind::Inside,
-        );
-        let g = &snap.gear[slot];
-        if let Some(tex) = g.tex {
-            let icon = egui::Rect::from_center_size(egui::pos2(r.center().x, r.top() + 22.0), egui::vec2(32.0, 32.0));
-            painter.image(
-                tex,
-                icon,
-                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-        }
-        let label = if g.name.is_empty() { SLOT_NAME[slot].to_string() } else { g.name.clone() };
-        painter.text(
-            egui::pos2(r.center().x, r.bottom() - 8.0),
-            egui::Align2::CENTER_BOTTOM,
-            label,
-            egui::FontId::proportional(13.0),
-            egui::Color32::from_rgb(230, 224, 200),
-        );
-    }
-}
-
-#[cfg(target_os = "android")]
-fn party_page(ui: &mut egui::Ui, snap: &Snap) {
-    if !snap.in_world {
-        ui.label("Party and status are here once you are in game.");
-        return;
-    }
-    if let Some((hp, mp, tp, hpp, mpp)) = snap.vitals {
-        ui.label(format!("HP {hp}  ({hpp}%)    MP {mp}  ({mpp}%)    TP {tp}"));
-    } else {
-        ui.label("HP —    MP —    TP —");
-    }
-    if !snap.job.is_empty() {
-        ui.label(&snap.job);
-    }
-    match &snap.target {
-        Some((name, hpp)) => ui.label(format!("Target: {name}  {hpp}%")),
-        None => ui.label("No target"),
-    };
-    ui.separator();
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        if snap.party.is_empty() {
-            ui.label("No party");
-            return;
-        }
-        for (name, hpp, mpp, tp, away) in &snap.party {
-            let line = format!("{name}    HP {hpp}%    MP {mpp}%    TP {tp}");
-            let text = egui::RichText::new(line);
-            let text = if *away { text.weak() } else { text };
-            ui.label(text);
-        }
-    });
-}
-
-#[cfg(target_os = "android")]
-fn started() -> Instant {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *START.get_or_init(Instant::now)
-}
-
-#[cfg(target_os = "android")]
-fn raw_input(width: u32, height: u32, ppp: f32, events: Vec<egui::Event>) -> egui::RawInput {
-    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32 / ppp, height as f32 / ppp));
-    let mut raw = egui::RawInput {
-        screen_rect: Some(screen),
-        time: Some(started().elapsed().as_secs_f64()),
-        predicted_dt: 1.0 / 30.0,
-        focused: true,
-        events,
-        ..Default::default()
-    };
-    if let Some(vp) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
-        vp.native_pixels_per_point = Some(ppp);
-        vp.inner_rect = Some(screen);
-        vp.focused = Some(true);
-    }
-    raw
-}
-
-#[cfg(target_os = "android")]
-/// Lets go of egui's press without a click: egui 0.37's PointerGone alone keeps the button down (and any
-/// drag), so release it far off screen, where no widget is, then drop the pointer.
-#[cfg(target_os = "android")]
-fn release_off_screen(ev: &mut Vec<egui::Event>) {
-    let off = egui::pos2(-10_000.0, -10_000.0);
-    ev.push(egui::Event::PointerMoved(off));
-    ev.push(egui::Event::PointerButton {
-        pos: off,
-        button: egui::PointerButton::Primary,
-        pressed: false,
-        modifiers: Default::default(),
-    });
-    ev.push(egui::Event::PointerGone);
-}
-
-fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::Event> {
-    let (batch, reset) = {
-        let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
-        let reset = q.reset;
-        q.reset = false;
-        (std::mem::take(&mut q.ev), reset)
-    };
-    let mut ev = Vec::new();
-    // Overflow threw the queue away, including DOWN and UP. Let go of egui's press off screen (a release over a
-    // widget is a click) and forget every finger so the next event starts clean.
-    if reset {
-        *pointers = Pointers::default();
-        release_off_screen(&mut ev);
-    }
-    for t in batch {
-        let p = egui::pos2(t.x / ppp, t.y / ppp);
-        match t.action {
-            0 | 5 => {
-                pointers.pos.insert(t.id, p);
-                if pointers.primary.is_none() {
-                    pointers.primary = Some(t.id);
-                    pointers.down = true;
-                    ev.push(egui::Event::PointerMoved(p));
-                    ev.push(egui::Event::PointerButton {
-                        pos: p,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: Default::default(),
-                    });
-                } else if pointers.down && pointers.pos.len() >= 2 {
-                    // A second finger is a pinch, not a click on a tab.
-                    let at = pointers.primary.and_then(|id| pointers.pos.get(&id)).copied().unwrap_or(p);
-                    ev.push(egui::Event::PointerButton {
-                        pos: at,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    });
-                    pointers.down = false;
-                }
-                pinch(pointers, span);
-            }
-            // ACTION_CANCEL is one event for the gesture. A release under the finger would be a click, so the
-            // press is let go off screen, and every finger goes with it.
-            3 => {
-                release_off_screen(&mut ev);
-                *pointers = Pointers::default();
-            }
-            1 | 6 => {
-                pointers.pos.remove(&t.id);
-                if pointers.primary == Some(t.id) {
-                    if pointers.down {
-                        ev.push(egui::Event::PointerButton {
-                            pos: p,
-                            button: egui::PointerButton::Primary,
-                            pressed: false,
-                            modifiers: Default::default(),
-                        });
-                        pointers.down = false;
-                    }
-                    pointers.primary = None;
-                }
-                let pair_gone = pointers
-                    .pinch_ids
-                    .is_some_and(|(a, b)| !pointers.pos.contains_key(&a) || !pointers.pos.contains_key(&b));
-                if pointers.pos.len() < 2 || pair_gone {
-                    pointers.pinch = None;
-                    pointers.pinch_ids = None;
-                }
-            }
-            2 => {
-                pointers.pos.insert(t.id, p);
-                if pointers.pos.len() >= 2 {
-                    if pointers.down {
-                        let at = pointers.primary.and_then(|id| pointers.pos.get(&id)).copied().unwrap_or(p);
-                        ev.push(egui::Event::PointerButton {
-                            pos: at,
-                            button: egui::PointerButton::Primary,
-                            pressed: false,
-                            modifiers: Default::default(),
-                        });
-                        pointers.down = false;
-                    }
-                    pinch(pointers, span);
-                } else if pointers.primary == Some(t.id) && pointers.down {
-                    ev.push(egui::Event::PointerMoved(p));
-                }
-            }
-            _ => {}
-        }
-    }
-    ev
 }
 
 #[cfg(target_os = "android")]
@@ -984,59 +836,6 @@ fn pinch_points(pointers: &mut Pointers) -> Option<(egui::Pos2, egui::Pos2)> {
 }
 
 #[cfg(target_os = "android")]
-fn paint_view(
-    view: &mut View,
-    gfx: &mut Gfx,
-    ctx: &egui::Context,
-    mut output: egui::FullOutput,
-    width: u32,
-    height: u32,
-) -> Result<(), String> {
-    let frame = match view.surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
-        other => return Err(format!("no frame ({other:?})")),
-    };
-    let view_tex = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
-    let ppp = output.pixels_per_point;
-    let jobs = ctx.tessellate(std::mem::take(&mut output.shapes), ppp);
-    let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point: ppp };
-    let mut encoder = gfx.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thor") });
-    for (id, deltas) in &output.textures_delta.set {
-        for delta in deltas {
-            view.renderer.update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
-        }
-    }
-    let extra = view.renderer.update_buffers(&gfx.gpu.device, &gfx.gpu.queue, &mut encoder, &jobs, &screen);
-    {
-        let mut pass = encoder
-            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("thor"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view_tex,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.05, g: 0.05, b: 0.07, a: 1.0 }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            })
-            .forget_lifetime();
-        view.renderer.render(&mut pass, &jobs, &screen);
-    }
-    for id in &output.textures_delta.free {
-        view.renderer.free_texture(id);
-    }
-    gfx.gpu.queue.submit(extra.into_iter().chain(std::iter::once(encoder.finish())));
-    gfx.gpu.queue.present(frame);
-    Ok(())
-}
-
-#[cfg(target_os = "android")]
 impl View {
     fn open(gfx: &Gfx, window: usize, width: u32, height: u32) -> Result<Self, String> {
         // The queue was cleared in `on_surface` / `drop_surface` with the old view. Clearing again here
@@ -1065,29 +864,15 @@ impl View {
             .unwrap_or(wgpu::PresentMode::AutoVsync);
         surface.configure(&gfx.gpu.device, &config);
         log::info!("thor: companion surface {}x{} {:?}", config.width, config.height, config.format);
-        let egui = egui::Context::default();
-        egui.style_mut_of(egui::Theme::Dark, |s| {
-            s.visuals = egui::Visuals::dark();
-            for (style, size) in
-                [(egui::TextStyle::Body, 18.0), (egui::TextStyle::Button, 18.0), (egui::TextStyle::Heading, 22.0)]
-            {
-                if let Some(font) = s.text_styles.get_mut(&style) {
-                    font.size = size;
-                }
-            }
-        });
-        let renderer = egui_wgpu::Renderer::new(&gfx.gpu.device, config.format, Default::default());
         Ok(Self {
             window,
             surface,
             config,
-            egui,
-            renderer,
             overlay: None,
             map_key: String::new(),
-            map_tex: None,
+            map_size: [0, 0],
+            map_rgba: None,
             map_region: None,
-            icons: HashMap::new(),
             pointers: Pointers::default(),
             hash: None,
             idle: false,
@@ -1164,6 +949,7 @@ fn on_surface(env: &jni::JNIEnv<'_>, surface: &jni::objects::JObject<'_>, width:
     // The queue belongs to that view; a DOWN left in it would land on the new one.
     g.view = None;
     clear_touches();
+    reset_wiki();
     release_window(g.window);
     g.window = window as usize;
     g.width = width.max(0) as u32;
@@ -1260,6 +1046,18 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeTouch(
     super::android::wake_loop();
 }
 
+#[cfg(target_os = "android")]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeWikiExternal(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    external: u8,
+) {
+    WIKI_EXTERNAL.store(external != 0, Ordering::Relaxed);
+    super::android::wake_loop();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1343,13 +1141,10 @@ mod tests {
         push_touch(TouchEv { action: 3, id: 1, x: 10.0, y: 10.0 });
         let mut pointers = Pointers::default();
         let mut span = 160.0;
-        let ev = take_touches(1.0, &mut pointers, &mut span);
-        assert!(ev.iter().any(|e| matches!(e, egui::Event::PointerGone)));
-        // The press is let go, but only off screen, so nothing is clicked.
-        assert!(ev.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })));
-        assert!(
-            !ev.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, pos, .. } if pos.x > -1000.0))
-        );
+        let ev = take_touches(&mut pointers, Some(&mut span));
+        // A cancel clears the finger and is not a tap.
+        assert!(ev.cancelled);
+        assert!(ev.tap.is_none() && ev.down.is_none());
         assert!(!pointers.down && pointers.primary.is_none() && pointers.pos.is_empty());
 
         clear_touches();
@@ -1360,11 +1155,10 @@ mod tests {
         pointers.down = true;
         pointers.primary = Some(1);
         pointers.pos.insert(1, egui::pos2(1.0, 1.0));
-        let ev = take_touches(1.0, &mut pointers, &mut span);
-        assert!(matches!(ev.first(), Some(egui::Event::PointerMoved(p)) if p.x < -1000.0));
-        assert!(ev.iter().any(|e| matches!(e, egui::Event::PointerGone)));
+        let ev = take_touches(&mut pointers, Some(&mut span));
+        assert!(ev.cancelled);
+        assert!(ev.tap.is_none());
         assert!(!pointers.down && pointers.primary.is_none() && pointers.pos.is_empty());
-        assert!(ev.len() <= TOUCH_CAP);
         clear_touches();
     }
 

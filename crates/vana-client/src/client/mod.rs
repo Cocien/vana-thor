@@ -178,7 +178,10 @@ mod shop;
 mod status;
 mod synth;
 mod textcmd;
+mod nmcat;
 mod thor;
+mod thor_logic;
+mod thor_ui;
 mod tilt;
 mod timers;
 mod trade;
@@ -3097,6 +3100,8 @@ fn world_hud(
                     let text = std::mem::take(&mut world.chat_input);
                     (world.chat_caret, world.chat_anchor) = (None, None);
                     world.line_hist.record(&text);
+                    #[cfg(target_os = "android")]
+                    thor::note_command(&text);
                     let text = fep::outgoing(world, text);
                     if world.lua.synth_enter {
                         lua::run_line(world, &text, textcmd::Mode::Typed, lua::From::Mod { mods: false, input: false });
@@ -20219,9 +20224,9 @@ impl App {
     fn thor_after_frame(&mut self) {
         let main_up = self.gfx.as_ref().is_some_and(|g| g.surface.is_some());
         let due = {
-            let App { phase, cfg, gfx, .. } = self;
+            let App { phase, cfg, gfx, game_ui, .. } = self;
             let Some(gfx) = gfx.as_mut() else { return };
-            thor::after_frame(phase, cfg, gfx)
+            thor::after_frame(phase, cfg, gfx, game_ui.as_mut())
         };
         if !main_up && let Some(due) = due {
             self.next_frame = Some(due);

@@ -1004,6 +1004,49 @@ struct VOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @l
 }
 "#;
 
+fn blend_pipelines(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> HashMap<Blend, wgpu::RenderPipeline> {
+    let buffers = [Some(wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<UiVertex>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32],
+    })];
+    let mut pipelines = HashMap::new();
+    for blend in [Blend::Alpha, Blend::Add, Blend::Subtract, Blend::Opaque, Blend::Replace, Blend::Glyph] {
+        let p = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &buffers,
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend.state()),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        pipelines.insert(blend, p);
+    }
+    pipelines
+}
+
 pub struct UiRenderer {
     /// One vertex buffer kept across frames; written only when the batch changed.
     vertices: Option<(wgpu::Buffer, u64)>,
@@ -1022,6 +1065,11 @@ pub struct UiRenderer {
     white: wgpu::BindGroup,
     /// The 2D layer's fade level (multiplies colour and alpha).
     pub fade: f32,
+    /// The format `pipelines` targets. Other formats (the companion surface) get their own set.
+    color_format: wgpu::TextureFormat,
+    shader: wgpu::ShaderModule,
+    pipe_layout: wgpu::PipelineLayout,
+    extra_pipes: HashMap<wgpu::TextureFormat, HashMap<Blend, wgpu::RenderPipeline>>,
 }
 
 impl UiRenderer {
@@ -1082,40 +1130,7 @@ impl UiRenderer {
             bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout)],
             immediate_size: 0,
         });
-        let buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<UiVertex>() as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4, 3 => Float32],
-        })];
-        let mut pipelines = HashMap::new();
-        for blend in [Blend::Alpha, Blend::Add, Blend::Subtract, Blend::Opaque, Blend::Replace, Blend::Glyph] {
-            let p = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("ui"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &buffers,
-                },
-                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: color_format,
-                        blend: Some(blend.state()),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-            pipelines.insert(blend, p);
-        }
+        let pipelines = blend_pipelines(device, &shader, &layout, color_format);
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ui uniforms"),
             size: 32,
@@ -1147,7 +1162,39 @@ impl UiRenderer {
             textures: HashMap::new(),
             white,
             fade: 1.0,
+            color_format,
+            shader,
+            pipe_layout: layout,
+            extra_pipes: HashMap::new(),
         }
+    }
+
+    /// [`render`] for a target whose format may differ from the one this renderer was built for.
+    /// The companion surface uses this so it shares the menu textures and the font atlas.
+    pub fn render_format(
+        &mut self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        layout: [u32; 2],
+        size: [u32; 2],
+        clear: Option<wgpu::Color>,
+        batch: &UiBatch,
+    ) {
+        if format == self.color_format {
+            self.render(gpu, encoder, target, layout, size, clear, batch);
+            return;
+        }
+        if !self.extra_pipes.contains_key(&format) {
+            let built = blend_pipelines(&gpu.device, &self.shader, &self.pipe_layout, format);
+            self.extra_pipes.insert(format, built);
+        }
+        let extra = self.extra_pipes.remove(&format).expect("companion pipelines");
+        let main = std::mem::replace(&mut self.pipelines, extra);
+        self.render(gpu, encoder, target, layout, size, clear, batch);
+        let extra = std::mem::replace(&mut self.pipelines, main);
+        self.extra_pipes.insert(format, extra);
     }
 
     fn globals_group(
