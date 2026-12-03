@@ -11,7 +11,7 @@ use super::Gpu;
 use super::Put;
 
 const SHADER: &str = r#"
-struct U { src: vec2<f32>, dst: vec2<f32>, gamma: vec4<f32>, lcd: vec4<f32>, grade: vec4<f32>, fsr: vec4<f32> };
+struct U { src: vec2<f32>, dst: vec2<f32>, gamma: vec4<f32>, lcd: vec4<f32>, grade: vec4<f32>, fsr: vec4<f32>, tm: vec4<f32> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
@@ -79,7 +79,7 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
 fn finish(c: vec3<f32>) -> vec4<f32> {
-    let o = pow(clamp(grade(tonemap(c, u.fsr.w)), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 / u.gamma.rgb);
+    let o = pow(clamp(grade(tonemap(c, u.fsr.w, u.tm)), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 / u.gamma.rgb);
     return vec4<f32>(select(o, srgb_decode(o), u.fsr.y > 0.5), 1.0);
 }
 // Gamma: c^(1 / g) per channel (FUN_10016400's ramp exponent).
@@ -264,7 +264,7 @@ impl SceneScale {
         });
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("scene scale"),
-            size: 80,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -363,7 +363,8 @@ impl SceneScale {
     /// `fsr1`: FSR 1's RCAS sharpness in percent (`upscale_sharpness`) when it upscales this frame (render/fsr1.rs);
     /// it takes over from the Catmull-Rom only when the scene is smaller than `dst` and not in 3D LCD Mode.
     /// `upscaled`: the temporal upscaler's linear output and its size, read in place of the scene (no SMAA or FSR 1).
-    /// `tone`: the tone mapping curve (config `tone_mapping`, render/tonemap.rs; 0 off).
+    /// `tone`: the tone mapping curve, exposure and white point (config `tone_mapping`, render/tonemap.rs; a bare curve
+    /// number takes the defaults, 0 off).
     #[allow(clippy::too_many_arguments)]
     pub fn blit(
         &mut self,
@@ -377,8 +378,9 @@ impl SceneScale {
         grading: u32,
         fsr1: Option<u32>,
         upscaled: Option<(&wgpu::TextureView, [u32; 2])>,
-        tone: u32,
+        tone: impl Into<super::tonemap::Tone>,
     ) {
+        let tone = tone.into();
         let Some(t) = &self.target else { return };
         let dst_size = [dst_size[0].max(1), dst_size[1].max(1)];
         let smaa = smaa && upscaled.is_none() && lcd.is_none() && t.size[0] <= dst_size[0] && t.size[1] <= dst_size[1];
@@ -431,9 +433,10 @@ impl SceneScale {
         u[12..16].copy_from_slice(&grade(grading));
         let srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
         let srgb_in = if self.scene_format().is_srgb() { 1.0 } else { 0.0 };
-        let fsr = [fsr1.map_or(0.0, super::fsr1::rcas_sharpness), srgb, srgb_in, super::tonemap::op(tone)];
+        let fsr = [fsr1.map_or(0.0, super::fsr1::rcas_sharpness), srgb, srgb_in, super::tonemap::op(tone.curve)];
         gpu.queue.put(&self.uniform, 0, bytemuck::cast_slice(&u));
         gpu.queue.put(&self.uniform, 64, bytemuck::cast_slice(&fsr));
+        gpu.queue.put(&self.uniform, 80, bytemuck::cast_slice(&tone.params()));
         let scene_format = self.scene_format();
         let smaa_out = smaa.then(|| {
             let (tex, size) = (t.tex.clone(), t.size);

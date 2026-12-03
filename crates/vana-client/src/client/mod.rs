@@ -20465,9 +20465,13 @@ impl App {
         };
         // Tone Mapping's curve: the row as set now (Neutral and Filmic swap at once), on a world drawn into the float
         // target; turned off since, the float scene is only clamped.
-        let tone = match &self.phase {
-            Phase::World(w) if crate::render::tonemap::op(w.tone_mapping) > 0.0 => eg.tone_mapping,
-            _ => 0,
+        let tone = crate::render::tonemap::Tone {
+            curve: match &self.phase {
+                Phase::World(w) if crate::render::tonemap::op(w.tone_mapping) > 0.0 => eg.tone_mapping,
+                _ => 0,
+            },
+            exposure: eg.tone_exposure,
+            white: eg.tone_white,
         };
         if g.drew_world
             && scaled

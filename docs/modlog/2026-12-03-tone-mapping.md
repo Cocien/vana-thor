@@ -29,3 +29,13 @@
   compiled at start-up while the row is on.
 - Off, the frame is drawn as before: zone-shot of Ru'Lude Gardens at noon, Lower Jeuno at 22:00 with effects and
   Ifrit's Cauldron with effects matched develop pixel for pixel. zone-shot takes FFXI_EG_TONE_MAPPING=1|2.
+
+## Tone Mapping: Exposure and White Point (ours, 2026-12-03)
+
+- Two rows after Tone Mapping, shown (classic Upscaling page, modern Effects > Picture) only while it is on: Exposure
+  (config `tone_exposure`, percent of the scene's light, 50..200, default 100) and White Point (`tone_white`, the
+  scene level that becomes white in percent of retail's white, 150..400, default 250).
+- render/tonemap.rs `Tone::params`: the exposure multiplies the gamma-space scene by e^(1 / 2.2) before the curve;
+  Neutral's white is the point itself (2.5 at the default) and Filmic's is 8 x (white / 250)^2.2 on linear values.
+  The defaults are exactly the row's own values, so the picture with the sliders untouched is unchanged.
+  zone-shot takes FFXI_EG_TONE_EXPOSURE and FFXI_EG_TONE_WHITE.

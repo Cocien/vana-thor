@@ -85,6 +85,9 @@ pub struct Enhanced {
     pub grading: u32,
     /// 0 Off, 1 Neutral, 2 Filmic.
     pub tone_mapping: u32,
+    /// Percent: exposure 50..200 (100 as drawn), white point 150..400 (250).
+    pub tone_exposure: u32,
+    pub tone_white: u32,
     pub antialias: u32,
     pub neural: bool,
     /// Percent of retail's distance, 0 no limit (retail is 100).
@@ -125,6 +128,8 @@ impl Enhanced {
         volumetric_fog: 0,
         grading: 0,
         tone_mapping: 0,
+        tone_exposure: 100,
+        tone_white: 250,
         antialias: 0,
         neural: false,
         draw_distance: 100,
@@ -161,6 +166,8 @@ impl Enhanced {
             volumetric_fog: c.volumetric_fog,
             grading: c.grading,
             tone_mapping: c.tone_mapping,
+            tone_exposure: c.tone_exposure.clamp(50, 200),
+            tone_white: c.tone_white.clamp(150, 400),
             antialias: c.antialias,
             neural: c.neural,
             draw_distance: c.draw_distance,
@@ -239,6 +246,9 @@ impl Enhanced {
         num("VOLUMETRIC_FOG", &mut e.volumetric_fog)?;
         num("GRADING", &mut e.grading)?;
         num("TONE_MAPPING", &mut e.tone_mapping)?;
+        num("TONE_EXPOSURE", &mut e.tone_exposure)?;
+        num("TONE_WHITE", &mut e.tone_white)?;
+        (e.tone_exposure, e.tone_white) = (e.tone_exposure.clamp(50, 200), e.tone_white.clamp(150, 400));
         num("ANTIALIAS", &mut e.antialias)?;
         flag("NEURAL", &mut e.neural)?;
         num("DRAW_DISTANCE", &mut e.draw_distance)?;
