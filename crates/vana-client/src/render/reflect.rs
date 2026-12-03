@@ -25,9 +25,10 @@
 //! with the strength listed for them. A floor reflects only what the march finds on screen, fading with the ray's
 //! length (a glossy look, and no sky under a roof); it has no ripples and no shoreline fade.
 //!
-//! Cost: one scene-sized copy in a zone with water, a draw of the scenery water in view, and one extra draw per
-//! effect water mesh drawn; nothing in a zone without water. The scenery faces go in tiles at load (a sort, linear
-//! apart from it) and each frame tests only the tiles' boxes.
+//! Cost: one scene-sized copy in a zone with water, a draw of the scenery water in view, and one extra draw (in a pass
+//! of its own) per effect water mesh in view (render/effects.rs may_show; a river is a hundred sheets); nothing in a
+//! zone without water. The scenery faces go in tiles at load (a sort, linear apart from it) and each frame tests only
+//! the tiles' boxes.
 
 use super::Gpu;
 use crate::dat::collision::{Collision, water_of};

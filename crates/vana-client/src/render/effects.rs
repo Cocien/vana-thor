@@ -551,6 +551,31 @@ struct GpuMesh {
     /// own space, the farthest any vertex lies from its origin across x/z (what a sheet of water covers) and the
     /// vertices' mean height (the sheet's plane).
     flat: Option<(f32, f32)>,
+    /// The farthest any vertex lies from the mesh's origin, in its own space (the reflection's view test, `may_show`).
+    radius: f32,
+}
+
+/// The view frustum's side planes and the plane through the eye (clip x, y within -w..w, w >= 0) from the
+/// view-projection matrix; no far plane (the effects' projection reaches past the scene's).
+fn view_sides(view_proj: Mat4) -> [glam::Vec4; 5] {
+    let (x, y, w) = (view_proj.row(0), view_proj.row(1), view_proj.row(3));
+    [w + x, w - x, w + y, w - y, w]
+}
+
+/// Whether a sphere may reach into the view `view_sides` gives.
+fn sphere_in(sides: &[glam::Vec4; 5], centre: glam::Vec3, r: f32) -> bool {
+    sides.iter().all(|p| p.truncate().dot(centre) + p.w >= -r * p.truncate().length())
+}
+
+/// Whether a mesh element drawn in plain world space (none of the billboard, screen, view-space or base-matrix flags)
+/// may cover a pixel: a sphere about its read-back origin of its farthest vertex times its largest scale, doubled (a
+/// parent's scale is not read back) and a unit wider (the readback is a frame or two late). An element in any other
+/// space, or not read back yet, may. A sheet wholly outside the view draws no pixel, nor does its reflection, whose own
+/// pass is the cost (render/reflect.rs FxWater: a river is a hundred sheets).
+fn may_show(c: &crate::fx::ElemCpu, radius: f32, sides: &[glam::Vec4; 5]) -> bool {
+    let plain = c.flags & (1 | 4 | 8 | 0x6000 | 0x2_0000) == 0;
+    let Some(b) = c.back.filter(|_| plain) else { return true };
+    sphere_in(sides, b.world, 2.0 * radius * b.scale.abs().max_element() + 1.0)
 }
 
 /// Whether an effect mesh (triangle list) lies flat in its own space: nearly all of its area faces straight up or
@@ -2309,7 +2334,8 @@ impl EffectsGpu {
             let reach = m.verts.iter().map(|v| v.pos[0].hypot(v.pos[2])).fold(0.0, f32::max);
             (reach, m.verts.iter().map(|v| v.pos[1]).sum::<f32>() / m.verts.len() as f32)
         });
-        self.meshes[id as usize] = Some(GpuMesh { vb, groups, mmb: m.mmb, dist: m.dist.clone(), flat });
+        let radius = m.verts.iter().map(|v| glam::Vec3::from(v.pos).length()).fold(0.0, f32::max);
+        self.meshes[id as usize] = Some(GpuMesh { vb, groups, mmb: m.mmb, dist: m.dist.clone(), flat, radius });
     }
 
     /// Draws the live elements over the scene (same targets, depth tested, back to front). `color_tex` is the
@@ -2408,6 +2434,7 @@ impl EffectsGpu {
             Self::tex_group(&gpu.device, &self.tex_layout, &self.copy_sampler, &view)
         });
         let items = self.draw_items(fx, cam.2);
+        let sides = view_sides(cam.0 * cam.1);
         let (items, held) = if self.ps2_accuracy { self.ps2_layers(fx, items) } else { (items, Vec::new()) };
         let stages = self.stage_walk(fx, &items);
         for &k in stages.spec.values() {
@@ -2904,9 +2931,9 @@ impl EffectsGpu {
                     // nearer draws.
                     let near_level =
                         |w: &crate::render::reflect::FxWater| c.back.is_none_or(|b| w.near_level(b.world.y));
-                    if let Some(wr) =
-                        self.water.as_ref().filter(|w| m.flat.is_some() && near_level(w) && fx.zone_owned(c.inst))
-                    {
+                    if let Some(wr) = self.water.as_ref().filter(|w| {
+                        m.flat.is_some() && near_level(w) && fx.zone_owned(c.inst) && may_show(c, m.radius, &sides)
+                    }) {
                         drop(pass);
                         let mut wp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("effects water reflection"),
@@ -3080,6 +3107,26 @@ fn break_before(breaks: &[f32], next: usize, key: f32) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// The reflection's view test: a sheet ahead, or one off to the side that still reaches the view's edge, may show;
+    /// one wholly behind the eye or past a side may not.
+    #[test]
+    fn sphere_view_test() {
+        use glam::Vec3;
+        let cam = crate::render::Camera {
+            eye: Vec3::ZERO,
+            target: Vec3::new(0.0, 0.0, 10.0),
+            up: Vec3::new(0.0, -1.0, 0.0),
+            fov_y: 0.8,
+            ..Default::default()
+        };
+        let sides = super::view_sides(cam.view_proj(16.0 / 9.0));
+        assert!(super::sphere_in(&sides, Vec3::new(0.0, 0.0, 50.0), 1.0));
+        assert!(!super::sphere_in(&sides, Vec3::new(0.0, 0.0, -20.0), 5.0));
+        assert!(super::sphere_in(&sides, Vec3::new(0.0, 0.0, -2.0), 5.0));
+        assert!(!super::sphere_in(&sides, Vec3::new(200.0, 0.0, 10.0), 10.0));
+        assert!(super::sphere_in(&sides, Vec3::new(200.0, 0.0, 10.0), 200.0));
+    }
+
     /// PS2 Accuracy's water layers: Port Bastok's `down`, `1sea`, `col1` draw `down`, `col1`, `1sea` with the ripples'
     /// depth write dropped; a ripple at the end, or before something else, stays.
     #[test]
