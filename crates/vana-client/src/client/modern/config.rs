@@ -277,6 +277,8 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Ours("Grass Range"),
             Ours("Water"),
             Ours("Draw Distance"),
+            Ours("Character Distance"),
+            Ours("Voyage Distance"),
             Ours("Model Detail"),
         ],
     ),

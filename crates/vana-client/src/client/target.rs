@@ -999,13 +999,15 @@ fn kind_bits(id: u32, e: &super::Entity) -> u32 {
     }
 }
 
-/// FUN_10083430: drawn on screen this frame (+0xb2 bit 0 clear: World::visible), not hidden, not ourselves, not a
+/// FUN_10083430: drawn on screen this frame (+0xb2 bit 0 clear: World::visible) within retail's draw distance
+/// (World::past_reach, ours), not hidden, not ourselves, not a
 /// dead or despawning monster, not TargetOffFlag (+0x128 bit 4, FUN_10084580), and in a prompt's include / exclude
 /// kinds (T+0x60 / +0x64). No name test. Not done: event ops 0x12..0x15's +0x128 bit 4 and the occlusion part of the
 /// cull.
 fn candidate(w: &World, hidden: &std::collections::HashSet<u32>, id: u32, e: &super::Entity) -> bool {
     id != w.my_id
         && w.visible.contains(&id)
+        && !w.past_reach.contains(&id)
         && !hidden.contains(&id)
         && !e.target_off
         && !(e.flags & 1 != 0 && matches!(e.motion.status, 2 | 3))

@@ -23,6 +23,8 @@ pub struct Settings {
     pub upscale_sharpness: u32,
     pub neural: bool,
     pub draw_distance: u32,
+    pub character_distance: u32,
+    pub voyage_distance: u32,
     pub model_detail: u32,
     pub send_interval: u32,
     pub playonline_automation: bool,
@@ -95,6 +97,8 @@ impl Settings {
             upscale_sharpness: c.upscale_sharpness,
             neural: c.neural,
             draw_distance: c.draw_distance,
+            character_distance: c.character_distance,
+            voyage_distance: c.voyage_distance,
             model_detail: c.model_detail,
             send_interval: c.send_interval,
             playonline_automation: c.playonline_automation,
@@ -162,6 +166,8 @@ impl Settings {
         c.upscale_sharpness = self.upscale_sharpness;
         c.neural = self.neural;
         c.draw_distance = self.draw_distance;
+        c.character_distance = self.character_distance;
+        c.voyage_distance = self.voyage_distance;
         c.model_detail = self.model_detail;
         c.send_interval = self.send_interval;
         c.playonline_automation = self.playonline_automation;
@@ -292,6 +298,9 @@ enum Val {
     /// Config `neural`: Unavailable (and left as it is) while upscale::neural_status says it cannot run.
     Neural,
     DrawDistance,
+    /// Config `character_distance` / `voyage_distance` (enhanced::SAME_DISTANCE: Same).
+    CharacterDistance,
+    VoyageDistance,
     /// Config `model_detail`.
     ModelDetail,
     SendRate,
@@ -700,7 +709,7 @@ fn enhanced_row(v: &Val) -> bool {
     matches!(v, Val::Neural | Val::Antialias | Val::MaterialMaps | Val::Ps2Accuracy)
 }
 
-const TABS: [&str; 18] = [
+const TABS: [&str; 19] = [
     "General",
     "Screen",
     "Textures",
@@ -716,15 +725,16 @@ const TABS: [&str; 18] = [
     "Grass Library 2",
     "Grass Library 3",
     "Enhanced Weather",
+    "Enhanced Distance",
     "Upscaling",
     "DAT Packs",
     "Mods",
 ];
 /// Enhanced Graphics' pages (crate::enhanced): left out on an adapter that can't run it.
-const ENHANCED: [usize; 7] = [8, 9, 10, 11, 12, 13, 14];
+const ENHANCED: [usize; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
-const PACKS: usize = 16;
-const MODS: usize = 17;
+const PACKS: usize = 17;
+const MODS: usize = 18;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
@@ -1108,11 +1118,42 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             &[(0, "Retail"), (1, "Enhanced"), (2, "High")],
             Now,
         ),
+    ];
+    // How far things draw (ours): the scenery, the characters, a voyage's scenery, and the scenery's detail.
+    const ENHANCED_DISTANCE: &[SRow] = &[
         row(
             "Draw Distance",
             "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
             DrawDistance,
             &[(100, "Retail"), (150, "1.5x"), (200, "2x"), (300, "3x"), (0, "Unlimited")],
+            Now,
+        ),
+        row(
+            "Character Distance",
+            "How far away players, NPCs and monsters still appear. Same follows Draw Distance; the others set their own, so characters can reach farther than the scenery or stay nearer than a far Draw Distance for speed in crowds (not retail). Targeting keeps the game's range.",
+            CharacterDistance,
+            &[
+                (crate::enhanced::SAME_DISTANCE, "Same"),
+                (100, "Retail"),
+                (150, "1.5x"),
+                (200, "2x"),
+                (300, "3x"),
+                (0, "Unlimited"),
+            ],
+            Now,
+        ),
+        row(
+            "Voyage Distance",
+            "How far away scenery appears on the ferries and airships, in place of Draw Distance there. Same keeps Draw Distance (not retail).",
+            VoyageDistance,
+            &[
+                (crate::enhanced::SAME_DISTANCE, "Same"),
+                (100, "Retail"),
+                (150, "1.5x"),
+                (200, "2x"),
+                (300, "3x"),
+                (0, "Unlimited"),
+            ],
             Now,
         ),
         row(
@@ -1323,8 +1364,9 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             GRASS_2,
             GRASS_3,
             WEATHER,
+            ENHANCED_DISTANCE,
             UPSCALING,
-        ][tab.min(15)],
+        ][tab.min(16)],
     }
 }
 
@@ -1667,6 +1709,8 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness,
             Val::Neural => self.s.neural as u32,
             Val::DrawDistance => self.s.draw_distance,
+            Val::CharacterDistance => self.s.character_distance,
+            Val::VoyageDistance => self.s.voyage_distance,
             Val::ModelDetail => self.s.model_detail,
             Val::SendRate => self.s.send_interval,
             Val::PlayOnlineAutomation => self.s.playonline_automation as u32,
@@ -1773,6 +1817,8 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness = x,
             Val::Neural => self.neural_do(x),
             Val::DrawDistance => self.s.draw_distance = x,
+            Val::CharacterDistance => self.s.character_distance = x,
+            Val::VoyageDistance => self.s.voyage_distance = x,
             Val::ModelDetail => self.s.model_detail = x,
             Val::SendRate => self.s.send_interval = x,
             Val::PlayOnlineAutomation => self.s.playonline_automation = x != 0,
@@ -4152,6 +4198,24 @@ mod tests {
             ui.item_set("Graphics Quality", k, true);
             assert_eq!((ui.s.dof, ui.s.grading, ui.s.grass_height, ui.s.weather_kinds), (40, 2, 150, 1));
             assert_eq!(ui.get(Val::Quality), k as u32);
+        }
+    }
+
+    /// Character Distance and Voyage Distance: Same on a new config, each stop saved as its config key.
+    #[test]
+    fn distance_rows() {
+        let c = Config::default();
+        assert_eq!((c.character_distance, c.voyage_distance), (1, 1));
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        for (label, key) in [("Character Distance", 0), ("Voyage Distance", 1)] {
+            let row = ui.find(label).expect("the row");
+            assert_eq!(ui.stops(&row), (6, 0));
+            for x in 0..6 {
+                ui.item_set(label, x, true);
+                let mut back = c.clone();
+                ui.s.store(&mut back);
+                assert_eq!([back.character_distance, back.voyage_distance][key], row.choices[x].0, "{label} {x}");
+            }
         }
     }
 
