@@ -22604,6 +22604,7 @@ fn draw_effects(
         let keys: Vec<f32> = late.iter().map(|p| p.0).collect();
         // Water reflections (ours, render/reflect.rs) on the zone's effect water, drawn by the effects draw.
         eg.water = r.fx_water(&gfx.gpu, eg, &scene_depth);
+        eg.ps2_accuracy = r.ps2_accuracy;
         late_done = eg.draw_with_breaks(
             &gfx.gpu,
             &mut fg.encoder,

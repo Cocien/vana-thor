@@ -192,6 +192,31 @@ pub fn soften_alpha(t: &crate::dat::zone::Texture) -> Option<crate::dat::zone::T
     Some(crate::dat::zone::Texture::new(t.name.clone(), t.format, t.width, t.height, px))
 }
 
+/// How far under a ripple layer the layer it is drawn after may lie (Port Bastok's `col1` is 0.03 under `1sea`).
+const LAYER_GAP: f32 = 0.1;
+
+/// EffectsGpu::ps2_layers' reorder: each `ripple` directly followed by a layer `under` it swaps with it and loses its
+/// depth write (the returned items).
+fn ps2_layer_order(
+    mut items: Vec<(f32, u32)>,
+    ripple: impl Fn(u32) -> bool,
+    under: impl Fn(u32, u32) -> bool,
+) -> (Vec<(f32, u32)>, Vec<u32>) {
+    let mut held = Vec::new();
+    let mut i = 0;
+    while i + 1 < items.len() {
+        let (a, b) = (items[i].1, items[i + 1].1);
+        if ripple(a) && under(a, b) {
+            items.swap(i, i + 1);
+            held.push(a);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (items, held)
+}
+
 /// FUN_10063c80 (0x10063c89..0x10063cc5): a CMoVuDist's draws each frame. N under 20 as is; from 20 up on a weather
 /// generator (+0xde bit 0) N x the weather density (FUN_10002d80) x 0.5, truncated; otherwise N.
 fn vu_dist_count(n: u32, weather: bool, density: f32) -> u32 {
@@ -680,6 +705,8 @@ pub struct EffectsGpu {
     /// Water reflections (ours, render/reflect.rs) for this frame's draw: each flat mesh of a zone effect is drawn
     /// again with them right after itself. The caller sets it before the draw and takes it after.
     pub water: Option<crate::render::reflect::FxWater>,
+    /// Enhanced Graphics' PS2 Accuracy (ours): a zone's additive ripple layer drawn after the tint over it (ps2_ripples).
+    pub ps2_accuracy: bool,
     back: wgpu::Buffer,
     parts: wgpu::Buffer,
     staging: Vec<Staging>,
@@ -1479,6 +1506,7 @@ impl EffectsGpu {
             light: None,
             light_two: None,
             water: None,
+            ps2_accuracy: false,
         })
     }
 
@@ -1719,6 +1747,47 @@ impl EffectsGpu {
                 None => elem(e).and_then(|c| c.back).map(|b| (b.world, crate::render::reflect::LEVEL_TOL)),
             },
         )
+    }
+
+    /// PS2 Accuracy's water layers (portfix's finding, as xi-on-anything carries it): a zone's sea can be layers drawn
+    /// in order, such as Port Bastok's `down` (black), `1sea` (scrolling ripples, added with depth written) and `col1`
+    /// (the time-of-day tint, 0.03 under the ripples, LESSEQUAL). On the PC the tint fails its depth test under the
+    /// ripples, so the sea goes black near the camera; on the PS2 the tint shows. A zone mesh drawn additive with depth
+    /// written, followed in the order by a zone mesh in the same place just under it, draws after that one and without
+    /// its depth write. Returns the order and the elements whose depth write is dropped. Of the zones with water checked
+    /// (zone-shot, 30 of them), only Port Bastok has such a pair.
+    fn ps2_layers(&self, fx: &Effects, items: Vec<(f32, u32)>) -> (Vec<(f32, u32)>, Vec<u32>) {
+        let mesh = |e: u32| {
+            if e & crate::fx::TRAIL_ITEM != 0 {
+                return None;
+            }
+            let c = fx.elems.get(e as usize)?.as_ref().filter(|c| fx.zone_owned(c.inst))?;
+            let Draw::Mesh(id) = c.draw else { return None };
+            let m = self.meshes.get(id as usize)?.as_ref()?;
+            Some((c, m))
+        };
+        let ripple = |e: u32| {
+            mesh(e).is_some_and(|(c, m)| {
+                c.spec.is_none()
+                    && c.flags & 0x1000 != 0
+                    && blend_class(c.blend, !m.mmb) == Some(2)
+                    && m.groups.iter().any(|g| g.0.is_some())
+            })
+        };
+        // The layer under it: the same placement and scale, its origin at most LAYER_GAP below (y grows down).
+        let under = |a: u32, b: u32| {
+            let (Some((ca, _)), Some((cb, mb))) = (mesh(a), mesh(b)) else { return false };
+            // A known blend: an unknown one keeps the blend drawn before it, which the swap would change.
+            if blend_class(cb.blend, !mb.mmb).is_none() {
+                return false;
+            }
+            let (Some(pa), Some(pb)) = (ca.back, cb.back) else { return false };
+            cb.spec.is_none()
+                && glam::Vec2::new(pa.world.x - pb.world.x, pa.world.z - pb.world.z).length() < 1e-3
+                && (pa.scale - pb.scale).length() < 1e-3
+                && (0.0..=LAYER_GAP).contains(&(pb.world.y - pa.world.y))
+        };
+        ps2_layer_order(items, ripple, under)
     }
 
     /// The frame's draw-order state (retail leaves these set from one draw to the next): stage 0's MIPFILTER per element
@@ -2315,6 +2384,7 @@ impl EffectsGpu {
             Self::tex_group(&gpu.device, &self.tex_layout, &self.copy_sampler, &view)
         });
         let items = self.draw_items(fx, cam.2);
+        let (items, held) = if self.ps2_accuracy { self.ps2_layers(fx, items) } else { (items, Vec::new()) };
         let stages = self.stage_walk(fx, &items);
         for &k in stages.spec.values() {
             self.spec_group(gpu, fx, k);
@@ -2763,7 +2833,7 @@ impl EffectsGpu {
                 Draw::Mesh(id) => {
                     let Some(Some(m)) = self.meshes.get(id as usize) else { continue };
                     class = blend_class(c.blend, !m.mmb).unwrap_or(class);
-                    let key = (false, class, c.flags & 0x1000 != 0);
+                    let key = (false, class, c.flags & 0x1000 != 0 && !held.contains(&e));
                     if bound != Some(key) {
                         pass.set_pipeline(&self.mesh_pipes[&(class, key.2)]);
                         bound = Some(key);
@@ -2893,6 +2963,16 @@ fn break_before(breaks: &[f32], next: usize, key: f32) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// PS2 Accuracy's water layers: Port Bastok's `down`, `1sea`, `col1` draw `down`, `col1`, `1sea` with the ripples'
+    /// depth write dropped; a ripple at the end, or before something else, stays.
+    #[test]
+    fn ps2_layer_swap() {
+        let items = vec![(512.0, 1), (512.0, 2), (512.0, 3), (300.0, 9), (200.0, 2)];
+        let (order, held) = super::ps2_layer_order(items, |e| e == 2, |a, b| a == 2 && b == 3);
+        assert_eq!(order.iter().map(|i| i.1).collect::<Vec<_>>(), vec![1, 3, 2, 9, 2]);
+        assert_eq!(held, vec![2]);
+    }
+
     /// The keyframe tables in one buffer: the curve count, each curve's start moved past the table, then the keys as
     /// f32 bits, so effects.wgsl key_ov finds curve id's keys at keytab[keytab[1 + id].x ..].
     #[test]
