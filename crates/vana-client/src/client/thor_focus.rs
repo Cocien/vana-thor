@@ -203,7 +203,7 @@ pub struct Gate {
     /// Virtual buttons held across leaving the companion. Hidden from mods until each is released.
     mod_hold: Vec<u8>,
     /// Sticks and triggers held across leaving. A stick pair stays zero until `hypot(x, y)` is inside
-    /// the round dead zone (at least 0.05). A trigger stays zero until it is exactly 0.
+    /// the round dead zone (at least 0.05). A trigger stays zero until it is inside that same floor.
     mod_axes: [bool; 6],
 }
 
@@ -386,7 +386,7 @@ impl Gate {
             }
         }
         for i in 4..6 {
-            if !trigger_neutral(axes[i]) {
+            if !trigger_neutral(axes[i], dead) {
                 self.mod_axes[i] = true;
             }
         }
@@ -402,7 +402,7 @@ impl Gate {
     }
 
     /// Axes Lua should see. A stick pair that was outside the round dead zone on the way out stays zero
-    /// until both axes are back inside it. A trigger stays zero until it reads 0.
+    /// until both axes are back inside it. A trigger stays zero until it is below the same floor.
     pub fn mods_axes(&mut self, axes: [f32; 6], on: bool, dead: f32) -> [f32; 6] {
         if !on {
             return axes;
@@ -421,7 +421,7 @@ impl Gate {
         }
         for i in 4..6 {
             if self.mod_axes[i] {
-                if trigger_neutral(out[i]) {
+                if trigger_neutral(out[i], dead) {
                     self.mod_axes[i] = false;
                 } else {
                     out[i] = 0.0;
@@ -438,9 +438,10 @@ fn pair_neutral(x: f32, y: f32, dead: f32) -> bool {
     x.hypot(y) < dead.max(0.05)
 }
 
-/// Triggers are held at any value above 0. Only a reading of 0 releases the latch.
-fn trigger_neutral(v: f32) -> bool {
-    v == 0.0
+/// Triggers use the stick's floor: the configured dead zone, and at least 0.05.
+/// A pad that rests at 0.004 never reads exactly 0, and must not stay latched.
+fn trigger_neutral(v: f32, dead: f32) -> bool {
+    v.abs() < dead.max(0.05)
 }
 
 fn pass(pad: u64, stick: [f32; 4], focused: bool) -> Route {
@@ -1320,11 +1321,22 @@ mod tests {
         let mut g = Gate::new();
         g.note_exit_holds(&[], [0.30, 0.30, 0.0, 0.0, 0.0, 0.0], dead);
         assert_eq!(g.mods_axes([0.30, 0.30, 0.0, 0.0, 0.0, 0.0], true, dead), [0.0; 6]);
-        // A trigger unlatches only at 0. The other trigger, which was 0, is seen at once.
+        // A trigger inside the dead zone is not a hold. 0.2 with dead 0.33 never latches.
         let mut g = Gate::new();
         g.note_exit_holds(&[], [0.0, 0.0, 0.0, 0.0, 0.2, 0.0], dead);
-        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.2, 0.4], true, dead), [0.0, 0.0, 0.0, 0.0, 0.0, 0.4]);
-        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.0, 0.4], true, dead), [0.0, 0.0, 0.0, 0.0, 0.0, 0.4]);
+        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.2, 0.4], true, dead), [0.0, 0.0, 0.0, 0.0, 0.2, 0.4]);
+        // A trigger held on the way out stays hidden until it rests below the floor.
+        // 0.004 is where some Android pads sit, and it never becomes exactly 0.
+        let mut g = Gate::new();
+        g.note_exit_holds(&[], [0.0, 0.0, 0.0, 0.0, 0.9, 0.0], dead);
+        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.5, 0.4], true, dead), [0.0, 0.0, 0.0, 0.0, 0.0, 0.4]);
+        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.004, 0.0], true, dead)[4], 0.004);
+        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.2, 0.0], true, dead)[4], 0.2);
+        // A dead zone of 0 still releases below the 0.05 floor, and latches above it.
+        let mut g = Gate::new();
+        g.note_exit_holds(&[], [0.0, 0.0, 0.0, 0.0, 0.2, 0.004], 0.0);
+        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.2, 0.004], true, 0.0), [0.0, 0.0, 0.0, 0.0, 0.0, 0.004]);
+        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.04, 0.0], true, 0.0)[4], 0.04);
         // A dead zone of 0 still releases a stick inside the 0.05 floor.
         let mut g = Gate::new();
         g.note_exit_holds(&[], [0.2, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0);

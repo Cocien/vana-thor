@@ -976,10 +976,11 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
                     pointers.long_sent = false;
                     gesture.down = Some([t.x, t.y]);
                 } else if pointers.down && pointers.pos.len() >= 2 {
-                    // A second finger is a pinch, not a click.
+                    // A second finger is a pinch, not a click. The swipe must not decode this trail.
                     pointers.down = false;
                     pointers.moved = true;
                     gesture.down = None;
+                    gesture.second = true;
                     if let Some(span) = span.as_deref_mut() {
                         pinch(pointers, span);
                     }
@@ -1016,6 +1017,7 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
                         pointers.down = false;
                         pointers.moved = true;
                         gesture.down = None;
+                        gesture.second = true;
                     }
                     if let Some(span) = span.as_deref_mut() {
                         pinch(pointers, span);
@@ -1049,6 +1051,11 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
         gesture.long = true;
     }
     gesture.moved = pointers.moved;
+    gesture.pointer = pointers.primary.unwrap_or(0);
+    // A second finger ends the swipe. The model drops the trail instead of decoding it.
+    if !gesture.cancelled && pointers.pos.len() >= 2 {
+        gesture.second = true;
+    }
     gesture.tool = pointers.primary.and_then(|id| pointers.tool.get(&id).copied()).unwrap_or(0);
     gesture.stylus = pointers.tool.values().any(|t| *t == 2);
     if pointers.down {

@@ -600,6 +600,9 @@ public final class ThorScreen {
         // A listener already queued must not post "ready" after the player turned handwriting off.
         inkFetchGen.incrementAndGet();
         unwatchWifi();
+        // Drop the previous model. A route callback must not start a download with it
+        // before the next isModelDownloaded stores the one just requested.
+        inkModel = null;
         if (inkClient == null && (inkReported == 3 || inkReported == 4)) {
             postInk(2);
         }

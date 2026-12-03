@@ -889,12 +889,16 @@ impl GameUi {
             return;
         }
         if self.batch.ttf_text() {
+            // Companion labels pass a scale. The centring width stays the unscaled em: the caller
+            // already shifted x so a shrunk line stays on the same centre.
+            let scale = if self.companion { self.companion_scale } else { 1.0 };
+            let em = mtext::TEXT_EM * scale;
             let runs = self.modern_runs(s, color);
             let w: f32 = runs.iter().map(|(t, _)| mtext::width(t, Face::Regular, mtext::TEXT_EM)).sum();
             let mut x = if align == 1 { x - w / 2.0 } else { x };
             for (t, c) in runs {
                 let col = [c[2], c[1], c[0], c[3]].map(|v| (v as f32 / 128.0).min(1.0));
-                x = self.batch.push_mtext(&t, Face::Regular, mtext::TEXT_EM, x, y + mtext::TEXT_DY, col, false);
+                x = self.batch.push_mtext(&t, Face::Regular, em, x, y + mtext::TEXT_DY * scale, col, false);
             }
             return;
         }
