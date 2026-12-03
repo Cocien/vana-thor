@@ -1283,7 +1283,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "Tone Mapping",
-            "Draws the 3D world with more range above white, so bright spells, glows and lights keep their colour instead of turning flat white, then fits it back to the screen. Neutral leaves everything else as it is and only softens the brightest parts; Filmic gives the whole picture a film-like curve. Menus and text are unchanged. Turning it on or off shows from your next log-in; Neutral and Filmic swap at once (not retail).",
+            "Draws the 3D world with more range above white, so bright spells, glows and lights keep their colour instead of turning flat white, then fits it back to the screen. Neutral leaves everything else as it is and only softens the brightest parts; Filmic softens bright parts sooner and lets them fade towards white, as film does; darker parts stay as they are. Menus and text are unchanged. Turning it on or off shows from your next log-in; Neutral and Filmic swap at once (not retail).",
             ToneMapping,
             &[(0, "Off"), (1, "Neutral"), (2, "Filmic")],
             // On / off shows from the next log-in (the world's pipelines are made for its target; client World);

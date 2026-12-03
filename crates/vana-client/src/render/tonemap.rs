@@ -7,8 +7,10 @@
 //! - Neutral (1): every pixel whose brightest channel is below [`KNEE`] is left exactly as it is; above it a shoulder
 //!   rolls the brightest channel off towards white, reached at [`WHITE`], and the other two channels are scaled with
 //!   it, so a pixel keeps its hue (orange fire stays orange instead of clipping to yellow-white).
-//! - Filmic (2): the ACES filmic curve (Narkowicz's fit) per channel on linear values, its exposure set so mid grey
-//!   (0.18 linear) stays mid grey.
+//! - Filmic (2): the same kind of shoulder per channel on linear values, from a lower knee ([`FILMIC_KNEE`], linear)
+//!   to a farther white ([`FILMIC_WHITE`]): everything darker than the knee (the night, the mid tones) is left as it
+//!   is, highlights roll off sooner and more softly and, the channels taken apart, wash towards white as film does.
+//!   (The ACES curve was tried first: its toe made a night scene 44% darker.)
 //!
 //! With the row off the world draws into the 8-bit target and none of this runs.
 
@@ -19,36 +21,43 @@ pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const KNEE: f32 = 0.85;
 pub const WHITE: f32 = 2.5;
 
-/// Filmic's exposure: ACES(0.18 x FILMIC_EXPOSURE) = 0.18.
-pub const FILMIC_EXPOSURE: f32 = 0.7232;
+/// Filmic's knee and white, in linear units (gamma 2.2 undone; 1.0 = retail's white).
+pub const FILMIC_KNEE: f32 = 0.5;
+pub const FILMIC_WHITE: f32 = 8.0;
 
 /// The curves in WGSL: `tonemap(c, op)` on a gamma-space colour (op 0 returns it as it is; the caller clamps).
 pub fn wgsl() -> String {
     format!(
-        "const TM_KNEE: f32 = {KNEE:?};\nconst TM_WHITE: f32 = {WHITE:?};\nconst TM_FILMIC_EXPOSURE: f32 = {FILMIC_EXPOSURE:?};\n{WGSL}"
+        "const TM_KNEE: f32 = {KNEE:?};\nconst TM_WHITE: f32 = {WHITE:?};\nconst TM_FILMIC_KNEE: f32 = {FILMIC_KNEE:?};\nconst TM_FILMIC_WHITE: f32 = {FILMIC_WHITE:?};\n{WGSL}"
     )
 }
 
 const WGSL: &str = r#"
+// Extended Reinhard on the part of x above the knee k, scaled so its slope at the knee is 1 and `white` reaches 1.
+fn tm_shoulder(x: f32, k: f32, white: f32) -> f32 {
+    if (x <= k) { return x; }
+    let span = 1.0 - k;
+    let w = (white - k) / span;
+    let u = min((x - k) / span, w);
+    return k + span * u * (1.0 + u / (w * w)) / (1.0 + u);
+}
 fn tm_neutral(c: vec3<f32>) -> vec3<f32> {
     let m = max(c.r, max(c.g, c.b));
     if (m <= TM_KNEE) { return c; }
-    // Extended Reinhard on the part above the knee, scaled so its slope at the knee is 1 and WHITE reaches 1.
-    let span = 1.0 - TM_KNEE;
-    let w = (TM_WHITE - TM_KNEE) / span;
-    let u = min((m - TM_KNEE) / span, w);
-    let s = u * (1.0 + u / (w * w)) / (1.0 + u);
-    return c * ((TM_KNEE + span * s) / m);
+    return c * (tm_shoulder(m, TM_KNEE, TM_WHITE) / m);
 }
-fn tm_aces(x: vec3<f32>) -> vec3<f32> {
-    return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+fn tm_filmic(c: vec3<f32>) -> vec3<f32> {
+    let l = pow(c, vec3<f32>(2.2));
+    let f = vec3<f32>(
+        tm_shoulder(l.r, TM_FILMIC_KNEE, TM_FILMIC_WHITE),
+        tm_shoulder(l.g, TM_FILMIC_KNEE, TM_FILMIC_WHITE),
+        tm_shoulder(l.b, TM_FILMIC_KNEE, TM_FILMIC_WHITE),
+    );
+    return pow(f, vec3<f32>(1.0 / 2.2));
 }
 fn tonemap(c0: vec3<f32>, op: f32) -> vec3<f32> {
     let c = max(c0, vec3<f32>(0.0));
-    if (op > 1.5) {
-        let lin = pow(c, vec3<f32>(2.2)) * TM_FILMIC_EXPOSURE;
-        return pow(tm_aces(lin), vec3<f32>(1.0 / 2.2));
-    }
+    if (op > 1.5) { return tm_filmic(c); }
     if (op > 0.5) { return tm_neutral(c); }
     return c0;
 }
@@ -67,7 +76,19 @@ pub fn world_format(tone_mapping: u32, surface: wgpu::TextureFormat) -> wgpu::Te
     if op(tone_mapping) > 0.0 { HDR_FORMAT } else { surface.remove_srgb_suffix() }
 }
 
-/// Neutral on the CPU (the tests' reference; the WGSL above is what draws).
+/// The WGSL's tm_shoulder on the CPU (the tests' reference; the WGSL above is what draws).
+#[cfg(test)]
+fn shoulder(x: f32, k: f32, white: f32) -> f32 {
+    if x <= k {
+        return x;
+    }
+    let span = 1.0 - k;
+    let w = (white - k) / span;
+    let u = ((x - k) / span).min(w);
+    k + span * u * (1.0 + u / (w * w)) / (1.0 + u)
+}
+
+/// Neutral on the CPU.
 #[cfg(test)]
 pub(super) fn neutral(c: [f32; 3]) -> [f32; 3] {
     let c = c.map(|x| x.max(0.0));
@@ -75,21 +96,13 @@ pub(super) fn neutral(c: [f32; 3]) -> [f32; 3] {
     if m <= KNEE {
         return c;
     }
-    let span = 1.0 - KNEE;
-    let w = (WHITE - KNEE) / span;
-    let u = ((m - KNEE) / span).min(w);
-    let s = u * (1.0 + u / (w * w)) / (1.0 + u);
-    c.map(|x| x * (KNEE + span * s) / m)
+    c.map(|x| x * shoulder(m, KNEE, WHITE) / m)
 }
 
-/// Filmic on the CPU (the tests' reference).
+/// Filmic on the CPU.
 #[cfg(test)]
 fn filmic(c: [f32; 3]) -> [f32; 3] {
-    c.map(|x| {
-        let l = x.max(0.0).powf(2.2) * FILMIC_EXPOSURE;
-        let a = (l * (2.51 * l + 0.03) / (l * (2.43 * l + 0.59) + 0.14)).clamp(0.0, 1.0);
-        a.powf(1.0 / 2.2)
-    })
+    c.map(|x| shoulder(x.max(0.0).powf(2.2), FILMIC_KNEE, FILMIC_WHITE).powf(1.0 / 2.2))
 }
 
 #[cfg(test)]
@@ -130,16 +143,24 @@ mod tests {
     }
 
     #[test]
-    fn filmic_keeps_mid_grey() {
-        let grey = 0.18f32.powf(1.0 / 2.2);
-        assert!((filmic([grey; 3])[0] - grey).abs() < 2e-3);
-        // Rising and under 1.
+    fn filmic_keeps_the_darks() {
+        // Below the knee (linear 0.5, gamma about 0.73) every channel is left as it is: the night is retail's.
+        for c in [[0.0, 0.0, 0.0], [0.1, 0.05, 0.2], [0.18f32.powf(1.0 / 2.2); 3], [0.7, 0.6, 0.72]] {
+            let f = filmic(c);
+            assert!(f.iter().zip(c).all(|(a, b)| (a - b).abs() < 1e-5), "{c:?}: {f:?}");
+        }
+        // Rising, under 1, white at FILMIC_WHITE; retail's white keeps most of its level.
         let mut last = 0.0;
-        for k in 1..=100 {
-            let v = filmic([k as f32 * 0.05; 3])[0];
-            assert!(v >= last && v <= 1.0);
+        for k in 1..=200 {
+            let v = filmic([k as f32 * 0.02; 3])[0];
+            assert!(v >= last && v <= 1.0 + 1e-6, "{k}: {v}");
             last = v;
         }
+        assert!((filmic([FILMIC_WHITE.powf(1.0 / 2.2); 3])[0] - 1.0).abs() < 1e-4);
+        assert!(filmic([1.0; 3])[0] > 0.86 && filmic([1.0; 3])[0] < 0.9, "{:?}", filmic([1.0; 3]));
+        // Twice-over orange washes towards white (the channels apart), unlike Neutral.
+        let o = filmic([2.0, 1.2, 0.4]);
+        assert!(o[1] / o[0] > 0.6, "{o:?}");
     }
 
     #[test]
