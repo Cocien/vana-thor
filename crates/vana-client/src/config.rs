@@ -546,6 +546,10 @@ pub struct Config {
     /// Used only while Handwriting is on.
     #[serde(default = "default_on")]
     pub thor_ink_wifi: bool,
+    /// Drag across the companion keyboard to enter a word. A short tap still types one letter.
+    /// Default on, including configs saved before this field existed.
+    #[serde(default = "default_on")]
+    pub thor_swipe: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -922,6 +926,7 @@ impl Default for Config {
             thor_focus_combo: 0,
             thor_handwriting: false,
             thor_ink_wifi: true,
+            thor_swipe: true,
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,

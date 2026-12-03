@@ -57,6 +57,9 @@ pub struct Gesture {
     pub down: Option<[f32; 2]>,
     pub tap: Option<[f32; 2]>,
     pub drag: Option<[f32; 2]>,
+    /// Where the finger is now, in device pixels. The drag delta drops the travel before a slide counts,
+    /// so a stroke uses this instead of adding `drag` onto the first point.
+    pub pos: Option<[f32; 2]>,
     pub long: bool,
     pub cancelled: bool,
     /// How long the finger has been down, when it still is. Backspace repeats from this.
@@ -104,6 +107,8 @@ enum Kind {
     Undo,
     Clear,
     Cand(u8),
+    /// One of the three swipe suggestions.
+    Swipe(u8),
 }
 
 pub struct WikiCmd {
@@ -176,8 +181,23 @@ pub struct Model {
     write: bool,
     /// Config `thor_handwriting`. Off skips every ink path.
     pub(super) handwriting: bool,
-    /// 0 unknown, 1 no Play services, 2 needs the model, 3 waiting for Wi-Fi, 4 downloading, 5 ready.
+    /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
+    swipe: bool,
+    trail: Vec<[f32; 2]>,
+    swiping: bool,
+    /// The text last inserted for a swipe, including the trailing space.
+    swipe_word: String,
+    swipe_alts: Vec<String>,
+    swipe_q: [f32; 2],
+    swipe_p: [f32; 2],
+    swipe_a: [f32; 2],
+    swipe_key: f32,
+    /// On the handwriting on->off edge. The Android frame calls `inkPause` and clears it.
+    pub(super) ink_pause: bool,
+    /// 0 unknown, 1 no Play services, 2 needs the model, 3 waiting for a network, 4 downloading, 5 ready.
     pub(super) ink_state: u8,
+    /// Config `thor_ink_wifi`. State 3 is Wi-Fi when this is set, and any validated network when it is not.
+    ink_wifi: bool,
     /// The one pending word. Committed whole, or left here.
     ink_text: String,
     /// Bytes of `ink_text` kept from a word that could not be committed. The rest is the live recognition.
@@ -236,6 +256,24 @@ enum Decide {
 fn filter_ink(text: &str, fep_open: bool, space_open: bool) -> String {
     let t = if space_open { text.strip_prefix(' ').unwrap_or(text) } else { text };
     t.chars().filter(|c| !c.is_control() && !(fep_open && *c == ' ')).collect()
+}
+
+/// Events before the first pressed Enter, and that Enter plus everything after it.
+/// The game's Enter must not apply characters that were queued after it.
+fn split_before_enter(queued: Vec<egui::Event>) -> (Vec<egui::Event>, Vec<egui::Event>) {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut seen = false;
+    for ev in queued {
+        let enter = matches!(ev, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. });
+        if seen || enter {
+            seen = true;
+            after.push(ev);
+        } else {
+            before.push(ev);
+        }
+    }
+    (before, after)
 }
 
 /// Whether `fep::insert` would take `text` whole. The line is put back either way.
@@ -302,7 +340,18 @@ impl Model {
             web_focus: false,
             write: false,
             handwriting: false,
+            swipe: true,
+            trail: Vec::new(),
+            swiping: false,
+            swipe_word: String::new(),
+            swipe_alts: Vec::new(),
+            swipe_q: [0.0; 2],
+            swipe_p: [0.0; 2],
+            swipe_a: [0.0; 2],
+            swipe_key: 16.0,
+            ink_pause: false,
             ink_state: 0,
+            ink_wifi: true,
             ink_text: String::new(),
             live_from: 0,
             cands: Vec::new(),
@@ -348,11 +397,13 @@ impl Model {
         h ^= (self.status_scroll as u32) as u64;
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
         h ^= (self.write as u64) << 21 ^ (self.web_focus as u64) << 22 ^ self.ink_state as u64;
+        h ^= (self.ink_wifi as u64) << 24;
         h ^= (self.handwriting as u64) << 23 ^ self.ink_note.len() as u64;
         h ^= self.ink_text.len() as u64
             ^ (self.cands.len() as u64) << 8
             ^ self.strokes.len() as u64
             ^ self.live.len() as u64;
+        h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         if self.ink_state == 4 {
             let phase = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -413,8 +464,12 @@ impl Model {
         span: &mut f32,
     ) -> bool {
         self.note_handwriting(cfg.thor_handwriting);
+        self.ink_wifi = cfg.thor_ink_wifi;
+        self.note_swipe(cfg.thor_swipe);
         if g.cancelled {
             self.press = None;
+            self.swiping = false;
+            self.trail.clear();
         }
         let at = |px: [f32; 2]| thor_logic::to_layout(px, screen, layout);
         // A stylus landing on a finger throws that stroke away and starts its own. The finger was a palm.
@@ -425,7 +480,9 @@ impl Model {
             self.press = None;
         }
         if self.inking {
-            if let Some(delta) = g.drag {
+            if let Some(px) = g.pos {
+                self.live.push(at(px));
+            } else if let Some(delta) = g.drag {
                 let last = self.live.last().copied().unwrap_or([0.0; 2]);
                 let sx = layout[0] as f32 / screen[0].max(1) as f32;
                 let sy = layout[1] as f32 / screen[1].max(1) as f32;
@@ -465,6 +522,7 @@ impl Model {
                 self.press = Some(Kind::Pad);
             } else {
                 self.press = self.hit(p);
+                self.arm_swipe(p);
             }
         }
         if let Some(delta) = g.drag
@@ -481,6 +539,17 @@ impl Model {
         if let Some(delta) = g.drag {
             let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
             let dx = delta[0] * layout[0] as f32 / screen[0].max(1) as f32;
+            if self.swiping {
+                if let Some(px) = g.pos {
+                    let p = at(px);
+                    if self.trail.last().is_none_or(|q| (q[0] - p[0]).abs() > 0.2 || (q[1] - p[1]).abs() > 0.2) {
+                        self.trail.push(p);
+                    }
+                } else {
+                    let last = self.trail.last().copied().unwrap_or([0.0; 2]);
+                    self.trail.push([last[0] + dx, last[1] + dy]);
+                }
+            }
             match self.press {
                 Some(
                     Kind::Char(_)
@@ -493,7 +562,7 @@ impl Model {
                     | Kind::Channel(_)
                     | Kind::Recent(_)
                     | Kind::Pin(_),
-                ) if self.keys_overflow => {
+                ) if self.keys_overflow && !self.swiping => {
                     self.key_scroll = (self.key_scroll - dy).clamp(0.0, self.key_max);
                 }
                 Some(Kind::Gear(_)) => self.gear_scroll = (self.gear_scroll - dy).clamp(0.0, self.gear_max),
@@ -519,6 +588,11 @@ impl Model {
                 self.back_at = Some(std::time::Instant::now());
             }
         }
+        let finger_up = g.held_ms.is_none() && g.down.is_none();
+        let swiped = self.finish_swipe(finger_up || g.tap.is_some(), g.moved, w.as_deref_mut());
+        if swiped {
+            self.press = None;
+        }
         let mut took_long = false;
         if g.long
             && let Some(kind) = self.press
@@ -538,7 +612,8 @@ impl Model {
                 self.press = None;
             }
         }
-        if !took_long
+        if !swiped
+            && !took_long
             && let Some(px) = g.tap
             && let Some(kind) = self.press.take().or_else(|| self.hit(at(px)))
         {
@@ -547,7 +622,6 @@ impl Model {
             }
         }
         // A drag release is not a tap, so `press` would otherwise stay set and the key keeps its highlight.
-        let finger_up = g.held_ms.is_none() && g.down.is_none();
         if g.cancelled || (finger_up && g.tap.is_none()) {
             self.press = None;
         }
@@ -922,6 +996,7 @@ impl Model {
             Kind::Mode(0) => self.write = false,
             Kind::Undo => self.undo_stroke(),
             Kind::Clear => self.clear_ink(),
+            Kind::Swipe(i) => self.replace_swipe(w, i),
             Kind::Cand(i) => {
                 if let Some(t) = self.cands.get(i as usize).cloned() {
                     self.ink_text.truncate(self.live_from);
@@ -942,6 +1017,197 @@ impl Model {
                 }
             }
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::Pad | Kind::Mode(_) => {}
+        }
+    }
+
+    fn note_swipe(&mut self, on: bool) {
+        if self.swipe == on {
+            return;
+        }
+        self.swipe = on;
+        if !on {
+            self.swiping = false;
+            self.trail.clear();
+            self.swipe_alts.clear();
+            self.swipe_word.clear();
+        }
+    }
+
+    fn arm_swipe(&mut self, p: [f32; 2]) {
+        self.swiping = false;
+        self.trail.clear();
+        if !self.swipe || self.sym || (self.write && self.ink_on()) {
+            return;
+        }
+        let Some(Kind::Char(ch)) = self.press else { return };
+        if !ch.is_ascii_alphabetic() {
+            return;
+        }
+        self.swiping = true;
+        self.trail = vec![p];
+    }
+
+    /// True when the drag was a swipe, so the key under the finger must not also type.
+    fn finish_swipe(&mut self, up: bool, moved: bool, w: Option<&mut super::World>) -> bool {
+        if !self.swiping || !up {
+            return false;
+        }
+        self.swiping = false;
+        let path = std::mem::take(&mut self.trail);
+        let long = moved && path.len() >= 2 && path_len(&path) >= self.swipe_key.max(8.0) * 0.40;
+        if !long {
+            return false;
+        }
+        let mapped = super::swipe::from_layout(&path, self.swipe_q, self.swipe_p, self.swipe_a);
+        let words = if mapped.is_empty() { Vec::new() } else { super::swipe::decode(&mapped) };
+        if words.is_empty() {
+            // A drag, not a tap. The finger left the first letter, so that letter is not typed.
+            return true;
+        }
+        self.insert_swipe(w, words);
+        true
+    }
+
+    fn insert_swipe(&mut self, w: Option<&mut super::World>, words: Vec<String>) {
+        let Some(best) = words.first().cloned() else { return };
+        let shown = self.case_word(&best);
+        self.swipe_alts = words.into_iter().skip(1).take(3).map(|s| self.case_word(&s)).collect();
+        let text = self.spaced_word(&shown, w.as_deref());
+        self.swipe_word = text.clone();
+        self.push_text(w, &text);
+        if self.shift {
+            self.shift = false;
+        }
+    }
+
+    fn replace_swipe(&mut self, w: Option<&mut super::World>, i: u8) {
+        let Some(alt) = self.swipe_alts.get(i as usize).cloned() else { return };
+        let old = self.swipe_word.clone();
+        if old.is_empty() {
+            return;
+        }
+        // Keep the spaces the swipe put around the word, or the new word glues to the text before it.
+        let lead = if old.starts_with(' ') { " " } else { "" };
+        let trail = if old.ends_with(' ') { " " } else { "" };
+        let replacement = format!("{lead}{alt}{trail}");
+        if !self.swap_swipe_text(w, &old, &replacement) {
+            return;
+        }
+        self.swipe_word = replacement;
+        if let Some(slot) = self.swipe_alts.get_mut(i as usize) {
+            *slot = old.trim().to_string();
+        }
+    }
+
+    fn swap_swipe_text(&mut self, w: Option<&mut super::World>, old: &str, replacement: &str) -> bool {
+        if self.typing_search() {
+            if let Some(head) = self.search.strip_suffix(old) {
+                self.search = format!("{head}{replacement}");
+                return true;
+            }
+            return false;
+        }
+        if let Some(t) = self.tell.as_mut()
+            && let Some(head) = t.strip_suffix(old)
+        {
+            *t = format!("{head}{replacement}");
+            return true;
+        }
+        let Some(world) = w else { return false };
+        if let Some(head) = world.chat_input.strip_suffix(old) {
+            world.chat_input = format!("{head}{replacement}");
+            world.typing = true;
+            return true;
+        }
+        if let Some(egui::Event::Text(t)) =
+            world.swkbd_out.iter_mut().rev().find(|ev| matches!(ev, egui::Event::Text(_)))
+            && t == old
+        {
+            *t = replacement.to_string();
+            return true;
+        }
+        false
+    }
+
+    fn case_word(&self, word: &str) -> String {
+        if self.caps {
+            word.to_ascii_uppercase()
+        } else if self.shift {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        } else {
+            word.to_string()
+        }
+    }
+
+    fn spaced_word(&self, word: &str, w: Option<&super::World>) -> String {
+        let ends = if self.typing_search() {
+            self.search.ends_with(' ')
+        } else if let Some(t) = self.tell.as_deref() {
+            t.ends_with(' ')
+        } else {
+            w.map(|world| preview_body(&world.chat_input).ends_with(' ')).unwrap_or(false)
+        };
+        // Every swipe ends with a space, so the next one does not glue on. A line that already has
+        // text and no space gets one in front as well (`hi` then a swipe is `hi cure `).
+        let nonempty = if self.typing_search() {
+            !self.search.is_empty()
+        } else if let Some(t) = self.tell.as_deref() {
+            !t.is_empty()
+        } else {
+            w.is_some_and(|world| !preview_body(&world.chat_input).is_empty())
+        };
+        let lead = if nonempty && !ends { " " } else { "" };
+        format!("{lead}{word} ")
+    }
+
+    fn push_text(&mut self, w: Option<&mut super::World>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.typing_search() {
+            for ch in text.chars() {
+                if self.search.chars().count() >= 48 {
+                    break;
+                }
+                self.search.push(ch);
+            }
+            return;
+        }
+        if self.tell.is_some() {
+            if let Some(t) = self.tell.as_mut() {
+                for ch in text.chars() {
+                    if t.chars().count() >= 20 {
+                        break;
+                    }
+                    t.push(ch);
+                }
+            }
+            return;
+        }
+        let Some(world) = w else { return };
+        world.typing = true;
+        world.swkbd_out.push(egui::Event::Text(text.to_string()));
+    }
+
+    fn note_swipe_anchors(&mut self, placed: &thor_logic::KeysLayout) {
+        let center = |ch: char| {
+            placed
+                .keys
+                .iter()
+                .find(|(id, _)| *id == thor_logic::KeyId::Char(ch))
+                .map(|(_, r)| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5])
+        };
+        if let (Some(q), Some(p), Some(a)) = (center('q'), center('p'), center('a')) {
+            self.swipe_q = q;
+            self.swipe_p = p;
+            self.swipe_a = a;
+        }
+        if placed.key > 1.0 {
+            self.swipe_key = placed.key;
         }
     }
 
@@ -1014,7 +1280,23 @@ impl Model {
     }
 
     fn hold_note(&self) -> &'static str {
-        if self.ink_wait || self.inking { "Wait for the word." } else { "That word does not fit." }
+        if !self.dispatch_ready() && (self.inking || !self.strokes.is_empty()) && !self.ink_wait {
+            "Model not ready."
+        } else if self.ink_wait || self.inking {
+            "Wait for the word."
+        } else {
+            "That word does not fit."
+        }
+    }
+
+    fn download_note(&self) -> &'static str {
+        match self.ink_state {
+            3 if self.ink_wifi => "Waiting for Wi-Fi to download handwriting.",
+            3 => "Waiting for a network to download handwriting.",
+            4 => "Downloading handwriting model…",
+            0 | 2 => "Handwriting model downloads on first use.",
+            _ => "",
+        }
     }
 
     /// Puts the pending word into the chat line. `own` is a companion commit (a candidate, a key, Enter on
@@ -1037,11 +1319,16 @@ impl Model {
         // Search, tell, no world, and a companion that is off never take the word. Recognition
         // still running is not a reason to hold the send in those states: the word is not part of the line.
         if !has_world || !self.companion_up || self.typing_search() || self.tell.is_some() {
-            return if self.ink_text.is_empty() && !self.ink_wait && !self.inking {
+            return if self.ink_text.is_empty() && !self.ink_wait && !self.inking && self.strokes.is_empty() {
                 Decide::Done
             } else {
                 Decide::Skip
             };
+        }
+        // Strokes drawn before the model can take them stay on this line. They are not recognised
+        // into whatever the player types next.
+        if !self.dispatch_ready() && (self.inking || !self.strokes.is_empty()) && !self.ink_wait {
+            return Decide::Hold;
         }
         if self.ink_wait || self.inking {
             return Decide::Hold;
@@ -1108,17 +1395,19 @@ impl Model {
     /// Anything else (Enter) stays queued, after the text this applies.
     fn flush_queued(&mut self, world: &mut super::World) {
         let queued = std::mem::take(&mut world.swkbd_out);
-        let mut rest = Vec::new();
-        for ev in queued {
+        let (before, after) = split_before_enter(queued);
+        let mut kept = Vec::new();
+        for ev in before {
             match ev {
                 egui::Event::Text(t) | egui::Event::Paste(t) => self.apply_queued_text(world, &t),
                 egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => self.erase_queued(world, true),
                 egui::Event::Key { key: egui::Key::Delete, pressed: true, .. } => self.erase_queued(world, false),
                 egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: false, .. } => {}
-                other => rest.push(other),
+                other => kept.push(other),
             }
         }
-        world.swkbd_out = rest;
+        kept.extend(after);
+        world.swkbd_out = kept;
     }
 
     /// Backspace and Delete. The open auto-translate list takes them; they do not delete a chat character then.
@@ -1350,6 +1639,7 @@ impl Model {
             chips: self.pins.len() + self.recent.len(),
             quests: self.links.len(),
             cands: self.cands.len().min(4),
+            swipes: if self.swipe { self.swipe_alts.len().min(3) } else { 0 },
             menu_scroll: self.menu_scroll,
             gear_scroll: self.gear_scroll,
             bag_scroll: self.bag_scroll,
@@ -1395,6 +1685,20 @@ impl Model {
             let _ = self.take_pending_ink();
             self.recognize = false;
             self.ink_wait = false;
+            self.ink_state = 0;
+            self.ink_pause = true;
+        } else {
+            self.ink_pause = false;
+        }
+    }
+
+    /// The Android frame calls `inkPause` when this is true, then clears it.
+    pub(super) fn take_ink_pause(&mut self) -> bool {
+        if self.handwriting {
+            self.ink_pause = false;
+            false
+        } else {
+            std::mem::take(&mut self.ink_pause)
         }
     }
 
@@ -1407,7 +1711,16 @@ impl Model {
         if state == 1 {
             self.write = false;
         }
+        // Failed or unavailable. Strokes from before a model existed must not be recognised later.
+        if state == 1 || state == 2 {
+            self.strokes.clear();
+            self.live.clear();
+            self.inking = false;
+            self.recognize = false;
+            self.ink_wait = false;
+        }
         // Strokes drawn while the model was still downloading are recognised once it is ready.
+        // Enter stays held from the moment they were drawn, so the word cannot land in a later line.
         if state == 5 && was != 5 && !self.strokes.is_empty() {
             self.arm_recognize();
         }
@@ -1929,16 +2242,7 @@ impl Model {
         let pad = thor_logic::write_layout(below, layout.target, layout.gap, self.cands.len().min(4));
         self.pad_rect = pad.pad;
         gu.plain_frame(pad.pad[0], pad.pad[1], pad.pad[2], pad.pad[3]);
-        let note = if !self.ink_note.is_empty() {
-            self.ink_note
-        } else {
-            match self.ink_state {
-                3 => "Waiting for Wi-Fi to download handwriting.",
-                4 => "Downloading handwriting model…",
-                0 | 2 => "Handwriting model downloads on first use.",
-                _ => "",
-            }
-        };
+        let note = if !self.ink_note.is_empty() { self.ink_note } else { self.download_note() };
         if !note.is_empty() && self.strokes.is_empty() && self.live.is_empty() {
             gu.companion_text(note, pad.pad[0] + 6.0, pad.pad[1] + 6.0, 0, GREY);
         }
@@ -1967,6 +2271,12 @@ impl Model {
         }
     }
 
+    fn draw_trail(&self, gu: &mut GameUi) {
+        for p in &self.trail {
+            gu.rect(p[0] - 1.2, p[1] - 1.2, 2.4, 2.4, [0.95, 0.90, 0.75, 1.0]);
+        }
+    }
+
     fn draw_ink(&self, gu: &mut GameUi, strokes: &[Vec<[f32; 2]>]) {
         for stroke in strokes {
             for p in stroke {
@@ -1986,13 +2296,28 @@ impl Model {
         // Pins are capped at 16 and recents at 8. Both get a chip; a short page scrolls them.
         let chips = if search { 0 } else { self.pins.len() + self.recent.len() };
         let placed = thor_logic::keys_layout(layout, area, search, self.sym, chips);
+        self.note_swipe_anchors(&placed);
+        let suggestions = if self.swipe && !self.sym {
+            thor_logic::swipe_chip_rects(placed.preview, self.swipe_alts.len())
+        } else {
+            Vec::new()
+        };
+        let text_room =
+            suggestions.first().map(|r| (r[0] - placed.preview[0] - 8.0).max(12.0)).unwrap_or(placed.preview[2] - 12.0);
         let preview = self.preview_line(w, search);
         gu.plain_frame(placed.preview[0], placed.preview[1], placed.preview[2], placed.preview[3]);
-        let shown = tail(gu, &preview, placed.preview[2] - 12.0);
+        let shown = tail(gu, &preview, text_room);
         let py = placed.preview[1] + (placed.preview[3] - 16.0) / 2.0;
         gu.companion_text(&shown, placed.preview[0] + 4.0, py, 0, WHITE);
+        for (i, r) in suggestions.iter().enumerate() {
+            let label = self.swipe_alts.get(i).map(|s| fit_label(gu, s, r[2] - 6.0)).unwrap_or_default();
+            self.key_face(gu, *r, &label, Kind::Swipe(i as u8), YELLOW);
+        }
+        if self.swiping {
+            self.draw_trail(gu);
+        }
         if caret_on() {
-            let right = placed.preview[0] + placed.preview[2] - 6.0;
+            let right = suggestions.first().map(|r| r[0] - 4.0).unwrap_or(placed.preview[0] + placed.preview[2] - 6.0);
             let cx = (placed.preview[0] + 4.0 + gu.text_width(&shown)).min(right);
             gu.rect(cx, py, 2.0, 14.0, [0.95, 0.9, 0.75, 1.0]);
         }
@@ -2153,12 +2478,24 @@ impl Model {
     }
 
     fn key_face(&mut self, gu: &mut GameUi, r: [f32; 4], label: &str, kind: Kind, ink: [u8; 4]) {
-        gu.plain_frame(r[0], r[1], r[2], r[3]);
+        // A plain retail-coloured box. The 9-slice frame's edge pieces are a fixed 24 units wide,
+        // so on a key they draw as short dashes above and below the label.
+        let fill = [0.10, 0.12, 0.18, 0.94];
+        let edge = [0.72, 0.68, 0.55, 1.0];
+        gu.rect(r[0], r[1], r[2].max(1.0), r[3].max(1.0), fill);
+        let b = 1.0;
+        gu.rect(r[0], r[1], r[2].max(1.0), b, edge);
+        gu.rect(r[0], r[1] + r[3] - b, r[2].max(1.0), b, edge);
+        gu.rect(r[0], r[1], b, r[3].max(1.0), edge);
+        gu.rect(r[0] + r[2] - b, r[1], b, r[3].max(1.0), edge);
         if self.press == Some(kind) {
             gu.rect(r[0] + 2.0, r[1] + 2.0, (r[2] - 4.0).max(1.0), (r[3] - 4.0).max(1.0), [1.0, 0.92, 0.55, 0.28]);
         }
         let y = r[1] + (r[3] - 16.0) / 2.0;
-        gu.companion_text(label, r[0] + r[2] / 2.0, y, 1, ink);
+        let room = (r[2] - 8.0).max(1.0);
+        let tw = gu.text_width(label);
+        let scale = if tw > room && tw > 1.0 { (room / tw).clamp(0.5, 1.0) } else { 1.0 };
+        gu.companion_text_scaled(label, r[0] + r[2] / 2.0, y, 1, ink, scale);
         self.hits.push((r, kind));
     }
 
@@ -2299,6 +2636,16 @@ pub fn companion_badge(gu: &mut GameUi) {
     gu.text("Companion", 14.0, 8.0, 0, WHITE);
 }
 
+fn path_len(path: &[[f32; 2]]) -> f32 {
+    path.windows(2)
+        .map(|w| {
+            let dx = w[1][0] - w[0][0];
+            let dy = w[1][1] - w[0][1];
+            dx.hypot(dy)
+        })
+        .sum()
+}
+
 fn in_rect(p: [f32; 2], r: [f32; 4]) -> bool {
     p[0] >= r[0] && p[1] >= r[1] && p[0] < r[0] + r[2] && p[1] < r[1] + r[3]
 }
@@ -2332,6 +2679,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Cand(i) => 23 << 8 | i as u64,
         Wid::Close => 24 << 8,
         Wid::Page(i) => 25 << 8 | i as u64,
+        Wid::Swipe(i) => 26 << 8 | i as u64,
     }
 }
 
@@ -2362,6 +2710,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Undo => Kind::Undo,
         Wid::Clear => Kind::Clear,
         Wid::Cand(i) => Kind::Cand(i),
+        Wid::Swipe(i) => Kind::Swipe(i),
         Wid::Close => Kind::Close,
         Wid::Page(i) => Kind::Page(if i == 0 { -1 } else { 1 }),
         _ => return None,
@@ -2791,6 +3140,8 @@ mod tests {
         assert!(m.ink_text.is_empty());
         assert!(m.strokes.is_empty());
         assert!(!m.ink_wait);
+        assert_eq!(m.ink_state, 0, "turning handwriting off forgets a download");
+        assert!(m.ink_pause, "the Android frame is asked to stop the download");
         assert_eq!(m.decide(true), Decide::Done);
         assert!(m.commit_pending(None));
         let mut span = 1.0;
@@ -2816,7 +3167,8 @@ mod tests {
         assert!(!m.ink_wait, "the model is not ready, so nothing was sent");
         assert!(!m.recognize);
         assert_eq!(m.strokes.len(), 1);
-        assert_eq!(m.decide(true), Decide::Done);
+        assert_eq!(m.decide(true), Decide::Hold);
+        assert_eq!(m.hold_note(), "Model not ready.");
 
         m.ink_state = 5;
         m.inking = true;
@@ -2829,6 +3181,133 @@ mod tests {
         // No world is not chat-write, so the key is not held. With a world, decide is Hold and the key is not applied.
         assert!(m.prepare_line_key(None));
         assert!(matches!(m.decide(true), Decide::Hold));
+
+        // A model that never arrives must not keep those strokes for a later line.
+        m.ink_wait = false;
+        m.recognize = false;
+        m.ink_state = 3;
+        m.note_ink(2);
+        assert!(m.strokes.is_empty());
+        assert_eq!(m.decide(true), Decide::Done);
+    }
+
+    #[test]
+    fn an_enter_does_not_take_text_queued_after_it() {
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let (before, after) =
+            super::split_before_enter(vec![egui::Event::Text("ab".into()), enter, egui::Event::Text("cd".into())]);
+        assert!(matches!(before.as_slice(), [egui::Event::Text(t)] if t == "ab"));
+        assert_eq!(after.len(), 2);
+        assert!(matches!(&after[1], egui::Event::Text(t) if t == "cd"));
+        let (all, none) = super::split_before_enter(vec![egui::Event::Text("hi".into())]);
+        assert_eq!(all.len(), 1);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_short_tap_is_not_a_swipe_and_a_drag_inserts_the_word() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = true;
+        m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Char('a')));
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_swipe = true;
+        let mut span = 1.0;
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture { down: Some([10.0, 10.0]), held_ms: Some(20), ..Gesture::default() },
+            [100, 100],
+            [100, 100],
+            &mut span,
+        );
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture { tap: Some([10.0, 10.0]), ..Gesture::default() },
+            [100, 100],
+            [100, 100],
+            &mut span,
+        );
+        assert_eq!(m.search, "a");
+        assert!(m.swipe_word.is_empty());
+
+        m.search.clear();
+        m.swipe_q = [0.0, 0.0];
+        m.swipe_p = [9.0, 0.0];
+        m.swipe_a = [0.5, 1.0];
+        m.swipe_key = 1.0;
+        m.swiping = true;
+        m.trail = crate::client::swipe::trace("cure");
+        assert!(m.finish_swipe(true, true, None));
+        assert_eq!(m.search, "cure ");
+        m.swiping = true;
+        m.trail = crate::client::swipe::trace("haste");
+        assert!(m.finish_swipe(true, true, None));
+        assert_eq!(m.search, "cure haste ", "a second swipe keeps the space");
+        m.search = "hi".into();
+        m.swiping = true;
+        m.trail = crate::client::swipe::trace("cure");
+        assert!(m.finish_swipe(true, true, None));
+        assert_eq!(m.search, "hi cure ");
+        assert!(!m.swipe_alts.is_empty());
+        let alt = m.swipe_alts[0].clone();
+        m.act(Kind::Swipe(0), None, &mut span);
+        assert!(m.search.starts_with("hi "), "chip replaces the word: {} -> {}", m.search, alt);
+        assert!(m.search.contains(&format!("{alt} ")));
+        assert!(!m.search.contains("cure "));
+    }
+
+    #[test]
+    fn a_swipe_trail_follows_the_finger() {
+        let mut m = Model::new();
+        m.tab = 4;
+        m.swipe = true;
+        m.hits.push(([0.0, 0.0, 40.0, 40.0], Kind::Char('q')));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture { down: Some([10.0, 10.0]), held_ms: Some(10), ..Gesture::default() },
+            box_,
+            box_,
+            &mut span,
+        );
+        assert!(m.swiping);
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture {
+                drag: Some([4.0, 0.0]),
+                pos: Some([30.0, 10.0]),
+                moved: true,
+                held_ms: Some(40),
+                ..Gesture::default()
+            },
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.trail.last().copied(), Some([30.0, 10.0]));
+    }
+
+    #[test]
+    fn waiting_for_a_network_is_not_called_wi_fi() {
+        let mut m = Model::new();
+        m.ink_state = 3;
+        m.ink_wifi = true;
+        assert_eq!(m.download_note(), "Waiting for Wi-Fi to download handwriting.");
+        m.ink_wifi = false;
+        assert_eq!(m.download_note(), "Waiting for a network to download handwriting.");
     }
 
     #[test]

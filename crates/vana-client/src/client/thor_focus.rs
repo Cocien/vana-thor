@@ -63,6 +63,8 @@ pub enum Wid {
     Cand(u8),
     Close,
     Page(u8),
+    /// A swipe suggestion on the preview line.
+    Swipe(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,6 +131,8 @@ pub struct FocusIn {
     pub chips: usize,
     pub quests: usize,
     pub cands: usize,
+    /// Swipe suggestions drawn on the preview line.
+    pub swipes: usize,
     pub menu_scroll: f32,
     pub gear_scroll: f32,
     pub bag_scroll: f32,
@@ -156,6 +160,7 @@ impl Default for FocusIn {
             chips: 4,
             quests: 3,
             cands: 0,
+            swipes: 0,
             menu_scroll: 0.0,
             gear_scroll: 0.0,
             bag_scroll: 0.0,
@@ -197,9 +202,8 @@ pub struct Gate {
     replay: u64,
     /// Virtual buttons held across leaving the companion. Hidden from mods until each is released.
     mod_hold: Vec<u8>,
-    /// Sticks and triggers held across leaving. Each stays zero for mods until that axis is inside the
-    /// game's stick dead zone (`gamepad_deadzone`). A tighter band leaves a resting stick latched, so the
-    /// next push is still reported as zero.
+    /// Sticks and triggers held across leaving. A stick pair stays zero until `hypot(x, y)` is inside
+    /// the round dead zone (at least 0.05). A trigger stays zero until it is exactly 0.
     mod_axes: [bool; 6],
 }
 
@@ -375,8 +379,14 @@ impl Gate {
                 self.mod_hold.push(b);
             }
         }
-        for (i, a) in axes.iter().enumerate() {
-            if !axis_neutral(*a, dead) {
+        for (i, j) in [(0, 1), (2, 3)] {
+            if !pair_neutral(axes[i], axes[j], dead) {
+                self.mod_axes[i] = true;
+                self.mod_axes[j] = true;
+            }
+        }
+        for i in 4..6 {
+            if !trigger_neutral(axes[i]) {
                 self.mod_axes[i] = true;
             }
         }
@@ -391,15 +401,27 @@ impl Gate {
         buttons.iter().copied().filter(|b| !self.mod_hold.contains(b)).collect()
     }
 
-    /// Axes Lua should see. One that was outside the dead zone on the way out stays zero until it is back inside.
+    /// Axes Lua should see. A stick pair that was outside the round dead zone on the way out stays zero
+    /// until both axes are back inside it. A trigger stays zero until it reads 0.
     pub fn mods_axes(&mut self, axes: [f32; 6], on: bool, dead: f32) -> [f32; 6] {
         if !on {
             return axes;
         }
         let mut out = axes;
-        for i in 0..out.len() {
+        for (i, j) in [(0, 1), (2, 3)] {
+            if self.mod_axes[i] || self.mod_axes[j] {
+                if pair_neutral(out[i], out[j], dead) {
+                    self.mod_axes[i] = false;
+                    self.mod_axes[j] = false;
+                } else {
+                    out[i] = 0.0;
+                    out[j] = 0.0;
+                }
+            }
+        }
+        for i in 4..6 {
             if self.mod_axes[i] {
-                if axis_neutral(out[i], dead) {
+                if trigger_neutral(out[i]) {
                     self.mod_axes[i] = false;
                 } else {
                     out[i] = 0.0;
@@ -410,9 +432,15 @@ impl Gate {
     }
 }
 
-/// Inside the stick dead zone, including a rest of exactly zero when the zone is zero.
-fn axis_neutral(v: f32, dead: f32) -> bool {
-    v.abs() <= dead.max(0.0)
+/// Round stick dead zone, the same shape as `gamepad`. The band is at least 0.05 so a stick that
+/// rests a hair off centre still counts as released when the configured zone is 0.
+fn pair_neutral(x: f32, y: f32, dead: f32) -> bool {
+    x.hypot(y) < dead.max(0.05)
+}
+
+/// Triggers are held at any value above 0. Only a reading of 0 releases the latch.
+fn trigger_neutral(v: f32) -> bool {
+    v == 0.0
 }
 
 fn pass(pad: u64, stick: [f32; 4], focused: bool) -> Route {
@@ -912,6 +940,9 @@ fn key_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     for (i, r) in placed.visible_chips(scroll) {
         push(out, Wid::Chip(i as u8), r);
     }
+    for (i, r) in thor_logic::swipe_chip_rects(placed.preview, page.swipes).into_iter().enumerate() {
+        push(out, Wid::Swipe(i as u8), r);
+    }
 }
 
 fn wiki_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
@@ -936,6 +967,9 @@ fn wiki_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
             if inside(rect, placed.clip) {
                 push(out, Wid::Key(i as u16), rect);
             }
+        }
+        for (i, r) in thor_logic::swipe_chip_rects(placed.preview, page.swipes).into_iter().enumerate() {
+            push(out, Wid::Swipe(i as u8), r);
         }
     }
 }
@@ -1267,7 +1301,8 @@ mod tests {
         let dead = 0.33;
         g.note_exit_holds(&[16, 3], [0.0, 0.6, 0.0, 0.0, 0.9, 0.0], dead);
         assert_eq!(g.mods_see(&[16, 3, 1], true), vec![1]);
-        assert_eq!(g.mods_axes([0.1, 0.6, 0.0, 0.0, 0.4, 0.0], true, dead), [0.1, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        // The left pair is latched together (hypot 0.6). Trigger 4 was held, so 0.4 stays hidden.
+        assert_eq!(g.mods_axes([0.1, 0.6, 0.0, 0.0, 0.4, 0.0], true, dead), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
         // A frame that did not read the pad is not a release.
         assert_eq!(g.mods_see(&[16], false), vec![16]);
         assert_eq!(g.mods_axes([0.0, 0.6, 0.0, 0.0, 0.9, 0.0], false, dead)[1], 0.6);
@@ -1281,5 +1316,18 @@ mod tests {
         g.note_exit_holds(&[], [0.0, 0.9, 0.0, 0.0, 0.0, 0.0], dead);
         assert_eq!(g.mods_axes([0.0, 0.25, 0.0, 0.0, 0.0, 0.0], true, dead)[1], 0.25);
         assert_eq!(g.mods_axes([0.0, 1.0, 0.0, 0.0, 0.0, 0.0], true, dead)[1], 1.0);
+        // Each axis is inside 0.33, but the pair is outside the round zone, so it stays latched.
+        let mut g = Gate::new();
+        g.note_exit_holds(&[], [0.30, 0.30, 0.0, 0.0, 0.0, 0.0], dead);
+        assert_eq!(g.mods_axes([0.30, 0.30, 0.0, 0.0, 0.0, 0.0], true, dead), [0.0; 6]);
+        // A trigger unlatches only at 0. The other trigger, which was 0, is seen at once.
+        let mut g = Gate::new();
+        g.note_exit_holds(&[], [0.0, 0.0, 0.0, 0.0, 0.2, 0.0], dead);
+        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.2, 0.4], true, dead), [0.0, 0.0, 0.0, 0.0, 0.0, 0.4]);
+        assert_eq!(g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.0, 0.4], true, dead), [0.0, 0.0, 0.0, 0.0, 0.0, 0.4]);
+        // A dead zone of 0 still releases a stick inside the 0.05 floor.
+        let mut g = Gate::new();
+        g.note_exit_holds(&[], [0.2, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0);
+        assert_eq!(g.mods_axes([0.04, 0.0, 0.0, 0.0, 0.0, 0.0], true, 0.0)[0], 0.04);
     }
 }

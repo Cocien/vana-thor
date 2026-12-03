@@ -47,6 +47,8 @@ pub struct Settings {
     pub thor_handwriting: bool,
     /// Handwriting model download waits for Wi-Fi (config `thor_ink_wifi`).
     pub thor_ink_wifi: bool,
+    /// Swipe to type on the companion keyboard (config `thor_swipe`). On by default.
+    pub thor_swipe: bool,
     pub gpu: String,
     pub cursor_size: u32,
     pub keys_hide_cursor: bool,
@@ -101,6 +103,7 @@ impl Settings {
             thor_focus_combo: c.thor_focus_combo,
             thor_handwriting: c.thor_handwriting,
             thor_ink_wifi: c.thor_ink_wifi,
+            thor_swipe: c.thor_swipe,
             gpu: c.gpu.clone(),
             cursor_size: c.cursor_size,
             keys_hide_cursor: c.keys_hide_cursor,
@@ -122,6 +125,7 @@ impl Settings {
         c.thor_focus_combo = self.thor_focus_combo;
         c.thor_handwriting = self.thor_handwriting;
         c.thor_ink_wifi = self.thor_ink_wifi;
+        c.thor_swipe = self.thor_swipe;
         c.gpu = self.gpu.clone();
         c.tool = self.tool.clone();
         c.frame_limit = self.frame_limit;
@@ -216,6 +220,8 @@ enum Val {
     Handwriting,
     /// Handwriting model download waits for Wi-Fi.
     InkWifi,
+    /// Swipe to type on the companion keyboard (config `thor_swipe`).
+    Swipe,
     /// Android: write a redacted diagnostics or config file. Not stored. 1 diagnostics, 2 config.
     Export,
     /// The graphics adapter ("Default" then the app's list).
@@ -538,6 +544,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Handwriting Wi-Fi",
             "On waits for Wi-Fi before the model downloads. Used when Handwriting is on. The recognizer's model is downloaded from Google once; Google Play services may report anonymous usage.",
             InkWifi,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Swipe typing",
+            "Drag across letters to enter a word. The next suggestions sit on the preview line. A short tap still types one letter. Off leaves tap typing as it is.",
+            Swipe,
             OFF_ON,
             Now,
         ),
@@ -1271,6 +1285,7 @@ impl SettingsUi {
             Val::FocusCombo => self.s.thor_focus_combo as u32,
             Val::Handwriting => self.s.thor_handwriting as u32,
             Val::InkWifi => self.s.thor_ink_wifi as u32,
+            Val::Swipe => self.s.thor_swipe as u32,
             Val::Export => 0,
             Val::Mod(i) => self.mod_page().and_then(|p| p.rows.get(i)).map_or(0, |r| r.at as u32),
             Val::Tabbed(i) => self.tab_rows.get(i).map_or(0, |r| r.1.at as u32),
@@ -1349,6 +1364,7 @@ impl SettingsUi {
             Val::FocusCombo => self.s.thor_focus_combo = if x == 0 { 0 } else { 1 },
             Val::Handwriting => self.s.thor_handwriting = x != 0,
             Val::InkWifi => self.s.thor_ink_wifi = x != 0,
+            Val::Swipe => self.s.thor_swipe = x != 0,
             Val::Export => {
                 self.export_diag = x == 1;
                 self.export_config = x == 2;

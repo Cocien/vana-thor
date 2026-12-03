@@ -327,6 +327,8 @@ pub struct GameUi {
     pub ttf_text: bool,
     /// Set around a companion frame so `text` skips the atlas cell for a space (that cell is an underscore).
     companion: bool,
+    /// Scale for that companion line. 1 is the retail size. A narrow chip uses less.
+    companion_scale: f32,
     /// The lobby's help line for the modern layer's help bar (the login form sets it).
     pub modern_help: Option<(String, [u8; 4])>,
     started: Instant,
@@ -477,6 +479,7 @@ impl GameUi {
             modern_scale: 1.0,
             ttf_text: false,
             companion: false,
+            companion_scale: 1.0,
             modern_help: None,
             started: Instant::now(),
             pending: Vec::new(),
@@ -904,7 +907,7 @@ impl GameUi {
                 x.round() as i32,
                 y.round() as i32,
                 color,
-                [1.0, 1.0],
+                [self.companion_scale, self.companion_scale],
                 &mut quads,
             );
         } else {
@@ -915,10 +918,20 @@ impl GameUi {
 
     /// Companion labels. A space advances and paints nothing: the retail atlas draws byte 0x20 as the cursor bar.
     pub fn companion_text(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4]) {
+        self.companion_text_scaled(s, x, y, align, color, 1.0);
+    }
+
+    /// `companion_text` at `scale`. A centered label stays centered when the glyphs shrink.
+    pub fn companion_text_scaled(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4], scale: f32) {
+        let scale = if scale.is_finite() { scale.clamp(0.45, 1.0) } else { 1.0 };
         let was = self.companion;
+        let was_scale = self.companion_scale;
         self.companion = true;
+        self.companion_scale = scale;
+        let x = if align == 1 { x + self.text_width(s) * (1.0 - scale) / 2.0 } else { x };
         self.text(s, x, y, align, color);
         self.companion = was;
+        self.companion_scale = was_scale;
     }
 
     /// One equipment-window slot frame, scaled into the cell. An empty slot is that frame and nothing else.

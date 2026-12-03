@@ -325,14 +325,28 @@ public final class ThorScreen {
                 return;
             }
             inkWifi = wifiOnly;
-            inkWaiting = wifiOnly && !onWifi(a);
+            // Wi-Fi-only waits for Wi-Fi. Any network still waits for a validated route that is not a portal.
+            boolean offline = wifiOnly ? !onWifi(a) : !routeUp(a);
+            inkWaiting = offline;
             if (inkWaiting) {
                 postInk(3);
-                watchWifi(a);
+                if (wifiOnly) {
+                    watchWifi(a);
+                } else {
+                    watchRoute(a);
+                }
             }
-            // requireWifi keeps the download queued until Wi-Fi. It is not abandoned.
+            // requireWifi keeps a Wi-Fi-only download queued until Wi-Fi. It is not abandoned.
             inkLook(a);
         });
+    }
+
+    /** Handwriting was turned off. Stop a download and a route watch that are still running. */
+    public static void inkPause(Activity a) {
+        if (a == null) {
+            return;
+        }
+        a.runOnUiThread(ThorScreen::pauseInk);
     }
 
     /** Drops a recognition that is still running, so its text cannot replace a later stroke or a chosen candidate. */
@@ -583,6 +597,8 @@ public final class ThorScreen {
     /** Waiting or downloading, and no recognizer yet: the pad goes back to "needs the model". */
     private static void pauseInk() {
         inkWaiting = false;
+        // A listener already queued must not post "ready" after the player turned handwriting off.
+        inkFetchGen.incrementAndGet();
         unwatchWifi();
         if (inkClient == null && (inkReported == 3 || inkReported == 4)) {
             postInk(2);
@@ -597,9 +613,12 @@ public final class ThorScreen {
     private static boolean inkTold;
     private static boolean mlKitReady;
     private static final AtomicInteger inkGen = new AtomicInteger();
+    private static final AtomicInteger inkFetchGen = new AtomicInteger();
+    private static DigitalInkRecognitionModel inkModel;
     private static ConnectivityManager inkCm;
     private static ConnectivityManager.NetworkCallback inkNet;
     private static ConnectivityManager.NetworkCallback inkNetOpen;
+    private static ConnectivityManager.NetworkCallback inkRoute;
 
     /** The recognizer is bundled and downloads with OkHttp. Play services is not a gate. */
     private static void ensureMlKit(Context context) {
@@ -631,8 +650,10 @@ public final class ThorScreen {
             return;
         }
         DigitalInkRecognitionModel model = DigitalInkRecognitionModel.builder(id).build();
+        final int gen = inkFetchGen.get();
         RemoteModelManager.getInstance().isModelDownloaded(model).addOnSuccessListener(have -> {
-            if (!enabled) {
+            // Handwriting off bumps the generation. This check must not start a download after that.
+            if (!enabled || gen != inkFetchGen.get()) {
                 return;
             }
             if (Boolean.TRUE.equals(have)) {
@@ -645,7 +666,7 @@ public final class ThorScreen {
             }
         }).addOnFailureListener(e -> {
             Log.w("ThorScreen", "ink model", e);
-            if (!enabled) {
+            if (!enabled || gen != inkFetchGen.get()) {
                 return;
             }
             // A check that failed is not a reason to give up. The download's own listener reports the outcome.
@@ -664,6 +685,17 @@ public final class ThorScreen {
         if (!enabled) {
             return;
         }
+        inkModel = model;
+        // Any-network with no route yet: stay on state 3 and do not start the download.
+        // A route that arrived before this check is taken here, so the watcher's early callback
+        // (before `inkModel` was stored) does not skip the download.
+        if (inkWaiting && !inkWifi) {
+            if (!routeUp(a)) {
+                return;
+            }
+            inkWaiting = false;
+            unwatchWifi();
+        }
         if (inkWaiting && onWifi(a)) {
             inkWaiting = false;
             unwatchWifi();
@@ -673,12 +705,17 @@ public final class ThorScreen {
         if (!inkWaiting && (inkWifi || routeUp(a))) {
             postInk(4);
         }
+        startDownload(model);
+    }
+
+    private static void startDownload(DigitalInkRecognitionModel model) {
+        final int gen = inkFetchGen.get();
         DownloadConditions.Builder conditions = new DownloadConditions.Builder();
         if (inkWifi) {
             conditions.requireWifi();
         }
         RemoteModelManager.getInstance().download(model, conditions.build()).addOnSuccessListener(unused -> {
-            if (!enabled) {
+            if (!enabled || gen != inkFetchGen.get()) {
                 return;
             }
             inkWaiting = false;
@@ -687,13 +724,78 @@ public final class ThorScreen {
             postInk(5);
         }).addOnFailureListener(e -> {
             Log.w("ThorScreen", "ink download", e);
-            if (!enabled) {
+            if (!enabled || gen != inkFetchGen.get()) {
                 return;
             }
             inkWaiting = false;
             unwatchWifi();
             postInk(2);
         });
+    }
+
+    /** State 3 until some network is validated and is not a captive portal. Then the download starts. */
+    private static void watchRoute(Context context) {
+        if (inkRoute != null) {
+            return;
+        }
+        Object service = context.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (!(service instanceof ConnectivityManager)) {
+            return;
+        }
+        ConnectivityManager cm = (ConnectivityManager) service;
+        Handler handler = new Handler(Looper.getMainLooper());
+        // clearCapabilities on API 31 so a network is seen before it is validated, and the later
+        // onCapabilitiesChanged is what lets the download start.
+        NetworkRequest.Builder req = new NetworkRequest.Builder();
+        if (Build.VERSION.SDK_INT >= 31) {
+            req.clearCapabilities();
+        } else {
+            req.addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        }
+        ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                noteRouteReady(cm, network);
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                noteRouteReady(cm, network);
+            }
+        };
+        try {
+            cm.registerNetworkCallback(req.build(), cb, handler);
+            inkCm = cm;
+            inkRoute = cb;
+        } catch (RuntimeException e) {
+            logw("ink route watch", e);
+        }
+    }
+
+    private static void noteRouteReady(ConnectivityManager cm, Network network) {
+        if (!enabled || !inkWaiting || inkWifi) {
+            return;
+        }
+        if (!routeReady(cm.getNetworkCapabilities(network))) {
+            return;
+        }
+        DigitalInkRecognitionModel model = inkModel;
+        if (model == null) {
+            return;
+        }
+        inkWaiting = false;
+        postInk(4);
+        unwatchWifi();
+        startDownload(model);
+    }
+
+    /** A route the download can use: internet, validated, and not a captive portal. */
+    private static boolean routeReady(NetworkCapabilities caps) {
+        if (caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+            return false;
+        }
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
     }
 
     /** State 4 once a Wi-Fi-queued download is allowed to start. */
@@ -779,9 +881,11 @@ public final class ThorScreen {
         ConnectivityManager cm = inkCm;
         ConnectivityManager.NetworkCallback cb = inkNet;
         ConnectivityManager.NetworkCallback open = inkNetOpen;
+        ConnectivityManager.NetworkCallback route = inkRoute;
         inkCm = null;
         inkNet = null;
         inkNetOpen = null;
+        inkRoute = null;
         if (cm == null) {
             return;
         }
@@ -794,6 +898,12 @@ public final class ThorScreen {
         if (open != null) {
             try {
                 cm.unregisterNetworkCallback(open);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (route != null) {
+            try {
+                cm.unregisterNetworkCallback(route);
             } catch (RuntimeException ignored) {
             }
         }

@@ -176,6 +176,11 @@ public class VanaClientNativeActivity extends NativeActivity {
         ThorScreen.inkCancel(this);
     }
 
+    /** Handwriting was turned off. Stops a model download and its network watch. Safe from the game thread. */
+    public void inkPause() {
+        ThorScreen.inkPause(this);
+    }
+
     /** Opens the system installer for an APK the client downloaded. */
     public void installApk(String path) {
         runOnUiThread(() -> {

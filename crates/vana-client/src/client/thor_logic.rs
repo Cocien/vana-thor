@@ -685,7 +685,347 @@ fn place_row(ids: &[KeyId], widths: &[f32], x: f32, y: f32, h: f32, gap: f32) ->
     out
 }
 
+/// Three suggestion chips, on the right of the preview line, so they do not take a key row.
+pub fn swipe_chip_rects(preview: [f32; 4], n: usize) -> Vec<[f32; 4]> {
+    let n = n.min(3);
+    if n == 0 || preview[2] < 48.0 || preview[3] < 8.0 {
+        return Vec::new();
+    }
+    let gap = 4.0;
+    let h = (preview[3] - 4.0).max(1.0);
+    let y = preview[1] + (preview[3] - h) / 2.0;
+    // The line keeps at least a third of the preview. The rest is split across the chips.
+    let room = (preview[2] * 0.62).min(preview[2] - 36.0).max(1.0);
+    let w = ((room - gap * (n.saturating_sub(1) as f32)) / n as f32).max(1.0);
+    let total = n as f32 * w + (n.saturating_sub(1) as f32) * gap;
+    let mut x = preview[0] + preview[2] - total - 2.0;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push([x, y, w.min(preview[2]), h]);
+        x += w + gap;
+    }
+    out
+}
+
+const CHANNEL_LABELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
+
+fn channel_natural(label: &str) -> f32 {
+    12.0 + label.chars().count() as f32 * 7.0
+}
+
+/// The main keyboard. Every key row sits inside the page: rows shrink, and on a wide panel the
+/// shortcut chips move beside the keys, instead of scrolling the space bar off the bottom.
+fn keys_fit(layout: &ScreenLayout, area: [f32; 4], sym: bool, chips: usize) -> KeysLayout {
+    let t = layout.target.max(1.0);
+    let g = layout.gap.max(0.5);
+    let nat: Vec<f32> = CHANNEL_LABELS.iter().copied().map(channel_natural).collect();
+    let sum_nat: f32 = nat.iter().sum();
+    let min_gap = g.max(4.0);
+    let row_need = sum_nat + min_gap * 5.0;
+    let side_w = nat.iter().copied().fold(0.0_f32, f32::max).max(36.0);
+    let channels_side = row_need > area[2] + 0.4 && area[2] - side_w - g >= 140.0;
+    let ch_rows = if channels_side {
+        0
+    } else if row_need <= area[2] + 0.4 {
+        1
+    } else {
+        2
+    };
+    let key_rows = 5usize;
+    let ch_pad = if channels_side { side_w + g } else { 0.0 };
+    let inner_w = (area[2] - ch_pad).max(1.0);
+    let chip_col = if chips == 0 { 0.0 } else { (t * 2.2).min(inner_w * 0.34).max(28.0) };
+    let kw_if_col = ((inner_w - chip_col - g - 9.0 * g) / 10.0).max(1.0);
+    let kh_if_row = packed_key_h(area[3], t, g, ch_rows, key_rows, chips > 0);
+    let chips_side = chips > 0 && kh_if_row + 0.4 < t && kw_if_col >= 16.0;
+    let chip_row = chips > 0 && !chips_side;
+    let right_pad = if chips_side { chip_col + g } else { 0.0 };
+    let clip_w = (inner_w - right_pad).max(1.0);
+    let kw = ((clip_w - 9.0 * g) / 10.0).max(1.0);
+    let (preview_h, ch_h, kh, chip_h) = pack_heights(area[3], t, g, ch_rows, key_rows, chip_row, t);
+
+    let mut y = area[1];
+    let preview = [area[0], y, area[2], preview_h];
+    y += preview_h;
+    let mut channels = Vec::new();
+    if channels_side {
+        let col_top = y + g;
+        let col_h = (area[1] + area[3] - col_top).max(1.0);
+        channels = place_channel_col(area[0], col_top, side_w, col_h, g);
+    } else if ch_rows == 1 {
+        y += g;
+        channels = place_channel_row(area[0], y, area[2], ch_h, &nat, g);
+        y += ch_h;
+    } else if ch_rows == 2 {
+        y += g;
+        let top: Vec<f32> = nat[..3].to_vec();
+        let bot: Vec<f32> = nat[3..].to_vec();
+        channels.extend(place_channel_row(area[0], y, area[2], ch_h, &top, g));
+        y += ch_h + g;
+        channels.extend(place_channel_row(area[0], y, area[2], ch_h, &bot, g));
+        y += ch_h;
+    }
+    y += g;
+    let keys_h = key_rows as f32 * kh + (key_rows.saturating_sub(1) as f32) * g;
+    let clip = [area[0] + ch_pad, y, clip_w, keys_h];
+    let keys = if sym { place_symbol_keys(clip, kw, kh, g) } else { place_letter_keys(clip, kw, kh, g) };
+    let mut chip_list = Vec::new();
+    if chips_side {
+        chip_list = place_chip_col(clip[0] + clip[2] + g, clip[1], chip_col, clip[3], chips, g);
+    } else if chip_row {
+        chip_list = place_chip_row(clip[0], clip[1] + clip[3] + g, clip[2], chip_h, chips, g);
+    }
+    KeysLayout {
+        preview,
+        channels,
+        channels_pinned: true,
+        keys,
+        clip,
+        max_scroll: 0.0,
+        chips: chip_list,
+        chips_pinned: true,
+        stagger: !sym,
+        key: kw,
+    }
+}
+
+fn packed_key_h(area_h: f32, t: f32, g: f32, ch_rows: usize, key_rows: usize, chip_row: bool) -> f32 {
+    pack_heights(area_h, t, g, ch_rows, key_rows, chip_row, t).2
+}
+
+fn stack_used(
+    preview: f32,
+    ch_h: f32,
+    ch_rows: usize,
+    kh: f32,
+    key_rows: usize,
+    chip_h: f32,
+    chip_row: bool,
+    g: f32,
+) -> f32 {
+    let mut h = preview;
+    if ch_rows > 0 {
+        h += g + ch_rows as f32 * ch_h + ch_rows.saturating_sub(1) as f32 * g;
+    }
+    h += g + key_rows as f32 * kh + key_rows.saturating_sub(1) as f32 * g;
+    if chip_row {
+        h += g + chip_h;
+    }
+    h
+}
+
+fn pack_heights(
+    area_h: f32,
+    t: f32,
+    g: f32,
+    ch_rows: usize,
+    key_rows: usize,
+    chip_row: bool,
+    kh_cap: f32,
+) -> (f32, f32, f32, f32) {
+    let mut preview = t.min(area_h).max(1.0);
+    let mut ch_h = if ch_rows > 0 { t } else { 0.0 };
+    let mut chip_h = if chip_row { t } else { 0.0 };
+    let mut kh = kh_cap.min(t).max(1.0);
+    let fits = |preview, ch_h, kh, chip_h| {
+        stack_used(preview, ch_h, ch_rows, kh, key_rows, chip_h, chip_row, g) <= area_h + 0.4
+    };
+    let mut guard = 0;
+    // 16, then 8, is what a normal page keeps. A page shorter than that still has to show every row,
+    // so the floors fall to 4 rather than crushing the keys down to a line the focus graph drops.
+    while !fits(preview, ch_h, kh, chip_h) && preview > 4.0 && guard < 80 {
+        preview = (preview - 1.0).max(4.0);
+        guard += 1;
+    }
+    while !fits(preview, ch_h, kh, chip_h) && ch_h > 4.0 && guard < 160 {
+        ch_h = (ch_h - 1.0).max(4.0);
+        guard += 1;
+    }
+    while !fits(preview, ch_h, kh, chip_h) && chip_h > 4.0 && guard < 240 {
+        chip_h = (chip_h - 1.0).max(4.0);
+        guard += 1;
+    }
+    while !fits(preview, ch_h, kh, chip_h) && kh > 4.0 && guard < 800 {
+        kh = (kh - 0.5).max(4.0);
+        guard += 1;
+    }
+    if !fits(preview, ch_h, kh, chip_h) {
+        let gaps = stack_used(0.0, 0.0, ch_rows, 0.0, key_rows, 0.0, chip_row, g);
+        let parts = 1.0 + ch_rows as f32 + key_rows as f32 + if chip_row { 1.0 } else { 0.0 };
+        let each = ((area_h - gaps) / parts).max(2.0);
+        preview = each;
+        if ch_rows > 0 {
+            ch_h = each;
+        }
+        if chip_row {
+            chip_h = each;
+        }
+        kh = each;
+    }
+    (preview, ch_h, kh, chip_h)
+}
+
+fn place_channel_row(x: f32, y: f32, w: f32, h: f32, nat: &[f32], g: f32) -> Vec<[f32; 4]> {
+    let n = nat.len();
+    if n == 0 || w < 1.0 {
+        return Vec::new();
+    }
+    let min_gap = g.max(4.0);
+    let gaps = n.saturating_sub(1) as f32;
+    let mut widths = nat.to_vec();
+    let sum: f32 = widths.iter().sum();
+    let mut free = w - sum - min_gap * gaps;
+    if free > 0.0 {
+        let mut guard = 0;
+        while free > 0.4 && guard < 8 {
+            guard += 1;
+            let narrow: Vec<usize> =
+                widths.iter().enumerate().filter(|(_, wd)| **wd + 0.4 < h).map(|(i, _)| i).collect();
+            if narrow.is_empty() {
+                break;
+            }
+            let share = free / narrow.len() as f32;
+            let mut used_free = 0.0;
+            for i in narrow {
+                let add = share.min((h - widths[i]).max(0.0));
+                widths[i] += add;
+                used_free += add;
+            }
+            if used_free < 0.1 {
+                break;
+            }
+            free -= used_free;
+        }
+    }
+    let sum: f32 = widths.iter().sum();
+    let mut gap = if gaps > 0.0 { (w - sum) / gaps } else { 0.0 };
+    if gaps > 0.0 && gap + 0.01 < min_gap && sum > 1.0 {
+        let room = (w - min_gap * gaps).max(n as f32);
+        let scale = room / sum;
+        for wd in &mut widths {
+            *wd = (*wd * scale).max(1.0);
+        }
+        let sum: f32 = widths.iter().sum();
+        gap = if gaps > 0.0 { (w - sum) / gaps } else { 0.0 };
+        gap = gap.max(0.0);
+    }
+    gap = gap.max(0.0);
+    let used = widths.iter().sum::<f32>() + gap * gaps;
+    let mut cx = x + (w - used).max(0.0) / 2.0;
+    let mut out = Vec::with_capacity(n);
+    for wd in widths {
+        out.push([cx, y, wd.max(1.0), h.max(1.0)]);
+        cx += wd + gap;
+    }
+    out
+}
+
+fn place_channel_col(x: f32, y: f32, w: f32, h: f32, g: f32) -> Vec<[f32; 4]> {
+    let n = CHANNEL_LABELS.len();
+    let gap = g.max(2.0);
+    let ch = ((h - gap * (n.saturating_sub(1) as f32)) / n as f32).max(1.0);
+    let mut out = Vec::with_capacity(n);
+    let mut cy = y;
+    for _ in 0..n {
+        out.push([x, cy, w.max(1.0), ch]);
+        cy += ch + gap;
+    }
+    out
+}
+
+fn place_chip_row(x: f32, y: f32, w: f32, h: f32, n: usize, g: f32) -> Vec<[f32; 4]> {
+    if n == 0 || w < 1.0 {
+        return Vec::new();
+    }
+    let gap = g.max(4.0);
+    let gaps = n.saturating_sub(1) as f32;
+    let cw = ((w - gap * gaps) / n as f32).max(1.0);
+    let used = n as f32 * cw + gap * gaps;
+    let mut cx = x + (w - used).max(0.0) / 2.0;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push([cx, y, cw.min(w), h.max(1.0)]);
+        cx += cw + gap;
+    }
+    out
+}
+
+fn place_chip_col(x: f32, y: f32, w: f32, h: f32, n: usize, g: f32) -> Vec<[f32; 4]> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let gap = g.max(4.0);
+    let ch = ((h - gap * (n.saturating_sub(1) as f32)) / n as f32).max(1.0);
+    let mut out = Vec::with_capacity(n);
+    let mut cy = y;
+    for _ in 0..n {
+        out.push([x, cy, w.max(1.0), ch]);
+        cy += ch + gap;
+    }
+    out
+}
+
+fn symbol_chars() -> Vec<char> {
+    vec![
+        '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '<', '>',
+        '?', '{', '}', '|', '_', '+', '~', '`',
+    ]
+}
+
+fn place_letter_keys(clip: [f32; 4], kw: f32, kh: f32, g: f32) -> Vec<(KeyId, [f32; 4])> {
+    let row_w = 10.0 * kw + 9.0 * g;
+    let x0 = clip[0] + (clip[2] - row_w).max(0.0) / 2.0;
+    let mut y = clip[1];
+    let mut keys = Vec::new();
+    let nums: Vec<KeyId> = ROW_NUM.chars().map(KeyId::Char).collect();
+    let qs: Vec<KeyId> = ROW_Q.chars().map(KeyId::Char).collect();
+    let a_s: Vec<KeyId> = ROW_A.chars().map(KeyId::Char).collect();
+    let zs: Vec<KeyId> = ROW_Z.chars().map(KeyId::Char).collect();
+    keys.extend(place_row(&nums, &vec![kw; 10], x0, y, kh, g));
+    y += kh + g;
+    keys.extend(place_row(&qs, &vec![kw; 10], x0, y, kh, g));
+    y += kh + g;
+    keys.extend(place_row(&a_s, &vec![kw; 9], x0 + kw * 0.5, y, kh, g));
+    y += kh + g;
+    let z_ids = std::iter::once(KeyId::Shift).chain(zs).chain(std::iter::once(KeyId::Back)).collect::<Vec<_>>();
+    let mut z_w = vec![kw; z_ids.len()];
+    z_w[0] = kw * 1.5 + g * 0.5;
+    *z_w.last_mut().unwrap() = kw * 1.5 + g * 0.5;
+    keys.extend(place_row(&z_ids, &z_w, x0, y, kh, g));
+    y += kh + g;
+    let bot = [KeyId::Sym, KeyId::Caps, KeyId::Space, KeyId::Enter];
+    let space = 5.0 * kw + 6.0 * g;
+    let bot_w = [kw * 1.5, kw * 1.5, space, kw * 2.0];
+    keys.extend(place_row(&bot, &bot_w, x0, y, kh, g));
+    keys
+}
+
+fn place_symbol_keys(clip: [f32; 4], kw: f32, kh: f32, g: f32) -> Vec<(KeyId, [f32; 4])> {
+    let row_w = 10.0 * kw + 9.0 * g;
+    let x0 = clip[0] + (clip[2] - row_w).max(0.0) / 2.0;
+    let mut y = clip[1];
+    let mut keys = Vec::new();
+    let chars = symbol_chars();
+    // Four symbol rows and the wide bottom row. A short page already shrunk `kh` for five rows.
+    let rows = chars.len().div_ceil(10).min(4);
+    let per = chars.len().div_ceil(rows.max(1));
+    for chunk in chars.chunks(per.max(1)) {
+        let ids: Vec<KeyId> = chunk.iter().copied().map(KeyId::Char).collect();
+        keys.extend(place_row(&ids, &vec![kw; ids.len()], x0, y, kh, g));
+        y += kh + g;
+    }
+    let bot = [KeyId::Sym, KeyId::Space, KeyId::Back, KeyId::Enter];
+    let space = 5.0 * kw + 6.0 * g;
+    let bot_w = [kw * 1.5, space, kw * 1.5, kw * 2.0];
+    keys.extend(place_row(&bot, &bot_w, x0, y, kh, g));
+    keys
+}
+
 pub fn keys_layout(layout: &ScreenLayout, area: [f32; 4], search: bool, sym: bool, chips: usize) -> KeysLayout {
+    if search { keys_scroll(layout, area, true, sym, 0) } else { keys_fit(layout, area, sym, chips) }
+}
+
+fn keys_scroll(layout: &ScreenLayout, area: [f32; 4], search: bool, sym: bool, chips: usize) -> KeysLayout {
     let t = layout.target;
     let g = layout.gap;
     let preview_h = t.min(area[3]);
@@ -1188,70 +1528,41 @@ mod tests {
                             let k = keys_layout(&l, l.body, false, false, 2);
                             assert!(inside_panel(k.preview, &l), "preview");
                             rects.push(k.preview);
-                            assert!(k.key + 0.6 >= t, "key size {}", k.key);
-                            let mut seen = vec![false; k.keys.len()];
-                            for (n, (_, home)) in k.keys.iter().enumerate() {
-                                let top = (home[1] - k.clip[1]).clamp(0.0, k.max_scroll);
-                                let bot = (home[1] + home[3] - (k.clip[1] + k.clip[3])).clamp(0.0, k.max_scroll);
-                                for s in [top, bot] {
-                                    if let Some((_, hit)) = k
-                                        .visible(s)
-                                        .into_iter()
-                                        .find(|(_, r)| (r[0] - home[0]).abs() < 0.2 && (r[2] - home[2]).abs() < 0.2)
-                                    {
-                                        seen[n] = true;
-                                        assert!(big(hit, t), "key {hit:?} clip {:?}", k.clip);
-                                        break;
-                                    }
-                                }
+                            // Preview, channel row, five key rows and a chip row, plus the gaps between them.
+                            // A portrait panel can be tall enough and still too narrow for ten target-wide keys.
+                            let fits_h = l.body[3] + 0.6 >= t * 8.0 + l.gap * 7.0;
+                            let fits_w = l.body[2] + 0.6 >= t * 10.0 + l.gap * 9.0;
+                            if fits_w {
+                                assert!(k.key + 0.6 >= t, "key size {}", k.key);
                             }
-                            for s in scrolls(k.max_scroll, (k.key * 0.5).max(1.0)) {
-                                let mut at = rects.clone();
-                                for (_, r) in k.visible_channels(s) {
-                                    assert!(big(r, t) && inside_panel(r, &l), "channel {r:?}");
-                                    at.push(r);
+                            assert!(k.max_scroll < 0.6, "keyboard scrolls {px:?} d={density}");
+                            let shown = k.visible(0.0);
+                            assert_eq!(shown.len(), k.keys.len(), "every key on screen {px:?} d={density}");
+                            let mut at = rects.clone();
+                            for (_, hit) in &shown {
+                                if fits_h && fits_w {
+                                    assert!(big(*hit, t), "key {hit:?} clip {:?}", k.clip);
+                                } else if fits_h {
+                                    assert!(hit[3] + 0.6 >= t, "key height {hit:?}");
                                 }
-                                for (_, r) in k.visible_chips(s) {
-                                    assert!(r[2] + 0.6 >= t && r[3] + 0.6 >= t && inside_panel(r, &l), "chip {r:?}");
-                                    at.push(r);
-                                }
-                                for (_, r) in k.visible(s) {
-                                    assert!(inside_panel(r, &l));
-                                    at.push(r);
-                                }
-                                no_overlap(&at);
+                                assert!(inside_panel(*hit, &l), "key {hit:?}");
+                                at.push(*hit);
                             }
-                            assert!(
-                                seen.iter().all(|on| *on),
-                                "keys reachable {px:?} d={density} stagger {}",
-                                k.stagger
-                            );
-                            let chips_seen = k
-                                .chips
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, home)| {
-                                    if k.chips_pinned {
-                                        return true;
-                                    }
-                                    let top = (home[1] - k.clip[1]).clamp(0.0, k.max_scroll);
-                                    k.visible_chips(top).iter().any(|(n, _)| n == i)
-                                })
-                                .count();
-                            assert_eq!(chips_seen, k.chips.len(), "chips reachable {px:?} d={density}");
-                            let ch_seen = k
-                                .channels
-                                .iter()
-                                .enumerate()
-                                .filter(|(i, home)| {
-                                    if k.channels_pinned {
-                                        return true;
-                                    }
-                                    let top = (home[1] - k.clip[1]).clamp(0.0, k.max_scroll);
-                                    k.visible_channels(top).iter().any(|(n, _)| n == i)
-                                })
-                                .count();
-                            assert_eq!(ch_seen, k.channels.len(), "channels reachable {px:?} d={density}");
+                            for (_, r) in k.visible_channels(0.0) {
+                                if fits_h && fits_w {
+                                    assert!(big(r, t), "channel {r:?}");
+                                }
+                                assert!(inside_panel(r, &l), "channel {r:?}");
+                                at.push(r);
+                            }
+                            for (_, r) in k.visible_chips(0.0) {
+                                if fits_h && fits_w {
+                                    assert!(r[2] + 0.6 >= t && r[3] + 0.6 >= t, "chip {r:?}");
+                                }
+                                assert!(inside_panel(r, &l), "chip {r:?}");
+                                at.push(r);
+                            }
+                            no_overlap(&at);
                             if px == [1240, 1080] && density <= 2.5 {
                                 assert!(k.stagger, "Thor panel should stagger keys at density {density}");
                             }
@@ -1311,6 +1622,113 @@ mod tests {
                 assert!(inside_panel(close, &l), "close {close:?}");
                 let page = [card[0] + 4.0, (card[1] + card[3] - bh).max(card[1]), bw, close[3]];
                 assert!(inside_panel(page, &l), "page button {page:?}");
+            }
+        }
+    }
+
+    /// The decoder's Z is 1.5 keys right of Q because Shift is a key and a half. A drawn Z that maps
+    /// somewhere else is read as X.
+    #[test]
+    fn drawn_letters_match_the_swipe_centres() {
+        let l = screen_layout([1240, 1080], 2.0);
+        for search in [false, true] {
+            let k = keys_layout(&l, l.body, search, false, 0);
+            let center = |ch: char| {
+                k.keys
+                    .iter()
+                    .find(|(id, _)| *id == KeyId::Char(ch))
+                    .map(|(_, r)| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5])
+                    .unwrap_or_else(|| panic!("missing {ch} search {search}"))
+            };
+            let q = center('q');
+            let p = center('p');
+            let a = center('a');
+            for ch in ['q', 'a', 'p', 'z', 'n', 'm'] {
+                let got = crate::client::swipe::from_layout(&[center(ch)], q, p, a)[0];
+                let ideal = crate::client::swipe::letter_center(ch).unwrap();
+                assert!((got[0] - ideal[0]).abs() < 0.08, "{ch} x {} vs {} search {search}", got[0], ideal[0]);
+                assert!((got[1] - ideal[1]).abs() < 0.08, "{ch} y {} vs {} search {search}", got[1], ideal[1]);
+            }
+        }
+    }
+
+    /// Space and Enter stay on the page. A panel that cannot hold five target-tall rows shrinks them
+    /// and is named in the assertion rather than scrolling the bottom row away.
+    #[test]
+    fn space_and_enter_are_on_screen() {
+        let sizes = [[1240u32, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]];
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in sizes {
+                let l = screen_layout(px, density);
+                let t = l.target;
+                for sym in [false, true] {
+                    let k = keys_layout(&l, l.body, false, sym, 2);
+                    let find = |id: KeyId| k.keys.iter().find(|(k, _)| *k == id).map(|(_, r)| *r);
+                    let space = find(KeyId::Space).unwrap_or_else(|| panic!("no space {px:?} d={density} sym {sym}"));
+                    let enter = find(KeyId::Enter).unwrap_or_else(|| panic!("no enter {px:?} d={density} sym {sym}"));
+                    let letter = k
+                        .keys
+                        .iter()
+                        .find(|(id, _)| matches!(id, KeyId::Char('a') | KeyId::Char('!')))
+                        .map(|(_, r)| *r)
+                        .unwrap_or(space);
+                    assert!(
+                        inside_panel(space, &l) && fully_inside(space, k.clip),
+                        "space {space:?} {px:?} d={density}"
+                    );
+                    assert!(
+                        inside_panel(enter, &l) && fully_inside(enter, k.clip),
+                        "enter {enter:?} {px:?} d={density}"
+                    );
+                    assert!(space[2] + 0.4 >= letter[2] * 4.0, "space width {space:?} letter {letter:?}");
+                    assert!(enter[2] + 0.4 >= letter[2] * 1.8, "enter width {enter:?} letter {letter:?}");
+                    if !sym {
+                        let shift = find(KeyId::Shift).expect("shift");
+                        let back = find(KeyId::Back).expect("back");
+                        assert!(shift[2] > letter[2] + 0.4 && back[2] > letter[2] + 0.4, "shift/back");
+                    }
+                    // Five key rows at the touch target, under a preview, a channel row and a chip row.
+                    let holds_h = l.body[3] + 0.6 >= t * 8.0 + l.gap * 7.0;
+                    let holds_w = l.body[2] + 0.6 >= t * 10.0 + l.gap * 9.0;
+                    if holds_h {
+                        assert!(space[3] + 0.6 >= t, "space under 7 mm tall {space:?} {px:?} d={density}");
+                        assert!(enter[3] + 0.6 >= t, "enter under 7 mm tall {enter:?} {px:?} d={density}");
+                    }
+                    if holds_w {
+                        assert!(
+                            space[2] + 0.6 >= t && enter[2] + 0.6 >= t,
+                            "space/enter under 7 mm wide {px:?} d={density}"
+                        );
+                    }
+                    let mut rects: Vec<[f32; 4]> = k.visible(0.0).into_iter().map(|(_, r)| r).collect();
+                    rects.extend(k.visible_channels(0.0).into_iter().map(|(_, r)| r));
+                    rects.extend(k.visible_chips(0.0).into_iter().map(|(_, r)| r));
+                    no_overlap(&rects);
+                    // Chips in one row share one gap.
+                    let mut rows: Vec<(i32, [f32; 4])> =
+                        k.channels.iter().copied().map(|r| ((r[1] * 2.0).round() as i32, r)).collect();
+                    rows.sort_by(|a, b| {
+                        a.0.cmp(&b.0).then(a.1[0].partial_cmp(&b.1[0]).unwrap_or(std::cmp::Ordering::Equal))
+                    });
+                    let mut i = 0;
+                    while i < rows.len() {
+                        let y = rows[i].0;
+                        let mut j = i;
+                        while j < rows.len() && rows[j].0 == y {
+                            j += 1;
+                        }
+                        if j - i >= 3 {
+                            let gap = |a: [f32; 4], b: [f32; 4]| b[0] - (a[0] + a[2]);
+                            let g0 = gap(rows[i].1, rows[i + 1].1);
+                            for n in i + 1..j - 1 {
+                                let g1 = gap(rows[n].1, rows[n + 1].1);
+                                assert!((g0 - g1).abs() < 0.6, "channel gaps {g0} {g1} {px:?} d={density}");
+                                assert!(g0 > 1.0, "channel chips meet {px:?}");
+                            }
+                        }
+                        i = j;
+                    }
+                }
             }
         }
     }

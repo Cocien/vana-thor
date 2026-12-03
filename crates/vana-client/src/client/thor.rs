@@ -269,6 +269,7 @@ pub(super) fn after_frame(
     if !cfg.second_screen {
         let mut g = shared();
         g.model.note_handwriting(cfg.thor_handwriting);
+        stop_ink(&mut g.model);
         g.model.note_screen(false);
         park_ink(&mut g.model);
         push_wiki(&super::thor_ui::WikiCmd {
@@ -283,6 +284,7 @@ pub(super) fn after_frame(
     }
     let mut g = shared();
     g.model.note_handwriting(cfg.thor_handwriting);
+    stop_ink(&mut g.model);
     if g.window == 0 || g.width == 0 || g.height == 0 {
         g.model.note_screen(false);
         park_ink(&mut g.model);
@@ -1025,6 +1027,8 @@ fn take_touches(pointers: &mut Pointers, mut span: Option<&mut f32>) -> super::t
                     let d = p - pointers.last;
                     pointers.last = p;
                     if pointers.moved {
+                        // `drag` misses the travel before this slide counted. Strokes read `pos`, which is the finger.
+                        gesture.pos = Some([t.x, t.y]);
                         let prev = gesture.drag.unwrap_or([0.0, 0.0]);
                         gesture.drag = Some([prev[0] + d.x, prev[1] + d.y]);
                     }
@@ -1398,6 +1402,7 @@ pub(super) fn on_pad(
     }
     g.model.note_screen(true);
     g.model.note_handwriting(cfg.thor_handwriting);
+    stop_ink(&mut g.model);
     let (ink_state, ink_text) = take_ink();
     if g.model.handwriting {
         if let Some(s) = ink_state {
@@ -1505,6 +1510,14 @@ fn send_ink(job: &InkJob, wifi: bool, handwriting: bool) -> bool {
         return false;
     }
     ink_recognize(&job.xy).is_err()
+}
+
+/// Handwriting just turned off. `pauseInk` stops a download and a route watch still running in Java.
+#[cfg(target_os = "android")]
+fn stop_ink(model: &mut super::thor_ui::Model) {
+    if model.take_ink_pause() {
+        let _ = call_activity("inkPause", "()V", &[]);
+    }
 }
 
 /// The beta is off and this frame will not send ink. Drop a late result and cancel one that is still running.

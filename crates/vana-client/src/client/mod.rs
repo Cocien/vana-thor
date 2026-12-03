@@ -179,6 +179,7 @@ mod shop;
 mod status;
 mod synth;
 mod textcmd;
+mod swipe;
 mod thor;
 mod thor_focus;
 mod thor_logic;
