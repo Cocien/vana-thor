@@ -7,6 +7,7 @@ pub mod character;
 pub mod cloth;
 pub mod cull;
 pub mod dancer;
+pub mod disint;
 pub mod dof;
 pub mod effects;
 pub mod fog;
@@ -670,6 +671,9 @@ pub struct ZoneRenderer {
     pub material_maps: bool,
     /// Enhanced Graphics' PS2 Accuracy: the gear shine as the PS2 draws it (zone.wgsl gear_shine).
     pub ps2_accuracy: bool,
+    /// PS2 Accuracy's disintegrate (render/disint.rs), and zone.wgsl for its pipelines.
+    disint: disint::Disint,
+    zone_shader: wgpu::ShaderModule,
     /// Their strength: the normal maps' tilt and the relief they put on the baked light (1 = as generated).
     pub material_strength: f32,
     /// Windowed mode's light boost (light_boost; zero = off).
@@ -1296,6 +1300,8 @@ pub struct ActorGpu {
     /// The gear shine's sphere-map image (Character::env), and its group with the highlight cube (gear_group).
     env: Option<wgpu::TextureView>,
     env_group: std::sync::Arc<std::sync::OnceLock<wgpu::BindGroup>>,
+    /// PS2 Accuracy's disintegrate while it lasts (render/disint.rs).
+    dis: Option<disint::State>,
 }
 
 impl ActorGpu {
@@ -1523,7 +1529,10 @@ impl ZoneRenderer {
     }
 
     /// A skinned actor's shine group: the shared uniform slots and its vertices.
-    fn shine_group<'a>(&self, gpu: &Gpu, skin: &'a Skinned) -> &'a wgpu::BindGroup {
+    /// A disintegrating actor's group reads the model's corners, not its own copy (the group is shared by the model's
+    /// actors).
+    fn shine_group<'a>(&self, gpu: &Gpu, a: &ActorGpu, skin: &'a Skinned) -> &'a wgpu::BindGroup {
+        let vertices = a.dis.as_ref().map_or(&skin.vertices, |d| &d.shared);
         skin.shine.get_or_init(|| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("actor shine"),
@@ -1537,7 +1546,7 @@ impl ZoneRenderer {
                             size: wgpu::BufferSize::new(32),
                         }),
                     },
-                    wgpu::BindGroupEntry { binding: 1, resource: skin.vertices.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: vertices.as_entire_binding() },
                 ],
             })
         })
@@ -1594,6 +1603,8 @@ pub(crate) fn strip_to_list(strip: &[u16]) -> Vec<u16> {
 /// Zone pipelines for one colour format, made once per device (PipeCache) and shared by every ZoneRenderer.
 #[derive(Clone)]
 pub struct ZonePipes {
+    /// zone.wgsl, kept for the pipelines made on first use (render/disint.rs).
+    shader: wgpu::ShaderModule,
     globals_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     pose_layout: wgpu::BindGroupLayout,
@@ -2668,6 +2679,7 @@ impl ZonePipes {
             (cull_layout, [make_cull("cs_cull_vis"), make_cull("cs_cull_compact")])
         });
         Self {
+            shader,
             globals_layout,
             texture_layout,
             pose_layout,
@@ -3538,6 +3550,8 @@ impl ZoneRenderer {
             smooth_lights: false,
             material_maps: false,
             ps2_accuracy: false,
+            disint: Default::default(),
+            zone_shader: p.shader.clone(),
             material_strength: 1.0,
             light_boost: [0.0; 4],
             scenery_bump: p.scenery_bump,
@@ -4591,6 +4605,7 @@ impl ZoneRenderer {
                 pose_key: 0,
                 near_caster: false,
                 env: None,
+                dis: None,
                 env_group: Default::default(),
             };
             self.builds
@@ -4723,7 +4738,66 @@ impl ZoneRenderer {
             self.anim.dispatch(gpu, encoder, buf, !self.budgeted);
             self.cloth.dispatch(gpu, encoder, buf, !self.budgeted);
             self.points.run(gpu, encoder, buf);
+            self.disint.dispatch(gpu, encoder, buf, POSE_BINDING);
         }
+    }
+
+    /// PS2 Accuracy's disintegrate for an actor posed this frame: this frame's spheres on it (render/disint.rs).
+    /// With the setting off, an actor that was breaking up gets its body back.
+    pub fn disint_actor(
+        &mut self,
+        gpu: &Gpu,
+        id: u32,
+        actor: &mut ActorGpu,
+        ch: &crate::dat::character::Character,
+        spheres: &[[f32; 4]],
+    ) {
+        if actor.dis.is_none() && spheres.is_empty() {
+            return;
+        }
+        let Some(skin) = actor.skin.as_mut() else { return };
+        if !self.ps2_accuracy {
+            if let Some(st) = actor.dis.take() {
+                skin.vertices = st.shared;
+                actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
+            }
+            return;
+        }
+        if skin.frame != self.pose_frame {
+            return;
+        }
+        // Its mesh changes under the same pose: lamp shadow maps keyed on the pose are made again.
+        actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
+        let skin_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Uint32x2, 5 => Float32x2, 6 => Float32x2, 7 => Float32x2, 8 => Uint32],
+        })];
+        let z = disint::Zone {
+            shader: &self.zone_shader,
+            globals: &self.globals_layout,
+            texture: &self.texture_layout,
+            pose: &self.pose_layout,
+            gear: &self.gear_shine_layout,
+            color: self.color_format,
+            skin_buffers: &skin_buffers,
+        };
+        self.disint.actor(
+            gpu,
+            id,
+            &z,
+            POSE_BINDING,
+            &mut actor.dis,
+            &mut skin.vertices,
+            skin.offset,
+            || ch.skin.clone().unwrap_or_else(|| std::sync::Arc::new(SkinMesh::build(ch))),
+            spheres,
+        );
+    }
+
+    /// PS2 Accuracy's disintegrate: triangles each actor lost, read back a frame or two late.
+    pub fn disint_hits(&mut self) -> Vec<disint::Hit> {
+        self.disint.take_hits()
     }
 
     /// The motion pass's buffers while the upscaler wants it, sized as the pose buffer (a new one holds no
@@ -4928,6 +5002,7 @@ impl ZoneRenderer {
             near_caster: false,
             env,
             env_group: Default::default(),
+            dis: None,
         }
     }
 
@@ -5400,11 +5475,17 @@ impl ZoneRenderer {
             a.faded_pending.set(self.defer_faded && faded.contains(&i));
         }
         let mut slot = 0u64;
-        if let Some((_, group, _)) = &self.pose_gpu {
+        if let Some((poses, group, _)) = &self.pose_gpu {
             pass.set_pipeline(&self.skin_pipeline);
             for (_, a) in actors.iter().enumerate().filter(|(i, a)| a.mips <= done && a.refract.is_none() && solid(*i))
             {
                 let Some(skin) = a.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { continue };
+                // PS2 Accuracy's disintegrate: a breaking body one depth step nearer (render/disint.rs); not under a
+                // shine overlay, whose pass must meet the body's depth.
+                let near = a.dis.as_ref().filter(|_| a.shine.is_none()).and(self.disint.draw_pipes()).map(|p| p.1);
+                if let Some(p) = near {
+                    pass.set_pipeline(p);
+                }
                 pass.set_bind_group(2, group, &[skin.offset]);
                 pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
@@ -5414,6 +5495,40 @@ impl ZoneRenderer {
                     }
                     pass.set_bind_group(1, &a.textures[*tex], &[]);
                     pass.draw(range.clone(), 0..1);
+                }
+                if near.is_some() {
+                    pass.set_pipeline(&self.skin_pipeline);
+                }
+            }
+            // Its pieces in the air, from the model's corners and the taken triangles.
+            if let Some((piece, _, layout, clock)) = self.disint.draw_pipes() {
+                let now = self.disint.now();
+                let mut clocked = false;
+                for (_, a) in
+                    actors.iter().enumerate().filter(|(i, a)| a.mips <= done && a.refract.is_none() && solid(*i))
+                {
+                    let (Some(st), Some(skin)) = (
+                        a.dis.as_ref().filter(|d| d.pieces(now)),
+                        a.skin.as_ref().filter(|s| s.frame == self.pose_frame),
+                    ) else {
+                        continue;
+                    };
+                    if !clocked {
+                        gpu.queue.put(clock, 0, bytemuck::cast_slice(&[now, 0.0, 0.0, 0.0]));
+                        clocked = true;
+                    }
+                    let g = self.disint.piece_group(gpu, layout, poses, POSE_BINDING, st, clock);
+                    pass.set_pipeline(piece);
+                    pass.set_bind_group(2, &g, &[skin.offset]);
+                    pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
+                    pass.set_vertex_buffer(0, st.shared.slice(..));
+                    for (tex, range, wep) in &a.draws {
+                        if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &a.textures[*tex], &[]);
+                        pass.draw(range.clone(), 0..1);
+                    }
                 }
             }
             // The shine overlay: every batch of the actor again, its image mapped by the world normal.
@@ -5432,7 +5547,7 @@ impl ZoneRenderer {
                     bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                 );
                 pass.set_pipeline(&self.shine_pipeline);
-                pass.set_bind_group(3, self.shine_group(gpu, skin), &[(slot * SHINE_STRIDE) as u32]);
+                pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[(slot * SHINE_STRIDE) as u32]);
                 pass.set_bind_group(2, group, &[skin.offset]);
                 pass.set_bind_group(1, tex, &[]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
@@ -5658,7 +5773,7 @@ impl ZoneRenderer {
                         bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                     );
                     pass.set_pipeline(&self.shine_pipeline);
-                    pass.set_bind_group(3, self.shine_group(gpu, skin), &[(*shine_slot * SHINE_STRIDE) as u32]);
+                    pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[(*shine_slot * SHINE_STRIDE) as u32]);
                     pass.set_bind_group(1, tex, &[]);
                     for (_, range, wep) in &a.draws {
                         if shown(*wep) {
@@ -6653,7 +6768,7 @@ impl ZoneRenderer {
                     bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                 );
                 pass.set_pipeline(&self.shine_pipeline);
-                pass.set_bind_group(3, self.shine_group(gpu, skin), &[so as u32]);
+                pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[so as u32]);
                 pass.set_bind_group(1, tex, &[]);
                 for (_, range, wep) in &a.draws {
                     if shown(*wep) {

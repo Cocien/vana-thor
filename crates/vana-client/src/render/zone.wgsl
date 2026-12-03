@@ -895,6 +895,47 @@ fn skin(v: SkinIn) -> VertexOut {
     return out;
 }
 
+// PS2 Accuracy's disintegrate (render/disint.rs): each triangle's state, 8 vec4s ((taken, born, drift, 0), the world
+// corners, the world normals, the tumble rates; render/disint.wgsl takes them), and the clock in seconds.
+@group(2) @binding(3) var<storage, read> dis_tris: array<vec4<f32>>;
+@group(2) @binding(4) var<uniform> dis_clock: vec4<f32>;
+
+// x, then y, then z of a turn about each axis, applied z first (portfix's piece).
+fn dis_turn(a: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    let c = cos(a);
+    let s = sin(a);
+    var q = vec3<f32>(v.x * c.z - v.y * s.z, v.x * s.z + v.y * c.z, v.z);
+    q = vec3<f32>(q.x * c.y + q.z * s.y, q.y, q.z * c.y - q.x * s.y);
+    return vec3<f32>(q.x, q.y * c.x - q.z * s.x, q.y * s.x + q.z * c.x);
+}
+
+// A taken triangle as the PS2 throws it (mt00's `disg` element): 40 ticks, rising 0.012 a tick plus its drift
+// (y is down), shrinking from (0.8, 0.8, 1) to 0.02 about its corners summed x 0.333, tumbling at its rates. Others
+// collapse.
+@vertex
+fn vs_dis_piece(v: SkinIn, @builtin(vertex_index) vi: u32) -> VertexOut {
+    var out = skin(v);
+    let b = (vi / 3u) * 8u;
+    let head = dis_tris[b];
+    let t = (dis_clock.x - head.y) * 60.0;
+    if (head.x == 0.0 || t >= 40.0 || t < 0.0) {
+        out.clip = vec4<f32>(0.0);
+        return out;
+    }
+    let cen = (dis_tris[b + 1u].xyz + dis_tris[b + 2u].xyz + dis_tris[b + 3u].xyz) * 0.333;
+    let k = 1.0 - (1.0 - 0.02) * t / 40.0;
+    let spin = dis_tris[b + 7u].xyz * t;
+    let c = vi % 3u;
+    let q = dis_turn(spin, (dis_tris[b + 1u + c].xyz - cen) * vec3<f32>(0.8 * k, 0.8 * k, k));
+    let world = cen + q - vec3<f32>(0.0, (0.012 + head.z) * t, 0.0);
+    out.world = world;
+    out.clip = u.view_proj * vec4<f32>(world, 1.0);
+    out.depth = out.clip.w;
+    out.normal = dis_turn(spin, dis_tris[b + 4u + c].xyz);
+    out.shine = shine_texgen(out.lights.y, world, out.normal);
+    return out;
+}
+
 // The upscaler's actor motion (render/upscale): this frame's skinned position against last frame's, from the pose
 // region the actor had then (group 3 at its old offset; its current one when it was not posed), both through the
 // matrices without the jitter.

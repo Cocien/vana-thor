@@ -1357,6 +1357,10 @@ pub struct Effects {
     pub decal_version: u64,
     /// Footstep dust to start next tick: generator and actor; actors that left a footprint.
     dust: Vec<(Ref, u32)>,
+    /// PS2 Accuracy's disintegrate: triangles each actor lost in the frames read back since the last tick with the
+    /// centres of some, and seconds since its last smoke (`dis_bursts`).
+    dis_hits: HashMap<u32, (u32, Vec<Vec3>)>,
+    dis_smoke: HashMap<u32, f32>,
     prints: Vec<u32>,
     pub sound_cmds: Vec<sound::SoundCmd>,
     alive: HashSet<u32>,
@@ -1539,6 +1543,8 @@ impl Effects {
             gen_at: HashMap::new(),
             decal_version: 0,
             dust: Vec::new(),
+            dis_hits: HashMap::new(),
+            dis_smoke: HashMap::new(),
             prints: Vec::new(),
             sound_cmds: Vec::new(),
             alive: HashSet::new(),
@@ -2505,6 +2511,7 @@ impl Effects {
         self.knocks.extend(due.into_iter().map(|k| k.1));
         self.last_frame = Some(*f);
         self.start_dust(f, actors);
+        self.dis_bursts(f, actors);
         self.lives_done = false;
         self.first_run.clear();
         // Lives first, as each element's Exec does before its update stream.
@@ -4042,6 +4049,126 @@ mod tests {
         let c = fx.elems.iter().flatten().find(|c| c.quake.is_some()).expect("vib1's element");
         assert!(c.max_life > f.dt + 1.0 && c.life == c.max_life - f.dt, "{} of {}", c.life, c.max_life);
         assert!(!fx.quakes.is_empty() && fx.rumble > 0, "no kick in the frame it was made");
+    }
+
+    /// PS2 Accuracy's disintegrate: g000 of file 5069 (Kam'lanaut, ROM2/23/93) marks a sphere per live element on
+    /// its actor1 at the element's readback position, the radius keyed by 'brk0' over the element's t (update op
+    /// 0x6a, its slot bound by emission op 0x93); g000 of file 51230 (ROM/128/76) has no 0x6a: the record's radius.
+    #[test]
+    fn disintegrate_spheres() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::new(0.0, -2.0, -10.0),
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        for (file, keyed) in [(5069u32, true), (51230, false)] {
+            let Ok(bytes) = index.read(file) else { return };
+            let mut fx = Effects::new();
+            let lib = lib::Library::load(file, bytes).unwrap();
+            let node = lib.gens.iter().find(|g| &g.name == b"g000").unwrap().node;
+            let l = fx.reg.add(lib);
+            let i = fx.start((l, node), Owner::Zone).unwrap();
+            fx.insts[i].as_mut().unwrap().actors[0] = sched::Who::Actor(0x1234);
+            for _ in 0..20 {
+                fx.tick(&f, &NoActors);
+            }
+            use elem::{BACK_WORDS, back};
+            let mut words = vec![0u32; fx.elems.len() * BACK_WORDS];
+            for (e, c) in fx.elems.iter().enumerate() {
+                if let Some(c) = c {
+                    let r = &mut words[e * BACK_WORDS..][..BACK_WORDS];
+                    r[back::SERIAL] = c.serial;
+                    r[back::WORLD..back::WORLD + 3].copy_from_slice(&[1.0f32, 2.0, e as f32].map(f32::to_bits));
+                }
+            }
+            fx.take_back(&words);
+            let s = fx.dis_spheres();
+            assert!(!s.is_empty(), "file {file}: no sphere");
+            let x = fx.insts[i].as_ref().unwrap();
+            let base = x.streams[2].iter().find(|o| o.code == 0x65).unwrap().f32(3);
+            let key =
+                fx.reg.resolve(l, node, kind::KEYFRAME, u32::from_le_bytes(*b"brk0")).and_then(|r| fx.reg.keyframe(r));
+            assert_eq!(key.is_some(), keyed);
+            for (id, [x, y, z, r]) in s {
+                assert_eq!((id, x, y), (0x1234, 1.0, 2.0));
+                let c = fx.elems[z as usize].as_ref().unwrap();
+                let want = key.map_or(base, |k| k.sample(1.0 - c.life / c.max_life, false));
+                assert_eq!(r, want, "file {file}");
+            }
+        }
+    }
+
+    /// PS2 Accuracy's disintegrate smoke: triangles lost by jk01's actor (file 5036, the Shadow Lord) burst mt01, the
+    /// first op 0x3c child of the generator its op 0x65 names (g000, not run itself), once a 30 Hz frame, its parent
+    /// moved onto the broken triangle and put back after.
+    #[test]
+    fn disintegrate_smoke() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let Ok(bytes) = index.read(5036) else { return };
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::new(0.0, -2.0, -10.0),
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        let mut fx = Effects::new();
+        let lib = lib::Library::load(5036, bytes).unwrap();
+        let node = |n: &[u8; 4]| lib.gens.iter().find(|g| &g.name == n).unwrap().node;
+        let (jk01, g000, mt01) = (node(b"jk01"), node(b"g000"), node(b"mt01"));
+        let l = fx.reg.add(lib);
+        let i = fx.start((l, jk01), Owner::Zone).unwrap();
+        fx.insts[i].as_mut().unwrap().actors[0] = sched::Who::Actor(0x1234);
+        for _ in 0..10 {
+            fx.tick(&f, &NoActors);
+        }
+        // Readback positions for jk01's elements.
+        use elem::{BACK_WORDS, back};
+        let mut words = vec![0u32; fx.elems.len() * BACK_WORDS];
+        for (e, c) in fx.elems.iter().enumerate() {
+            if let Some(c) = c {
+                words[e * BACK_WORDS + back::SERIAL] = c.serial;
+            }
+        }
+        fx.take_back(&words);
+        let made =
+            |fx: &Effects, src| fx.insts.iter().flatten().filter(|x| x.src == src).map(|x| x.emitted).sum::<u32>();
+        let hit = vec![Vec3::new(1.0, 2.0, 3.0)];
+        // Another actor's triangles burst nothing.
+        fx.dis_hits(0x99, 5, hit.clone());
+        fx.tick(&f, &NoActors);
+        assert_eq!(made(&fx, (l, mt01)), 0);
+        let e = *fx.insts[i].as_ref().unwrap().live.back().unwrap();
+        let before = fx.elems[e as usize].as_ref().unwrap().back.unwrap().pos;
+        fx.dis_hits(0x1234, 5, hit.clone());
+        fx.tick(&f, &NoActors);
+        let first = made(&fx, (l, mt01));
+        assert!(first > 0, "mt01's smoke");
+        assert_eq!(made(&fx, (l, g000)), 0, "g000 itself is not run");
+        assert_eq!(fx.elems[e as usize].as_ref().unwrap().back.unwrap().pos, before, "the parent is put back");
+        // Within the same 30 Hz frame: held for the next.
+        fx.dis_hits(0x1234, 5, hit);
+        fx.tick(&f, &NoActors);
+        assert_eq!(made(&fx, (l, mt01)), first);
+        fx.tick(&f, &NoActors);
+        assert!(made(&fx, (l, mt01)) > first);
     }
 
     /// Op 0x46: the clone's axes come out as the view's (it faces the camera), at the element's world position.
