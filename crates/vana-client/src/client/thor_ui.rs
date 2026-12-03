@@ -77,6 +77,19 @@ pub struct Gesture {
     /// Where a finger lifted in this frame. A new press can share the frame, and Android reuses
     /// pointer id 0, so this is not `pos` (that is whichever finger is still down).
     pub lift: Option<[f32; 2]>,
+    /// Down, then up, of one contact. A lift followed by a new finger is the other order, even
+    /// when Android hands the new finger the same pointer id.
+    pub same_finger: bool,
+    /// The move of the finger that lifted, when a new finger also landed in this frame.
+    /// `pos` and `drag` then belong to the finger that is still down.
+    pub lifted_pos: Option<[f32; 2]>,
+    pub lifted_drag: Option<[f32; 2]>,
+    /// Where that finger went up. A later up of the new finger overwrites `lift`, and the up is
+    /// not always the last move.
+    pub lifted_up: Option<[f32; 2]>,
+    /// The tap of the finger that lifted before the latest down. A later up of the new finger
+    /// overwrites `tap`, so this one stays the key that was already held.
+    pub prior_tap: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -506,17 +519,46 @@ impl Model {
             self.inking = false;
             self.press = None;
         }
+        let mut tap_handled = false;
+        // Set when this batch closed a stroke because a new finger landed. That lift is not a key.
+        // A same-finger tap in the same batch still is: `prior_tap` is the stroke, `tap` is the key.
+        let mut stroke_lift = false;
         if self.inking {
-            if let Some(px) = g.pos {
+            let new_down = g.down.is_some();
+            // A new finger's `pos` is not this stroke. The lifted finger's samples are `lift`
+            // and, when a move shared the frame, `lifted_pos` / `lifted_drag`.
+            if new_down {
+                if let Some(px) = g.lifted_pos {
+                    self.push_live(at(px));
+                }
+                if let Some(px) = g.lifted_up {
+                    self.push_live(at(px));
+                }
+                // `lift` is the new finger when that finger also went up. It starts the next stroke.
+                // `lifted_up` is that point when the up was parked before the new finger replaced it.
+                if g.lifted_up.is_none()
+                    && !g.same_finger
+                    && let Some(px) = g.lift
+                {
+                    self.push_live(at(px));
+                }
+                if g.lifted_pos.is_none()
+                    && (g.same_finger || g.lift.is_none())
+                    && let Some(delta) = g.lifted_drag
+                {
+                    self.push_live_delta(delta, layout, screen);
+                }
+            } else if let Some(px) = g.pos {
                 self.live.push(at(px));
             } else if let Some(delta) = g.drag {
-                let last = self.live.last().copied().unwrap_or([0.0; 2]);
-                let sx = layout[0] as f32 / screen[0].max(1) as f32;
-                let sy = layout[1] as f32 / screen[1].max(1) as f32;
-                self.live.push([last[0] + delta[0] * sx, last[1] + delta[1] * sy]);
+                self.push_live_delta(delta, layout, screen);
+            }
+            if !new_down && let Some(px) = g.lift {
+                self.push_live(at(px));
             }
             let finger_up = g.held_ms.is_none() && g.down.is_none();
-            if g.cancelled || g.tap.is_some() || finger_up {
+            // A new down in this batch ends the stroke. The down below starts the next one.
+            if g.cancelled || g.tap.is_some() || finger_up || new_down {
                 if self.live.len() == 1 {
                     let p = self.live[0];
                     self.live.push([p[0] + 0.5, p[1]]);
@@ -535,22 +577,68 @@ impl Model {
                 self.inking = false;
                 self.press = None;
             }
-            return false;
+            if self.inking || !new_down {
+                return false;
+            }
+            stroke_lift = true;
+            // The finger still down is a new one. Its later lift types. This lift does not.
+            if !g.same_finger {
+                tap_handled = true;
+            }
         }
         // A new press in this frame must not throw away a trail that was never lifted.
         // `lift` is the finger that went up. Android reuses pointer id 0, so `pos` is the finger
         // still down, and comparing pointer ids cannot tell the two samples apart.
-        let mut tap_handled = false;
-        if g.down.is_some() && self.swiping {
-            if let Some(px) = g.lift {
+        // A down and an up of the same contact is a tap: that goes through the old order below
+        // (store the down, then type it). `g.lift` is that new finger when `same_finger` is set,
+        // so the word already on the keys takes `lifted_pos` instead.
+        let previous_finger = g.down.is_some() && (!g.same_finger || g.lifted_pos.is_some() || g.prior_tap.is_some());
+        if previous_finger && self.swiping {
+            if let Some(px) = g.lifted_pos {
                 self.push_trail_point(at(px));
             }
-            // The lift finished a word. This frame's tap is that lift, not a second key.
-            tap_handled = self.finish_swipe(true, true, w.as_deref_mut());
+            if let Some(px) = g.lifted_up {
+                self.push_trail_point(at(px));
+            }
+            if g.lifted_up.is_none()
+                && !g.same_finger
+                && let Some(px) = g.lift
+            {
+                self.push_trail_point(at(px));
+            }
+            // A lift that did not move is a tap. `moved` true would swallow that key.
+            // `tap` may already be the new finger; `prior_tap` is the one that lifted.
+            let old_was_tap = g.prior_tap.is_some() || (!g.same_finger && g.tap.is_some());
+            if old_was_tap {
+                let _ = self.finish_swipe(true, false, w.as_deref_mut());
+            } else {
+                let swallowed = self.finish_swipe(true, true, w.as_deref_mut());
+                // `tap` is the new finger when it also went up. Swallowing that key drops the letter.
+                if !g.same_finger {
+                    tap_handled = swallowed;
+                }
+            }
+        }
+        // The finger that lifted before this down. A same-finger tap still has its own `tap` afterwards.
+        if !stroke_lift && !tap_handled && g.prior_tap.is_some() && !g.cancelled && !g.long {
+            // `prior_tap` is a lift that did not move. `moved` is the new finger, so it must not cancel the delete.
+            if matches!(self.press, Some(Kind::Back)) && self.back_at.is_none() {
+                self.backspace(w.as_deref_mut());
+                self.back_at = Some(std::time::Instant::now());
+            }
+            if matches!(self.press, Some(Kind::Back)) {
+                self.press = None;
+            } else if let Some(kind) = self.press.take().or_else(|| g.prior_tap.and_then(|px| self.hit(at(px)))) {
+                self.act(kind, w.as_deref_mut(), span);
+            }
+            if !g.same_finger {
+                tap_handled = true;
+            }
         }
         // A's tap-up shares this frame with B's down. The tap belongs to the press already held.
         // Reading it after `down` stores B types B now, drops A, and B's own lift types B again.
-        if !tap_handled && g.down.is_some() && g.tap.is_some() && !g.cancelled && !g.long {
+        // A down and up of the same finger is not this: that tap is the key the down just stored.
+        if !g.same_finger && !tap_handled && g.down.is_some() && g.tap.is_some() && !g.cancelled && !g.long {
             if !g.moved && matches!(self.press, Some(Kind::Back)) && self.back_at.is_none() {
                 self.backspace(w.as_deref_mut());
                 self.back_at = Some(std::time::Instant::now());
@@ -561,6 +649,13 @@ impl Model {
                 self.act(kind, w.as_deref_mut(), span);
             }
             tap_handled = true;
+        }
+        // The lifted finger's last movement, before the new press replaces `press`.
+        if !g.cancelled
+            && g.down.is_some()
+            && let Some(delta) = g.lifted_drag
+        {
+            self.scroll_by(delta, layout, screen);
         }
         if let Some(px) = g.down {
             let p = at(px);
@@ -578,20 +673,35 @@ impl Model {
                 self.arm_swipe(p);
             }
         }
-        if let Some(delta) = g.drag
-            && self.help.is_none()
-        {
-            let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
-            if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
-                self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
-            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) {
-                let max = (self.list_len as f32 - self.list_rows).max(0.0);
-                self.scroll = (self.scroll - dy / self.row_h.max(1.0)).clamp(0.0, max);
+        // Down and up of the finger that just landed. `lift` is that finger, not the stroke already closed.
+        if self.inking && g.same_finger {
+            if let Some(px) = g.pos {
+                self.push_live(at(px));
             }
+            if let Some(px) = g.lift {
+                self.push_live(at(px));
+            }
+            if self.live.len() == 1 {
+                let p = self.live[0];
+                self.live.push([p[0] + 0.5, p[1]]);
+            }
+            if self.live.len() >= 2 {
+                if self.strokes.len() >= 32 {
+                    self.strokes.remove(0);
+                }
+                self.strokes.push(std::mem::take(&mut self.live));
+                self.arm_recognize();
+            } else {
+                self.live.clear();
+            }
+            self.inking = false;
+            self.press = None;
+            // The lift is the end of the stroke, not a key under the pad.
+            tap_handled = true;
         }
         if let Some(delta) = g.drag {
-            let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
             let dx = delta[0] * layout[0] as f32 / screen[0].max(1) as f32;
+            let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
             if self.swiping {
                 if let Some(px) = g.pos {
                     self.push_trail_point(at(px));
@@ -600,32 +710,7 @@ impl Model {
                     self.push_trail_point([last[0] + dx, last[1] + dy]);
                 }
             }
-            match self.press {
-                Some(
-                    Kind::Char(_)
-                    | Kind::Shift
-                    | Kind::Caps
-                    | Kind::Sym
-                    | Kind::Space
-                    | Kind::Back
-                    | Kind::Enter
-                    | Kind::Channel(_)
-                    | Kind::Recent(_)
-                    | Kind::Pin(_),
-                ) if self.keys_overflow && !self.swiping => {
-                    self.key_scroll = (self.key_scroll - dy).clamp(0.0, self.key_max);
-                }
-                Some(Kind::Gear(_)) => self.gear_scroll = (self.gear_scroll - dy).clamp(0.0, self.gear_max),
-                Some(Kind::Status) => self.status_scroll = (self.status_scroll - dy).clamp(0.0, self.status_max),
-                Some(Kind::Bag(_)) if self.bag_rail => {
-                    self.bag_scroll = (self.bag_scroll - dy).clamp(0.0, self.bag_max);
-                }
-                Some(Kind::Bag(_)) => self.bag_scroll = (self.bag_scroll - dx).clamp(0.0, self.bag_max),
-                Some(Kind::Tab(_)) if self.menu_open => {
-                    self.menu_scroll = (self.menu_scroll - dy).clamp(0.0, self.menu_max);
-                }
-                _ => {}
-            }
+            self.scroll_by(delta, layout, screen);
         }
         // A tap deletes once, on release. A hold starts repeating at 380 ms and only while the
         // finger has not moved, so a drag that begins on Back does not erase a character first.
@@ -644,8 +729,10 @@ impl Model {
             self.swiping = false;
             self.trail.clear();
         }
-        // A tap beside a new press is the finger that lifted. The new finger is still down.
-        let swiped = self.finish_swipe((finger_up || g.tap.is_some()) && g.down.is_none(), g.moved, w.as_deref_mut());
+        // A same-finger tap (down, then up) finishes here, after the down was stored.
+        // A lift beside a new press does not: that would end the swipe the new finger just started.
+        let release = if g.same_finger { true } else { (finger_up || g.tap.is_some()) && g.down.is_none() };
+        let swiped = self.finish_swipe(release, g.moved, w.as_deref_mut());
         if swiped {
             self.press = None;
         }
@@ -847,6 +934,63 @@ impl Model {
         let placed = thor_logic::keys_layout(layout, area, search, self.sym, chips);
         let (id, _) = placed.keys.get(index as usize)?;
         Some(key_kind(*id, self.shift || self.caps))
+    }
+
+    fn push_live(&mut self, p: [f32; 2]) {
+        if self.live.last().is_none_or(|q| (q[0] - p[0]).abs() > 0.2 || (q[1] - p[1]).abs() > 0.2) {
+            self.live.push(p);
+        }
+    }
+
+    fn push_live_delta(&mut self, delta: [f32; 2], layout: [u32; 2], screen: [u32; 2]) {
+        let last = self.live.last().copied().unwrap_or([0.0; 2]);
+        let sx = layout[0] as f32 / screen[0].max(1) as f32;
+        let sy = layout[1] as f32 / screen[1].max(1) as f32;
+        self.live.push([last[0] + delta[0] * sx, last[1] + delta[1] * sy]);
+    }
+
+    /// A finger drag. Lists, the keyboard, and the map all read it. The picture is drawn at
+    /// `-map_pan`, so subtracting the delta makes the map follow the finger.
+    fn scroll_by(&mut self, delta: [f32; 2], layout: [u32; 2], screen: [u32; 2]) {
+        let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
+        let dx = delta[0] * layout[0] as f32 / screen[0].max(1) as f32;
+        if self.help.is_none() {
+            if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
+                self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
+            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) {
+                let max = (self.list_len as f32 - self.list_rows).max(0.0);
+                self.scroll = (self.scroll - dy / self.row_h.max(1.0)).clamp(0.0, max);
+            } else if self.tab == 0 && self.press.is_none() {
+                self.map_pan[0] = (self.map_pan[0] - dx).clamp(-400.0, 400.0);
+                self.map_pan[1] = (self.map_pan[1] - dy).clamp(-400.0, 400.0);
+            }
+        }
+        match self.press {
+            Some(
+                Kind::Char(_)
+                | Kind::Shift
+                | Kind::Caps
+                | Kind::Sym
+                | Kind::Space
+                | Kind::Back
+                | Kind::Enter
+                | Kind::Channel(_)
+                | Kind::Recent(_)
+                | Kind::Pin(_),
+            ) if self.keys_overflow && !self.swiping => {
+                self.key_scroll = (self.key_scroll - dy).clamp(0.0, self.key_max);
+            }
+            Some(Kind::Gear(_)) => self.gear_scroll = (self.gear_scroll - dy).clamp(0.0, self.gear_max),
+            Some(Kind::Status) => self.status_scroll = (self.status_scroll - dy).clamp(0.0, self.status_max),
+            Some(Kind::Bag(_)) if self.bag_rail => {
+                self.bag_scroll = (self.bag_scroll - dy).clamp(0.0, self.bag_max);
+            }
+            Some(Kind::Bag(_)) => self.bag_scroll = (self.bag_scroll - dx).clamp(0.0, self.bag_max),
+            Some(Kind::Tab(_)) if self.menu_open => {
+                self.menu_scroll = (self.menu_scroll - dy).clamp(0.0, self.menu_max);
+            }
+            _ => {}
+        }
     }
 
     fn pad_scroll(&mut self, rx: f32, ry: f32, dt: f32) {
@@ -1133,6 +1277,14 @@ impl Model {
     pub(super) fn drop_swipe_for_send(&mut self) {
         self.clear_swipe_offer();
         self.swipe_hold.clear();
+    }
+
+    /// Game Enter never reaches `commit_pending` when handwriting is off. Search and a tell name
+    /// are not that send, so they keep the swipe the same way `commit_pending` does.
+    pub(super) fn drop_swipe_for_game_enter(&mut self) {
+        if self.tell.is_none() && !self.typing_search() {
+            self.drop_swipe_for_send();
+        }
     }
 
     /// The line context went away (another tab, a chip, search). A parked swipe must not land later.
@@ -4169,9 +4321,433 @@ mod tests {
         m.swipe_alts = vec!["cute".into()];
         m.swipe_hold = vec![vec!["haste".into()]];
         // The game's Enter returns before `commit_pending` when handwriting is off.
-        m.drop_swipe_for_send();
+        m.drop_swipe_for_game_enter();
         assert!(m.swipe_word.is_empty() && m.swipe_alts.is_empty() && m.swipe_hold.is_empty());
         assert_eq!(m.commit_ink(None, false), InkCommit::Done);
         assert!(m.swipe_word.is_empty(), "the parked swipe is not flushed into the line");
+
+        // Search is not that send. The swipe stays, as `commit_pending` already keeps it.
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe_word = "cure ".into();
+        m.swipe_alts = vec!["cute".into()];
+        m.swipe_hold = vec![vec!["haste".into()]];
+        m.drop_swipe_for_game_enter();
+        assert_eq!(m.swipe_word, "cure ");
+        assert_eq!(m.swipe_alts, vec!["cute".to_string()]);
+        assert_eq!(m.swipe_hold, vec![vec!["haste".to_string()]]);
+
+        let mut m = Model::new();
+        m.tell = Some("bob".into());
+        m.swipe_word = "cure ".into();
+        m.swipe_alts = vec!["cute".into()];
+        m.swipe_hold = vec![vec!["haste".into()]];
+        m.drop_swipe_for_game_enter();
+        assert_eq!(m.swipe_word, "cure ");
+        assert_eq!(m.swipe_hold.len(), 1);
+    }
+
+    #[test]
+    fn one_frame_taps_type_hello_world() {
+        use super::super::thor::{Pointers, TouchEv, gesture_from_batch};
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = true;
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_swipe = true;
+        let mut span = 1.0;
+        let box_ = [400u32, 400];
+        let keys = ['h', 'e', 'l', 'o', 'w', 'r', 'd', ' '];
+        for (i, ch) in keys.iter().enumerate() {
+            let kind = if *ch == ' ' { Kind::Space } else { Kind::Char(*ch) };
+            m.hits.push(([i as f32 * 24.0, 0.0, 20.0, 20.0], kind));
+        }
+        let mut pointers = Pointers::default();
+        let phrase = "hello world";
+        for ch in phrase.chars() {
+            let i = keys.iter().position(|c| *c == ch).unwrap();
+            let x = i as f32 * 24.0 + 10.0;
+            let y = 10.0;
+            let g = gesture_from_batch(
+                &mut pointers,
+                vec![TouchEv { action: 0, id: 0, x, y, tool: 1 }, TouchEv { action: 1, id: 0, x, y, tool: 1 }],
+                false,
+                Some(&mut span),
+            );
+            assert!(g.same_finger, "down then up of one finger is that key");
+            assert!(g.down.is_some() && g.tap.is_some());
+            m.apply(None, &mut cfg, &g, box_, box_, &mut span);
+            assert!(m.press.is_none(), "the highlight stays up after {ch}");
+            assert!(!m.swiping, "a tap must not leave a swipe armed after {ch}");
+        }
+        assert_eq!(m.search, phrase);
+        assert!(m.swipe_word.is_empty(), "taps are not a swipe: {}", m.swipe_word);
+    }
+
+    #[test]
+    fn a_lift_and_a_full_tap_in_one_batch_types_both_keys() {
+        use super::super::thor::{Pointers, TouchEv, gesture_from_batch};
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = true;
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Char('a')));
+        m.hits.push(([40.0, 0.0, 20.0, 20.0], Kind::Char('b')));
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_swipe = true;
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let mut pointers = Pointers::default();
+        let down = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 0, id: 0, x: 10.0, y: 10.0, tool: 1 }],
+            false,
+            Some(&mut span),
+        );
+        m.apply(None, &mut cfg, &down, box_, box_, &mut span);
+        assert!(matches!(m.press, Some(Kind::Char('a'))));
+        // A's lift and B's whole tap arrive together. B must still be typed, and A must not be lost.
+        let g = gesture_from_batch(
+            &mut pointers,
+            vec![
+                TouchEv { action: 1, id: 0, x: 10.0, y: 10.0, tool: 1 },
+                TouchEv { action: 0, id: 0, x: 50.0, y: 10.0, tool: 1 },
+                TouchEv { action: 1, id: 0, x: 50.0, y: 10.0, tool: 1 },
+            ],
+            false,
+            Some(&mut span),
+        );
+        assert!(g.same_finger, "B went down and up");
+        assert!(g.prior_tap.is_some(), "A's tap is kept beside B's");
+        m.apply(None, &mut cfg, &g, box_, box_, &mut span);
+        assert_eq!(m.search, "ab");
+        assert!(m.press.is_none());
+        assert!(!m.swiping);
+        assert!(m.swipe_word.is_empty(), "neither tap is a swipe: {}", m.swipe_word);
+    }
+
+    #[test]
+    fn a_drag_release_and_a_tap_in_one_batch_still_types_the_key() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = true;
+        m.swiping = true;
+        m.press = Some(Kind::Char('a'));
+        m.trail = vec![[0.0, 10.0], [40.0, 10.0]];
+        m.swipe_key = 8.0;
+        m.hits.push(([40.0, 0.0, 20.0, 20.0], Kind::Char('b')));
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_swipe = true;
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        // The drag is long enough to swallow A. B went down and up in the same batch, so B is still typed.
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture {
+                down: Some([50.0, 10.0]),
+                tap: Some([50.0, 10.0]),
+                lift: Some([50.0, 10.0]),
+                lifted_pos: Some([40.0, 10.0]),
+                same_finger: true,
+                ..Gesture::default()
+            },
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.search, "b");
+        assert!(m.press.is_none());
+        assert!(!m.swiping);
+        assert!(m.swipe_word.is_empty(), "the drag did not decode: {}", m.swipe_word);
+    }
+
+    #[test]
+    fn a_non_moving_lift_beside_a_new_press_still_types() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = true;
+        m.swiping = true;
+        m.press = Some(Kind::Char('a'));
+        m.trail = vec![[10.0, 10.0]];
+        m.swipe_key = 8.0;
+        m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Char('a')));
+        m.hits.push(([40.0, 0.0, 30.0, 30.0], Kind::Char('b')));
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_swipe = true;
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        // 10px of jitter is under the 12px slide threshold, so the lift is a tap. Two points that
+        // far apart are still long enough for a swipe if the lift is treated as a drag.
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture {
+                down: Some([50.0, 10.0]),
+                tap: Some([20.0, 10.0]),
+                lift: Some([20.0, 10.0]),
+                held_ms: Some(30),
+                ..Gesture::default()
+            },
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.search, "a");
+        assert!(matches!(m.press, Some(Kind::Char('b'))));
+        assert!(m.swipe_word.is_empty(), "jitter is not a word: {}", m.swipe_word);
+    }
+
+    #[test]
+    fn a_new_down_keeps_the_last_ink_sample_and_closes_the_stroke() {
+        use super::super::thor::{Pointers, TouchEv, gesture_from_batch};
+        let mut pointers = Pointers::default();
+        let mut span = 1.0;
+        let _ = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 0, id: 1, x: 5.0, y: 5.0, tool: 2 }],
+            false,
+            Some(&mut span),
+        );
+        let g = gesture_from_batch(
+            &mut pointers,
+            vec![
+                TouchEv { action: 2, id: 1, x: 40.0, y: 8.0, tool: 2 },
+                TouchEv { action: 1, id: 1, x: 40.0, y: 8.0, tool: 2 },
+                TouchEv { action: 0, id: 2, x: 10.0, y: 70.0, tool: 2 },
+            ],
+            false,
+            Some(&mut span),
+        );
+        assert_eq!(g.lift, Some([40.0, 8.0]));
+        assert_eq!(g.lifted_pos, Some([40.0, 8.0]));
+        assert!(g.lifted_drag.is_some(), "the move before the new down is kept");
+        assert!(g.pos.is_none(), "the lifted point is not the new finger");
+        assert!(!g.same_finger);
+
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.write = true;
+        m.tab = 4;
+        m.ink_state = 5;
+        m.inking = true;
+        m.press = Some(Kind::Pad);
+        m.live = vec![[5.0, 5.0]];
+        m.pad_rect = [0.0, 0.0, 100.0, 100.0];
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_handwriting = true;
+        let box_ = [100u32, 100];
+        m.apply(None, &mut cfg, &g, box_, box_, &mut span);
+        assert_eq!(m.strokes.len(), 1, "the stroke closes when the next finger lands");
+        assert!(
+            m.strokes[0].iter().any(|p| (p[0] - 40.0).abs() < 0.5 && (p[1] - 8.0).abs() < 0.5),
+            "the lift is the last sample: {:?}",
+            m.strokes[0]
+        );
+        assert!(m.inking, "the new down starts the next stroke");
+        assert_eq!(m.live, vec![[10.0, 70.0]]);
+    }
+
+    #[test]
+    fn a_new_stroke_that_also_lifts_keeps_its_own_sample() {
+        use super::super::thor::{Pointers, TouchEv, gesture_from_batch};
+        let mut pointers = Pointers::default();
+        let mut span = 1.0;
+        let _ = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 0, id: 1, x: 5.0, y: 5.0, tool: 2 }],
+            false,
+            Some(&mut span),
+        );
+        let g = gesture_from_batch(
+            &mut pointers,
+            vec![
+                TouchEv { action: 2, id: 1, x: 40.0, y: 8.0, tool: 2 },
+                TouchEv { action: 1, id: 1, x: 40.0, y: 8.0, tool: 2 },
+                TouchEv { action: 0, id: 2, x: 10.0, y: 70.0, tool: 2 },
+                TouchEv { action: 1, id: 2, x: 18.0, y: 74.0, tool: 2 },
+            ],
+            false,
+            Some(&mut span),
+        );
+        assert!(g.same_finger, "the new stylus went down and up");
+        assert_eq!(g.lift, Some([18.0, 74.0]), "lift is the finger that is up, not the one already parked");
+
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.write = true;
+        m.tab = 4;
+        m.ink_state = 5;
+        m.inking = true;
+        m.press = Some(Kind::Pad);
+        m.live = vec![[5.0, 5.0]];
+        m.pad_rect = [0.0, 0.0, 100.0, 100.0];
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_handwriting = true;
+        let box_ = [100u32, 100];
+        m.apply(None, &mut cfg, &g, box_, box_, &mut span);
+        assert_eq!(m.strokes.len(), 2, "both strokes close: {:?}", m.strokes);
+        assert!(
+            m.strokes[0].iter().any(|p| (p[0] - 40.0).abs() < 0.5 && (p[1] - 8.0).abs() < 0.5),
+            "the first stroke keeps its own lift: {:?}",
+            m.strokes[0]
+        );
+        assert!(
+            m.strokes[0].iter().all(|p| (p[0] - 18.0).abs() > 0.5 || (p[1] - 74.0).abs() > 0.5),
+            "the new lift stays off the first stroke: {:?}",
+            m.strokes[0]
+        );
+        assert!(
+            m.strokes[1].iter().any(|p| (p[0] - 18.0).abs() < 0.5 && (p[1] - 74.0).abs() < 0.5),
+            "the second stroke keeps its lift: {:?}",
+            m.strokes[1]
+        );
+        assert!(!m.inking);
+        assert!(m.live.is_empty());
+    }
+
+    #[test]
+    fn an_up_off_the_last_move_stays_on_the_stroke_that_closed() {
+        use super::super::thor::{Pointers, TouchEv, gesture_from_batch};
+        let mut pointers = Pointers::default();
+        let mut span = 1.0;
+        let _ = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 0, id: 1, x: 5.0, y: 5.0, tool: 2 }],
+            false,
+            Some(&mut span),
+        );
+        let g = gesture_from_batch(
+            &mut pointers,
+            vec![
+                TouchEv { action: 2, id: 1, x: 40.0, y: 8.0, tool: 2 },
+                TouchEv { action: 1, id: 1, x: 40.0, y: 30.0, tool: 2 },
+                TouchEv { action: 0, id: 2, x: 10.0, y: 70.0, tool: 2 },
+                TouchEv { action: 1, id: 2, x: 18.0, y: 74.0, tool: 2 },
+            ],
+            false,
+            Some(&mut span),
+        );
+        assert!(g.same_finger);
+        assert_eq!(g.lifted_pos, Some([40.0, 8.0]));
+        assert_eq!(g.lifted_up, Some([40.0, 30.0]), "the up is not the last move");
+        assert_eq!(g.lift, Some([18.0, 74.0]));
+
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.write = true;
+        m.tab = 4;
+        m.ink_state = 5;
+        m.inking = true;
+        m.press = Some(Kind::Pad);
+        m.live = vec![[5.0, 5.0]];
+        m.pad_rect = [0.0, 0.0, 100.0, 100.0];
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_handwriting = true;
+        let box_ = [100u32, 100];
+        m.apply(None, &mut cfg, &g, box_, box_, &mut span);
+        assert!(
+            m.strokes[0].iter().any(|p| (p[0] - 40.0).abs() < 0.5 && (p[1] - 30.0).abs() < 0.5),
+            "the closed stroke keeps the up: {:?}",
+            m.strokes[0]
+        );
+        assert!(
+            m.strokes[0].iter().all(|p| (p[0] - 18.0).abs() > 0.5 || (p[1] - 74.0).abs() > 0.5),
+            "the new lift stays off the first stroke: {:?}",
+            m.strokes[0]
+        );
+        assert!(
+            m.strokes[1].iter().any(|p| (p[0] - 18.0).abs() < 0.5 && (p[1] - 74.0).abs() < 0.5),
+            "the second stroke keeps its own up: {:?}",
+            m.strokes[1]
+        );
+    }
+
+    #[test]
+    fn a_back_tap_deletes_when_the_next_finger_slides() {
+        use super::super::thor::{Pointers, TouchEv, gesture_from_batch};
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.search = "ab".into();
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Back));
+        m.hits.push(([40.0, 0.0, 20.0, 20.0], Kind::Char('c')));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let mut pointers = Pointers::default();
+        let down = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 0, id: 0, x: 10.0, y: 10.0, tool: 1 }],
+            false,
+            Some(&mut span),
+        );
+        m.apply(None, &mut cfg, &down, box_, box_, &mut span);
+        assert!(matches!(m.press, Some(Kind::Back)));
+        let g = gesture_from_batch(
+            &mut pointers,
+            vec![
+                TouchEv { action: 1, id: 0, x: 10.0, y: 10.0, tool: 1 },
+                TouchEv { action: 0, id: 0, x: 50.0, y: 10.0, tool: 1 },
+                TouchEv { action: 2, id: 0, x: 80.0, y: 40.0, tool: 1 },
+            ],
+            false,
+            Some(&mut span),
+        );
+        assert!(g.prior_tap.is_some(), "Back went up before the slide");
+        assert!(g.moved, "the new finger slid");
+        m.apply(None, &mut cfg, &g, box_, box_, &mut span);
+        assert_eq!(m.search, "a");
+    }
+
+    #[test]
+    fn a_lifted_drag_still_scrolls_the_list_and_pans_the_map() {
+        let mut m = Model::new();
+        m.tab = 3;
+        m.press = Some(Kind::List);
+        m.list_len = 20;
+        m.list_rows = 5.0;
+        m.row_h = 20.0;
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Char('a')));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture {
+                down: Some([10.0, 10.0]),
+                lifted_drag: Some([0.0, -40.0]),
+                held_ms: Some(20),
+                ..Gesture::default()
+            },
+            box_,
+            box_,
+            &mut span,
+        );
+        assert!((m.scroll - 2.0).abs() < 0.01, "the list keeps the movement before the new press: {}", m.scroll);
+
+        let mut m = Model::new();
+        m.tab = 0;
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Zoom(1)));
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture {
+                down: Some([10.0, 10.0]),
+                lifted_drag: Some([30.0, -10.0]),
+                held_ms: Some(20),
+                ..Gesture::default()
+            },
+            box_,
+            box_,
+            &mut span,
+        );
+        assert!((m.map_pan[0] - -30.0).abs() < 0.01, "the map keeps the pan before the new press: {:?}", m.map_pan);
+        assert!((m.map_pan[1] - 10.0).abs() < 0.01, "{:?}", m.map_pan);
     }
 }

@@ -99,17 +99,17 @@ unsafe extern "C" {
 
 #[cfg(any(test, target_os = "android"))]
 #[derive(Clone, Copy)]
-struct TouchEv {
-    action: i32,
-    id: i32,
-    x: f32,
-    y: f32,
+pub(crate) struct TouchEv {
+    pub(crate) action: i32,
+    pub(crate) id: i32,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
     /// 1 finger, 2 stylus, 4 eraser.
-    tool: u8,
+    pub(crate) tool: u8,
 }
 
 #[cfg(any(test, target_os = "android"))]
-struct Pointers {
+pub(crate) struct Pointers {
     pos: HashMap<i32, egui::Pos2>,
     primary: Option<i32>,
     /// Distance of the pinch, and the two pointer ids that started it. A later finger does not join the pair.
@@ -341,7 +341,7 @@ pub(super) fn after_frame(
         }
     }
     let stored = stored_span(phase, cfg);
-    // A saved span outside 128..512 is shown wide, and a later pinch stays on the companion. It is not written
+    // A saved span outside 48..512 is shown wide, and a later pinch stays on the companion. It is not written
     // back onto the minimap. A span already in range still is: the two zooms share one number, as before.
     let outside = !span_in_range(stored);
     if !outside {
@@ -844,6 +844,7 @@ fn facing_of(phase: &Phase) -> f32 {
 }
 
 /// One map dot. The notable-monster name is the catalog entry for the full server id.
+#[cfg(any(test, target_os = "android"))]
 fn dot_of(id: u32, x: f32, z: f32, kind: super::thor_ui::Mark, target: bool) -> super::thor_ui::Dot {
     super::thor_ui::Dot { x, z, kind, target, nm: super::nmcat::name(id) }
 }
@@ -962,8 +963,8 @@ fn stylus_is_primary(pointers: &Pointers) -> bool {
 
 #[cfg(any(test, target_os = "android"))]
 fn contacts_cancel(pointers: &Pointers) -> bool {
-    // The primary already lifted. A finger still in the map is not a second pointer on that gesture.
-    if pointers.primary.is_none() {
+    // One finger left after the primary lifts is not a second pointer. Two fingers still pinch.
+    if pointers.pos.len() < 2 {
         return false;
     }
     let primary_tool = pointers.primary.and_then(|id| pointers.tool.get(&id).copied()).unwrap_or(0);
@@ -988,7 +989,7 @@ fn take_touches(pointers: &mut Pointers, span: Option<&mut f32>) -> super::thor_
 }
 
 #[cfg(any(test, target_os = "android"))]
-fn gesture_from_batch(
+pub(crate) fn gesture_from_batch(
     pointers: &mut Pointers,
     batch: Vec<TouchEv>,
     reset: bool,
@@ -1000,6 +1001,8 @@ fn gesture_from_batch(
         *pointers = Pointers::default();
         gesture.cancelled = true;
     }
+    // Down-then-up of one id is a tap. Up-then-down is a new finger, even when the id is reused.
+    let mut down_id: Option<i32> = None;
     for t in batch {
         let p = egui::pos2(t.x, t.y);
         // A stylus is drawing. A finger beside it is a palm: it does not pinch, scroll, or cancel the swipe.
@@ -1058,9 +1061,22 @@ fn gesture_from_batch(
                     pointers.long_armed = false;
                     pointers.long_sent = false;
                     gesture.down = Some([t.x, t.y]);
-                    // This finger just landed. `pos` and `drag` still describe the one that lifted.
+                    // `pos` and `drag` still describe the finger that lifted. Park them, then start
+                    // this finger clean. A later up of this finger must not look like that lift.
+                    if gesture.lift.is_some() {
+                        gesture.same_finger = false;
+                        // A later up of this new finger overwrites `tap`. Keep the key that lifted.
+                        gesture.prior_tap = gesture.tap;
+                    }
+                    if gesture.lift.is_some() || gesture.pos.is_some() || gesture.drag.is_some() {
+                        gesture.lifted_pos = gesture.pos.or(gesture.lift);
+                        // The up can sit off the last move. The new finger's up replaces `lift`.
+                        gesture.lifted_up = gesture.lift;
+                        gesture.lifted_drag = gesture.drag;
+                    }
                     gesture.pos = None;
                     gesture.drag = None;
+                    down_id = Some(t.id);
                 } else if pointers.down && pointers.pos.len() >= 2 && contacts_cancel(pointers) {
                     // A second finger is a pinch, not a click. The swipe must not decode this trail.
                     // A finger beside a stylus is a palm and is not this second pointer.
@@ -1077,6 +1093,7 @@ fn gesture_from_batch(
             3 => {
                 *pointers = Pointers::default();
                 gesture = super::thor_ui::Gesture { cancelled: true, ..Default::default() };
+                down_id = None;
             }
             1 | 6 => {
                 let lifting = pointers.primary == Some(t.id);
@@ -1091,6 +1108,11 @@ fn gesture_from_batch(
                     gesture.lift = Some([t.x, t.y]);
                     pointers.down = false;
                     pointers.primary = None;
+                    // Down, then up, and nobody else is still down. This is that contact even when
+                    // a different finger lifted earlier in the batch (`prior_tap`).
+                    if down_id == Some(t.id) && pointers.pos.is_empty() {
+                        gesture.same_finger = true;
+                    }
                 }
                 let pair_gone = pointers
                     .pinch_ids
@@ -1661,7 +1683,8 @@ pub(super) fn append_pending_ink(world: &mut super::World) -> bool {
         let _ = take_ink();
         // Chips and a swipe still waiting would otherwise survive onto the next line.
         // `commit_pending` is not reached, and calling it would flush the swipe into this send.
-        g.model.drop_swipe_for_send();
+        // Search and tell use that function's guard: they are not this send.
+        g.model.drop_swipe_for_game_enter();
         return true;
     }
     // A result that finished since the last companion frame is part of this line.
@@ -2077,7 +2100,65 @@ mod tests {
         assert_eq!(g.lift, Some([30.0, 5.0]));
         assert_eq!(g.down, Some([8.0, 40.0]));
         assert!(g.pos.is_none(), "the lifted finger's point is not the new finger's pos");
+        assert_eq!(g.lifted_pos, Some([30.0, 5.0]), "the move is kept for the stroke and the drag");
+        assert_eq!(g.lifted_drag, Some([29.0, 4.0]));
+        assert!(g.drag.is_none());
+        assert!(!g.same_finger, "up then down is a new finger");
         assert_eq!(g.pointer, 0);
+    }
+
+    #[test]
+    fn a_pinch_keeps_going_after_the_primary_lifts() {
+        let mut pointers = Pointers::default();
+        let mut span = 160.0;
+        let _ = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 0, id: 1, x: 0.0, y: 0.0, tool: 1 }],
+            false,
+            Some(&mut span),
+        );
+        let g = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 5, id: 2, x: 80.0, y: 0.0, tool: 1 }],
+            false,
+            Some(&mut span),
+        );
+        assert!(g.second);
+        let _ = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 5, id: 3, x: 0.0, y: 80.0, tool: 1 }],
+            false,
+            Some(&mut span),
+        );
+        let g = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 6, id: 1, x: 0.0, y: 0.0, tool: 1 }],
+            false,
+            Some(&mut span),
+        );
+        assert!(pointers.primary.is_none());
+        assert_eq!(pointers.pos.len(), 2);
+        assert!(g.second, "two fingers left after the primary lifts are still a pinch");
+        let before = span;
+        let g = gesture_from_batch(
+            &mut pointers,
+            vec![
+                TouchEv { action: 2, id: 2, x: 80.0, y: 0.0, tool: 1 },
+                TouchEv { action: 2, id: 3, x: 0.0, y: 80.0, tool: 1 },
+            ],
+            false,
+            Some(&mut span),
+        );
+        assert!(pointers.pinch.is_some(), "the remaining pair starts a pinch");
+        assert!(!g.cancelled);
+        assert_eq!(span, before, "the first sample of the new pair does not zoom");
+        let _ = gesture_from_batch(
+            &mut pointers,
+            vec![TouchEv { action: 2, id: 2, x: 200.0, y: 0.0, tool: 1 }],
+            false,
+            Some(&mut span),
+        );
+        assert!(span < before, "the pinch keeps zooming after the primary lifts: {span} vs {before}");
     }
 
     /// Retail's equip grid: main/sub/range/ammo on the top row, feet at the bottom right.

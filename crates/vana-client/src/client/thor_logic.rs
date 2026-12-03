@@ -1333,7 +1333,8 @@ pub fn place_labels(dots: &[(f32, f32, f32, f32)], line_h: f32) -> Vec<Option<(f
         let w = w.max(8.0);
         let h = line_h;
         // 12px clears the player arrow (it reaches about 10px from the dot). A label at +5 starts under it.
-        let candidates = [(x + 12.0, y - h), (x + 12.0, y + 2.0), (x - w - 4.0, y - h), (x + 12.0, y - h * 2.0)];
+        // The left spot is the same 12px clear of the arrow. At -4 the text crosses it.
+        let candidates = [(x + 12.0, y - h), (x + 12.0, y + 2.0), (x - w - 12.0, y - h), (x + 12.0, y - h * 2.0)];
         for (lx, ly) in candidates {
             let r = Box4 { x: lx, y: ly, w, h };
             if placed.iter().all(|p| !overlap(*p, r)) {
@@ -1907,5 +1908,25 @@ mod tests {
         assert_eq!(at[1], Some((22.0, -2.0)));
         assert!(at[0].is_some());
         assert_ne!(at[0], at[1]);
+    }
+
+    #[test]
+    fn a_label_left_of_the_dot_clears_the_arrow() {
+        // The two spots on the right are taken. The third sits left of the dot, clear of the arrow.
+        let w = 40.0;
+        let h = 12.0;
+        let dots = [(0.0, 0.0, 1.0, w), (0.0, 0.0, 2.0, w), (0.0, 0.0, 3.0, w)];
+        let at = place_labels(&dots, h);
+        assert_eq!(at[0], Some((12.0, -h)));
+        assert_eq!(at[1], Some((12.0, 2.0)));
+        assert_eq!(at[2], Some((-w - 12.0, -h)));
+        let (x, y) = at[2].unwrap();
+        let label = [x, y, w, h];
+        let arrow = [-10.0, -10.0, 20.0, 20.0];
+        let overlap = label[0] < arrow[0] + arrow[2]
+            && arrow[0] < label[0] + label[2]
+            && label[1] < arrow[1] + arrow[3]
+            && arrow[1] < label[1] + label[3];
+        assert!(!overlap, "label {label:?} sits on the player arrow {arrow:?}");
     }
 }
