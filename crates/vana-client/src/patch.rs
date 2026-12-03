@@ -1199,8 +1199,9 @@ mod tests {
         assert!(e.contains("manifest gives it"), "{e}");
     }
 
-    /// FFXiMain.dll's version from the patch files: the stamped manifest's entry whose signature matches these bytes,
-    /// else (the game folder's own DLL) patch.ver; the client's copy no entry names has none.
+    /// FFXiMain.dll's version from the patch files: the newer of the stamped manifest's entry whose signature matches
+    /// these bytes and patch.ver (for the game folder's DLL bytes, its own file or the client's copy of them); the
+    /// client's copy no entry names, beside another folder DLL, has none.
     #[test]
     fn ffximain_version_matches_the_bytes() {
         let root = std::env::temp_dir().join(format!("vana-patch-ffximain-{}", std::process::id()));
