@@ -423,6 +423,12 @@ pub struct Config {
     /// Clipping setting); 0 = no limit. Not a retail option: it starts at retail's (100), as every Enhanced Graphics
     /// row does.
     pub draw_distance: u32,
+    /// How far characters (players, NPCs, monsters) draw, as `draw_distance` (percent of retail's, 0 no limit), or
+    /// 1 (enhanced::SAME_DISTANCE, the default) as far as the scenery. Not a retail option.
+    pub character_distance: u32,
+    /// The scenery's draw distance on a ship's or airship's route (a zone with a voyage path), as `draw_distance`, or
+    /// 1 (enhanced::SAME_DISTANCE, the default) the Draw Distance row's. Not a retail option.
+    pub voyage_distance: u32,
     /// How far the scenery keeps its detailed meshes (render/cull.rs Detail): 0 Retail (each placement's own two
     /// distances), 1 Far (twice them), 2 Very far (four times), 3 Max (the high mesh at any distance). Not a retail
     /// option.
@@ -877,6 +883,8 @@ impl Default for Config {
             upscale_debug: 0,
             neural: false,
             draw_distance: 100,
+            character_distance: crate::enhanced::SAME_DISTANCE,
+            voyage_distance: crate::enhanced::SAME_DISTANCE,
             model_detail: 0,
             night_shadows: 0,
             send_interval: 400,
@@ -1283,6 +1291,8 @@ impl Config {
         }
         self.anisotropy = 1;
         self.draw_distance = 100;
+        self.character_distance = crate::enhanced::SAME_DISTANCE;
+        self.voyage_distance = crate::enhanced::SAME_DISTANCE;
         out.extend(["anisotropic filtering 1x", "draw distance Retail"].map(String::from));
         let mut window = window;
         // Already borderless: the scene's size is the screen's.

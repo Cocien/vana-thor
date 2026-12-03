@@ -87,6 +87,9 @@ pub struct Enhanced {
     pub neural: bool,
     /// Percent of retail's distance, 0 no limit (retail is 100).
     pub draw_distance: u32,
+    /// Characters' and voyages' own distances: as draw_distance, or SAME_DISTANCE.
+    pub character_distance: u32,
+    pub voyage_distance: u32,
     /// 0 Retail, 1 Far, 2 Very far, 3 Max.
     pub model_detail: u32,
     /// 0 As Day, 1 Moonlit.
@@ -121,6 +124,8 @@ impl Enhanced {
         antialias: 0,
         neural: false,
         draw_distance: 100,
+        character_distance: SAME_DISTANCE,
+        voyage_distance: SAME_DISTANCE,
         model_detail: 0,
         night_shadows: 0,
     };
@@ -153,6 +158,8 @@ impl Enhanced {
             antialias: c.antialias,
             neural: c.neural,
             draw_distance: c.draw_distance,
+            character_distance: c.character_distance,
+            voyage_distance: c.voyage_distance,
             model_detail: c.model_detail,
             night_shadows: c.night_shadows,
         }
@@ -227,6 +234,8 @@ impl Enhanced {
         num("ANTIALIAS", &mut e.antialias)?;
         flag("NEURAL", &mut e.neural)?;
         num("DRAW_DISTANCE", &mut e.draw_distance)?;
+        num("CHARACTER_DISTANCE", &mut e.character_distance)?;
+        num("VOYAGE_DISTANCE", &mut e.voyage_distance)?;
         num("MODEL_DETAIL", &mut e.model_detail)?;
         num("NIGHT_SHADOWS", &mut e.night_shadows)?;
         Ok(e)
@@ -237,11 +246,25 @@ impl Enhanced {
         if caps.enhanced { self } else { Self::RETAIL }
     }
 
+    /// The scenery's draw distance in force (percent of retail's, 0 no limit): Voyage Distance on a ship's or
+    /// airship's route unless it is Same, else Draw Distance.
+    pub fn scenery_distance(&self, voyage: bool) -> u32 {
+        if voyage && self.voyage_distance != SAME_DISTANCE { self.voyage_distance } else { self.draw_distance }
+    }
+
+    /// The characters' draw distance in force: Character Distance unless it is Same, else the scenery's.
+    pub fn character_distance(&self, voyage: bool) -> u32 {
+        if self.character_distance != SAME_DISTANCE { self.character_distance } else { self.scenery_distance(voyage) }
+    }
+
     /// Every row at retail's look.
     pub fn is_retail(&self) -> bool {
         *self == Self::RETAIL
     }
 }
+
+/// Character Distance's and Voyage Distance's "Same": as far as the scenery's (Draw Distance's) row.
+pub const SAME_DISTANCE: u32 = 1;
 
 /// The Graphics Quality row's presets (ours): Retail, Balanced, High and Ultra, in that order. Each sets the rows that
 /// trade speed for looks. The taste rows (Depth of Field, Colour Grading), those that need something installed
@@ -399,6 +422,17 @@ mod tests {
         let off = Enhanced::effective(&c, Caps { enhanced: false });
         assert!(off.is_retail() && off.draw_distance == 100 && off.model_detail == 0 && off.night_shadows == 0);
         assert_eq!((c.shadows, c.lighting), (3, 1));
+    }
+
+    /// Same follows the rows above it: characters the scenery's, a voyage's scenery Draw Distance; a set value wins.
+    #[test]
+    fn same_distances_follow() {
+        let mut e = Enhanced { draw_distance: 200, ..Enhanced::RETAIL };
+        assert_eq!((e.scenery_distance(true), e.character_distance(true)), (200, 200));
+        e.voyage_distance = 100;
+        assert_eq!((e.scenery_distance(false), e.scenery_distance(true), e.character_distance(true)), (200, 100, 100));
+        e.character_distance = 0;
+        assert_eq!((e.character_distance(false), e.character_distance(true)), (0, 0));
     }
 
     /// A new config's values are retail's.

@@ -889,6 +889,9 @@ pub struct ZoneRenderer {
     pub detail: cull::Detail,
     /// Retail's D whatever the Draw Distance setting: where the camera list's reach ends (set_camera_list).
     pub retail_reach: f32,
+    /// The characters' draw distance (ours, Character Distance; clip's D unless set apart): 0 draws them at any
+    /// distance.
+    pub actor_clip: f32,
 }
 
 /// A sub-area's scenery (FUN_101787c0 loads it into zone slot 1): its buffers and draws, its textures in the
@@ -3689,6 +3692,7 @@ impl ZoneRenderer {
             clip: [0.0, 1.0],
             detail: cull::Detail::RETAIL,
             retail_reach: 0.0,
+            actor_clip: 0.0,
         }
     }
 

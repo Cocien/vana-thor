@@ -8406,6 +8406,9 @@ struct World {
     /// Actors drawn on screen this frame (actor +0xb2 bit 0 clear, FUN_100c63d0 / FUN_100cbde0): the target keys
     /// only take these.
     visible: HashSet<u32>,
+    /// Actors drawn past retail's draw distance (ours: Draw Distance or Character Distance farther than Retail): drawn,
+    /// but no target, as retail would not have drawn them.
+    past_reach: HashSet<u32>,
     /// Zone lines with a destination (tag + destination tag).
     zone_lines: Vec<zone::Region>,
     /// The zone's lift shafts and lift actors; whether our last step stood on one (+0x5e2), and our y then (the
@@ -11360,6 +11363,7 @@ impl App {
                             entities: HashMap::new(),
                             entity_index: HashMap::new(),
                             visible: HashSet::new(),
+                            past_reach: HashSet::new(),
                             zone_lines: Vec::new(),
                             lifts: Default::default(),
                             ships: Default::default(),
@@ -21278,13 +21282,18 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
         r.shadow_level = crate::render::worldshadow::twilight(minute);
         r.night = crate::render::worldshadow::night(minute);
         r.daylight = crate::render::probes::daylight(minute);
-        // FUN_1018b8f0: 100 before the env is up. Settings' Draw Distance scales it, or lifts it (0).
+        // FUN_1018b8f0: 100 before the env is up. Settings' Draw Distance scales it, or lifts it (0); on a
+        // voyage's route Voyage Distance in its place unless Same (ours).
         let (d, k) = crate::dat::weather::clipping(r.lighting.map_or(100.0, |l| l.draw_dist), x, zone);
-        let scale = crate::enhanced::Enhanced::of(cx.cfg).draw_distance as f32 / 100.0;
+        let eg = crate::enhanced::Enhanced::of(cx.cfg);
+        let voyage = w.voyage.path.is_some();
+        let scale = eg.scenery_distance(voyage) as f32 / 100.0;
         // Unlimited lifts the zone's distance only: a placement's distance still holds (Ru'Aun's 1-unit
         // helper strips), as far as at the largest step (3x).
         r.clip = if scale > 0.0 { [d * scale, k * scale * scale] } else { [0.0, k * 9.0] };
         r.retail_reach = d;
+        // FUN_100c63d0 culls characters at the scenery's D; Character Distance (ours) sets theirs apart unless Same.
+        r.actor_clip = d * eg.character_distance(voyage) as f32 / 100.0;
         if steps > 0 {
             log::debug!(target: "light", "{minute:.3}: bg dir {:.3} colour {:.4}", w.light_ease.bg.dir, w.light_ease.bg.color);
         }
@@ -21393,6 +21402,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         ..
     } = wf;
     r.begin_poses();
+    w.past_reach.clear();
     // FUN_10014d50: the frame count the animation frame rate keys on.
     w.anim_frame = w.anim_frame.wrapping_add(1);
     let (anim_cfg, anim_frame) = (w.game.get(0x40), w.anim_frame);
@@ -21981,9 +21991,12 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             && !w.lua.look_hidden(*id);
         let bx = ch.skeleton.boxes.get(box_index(status)).or(ch.skeleton.boxes.first()).copied();
         // FUN_100c63d0: past the draw distance by its box's farthest corner, neither drawn nor a target.
-        if r.clip[0] > 0.0 && *id != w.my_id && bx.is_some_and(|b| box_depth(cview, model, &box_corners(b)) > r.clip[0])
-        {
+        let depth = bx.filter(|_| *id != w.my_id).map(|b| box_depth(cview, model, &box_corners(b)));
+        if r.actor_clip > 0.0 && depth.is_some_and(|d| d > r.actor_clip) {
             far_out.insert(*id);
+        } else if r.retail_reach > 0.0 && depth.is_some_and(|d| d > r.retail_reach) {
+            // Drawn only because a distance row reaches past Retail: no target (ours, targeting kept retail's).
+            w.past_reach.insert(*id);
         }
         // Invisible (InvisFlag, a GM's !hide): no shadow of any kind, as before the real shadows.
         if drawn
@@ -22376,7 +22389,7 @@ fn draw_scene(
     // distance and the rest draws beyond it.
     let list = w.ground.as_ref().map_or(0, |g| g.camera_list(camera.eye));
     let eg = crate::enhanced::Enhanced::of(cx.cfg);
-    let far = (eg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
+    let far = (eg.scenery_distance(w.voyage.path.is_some()) != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
     r.set_camera_list(&gfx.gpu, list, far);
     // Config 0017: bump mapping's lighting (one eased light, vertex fog) or the two-light model; never in maps
     // 0xb6, 0x2d3 and 0x2e6 (render::bump_lighting takes the shown map's number, as the loads do).
