@@ -4,7 +4,9 @@
 const TEXT_MM: f32 = 2.6;
 /// Smallest control, in millimetres. 7 mm is about 48 dp.
 const MIN_MM: f32 = 7.0;
-pub const TAB_COUNT: u32 = 7;
+pub const TAB_COUNT: u32 = 8;
+/// Chat sits on the bottom edge, next to Keyboard.
+pub const CHAT_TAB: u8 = 7;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
@@ -14,9 +16,9 @@ pub fn mm_to_px(mm: f32, density: f32) -> f32 {
     mm / 25.4 * (d * 160.0)
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Wiki, GM.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
-pub const BOTTOM_TABS: [u8; 3] = [4, 5, 6];
+pub const BOTTOM_TABS: [u8; 4] = [4, 7, 5, 6];
 
 /// One key on the companion keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]

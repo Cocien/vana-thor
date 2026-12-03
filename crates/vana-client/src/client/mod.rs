@@ -181,6 +181,7 @@ mod synth;
 mod textcmd;
 mod swipe;
 mod thor;
+mod thor_chat;
 mod thor_focus;
 mod thor_logic;
 mod thor_ui;

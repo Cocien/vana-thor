@@ -65,6 +65,12 @@ pub enum Wid {
     Page(u8),
     /// A swipe suggestion on the preview line.
     Swipe(u8),
+    /// A channel tab on the chat log.
+    ChatTab(u8),
+    /// One wrapped row of the chat log. The index is the row in the filtered list.
+    ChatLine(u16),
+    ChatReply,
+    ChatJump,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,6 +101,8 @@ pub enum Cmd {
     Web(Dir),
     WebOpen,
     Scroll(f32, f32),
+    /// L1 / R1 on the chat tab: the previous or next channel.
+    Channel(i8),
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -139,6 +147,13 @@ pub struct FocusIn {
     pub key_scroll: f32,
     pub party_scroll: f32,
     pub list_scroll: f32,
+    /// Wrapped rows the chat log is showing, and the index of the first.
+    pub chat_lines: u16,
+    pub chat_line0: u16,
+    pub chat_reply: bool,
+    pub chat_jump: bool,
+    pub chat_find: bool,
+    pub chat_tab_scroll: f32,
 }
 
 impl Default for FocusIn {
@@ -167,6 +182,12 @@ impl Default for FocusIn {
             key_scroll: 0.0,
             party_scroll: 0.0,
             list_scroll: 0.0,
+            chat_lines: 3,
+            chat_line0: 0,
+            chat_reply: false,
+            chat_jump: false,
+            chat_find: false,
+            chat_tab_scroll: 0.0,
         }
     }
 }
@@ -567,11 +588,12 @@ pub fn commands(
         push_scroll(&mut out, axes);
         return out;
     }
+    let chat = tab == thor_logic::CHAT_TAB;
     if edge(8) {
-        out.push(Cmd::Tab(-1));
+        out.push(if chat { Cmd::Channel(-1) } else { Cmd::Tab(-1) });
     }
     if edge(11) {
-        out.push(Cmd::Tab(1));
+        out.push(if chat { Cmd::Channel(1) } else { Cmd::Tab(1) });
     }
     if edge(0) {
         out.push(Cmd::Back);
@@ -628,7 +650,7 @@ pub fn commands(
     } else {
         0
     };
-    if tab == 0 {
+    if tab == 0 || tab == thor_logic::CHAT_TAB {
         match zoom {
             z if z != 0 && hold.zoom == z => {
                 hold.zoom_ms = hold.zoom_ms.saturating_add(dt_ms);
@@ -837,6 +859,7 @@ pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
         3 => item_widgets(&mut out, layout, page),
         4 => key_widgets(&mut out, layout, page),
         5 => wiki_widgets(&mut out, layout, page),
+        thor_logic::CHAT_TAB => chat_widgets(&mut out, layout, page),
         _ => {}
     }
     out
@@ -946,6 +969,58 @@ fn key_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     }
 }
 
+fn chat_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    let area = if page.chat_find {
+        let band = super::thor_chat::find_keys(layout.body, layout.target);
+        [layout.body[0], layout.body[1], layout.body[2], (band[1] - layout.body[1]).max(1.0)]
+    } else {
+        layout.body
+    };
+    let chrome = super::thor_chat::chat_layout(layout, area, page.chat_reply, page.chat_jump);
+    for (id, r) in super::thor_chat::visible_tabs(&chrome, page.chat_tab_scroll) {
+        push(out, Wid::ChatTab(id), r);
+    }
+    if chrome.find[3] > 1.0 {
+        push(out, Wid::Search, chrome.find);
+    }
+    let vis = super::thor_chat::visible_rows(chrome.log[3]);
+    let n = (page.chat_lines as usize).min(vis);
+    if n == 0 || chrome.log[3] < super::thor_chat::LINE {
+        push(out, Wid::List, chrome.log);
+    } else {
+        let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::thor_chat::LINE;
+        if y < chrome.log[1] {
+            y = chrome.log[1];
+        }
+        for i in 0..n {
+            let idx = page.chat_line0 as usize + i;
+            let Some(id) = u16::try_from(idx).ok() else { continue };
+            let h = (super::thor_chat::LINE - 1.0).min(chrome.log[3]).max(1.0);
+            let rect = [chrome.log[0], y, chrome.log[2], h];
+            if rect[1] + 1.0 < chrome.log[1] + chrome.log[3] {
+                push(out, Wid::ChatLine(id), rect);
+            }
+            y += super::thor_chat::LINE;
+        }
+    }
+    if chrome.jump[3] > 1.0 {
+        push(out, Wid::ChatJump, chrome.jump);
+    }
+    if chrome.reply[3] > 1.0 {
+        push(out, Wid::ChatReply, chrome.reply);
+    }
+    if page.chat_find {
+        let band = super::thor_chat::find_keys(layout.body, layout.target);
+        let placed = thor_logic::keys_layout(layout, band, true, page.sym, 0);
+        for (i, (_, home)) in placed.keys.iter().enumerate() {
+            let rect = [home[0], home[1] - page.key_scroll, home[2], home[3]];
+            if inside(rect, placed.clip) {
+                push(out, Wid::Key(i as u16), rect);
+            }
+        }
+    }
+}
+
 fn wiki_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     let w = thor_logic::wiki_layout(layout, page.quests, page.search, page.external);
     if w.search[3] >= 1.0 {
@@ -960,7 +1035,11 @@ fn wiki_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     for (i, r) in w.links.iter().enumerate().take(page.quests) {
         push(out, Wid::Quest(i as u8), *r);
     }
-    push(out, Wid::Web, w.web);
+    // A leftover strip under the wiki controls is shorter than a thumb target. The d-pad steps
+    // from the nav row to the frame bar and never lands on it.
+    if w.web[3] + 0.6 >= layout.target {
+        push(out, Wid::Web, w.web);
+    }
     if let Some(band) = w.keys {
         let placed = thor_logic::keys_layout(layout, band, true, false, 0);
         for (i, (_, home)) in placed.keys.iter().enumerate() {
@@ -1009,7 +1088,7 @@ mod tests {
         for density in [2.0_f32, 2.5, 3.0] {
             for px in sizes() {
                 let layout = thor_logic::screen_layout(px, density);
-                for tab in 0..7 {
+                for tab in 0..thor_logic::TAB_COUNT as u8 {
                     let mut page = FocusIn { tab, ink: true, ..FocusIn::default() };
                     if tab == 4 {
                         page.write = false;
@@ -1024,6 +1103,14 @@ mod tests {
                         let ws = widgets(&layout, &page);
                         assert!(connected(&ws), "write graph {px:?} d={density}");
                         assert_moves_forward(&ws, &format!("write {px:?} d={density}"));
+                    }
+                    if tab == thor_logic::CHAT_TAB {
+                        page.chat_reply = true;
+                        page.chat_jump = true;
+                        page.chat_find = true;
+                        let ws = widgets(&layout, &page);
+                        assert!(connected(&ws), "chat graph {px:?} d={density}");
+                        assert_moves_forward(&ws, &format!("chat {px:?} d={density}"));
                     }
                 }
                 if layout.menu {
@@ -1062,7 +1149,10 @@ mod tests {
         assert_eq!(ws[step(&ws, at(Wid::Tab(0)), Dir::Right).unwrap()].id, Wid::Tab(1));
         assert_eq!(ws[step(&ws, at(Wid::Tab(1)), Dir::Left).unwrap()].id, Wid::Tab(0));
         assert!(step(&ws, at(Wid::Tab(3)), Dir::Right).is_none(), "the last top tab does not wrap");
-        assert_eq!(ws[step(&ws, at(Wid::Tab(4)), Dir::Right).unwrap()].id, Wid::Tab(5));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(4)), Dir::Right).unwrap()].id, Wid::Tab(7));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(7)), Dir::Right).unwrap()].id, Wid::Tab(5));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(5)), Dir::Right).unwrap()].id, Wid::Tab(6));
+        assert!(step(&ws, at(Wid::Tab(6)), Dir::Right).is_none(), "the last bottom tab does not wrap");
     }
 
     #[test]

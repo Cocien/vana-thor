@@ -8,7 +8,7 @@ use crate::inventory::{self, ItemInfo};
 const WHITE: [u8; 4] = [0x80, 0x80, 0x80, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
-const TABS: [&str; 7] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM"];
+const TABS: [&str; 8] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat"];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -129,6 +129,10 @@ enum Kind {
     Cand(u8),
     /// One of the three swipe suggestions.
     Swipe(u8),
+    ChatTab(u8),
+    ChatLine(u16),
+    ChatReply,
+    ChatJump,
 }
 
 pub struct WikiCmd {
@@ -256,6 +260,7 @@ pub struct Model {
     map_tex: String,
     /// Companion item icons, oldest first, capped so a long session does not keep every icon.
     icons: Vec<String>,
+    pub(super) chat: super::thor_chat::Board,
 }
 
 /// What a commit of the pending word did.
@@ -415,6 +420,7 @@ impl Model {
             prev_pad: Vec::new(),
             map_tex: String::new(),
             icons: Vec::new(),
+            chat: super::thor_chat::Board::new(),
         }
     }
 
@@ -452,11 +458,12 @@ impl Model {
             h ^= phase as u64;
         }
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
+        h ^= self.chat.bits();
         if let Some(id) = self.focus {
             h ^= wid_bits(id);
         }
-        // The caret blinks on the keyboard only. The map tab stays idle while nothing else changes.
-        if self.tab == 4 || self.search_on {
+        // The caret blinks on the keyboard, and on Find. The map tab stays idle while nothing else changes.
+        if self.tab == 4 || self.search_on || self.finding() {
             let phase = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() / 500)
@@ -812,6 +819,9 @@ impl Model {
         let mut release = false;
         for c in cmds {
             match c {
+                super::thor_focus::Cmd::Move(d) if self.tab == super::thor_logic::CHAT_TAB => {
+                    self.chat_move(d, &ws);
+                }
                 super::thor_focus::Cmd::Move(d) => {
                     let i = self.focus.and_then(|id| ws.iter().position(|w| w.id == id)).unwrap_or(0);
                     if let Some(n) = super::thor_focus::step(&ws, i, d) {
@@ -821,18 +831,27 @@ impl Model {
                 super::thor_focus::Cmd::Activate => self.activate(w.as_deref_mut(), span, layout, &ws),
                 super::thor_focus::Cmd::Back => release = self.pad_back(),
                 super::thor_focus::Cmd::Tab(d) => {
+                    let last = super::thor_logic::TAB_COUNT as i16 - 1;
                     let n = self.tab as i16 + d as i16;
                     let n = if n < 0 {
-                        6
-                    } else if n > 6 {
+                        last as u8
+                    } else if n > last {
                         0
                     } else {
                         n as u8
                     };
                     self.act(Kind::Tab(n), w.as_deref_mut(), span);
                 }
+                super::thor_focus::Cmd::Channel(d) if self.tab == super::thor_logic::CHAT_TAB => {
+                    self.chat.cycle(d as i32);
+                    self.focus = Some(super::thor_focus::Wid::ChatTab(self.chat.tab));
+                }
+                super::thor_focus::Cmd::Channel(_) => {}
                 super::thor_focus::Cmd::Zoom(n) if self.tab == 0 => {
                     *span = super::thor::zoom_span(*span, n as f32);
+                }
+                super::thor_focus::Cmd::Zoom(n) if self.tab == super::thor_logic::CHAT_TAB => {
+                    self.chat.page(n as i32);
                 }
                 super::thor_focus::Cmd::Zoom(_) => {}
                 super::thor_focus::Cmd::Backspace => self.backspace(w.as_deref_mut()),
@@ -875,7 +894,39 @@ impl Model {
             self.menu_open = false;
             return false;
         }
+        if self.tab == super::thor_logic::CHAT_TAB && self.chat.offer {
+            self.chat.offer = false;
+            return false;
+        }
+        if self.finding() {
+            self.chat.find = false;
+            return false;
+        }
         true
+    }
+
+    fn chat_move(&mut self, d: super::thor_focus::Dir, ws: &[super::thor_focus::Widget]) {
+        use super::thor_focus::{Dir, Wid};
+        let on_line = matches!(self.focus, None | Some(Wid::ChatLine(_)) | Some(Wid::List));
+        let vertical = matches!(d, Dir::Up | Dir::Down);
+        if vertical && on_line {
+            let delta = if matches!(d, Dir::Up) { -1 } else { 1 };
+            if self.chat.step_line(delta) {
+                if let Some(c) = self.chat.cursor.and_then(|i| u16::try_from(i).ok()) {
+                    self.focus = Some(Wid::ChatLine(c));
+                }
+                return;
+            }
+        }
+        let i = self.focus.and_then(|id| ws.iter().position(|w| w.id == id)).unwrap_or(0);
+        if let Some(n) = super::thor_focus::step(ws, i, d) {
+            self.focus = Some(ws[n].id);
+            if let Wid::ChatTab(t) = ws[n].id {
+                self.chat.set_tab(t);
+            } else if let Wid::ChatLine(i) = ws[n].id {
+                self.chat.cursor = Some(i as usize);
+            }
+        }
     }
 
     fn activate(
@@ -913,6 +964,10 @@ impl Model {
                     self.act(k, w, span);
                 }
             }
+            Wid::ChatLine(i) => self.act(Kind::ChatLine(i), w, span),
+            Wid::ChatTab(t) => self.act(Kind::ChatTab(t), w, span),
+            Wid::ChatReply => self.act(Kind::ChatReply, w, span),
+            Wid::ChatJump => self.act(Kind::ChatJump, w, span),
             other => {
                 if let Some(k) = kind_of(other, self.pins.len()) {
                     self.act(k, w, span);
@@ -922,7 +977,9 @@ impl Model {
     }
 
     fn key_kind_at(&self, layout: &thor_logic::ScreenLayout, index: u16) -> Option<Kind> {
-        let (area, search) = if self.tab == 5 && self.search_on {
+        let (area, search) = if self.finding() {
+            (super::thor_chat::find_keys(layout.body, layout.target), true)
+        } else if self.tab == 5 && self.search_on {
             let wiki = thor_logic::wiki_layout(layout, self.links.len(), true, false);
             (wiki.keys.unwrap_or(layout.body), true)
         } else if self.ink_on() {
@@ -957,7 +1014,8 @@ impl Model {
         if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
-            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) {
+            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) && self.tab != super::thor_logic::CHAT_TAB
+            {
                 let max = (self.list_len as f32 - self.list_rows).max(0.0);
                 self.scroll = (self.scroll - dy / self.row_h.max(1.0)).clamp(0.0, max);
             } else if self.tab == 0 && self.press.is_none() {
@@ -989,6 +1047,8 @@ impl Model {
             Some(Kind::Tab(_)) if self.menu_open => {
                 self.menu_scroll = (self.menu_scroll - dy).clamp(0.0, self.menu_max);
             }
+            Some(Kind::ChatTab(_)) => self.chat.scroll_rail(dx, dy),
+            Some(Kind::ChatLine(_) | Kind::List) if self.tab == super::thor_logic::CHAT_TAB => self.chat.drag(-dy),
             _ => {}
         }
     }
@@ -1025,7 +1085,28 @@ impl Model {
                 let py = (-ry * 360.0 * dt) as i32;
                 self.wiki_scroll = [px, py];
             }
+            super::thor_logic::CHAT_TAB => self.chat_stick_page(ry, dt),
             _ => {}
+        }
+    }
+
+    /// Right stick pages the log. Stick up (positive Y) moves toward older lines, then repeats.
+    fn chat_stick_page(&mut self, ry: f32, dt: f32) {
+        if ry.abs() < 0.45 {
+            self.chat.page_ms = 0;
+            return;
+        }
+        let dir = if ry > 0.0 { -1 } else { 1 };
+        let dt_ms = (dt.max(0.0) * 1000.0).min(250.0) as u32;
+        if self.chat.page_ms == 0 {
+            self.chat.page(dir);
+            self.chat.page_ms = 1;
+            return;
+        }
+        self.chat.page_ms = self.chat.page_ms.saturating_add(dt_ms);
+        if self.chat.page_ms >= 280 {
+            self.chat.page(dir);
+            self.chat.page_ms = 140;
         }
     }
 
@@ -1080,6 +1161,7 @@ impl Model {
                 self.menu_scroll = 0.0;
                 self.search_on = false;
                 self.tell = None;
+                self.chat.find = false;
                 self.web_focus = false;
                 self.map_pan = [0.0; 2];
                 if t != 4 {
@@ -1190,9 +1272,22 @@ impl Model {
             }
             Kind::Search => {
                 self.discard_swipe();
-                self.search_on = true;
-                self.tell = None;
+                if self.tab == super::thor_logic::CHAT_TAB {
+                    self.chat.find = true;
+                    self.tell = None;
+                } else {
+                    self.search_on = true;
+                    self.tell = None;
+                }
             }
+            Kind::ChatTab(t) => self.chat.set_tab(t),
+            Kind::ChatLine(i) => self.chat_pick(i, w, span),
+            Kind::ChatReply => {
+                if let Some(reply) = self.chat.selected().and_then(|r| r.reply.clone()) {
+                    self.do_reply(w, span, reply);
+                }
+            }
+            Kind::ChatJump => self.chat.jump(),
             Kind::Filter(i) => self.filters ^= 1 << i,
             Kind::Mode(1) => {
                 // No model probe and no download until Write is opened, and only while the beta is on.
@@ -1335,7 +1430,7 @@ impl Model {
 
     /// Handwriting is on a chat line and the word cannot be committed yet.
     fn swipe_waits_for_ink(&self) -> bool {
-        if !self.handwriting || self.typing_search() || self.tell.is_some() {
+        if !self.handwriting || self.typing_search() || self.finding() || self.tell.is_some() {
             return false;
         }
         matches!(self.decide(true), Decide::Hold)
@@ -1406,7 +1501,7 @@ impl Model {
 
     fn replace_swipe(&mut self, mut w: Option<&mut super::World>, i: u8) {
         // A chip is a key. Search, tell, and handwriting off do not take the pending word.
-        if self.typing_search() || self.tell.is_some() || !self.handwriting {
+        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
             self.apply_swipe_alt(w, i);
             return;
         }
@@ -1447,6 +1542,13 @@ impl Model {
         if self.typing_search() {
             if let Some(head) = self.search.strip_suffix(old) {
                 self.search = format!("{head}{replacement}");
+                return true;
+            }
+            return false;
+        }
+        if self.finding() {
+            if let Some(head) = self.chat.query.strip_suffix(old) {
+                self.chat.query = format!("{head}{replacement}");
                 return true;
             }
             return false;
@@ -1526,6 +1628,15 @@ impl Model {
             }
             return;
         }
+        if self.finding() {
+            for ch in text.chars() {
+                if self.chat.query.chars().count() >= 48 {
+                    break;
+                }
+                self.chat.query.push(ch);
+            }
+            return;
+        }
         if self.tell.is_some() {
             if let Some(t) = self.tell.as_mut() {
                 for ch in text.chars() {
@@ -1566,6 +1677,57 @@ impl Model {
         self.tab == 5 && self.search_on
     }
 
+    fn finding(&self) -> bool {
+        self.tab == super::thor_logic::CHAT_TAB && self.chat.find
+    }
+
+    fn chat_pick(&mut self, i: u16, w: Option<&mut super::World>, span: &mut f32) {
+        let idx = i as usize;
+        let reply = self.chat.row(idx).and_then(|r| r.reply.clone());
+        if self.chat.cursor == Some(idx) && self.chat.offer {
+            if let Some(reply) = reply {
+                self.do_reply(w, span, reply);
+            }
+            return;
+        }
+        self.chat.cursor = Some(idx);
+        self.chat.offer = reply.is_some();
+        self.focus = Some(super::thor_focus::Wid::ChatLine(i));
+    }
+
+    fn do_reply(&mut self, mut w: Option<&mut super::World>, span: &mut f32, reply: super::thor_chat::Reply) {
+        self.chat.offer = false;
+        self.chat.find = false;
+        self.act(Kind::Tab(4), w.as_deref_mut(), span);
+        self.channel = super::thor_chat::keyboard_channel(&reply);
+        self.sym = false;
+        match reply {
+            super::thor_chat::Reply::Tell(name) if name.is_empty() => {
+                self.tell = Some(String::new());
+            }
+            super::thor_chat::Reply::Tell(name) => {
+                self.tell = None;
+                if let Some(world) = w.as_deref_mut() {
+                    let body = super::strip_channel(&world.chat_input);
+                    world.chat_input = if body.is_empty() {
+                        format!("/tell {name} ")
+                    } else {
+                        format!("/tell {name} {body}")
+                    };
+                    world.chat_caret = None;
+                    world.chat_anchor = None;
+                    world.typing = true;
+                }
+            }
+            other => {
+                self.tell = None;
+                if let Some(world) = w.as_deref_mut() {
+                    super::chat_prefix(world, &super::thor_chat::keyboard_prefix(&other));
+                }
+            }
+        }
+    }
+
     /// A key or a space. The pending word goes into the line first. A word that is not ready is left,
     /// and this key is not applied.
     fn type_user_char(&mut self, mut w: Option<&mut super::World>, ch: char) {
@@ -1580,6 +1742,12 @@ impl Model {
         if self.typing_search() {
             if self.search.chars().count() < 48 {
                 self.search.push(ch);
+            }
+            return;
+        }
+        if self.finding() {
+            if self.chat.query.chars().count() < 48 {
+                self.chat.query.push(ch);
             }
             return;
         }
@@ -1605,6 +1773,11 @@ impl Model {
             self.clear_swipe_offer();
             return;
         }
+        if self.finding() {
+            self.chat.query.pop();
+            self.clear_swipe_offer();
+            return;
+        }
         if self.tell.is_some() {
             if let Some(t) = self.tell.as_mut() {
                 t.pop();
@@ -1622,7 +1795,7 @@ impl Model {
     /// True when `prepare_line_key` would hold: the word is still being recognised, or it does not fit.
     /// This does not commit. A chip uses it so the swipe word can be rewritten before the insert.
     fn line_key_waits(&self, w: Option<&mut super::World>) -> bool {
-        if self.typing_search() || self.tell.is_some() || !self.handwriting {
+        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
             return false;
         }
         let Some(world) = w else { return false };
@@ -1638,7 +1811,7 @@ impl Model {
 
     /// Commits a pending word before a key, space or backspace. False: the key is not applied.
     fn prepare_line_key(&mut self, w: Option<&mut super::World>) -> bool {
-        if self.typing_search() || self.tell.is_some() || !self.handwriting {
+        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
             return true;
         }
         match self.commit_ink(w, true) {
@@ -1697,7 +1870,7 @@ impl Model {
         }
         // Search, tell, no world, and a companion that is off never take the word. Recognition
         // still running is not a reason to hold the send in those states: the word is not part of the line.
-        if !has_world || !self.companion_up || self.typing_search() || self.tell.is_some() {
+        if !has_world || !self.companion_up || self.typing_search() || self.finding() || self.tell.is_some() {
             return if self.ink_text.is_empty() && !self.ink_wait && !self.inking && self.strokes.is_empty() {
                 Decide::Done
             } else {
@@ -1902,6 +2075,11 @@ impl Model {
     }
 
     fn enter(&mut self, mut w: Option<&mut super::World>) {
+        if self.finding() {
+            self.chat.find = false;
+            self.clear_swipe_offer();
+            return;
+        }
         if self.typing_search() {
             let q = self.search.trim().to_string();
             if !q.is_empty() {
@@ -2006,6 +2184,7 @@ impl Model {
             3 => self.items_page(gu, w, layout),
             4 => self.keyboard_page(gu, w, layout),
             5 => self.wiki_page(gu, w, layout, external),
+            super::thor_logic::CHAT_TAB => self.chat_page(gu, w, layout),
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -2048,6 +2227,12 @@ impl Model {
             key_scroll: self.key_scroll,
             party_scroll: self.party_scroll,
             list_scroll: self.scroll,
+            chat_lines: self.chat.window().1 as u16,
+            chat_line0: self.chat.window().0.min(u16::MAX as usize) as u16,
+            chat_reply: self.chat.offer && self.chat.selected().is_some_and(|r| r.reply.is_some()),
+            chat_jump: self.chat.follow.fresh > 0,
+            chat_find: self.chat.find,
+            chat_tab_scroll: self.chat.tab_scroll,
         }
     }
 
@@ -2698,6 +2883,114 @@ impl Model {
         }
     }
 
+    fn chat_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let full = layout.body;
+        let body = if self.chat.find {
+            let band = super::thor_chat::find_keys(full, layout.target);
+            [full[0], full[1], full[2], (band[1] - full[1]).max(1.0)]
+        } else {
+            full
+        };
+        let mut chrome = self.chat_chrome(layout, body);
+        self.chat.reveal_tab(&chrome);
+        self.chat.note_rail(chrome.rail, chrome.tab_max);
+        let Some(world) = w else {
+            self.paint_chat_chrome(gu, &chrome, &[0; super::thor_chat::N]);
+            gu.companion_text(
+                "Chat is here once you are in game.",
+                chrome.log[0] + 4.0,
+                chrome.log[1] + 4.0,
+                0,
+                WHITE,
+            );
+            if self.chat.find {
+                self.keys_page(gu, None, layout, super::thor_chat::find_keys(full, layout.target), true);
+            }
+            return;
+        };
+        let width = (chrome.log[2] - 8.0).max(8.0);
+        {
+            let rows = super::thor_chat::visible_rows(chrome.log[3]);
+            let stamps = (world.game.get(0xb5), world.stamp_all_lines);
+            let mut measure = |s: &str| gu.text_width(s);
+            self.chat.sync(&world.chat, stamps, width, rows, &mut measure);
+        }
+        chrome = self.chat_chrome(layout, body);
+        self.chat.reveal_tab(&chrome);
+        self.chat.note_rail(chrome.rail, chrome.tab_max);
+        self.chat.set_visible(super::thor_chat::visible_rows(chrome.log[3]));
+        let badges = self.chat.badges(world.chat.modes(), world.chat.start(), world.chat.len());
+        self.paint_chat_chrome(gu, &chrome, &badges);
+        self.paint_chat_rows(gu, &chrome);
+        if self.chat.find {
+            self.keys_page(gu, Some(world), layout, super::thor_chat::find_keys(full, layout.target), true);
+        }
+    }
+
+    fn chat_chrome(&self, layout: &thor_logic::ScreenLayout, body: [f32; 4]) -> super::thor_chat::Chrome {
+        let offer = self.chat.offer && self.chat.selected().is_some_and(|r| r.reply.is_some());
+        let jump = self.chat.follow.fresh > 0;
+        super::thor_chat::chat_layout(layout, body, offer, jump)
+    }
+
+    fn paint_chat_chrome(&mut self, gu: &mut GameUi, chrome: &super::thor_chat::Chrome, badges: &[u32; super::thor_chat::N]) {
+        for (id, r) in super::thor_chat::visible_tabs(chrome, self.chat.tab_scroll) {
+            let ink = if self.chat.tab == id { YELLOW } else { WHITE };
+            let label = self.chat.label(id as usize, badges);
+            self.key_face(gu, r, &label, Kind::ChatTab(id), ink);
+        }
+        let find = if self.chat.query.is_empty() {
+            "Find".to_string()
+        } else {
+            format!("Find: {}", self.chat.query)
+        };
+        let ink = if self.chat.find { YELLOW } else { WHITE };
+        self.key_face(gu, chrome.find, &find, Kind::Search, ink);
+        if chrome.jump[3] > 1.0 {
+            let label = if self.chat.follow.fresh > 99 {
+                "99+ new".to_string()
+            } else {
+                format!("{} new", self.chat.follow.fresh)
+            };
+            self.key_face(gu, chrome.jump, &label, Kind::ChatJump, YELLOW);
+        }
+        if chrome.reply[3] > 1.0 {
+            self.key_face(gu, chrome.reply, "Reply", Kind::ChatReply, YELLOW);
+        }
+    }
+
+    fn paint_chat_rows(&mut self, gu: &mut GameUi, chrome: &super::thor_chat::Chrome) {
+        let (first, n) = self.chat.window();
+        gu.parts().0.set_clip(Some(chrome.log));
+        self.hits.push((chrome.log, Kind::List));
+        if n == 0 {
+            gu.companion_text("No lines", chrome.log[0] + 4.0, chrome.log[1] + 4.0, 0, GREY);
+            gu.parts().0.set_clip(None);
+            return;
+        }
+        let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::thor_chat::LINE;
+        if y < chrome.log[1] {
+            y = chrome.log[1];
+        }
+        for i in 0..n {
+            let idx = first + i;
+            let Some((text, colour)) = self.chat.row(idx).map(|row| (row.text.clone(), row.colour)) else {
+                break;
+            };
+            let h = (super::thor_chat::LINE - 1.0).max(1.0);
+            let rect = [chrome.log[0], y, chrome.log[2], h];
+            if self.chat.cursor == Some(idx) {
+                gu.rect(rect[0], rect[1], rect[2], rect[3], [1.0, 0.92, 0.55, 0.22]);
+            }
+            gu.companion_text(&text, rect[0] + 4.0, rect[1], 0, colour);
+            if let Ok(id) = u16::try_from(idx) {
+                self.hits.push((rect, Kind::ChatLine(id)));
+            }
+            y += super::thor_chat::LINE;
+        }
+        gu.parts().0.set_clip(None);
+    }
+
     fn keys_page(
         &mut self,
         gu: &mut GameUi,
@@ -2774,6 +3067,9 @@ impl Model {
             return format!("Tell: {name}");
         }
         if search {
+            if self.finding() {
+                return format!("Find: {}", self.chat.query);
+            }
             return format!("Search: {}", self.search);
         }
         let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
@@ -3094,6 +3390,10 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Close => 24 << 8,
         Wid::Page(i) => 25 << 8 | i as u64,
         Wid::Swipe(i) => 26 << 8 | i as u64,
+        Wid::ChatTab(i) => 27 << 8 | i as u64,
+        Wid::ChatLine(i) => 28 << 8 | i as u64,
+        Wid::ChatReply => 29 << 8,
+        Wid::ChatJump => 30 << 8,
     }
 }
 
@@ -3127,6 +3427,10 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Swipe(i) => Kind::Swipe(i),
         Wid::Close => Kind::Close,
         Wid::Page(i) => Kind::Page(if i == 0 { -1 } else { 1 }),
+        Wid::ChatTab(t) => Kind::ChatTab(t),
+        Wid::ChatLine(i) => Kind::ChatLine(i),
+        Wid::ChatReply => Kind::ChatReply,
+        Wid::ChatJump => Kind::ChatJump,
         _ => return None,
     })
 }
