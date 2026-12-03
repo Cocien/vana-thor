@@ -1045,7 +1045,9 @@ mod tests {
                 view_formats: &[],
             });
             // An sRGB surface stores the encoded value: the bytes are gamma space on either.
-            for (smaa, tone) in [(false, 0), (false, 1), (true, 1)] {
+            use super::super::tonemap::Tone;
+            let odd = Tone { curve: 1, exposure: 150, white: 300 };
+            for (smaa, tone) in [(false, Tone::from(0)), (false, Tone::from(1)), (true, Tone::from(1)), (false, odd)] {
                 let mut enc = gpu.device.create_command_encoder(&Default::default());
                 s.blit(
                     &gpu,
@@ -1067,14 +1069,18 @@ mod tests {
                     [px[i] as f32, px[i + 1] as f32, px[i + 2] as f32]
                 };
                 let want = |c: [f32; 3]| {
-                    let c = if tone == 1 { super::super::tonemap::neutral(c) } else { c.map(|v| v.min(1.0)) };
+                    let c = if tone.curve == 1 {
+                        super::super::tonemap::neutral_at(c, tone)
+                    } else {
+                        c.map(|v| v.min(1.0))
+                    };
                     c.map(|v| (v * 255.0).round())
                 };
                 for (x, c) in [(1, bright), (n - 2, dim)] {
                     let (got, w) = (at(x), want(c));
                     assert!(
                         got.iter().zip(w).all(|(g, w)| (g - w).abs() <= 2.0),
-                        "{format:?} smaa {smaa} tone {tone} x {x}: {got:?}, want {w:?}"
+                        "{format:?} smaa {smaa} tone {tone:?} x {x}: {got:?}, want {w:?}"
                     );
                 }
             }

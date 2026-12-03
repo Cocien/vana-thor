@@ -28,7 +28,7 @@ pub const MAX: f32 = 64.0;
 pub const FILMIC_KNEE: f32 = 0.5;
 pub const FILMIC_WHITE: f32 = 8.0;
 
-/// The curves in WGSL: `tonemap(c, op)` on a gamma-space colour (op 0 returns it as it is; the caller clamps).
+/// The curves in WGSL: `tonemap(c, op, tm)` (tm: Tone::params) on a gamma-space colour (op 0 returns it as it is; the caller clamps).
 pub fn wgsl() -> String {
     format!(
         "const TM_KNEE: f32 = {KNEE:?};\nconst TM_FILMIC_KNEE: f32 = {FILMIC_KNEE:?};\nconst TM_MAX: f32 = {MAX:?};\n{WGSL}"
@@ -127,12 +127,19 @@ fn shoulder(x: f32, k: f32, white: f32) -> f32 {
 /// Neutral on the CPU.
 #[cfg(test)]
 pub(super) fn neutral(c: [f32; 3]) -> [f32; 3] {
-    let c = c.map(|x| x.max(0.0));
+    neutral_at(c, Tone::from(1))
+}
+
+/// Neutral on the CPU at a Tone's exposure and white.
+#[cfg(test)]
+pub(super) fn neutral_at(c: [f32; 3], t: Tone) -> [f32; 3] {
+    let p = t.params();
+    let c = c.map(|x| x.max(0.0) * p[0]);
     let m = c[0].max(c[1]).max(c[2]);
     if m <= KNEE {
         return c;
     }
-    c.map(|x| x * shoulder(m, KNEE, WHITE) / m)
+    c.map(|x| x * shoulder(m, KNEE, p[1]) / m)
 }
 
 /// Filmic on the CPU.

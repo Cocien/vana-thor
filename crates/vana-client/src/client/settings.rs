@@ -96,8 +96,9 @@ impl Settings {
             antialias: c.antialias,
             grading: c.grading,
             tone_mapping: c.tone_mapping,
-            tone_exposure: c.tone_exposure,
-            tone_white: c.tone_white,
+            // As drawn (crate::enhanced): a hand-edited value outside the rows' range shows clamped.
+            tone_exposure: c.tone_exposure.clamp(50, 200),
+            tone_white: c.tone_white.clamp(150, 400),
             upscaler: c.upscaler,
             upscale_quality: c.upscale_quality,
             upscale_sharpness: c.upscale_sharpness,
@@ -1338,14 +1339,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "Exposure",
-            "With Tone Mapping on: how much light the 3D world is shown with. Above 100% brightens the whole picture, below darkens it; 100% is as drawn (not retail).",
+            "With Tone Mapping on (from your next log-in if it was just turned on): how much light the 3D world is shown with. Above 100% brightens the whole picture, below darkens it; 100% is as drawn (not retail).",
             ToneExposure,
             TONE_EXPOSURES,
             Now,
         ),
         row(
             "White Point",
-            "With Tone Mapping on: how bright a part of the 3D world must be to show as white, in steps of retail's white. Lower makes bright spells and lights reach white sooner; higher keeps more colour in them (not retail).",
+            "With Tone Mapping on (from your next log-in if it was just turned on): how bright a part of the 3D world must be to show as white, in steps of retail's white. Lower makes bright spells and lights reach white sooner; higher keeps more colour in them (not retail).",
             ToneWhite,
             TONE_WHITES,
             Now,
@@ -2630,10 +2631,12 @@ impl SettingsUi {
         if matches!(r.val, Val::Quality) && self.get(r.val) == CUSTOM {
             r.choices.push((CUSTOM, "Custom".into()));
         }
-        if matches!(r.val, Val::GrassPlant(_) | Val::Dof) {
+        if matches!(r.val, Val::GrassPlant(_) | Val::Dof | Val::ToneExposure | Val::ToneWhite) {
             let x = self.get(r.val);
             if let Err(i) = r.choices.binary_search_by_key(&x, |c| c.0) {
-                r.choices.insert(i, (x, x.to_string()));
+                let label =
+                    if matches!(r.val, Val::ToneExposure | Val::ToneWhite) { format!("{x}%") } else { x.to_string() };
+                r.choices.insert(i, (x, label));
             }
         }
     }
@@ -3662,6 +3665,15 @@ mod tests {
         let ui = SettingsUi::open(&on, [1280, 800]);
         assert!(ui.find("Exposure").is_some() && ui.find("White Point").is_some());
         assert_eq!((ui.s.tone_exposure, ui.s.tone_white), (120, 250));
+        // A hand-edited value off the stops shows as its own, clamped; and is saved back.
+        let odd = Config { tone_mapping: 1, tone_exposure: 115, tone_white: 9000, ..Config::default() };
+        let ui = SettingsUi::open(&odd, [1280, 800]);
+        let r = ui.find("Exposure").unwrap();
+        assert!(r.choices.iter().any(|c| c.0 == 115 && c.1 == "115%"), "{:?}", r.choices);
+        assert_eq!(ui.s.tone_white, 400);
+        let mut c = Config::default();
+        ui.s.store(&mut c);
+        assert_eq!((c.tone_exposure, c.tone_white), (115, 400));
     }
 
     /// A page's frame holds 7 rows; at the title the Client page leaves out UI Setup and nothing else.
