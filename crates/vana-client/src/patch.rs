@@ -745,8 +745,10 @@ pub fn applied_version(root: &Path) -> Option<String> {
 
 /// The version the patch files record for these FFXiMain.dll bytes at `path` (dat::ffximain's pick under `root`):
 /// the stamped manifest's version whose FFXiMain.dll entry has these bytes' signature (our updater's copy, or a game
-/// folder it wrote), else for the game folder's own DLL its patch.ver (the Viewer patched it). None when neither
-/// names these bytes: the client's copy with no matching manifest entry, say, beside a game folder the Viewer moved on.
+/// folder it wrote), and patch.ver's when these are the game folder's own DLL bytes (the Viewer patched it), the
+/// newer of the two. A stamp file our updater left before the Viewer moved the folder on (a DAT-only release keeps
+/// the DLL) would otherwise send the older release, which PlayOnline refuses (FFXI-3331). None when neither names
+/// these bytes: the client's copy with no matching manifest entry, say, beside a game folder the Viewer moved on.
 pub fn ffximain_version(root: &Path, path: &Path, bytes: &[u8]) -> Option<String> {
     let sig = Sig::of(bytes);
     let stamped = std::fs::read_to_string(root.join(STAMP_FILE)).ok().and_then(|text| {
@@ -757,7 +759,11 @@ pub fn ffximain_version(root: &Path, path: &Path, bytes: &[u8]) -> Option<String
         // applied_version reads it), not the stamp the DLL last changed at. An older one: its own stamp.
         if k + 1 == e.versions.len() { release_of(&entries) } else { Some(e.versions[k].stamp.clone()) }
     });
-    stamped.or_else(|| (path == root.join("FFXiMain.dll")).then(|| installed_version(root, GAME)).flatten())
+    // patch.ver describes the game folder's own DLL: these bytes when they are that file or a copy of it.
+    let folder = root.join("FFXiMain.dll");
+    let folder_bytes = path == folder || sig_of_path(&folder).ok().flatten().is_some_and(|s| s == sig);
+    let viewer = folder_bytes.then(|| installed_version(root, GAME)).flatten();
+    [stamped, viewer].into_iter().flatten().max_by_key(|s| version_key(s))
 }
 
 /// A title's version as its patch.ver holds it: under the no-registry key (ours), else the installer's "0" (a folder
@@ -1209,13 +1215,25 @@ mod tests {
         let dat =
             format!("file ROM/1/1.DAT {{\n{}}}\n", line("30261215_0", b"dat").replace("FFXiMain.dll", "ROM/1/1.DAT"));
         let text = format!("file FFXiMain.dll {{\n{}{}}}\n{dat}", line("30261102_0", old), line("30261201_0", new));
-        std::fs::write(root.join(STAMP_FILE), text).unwrap();
+        std::fs::write(root.join(STAMP_FILE), &text).unwrap();
         let own = crate::dat::own_ffximain(&root);
         assert_eq!(ffximain_version(&root, &own, new).as_deref(), Some("30261215_0"));
         assert_eq!(ffximain_version(&root, &own, old).as_deref(), Some("30261102_0"));
         assert_eq!(ffximain_version(&root, &own, b"MZ other"), None);
         // The game folder's DLL with no matching entry and no patch.ver: none either.
         assert_eq!(ffximain_version(&root, &root.join("FFXiMain.dll"), b"MZ other"), None);
+        // The Viewer took the folder past the stamp file (a DAT-only release, same DLL): patch.ver's newer release, for
+        // the folder's DLL and for the client's copy of the same bytes; an older patch.ver leaves the stamp's.
+        std::fs::write(root.join("FFXiMain.dll"), new).unwrap();
+        std::fs::write(root.join(PATCH_VER), crate::net::pol::patchver::write("30261215_1", GAME.title)).unwrap();
+        assert_eq!(ffximain_version(&root, &root.join("FFXiMain.dll"), new).as_deref(), Some("30261215_1"));
+        assert_eq!(ffximain_version(&root, &own, new).as_deref(), Some("30261215_1"));
+        assert_eq!(ffximain_version(&root, &own, old).as_deref(), Some("30261102_0"));
+        std::fs::write(root.join(PATCH_VER), crate::net::pol::patchver::write("30261102_0", GAME.title)).unwrap();
+        assert_eq!(ffximain_version(&root, &own, new).as_deref(), Some("30261215_0"));
+        std::fs::remove_file(root.join(STAMP_FILE)).unwrap();
+        assert_eq!(ffximain_version(&root, &own, new).as_deref(), Some("30261102_0"));
+        std::fs::write(root.join(STAMP_FILE), text).unwrap();
         // `known-build`'s version for the server's current DLL: the release, not the DLL's own stamp.
         let entries = parse_manifest(&std::fs::read_to_string(root.join(STAMP_FILE)).unwrap()).unwrap();
         assert_eq!(release_of(&entries).as_deref(), Some("30261215_0"));
