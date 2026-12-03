@@ -490,8 +490,11 @@ mod tests {
         assert!(own[..3 * words].chunks(words).all(|c| c[..12].iter().all(|&v| v == 0.0) && c[14] == 0.0));
         assert_eq!(&own[3 * words..3 * words + 3], &[3.0, 0.0, 0.0]);
         assert_eq!(own[3 * words + 14], 1.0);
-        // No sphere: kept within the hold, its pieces still in the air.
-        d.actor(&gpu, &z, POSE_BINDING, &mut state, &mut vertices, 0, || mesh.clone(), &[]);
-        assert!(state.as_ref().is_some_and(|s| s.pieces(d.now())));
+        // Pieces in the air for 40 ticks after the last sphere, across the clock's wrap too (by the clock, not the
+        // wall: a software GPU takes seconds over this test).
+        let last = st.last;
+        assert!(st.pieces(last + 0.5) && !st.pieces(last + 1.0));
+        let wrapped = State { last: CLOCK_WRAP as f32 - 0.25, ..st.clone() };
+        assert!(wrapped.pieces(0.25) && !wrapped.pieces(1.0));
     }
 }
