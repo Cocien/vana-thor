@@ -950,7 +950,13 @@ fn prepare_map(phase: &mut Phase, view: &mut View) {
     // The pixels are copied only when the image changed: `modern_image` clones the whole RGBA picture (up to
     // ~16 MB with an HD map pack), and this runs on every companion frame.
     let fresh = has && overlay.modern_image_name().is_some_and(|n| n != view.map_key);
-    let unchanged = has && !fresh && overlay.modern_image_name().is_some();
+    // Only skip when this view really holds that picture: a cleared copy (view reopened, zone left and re-entered)
+    // with a stale key would otherwise stay empty ("No map for this area") for good.
+    let unchanged = has
+        && !fresh
+        && view.map_rgba.is_some()
+        && view.map_region.as_ref().is_some_and(|r| r.zone as u16 == zone)
+        && overlay.modern_image_name().is_some();
     if unchanged {
         view.overlay = Some(overlay);
         return;

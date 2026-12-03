@@ -519,6 +519,9 @@ pub struct Config {
     /// Default on, including configs saved before this field existed. Off leaves the app as a single screen.
     #[serde(default = "default_on")]
     pub second_screen: bool,
+    /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
+    #[serde(default)]
+    pub thor_fps_migrated: bool,
     /// Companion keyboard: `/` commands pinned with a long press, newest first. A long press on a pin removes it.
     #[serde(default)]
     pub thor_pins: Vec<String>,
@@ -817,7 +820,9 @@ impl Default for Config {
             irc_port: 51240,
             client_version: "30261006_0".into(),
             audio_device: String::new(),
-            frame_limit: 300,
+            // vana-thor: 300 is above every handheld panel, which picks Mailbox/Immediate and renders up to 300 fps
+            // (the Thor ran ~10 C hotter). Android starts at 60.
+            frame_limit: if cfg!(target_os = "android") { 60 } else { 300 },
             anisotropy: 16,
             antialias: 0,
             grading: 0,
@@ -886,6 +891,7 @@ impl Default for Config {
             retail_aspect: false,
             monitor: String::new(),
             second_screen: true,
+            thor_fps_migrated: true,
             thor_pins: Vec::new(),
             thor_recent: Vec::new(),
             gpu: String::new(),
@@ -928,6 +934,14 @@ impl Config {
         }
         c.modern_modes.split_timers();
         c.follow_applied_version();
+        // vana-thor: a config saved with upstream's 300 default renders uncapped on a 60 Hz handheld. Once.
+        if cfg!(target_os = "android") && !c.thor_fps_migrated {
+            if c.frame_limit == 300 {
+                log::info!("frame limit 300 -> 60 (vana-thor, Android)");
+                c.frame_limit = 60;
+            }
+            c.thor_fps_migrated = true;
+        }
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
