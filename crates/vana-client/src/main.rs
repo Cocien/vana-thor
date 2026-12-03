@@ -582,7 +582,8 @@ enum Cmd {
         /// Run the zone's effects this many ticks first: its data lights light the scene and cast lamp shadows.
         #[arg(long)]
         effects: Option<u32>,
-        /// Walk from x0,z0 to x1,z1 (world) over --frames frames at --fps, the camera following; one PNG a frame.
+        /// Walk from x0,z0 to x1,z1 (world) over --frames frames at --fps, the camera following; one PNG a frame. With
+        /// --group the others stand still around the start.
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         walk: Option<Vec<f32>>,
         #[arg(long, default_value_t = 120)]

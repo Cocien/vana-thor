@@ -22234,8 +22234,36 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     visible.retain(|id| r.occl.results.get(id) != Some(&false));
     // This frame's set in, last frame's out to the scratch room.
     std::mem::swap(&mut w.visible, visible);
+    room_lights(w, r, seen, dt);
     r.upload_poses(&gfx.gpu, &mut fg.encoder);
     fg.mark("poses");
+}
+
+/// Indoors, the room lights the characters' map is cast by this frame, before the poses go up (each other character's
+/// shear goes into its pose region). Ours, from our floor, is the light the map falls along, as retail's silhouette;
+/// every other character casts along its own, from where it stands (retail keeps a light per silhouette), so one
+/// standing still keeps its shadow while ours turns. Our mount stands under us and casts with us; a rider, whose model
+/// sits up on the saddle, casts from where its mount stands, about the floor.
+fn room_lights(w: &World, r: &mut ZoneRenderer, seen: &HashMap<u32, shadows::Seen>, dt: f32) {
+    let lights = w.lamps.shadow_lights();
+    let own = w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref()).map_or([0; 4], |g| g.lights);
+    let at = seen.get(&w.my_id).map_or(w.pos, |s| s.pos);
+    r.step_room_light(&lights, own, at, Some(dt * 60.0));
+    let mine = |id: u32| id == w.my_id || id == w.my_id | ride::ANIMAL;
+    let others: Vec<(u32, [u8; 4], Vec3)> = seen
+        .iter()
+        .filter(|(id, _)| !mine(**id))
+        .filter_map(|(id, s)| {
+            let at = seen.get(&(*id | ride::ANIMAL)).map_or(s.pos, |m| m.pos);
+            Some((*id, w.actors.get(id)?.gpu.as_ref()?.lights, at))
+        })
+        .collect();
+    r.step_room_casters(&lights, &others, Some(dt * 60.0));
+    for (id, _, at) in &others {
+        if let Some(g) = w.actors.get(id).and_then(|a| a.gpu.as_ref()) {
+            r.set_room_shear(*id, g, at.y);
+        }
+    }
 }
 
 /// The real shadows (sun, lamps) and ambient occlusion for the frame; the retail shadow modes come back.
@@ -22288,10 +22316,6 @@ fn shadow_setup(
     // take (the zone's data lights, and with Lighting Enhanced the lamps).
     r.prepare_lamp_shadows(&gfx.gpu, eg.shadows);
     let shadow_lights = w.lamps.shadow_lights();
-    // Indoors the characters' map falls from the room's lamp as retail's silhouette does, from our character's floor.
-    let own = w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref()).map_or([0; 4], |g| g.lights);
-    let at = seen.get(&w.my_id).map_or(w.pos, |s| s.pos);
-    r.step_room_light(&shadow_lights, own, at, Some(dt * 60.0));
     // A fixed light's room has no lamp shadows: its map is the one shadow.
     let lamps_fall = r.lamp_shadows_fall();
     if let Some(ls) = &mut r.lamp_shadow {

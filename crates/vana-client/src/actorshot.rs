@@ -269,7 +269,6 @@ pub fn run(a: &Args) -> Result<()> {
         .collect();
 
     let bench = std::env::var("FFXI_BENCH").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0);
-    anyhow::ensure!(a.walk.is_none() || !a.group, "--walk draws one case alone (no --group)");
     let mut effects = match a.effects {
         Some(_) => Some(ZoneFx::new(&gpu, &index, zone, &file)?),
         None => None,
@@ -396,6 +395,10 @@ pub fn run(a: &Args) -> Result<()> {
                     // Indoors the characters' map falls from the room's lamp (eased along a walk, as the client's).
                     let ticks = (a.walk.is_some() && frame > 0).then_some(dt * 60.0);
                     r.step_room_light(&shadow_lights, actor.lights, spot, ticks);
+                    // The others each from where they stand (ids 2.., ours 1, as the lamp shadows' casters).
+                    let standing: Vec<_> =
+                        (2u32..).zip(&others).zip(&spots[1..]).map(|((id, o), &p)| (id, o.0.lights, p)).collect();
+                    r.step_room_casters(&shadow_lights, &standing, ticks);
                     let lamps_fall = r.lamp_shadows_fall();
                     let mut scene = |r: &mut render::ZoneRenderer, dt: f32| {
                         r.begin_poses();
@@ -404,6 +407,9 @@ pub fn run(a: &Args) -> Result<()> {
                             let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
                             let layers = render::anim::plain_layers(ch, &idle);
                             r.pose_actor_gpu(o, ch, &layers, [0.0; 2], *model, None, &[]);
+                        }
+                        for ((id, (o, _, _)), at) in (2u32..).zip(&others).zip(&spots[1..]) {
+                            r.set_room_shear(id, o, at.y);
                         }
                         // The lamps' shadows: wholly faded in for a still shot, a frame's fade on a walk.
                         if let Some(ls) = &mut r.lamp_shadow {

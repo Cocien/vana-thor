@@ -45,8 +45,8 @@ struct Corner {
 // As zone.wgsl skin(): the corner's world position and normal.
 fn corner(i: u32) -> Corner {
     let o = i * STRIDE;
-    let a = 6u + 3u * verts[o + 12u];
-    let b = 6u + 3u * verts[o + 13u];
+    let a = 7u + 3u * verts[o + 12u];
+    let b = 7u + 3u * verts[o + 13u];
     let w = vec2<f32>(bitcast<f32>(verts[o + 14u]), bitcast<f32>(verts[o + 15u]));
     var p = qrot(pose[a], pose[a + 2u].xyz * v3(o)) + pose[a + 1u].xyz * w.x
         + qrot(pose[b], pose[b + 2u].xyz * v3(o + 6u)) + pose[b + 1u].xyz * w.y;

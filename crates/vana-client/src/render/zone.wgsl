@@ -255,6 +255,12 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
     return 1.0 - wsh.info.x * (1.0 - s) * fade;
 }
 
+// Indoors, point `p` moved across by its height over floor y `s.z` along (s.x, 0, s.y): a character cast along its own
+// room light into the map drawn along ours (worldshadow::room_shear).
+fn room_sheared(p: vec3<f32>, s: vec3<f32>) -> vec3<f32> {
+    return p + vec3<f32>(s.x, 0.0, s.y) * (s.z - p.y);
+}
+
 // How much of the sun's direct light the characters leave world point `p` with normal `n` (a geometric normal):
 // 1 lit (or off), down to 1 - strength. Surfaces turning away from the sun are left alone (their direct term is gone
 // already, and a character's few-sided mesh would shade its own smooth-lit side in facets), and the map fades out
@@ -264,15 +270,30 @@ fn world_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
 // outlines wider-spread taps leave. Our own character lies in its near map (wsh.near) instead, looked up the same way;
 // the darker of the two counts.
 fn chars_lit(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    return chars_lit_sheared(p, n, false, vec3<f32>(0.0));
+}
+
+// chars_lit for a character's own surface cast sheared into the map (`sheared`, its room shear `sh`, room_sheared):
+// lit from its own light, and its points looked up where its own shape went, so it shades itself as it casts. The
+// near map (ours alone, never sheared) takes the point as it is.
+fn chars_lit_sheared(p: vec3<f32>, n: vec3<f32>, sheared: bool, sh: vec3<f32>) -> f32 {
     if (wsh.chars.x <= 0.0) {
         return 1.0;
     }
-    let nl = dot(n, -normalize(wsh.misc.yzw));
+    var dir = normalize(wsh.misc.yzw);
+    if (sheared) {
+        dir = normalize(dir / dir.y + vec3<f32>(sh.x, 0.0, sh.y));
+    }
+    let nl = dot(n, -dir);
     let facing = smoothstep(0.0, 0.25, nl);
     if (facing <= 0.0) {
         return 1.0;
     }
-    let l = wsh.cvp * vec4<f32>(p + n * wsh.chars.y * (2.0 - clamp(nl, 0.0, 1.0)), 1.0);
+    var at = p + n * wsh.chars.y * (2.0 - clamp(nl, 0.0, 1.0));
+    if (sheared) {
+        at = room_sheared(at, sh);
+    }
+    let l = wsh.cvp * vec4<f32>(at, 1.0);
     let m = max(abs(l.x), abs(l.y));
     if (m >= 1.0 || l.z <= 0.0 || l.z >= 1.0) {
         return 1.0;
@@ -351,10 +372,15 @@ fn sun_shadowed() -> bool {
 // in area `slot`, 1 outdoors or off. An area with a light of its own keeps all of it,
 // as sun_lit's.
 fn room_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
+    return room_lit_sheared(slot, p, n, false, vec3<f32>(0.0));
+}
+
+// room_lit for a character's own surface, cast sheared into the map (chars_lit_sheared).
+fn room_lit_sheared(slot: u32, p: vec3<f32>, n: vec3<f32>, sheared: bool, sh: vec3<f32>) -> f32 {
     if (wsh.chars.z < 0.5 || (slot != 0u && areas[slot].sun.w > 0.5)) {
         return 1.0;
     }
-    return chars_lit(p, n);
+    return chars_lit_sheared(p, n, sheared, sh);
 }
 
 // The shadow slot + 1 of light `s` (table slot + 1), 0 without one.
@@ -796,7 +822,8 @@ fn scenery(v: VertexIn, high: bool) -> VertexOut {
 }
 
 // Skinned actors (ZoneRenderer::pose_actor): model matrix, (alpha, flash ambient, flash fog, lamp lights), (area slot
-// + 0x10000 scenery-lit + 0x20000 blur effect, model colour r, g, b), then (quat, translation) per bone.
+// + 0x10000 scenery-lit + 0x20000 blur effect, model colour r, g, b), the room shear (room_sheared), then (quat,
+// translation) per bone.
 @group(2) @binding(0) var<storage, read> pose: array<vec4<f32>>;
 
 struct SkinIn {
@@ -853,8 +880,8 @@ fn vs_skinned(v: SkinIn) -> VertexOut {
 }
 
 fn skin(v: SkinIn) -> VertexOut {
-    let a = 6u + 3u * v.bones.x;
-    let b = 6u + 3u * v.bones.y;
+    let a = 7u + 3u * v.bones.x;
+    let b = 7u + 3u * v.bones.y;
     var p = qrot(pose[a], pose[a + 2u].xyz * v.p0) + pose[a + 1u].xyz * v.w.x + qrot(pose[b], pose[b + 2u].xyz * v.p1) + pose[b + 1u].xyz * v.w.y;
     var n = qrot(pose[a], v.n0) + qrot(pose[b], v.n1);
     // A cloth particle (client/cloth.rs): the simulation's normal, and its position when free (w 1 = set).
@@ -886,10 +913,11 @@ fn skin(v: SkinIn) -> VertexOut {
     out.flash = pose[4].yz;
     let lamp = actor_lamp(bitcast<u32>(pose[4].w), model[3].xyz, out.normal);
     out.point = lamp.light;
-    // lights.y: the material's shine (render::shine_code).
-    out.lights = vec4<u32>(lamp.slot, code >> 1u, 0u, 0u);
+    // lights.y: the material's shine (render::shine_code); z, w the room shear (k.x, k.z as halves, floor y) with
+    // area bit 0x40000 while there is one (lit_actor).
+    out.lights = vec4<u32>(lamp.slot, code >> 1u, pack2x16float(pose[6].xy), bitcast<u32>(pose[6].z));
     out.shine = shine_texgen(code >> 1u, world.xyz, out.normal);
-    out.area = u32(pose[5].x);
+    out.area = u32(pose[5].x) | select(0u, 0x40000u, any(pose[6].xy != vec2<f32>(0.0)));
     out.tint = pose[5].yzw;
     out.nscale = 1.0;
     return out;
@@ -950,8 +978,8 @@ struct MotionU {
 @group(3) @binding(21) var<uniform> motion_u: MotionU;
 
 fn skin_prev(v: SkinIn) -> vec3<f32> {
-    let a = 6u + 3u * v.bones.x;
-    let b = 6u + 3u * v.bones.y;
+    let a = 7u + 3u * v.bones.x;
+    let b = 7u + 3u * v.bones.y;
     var p = qrot(prev_pose[a], prev_pose[a + 2u].xyz * v.p0) + prev_pose[a + 1u].xyz * v.w.x
         + qrot(prev_pose[b], prev_pose[b + 2u].xyz * v.p1) + prev_pose[b + 1u].xyz * v.w.y;
     let c = v.cloth & 0x7fffffffu;
@@ -1043,7 +1071,19 @@ fn vs_skinned_silhouette(v: SkinIn) -> VertexOut {
 
 // Dynamic shadows (render/worldshadow.rs): a character into the characters' map, as the silhouette through the map's
 // matrix at group 3, cut out by actor_colour's alpha test (hair cards, fringes and lace cast their cut shape);
-// the lamps' maps as well.
+// the lamps' maps as well. Indoors one whose own room light is not the map's goes in sheared along it (room_sheared),
+// so its shadow on its floor falls from the lamp as seen from where it stands; zero everywhere else.
+@vertex
+fn vs_char_shadow(v: SkinIn) -> VertexOut {
+    var out = skin(v);
+    var at = out.world;
+    if (any(pose[6].xy != vec2<f32>(0.0))) {
+        at = room_sheared(at, pose[6].xyz);
+    }
+    out.clip = sil_vp * vec4<f32>(at, 1.0);
+    return out;
+}
+
 // The near map's square erased from the characters' map (worldshadow::near_square, through a scissor): the far plane.
 @vertex
 fn vs_char_erase(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -1098,8 +1138,8 @@ fn shine_coords(i: u32) -> vec2<f32> {
     let w = &shine_verts;
     let n0 = vec3<f32>(bitcast<f32>((*w)[o + 3u]), bitcast<f32>((*w)[o + 4u]), bitcast<f32>((*w)[o + 5u]));
     let n1 = vec3<f32>(bitcast<f32>((*w)[o + 9u]), bitcast<f32>((*w)[o + 10u]), bitcast<f32>((*w)[o + 11u]));
-    let a = 6u + 3u * (*w)[o + 12u];
-    let b = 6u + 3u * (*w)[o + 13u];
+    let a = 7u + 3u * (*w)[o + 12u];
+    let b = 7u + 3u * (*w)[o + 13u];
     let n = qrot(pose[a], n0) + qrot(pose[b], n1);
     let len = length(n);
     let nn = select(vec3<f32>(0.0), n / len, len > 1e-12);
@@ -1616,7 +1656,10 @@ fn lit_actor(in: VertexOut, t: vec4<f32>, shine: vec3<f32>) -> vec4<f32> {
     let mirror = env * fe * s.metal * min(dot(lit, vec3<f32>(0.667)), 1.0) * in.tint;
     // Indoors a character's own shading from the room's map at half its strength (worldshadow::INDOOR_STRENGTH is
     // retail's silhouette on the floor; retail's never darkened the character itself).
-    let room = mix(1.0, room_lit(slot, in.world, normalize(in.normal)), 0.5);
+    // One cast sheared along its own room light (area bit 0x40000) looks itself up where its shape went.
+    let sheared = (in.area & 0x40000u) != 0u;
+    let sh = vec3<f32>(unpack2x16float(in.lights.z), bitcast<f32>(in.lights.w));
+    let room = mix(1.0, room_lit_sheared(slot, in.world, normalize(in.normal), sheared, sh), 0.5);
     let base = clamp(albedo * lit * 2.0 * (1.0 - 0.75 * s.metal) + spec * in.tint + mirror, vec3<f32>(0.0), vec3<f32>(1.0)) * room;
     let rgb = min(base + shine, vec3<f32>(1.0));
     let f = clamp((fog.y - in.depth) / (fog.y - fog.x), 0.0, 1.0);
