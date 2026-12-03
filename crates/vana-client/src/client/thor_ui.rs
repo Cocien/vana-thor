@@ -2096,6 +2096,20 @@ impl Model {
         // `modern_image` is the sharpest source the overlay has (an HD pack replaces the DAT). Nearest
         // sampling keeps a 512 map from smearing when the panel shows it larger than a texel.
         gu.image_rect_sharp(map.name, origin_x, origin_y, 512.0 * z, 512.0 * z, [1.0; 4]);
+        // The arrow is under the dots. Standing on a mob used to paint the arrow over her mark and the
+        // start of her name, so a fight on top of an NM looked like she was not on the map.
+        let (fx, fz) = (map.facing.cos(), -map.facing.sin());
+        let dir = [fx, -fz];
+        let side_v = [-dir[1], dir[0]];
+        let (ax, ay) = (cx - self.map_pan[0], cy - self.map_pan[1]);
+        let tip = [ax + dir[0] * 10.0, ay + dir[1] * 10.0];
+        let left = [ax - dir[0] * 5.0 + side_v[0] * 5.0, ay - dir[1] * 5.0 + side_v[1] * 5.0];
+        let right = [ax - dir[0] * 5.0 - side_v[0] * 5.0, ay - dir[1] * 5.0 - side_v[1] * 5.0];
+        let orange = [0.86, 0.43, 0.16, 1.0];
+        {
+            let (b, _, _, _) = gu.parts();
+            b.push_corners([tip, left, right, right], [orange; 4]);
+        }
         let mut labels = Vec::new();
         for d in map.dots {
             if !dot_shown(d.kind, d.nm.is_some(), self.filters) {
@@ -2124,17 +2138,8 @@ impl Model {
                 gu.companion_text(name, x, y, 0, YELLOW);
             }
         }
-        let (fx, fz) = (map.facing.cos(), -map.facing.sin());
-        let dir = [fx, -fz];
-        let side_v = [-dir[1], dir[0]];
-        let (ax, ay) = (cx - self.map_pan[0], cy - self.map_pan[1]);
-        let tip = [ax + dir[0] * 10.0, ay + dir[1] * 10.0];
-        let left = [ax - dir[0] * 5.0 + side_v[0] * 5.0, ay - dir[1] * 5.0 + side_v[1] * 5.0];
-        let right = [ax - dir[0] * 5.0 - side_v[0] * 5.0, ay - dir[1] * 5.0 - side_v[1] * 5.0];
-        let orange = [0.86, 0.43, 0.16, 1.0];
         {
             let (b, _, _, _) = gu.parts();
-            b.push_corners([tip, left, right, right], [orange; 4]);
             b.set_clip(None);
         }
         self.zoom_controls(gu, &placed, span);
@@ -2873,8 +2878,9 @@ fn caret_on() -> bool {
 }
 
 fn dot_shown(kind: Mark, nm: bool, filters: u8) -> bool {
-    if nm && filters & 8 == 0 {
-        return false;
+    // An NM follows the NM filter alone: NM on shows it even with Mob off, NM off hides it.
+    if nm {
+        return filters & 8 != 0;
     }
     let bit = match kind {
         Mark::Party | Mark::Alliance | Mark::Pc => 1,
@@ -3061,9 +3067,18 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::thor_logic;
-    use super::{Decide, Gesture, InkCommit, Kind, Model, filter_ink};
+    use super::{Decide, Gesture, InkCommit, Kind, Model, filter_ink, Mark, dot_shown};
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
+
+    #[test]
+    fn the_nm_filter_alone_shows_an_nm() {
+        assert!(dot_shown(Mark::Mob, true, 8));
+        assert!(dot_shown(Mark::Ours, true, 8 | 1));
+        assert!(!dot_shown(Mark::Mob, true, 4));
+        assert!(!dot_shown(Mark::Mob, false, 8));
+        assert!(dot_shown(Mark::Mob, false, 4));
+    }
 
     #[test]
     fn wiki_hides_while_the_menu_or_help_is_open() {

@@ -3570,4 +3570,55 @@ mod tests {
         assert_eq!(&b[8..10], &0x7eu16.to_le_bytes());
         assert_eq!(&b[12..16], &[230, 0, 0x67, 2]);
     }
+
+    /// LSB's 0x00E for a spawned mob: status byte at 0x20, m_flags as a u32 at 0x21, name prefix at 0x27,
+    /// then Flags1.GraphSize and Flags2.g written over those bytes (entity_update.cpp).
+    fn lsb_mob(id: u32, status: u8, m_flags: u32, name_prefix: u8, model_size: u8, hitbox: u8, model: u16) -> SubPacket {
+        let mut b = vec![0u8; 0x48];
+        b[0] = 0x0E;
+        b[1] = ((0x48 / 4) as u8) << 1;
+        b[0x04..0x08].copy_from_slice(&id.to_le_bytes());
+        b[0x08..0x0A].copy_from_slice(&((id & 0xFFF) as u16).to_le_bytes());
+        b[0x0A] = 0x0F;
+        b[0x0C..0x10].copy_from_slice(&(-293.4f32).to_le_bytes());
+        b[0x10..0x14].copy_from_slice(&22.0f32.to_le_bytes());
+        b[0x14..0x18].copy_from_slice(&(-358.0f32).to_le_bytes());
+        b[0x20] = status;
+        b[0x21..0x25].copy_from_slice(&m_flags.to_le_bytes());
+        b[0x27] = name_prefix;
+        b[0x30..0x34].copy_from_slice(&((model as u32) << 16).to_le_bytes());
+        let mut f1 = u32::from_le_bytes(b[0x20..0x24].try_into().unwrap());
+        f1 = (f1 & !(3 << 9)) | ((model_size as u32 & 3) << 9);
+        b[0x20..0x24].copy_from_slice(&f1.to_le_bytes());
+        b[0x25] = hitbox;
+        SubPacket { id: 0x0E, sync: 0, data: b }
+    }
+
+    /// Leaping Lizzy's spawn (zone 107, id 17215868, entity flags 157, name prefix 32, model size 2) must
+    /// keep the full server id and the radar bits a companion dot needs. A claimed fight uses status Normal.
+    #[test]
+    fn leaping_lizzy_spawn_keeps_full_id_and_radar_bits() {
+        let check = |status: u8| {
+            let p = lsb_mob(17215868, status, 157, 32, 2, 18, 328);
+            let e = entity(&p, EntityKind::Npc);
+            assert_eq!(e.id, 17215868, "status {status}: full id, not the targid");
+            assert_eq!(e.index, 0x17C, "status {status}");
+            assert!(e.in_range() && e.complete(), "status {status}: {:#x} kind {}", e.mask, e.look_kind);
+            assert_eq!(e.status & 6, 0, "status {status}: hidden/asleep bits in {:#x}", e.status);
+            assert_eq!(e.mob, Some(status & 1 != 0), "status {status}");
+            assert_eq!(e.radar.map(|r| (r.0, r.1)), Some((false, false)), "status {status}: invis/radar_off");
+            assert_eq!(e.untargetable, Some(false), "status {status}");
+            assert_eq!(e.listed_only, Some(false), "status {status}");
+            assert_eq!(e.look_kind, 0, "status {status}");
+            match e.npc {
+                Some(crate::dat::npc::NpcLook::Model(m)) => assert_eq!(m, 328, "status {status}"),
+                other => panic!("status {status}: look {other:?}"),
+            }
+            assert_eq!(super::super::nmcat::name(e.id), Some("Leaping Lizzy"));
+            let pos = e.pos.expect("position");
+            assert!((pos[0] + 293.4).abs() < 0.01 && (pos[2] + 358.0).abs() < 0.01, "{pos:?}");
+        };
+        check(1);
+        check(0);
+    }
 }
