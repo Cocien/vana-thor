@@ -27,6 +27,8 @@ struct Slot {
 pub struct Portraits {
     slots: Vec<Slot>,
     finish: Option<crate::render::portrait::PortraitFinish>,
+    /// The scene format the slots and the finish were made for (Tone Mapping's float world, render/tonemap.rs).
+    format: Option<wgpu::TextureFormat>,
 }
 
 /// The game UI's image name of slot `k`.
@@ -75,6 +77,13 @@ impl Portraits {
         want: &[(Wanted, Camera, &ActorGpu)],
     ) -> HashMap<u32, (String, egui::TextureId)> {
         let mut out = HashMap::new();
+        if self.format != Some(format) {
+            for s in self.slots.drain(..) {
+                egui.free_texture(&s.egui);
+            }
+            self.finish = None;
+            self.format = Some(format);
+        }
         let wanted: Vec<u32> = want.iter().map(|w| w.0.entity).collect();
         for &(p, cam, a) in want.iter().take(SLOTS) {
             let size = target_size(p.size);

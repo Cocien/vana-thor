@@ -18,6 +18,7 @@ pub struct Settings {
     pub anisotropy: u16,
     pub antialias: u32,
     pub grading: u32,
+    pub tone_mapping: u32,
     pub upscaler: u32,
     pub upscale_quality: u32,
     pub upscale_sharpness: u32,
@@ -92,6 +93,7 @@ impl Settings {
             anisotropy: c.anisotropy,
             antialias: c.antialias,
             grading: c.grading,
+            tone_mapping: c.tone_mapping,
             upscaler: c.upscaler,
             upscale_quality: c.upscale_quality,
             upscale_sharpness: c.upscale_sharpness,
@@ -161,6 +163,7 @@ impl Settings {
         c.anisotropy = self.anisotropy;
         c.antialias = self.antialias;
         c.grading = self.grading;
+        c.tone_mapping = self.tone_mapping;
         c.upscaler = self.upscaler;
         c.upscale_quality = self.upscale_quality;
         c.upscale_sharpness = self.upscale_sharpness;
@@ -291,6 +294,7 @@ enum Val {
     Aniso,
     Antialias,
     Grading,
+    ToneMapping,
     /// The upscaler and its quality in one: 0 off, 1..5 FSR 3.1 at quality 0..4, 6 the external engine, 7..10 FSR 1
     /// at quality 1..4, 11..15 DLSS at quality 0..4.
     Upscaler,
@@ -703,10 +707,10 @@ const fn weather_rows() -> [SRow; crate::render::weatherfx::KINDS] {
     out
 }
 
-/// The rows on other pages that are Enhanced Graphics' (left out on an adapter that can't run it): Anti-aliasing and
-/// Neural Rendering on Upscaling, Material Maps on Textures, PS2 Accuracy on Effects (Enhanced World holds Graphics Quality in its place).
+/// The rows on other pages that are Enhanced Graphics' (left out on an adapter that can't run it): Anti-aliasing, Tone
+/// Mapping and Neural Rendering on Upscaling, Material Maps on Textures, PS2 Accuracy on Effects (Enhanced World holds Graphics Quality in its place).
 fn enhanced_row(v: &Val) -> bool {
-    matches!(v, Val::Neural | Val::Antialias | Val::MaterialMaps | Val::Ps2Accuracy)
+    matches!(v, Val::Neural | Val::Antialias | Val::ToneMapping | Val::MaterialMaps | Val::Ps2Accuracy)
 }
 
 const TABS: [&str; 19] = [
@@ -1039,7 +1043,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
     const ENHANCED_WORLD: &[SRow] = &[
         row(
             "Graphics Quality",
-            "Sets the Enhanced Graphics rows together. Retail is the game's own look; Balanced, High and Ultra each look better and cost more speed and video memory. Any row can still be changed on its own, and this then shows Custom. Depth of Field, Colour Grading, Material Maps, PS2 Accuracy, Upscaling, Neural Rendering, the grass's size, range and plants and the weather kinds are left as you set them (not retail).",
+            "Sets the Enhanced Graphics rows together. Retail is the game's own look; Balanced, High and Ultra each look better and cost more speed and video memory. Any row can still be changed on its own, and this then shows Custom. Depth of Field, Colour Grading, Tone Mapping, Material Maps, PS2 Accuracy, Upscaling, Neural Rendering, the grass's size, range and plants and the weather kinds are left as you set them (not retail).",
             Quality,
             &[(0, "Retail"), (1, "Balanced"), (2, "High"), (3, "Ultra")],
             Now,
@@ -1275,6 +1279,15 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Smooths jagged edges in the 3D world. Menus and text are left alone (not retail). For even smoother edges, set Background higher than the window.",
             Antialias,
             &[(0, "Off"), (1, "SMAA")],
+            Now,
+        ),
+        row(
+            "Tone Mapping",
+            "Draws the 3D world with more range above white, so bright spells, glows and lights keep their colour instead of turning flat white, then fits it back to the screen. Neutral leaves everything else as it is and only softens the brightest parts; Filmic gives the whole picture a film-like curve. Menus and text are unchanged. Turning it on or off shows from your next log-in; Neutral and Filmic swap at once (not retail).",
+            ToneMapping,
+            &[(0, "Off"), (1, "Neutral"), (2, "Filmic")],
+            // On / off shows from the next log-in (the world's pipelines are made for its target; client World);
+            // the description says so.
             Now,
         ),
         row(
@@ -1690,6 +1703,7 @@ impl SettingsUi {
             Val::Aniso => self.s.anisotropy as u32,
             Val::Antialias => self.s.antialias,
             Val::Grading => self.s.grading,
+            Val::ToneMapping => self.s.tone_mapping,
             // As the frame draws it: FSR 3.1 where it can't run is FSR 1 (client frame_targets), External where it
             // can't run is Off.
             Val::Upscaler => {
@@ -1799,6 +1813,7 @@ impl SettingsUi {
             Val::Aniso => self.s.anisotropy = x as u16,
             Val::Antialias => self.s.antialias = x,
             Val::Grading => self.s.grading = x,
+            Val::ToneMapping => self.s.tone_mapping = x,
             // A choice that can't run here is ignored; FSR 1 (7..10) runs everywhere.
             Val::Upscaler
                 if match x {

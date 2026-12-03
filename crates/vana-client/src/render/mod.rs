@@ -37,6 +37,7 @@ pub mod shore;
 pub mod smaa;
 pub mod ssao;
 pub mod sway;
+pub mod tonemap;
 pub mod ui;
 pub mod upload;
 pub mod upscale;
@@ -7056,7 +7057,12 @@ pub fn render_pngs_post(
     let gpu = Gpu::headless()?;
     // A plain (not sRGB) target: the scene is written and blended in gamma space, as D3D8 did; its bytes are the PNG's.
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let mut renderer = ZoneRenderer::new(&gpu, scene, format);
+    // FFXI_EG_TONE_MAPPING=1|2 (ours): the scene drawn into Tone Mapping's float target and mapped to the frame by the
+    // scaling pass with Neutral or Filmic, as the client does (render/tonemap.rs).
+    let tone = crate::enhanced::Enhanced::from_env().map_or(0, |e| e.tone_mapping);
+    let hdr = tonemap::op(tone) > 0.0;
+    let scene_format = if hdr { tonemap::HDR_FORMAT } else { format };
+    let mut renderer = ZoneRenderer::new(&gpu, scene, scene_format);
     // FFXI_WORLD_SHADOWS=1|2 (ours): world sun shadows at Low / High (render/worldshadow.rs); FFXI_WS_REDRAW draws
     // their maps every frame (their cost when the cache refreshes).
     if let Some(level) = std::env::var("FFXI_WORLD_SHADOWS").ok().and_then(|v| v.parse::<u32>().ok()) {
@@ -7109,7 +7115,7 @@ pub fn render_pngs_post(
         }
     }
     let mut fsr3 = fsr3_q.map(|_| upscale::Upscale::new(&gpu));
-    let mut scale = (up.is_some() || fsr3.is_some()).then(|| scale::SceneScale::new(&gpu, format));
+    let mut scale = (up.is_some() || fsr3.is_some() || hdr).then(|| scale::SceneScale::new(&gpu, format));
     let (rw, rh) = match (up, fsr3_q) {
         (_, Some(q)) => {
             let r = upscale::render_size([width, height], q);
@@ -7126,7 +7132,7 @@ pub fn render_pngs_post(
         set_lod_bias(upscale::lod_bias(rw, width, fsr3.is_some()));
     }
     let (view, depth, scene_target) = match scale.as_mut() {
-        Some(s) => s.target(&gpu, [rw, rh]),
+        Some(s) => s.target(&gpu, [rw, rh], hdr),
         None => (out_view.clone(), depth_view(&gpu.device, width, height), target.clone()),
     };
     // The scene's own view, for FSR 3.1.
@@ -7134,7 +7140,7 @@ pub fn render_pngs_post(
     let mut scale_up = |encoder: &mut wgpu::CommandEncoder, upscaled: Option<(&wgpu::TextureView, [u32; 2])>| {
         if let Some(s) = scale.as_mut() {
             let fsr1 = up.and_then(|(_, fsr)| fsr.then_some(sharp));
-            s.blit(&gpu, encoder, &out_view, [width, height], [1.0; 3], None, false, 0, fsr1, upscaled);
+            s.blit(&gpu, encoder, &out_view, [width, height], [1.0; 3], None, false, 0, fsr1, upscaled, tone);
         }
     };
     let out_size = [width, height];
@@ -7151,7 +7157,7 @@ pub fn render_pngs_post(
         .unwrap_or_default();
     let vol_clock = std::env::var("FFXI_VOL_CLOCK").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(37.0);
     let vol_turn = std::env::var("FFXI_VOL_TURN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-    let mut scene_fx = fx_want.any().then(|| scenefx::SceneFx::new(format));
+    let mut scene_fx = fx_want.any().then(|| scenefx::SceneFx::new(scene_format));
     if let Some(fx) = scene_fx.as_mut() {
         fx.prepare(&gpu, fx_want, [width, height]);
         // FFXI_WET_GROUND's frames are soaked, the ripples caught at a fixed moment (the same picture each run).
@@ -7217,7 +7223,7 @@ pub fn render_pngs_post(
                 // FSR 3.1 (FFXI_FSR3): the jittered frame, its snapshots and the upscaler, as the shot does.
                 let mut cam = **camera;
                 if let (Some(f), Some(q)) = (fsr3.as_mut(), fsr3_q) {
-                    cam.jitter = f.begin(&gpu, out_size, q, format, true).1;
+                    cam.jitter = f.begin(&gpu, out_size, q, scene_format, true).1;
                     renderer.snaps = f.targets.as_ref().map(|t| {
                         (scene_target.clone(), [t.snap_opaque.clone(), t.snap_blend.clone(), t.snap_pre_fx.clone()])
                     });
@@ -7312,7 +7318,7 @@ pub fn render_pngs_post(
                     renderer.now = sway_base + k as f32 * s;
                 }
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                let (_, jitter) = f.begin(&gpu, out_size, q, format, true);
+                let (_, jitter) = f.begin(&gpu, out_size, q, scene_format, true);
                 jittered.jitter = jitter;
                 renderer.snaps = f.targets.as_ref().map(|t| {
                     (scene_target.clone(), [t.snap_opaque.clone(), t.snap_blend.clone(), t.snap_pre_fx.clone()])

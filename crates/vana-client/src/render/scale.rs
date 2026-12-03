@@ -3,7 +3,9 @@
 //! pixel's footprint, upscaling is Catmull-Rom. With anti-aliasing on (config `antialias`, not retail) SMAA
 //! (render/smaa.rs) runs on the scene first whenever it is not being downscaled (downscaling is already
 //! supersampling), and this pass reads its output. With FSR 1 on (config `upscaler`, render/fsr1.rs) the scene is
-//! taken to the window's size by EASU first and this pass sharpens it (RCAS) in place of the Catmull-Rom.
+//! taken to the window's size by EASU first and this pass sharpens it (RCAS) in place of the Catmull-Rom. With Tone
+//! Mapping on (config `tone_mapping`, render/tonemap.rs; not retail) the world's target is float and this pass maps
+//! its range to the screen's before the grading.
 
 use super::Gpu;
 use super::Put;
@@ -63,9 +65,10 @@ fn grade(c: vec3<f32>) -> vec3<f32> {
     g = g + vec3<f32>(u.grade.z, 0.0, -u.grade.z) * min(l * 4.0, 1.0);
     return clamp(g, vec3<f32>(0.0), vec3<f32>(1.0));
 }
-// fsr.y: an sRGB surface. The scene's view decodes what it reads and the surface encodes what is written, so the
-// grading and the gamma (made for gamma-space values) work on re-encoded values and the result is decoded last; the
-// picture then matches a plain surface's.
+// fsr.y: an sRGB surface, which encodes what is written; fsr.z: the scene's view decodes what it reads (an sRGB
+// scene target; never the float one of Tone Mapping). The grading and the gamma (made for gamma-space values) work on
+// re-encoded values and the result is decoded last; the picture then matches a plain surface's. fsr.w: the tone
+// mapping curve (render/tonemap.rs; 0 off), on the gamma-space scene before the grading.
 fn srgb_encode(c: vec3<f32>) -> vec3<f32> {
     let x = max(c, vec3<f32>(0.0));
     return select(1.055 * pow(x, vec3<f32>(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3<f32>(0.0031308));
@@ -74,7 +77,7 @@ fn srgb_decode(c: vec3<f32>) -> vec3<f32> {
     return select(pow((c + 0.055) / 1.055, vec3<f32>(2.4)), c / 12.92, c <= vec3<f32>(0.04045));
 }
 fn finish(c: vec3<f32>) -> vec4<f32> {
-    let o = pow(clamp(grade(c), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 / u.gamma.rgb);
+    let o = pow(clamp(grade(tonemap(c, u.fsr.w)), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 / u.gamma.rgb);
     return vec4<f32>(select(o, srgb_decode(o), u.fsr.y > 0.5), 1.0);
 }
 // Gamma: c^(1 / g) per channel (FUN_10016400's ramp exponent).
@@ -93,7 +96,7 @@ fn finish(c: vec3<f32>) -> vec4<f32> {
         let x = select(i.uv.x - 0.5, i.uv.x, left) * 2.0;
         let ux = select(x, x + u.lcd.z, left) / (1.0 + u.lcd.z);
         let e = tap(vec2<f32>(ux, i.uv.y));
-        return finish(select(e, srgb_encode(e), u.fsr.y > 0.5));
+        return finish(select(e, srgb_encode(e), u.fsr.z > 0.5));
     }
     var c: vec3<f32>;
     if (u.src.x > u.dst.x || u.src.y > u.dst.y) {
@@ -104,7 +107,7 @@ fn finish(c: vec3<f32>) -> vec4<f32> {
     // lcd.w: the source is the upscaler's linear output (render/upscale), filtered linear and encoded here.
     if (u.lcd.w > 0.5) {
         c = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
-    } else if (u.fsr.y > 0.5) {
+    } else if (u.fsr.z > 0.5) {
         c = srgb_encode(c);
     }
     return finish(c);
@@ -162,6 +165,8 @@ pub struct SceneScale {
     uniform: wgpu::Buffer,
     format: wgpu::TextureFormat,
     target: Option<Target>,
+    /// The scene target is Tone Mapping's float one (render/tonemap.rs HDR_FORMAT), as `target` last made it.
+    hdr: bool,
     smaa: Option<super::smaa::Smaa>,
     /// The scale pass's group over the SMAA output, by that view.
     smaa_group: super::BindCache<wgpu::TextureView>,
@@ -177,7 +182,7 @@ impl SceneScale {
         let device = &gpu.device;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene scale"),
-            source: wgpu::ShaderSource::Wgsl([SHADER, super::fsr1::RCAS].concat().into()),
+            source: wgpu::ShaderSource::Wgsl([SHADER, &super::tonemap::wgsl(), super::fsr1::RCAS].concat().into()),
         });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene scale"),
@@ -264,6 +269,7 @@ impl SceneScale {
             uniform,
             format,
             target: None,
+            hdr: false,
             smaa: None,
             smaa_group: Default::default(),
             easu: None,
@@ -273,8 +279,24 @@ impl SceneScale {
     }
 
     /// The offscreen colour and depth views at `size`, made on first use or a size change, and the colour texture.
-    pub fn target(&mut self, gpu: &Gpu, size: [u32; 2]) -> (wgpu::TextureView, wgpu::TextureView, wgpu::Texture) {
+    /// `hdr`: Tone Mapping's float target (render/tonemap.rs HDR_FORMAT; the world while the row is on), else the
+    /// window's format; a change remakes it and the SMAA and FSR 1 passes made for the old one.
+    pub fn target(
+        &mut self,
+        gpu: &Gpu,
+        size: [u32; 2],
+        hdr: bool,
+    ) -> (wgpu::TextureView, wgpu::TextureView, wgpu::Texture) {
         let size = [size[0].max(1), size[1].max(1)];
+        if hdr != self.hdr {
+            self.target = None;
+            self.smaa = None;
+            self.smaa_group.clear();
+            self.easu = None;
+            self.easu_group.clear();
+            self.hdr = hdr;
+        }
+        let format = self.scene_format();
         if self.target.as_ref().is_none_or(|t| t.size != size) {
             let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("background"),
@@ -282,13 +304,13 @@ impl SceneScale {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: self.format,
+                format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC
                     | wgpu::TextureUsages::COPY_DST,
                 // The world draws through a plain view (gamma space, blended as D3D8); the blit reads the sRGB one.
-                view_formats: &[self.format.remove_srgb_suffix()],
+                view_formats: &[format.remove_srgb_suffix()],
             });
             let view = tex.create_view(&Default::default());
             let depth = super::depth_view(&gpu.device, size[0], size[1]);
@@ -302,13 +324,18 @@ impl SceneScale {
                 ],
             });
             let raw = tex.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(self.format.remove_srgb_suffix()),
+                format: Some(format.remove_srgb_suffix()),
                 ..Default::default()
             });
             self.target = Some(Target { size, tex, view, raw, depth, group });
         }
         let t = self.target.as_ref().unwrap();
         (t.view.clone(), t.depth.clone(), t.tex.clone())
+    }
+
+    /// The scene target's format: Tone Mapping's float one, else the window's.
+    pub fn scene_format(&self) -> wgpu::TextureFormat {
+        if self.hdr { super::tonemap::HDR_FORMAT } else { self.format }
     }
 
     /// Drops FSR 1's window-size target (FSR 1 off, or a frame that skips the scaling pass, as an unscaled lobby).
@@ -329,6 +356,7 @@ impl SceneScale {
     /// `fsr1`: FSR 1's RCAS sharpness in percent (`upscale_sharpness`) when it upscales this frame (render/fsr1.rs);
     /// it takes over from the Catmull-Rom only when the scene is smaller than `dst` and not in 3D LCD Mode.
     /// `upscaled`: the temporal upscaler's linear output and its size, read in place of the scene (no SMAA or FSR 1).
+    /// `tone`: the tone mapping curve (config `tone_mapping`, render/tonemap.rs; 0 off).
     #[allow(clippy::too_many_arguments)]
     pub fn blit(
         &mut self,
@@ -342,6 +370,7 @@ impl SceneScale {
         grading: u32,
         fsr1: Option<u32>,
         upscaled: Option<(&wgpu::TextureView, [u32; 2])>,
+        tone: u32,
     ) {
         let Some(t) = &self.target else { return };
         let dst_size = [dst_size[0].max(1), dst_size[1].max(1)];
@@ -387,12 +416,14 @@ impl SceneScale {
         ];
         u[12..16].copy_from_slice(&grade(grading));
         let srgb = if self.format.is_srgb() { 1.0 } else { 0.0 };
-        let fsr = [fsr1.map_or(0.0, super::fsr1::rcas_sharpness), srgb, 0.0, 0.0];
+        let srgb_in = if self.scene_format().is_srgb() { 1.0 } else { 0.0 };
+        let fsr = [fsr1.map_or(0.0, super::fsr1::rcas_sharpness), srgb, srgb_in, super::tonemap::op(tone)];
         gpu.queue.put(&self.uniform, 0, bytemuck::cast_slice(&u));
         gpu.queue.put(&self.uniform, 64, bytemuck::cast_slice(&fsr));
+        let scene_format = self.scene_format();
         let smaa_out = smaa.then(|| {
             let (tex, size) = (t.tex.clone(), t.size);
-            let s = self.smaa.get_or_insert_with(|| super::smaa::Smaa::new(gpu, self.format));
+            let s = self.smaa.get_or_insert_with(|| super::smaa::Smaa::new(gpu, scene_format));
             s.run(gpu, encoder, &tex, size).clone()
         });
         let smaa_group = smaa_out.as_ref().filter(|_| fsr1.is_none()).map(|out| {
@@ -413,7 +444,7 @@ impl SceneScale {
             let t = self.target.as_ref().unwrap();
             let (scene, size) = (t.view.clone(), t.size);
             let src = smaa_out.unwrap_or(scene);
-            let e = self.easu.get_or_insert_with(|| super::fsr1::Easu::new(gpu, self.format));
+            let e = self.easu.get_or_insert_with(|| super::fsr1::Easu::new(gpu, scene_format));
             let out = e.run(gpu, encoder, &src, size, dst_size);
             self.easu_group.get(out.clone(), || {
                 gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -502,7 +533,7 @@ mod tests {
 
     /// Scales a `src`-size picture (RGBA rows) to `dst` with FSR 1 at `sharp` percent, or the Catmull-Rom (None).
     fn upscale(gpu: &Gpu, s: &mut SceneScale, pic: &[u8], src: [u32; 2], dst: [u32; 2], fsr: Option<u32>) -> Vec<u8> {
-        s.target(gpu, src);
+        s.target(gpu, src, false);
         let tex = &s.target.as_ref().unwrap().tex;
         gpu.queue.write_texture(
             tex.as_image_copy(),
@@ -521,7 +552,7 @@ mod tests {
             view_formats: &[],
         });
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        s.blit(gpu, &mut enc, &out.create_view(&Default::default()), dst, [1.0; 3], None, false, 0, fsr, None);
+        s.blit(gpu, &mut enc, &out.create_view(&Default::default()), dst, [1.0; 3], None, false, 0, fsr, None, 0);
         gpu.queue.submit([enc.finish()]);
         read(gpu, &out, dst[0], dst[1])
     }
@@ -546,7 +577,7 @@ mod tests {
             .collect();
         let run = |format: wgpu::TextureFormat, fsr1: Option<u32>, grading: u32, dst: [u32; 2]| {
             let mut s = SceneScale::new(&gpu, format);
-            s.target(&gpu, src);
+            s.target(&gpu, src, false);
             let tex = &s.target.as_ref().unwrap().tex;
             // The world writes gamma-space bytes through the plain view; the bytes are the same either way.
             gpu.queue.write_texture(
@@ -571,7 +602,7 @@ mod tests {
             });
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             let dst_view = out.create_view(&Default::default());
-            s.blit(&gpu, &mut enc, &dst_view, dst, [1.1, 1.0, 0.9], None, false, grading, fsr1, None);
+            s.blit(&gpu, &mut enc, &dst_view, dst, [1.1, 1.0, 0.9], None, false, grading, fsr1, None, 0);
             gpu.queue.submit([enc.finish()]);
             read(&gpu, &out, dst[0], dst[1])
         };
@@ -617,7 +648,7 @@ mod tests {
         let view = up.create_view(&Default::default());
         let run = |format: wgpu::TextureFormat, grading: u32, gamma: [f32; 3]| {
             let mut s = SceneScale::new(&gpu, format);
-            s.target(&gpu, size);
+            s.target(&gpu, size, false);
             let out = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
@@ -630,7 +661,7 @@ mod tests {
             });
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             let dst = out.create_view(&Default::default());
-            s.blit(&gpu, &mut enc, &dst, size, gamma, None, false, grading, None, Some((&view, size)));
+            s.blit(&gpu, &mut enc, &dst, size, gamma, None, false, grading, None, Some((&view, size)), 0);
             gpu.queue.submit([enc.finish()]);
             read(&gpu, &out, size[0], size[1])
         };
@@ -709,7 +740,7 @@ mod tests {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut s = SceneScale::new(&gpu, format);
         for (src, dst) in [([8, 8], [4, 4]), ([4, 4], [8, 8])] {
-            let (view, _, _) = s.target(&gpu, src);
+            let (view, _, _) = s.target(&gpu, src, false);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             {
                 let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -739,7 +770,7 @@ mod tests {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
-            s.blit(&gpu, &mut enc, &out.create_view(&Default::default()), dst, [1.0; 3], None, false, 0, None, None);
+            s.blit(&gpu, &mut enc, &out.create_view(&Default::default()), dst, [1.0; 3], None, false, 0, None, None, 0);
             gpu.queue.submit([enc.finish()]);
             let px = read(&gpu, &out, dst[0], dst[1]);
             for p in px.as_chunks::<4>().0 {
@@ -750,7 +781,7 @@ mod tests {
             }
         }
         // Checker 8x8 -> 4x4: each output pixel covers two of each.
-        let (view, _, _) = s.target(&gpu, [8, 8]);
+        let (view, _, _) = s.target(&gpu, [8, 8], false);
         let tex_rgba: Vec<u8> = (0..64)
             .flat_map(|i| if (i % 8 + i / 8) % 2 == 0 { [255u8, 255, 255, 255] } else { [0, 0, 0, 255] })
             .collect();
@@ -773,7 +804,7 @@ mod tests {
             view_formats: &[],
         });
         let mut enc = gpu.device.create_command_encoder(&Default::default());
-        s.blit(&gpu, &mut enc, &out.create_view(&Default::default()), [4, 4], [1.0; 3], None, false, 0, None, None);
+        s.blit(&gpu, &mut enc, &out.create_view(&Default::default()), [4, 4], [1.0; 3], None, false, 0, None, None, 0);
         gpu.queue.submit([enc.finish()]);
         for p in read(&gpu, &out, 4, 4).as_chunks::<4>().0 {
             assert!((p[0] as i32 - 128).abs() <= 3, "{p:?}");
@@ -788,7 +819,7 @@ mod tests {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut s = SceneScale::new(&gpu, format);
         let n = 32u32;
-        let _ = s.target(&gpu, [n, n]);
+        let _ = s.target(&gpu, [n, n], false);
         let out = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
@@ -808,7 +839,19 @@ mod tests {
                 wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
             );
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            s.blit(&gpu, &mut enc, &out.create_view(&Default::default()), [n, n], [1.0; 3], None, smaa, 0, None, None);
+            s.blit(
+                &gpu,
+                &mut enc,
+                &out.create_view(&Default::default()),
+                [n, n],
+                [1.0; 3],
+                None,
+                smaa,
+                0,
+                None,
+                None,
+                0,
+            );
             gpu.queue.submit([enc.finish()]);
             read(&gpu, &out, n, n)
         };
@@ -843,7 +886,7 @@ mod tests {
         let Ok(gpu) = Gpu::headless() else { return };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut s = SceneScale::new(&gpu, format);
-        let (view, _, _) = s.target(&gpu, [4, 4]);
+        let (view, _, _) = s.target(&gpu, [4, 4], false);
         let out = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
@@ -885,6 +928,7 @@ mod tests {
                 preset,
                 None,
                 None,
+                0,
             );
             gpu.queue.submit([enc.finish()]);
             let px = read(&gpu, &out, 4, 4);
@@ -927,6 +971,7 @@ mod tests {
                 preset,
                 None,
                 None,
+                0,
             );
             gpu.queue.submit([enc.finish()]);
             let px = read(&gpu, &out, 4, 4);

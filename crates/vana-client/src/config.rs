@@ -402,6 +402,9 @@ pub struct Config {
     /// Colour grading of the 3D scene: 0 off (retail), 1 Vivid, 2 Warm, 3 Cool, 4 Film (render/scale.rs). Not a
     /// retail option.
     pub grading: u32,
+    /// HDR scene and tone mapping: 0 off (retail: the scene's 8-bit target clips at white), 1 Neutral, 2 Filmic
+    /// (render/tonemap.rs). Not a retail option.
+    pub tone_mapping: u32,
     /// The scene's upscaler: 0 off (the scaling pass alone), 1 AMD FSR 3.1 (render/upscale), 2 an external engine fed
     /// the same inputs (the neural pass, through the raw Vulkan handles), 3 AMD FSR 1 (render/fsr1.rs: spatial, every
     /// backend; FSR 3.1 falls back to it where the device can't run it), 4 NVIDIA DLSS (render/upscale/dlss.rs: the
@@ -880,6 +883,7 @@ impl Default for Config {
             anisotropy: 16,
             antialias: 0,
             grading: 0,
+            tone_mapping: 0,
             upscaler: 0,
             upscale_quality: 1,
             upscale_sharpness: 50,

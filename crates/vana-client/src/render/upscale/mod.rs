@@ -393,7 +393,10 @@ impl Upscale {
         temporal: bool,
     ) -> ([u32; 2], Vec2) {
         let render = if temporal { render_size(output, quality) } else { output };
-        if self.targets.as_ref().is_none_or(|t| t.size != render) || self.output != output {
+        // A new scene format too (Tone Mapping's float world, render/tonemap.rs): the snapshots are copies of it.
+        if self.targets.as_ref().is_none_or(|t| t.size != render || t.snap_opaque.format() != scene)
+            || self.output != output
+        {
             self.targets = Some(Targets::new(gpu, render, scene));
             self.reset = true;
         }

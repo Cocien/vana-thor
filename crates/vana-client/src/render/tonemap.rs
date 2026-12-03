@@ -1,0 +1,153 @@
+//! Tone Mapping (Enhanced Graphics, config `tone_mapping`; not retail). Retail draws the world into an 8-bit target,
+//! so every blend clips at white: additive spells and glows that stack burn to flat white or yellow-white. With the row
+//! on, the world draws into an `Rgba16Float` target ([`HDR_FORMAT`]) holding the same gamma-space values (blended as
+//! D3D8 did, the only change being that nothing clips at 1), and the scaling pass (render/scale.rs) brings the range
+//! back to the screen's with one of these curves before the colour grading and the gamma ramp.
+//!
+//! - Neutral (1): every pixel whose brightest channel is below [`KNEE`] is left exactly as it is; above it a shoulder
+//!   rolls the brightest channel off towards white, reached at [`WHITE`], and the other two channels are scaled with
+//!   it, so a pixel keeps its hue (orange fire stays orange instead of clipping to yellow-white).
+//! - Filmic (2): the ACES filmic curve (Narkowicz's fit) per channel on linear values, its exposure set so mid grey
+//!   (0.18 linear) stays mid grey.
+//!
+//! With the row off the world draws into the 8-bit target and none of this runs.
+
+/// The world's colour target while Tone Mapping is on.
+pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Neutral's knee and white, in the scene's gamma-space units (1.0 = retail's white).
+pub const KNEE: f32 = 0.85;
+pub const WHITE: f32 = 2.5;
+
+/// Filmic's exposure: ACES(0.18 x FILMIC_EXPOSURE) = 0.18.
+pub const FILMIC_EXPOSURE: f32 = 0.7232;
+
+/// The curves in WGSL: `tonemap(c, op)` on a gamma-space colour (op 0 returns it as it is; the caller clamps).
+pub fn wgsl() -> String {
+    format!(
+        "const TM_KNEE: f32 = {KNEE:?};\nconst TM_WHITE: f32 = {WHITE:?};\nconst TM_FILMIC_EXPOSURE: f32 = {FILMIC_EXPOSURE:?};\n{WGSL}"
+    )
+}
+
+const WGSL: &str = r#"
+fn tm_neutral(c: vec3<f32>) -> vec3<f32> {
+    let m = max(c.r, max(c.g, c.b));
+    if (m <= TM_KNEE) { return c; }
+    // Extended Reinhard on the part above the knee, scaled so its slope at the knee is 1 and WHITE reaches 1.
+    let span = 1.0 - TM_KNEE;
+    let w = (TM_WHITE - TM_KNEE) / span;
+    let u = min((m - TM_KNEE) / span, w);
+    let s = u * (1.0 + u / (w * w)) / (1.0 + u);
+    return c * ((TM_KNEE + span * s) / m);
+}
+fn tm_aces(x: vec3<f32>) -> vec3<f32> {
+    return clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+fn tonemap(c0: vec3<f32>, op: f32) -> vec3<f32> {
+    let c = max(c0, vec3<f32>(0.0));
+    if (op > 1.5) {
+        let lin = pow(c, vec3<f32>(2.2)) * TM_FILMIC_EXPOSURE;
+        return pow(tm_aces(lin), vec3<f32>(1.0 / 2.2));
+    }
+    if (op > 0.5) { return tm_neutral(c); }
+    return c0;
+}
+"#;
+
+/// The scaling pass's operator for the config value (0 off, 1 Neutral, 2 Filmic; anything else off).
+pub fn op(tone_mapping: u32) -> f32 {
+    match tone_mapping {
+        1 | 2 => tone_mapping as f32,
+        _ => 0.0,
+    }
+}
+
+/// The world's colour target format: [`HDR_FORMAT`] with Tone Mapping on, else the window's plain format.
+pub fn world_format(tone_mapping: u32, surface: wgpu::TextureFormat) -> wgpu::TextureFormat {
+    if op(tone_mapping) > 0.0 { HDR_FORMAT } else { surface.remove_srgb_suffix() }
+}
+
+/// Neutral on the CPU (the tests' reference; the WGSL above is what draws).
+#[cfg(test)]
+fn neutral(c: [f32; 3]) -> [f32; 3] {
+    let c = c.map(|x| x.max(0.0));
+    let m = c[0].max(c[1]).max(c[2]);
+    if m <= KNEE {
+        return c;
+    }
+    let span = 1.0 - KNEE;
+    let w = (WHITE - KNEE) / span;
+    let u = ((m - KNEE) / span).min(w);
+    let s = u * (1.0 + u / (w * w)) / (1.0 + u);
+    c.map(|x| x * (KNEE + span * s) / m)
+}
+
+/// Filmic on the CPU (the tests' reference).
+#[cfg(test)]
+fn filmic(c: [f32; 3]) -> [f32; 3] {
+    c.map(|x| {
+        let l = x.max(0.0).powf(2.2) * FILMIC_EXPOSURE;
+        let a = (l * (2.51 * l + 0.03) / (l * (2.43 * l + 0.59) + 0.14)).clamp(0.0, 1.0);
+        a.powf(1.0 / 2.2)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neutral_keeps_colours_below_the_knee() {
+        for c in [[0.0, 0.0, 0.0], [0.5, 0.25, 0.1], [KNEE, 0.3, 0.6], [0.18, 0.18, 0.18]] {
+            assert_eq!(neutral(c), c);
+        }
+    }
+
+    #[test]
+    fn neutral_shoulder() {
+        // Continuous at the knee, rising, under 1 until white, 1 from white on.
+        let at = |m: f32| neutral([m, m, m])[0];
+        assert!((at(KNEE + 1e-4) - (KNEE + 1e-4)).abs() < 1e-5);
+        let mut last = at(KNEE);
+        for k in 1..=200 {
+            let m = KNEE + k as f32 * (WHITE - KNEE) / 200.0;
+            let v = at(m);
+            assert!(v > last && v <= 1.0 + 1e-6, "{m}: {v} after {last}");
+            last = v;
+        }
+        assert!((at(WHITE) - 1.0).abs() < 1e-5);
+        assert!((at(10.0) - 1.0).abs() < 1e-5);
+        // Retail's white keeps most of its level.
+        assert!(at(1.0) > 0.92 && at(1.0) < 0.94, "{}", at(1.0));
+    }
+
+    #[test]
+    fn neutral_keeps_hue() {
+        // Orange fire twice over: the ratios between the channels stay.
+        let o = neutral([2.0, 1.2, 0.4]);
+        assert!((o[1] / o[0] - 0.6).abs() < 1e-5 && (o[2] / o[0] - 0.2).abs() < 1e-5, "{o:?}");
+        assert!(o[0] <= 1.0);
+    }
+
+    #[test]
+    fn filmic_keeps_mid_grey() {
+        let grey = 0.18f32.powf(1.0 / 2.2);
+        assert!((filmic([grey; 3])[0] - grey).abs() < 2e-3);
+        // Rising and under 1.
+        let mut last = 0.0;
+        for k in 1..=100 {
+            let v = filmic([k as f32 * 0.05; 3])[0];
+            assert!(v >= last && v <= 1.0);
+            last = v;
+        }
+    }
+
+    #[test]
+    fn world_format_follows_the_row() {
+        use wgpu::TextureFormat as F;
+        assert_eq!(world_format(0, F::Bgra8UnormSrgb), F::Bgra8Unorm);
+        assert_eq!(world_format(1, F::Bgra8UnormSrgb), HDR_FORMAT);
+        assert_eq!(world_format(2, F::Rgba8Unorm), HDR_FORMAT);
+        assert_eq!(world_format(7, F::Rgba8Unorm), F::Rgba8Unorm);
+    }
+}
