@@ -318,7 +318,7 @@ pub(super) fn after_frame(
     let span_now = g.span_hold.unwrap_or_else(|| companion_span(stored));
     let screen = [width, height];
     let region = g.view.as_ref().and_then(|v| v.map_region);
-    let hash = state_hash(phase, &g.model, span_now, region, screen) ^ view_key(g.view.as_ref());
+    let hash = state_hash(phase, &g.model, span_now, region, screen, g.density) ^ view_key(g.view.as_ref());
     let dirty = pending || hot || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
     let interval = if pending || hot {
         ACTIVE
@@ -345,7 +345,7 @@ pub(super) fn after_frame(
     if gesture.down.is_some() || gesture.tap.is_some() || gesture.drag.is_some() || gesture.long || gesture.cancelled {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
-    let layout = super::thor_logic::layout_of([width, height]);
+    let layout = super::thor_logic::screen_layout([width, height], g.density);
     let noted = drain_noted();
     g.model.absorb(noted, cfg);
     {
@@ -353,7 +353,7 @@ pub(super) fn after_frame(
             Phase::World(w) => Some(w.as_mut()),
             _ => None,
         };
-        if g.model.apply(world, cfg, &gesture, layout, [width, height], &mut span) {
+        if g.model.apply(world, cfg, &gesture, layout.size, [width, height], &mut span) {
             // Only a control that did something with the hold swallows the tap.
             g.view.as_mut().unwrap().pointers.long_sent = true;
         }
@@ -363,7 +363,7 @@ pub(super) fn after_frame(
     }
     prepare_map(phase, g.view.as_mut().unwrap());
     refresh_set(phase, g.view.as_mut().unwrap());
-    let paint = paint_side(&mut g, gfx, gu, phase, span, [width, height], layout);
+    let paint = paint_side(&mut g, gfx, gu, phase, span, [width, height], &layout);
     match paint {
         Ok(true) => {}
         // The menu renderer is created by the main UI. Keep this surface and try again shortly.
@@ -376,9 +376,9 @@ pub(super) fn after_frame(
         }
     }
     let tab_now = g.model.tab;
-    let wiki = g.model.take_wiki([width, height], layout);
+    let wiki = g.model.take_wiki([width, height], layout.size);
     let region = g.view.as_ref().and_then(|v| v.map_region);
-    let hashed = state_hash(phase, &g.model, span, region, screen) ^ view_key(g.view.as_ref());
+    let hashed = state_hash(phase, &g.model, span, region, screen, g.density) ^ view_key(g.view.as_ref());
     {
         let view = g.view.as_mut().unwrap();
         view.hash = Some(hashed);
@@ -430,6 +430,83 @@ fn set_java(on: bool) -> anyhow::Result<()> {
     })
 }
 
+/// Config → Export. Diagnostics and the redacted config go to Download. Secrets are stripped.
+#[cfg(target_os = "android")]
+pub(super) fn write_exports(cfg: &crate::config::Config, diag: bool, config: bool) {
+    if config {
+        match write_download("vana-thor-config.json", cfg.redacted_json().as_bytes()) {
+            Ok(p) => log::info!("thor: wrote {}", p.display()),
+            Err(e) => log::warn!("thor: export config: {e}"),
+        }
+    }
+    if diag {
+        let text = diagnostics_body(cfg);
+        match write_download("vana-thor-diagnostics.txt", text.as_bytes()) {
+            Ok(p) => log::info!("thor: wrote {}", p.display()),
+            Err(e) => log::warn!("thor: export diagnostics: {e}"),
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn write_download(name: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    let mut last = String::from("no download directory");
+    for dir in ["/sdcard/Download", "/storage/emulated/0/Download"] {
+        let path = std::path::PathBuf::from(dir).join(name);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            last = e.to_string();
+            continue;
+        }
+        match std::fs::write(&path, bytes) {
+            Ok(()) => return Ok(path),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
+
+#[cfg(target_os = "android")]
+fn diagnostics_body(cfg: &crate::config::Config) -> String {
+    let device = device_dump();
+    let (head, log_src) = device.split_once("\n---log---\n").unwrap_or((device.as_str(), ""));
+    let mut logs: Vec<(u64, String)> = Vec::new();
+    for line in log_src.lines() {
+        push_diag_log(&mut logs, line);
+    }
+    for line in crate::android_log::recent_lines() {
+        push_diag_log(&mut logs, &line);
+    }
+    logs.sort_by_key(|l| l.0);
+    if logs.len() > 300 {
+        logs.drain(0..logs.len() - 300);
+    }
+    let log_text = logs.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+    let text = format!(
+        "{head}\nsecond_screen={}\nframe_limit={}\nthor_fps_migrated={}\n\nlog\n{log_text}\n",
+        cfg.second_screen, cfg.frame_limit, cfg.thor_fps_migrated
+    );
+    crate::config::redact_secrets(&text, &cfg.secret_strings())
+}
+
+#[cfg(target_os = "android")]
+fn push_diag_log(out: &mut Vec<(u64, String)>, line: &str) {
+    if line.is_empty() {
+        return;
+    }
+    let (ms, rest) = line.split_once('\t').unwrap_or(("0", line));
+    out.push((ms.parse::<u64>().unwrap_or(0), rest.to_string()));
+}
+
+#[cfg(target_os = "android")]
+fn device_dump() -> String {
+    crate::android_fs::with_activity(|env, activity| {
+        let v = env.call_method(activity, "diagnosticsDump", "()Ljava/lang/String;", &[])?.l()?;
+        let j = jni::objects::JString::from(v);
+        Ok(env.get_string(&j)?.to_string_lossy().into_owned())
+    })
+    .unwrap_or_else(|e| format!("device info unavailable: {e:#}\n"))
+}
+
 #[cfg(target_os = "android")]
 fn stored_span(phase: &Phase, cfg: &crate::config::Config) -> f32 {
     match phase {
@@ -479,14 +556,16 @@ fn state_hash(
     span: f32,
     region: Option<super::map::Region>,
     screen: [u32; 2],
+    density: f32,
 ) -> u64 {
     // Only what the open tab draws. A mob walking off the map, or anywhere while another tab is up,
     // must not keep the panel dirty (that holds it at 10 Hz).
     let mut h = (model.tab as u64) << 56 | (span.round() as u64) ^ model.stamp();
     h ^= WIKI_EXTERNAL.load(Ordering::Relaxed) as u64;
+    h ^= density.to_bits() as u64;
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
     match model.tab {
-        0 => hash_map(h, w, span, region, screen),
+        0 => hash_map(h, w, span, region, screen, density),
         1 => hash_gear(h, w),
         2 => hash_party(h, w),
         3 => hash_items(h, w, model.bag),
@@ -502,7 +581,14 @@ fn state_hash(
 }
 
 #[cfg(target_os = "android")]
-fn hash_map(mut h: u64, w: &super::World, span: f32, region: Option<super::map::Region>, screen: [u32; 2]) -> u64 {
+fn hash_map(
+    mut h: u64,
+    w: &super::World,
+    span: f32,
+    region: Option<super::map::Region>,
+    screen: [u32; 2],
+    density: f32,
+) -> u64 {
     h ^= w.pos_zone as u64;
     h = mix(h, (w.pos.x * 10.0) as i32 as u64);
     h = mix(h, (w.pos.z * 10.0) as i32 as u64);
@@ -514,7 +600,7 @@ fn hash_map(mut h: u64, w: &super::World, span: f32, region: Option<super::map::
         h = mix(h, m.id as u64 ^ (m.flags as u64) << 32);
     }
     let Some(region) = region else { return h };
-    let Some(half) = map_halves(span, region, screen) else { return h };
+    let Some(half) = map_halves(span, region, screen, density) else { return h };
     // XOR so a spawn outside the window cannot reshuffle the hash.
     let mut acc = 0u64;
     for (id, e) in &w.entities {
@@ -635,11 +721,12 @@ fn paint_side(
     phase: &Phase,
     span: f32,
     screen: [u32; 2],
-    layout: [u32; 2],
+    layout: &super::thor_logic::ScreenLayout,
 ) -> Result<bool, String> {
     let Some(gu) = gu else { return Ok(false) };
     // The frame borrows the surface inside `g`. The page model is lifted out so the draw can borrow it too.
     let mut model = std::mem::replace(&mut g.model, super::thor_ui::Model::new());
+    let density = g.density;
     let result = (|| {
         let view = g.view.as_mut().ok_or("no companion view")?;
         let frame = match view.surface.get_current_texture() {
@@ -648,7 +735,7 @@ fn paint_side(
         };
         let target = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let format = view.config.format;
-        let dots = dots_for(phase, view, span, screen);
+        let dots = dots_for(phase, view, span, screen, density);
         let set_name = view.set_name.clone();
         let map_name = view.map_key.clone();
         let map_size = view.map_size;
@@ -667,7 +754,7 @@ fn paint_side(
             format,
             &mut encoder,
             &target,
-            layout,
+            layout.size,
             screen,
             wgpu::Color { r: 0.05, g: 0.04, b: 0.03, a: 1.0 },
             |gu| {
@@ -710,12 +797,12 @@ fn facing_of(phase: &Phase) -> f32 {
 
 /// Half-width and half-height of the map window, in world units, plus a yalm so an edge marker is not popped.
 #[cfg(target_os = "android")]
-fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2]) -> Option<(f32, f32)> {
+fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2], density: f32) -> Option<(f32, f32)> {
     let ppu = super::minimap::px_per_unit(&region);
     if ppu <= 0.0 {
         return None;
     }
-    let body = super::thor_logic::page_body(super::thor_logic::layout_of(screen));
+    let body = super::thor_logic::screen_layout(screen, density).body;
     let half_w = span * 0.5 / ppu + 1.0;
     let half_h = half_w * body[3] / body[2].max(1.0);
     Some((half_w, half_h))
@@ -762,10 +849,10 @@ fn mark_of(w: &super::World, id: u32, e: &super::Entity) -> super::thor_ui::Mark
 }
 
 #[cfg(target_os = "android")]
-fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2]) -> Vec<super::thor_ui::Dot> {
+fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2], density: f32) -> Vec<super::thor_ui::Dot> {
     let Some(region) = view.map_region else { return Vec::new() };
     let Phase::World(w) = phase else { return Vec::new() };
-    let Some(half) = map_halves(span, region, screen) else { return Vec::new() };
+    let Some(half) = map_halves(span, region, screen, density) else { return Vec::new() };
     let mut dots = Vec::new();
     for (id, e) in &w.entities {
         if *id == w.my_id || !super::radar::shown(e) || !in_view(w, e, half) {
@@ -1190,11 +1277,14 @@ fn on_surface(env: &jni::JNIEnv<'_>, surface: &jni::objects::JObject<'_>, width:
 }
 
 #[cfg(target_os = "android")]
-fn on_resized(width: i32, height: i32) {
+fn on_resized(width: i32, height: i32, density: f32) {
     let mut g = shared();
     if width > 0 && height > 0 {
         g.width = width as u32;
         g.height = height as u32;
+    }
+    if density > 0.0 {
+        g.density = density;
     }
 }
 
@@ -1244,8 +1334,9 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeSurfaceResized(
     _class: jni::objects::JClass<'_>,
     width: i32,
     height: i32,
+    density: f32,
 ) {
-    jni_guard(|| on_resized(width, height));
+    jni_guard(|| on_resized(width, height, density));
     super::android::wake_loop();
 }
 

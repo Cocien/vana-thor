@@ -902,6 +902,107 @@ impl Default for Config {
     }
 }
 
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+/// Drops password, token, login, username and server fields, and rest-tick models keyed by server.
+fn redact_value(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            map.retain(|k, _| !secret_key(k) && k != "rest_models");
+            for child in map.values_mut() {
+                redact_value(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                redact_value(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn secret_key(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    k.contains("password")
+        || k.contains("token")
+        || k.contains("secret")
+        || k == "username"
+        || k == "server"
+        || k == "pol_id"
+        || k == "logins"
+}
+
+/// Replaces known secrets and IPv4 addresses. Short secrets are left alone so they cannot eat ordinary words.
+pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    let mut secrets: Vec<&str> = secrets.iter().map(String::as_str).filter(|s| s.len() >= 3).collect();
+    secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    secrets.dedup();
+    for s in secrets {
+        if out.contains(s) {
+            out = out.replace(s, "[redacted]");
+        }
+    }
+    redact_ipv4(&out)
+}
+
+fn redact_ipv4(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let start = i;
+            let mut groups = 0;
+            let mut ok = true;
+            while groups < 4 && i < b.len() && b[i].is_ascii_digit() {
+                let g = i;
+                while i < b.len() && b[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i - g == 0 || i - g > 3 || text[g..i].parse::<u32>().unwrap_or(256) > 255 {
+                    ok = false;
+                    break;
+                }
+                groups += 1;
+                if groups < 4 {
+                    if i < b.len() && b[i] == b'.' {
+                        i += 1;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && groups == 4 {
+                out.push_str("[redacted]");
+                continue;
+            }
+            i = start;
+        }
+        let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 impl Config {
     /// The cursor's on-screen scale for a window `height` pixels high.
     pub fn cursor_scale(&self, height: u32) -> f32 {
@@ -912,8 +1013,12 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let path = config_path();
-        let mut c: Self = match std::fs::read(&path) {
+        Self::load_from(&config_path())
+    }
+
+    /// `load`, from `path` (tests). A bad file is copied aside and the defaults are used.
+    pub fn load_from(path: &std::path::Path) -> Self {
+        let mut c: Self = match std::fs::read(path) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
                 // Copied aside first, so the save that follows can't lose it.
                 let aside = path.with_extension("json.bad");
@@ -1047,11 +1152,33 @@ impl Config {
         self.logins.retain(|l| !(same_server(&l.server, server) && username.is_none_or(|u| l.username == u)));
     }
 
+    /// Drops unknown keys that repeat a field this struct owns. A flattened copy is written after the
+    /// real field, so a stale `second_screen: true` would win on the next load (the default is on).
+    fn for_disk(&self) -> Self {
+        let mut c = self.clone();
+        c.unknown.clear();
+        let Ok(owned) = serde_json::to_value(&c) else { return self.clone() };
+        c.unknown = self.unknown.clone();
+        if let Some(obj) = owned.as_object() {
+            for k in obj.keys() {
+                c.unknown.remove(k);
+            }
+        }
+        c
+    }
+
     pub fn save(&self) -> Result<()> {
-        let path = config_path();
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_vec_pretty(self)?)?;
-        Ok(())
+        self.save_to(&config_path())
+    }
+
+    /// Writes `path` via a temp file and `sync`. A recents swipe kills the process; truncating
+    /// `config.json` in place could leave a partial file, which loads as the defaults (`second_screen` on).
+    pub fn save_to(&self, path: &std::path::Path) -> Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let bytes = serde_json::to_vec_pretty(&self.for_disk())?;
+        atomic_write(path, &bytes)
     }
 
     pub fn ffxi_dir(&self) -> PathBuf {
@@ -1152,6 +1279,36 @@ impl Config {
     /// Gamma base 0028 (an f32 in the DWORD, -1..1).
     pub fn gamma_base(&self) -> f32 {
         f32::from_bits(self.tool("0028")).clamp(-1.0, 1.0)
+    }
+
+    /// config.json for Download, with passwords, tokens, logins, usernames and server addresses removed.
+    pub fn redacted_json(&self) -> String {
+        let mut v = serde_json::to_value(self.for_disk()).unwrap_or(serde_json::Value::Null);
+        let secrets = self.secret_strings();
+        redact_value(&mut v);
+        let mut text = serde_json::to_string_pretty(&v).unwrap_or_default();
+        text = redact_secrets(&text, &secrets);
+        text.push('\n');
+        text
+    }
+
+    pub(crate) fn secret_strings(&self) -> Vec<String> {
+        let mut out = vec![
+            self.server.clone(),
+            self.username.clone(),
+            self.pol_id.clone(),
+            self.saved_password.clone(),
+            self.trust_token.clone(),
+        ];
+        for l in &self.logins {
+            out.push(l.server.clone());
+            out.push(l.username.clone());
+            out.push(l.pol_id.clone());
+            out.push(l.saved_password.clone());
+            out.push(l.trust_token.clone());
+        }
+        out.retain(|s| s.trim().len() >= 3);
+        out
     }
 
     /// The frame limit in effect: FFXI_FRAME_LIMIT overrides the file (test runs), 0 = unlimited.

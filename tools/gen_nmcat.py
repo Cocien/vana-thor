@@ -29,43 +29,62 @@ def source_label(src: pathlib.Path) -> str:
 
 
 def lua_unescape(s: str) -> str:
-    """Lua short-string escapes, so rust_string does not escape them a second time."""
-    out = []
+    """Lua short-string escapes. \\xNN and \\ddd are raw bytes; the result is then UTF-8.
+
+    chr() on those bytes is mojibake (\\xC3\\xA9 would become U+00C3 U+00A9, not é).
+    """
+    raw = bytearray()
     i = 0
     n = len(s)
     while i < n:
         if s[i] != "\\" or i + 1 >= n:
-            out.append(s[i])
+            raw.extend(s[i].encode("utf-8"))
             i += 1
             continue
         c = s[i + 1]
-        simple = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'", "a": "\a", "b": "\b", "f": "\f", "v": "\v"}
+        simple = {
+            "n": b"\n",
+            "r": b"\r",
+            "t": b"\t",
+            "\\": b"\\",
+            '"': b'"',
+            "'": b"'",
+            "a": b"\a",
+            "b": b"\b",
+            "f": b"\f",
+            "v": b"\v",
+        }
         if c in simple:
-            out.append(simple[c])
+            raw.extend(simple[c])
             i += 2
         elif c == "x" and i + 3 < n:
             try:
-                out.append(chr(int(s[i + 2 : i + 4], 16)))
+                raw.append(int(s[i + 2 : i + 4], 16) & 0xFF)
                 i += 4
             except ValueError:
-                out.append(c)
+                raw.extend(c.encode("utf-8"))
                 i += 2
         elif c == "u" and i + 2 < n and s[i + 2] == "{":
             end = s.find("}", i + 3)
             if end != -1:
                 try:
-                    out.append(chr(int(s[i + 3 : end], 16)))
+                    raw.extend(chr(int(s[i + 3 : end], 16)).encode("utf-8"))
                     i = end + 1
                     continue
                 except ValueError:
                     pass
-            out.append(c)
+            raw.extend(c.encode("utf-8"))
             i += 2
         elif c.isdigit():
             j = i + 1
             while j < n and j < i + 4 and s[j].isdigit():
                 j += 1
-            out.append(chr(int(s[i + 1 : j])))
+            value = int(s[i + 1 : j])
+            # Lua rejects a decimal escape above 255. Keep those characters as written.
+            if value <= 255:
+                raw.append(value)
+            else:
+                raw.extend(s[i:j].encode("utf-8"))
             i = j
         elif c == "z":
             i += 2
@@ -76,9 +95,9 @@ def lua_unescape(s: str) -> str:
             if c == "\r" and i < n and s[i] == "\n":
                 i += 1
         else:
-            out.append(c)
+            raw.extend(c.encode("utf-8"))
             i += 2
-    return "".join(out)
+    return raw.decode("utf-8", errors="replace")
 
 
 def rust_string(s: str) -> str:
@@ -103,6 +122,8 @@ def _check() -> None:
     assert lua_unescape(r"a\nb") == "a\nb"
     assert lua_unescape(r"a\\b") == "a\\b"
     assert rust_string(lua_unescape(r"a\"b")) == '"a\\"b"'
+    assert lua_unescape(r"\xC3\xA9") == "é"
+    assert lua_unescape(r"\195\169") == "é"
     assert source_label(pathlib.Path("/tmp/nm_catalog.lua")) == "nm_catalog.lua"
     print("ok")
 

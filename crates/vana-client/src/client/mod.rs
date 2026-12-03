@@ -17158,7 +17158,13 @@ impl App {
                                 }
                                 if s.dirty {
                                     s.dirty = false;
+                                    let was_second = self.cfg.second_screen;
                                     s.s.store(&mut self.cfg);
+                                    if self.cfg.second_screen != was_second
+                                        && let Err(e) = self.cfg.save()
+                                    {
+                                        log::warn!("saving the config: {e:#}");
+                                    }
                                     // The lobby has one volume (0xa8): the row changed sets both.
                                     let old = self.lobby_values.get(0xa8);
                                     let v = if s.s.music != old { s.s.music } else { s.s.effects };
@@ -18189,7 +18195,14 @@ impl App {
                 let mut copy_ui = None;
                 if let Some(s) = world.settings.as_mut().filter(|s| s.dirty) {
                     s.dirty = false;
+                    let was_second = self.cfg.second_screen;
                     s.s.store(&mut self.cfg);
+                    // The toggle has to hit disk before a recents swipe can kill the process.
+                    if self.cfg.second_screen != was_second
+                        && let Err(e) = self.cfg.save()
+                    {
+                        log::warn!("saving the config: {e:#}");
+                    }
                     apply = true;
                     // UI Setup's Reset: this character's saved places go; From: another setup copied in; the row reads As
                     // Moved again.
@@ -18275,6 +18288,23 @@ impl App {
         }
         if apply {
             self.apply_settings();
+        }
+        #[cfg(target_os = "android")]
+        {
+            let (mut diag, mut exported) = (false, false);
+            if let Phase::World(w) = &mut self.phase
+                && let Some(s) = w.settings.as_mut()
+            {
+                diag |= std::mem::take(&mut s.export_diag);
+                exported |= std::mem::take(&mut s.export_config);
+            }
+            if let Some(s) = self.lobby_settings.as_mut() {
+                diag |= std::mem::take(&mut s.export_diag);
+                exported |= std::mem::take(&mut s.export_config);
+            }
+            if diag || exported {
+                thor::write_exports(&self.cfg, diag, exported);
+            }
         }
         if save && let Err(e) = self.cfg.save() {
             log::error!("saving the config: {e:#}");
@@ -22111,7 +22141,13 @@ impl ApplicationHandler for App {
 
     fn suspended(&mut self, _: &ActiveEventLoop) {
         #[cfg(target_os = "android")]
-        self.android_drop_surface();
+        {
+            // Recents swipe pauses the activity, then kills the process. Flush before that.
+            if let Err(e) = self.cfg.save() {
+                log::warn!("saving the config: {e:#}");
+            }
+            self.android_drop_surface();
+        }
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {

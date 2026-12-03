@@ -4,13 +4,39 @@
 use android_log_sys::{__android_log_write, LogPriority, c_int};
 use anyhow::Context;
 use log::{Level, LevelFilter, Log, Metadata, Record};
+use std::collections::VecDeque;
 use std::ffi::CString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Tee {
     file: Option<Mutex<std::fs::File>>,
+}
+
+/// Thor, and wgpu/naga warnings, for Config → Export diagnostics. Not the whole logcat.
+static RING: Mutex<VecDeque<(u64, String)>> = Mutex::new(VecDeque::new());
+const RING_CAP: usize = 300;
+
+fn note_ring(record: &Record<'_>, line: &str) {
+    let t = record.target();
+    let thor = t.contains("thor");
+    let gpu = (t.starts_with("wgpu") || t.starts_with("naga")) && record.level() <= Level::Warn;
+    if !thor && !gpu {
+        return;
+    }
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let mut q = RING.lock().unwrap_or_else(|e| e.into_inner());
+    if q.len() >= RING_CAP {
+        q.pop_front();
+    }
+    q.push_back((ms, line.to_string()));
+}
+
+/// Newest last, each line `millis\ttext`, for the diagnostics file.
+pub fn recent_lines() -> Vec<String> {
+    RING.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(ms, line)| format!("{ms}\t{line}")).collect()
 }
 
 fn priority(level: Level) -> LogPriority {
@@ -43,6 +69,7 @@ impl Log for Tee {
             record.line().unwrap_or(0),
             record.args()
         );
+        note_ring(record, &line);
         if let (Ok(tag), Ok(msg)) = (CString::new("vana_client"), CString::new(line.clone())) {
             // SAFETY: tag and msg are NUL-terminated; no format string.
             unsafe {

@@ -198,6 +198,8 @@ enum Val {
     Monitor,
     /// The Thor's second display (config `second_screen`).
     SecondScreen,
+    /// Android: write a redacted diagnostics or config file. Not stored. 1 diagnostics, 2 config.
+    Export,
     /// The graphics adapter ("Default" then the app's list).
     Gpu,
     ModernUi,
@@ -495,6 +497,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Draws the map, equipment and party on another display, such as the bottom screen. Off leaves this app as a single screen (not retail).",
             SecondScreen,
             OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Export diagnostics",
+            "Writes a file in Download. Diagnostics is displays, inputs and recent logs (vana-thor-diagnostics.txt). Config is the settings without passwords, tokens, logins or server addresses (vana-thor-config.json).",
+            Export,
+            &[(1, "Diagnostics"), (2, "Config")],
             Now,
         ),
         // Android's surface is the activity: the window size and which monitor do not change it.
@@ -965,6 +975,9 @@ pub struct SettingsUi {
     pub sounds: Vec<Se>,
     /// Changed since the app last took it.
     pub dirty: bool,
+    /// Android export buttons. The app takes these every frame; they are not settings.
+    pub export_diag: bool,
+    pub export_config: bool,
     /// A mod was installed or updated since the app last took it (its settings pages are rebuilt).
     pub installed: bool,
     /// The pointer is over a control (the hit cursor).
@@ -1019,6 +1032,8 @@ impl SettingsUi {
             edit: false,
             sounds: Vec::new(),
             dirty: false,
+            export_diag: false,
+            export_config: false,
             installed: false,
             hover: false,
             mods_ui: None,
@@ -1211,6 +1226,7 @@ impl SettingsUi {
             Val::CursorSize => self.s.cursor_size,
             Val::KeysHideCursor => self.s.keys_hide_cursor as u32,
             Val::SecondScreen => self.s.second_screen as u32,
+            Val::Export => 0,
             Val::Mod(i) => self.mod_page().and_then(|p| p.rows.get(i)).map_or(0, |r| r.at as u32),
             Val::Tabbed(i) => self.tab_rows.get(i).map_or(0, |r| r.1.at as u32),
         }
@@ -1285,6 +1301,10 @@ impl SettingsUi {
             Val::CursorSize => self.s.cursor_size = x,
             Val::KeysHideCursor => self.s.keys_hide_cursor = x != 0,
             Val::SecondScreen => self.s.second_screen = x != 0,
+            Val::Export => {
+                self.export_diag = x == 1;
+                self.export_config = x == 2;
+            }
             Val::Tabbed(i) => {
                 if let Some((id, r)) = self.tab_rows.get_mut(i)
                     && let Some(c) = r.choices.get(x as usize)
@@ -2906,5 +2926,69 @@ mod tests {
         assert_eq!(ui.mods_rows(false).0.iter().map(|r| r.0.as_str()).collect::<String>(), "bc");
         assert!(ui.mod_move(0, false));
         assert_eq!(names(&ui), "cab");
+    }
+
+    /// Off is stored, written, and read back. A flattened `second_screen: true` must not outrank the field,
+    /// and the export copy keeps none of the login.
+    #[test]
+    fn second_screen_off_survives_save_and_load() {
+        let mut c = Config::default();
+        assert!(c.second_screen);
+        c.server = "play.example.test".into();
+        c.username = "MaatName".into();
+        c.pol_id = "pol-id-value".into();
+        c.saved_password = "s3cret-pass".into();
+        c.trust_token = "trust-token-value".into();
+        c.logins.push(crate::config::SavedLogin {
+            server: "play.example.test".into(),
+            username: "MaatName".into(),
+            pol_id: "pol-id-value".into(),
+            saved_password: "s3cret-pass".into(),
+            trust_token: "trust-token-value".into(),
+            ..Default::default()
+        });
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        #[cfg(target_os = "android")]
+        {
+            ui.item_set("Second screen", 1, true);
+            assert!(!ui.s.second_screen);
+            assert!(ui.dirty);
+            ui.dirty = false;
+            ui.item_set("Export diagnostics", 0, true);
+            assert!(ui.export_diag && !ui.export_config && !ui.dirty);
+            ui.export_diag = false;
+            ui.item_set("Export diagnostics", 1, true);
+            assert!(ui.export_config && !ui.dirty);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            ui.s.second_screen = false;
+        }
+        ui.s.store(&mut c);
+        assert!(!c.second_screen);
+        c.unknown.insert("second_screen".into(), serde_json::json!(true));
+        let dir = std::env::temp_dir().join(format!("vana-thor-ss-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        c.save_to(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("\"second_screen\"").count(), 1, "{text}");
+        assert!(text.contains("\"second_screen\": false"), "{text}");
+        let loaded = Config::load_from(&path);
+        assert!(!loaded.second_screen);
+        let red = c.redacted_json();
+        for secret in ["s3cret-pass", "trust-token-value", "MaatName", "play.example.test", "pol-id-value"] {
+            assert!(!red.contains(secret), "{secret} still in the export");
+        }
+        assert!(!red.contains("\"logins\""));
+        assert!(red.contains("\"second_screen\": false"));
+        let bare = dir.join("missing.json");
+        std::fs::write(&bare, "{}\n").unwrap();
+        assert!(Config::load_from(&bare).second_screen);
+        let scrubbed = crate::config::redact_secrets("host 10.1.2.3 pw s3cret-pass", &c.secret_strings());
+        assert!(!scrubbed.contains("10.1.2.3") && !scrubbed.contains("s3cret-pass"));
+        assert!(scrubbed.contains("[redacted]"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

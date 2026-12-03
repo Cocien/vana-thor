@@ -26,8 +26,9 @@ documented in the upstream README, kept here as [docs/vana-client-README.md](doc
 | **Wiki** | BG-Wiki, in a page on this screen, with the quests and missions from your log as quick links. It uses the network only while this tab is open. BG-Wiki describes retail; this server can differ. |
 | **GM** | Placeholder. Coming in a later version. |
 
-The tabs are two rows, drawn like the game's own menus. The app already has the `INTERNET` permission; only the Wiki
-tab uses it, and the page is paused when you leave the tab or switch the second screen off.
+The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen. They are
+drawn like the game's own menus. The app already has the `INTERNET` permission; only the Wiki tab uses it, and the
+page is paused when you leave the tab or switch the second screen off.
 
 Taps on the bottom screen stay there: they never move your character or reach the game. With no second display,
 or with the companion switched off, the app behaves exactly like vana-client.
@@ -49,8 +50,11 @@ off in this build, because it can't read a private repo and must never offer ups
 
 ### Switching it off
 
-Config → Screen (classic) or Config → Display → Window (modern) → **Second screen**: on/off. It applies straight
-away, no restart.
+Config → Screen (classic) or Config → Display, under Window (modern) → **Second screen**: on/off. It applies
+straight away and is saved as soon as you change it. **Export diagnostics** on the same page writes
+`Download/vana-thor-diagnostics.txt` (displays, inputs and recent logs) or `Download/vana-thor-config.json`
+(the settings, with passwords, tokens, logins and server addresses removed). If Android shows no second display,
+the game screen says so once: Config → Export diagnostics.
 
 ## Testing on the device
 

@@ -1,22 +1,116 @@
 //! Pure layout and catalog helpers for the companion. No GPU, no Android.
 
-/// Device pixels per layout unit. A 16-unit control is 48 px on the 1240-wide panel, and the
-/// game font (about 13 px) lands near 40 px, which can be read at arm's length on the 3.9" screen.
-const SCALE: f32 = 3.0;
-
-/// The page under the tab strip (x, y, w, h), in layout pixels. The map fills this rectangle.
-pub fn page_body(layout: [u32; 2]) -> [f32; 4] {
-    let (lw, lh) = (layout[0] as f32, layout[1] as f32);
-    [4.0, 40.0, (lw - 8.0).max(1.0), (lh - 44.0).max(1.0)]
-}
+/// Game-font cap height we lay text out for, in millimetres. The glyph is about 13 layout units.
+const TEXT_MM: f32 = 2.6;
+/// Smallest control, in millimetres. 7 mm is about 48 dp.
+const MIN_MM: f32 = 7.0;
+pub const TAB_COUNT: u32 = 7;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
-pub fn layout_of(px: [u32; 2]) -> [u32; 2] {
-    [
-        ((px[0].max(1) as f32) / SCALE).round().max(160.0) as u32,
-        ((px[1].max(1) as f32) / SCALE).round().max(120.0) as u32,
-    ]
+/// Device pixels for `mm` millimetres at Android density (`dpi / 160`).
+pub fn mm_to_px(mm: f32, density: f32) -> f32 {
+    let d = if density.is_finite() && density >= 0.5 { density } else { 1.0 };
+    mm / 25.4 * (d * 160.0)
+}
+
+/// How the tab strip fits. Narrow and portrait panels wrap, or drop to a menu when wrapping would
+/// eat the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabMode {
+    /// `rows` strips. `cols` is a full row; the last row can be short.
+    Wrap { rows: u32, cols: u32 },
+    /// One Menu button. The tab names are a second level.
+    Menu,
+}
+
+/// Layout for one second-display size. Coordinates are layout units; `scale` is device pixels per unit.
+#[derive(Clone, Copy, Debug)]
+pub struct ScreenLayout {
+    /// Device pixels per layout unit. The layout test checks `scale * target` against 7 mm.
+    #[allow(dead_code)]
+    pub scale: f32,
+    pub size: [u32; 2],
+    /// Minimum control, in layout units. `scale * target` is at least 7 mm.
+    pub target: f32,
+    pub tabs: TabMode,
+    /// Height of the tab strip. The page starts under it.
+    #[allow(dead_code)]
+    pub tab_h: f32,
+    /// Page under the tab strip (x, y, w, h). The map fills this rectangle.
+    pub body: [f32; 4],
+    /// Taller than wide. The layout test checks portrait panels wrap or use the menu.
+    #[allow(dead_code)]
+    pub portrait: bool,
+}
+
+/// Layout for a panel of `px` device pixels at `density`. Any second display: the scale comes from
+/// the density and a readable text size, and controls stay at least 7 mm.
+pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
+    let density = if density.is_finite() && density >= 0.5 { density } else { 1.0 };
+    let (pw, ph) = (px[0].max(1) as f32, px[1].max(1) as f32);
+    let text_px = mm_to_px(TEXT_MM, density).max(12.0);
+    let touch_px = mm_to_px(MIN_MM, density);
+    let scale = (text_px / 13.0).max(1.0);
+    let target = (touch_px / scale).ceil().max(16.0);
+    let size = [(pw / scale).round().max(1.0) as u32, (ph / scale).round().max(1.0) as u32];
+    let (lw, lh) = (size[0] as f32, size[1] as f32);
+    let portrait = ph > pw + 1.0;
+    let tabs = choose_tabs(lw, lh, target, portrait);
+    let tab_h = match tabs {
+        TabMode::Wrap { rows, .. } => rows as f32 * target,
+        TabMode::Menu => target,
+    };
+    let margin = 4.0_f32.min(target * 0.25);
+    let body = [margin, tab_h + margin, (lw - margin * 2.0).max(1.0), (lh - tab_h - margin * 2.0).max(1.0)];
+    ScreenLayout { scale, size, target, tabs, tab_h, body, portrait }
+}
+
+fn choose_tabs(lw: f32, lh: f32, target: f32, portrait: bool) -> TabMode {
+    let min_w = target * 2.2;
+    let cols = ((lw - 8.0) / min_w).floor().max(1.0) as u32;
+    let cols = cols.min(TAB_COUNT).max(1);
+    let rows = TAB_COUNT.div_ceil(cols);
+    let strip = rows as f32 * target;
+    let body_h = lh - strip - 8.0;
+    let narrow = lw < target * 8.0;
+    if portrait || narrow {
+        if rows <= 3 && body_h >= target * 3.0 {
+            return TabMode::Wrap { rows, cols };
+        }
+        return TabMode::Menu;
+    }
+    if rows == 1 {
+        return TabMode::Wrap { rows: 1, cols: TAB_COUNT };
+    }
+    if body_h >= target * 3.0 { TabMode::Wrap { rows, cols } } else { TabMode::Menu }
+}
+
+/// Where the 4×4 gear grid and the status panel sit. Side by side when both fit, otherwise stacked.
+pub fn gear_place(body: [f32; 4], target: f32) -> ([f32; 4], [f32; 4]) {
+    let cell = if body[2] >= target * 4.0 { target } else { (body[2] / 4.0).max(1.0) };
+    let grid_w = cell * 4.0;
+    let grid_h = cell * 4.0;
+    let top = body[1] + target * 0.45;
+    if body[2] >= grid_w + target * 3.0 && body[3] >= grid_h {
+        let grid = [body[0], top, grid_w, grid_h];
+        let status = [body[0] + grid_w + 6.0, body[1], (body[2] - grid_w - 8.0).max(1.0), body[3]];
+        (grid, status)
+    } else {
+        let grid = [body[0], top, grid_w.min(body[2]), grid_h];
+        let y = top + grid_h + 4.0;
+        let status = [body[0], y, body[2], (body[1] + body[3] - y).max(1.0)];
+        (grid, status)
+    }
+}
+
+/// Letter keys per row, and whether the key block is taller than `avail_h` (the page scrolls).
+pub fn key_plan(body_w: f32, avail_h: f32, target: f32, letters: u32) -> (u32, bool) {
+    let per = ((body_w - 4.0) / target.max(1.0)).floor().max(1.0) as u32;
+    let per = per.min(10).max(1);
+    let rows = letters.div_ceil(per) + 1;
+    let scroll = rows as f32 * target > avail_h + 0.5;
+    (per, scroll)
 }
 
 pub fn to_layout(px: [f32; 2], screen: [u32; 2], layout: [u32; 2]) -> [f32; 2] {
@@ -59,20 +153,20 @@ const BAGS: &[Bag] = &[
     Bag { container: 16, name: "Wardrobe 8" },
 ];
 
-/// Containers the player can use, matching `items::usable` for what is actually unlocked. Every size
-/// counts an extra slot (Inventory's is the gil slot), so size <= 1 is locked. Satchel needs at least
-/// 30, Mog Safe 2 needs the mog-house floors, and the locker needs its lease (`sizes2`).
+/// Containers the player can open. Same unlock rules as `items::usable`, without that menu's
+/// "standing at the moogle" checks. Sack and wardrobes 2–8 are locked at size 0. Case (7) and
+/// wardrobe 1 (8) are not locked by size, and neither is container 3 (temporary items; not listed).
+/// Satchel needs at least 30 slots, Mog Safe 2 needs the mog-house floors, and the locker needs its
+/// lease (`sizes2`).
 pub fn open_bags(sizes: &[u8], locker_leased: bool, mh_floors: bool) -> Vec<Bag> {
     BAGS.iter()
         .copied()
         .filter(|b| {
             let n = sizes.get(b.container as usize).copied().unwrap_or(0);
-            if n <= 1 {
-                return false;
-            }
             match b.container {
                 4 => locker_leased,
                 5 => n >= 0x1e,
+                6 | 10..=16 => n != 0,
                 9 => mh_floors,
                 _ => true,
             }
@@ -184,35 +278,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn touch_targets_are_at_least_48_px_on_the_thor_panel() {
-        let screen = [1240u32, 1080];
-        let layout = layout_of(screen);
-        let unit = screen[0] as f32 / layout[0] as f32;
-        assert!(unit * 16.0 >= 48.0, "unit {unit} layout {layout:?}");
+    fn layouts_keep_a_7mm_target_and_fill_the_page() {
+        let sizes = [[1240u32, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]];
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in sizes {
+                let l = screen_layout(px, density);
+                let touch = l.scale * l.target;
+                let need = mm_to_px(7.0, density);
+                assert!(touch + 0.6 >= need, "{px:?} d={density} touch={touch} need={need} {l:?}");
+                assert!(l.body[2] + 8.0 >= l.size[0] as f32, "map width {l:?}");
+                assert!(l.body[1] + 0.1 >= l.tab_h, "body below tabs {l:?}");
+                assert!(l.body[1] + l.body[3] <= l.size[1] as f32 + 1.0, "body inside panel {l:?}");
+                let portrait = px[1] > px[0];
+                let narrow = px[0] <= 720;
+                if portrait || narrow {
+                    match l.tabs {
+                        TabMode::Menu => {}
+                        TabMode::Wrap { rows, .. } => assert!(rows >= 2, "portrait/narrow wraps {px:?} {l:?}"),
+                    }
+                }
+            }
+        }
+        let wide = screen_layout([1920, 1080], 2.5);
+        assert_eq!(wide.tabs, TabMode::Wrap { rows: 1, cols: TAB_COUNT }, "{wide:?}");
+        let tall = screen_layout([1080, 1920], 2.5);
+        assert!(tall.portrait && matches!(tall.tabs, TabMode::Wrap { rows: 2, .. } | TabMode::Menu));
+        let square = screen_layout([720, 720], 3.0);
+        assert!(matches!(square.tabs, TabMode::Menu | TabMode::Wrap { rows: 2.., .. }), "{square:?}");
     }
 
     #[test]
-    fn bags_hide_locked_and_zero() {
+    fn bags_match_usable_size_rules() {
         let mut sizes = [0u8; 18];
-        sizes[0] = 81;
-        sizes[1] = 81;
-        sizes[4] = 81;
-        sizes[8] = 81;
-        let bags = open_bags(&sizes, false, false);
-        let names: Vec<_> = bags.iter().map(|b| b.name).collect();
-        assert_eq!(names, ["Inventory", "Mog Safe", "Wardrobe 1"]);
-        assert!(open_bags(&sizes, true, false).iter().any(|b| b.name == "Locker"));
-        sizes[0] = 1;
-        assert!(!open_bags(&sizes, true, true).iter().any(|b| b.container == 0));
+        let ids =
+            |s: &[u8], lease, floors| -> Vec<u8> { open_bags(s, lease, floors).iter().map(|b| b.container).collect() };
+        let base = ids(&sizes, false, false);
+        // Inventory, safe, storage, case and wardrobe 1 are not locked by size. Container 3 is not listed.
+        for c in [0, 1, 2, 7, 8] {
+            assert!(base.contains(&c), "{c} in {base:?}");
+        }
+        assert!(!base.contains(&3));
+        assert!(!base.contains(&4));
+        assert!(!base.contains(&5));
+        assert!(!base.contains(&6));
+        assert!(!base.contains(&9));
+        assert!(base.iter().all(|c| !(10..=16).contains(c)));
+        sizes[6] = 1;
+        assert!(ids(&sizes, false, false).contains(&6));
+        sizes[10] = 1;
+        assert!(ids(&sizes, false, false).contains(&10));
+        sizes[8] = 0;
+        assert!(ids(&sizes, false, false).contains(&8));
+        sizes[7] = 0;
+        assert!(ids(&sizes, false, false).contains(&7));
         sizes[5] = 10;
-        assert!(!open_bags(&sizes, true, true).iter().any(|b| b.container == 5));
+        assert!(!ids(&sizes, true, true).contains(&5));
         sizes[5] = 0x1e;
-        assert!(open_bags(&sizes, true, true).iter().any(|b| b.container == 5));
-        sizes[9] = 81;
-        assert!(!open_bags(&sizes, true, false).iter().any(|b| b.container == 9));
-        assert!(open_bags(&sizes, true, true).iter().any(|b| b.container == 9));
-        sizes[1] = 1;
-        assert!(!open_bags(&sizes, true, true).iter().any(|b| b.container == 1));
+        assert!(ids(&sizes, true, true).contains(&5));
+        assert!(ids(&sizes, true, false).contains(&4));
+        assert!(!ids(&sizes, false, false).contains(&4));
+        assert!(!ids(&sizes, true, false).contains(&9));
+        assert!(ids(&sizes, true, true).contains(&9));
     }
 
     #[test]

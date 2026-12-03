@@ -4,11 +4,14 @@ import android.app.Activity;
 import android.app.Presentation;
 import android.content.Context;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.DisplayMetrics;
 import android.util.Log;
 import android.graphics.Bitmap;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.view.Display;
 import android.view.InputDevice;
@@ -19,6 +22,7 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -26,6 +30,8 @@ import android.view.inputmethod.InputMethodManager;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.Toast;
+import java.util.ArrayDeque;
 import java.util.HashSet;
 
 /**
@@ -45,8 +51,44 @@ public final class ThorScreen {
     private static DisplayManager.DisplayListener listener;
     private static Screen presentation;
     private static int shownId = -1;
+    /** The display {@link #pick} chose, and why (`presentation` or `non-default`). */
+    private static int pickedId = -1;
+    private static String pickedWhy = "none";
+    /** The "no second screen" note is shown once per process, on the game's display. */
+    private static boolean notedMissing;
+    /** VanaThor lines for Export diagnostics. Rust keeps its own ring and merges the two. */
+    private static final ArrayDeque<String> LOGS = new ArrayDeque<>();
 
     private ThorScreen() {}
+
+    private static void logi(String m) {
+        note("I", m);
+        Log.i(TAG, m);
+    }
+
+    private static void logw(String m) {
+        note("W", m);
+        Log.w(TAG, m);
+    }
+
+    private static void logw(String m, Throwable t) {
+        note("W", m + ": " + t);
+        Log.w(TAG, m, t);
+    }
+
+    private static void loge(String m, Throwable t) {
+        note("E", m + ": " + t);
+        Log.e(TAG, m, t);
+    }
+
+    private static void note(String level, String msg) {
+        synchronized (LOGS) {
+            while (LOGS.size() >= 300) {
+                LOGS.removeFirst();
+            }
+            LOGS.addLast(System.currentTimeMillis() + "\t" + level + " " + msg);
+        }
+    }
 
     static void onActivityCreated(Activity a) {
         activity = a;
@@ -132,13 +174,13 @@ public final class ThorScreen {
 
             @Override
             public void onDisplayChanged(int displayId) {
-                if (displayId == shownId) {
-                    Display d = find(displayId);
-                    if (d == null || !d.isValid()) {
-                        dismiss();
-                        apply();
-                    }
+                Display d = find(displayId);
+                if (displayId == shownId && (d == null || !d.isValid())) {
+                    dismiss();
                 }
+                // A later add-on can show up as a change. apply() keeps the window when the same
+                // display is still the one pick() wants.
+                apply();
             }
         };
         dm.registerDisplayListener(listener, new Handler(Looper.getMainLooper()));
@@ -156,8 +198,12 @@ public final class ThorScreen {
         Display pick = pick(a);
         if (pick == null) {
             if (!loggedNone) {
-                Log.i(TAG, "no second display");
+                logi("no second display");
                 loggedNone = true;
+            }
+            if (!notedMissing) {
+                notedMissing = true;
+                Toast.makeText(a, "No second screen found: Config → Export diagnostics", Toast.LENGTH_LONG).show();
             }
             dismiss();
             return;
@@ -172,9 +218,9 @@ public final class ThorScreen {
             screen.show();
             presentation = screen;
             shownId = pick.getDisplayId();
-            Log.i(TAG, "companion display id=" + shownId);
+            logi("companion display id=" + shownId + " why=" + pickedWhy);
         } catch (RuntimeException e) {
-            Log.e(TAG, "showing the companion", e);
+            loge("showing the companion", e);
             presentation = null;
             shownId = -1;
         }
@@ -190,7 +236,7 @@ public final class ThorScreen {
         try {
             screen.dismiss();
         } catch (RuntimeException e) {
-            Log.w(TAG, "dismissing the companion", e);
+            logw("dismissing the companion", e);
         }
     }
 
@@ -202,7 +248,7 @@ public final class ThorScreen {
         logged = true;
         DisplayManager dm = manager(a);
         if (dm == null) {
-            Log.w(TAG, "no DisplayManager");
+            logw("no DisplayManager");
             return;
         }
         HashSet<Integer> presentation = new HashSet<>();
@@ -215,13 +261,13 @@ public final class ThorScreen {
         int mine = mine(a);
         Display[] all = dm.getDisplays();
         if (all == null) {
-            Log.w(TAG, "DisplayManager returned no displays");
+            logw("DisplayManager returned no displays");
             return;
         }
         for (Display d : all) {
             int w = d.getMode().getPhysicalWidth();
             int h = d.getMode().getPhysicalHeight();
-            Log.i(TAG, "display id=" + d.getDisplayId()
+            logi("display id=" + d.getDisplayId()
                     + " name=" + d.getName()
                     + " size=" + w + "x" + h
                     + " flags=0x" + Integer.toHexString(d.getFlags())
@@ -230,8 +276,10 @@ public final class ThorScreen {
         }
     }
 
-    /** A presentation display that is not the game's, else any other display. */
+    /** A presentation display that is not the game's, else any other valid display that is not the default. */
     private static Display pick(Activity a) {
+        pickedWhy = "none";
+        pickedId = -1;
         DisplayManager dm = manager(a);
         if (dm == null) {
             return null;
@@ -241,6 +289,8 @@ public final class ThorScreen {
         if (pres != null) {
             for (Display d : pres) {
                 if (d.getDisplayId() != mine && d.isValid()) {
+                    pickedWhy = "presentation";
+                    pickedId = d.getDisplayId();
                     return d;
                 }
             }
@@ -253,6 +303,8 @@ public final class ThorScreen {
         // display, there is no companion (ThorLaunch normally prevents that).
         for (Display d : all) {
             if (d.getDisplayId() != mine && d.getDisplayId() != Display.DEFAULT_DISPLAY && d.isValid()) {
+                pickedWhy = "non-default";
+                pickedId = d.getDisplayId();
                 return d;
             }
         }
@@ -298,7 +350,7 @@ public final class ThorScreen {
 
     private static native void nativeSurfaceCreated(Surface surface, int width, int height, float density);
 
-    private static native void nativeSurfaceResized(int width, int height);
+    private static native void nativeSurfaceResized(int width, int height, float density);
 
     private static native void nativeSurfaceDestroyed();
 
@@ -312,7 +364,13 @@ public final class ThorScreen {
         private boolean wikiShown;
         /** A text field on the wiki page wants the keyboard. Otherwise keys stay on the game. */
         private boolean ime;
-        /** When a text field last created an input connection. A tap that is not a field waits briefly for this. */
+        /** When setIme(true) last ran. A focus blip during that show must not put the flag back. */
+        private long imeShownAt;
+        /** The keyboard has actually been visible, so the next "hidden" is the user closing it. */
+        private boolean imeSeen;
+        /** Bumped on each show, so a delayed hide check from the previous one does nothing. */
+        private int imeWatch;
+        /** When a text field last created an input connection. */
         private long textAt;
         /** Set while a key is being handed to the activity, so that path cannot call back in here. */
         private boolean routing;
@@ -344,6 +402,71 @@ public final class ThorScreen {
             root.addView(sv, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
             setContentView(root);
+            root.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+                Rect vis = new Rect();
+                root.getWindowVisibleDisplayFrame(vis);
+                int screen = root.getRootView().getHeight();
+                noteImeVisible(screen > 0 && screen - vis.bottom > screen / 6);
+            });
+        }
+
+        @Override
+        public void onWindowFocusChanged(boolean hasFocus) {
+            super.onWindowFocusChanged(hasFocus);
+            if (!hasFocus) {
+                onImeHidden();
+            }
+        }
+
+        /** Back closed the keyboard, or the window lost focus. The IME eats Back, so this is the other path. */
+        void onImeHidden() {
+            if (!ime) {
+                return;
+            }
+            if (android.os.SystemClock.uptimeMillis() - imeShownAt < 400) {
+                return;
+            }
+            setIme(false);
+        }
+
+        void noteImeVisible(boolean visible) {
+            if (visible) {
+                imeSeen = true;
+                return;
+            }
+            if (!imeSeen || !ime) {
+                return;
+            }
+            // Insets often say "hidden" in the same moment we ask for the keyboard. Recheck after the show.
+            long age = android.os.SystemClock.uptimeMillis() - imeShownAt;
+            if (age < 400 && root != null) {
+                final int watch = imeWatch;
+                root.postDelayed(() -> {
+                    if (watch != imeWatch || !ime) {
+                        return;
+                    }
+                    noteImeVisible(imeLikelyOpen());
+                }, 420 - age);
+                return;
+            }
+            imeSeen = false;
+            setIme(false);
+        }
+
+        boolean imeLikelyOpen() {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && root != null) {
+                WindowInsets insets = root.getRootWindowInsets();
+                if (insets != null) {
+                    return insets.isVisible(WindowInsets.Type.ime());
+                }
+            }
+            if (root == null) {
+                return false;
+            }
+            Rect vis = new Rect();
+            root.getWindowVisibleDisplayFrame(vis);
+            int screen = root.getRootView().getHeight();
+            return screen > 0 && screen - vis.bottom > screen / 6;
         }
 
         @Override
@@ -446,6 +569,8 @@ public final class ThorScreen {
             InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (on) {
                 ime = true;
+                imeShownAt = android.os.SystemClock.uptimeMillis();
+                imeWatch++;
                 window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
                 web.requestFocus();
                 web.post(() -> {
@@ -463,6 +588,7 @@ public final class ThorScreen {
                 }
             } else if (ime) {
                 ime = false;
+                imeSeen = false;
                 if (imm != null) {
                     imm.hideSoftInputFromWindow(web.getWindowToken(), 0);
                 }
@@ -484,6 +610,17 @@ public final class ThorScreen {
             });
             web.getSettings().setJavaScriptEnabled(true);
             web.getSettings().setDomStorageEnabled(true);
+            web.setOnFocusChangeListener((v, has) -> {
+                if (!has) {
+                    onImeHidden();
+                }
+            });
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                web.setOnApplyWindowInsetsListener((v, insets) -> {
+                    noteImeVisible(insets.isVisible(WindowInsets.Type.ime()));
+                    return v.onApplyWindowInsets(insets);
+                });
+            }
             web.setVisibility(View.GONE);
             root.addView(web, new FrameLayout.LayoutParams(1, 1));
         }
@@ -505,6 +642,9 @@ public final class ThorScreen {
         }
 
         private final class WikiView extends WebView {
+            /** A newer tap cancels the delayed hit-test of the previous one. */
+            private int tapSeq;
+
             WikiView(Context context) {
                 super(context);
             }
@@ -513,23 +653,29 @@ public final class ThorScreen {
             public boolean onTouchEvent(MotionEvent event) {
                 boolean handled = super.onTouchEvent(event);
                 if (event.getAction() == MotionEvent.ACTION_UP) {
-                    HitTestResult hit = getHitTestResult();
-                    int type = hit == null ? HitTestResult.UNKNOWN_TYPE : hit.getType();
-                    if (type == HitTestResult.EDIT_TEXT_TYPE) {
-                        setIme(true);
-                    } else if (type != HitTestResult.UNKNOWN_TYPE) {
-                        // A link or an image. Keys go back to the game.
-                        setIme(false);
-                    } else {
-                        // Body text reports nothing. A real field still opens a connection in this tap.
-                        postDelayed(() -> {
-                            if (android.os.SystemClock.uptimeMillis() - textAt > 200) {
-                                setIme(false);
-                            }
-                        }, 120);
-                    }
+                    // Chromium fills the hit test after this event. Reading it now is the previous tap.
+                    final int seq = ++tapSeq;
+                    postDelayed(() -> decideField(seq, 0), 80);
                 }
                 return handled;
+            }
+
+            /** A text field may take focus. A link, or anything else we can name, never does. */
+            private void decideField(int seq, int pass) {
+                if (seq != tapSeq) {
+                    return;
+                }
+                HitTestResult hit = getHitTestResult();
+                int type = hit == null ? HitTestResult.UNKNOWN_TYPE : hit.getType();
+                if (type == HitTestResult.EDIT_TEXT_TYPE) {
+                    setIme(true);
+                } else if (type != HitTestResult.UNKNOWN_TYPE) {
+                    setIme(false);
+                } else if (pass == 0) {
+                    postDelayed(() -> decideField(seq, 1), 120);
+                } else if (android.os.SystemClock.uptimeMillis() - textAt > 250) {
+                    setIme(false);
+                }
             }
 
             @Override
@@ -575,7 +721,7 @@ public final class ThorScreen {
                     // A hint for the panel: this surface never needs more than 30 fps.
                     surface.setFrameRate(30f, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
                 } catch (RuntimeException e) {
-                    Log.w(TAG, "setFrameRate", e);
+                    logw("setFrameRate", e);
                 }
             }
             nativeSurfaceCreated(surface, frame.width(), frame.height(), density);
@@ -583,7 +729,11 @@ public final class ThorScreen {
 
         @Override
         public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-            nativeSurfaceResized(width, height);
+            float density = getResources().getDisplayMetrics().density;
+            if (density <= 0f) {
+                density = 1f;
+            }
+            nativeSurfaceResized(width, height, density);
         }
 
         @Override
@@ -591,5 +741,88 @@ public final class ThorScreen {
             // Blocks until Rust has dropped the wgpu surface that was using this window.
             nativeSurfaceDestroyed();
         }
+    }
+
+    /**
+     * Device, every display, every input, and the Java log ring. Rust adds the settings and its own log,
+     * then strips secrets. The log block is separated by a line the Rust side splits on.
+     */
+    public static String diagnosticsDump(Activity a) {
+        StringBuilder b = new StringBuilder();
+        String version = "unknown";
+        try {
+            String name = a.getPackageManager().getPackageInfo(a.getPackageName(), 0).versionName;
+            if (name != null) {
+                version = name;
+            }
+        } catch (Exception ignored) {
+        }
+        b.append("app=").append(version).append('\n');
+        b.append("brand=").append(Build.BRAND).append('\n');
+        b.append("model=").append(Build.MODEL).append('\n');
+        b.append("device=").append(Build.DEVICE).append('\n');
+        b.append("android=").append(Build.VERSION.RELEASE).append(" sdk=").append(Build.VERSION.SDK_INT).append('\n');
+        b.append("picked id=").append(pickedId).append(" why=").append(pickedWhy)
+                .append(" shown=").append(shownId).append(" enabled=").append(enabled).append('\n');
+        DisplayManager dm = manager(a);
+        if (dm == null) {
+            b.append("display manager unavailable\n");
+        } else {
+            Display[] all = dm.getDisplays();
+            if (all != null) {
+                for (Display d : all) {
+                    DisplayMetrics metrics = new DisplayMetrics();
+                    d.getRealMetrics(metrics);
+                    int w = 0;
+                    int h = 0;
+                    if (d.getMode() != null) {
+                        w = d.getMode().getPhysicalWidth();
+                        h = d.getMode().getPhysicalHeight();
+                    }
+                    b.append("display id=").append(d.getDisplayId())
+                            .append(" name=").append(d.getName())
+                            .append(" size=").append(w).append('x').append(h)
+                            .append(" rotation=").append(d.getRotation())
+                            .append(" density=").append(metrics.density)
+                            .append(" dpi=").append(metrics.densityDpi)
+                            .append(" flags=0x").append(Integer.toHexString(d.getFlags()))
+                            .append(" state=").append(d.getState());
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        try {
+                            Object type = Display.class.getMethod("getType").invoke(d);
+                            b.append(" type=").append(type);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                    b.append('\n');
+                }
+            }
+        }
+        int[] ids = InputDevice.getDeviceIds();
+        if (ids != null) {
+            for (int id : ids) {
+                InputDevice dev = InputDevice.getDevice(id);
+                if (dev == null) {
+                    continue;
+                }
+                b.append("input name=").append(dev.getName())
+                        .append(" sources=0x").append(Integer.toHexString(dev.getSources()));
+                if (Build.VERSION.SDK_INT >= 35) {
+                    try {
+                        Object associated = InputDevice.class.getMethod("getAssociatedDisplayId").invoke(dev);
+                        b.append(" display=").append(associated);
+                    } catch (Exception ignored) {
+                    }
+                }
+                b.append('\n');
+            }
+        }
+        b.append("\n---log---\n");
+        synchronized (LOGS) {
+            for (String line : LOGS) {
+                b.append(line).append('\n');
+            }
+        }
+        return b.toString();
     }
 }

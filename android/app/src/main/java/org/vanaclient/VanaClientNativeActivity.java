@@ -141,6 +141,11 @@ public class VanaClientNativeActivity extends NativeActivity {
         ThorScreen.setEnabled(this, on);
     }
 
+    /** Display and input report for Config → Export diagnostics. Called on the game thread. */
+    public String diagnosticsDump() {
+        return ThorScreen.diagnosticsDump(this);
+    }
+
     /** The companion's wiki tab. Safe from the game thread; the page lives on the bottom display. */
     public void setWiki(boolean show, String url, boolean back, boolean forward, boolean home, int x, int y, int w, int h) {
         ThorScreen.setWiki(this, show, url, back, forward, home, x, y, w, h);
