@@ -183,7 +183,7 @@ pub struct Gate {
     latched: bool,
     /// B just left the companion. Cancel stays out of the game until B is released.
     mute_b: bool,
-    /// Select is held. Its slot stays out of the game until the chord fires or Select is released.
+    /// Select is held in the long-press combo. Its slot stays out of the game until that hold ends.
     armed: bool,
     /// This Select hold already toggled focus, so releasing it must not also hide windows.
     fired: bool,
@@ -234,6 +234,9 @@ impl Gate {
         let mut toggled = false;
         match combo {
             Combo::SelectR3 => {
+                // Select hides windows on its own. It reaches the game until R3 is down as well.
+                self.armed = false;
+                self.select_ms = 0;
                 if both && !self.latched {
                     self.companion = !self.companion;
                     self.latched = true;
@@ -243,10 +246,14 @@ impl Gate {
                 if !both {
                     self.latched = false;
                 }
+                if !select {
+                    self.fired = false;
+                }
             }
             Combo::LongSelect => {
                 if select {
                     self.select_ms = self.select_ms.saturating_add(dt_ms);
+                    self.armed = true;
                     if self.select_ms >= 600 && !self.latched {
                         self.companion = !self.companion;
                         self.latched = true;
@@ -256,21 +263,18 @@ impl Gate {
                 } else {
                     self.select_ms = 0;
                     self.latched = false;
+                    if self.armed {
+                        if !self.fired && !self.companion && select_slots != 0 {
+                            self.replay = select_slots;
+                        }
+                        self.armed = false;
+                        self.fired = false;
+                    }
                 }
             }
         }
         if toggled {
             self.fired = true;
-        }
-        // Select alone hides windows. Hold it back until this press is clearly not the chord.
-        if select {
-            self.armed = true;
-        } else if self.armed {
-            if !self.fired && !self.companion && select_slots != 0 {
-                self.replay = select_slots;
-            }
-            self.armed = false;
-            self.fired = false;
         }
         if self.companion {
             return Route { pad: 0, stick: [0.0; 4], drop_events: true, focused: true, entered };
@@ -279,12 +283,14 @@ impl Gate {
         if self.mute_b && !b_held {
             self.mute_b = false;
         }
-        // The chord, and Select while it might still become the chord, must not hide windows or enter first person.
-        let mut strip = if self.latched || self.armed {
-            chord_slots | gamepad::bit(SLOT_R3) | gamepad::bit(SLOT_SELECT)
-        } else {
-            0
+        // Select passes through until R3 joins it. After that chord has fired, Select stays out
+        // until the press ends, so releasing R3 first does not hide windows. A long Select is held
+        // back the whole time, and one frame of it is replayed if it never became the chord.
+        let hold_select = match combo {
+            Combo::SelectR3 => both || (self.fired && select),
+            Combo::LongSelect => self.latched || self.armed,
         };
+        let mut strip = if hold_select { chord_slots | gamepad::bit(SLOT_R3) | gamepad::bit(SLOT_SELECT) } else { 0 };
         if self.mute_b {
             strip |= gamepad::bit(gamepad::slot::CANCEL);
         }
@@ -1016,13 +1022,41 @@ mod tests {
     }
 
     #[test]
-    fn a_short_select_reaches_the_game_when_it_is_released() {
+    fn select_reaches_the_game_until_r3_joins_it() {
+        let mut g = Gate::new();
+        let select = gamepad::bit(SLOT_SELECT);
+        let both = select | gamepad::bit(SLOT_R3);
+        let down = g.step(&[SELECT], false, select, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
+        assert!(!down.focused);
+        assert_eq!(down.pad, select, "Select hides windows immediately");
+        let up = g.step(&[], false, 0, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
+        assert_eq!(up.pad, 0, "releasing Select is not a second press");
+        let r3 = g.step(&[R3], false, gamepad::bit(SLOT_R3), [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
+        assert!(!r3.focused);
+        assert_eq!(r3.pad, gamepad::bit(SLOT_R3));
+        let chord =
+            g.step(&[SELECT, R3], false, both, [0.2, 0.0, 0.0, 0.0], both, select, Combo::SelectR3, 16, true, false);
+        assert!(chord.focused && chord.entered);
+        assert_eq!(chord.pad, 0);
+        // Leave, then let R3 up while Select is still held. That Select must not hide windows.
+        let _ = g.step(&[], false, 0, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
+        let back = g.step(&[SELECT, R3], false, both, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
+        assert!(!back.focused);
+        assert_eq!(back.pad & both, 0);
+        let r3_up = g.step(&[SELECT], false, select, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
+        assert_eq!(r3_up.pad & select, 0, "Select stays out until this press ends");
+        let done = g.step(&[], false, 0, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
+        assert_eq!(done.pad, 0);
+    }
+
+    #[test]
+    fn a_short_select_is_replayed_only_for_the_long_press_combo() {
         let mut g = Gate::new();
         let slots = gamepad::bit(SLOT_SELECT);
-        let down = g.step(&[SELECT], false, slots, [0.0; 4], slots, slots, Combo::SelectR3, 16, true, false);
+        let down = g.step(&[SELECT], false, slots, [0.0; 4], slots, slots, Combo::LongSelect, 16, true, false);
         assert!(!down.focused);
         assert_eq!(down.pad, 0);
-        let up = g.step(&[], false, 0, [0.0; 4], slots, slots, Combo::SelectR3, 16, true, false);
+        let up = g.step(&[], false, 0, [0.0; 4], slots, slots, Combo::LongSelect, 16, true, false);
         assert!(!up.focused);
         assert_eq!(up.pad, slots);
     }

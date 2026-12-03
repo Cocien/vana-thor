@@ -522,7 +522,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Handwriting Wi-Fi",
-            "The writing pad downloads its model on first use. On waits for Wi-Fi. The ink stays on this device.",
+            "On waits for Wi-Fi before the model downloads. Handwriting is recognised on this device. Your ink is not uploaded. The recognizer's model is downloaded from Google once; Google Play services may report anonymous usage.",
             InkWifi,
             OFF_ON,
             Now,

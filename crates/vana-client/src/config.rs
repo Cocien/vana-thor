@@ -536,7 +536,8 @@ pub struct Config {
     /// first person on their own; nothing uses them together). 1 is Select held for about 600 ms.
     #[serde(default)]
     pub thor_focus_combo: u8,
-    /// The handwriting model downloads on Wi-Fi only. Ink is recognised on the device and is not sent anywhere.
+    /// Handwriting is recognised on this device. Your ink is not uploaded. The recognizer's model is
+    /// downloaded from Google once; Google Play services may report anonymous usage. On waits for Wi-Fi.
     #[serde(default = "default_on")]
     pub thor_ink_wifi: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.

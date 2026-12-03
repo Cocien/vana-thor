@@ -101,7 +101,7 @@ fn spliced(line: &str, at: usize, text: &str) -> String {
 
 /// Typed or pasted text at the caret (FUN_101abc50): in whole only while the raw and the expanded line stay within
 /// 120 bytes.
-pub(super) fn insert(w: &mut World, text: &str) {
+pub(super) fn insert(w: &mut World, text: &str) -> bool {
     // A selection is replaced, when the result fits.
     let (line, at) = match selection(w) {
         Some((s, e)) => (w.chat_input.chars().take(s).chain(w.chat_input.chars().skip(e)).collect(), s),
@@ -113,6 +113,9 @@ pub(super) fn insert(w: &mut World, text: &str) {
         w.chat_input = next;
         w.chat_anchor = None;
         set_caret(w, at + text.chars().count());
+        true
+    } else {
+        false
     }
 }
 

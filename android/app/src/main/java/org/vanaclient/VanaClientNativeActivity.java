@@ -161,12 +161,7 @@ public class VanaClientNativeActivity extends NativeActivity {
         ThorScreen.wikiScroll(this, dx, dy);
     }
 
-    /** Whether handwriting can run on this device. Safe from the game thread. */
-    public void inkProbe() {
-        ThorScreen.inkProbe(this);
-    }
-
-    /** Download the handwriting model. Safe from the game thread. */
+    /** Download the handwriting model. Safe from the game thread. Called when the player opens Write. */
     public void inkDownload(boolean wifiOnly) {
         ThorScreen.inkDownload(this, wifiOnly);
     }

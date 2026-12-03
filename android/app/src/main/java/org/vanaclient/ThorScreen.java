@@ -7,6 +7,7 @@ import android.hardware.display.DisplayManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -36,8 +37,10 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import java.util.concurrent.atomic.AtomicInteger;
 import com.google.android.gms.common.ConnectionResult;
 import com.google.android.gms.common.GoogleApiAvailability;
+import com.google.mlkit.common.MlKit;
 import com.google.mlkit.common.MlKitException;
 import com.google.mlkit.common.model.DownloadConditions;
 import com.google.mlkit.common.model.RemoteModelManager;
@@ -267,6 +270,10 @@ public final class ThorScreen {
             activity = a;
             enabled = on;
             asked = userAsked;
+            if (!on) {
+                inkWaiting = false;
+                unwatchWifi();
+            }
             if (!logged) {
                 logDisplays(a);
             }
@@ -308,30 +315,33 @@ public final class ThorScreen {
         });
     }
 
-    /** Asks once whether handwriting is available. The model is not downloaded until the player opens Write. */
-    public static void inkProbe(Activity a) {
-        a.runOnUiThread(() -> inkLook(a, false));
-    }
-
-    /** Starts the one-time on-device model download. Wi-Fi only waits instead of using mobile data. */
+    /** Starts the one-time model download. Only from Write, and only while the companion is on. */
     public static void inkDownload(Activity a, boolean wifiOnly) {
         a.runOnUiThread(() -> {
+            if (!enabled) {
+                return;
+            }
             inkWifi = wifiOnly;
             inkWaiting = wifiOnly && !onWifi(a);
             if (inkWaiting) {
                 nativeInkState(3);
+                watchWifi(a);
             }
             // requireWifi keeps the download queued until Wi-Fi. It is not abandoned.
-            inkLook(a, true);
+            inkLook(a);
         });
     }
 
     /** Drops a recognition that is still running, so its text cannot replace a later stroke or a chosen candidate. */
     public static void inkCancel(Activity a) {
-        a.runOnUiThread(() -> inkGen++);
+        if (a == null) {
+            return;
+        }
+        // Increment here, on the game thread. A listener already queued on the main looper then sees the new generation.
+        inkGen.incrementAndGet();
     }
 
-    /** Recognises the pad's ink on the device. Points are device pixels; a NaN pair starts the next stroke. */
+    /** Recognises the pad's ink on the device. Points are device pixels; a NaN pair starts the next stroke. The ink is not uploaded. */
     public static void inkRecognize(Activity a, float[] xy) {
         a.runOnUiThread(() -> inkRead(xy));
     }
@@ -565,45 +575,78 @@ public final class ThorScreen {
     private static boolean inkWifi = true;
     private static boolean inkWaiting;
     private static boolean inkTold;
-    private static int inkGen;
+    private static boolean mlKitReady;
+    private static final AtomicInteger inkGen = new AtomicInteger();
+    private static ConnectivityManager inkCm;
+    private static ConnectivityManager.NetworkCallback inkNet;
 
-    private static void inkLook(Activity a, boolean download) {
-        int gps = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(a);
-        if (gps != ConnectionResult.SUCCESS) {
-            if (!inkTold) {
-                inkTold = true;
-                Toast.makeText(
-                        a,
-                        "Handwriting needs Google Play services, which this device does not have.",
-                        Toast.LENGTH_LONG)
-                        .show();
-            }
-            nativeInkState(1);
+    /** The recognizer is bundled and downloads with OkHttp. Play services is not a gate. */
+    private static void ensureMlKit(Context context) {
+        if (mlKitReady) {
             return;
         }
+        Context app = context.getApplicationContext();
+        if (app == null) {
+            app = context;
+        }
+        try {
+            MlKit.initialize(app);
+        } catch (IllegalStateException ignored) {
+            // Already initialized. The provider is removed; a second call still has to be safe.
+        }
+        mlKitReady = true;
+    }
+
+    private static void inkLook(Activity a) {
+        if (!enabled) {
+            return;
+        }
+        ensureMlKit(a);
         DigitalInkRecognitionModelIdentifier id = inkLanguage();
         if (id == null) {
+            inkWaiting = false;
+            unwatchWifi();
             nativeInkState(1);
             return;
         }
         DigitalInkRecognitionModel model = DigitalInkRecognitionModel.builder(id).build();
         RemoteModelManager.getInstance().isModelDownloaded(model).addOnSuccessListener(have -> {
+            if (!enabled) {
+                return;
+            }
             if (Boolean.TRUE.equals(have)) {
                 inkWaiting = false;
+                unwatchWifi();
                 inkClient = DigitalInkRecognition.getClient(DigitalInkRecognizerOptions.builder(model).build());
                 nativeInkState(5);
-            } else if (download) {
-                inkFetch(model);
             } else {
-                nativeInkState(2);
+                inkFetch(a, model);
             }
         }).addOnFailureListener(e -> {
             Log.w("ThorScreen", "ink model", e);
-            nativeInkState(1);
+            if (!enabled) {
+                return;
+            }
+            // A check that failed is not a reason to give up. The download's own listener reports the outcome.
+            if (playServicesMissing(a)) {
+                inkWaiting = false;
+                unwatchWifi();
+                toastPlayServices(a);
+                nativeInkState(1);
+            } else {
+                inkFetch(a, model);
+            }
         });
     }
 
-    private static void inkFetch(DigitalInkRecognitionModel model) {
+    private static void inkFetch(Activity a, DigitalInkRecognitionModel model) {
+        if (!enabled) {
+            return;
+        }
+        if (inkWaiting && onWifi(a)) {
+            inkWaiting = false;
+            unwatchWifi();
+        }
         if (!inkWaiting) {
             nativeInkState(4);
         }
@@ -613,12 +656,101 @@ public final class ThorScreen {
         }
         RemoteModelManager.getInstance().download(model, conditions.build()).addOnSuccessListener(unused -> {
             inkWaiting = false;
+            unwatchWifi();
             inkClient = DigitalInkRecognition.getClient(DigitalInkRecognizerOptions.builder(model).build());
             nativeInkState(5);
         }).addOnFailureListener(e -> {
             Log.w("ThorScreen", "ink download", e);
+            inkWaiting = false;
+            unwatchWifi();
             nativeInkState(2);
         });
+    }
+
+    /** State 4 once a Wi-Fi-queued download is allowed to start. */
+    private static void watchWifi(Context context) {
+        if (inkNet != null) {
+            return;
+        }
+        Object service = context.getApplicationContext().getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (!(service instanceof ConnectivityManager)) {
+            return;
+        }
+        ConnectivityManager cm = (ConnectivityManager) service;
+        NetworkRequest req = new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
+        ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                noteWifiReady(cm, network);
+            }
+
+            @Override
+            public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                noteWifiReady(cm, network);
+            }
+        };
+        try {
+            cm.registerNetworkCallback(req, cb, new Handler(Looper.getMainLooper()));
+            inkCm = cm;
+            inkNet = cb;
+        } catch (RuntimeException e) {
+            logw("ink wifi watch", e);
+        }
+    }
+
+    /** State 4 only once Wi-Fi can actually carry the download. An associated network with no route stays "waiting". */
+    private static void noteWifiReady(ConnectivityManager cm, Network network) {
+        if (!enabled || !inkWaiting) {
+            return;
+        }
+        if (!wifiReady(cm.getNetworkCapabilities(network))) {
+            return;
+        }
+        inkWaiting = false;
+        nativeInkState(4);
+        unwatchWifi();
+    }
+
+    private static boolean wifiReady(NetworkCapabilities caps) {
+        return caps != null
+                && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
+
+    private static void unwatchWifi() {
+        ConnectivityManager cm = inkCm;
+        ConnectivityManager.NetworkCallback cb = inkNet;
+        inkCm = null;
+        inkNet = null;
+        if (cm == null || cb == null) {
+            return;
+        }
+        try {
+            cm.unregisterNetworkCallback(cb);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static boolean playServicesMissing(Context context) {
+        int gps = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(context);
+        // Updating, a network error, or a timeout can be tried again. Only a missing install hides Write.
+        return gps == ConnectionResult.SERVICE_MISSING
+                || gps == ConnectionResult.SERVICE_DISABLED
+                || gps == ConnectionResult.SERVICE_INVALID;
+    }
+
+    /** Once, and only after the player opened Write on a companion that is still up. */
+    private static void toastPlayServices(Activity a) {
+        if (!enabled || inkTold || a.isFinishing()) {
+            return;
+        }
+        inkTold = true;
+        Toast.makeText(
+                a,
+                "Handwriting needs Google Play services, which this device does not have.",
+                Toast.LENGTH_LONG)
+                .show();
     }
 
     private static void inkRead(float[] xy) {
@@ -626,7 +758,7 @@ public final class ThorScreen {
         if (client == null || xy == null || xy.length < 2) {
             return;
         }
-        final int gen = ++inkGen;
+        final int gen = inkGen.incrementAndGet();
         Ink.Builder ink = Ink.builder();
         Ink.Stroke.Builder stroke = null;
         long t = android.os.SystemClock.uptimeMillis();
@@ -650,7 +782,7 @@ public final class ThorScreen {
             ink.addStroke(stroke.build());
         }
         client.recognize(ink.build()).addOnSuccessListener(result -> {
-            if (gen != inkGen) {
+            if (gen != inkGen.get()) {
                 return;
             }
             StringBuilder text = new StringBuilder();
@@ -663,6 +795,9 @@ public final class ThorScreen {
                 if (++n == 4) {
                     break;
                 }
+            }
+            if (gen != inkGen.get()) {
+                return;
             }
             nativeInkText(text.toString());
         }).addOnFailureListener(e -> Log.w("ThorScreen", "ink recognize", e));
@@ -695,7 +830,7 @@ public final class ThorScreen {
             return false;
         }
         NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-        return caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        return wifiReady(caps);
     }
 
     private static final class Screen extends Presentation implements SurfaceHolder.Callback {

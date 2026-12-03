@@ -184,8 +184,10 @@ pub struct Model {
     pad_rect: [f32; 4],
     pub(super) recognize: bool,
     pub(super) ink_want: bool,
-    /// An in-flight recognition should be ignored (clear, undo to empty, or a chosen candidate).
+    /// One-shot: cancel the recognition that is in flight.
     pub(super) ink_drop: bool,
+    /// Stays set after that cancel until the next finished stroke, so a late result cannot return.
+    pub(super) ink_hold: bool,
     pub(super) wiki_key: Option<i32>,
     pub(super) wiki_scroll: [i32; 2],
     map_pan: [f32; 2],
@@ -264,8 +266,8 @@ impl Model {
             pad_rect: [0.0; 4],
             recognize: false,
             ink_want: false,
-            /// An in-flight recognition should be ignored (clear, undo to empty, or a chosen candidate).
             ink_drop: false,
+            ink_hold: false,
             wiki_key: None,
             wiki_scroll: [0; 2],
             map_pan: [0.0; 2],
@@ -385,8 +387,13 @@ impl Model {
                     self.live.push([p[0] + 0.5, p[1]]);
                 }
                 if self.live.len() >= 2 {
+                    // truncate after push would drop this stroke. The oldest one goes instead.
+                    if self.strokes.len() >= 32 {
+                        self.strokes.remove(0);
+                    }
                     self.strokes.push(std::mem::take(&mut self.live));
-                    self.strokes.truncate(32);
+                    // The new stroke is the one a result may belong to.
+                    self.ink_hold = false;
                     self.recognize = true;
                 } else {
                     self.live.clear();
@@ -561,7 +568,7 @@ impl Model {
                 }
                 super::thor_focus::Cmd::Zoom(_) => {}
                 super::thor_focus::Cmd::Backspace => self.backspace(w.as_deref_mut()),
-                super::thor_focus::Cmd::Space => self.type_char(w.as_deref_mut(), ' '),
+                super::thor_focus::Cmd::Space => self.type_user_char(w.as_deref_mut(), ' '),
                 super::thor_focus::Cmd::Send => self.enter(w.as_deref_mut()),
                 super::thor_focus::Cmd::Web(d) => {
                     self.wiki_key = Some(match d {
@@ -796,8 +803,8 @@ impl Model {
                     world.typing = true;
                 }
             }
-            Kind::Char(ch) => self.type_char(w, ch),
-            Kind::Space => self.type_char(w, ' '),
+            Kind::Char(ch) => self.type_user_char(w, ch),
+            Kind::Space => self.type_user_char(w, ' '),
             Kind::Back => self.backspace(w),
             Kind::Enter => self.enter(w),
             Kind::Shift => {
@@ -808,9 +815,11 @@ impl Model {
             Kind::Sym => self.sym = !self.sym,
             Kind::Recent(i) => {
                 if let Some(world) = w
-                    && let Some(cmd) = self.recent.get(i as usize)
+                    && let Some(cmd) = self.recent.get(i as usize).cloned()
                 {
-                    world.chat_input = cmd.clone();
+                    // The chip replaces the line, so a pending word must not stay after it.
+                    self.drop_ink();
+                    world.chat_input = cmd;
                     world.chat_caret = None;
                     world.chat_anchor = None;
                     world.typing = true;
@@ -819,9 +828,10 @@ impl Model {
             }
             Kind::Pin(i) => {
                 if let Some(world) = w
-                    && let Some(cmd) = self.pins.get(i as usize)
+                    && let Some(cmd) = self.pins.get(i as usize).cloned()
                 {
-                    world.chat_input = cmd.clone();
+                    self.drop_ink();
+                    world.chat_input = cmd;
                     world.chat_caret = None;
                     world.chat_anchor = None;
                     world.typing = true;
@@ -862,9 +872,13 @@ impl Model {
             Kind::Undo => self.undo_stroke(),
             Kind::Clear => self.clear_ink(),
             Kind::Cand(i) => {
-                if let Some(t) = self.cands.get(i as usize) {
-                    self.ink_text = t.clone();
+                if let Some(t) = self.cands.get(i as usize).cloned() {
+                    self.ink_text = t;
                     self.ink_drop = true;
+                    // The chosen word is committed. With no world the word stays, and the pad does not.
+                    if !self.commit_ink(w) {
+                        self.clear_pad();
+                    }
                 }
             }
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::Pad | Kind::Mode(_) => {}
@@ -873,6 +887,14 @@ impl Model {
 
     fn typing_search(&self) -> bool {
         self.tab == 5 && self.search_on
+    }
+
+    /// A key, space or backspace. Pending ink is part of the line before the key edits it.
+    fn type_user_char(&mut self, mut w: Option<&mut super::World>, ch: char) {
+        if !self.typing_search() && self.tell.is_none() {
+            self.commit_ink(w.as_deref_mut());
+        }
+        self.type_char(w, ch);
     }
 
     fn type_char(&mut self, w: Option<&mut super::World>, ch: char) {
@@ -898,7 +920,7 @@ impl Model {
         }
     }
 
-    fn backspace(&mut self, w: Option<&mut super::World>) {
+    fn backspace(&mut self, mut w: Option<&mut super::World>) {
         if self.typing_search() {
             self.search.pop();
             return;
@@ -907,20 +929,44 @@ impl Model {
             t.pop();
             return;
         }
+        self.commit_ink(w.as_deref_mut());
         self.key(w, egui::Key::Backspace);
     }
 
-    fn commit_ink(&mut self, mut w: Option<&mut super::World>) {
-        if self.ink_text.is_empty() {
-            return;
+    /// Appends the pending word to chat. False leaves the word where it is (no world, or not the chat line).
+    fn commit_ink(&mut self, mut w: Option<&mut super::World>) -> bool {
+        if self.ink_text.is_empty() || w.is_none() || self.typing_search() || self.tell.is_some() {
+            return false;
         }
         let text = std::mem::take(&mut self.ink_text);
-        self.strokes.clear();
-        self.live.clear();
-        self.cands.clear();
+        self.clear_pad();
         for ch in text.chars() {
             self.type_char(w.as_deref_mut(), ch);
         }
+        true
+    }
+
+    fn clear_pad(&mut self) {
+        self.strokes.clear();
+        self.live.clear();
+        self.inking = false;
+        self.cands.clear();
+        self.ink_drop = true;
+        self.ink_hold = true;
+    }
+
+    fn drop_ink(&mut self) {
+        let _ = self.take_pending_ink();
+    }
+
+    /// The pending word, for the game's own Enter. Strokes go with it so a late result cannot stick to the next line.
+    pub(super) fn take_pending_ink(&mut self) -> String {
+        let text = std::mem::take(&mut self.ink_text);
+        if text.is_empty() && self.strokes.is_empty() && self.cands.is_empty() && self.live.is_empty() && !self.inking {
+            return text;
+        }
+        self.clear_pad();
+        text
     }
 
     fn undo_stroke(&mut self) {
@@ -931,6 +977,7 @@ impl Model {
             self.ink_text.clear();
             self.cands.clear();
             self.ink_drop = true;
+            self.ink_hold = true;
         } else {
             self.recognize = true;
         }
@@ -943,6 +990,11 @@ impl Model {
         self.ink_text.clear();
         self.cands.clear();
         self.ink_drop = true;
+        self.ink_hold = true;
+    }
+
+    pub(super) fn pending_ink(&self) -> &str {
+        &self.ink_text
     }
 
     fn enter(&mut self, mut w: Option<&mut super::World>) {
@@ -1079,7 +1131,8 @@ impl Model {
     }
 
     fn ink_on(&self) -> bool {
-        matches!(self.ink_state, 2 | 3 | 4 | 5)
+        // 0 is "not asked yet". Write is shown so opening it can download. 1 is unavailable.
+        self.ink_state != 1
     }
 
     pub(super) fn note_ink(&mut self, state: u8) {
@@ -1095,6 +1148,11 @@ impl Model {
     }
 
     pub(super) fn note_ink_text(&mut self, cands: Vec<String>) {
+        // ink_drop is taken once to send the cancel. ink_hold stays until the next stroke,
+        // so a result that arrives after that send is still dropped.
+        if self.ink_drop || self.ink_hold {
+            return;
+        }
         self.ink_text = cands.first().cloned().unwrap_or_default();
         self.cands = cands.into_iter().take(4).collect();
         self.recognize = false;
@@ -1593,7 +1651,7 @@ impl Model {
         let note = match self.ink_state {
             3 => "Waiting for Wi-Fi to download handwriting.",
             4 => "Downloading handwriting model…",
-            2 => "Handwriting model downloads on first use.",
+            0 | 2 => "Handwriting model downloads on first use.",
             _ => "",
         };
         if !note.is_empty() && self.strokes.is_empty() && self.live.is_empty() {
@@ -2200,5 +2258,113 @@ mod tests {
         assert!(matches!(m.press, Some(Kind::Char('q'))));
         m.apply(None, &mut cfg, &Gesture { moved: true, ..Default::default() }, layout, screen, &mut span);
         assert!(m.press.is_none());
+    }
+
+    #[test]
+    fn the_newest_stroke_is_kept_when_the_pad_is_full() {
+        let mut m = Model::new();
+        m.inking = true;
+        m.live = vec![[9.0, 9.0], [8.0, 8.0]];
+        m.strokes = (0..32).map(|i| vec![[i as f32, 0.0], [i as f32, 1.0]]).collect();
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.apply(None, &mut cfg, &Gesture::default(), [100, 100], [100, 100], &mut span);
+        assert_eq!(m.strokes.len(), 32);
+        assert_eq!(m.strokes[0][0][0], 1.0, "the oldest stroke is the one that goes");
+        assert_eq!(m.strokes[31][0], [9.0, 9.0]);
+        assert!(m.recognize);
+        assert!(m.live.is_empty());
+    }
+
+    #[test]
+    fn keys_do_not_drop_pending_ink_without_a_world() {
+        let mut m = Model::new();
+        m.ink_text = "yo".into();
+        m.cands = vec!["yo".into()];
+        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
+        let mut span = 1.0;
+        m.act(Kind::Char('!'), None, &mut span);
+        m.act(Kind::Space, None, &mut span);
+        m.act(Kind::Back, None, &mut span);
+        m.act(Kind::Enter, None, &mut span);
+        assert_eq!(m.ink_text, "yo");
+        assert_eq!(m.strokes.len(), 1);
+        assert_eq!(m.cands, vec!["yo".to_string()]);
+        m.tab = 5;
+        m.search_on = true;
+        m.search = "a".into();
+        m.act(Kind::Char('b'), None, &mut span);
+        assert_eq!(m.search, "ab");
+        assert_eq!(m.ink_text, "yo", "a search key does not eat the pending word");
+    }
+
+    #[test]
+    fn choosing_a_candidate_keeps_the_word_and_clears_the_pad_without_a_world() {
+        let mut m = Model::new();
+        m.ink_text = "he".into();
+        m.cands = vec!["he".into(), "hello".into()];
+        m.strokes = vec![vec![[0.0, 0.0], [1.0, 1.0]]];
+        m.live = vec![[2.0, 2.0]];
+        m.inking = true;
+        let mut span = 1.0;
+        m.act(Kind::Cand(1), None, &mut span);
+        assert_eq!(m.ink_text, "hello");
+        assert!(m.strokes.is_empty());
+        assert!(m.cands.is_empty());
+        assert!(m.live.is_empty());
+        assert!(!m.inking);
+        assert!(m.ink_drop);
+    }
+
+    #[test]
+    fn a_chip_does_not_drop_pending_ink_without_a_world() {
+        let mut m = Model::new();
+        m.ink_text = "yo".into();
+        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
+        m.recent = vec!["/echo hi".into()];
+        m.pins = vec!["/echo pin".into()];
+        let mut span = 1.0;
+        m.act(Kind::Recent(0), None, &mut span);
+        m.act(Kind::Pin(0), None, &mut span);
+        assert_eq!(m.ink_text, "yo");
+        assert_eq!(m.strokes.len(), 1);
+    }
+
+    #[test]
+    fn take_pending_ink_returns_the_word_and_clears_the_pad() {
+        let mut m = Model::new();
+        m.ink_text = "yo".into();
+        m.cands = vec!["yo".into()];
+        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
+        assert_eq!(m.take_pending_ink(), "yo");
+        assert!(m.ink_text.is_empty());
+        assert!(m.strokes.is_empty());
+        assert!(m.cands.is_empty());
+        assert!(m.ink_drop);
+        assert!(m.take_pending_ink().is_empty());
+        assert!(m.ink_drop);
+    }
+
+    #[test]
+    fn a_cleared_pad_ignores_a_late_result() {
+        let mut m = Model::new();
+        m.ink_text = "yo".into();
+        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
+        assert_eq!(m.take_pending_ink(), "yo");
+        // The cancel is one shot. The hold stays, so the result is still ignored.
+        m.ink_drop = false;
+        m.note_ink_text(vec!["late".into()]);
+        assert!(m.ink_text.is_empty());
+        assert!(m.cands.is_empty());
+        assert!(m.ink_hold);
+        m.inking = true;
+        m.live = vec![[1.0, 1.0], [2.0, 2.0]];
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.apply(None, &mut cfg, &Gesture::default(), [100, 100], [100, 100], &mut span);
+        assert!(!m.ink_hold);
+        m.note_ink_text(vec!["hi".into(), "ho".into()]);
+        assert_eq!(m.ink_text, "hi");
+        assert_eq!(m.cands, vec!["hi".to_string(), "ho".to_string()]);
     }
 }

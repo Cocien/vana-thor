@@ -3097,17 +3097,28 @@ fn world_hud(
                 }
                 egui::Key::Enter if world.typing => {
                     world.typing = false;
-                    world.sounds.push(crate::audio::Ui::Select as u32);
-                    let text = std::mem::take(&mut world.chat_input);
-                    (world.chat_caret, world.chat_anchor) = (None, None);
-                    world.line_hist.record(&text);
+                    // Handwriting still on the companion is part of this line. The companion's own
+                    // Enter has already moved it into the input, so this is empty then. A word that
+                    // does not fit stays on the pad, and this Enter does not send.
                     #[cfg(target_os = "android")]
-                    thor::note_command(&text);
-                    let text = fep::outgoing(world, text);
-                    if world.lua.synth_enter {
-                        lua::run_line(world, &text, textcmd::Mode::Typed, lua::From::Mod { mods: false, input: false });
+                    let send = thor::append_pending_ink(world);
+                    #[cfg(not(target_os = "android"))]
+                    let send = true;
+                    if send {
+                        world.sounds.push(crate::audio::Ui::Select as u32);
+                        let text = std::mem::take(&mut world.chat_input);
+                        (world.chat_caret, world.chat_anchor) = (None, None);
+                        world.line_hist.record(&text);
+                        #[cfg(target_os = "android")]
+                        thor::note_command(&text);
+                        let text = fep::outgoing(world, text);
+                        if world.lua.synth_enter {
+                            lua::run_line(world, &text, textcmd::Mode::Typed, lua::From::Mod { mods: false, input: false });
+                        } else {
+                            textcmd::run(world, &text, textcmd::Mode::Typed);
+                        }
                     } else {
-                        textcmd::run(world, &text, textcmd::Mode::Typed);
+                        world.typing = true;
                     }
                 }
                 egui::Key::Escape if world.typing => {
@@ -19197,6 +19208,13 @@ impl App {
             screen_up,
             capture,
         );
+        if routed.entered {
+            // Poll already gave Lua the buttons that were held. One neutral frame releases them,
+            // so a stick or the chord does not stay down while the companion has the pad.
+            if let Phase::World(w) = &mut self.phase {
+                let _ = lua::input::pad_filter(w, &[], [0.0; 6], true);
+            }
+        }
         #[cfg(target_os = "android")]
         if routed.focused || routed.entered {
             let release = thor::on_pad(&mut self.phase, &mut self.cfg, &pad.buttons, pad.axes, routed.entered, dt);

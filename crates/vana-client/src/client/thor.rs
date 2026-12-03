@@ -265,7 +265,6 @@ pub(super) fn after_frame(
     gfx: &mut Gfx,
     gu: Option<&mut super::game_ui::GameUi>,
 ) -> Option<Instant> {
-    maybe_probe_ink();
     sync_enabled(cfg.second_screen, cfg.second_screen_user);
     if !cfg.second_screen {
         push_wiki(&super::thor_ui::WikiCmd {
@@ -1483,15 +1482,25 @@ fn send_ink(job: &InkJob, wifi: bool) {
     }
 }
 
+/// The game's own Enter. Pending handwriting is inserted at the caret, then the pad is cleared.
+/// False means the word does not fit: it stays on the pad and the line is not sent.
 #[cfg(target_os = "android")]
-fn maybe_probe_ink() {
-    static ONCE: AtomicBool = AtomicBool::new(false);
-    if ONCE.load(Ordering::Relaxed) {
-        return;
+pub(super) fn append_pending_ink(world: &mut super::World) -> bool {
+    let mut g = shared();
+    // A result that finished since the last companion frame is part of this line.
+    let (state, lines) = take_ink();
+    if let Some(s) = state {
+        g.model.note_ink(s);
     }
-    if call_activity("inkProbe", "()V", &[]).is_ok() {
-        ONCE.store(true, Ordering::Relaxed);
+    if let Some(lines) = lines {
+        g.model.note_ink_text(lines);
     }
+    let text = g.model.pending_ink().to_string();
+    if !text.is_empty() && !super::fep::insert(world, &text) {
+        return false;
+    }
+    let _ = g.model.take_pending_ink();
+    true
 }
 
 #[cfg(target_os = "android")]
