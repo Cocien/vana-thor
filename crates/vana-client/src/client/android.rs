@@ -143,9 +143,10 @@ impl App {
             self.android_refresh_surface();
         }
         if self.gfx.as_ref().is_some_and(|g| g.surface.is_none()) {
-            // Upstream returns here and leaves `next_frame` alone, so a backgrounded game does not run
-            // `redraw` (`scene_loads`, `frame_updates`). The only extra wake is a companion that is on and
-            // has a window; `about_to_wait` draws that path, and a touch pulls its timer forward.
+            // Upstream returns here and leaves `next_frame` alone, so a backgrounded game with no companion
+            // does not run `redraw`. The extra wake is a companion that is on and has a window. `about_to_wait`
+            // then takes the hidden-window path: `redraw` (scene loads, network, frame updates) and, after it
+            // returns, the companion. A touch pulls that timer forward.
             if self.cfg.second_screen
                 && super::thor::has_window()
                 && (self.next_frame.is_none() || super::thor::touch_pending())

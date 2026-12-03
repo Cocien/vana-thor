@@ -160,18 +160,27 @@ fn shared() -> std::sync::MutexGuard<'static, Shared> {
 }
 
 #[cfg(target_os = "android")]
-fn touches() -> &'static Mutex<Vec<TouchEv>> {
-    static TOUCHES: Mutex<Vec<TouchEv>> = Mutex::new(Vec::new());
+struct TouchQ {
+    ev: Vec<TouchEv>,
+    /// Set when the queue overflowed and was cleared. The game thread resets pointer state, then drops the flag.
+    reset: bool,
+}
+
+#[cfg(target_os = "android")]
+fn touches() -> &'static Mutex<TouchQ> {
+    static TOUCHES: Mutex<TouchQ> = Mutex::new(TouchQ { ev: Vec::new(), reset: false });
     &TOUCHES
 }
 
 #[cfg(target_os = "android")]
 pub(super) fn touch_pending() -> bool {
-    !touches().lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    let q = touches().lock().unwrap_or_else(|e| e.into_inner());
+    q.reset || !q.ev.is_empty()
 }
 
 /// The companion has a native window of non-zero size. While the main surface is gone, the loop schedules a
 /// frame only when this is true and `second_screen` is on.
+#[cfg(target_os = "android")]
 pub(super) fn has_window() -> bool {
     let g = shared();
     g.window != 0 && g.width > 0 && g.height > 0
@@ -821,11 +830,19 @@ fn raw_input(width: u32, height: u32, ppp: f32, events: Vec<egui::Event>) -> egu
 
 #[cfg(target_os = "android")]
 fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::Event> {
-    let batch = {
+    let (batch, reset) = {
         let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *q)
+        let reset = q.reset;
+        q.reset = false;
+        (std::mem::take(&mut q.ev), reset)
     };
     let mut ev = Vec::new();
+    // Overflow threw the queue away, including DOWN and UP. Drop egui's press without a release (a release
+    // is a click) and forget every finger so the next event starts clean.
+    if reset {
+        *pointers = Pointers::default();
+        ev.push(egui::Event::PointerGone);
+    }
     for t in batch {
         let p = egui::pos2(t.x / ppp, t.y / ppp);
         match t.action {
@@ -854,17 +871,10 @@ fn take_touches(ppp: f32, pointers: &mut Pointers, span: &mut f32) -> Vec<egui::
                 }
                 pinch(pointers, span);
             }
-            // ACTION_CANCEL is one event for the gesture. Dropping only that pointer leaves the others down.
+            // ACTION_CANCEL is one event for the gesture. A release here is a click on whatever is under
+            // the finger. PointerGone drops the press without one, and every finger goes with it.
             3 => {
-                if pointers.down {
-                    let at = pointers.primary.and_then(|id| pointers.pos.get(&id)).copied().unwrap_or(p);
-                    ev.push(egui::Event::PointerButton {
-                        pos: at,
-                        button: egui::PointerButton::Primary,
-                        pressed: false,
-                        modifiers: Default::default(),
-                    });
-                }
+                ev.push(egui::Event::PointerGone);
                 *pointers = Pointers::default();
             }
             1 | 6 => {
@@ -932,6 +942,7 @@ fn pinch(pointers: &mut Pointers, span: &mut f32) {
 }
 
 /// The two fingers that started the pinch. A third finger does not replace either of them.
+#[cfg(target_os = "android")]
 fn pinch_points(pointers: &mut Pointers) -> Option<(egui::Pos2, egui::Pos2)> {
     if let Some((i, j)) = pointers.pinch_ids {
         match (pointers.pos.get(&i).copied(), pointers.pos.get(&j).copied()) {
@@ -1009,8 +1020,8 @@ fn paint_view(
 #[cfg(target_os = "android")]
 impl View {
     fn open(gfx: &Gfx, window: usize, width: u32, height: u32) -> Result<Self, String> {
-        // A new view must not inherit a gesture queued for the one it replaces.
-        clear_touches();
+        // The queue was cleared in `on_surface` / `drop_surface` with the old view. Clearing again here
+        // drops taps that arrived after the surface callback and before this game-thread open.
         let ptr = std::ptr::NonNull::new(window as *mut std::ffi::c_void).ok_or("null window")?;
         let window_handle = wgpu::rwh::AndroidNdkWindowHandle::new(ptr);
         let display_handle = wgpu::rwh::AndroidDisplayHandle::new();
@@ -1072,19 +1083,25 @@ impl View {
 #[cfg(target_os = "android")]
 const TOUCH_CAP: usize = 64;
 
+#[cfg(target_os = "android")]
 fn clear_touches() {
-    touches().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
+    q.ev.clear();
+    q.reset = false;
 }
 
-/// A full queue drops MOVE events only. Dropping a DOWN or an UP leaves a finger stuck.
-fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) {
+/// Consecutive MOVEs for one pointer collapse. Past the cap, MOVE events are dropped so a DOWN or an UP
+/// stays. If the queue is still over the cap, it is cleared and the caller resets pointer state: a run of
+/// only DOWN and UP would otherwise grow without a bound, and dropping those without a reset sticks a finger.
+#[cfg(target_os = "android")]
+fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) -> bool {
     if ev.action == 2
         && let Some(last) = q.last_mut()
         && last.action == 2
         && last.id == ev.id
     {
         *last = ev;
-        return;
+        return false;
     }
     q.push(ev);
     let mut i = 0;
@@ -1095,11 +1112,19 @@ fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) {
             i += 1;
         }
     }
+    if q.len() > TOUCH_CAP {
+        q.clear();
+        return true;
+    }
+    false
 }
 
+#[cfg(target_os = "android")]
 fn push_touch(ev: TouchEv) {
     let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
-    note_touch(&mut q, ev);
+    if note_touch(&mut q.ev, ev) {
+        q.reset = true;
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -1275,11 +1300,39 @@ mod tests {
         note_touch(&mut q, TouchEv { action: 1, id: 3, x: 1.0, y: 1.0 });
         assert!(q.len() <= TOUCH_CAP);
         assert!(q.iter().any(|e| e.action == 1 && e.id == 3));
+        // No MOVE left to drop. Past the cap the queue is cleared and the caller must reset pointers.
         let mut ups: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0 }).collect();
-        let n = ups.len();
-        note_touch(&mut ups, TouchEv { action: 0, id: 70, x: 0.0, y: 0.0 });
-        assert_eq!(ups.len(), n + 1);
-        assert!(ups.iter().all(|e| e.action == 1 || e.action == 0));
+        let reset = note_touch(&mut ups, TouchEv { action: 0, id: 70, x: 0.0, y: 0.0 });
+        assert!(reset);
+        assert!(ups.is_empty());
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn cancel_and_overflow_drop_the_press() {
+        clear_touches();
+        push_touch(TouchEv { action: 0, id: 1, x: 10.0, y: 10.0 });
+        push_touch(TouchEv { action: 3, id: 1, x: 10.0, y: 10.0 });
+        let mut pointers = Pointers::default();
+        let mut span = 160.0;
+        let ev = take_touches(1.0, &mut pointers, &mut span);
+        assert!(ev.iter().any(|e| matches!(e, egui::Event::PointerGone)));
+        assert!(!ev.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })));
+        assert!(!pointers.down && pointers.primary.is_none() && pointers.pos.is_empty());
+
+        clear_touches();
+        for i in 0..(TOUCH_CAP as i32 + 8) {
+            push_touch(TouchEv { action: 1, id: i, x: 0.0, y: 0.0 });
+        }
+        let mut pointers = Pointers::default();
+        pointers.down = true;
+        pointers.primary = Some(1);
+        pointers.pos.insert(1, egui::pos2(1.0, 1.0));
+        let ev = take_touches(1.0, &mut pointers, &mut span);
+        assert!(matches!(ev.first(), Some(egui::Event::PointerGone)));
+        assert!(!pointers.down && pointers.primary.is_none() && pointers.pos.is_empty());
+        assert!(ev.len() <= TOUCH_CAP);
+        clear_touches();
     }
 
     /// Retail's equip grid: main/sub/range/ammo on the top row, feet at the bottom right.

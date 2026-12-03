@@ -20233,8 +20233,10 @@ impl App {
         self.scene_loads();
         self.frame_updates();
         if !self.frame_shown() {
-            // The opening movie (and a missing main surface) skip the game frame. The companion still draws
-            // while the main surface exists; without it, about_to_wait drives the companion on its own timer.
+            // Opening movie, or the main surface is gone: no game frame. Scene loads and frame updates already
+            // ran above. The companion draws here while that surface exists. When it does not, `about_to_wait`
+            // draws it after this returns — `frame_shown` has cleared `next_frame`, so the companion timer has
+            // to be stored after that.
             #[cfg(target_os = "android")]
             if self.gfx.as_ref().is_some_and(|g| g.surface.is_some()) {
                 self.thor_after_frame();
@@ -22074,23 +22076,19 @@ impl ApplicationHandler for App {
             Some(_) => {
                 self.next_frame = None;
                 event_loop.set_control_flow(ControlFlow::Wait);
-                // The main surface is gone (`shown` is false as well). redraw() takes the hidden-window path,
-                // runs scene loads and frame updates, then returns before the companion. Draw the companion
-                // here and keep the timer `thor_after_frame` just set.
-                let main_down = cfg!(target_os = "android") && self.gfx.as_ref().is_some_and(|g| g.surface.is_none());
-                if main_down {
-                    #[cfg(target_os = "android")]
-                    {
-                        self.thor_after_frame();
-                        if let Some(t) = self.next_frame {
-                            event_loop.set_control_flow(ControlFlow::WaitUntil(t));
-                        }
-                    }
-                } else if !self.shown && self.gfx.is_some() {
-                    // A hidden window gets no redraw events on Windows (no WM_PAINT): drive the frames until it shows.
+                // A hidden window gets no redraw events on Windows (no WM_PAINT): drive the frames until it shows.
+                // Android's missing main surface is the same branch (`shown` is false). `redraw` runs scene loads
+                // and frame updates, including the network, then returns without a game frame. The companion is
+                // drawn after that so it does not replace those updates, and so its timer is stored after
+                // `frame_shown` clears `next_frame`.
+                if !self.shown && self.gfx.is_some() {
                     self.redraw();
                     if self.exit_requested {
                         event_loop.exit();
+                    }
+                    #[cfg(target_os = "android")]
+                    if self.gfx.as_ref().is_some_and(|g| g.surface.is_none()) {
+                        self.thor_after_frame();
                     }
                     // The frame it scheduled needs the timer set again.
                     if let Some(t) = self.next_frame {
