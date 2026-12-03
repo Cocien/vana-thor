@@ -48,19 +48,25 @@ pub fn shift(i: usize, n: usize, phase: i32, r: f32) -> [f32; 2] {
 }
 
 /// The uniform record for one actor: the viewport (w, h), whether the target holds gamma values, the copy count;
-/// then each copy's shift and colour / 255.
-pub fn record(b: &BlurDraw, w: u32, h: u32, gamma: bool) -> Vec<f32> {
+/// then each copy's shift and colour / 255; then PS2 Accuracy's source rect (x, y, w, h in the offscreen target; all 0
+/// without it).
+///
+/// `ps2` (PS2 Accuracy, ours; portfix's finding): the shifts are in the PS2's 640-wide pixels, so they grow with the
+/// viewport's width / 640, and the copies read the offscreen target itself inside `rect`, not its 256 x 256 copy.
+pub fn record(b: &BlurDraw, w: u32, h: u32, gamma: bool, ps2: Option<[u32; 4]>) -> Vec<f32> {
     let n = b.copies.len().min(MAX_COPIES);
+    let k = if ps2.is_some() { w as f32 / 640.0 } else { 1.0 };
     let mut out = vec![w as f32, h as f32, gamma as u32 as f32, n as f32];
     let mut offs = [[0.0f32; 4]; MAX_COPIES];
     let mut cols = [[0.0f32; 4]; MAX_COPIES];
     for (i, (r, c)) in b.copies.iter().take(n).enumerate() {
         let [x, y] = shift(i, n, b.phase, *r);
-        offs[i] = [x, y, 0.0, 0.0];
+        offs[i] = [x * k, y * k, 0.0, 0.0];
         cols[i] = c.map(|v| v as f32 / 255.0);
     }
     out.extend(offs.iter().flatten());
     out.extend(cols.iter().flatten());
+    out.extend(ps2.unwrap_or_default().map(|v| v as f32));
     out
 }
 
@@ -84,7 +90,7 @@ pub fn copy_rect(rect: [u32; 4], w: u32, h: u32) -> Option<[u32; 4]> {
 
 const SHADER: &str = r#"
 // info: viewport w, h; 1 when the target holds gamma values (else linear, as the scene's encode); copy count.
-struct B { info: vec4<f32>, offs: array<vec4<f32>, 10>, cols: array<vec4<f32>, 10> };
+struct B { info: vec4<f32>, offs: array<vec4<f32>, 10>, cols: array<vec4<f32>, 10>, rect: vec4<f32> };
 @group(0) @binding(0) var<uniform> b: B;
 @group(0) @binding(1) var src: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
@@ -111,6 +117,16 @@ fn from_gamma(c: vec3<f32>) -> vec3<f32> {
     return select(pow(c, vec3<f32>(2.2)), c, b.info.z > 0.5);
 }
 
+// PS2 Accuracy: the source is the offscreen target, valid only inside this actor's rect (the rest holds others'). A
+// point `q` of it (pixel centres at + 0.5): None outside the rect, else its uv with the bilinear footprint kept inside.
+fn ps2_uv(q: vec2<f32>) -> vec3<f32> {
+    if (any(q < b.rect.xy) || any(q >= b.rect.xy + b.rect.zw)) {
+        return vec3<f32>(0.0);
+    }
+    let s = clamp(q, b.rect.xy + 0.5, b.rect.xy + b.rect.zw - 0.5);
+    return vec3<f32>(s / b.info.xy, 1.0);
+}
+
 // FUN_10038a80: texel (x, y) takes the offscreen target at (x, y) / 256; alpha MODULATE2X(0x80, TEX), test GREATER 0x60.
 @fragment
 fn fs_copy(in: V) -> @location(0) vec4<f32> {
@@ -122,8 +138,14 @@ fn fs_copy(in: V) -> @location(0) vec4<f32> {
 // copy's, alpha 4 x TEX x the copy's (MODULATE2X / MODULATE4X), test GREATER 0.
 @fragment
 fn fs_halo(in: V) -> @location(0) vec4<f32> {
-    let uv = (floor(in.clip.xy) - b.offs[in.i].xy) / b.info.xy;
-    if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
+    var uv = (floor(in.clip.xy) - b.offs[in.i].xy) / b.info.xy;
+    if (b.rect.z > 0.0) {
+        let q = ps2_uv(in.clip.xy - b.offs[in.i].xy);
+        if (q.z == 0.0) {
+            discard;
+        }
+        uv = q.xy;
+    } else if (any(uv < vec2<f32>(0.0)) || any(uv >= vec2<f32>(1.0))) {
         discard;
     }
     let t = textureSampleLevel(src, samp, uv, 0.0);
@@ -140,7 +162,16 @@ fn fs_halo(in: V) -> @location(0) vec4<f32> {
 // FUN_10038e10, the last copy: unshifted, SELECTARG2 (the texel), test GREATER 0x60, no blending.
 @fragment
 fn fs_last(in: V) -> @location(0) vec4<f32> {
-    let t = textureSampleLevel(src, samp, floor(in.clip.xy) / b.info.xy, 0.0);
+    var t: vec4<f32>;
+    if (b.rect.z > 0.0) {
+        // PS2 Accuracy: the model's own pixel.
+        if (ps2_uv(in.clip.xy).z == 0.0) {
+            discard;
+        }
+        t = textureLoad(src, vec2<i32>(in.clip.xy), 0);
+    } else {
+        t = textureSampleLevel(src, samp, floor(in.clip.xy) / b.info.xy, 0.0);
+    }
     if (t.a <= 96.0 / 255.0) {
         discard;
     }
@@ -283,7 +314,8 @@ impl BlurFx {
     }
 
     /// FUN_10038a80 then FUN_10038e10 for one actor (`k`: its slot) whose offscreen pass is in `offscreen` (a `w` x `h`
-    /// target, valid inside `rect`): the copy into the 256 x 256 texture, then its copies over `color`.
+    /// target, valid inside `rect`): the copy into the 256 x 256 texture, then its copies over `color`. `ps2` (PS2
+    /// Accuracy): no copy; the copies read `offscreen` itself, shifted by the PS2's pixels (record).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -296,15 +328,17 @@ impl BlurFx {
         blur: &BlurDraw,
         k: usize,
         gamma: bool,
+        ps2: bool,
     ) {
         let off = k as u64 * STRIDE;
         if off + STRIDE > self.buf.size() {
             return;
         }
-        let rec = record(blur, size[0], size[1], gamma);
+        let rec = record(blur, size[0], size[1], gamma, ps2.then_some(rect));
         gpu.queue.put(&self.buf, off, bytemuck::cast_slice(&rec));
+        let full = ps2.then(|| Self::group(&gpu.device, &self.layout, &self.buf, offscreen, &self.sampler));
         // Cleared even with no texel to copy, so nothing of the last actor stays.
-        {
+        if !ps2 {
             let rect = copy_rect(rect, size[0], size[1]);
             let group = Self::group(&gpu.device, &self.layout, &self.buf, offscreen, &self.sampler);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -347,7 +381,7 @@ impl BlurFx {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_bind_group(0, &self.halo_group, &[off as u32]);
+        pass.set_bind_group(0, full.as_ref().unwrap_or(&self.halo_group), &[off as u32]);
         if n > 1 {
             pass.set_pipeline(&self.halo_pipeline);
             pass.draw(0..3, 0..n - 1);
@@ -381,13 +415,25 @@ mod tests {
     #[test]
     fn records() {
         let b = BlurDraw { copies: vec![(50.0, [249, 236, 2, 30]), (60.0, [255, 255, 128, 30])], phase: 0 };
-        let r = record(&b, 1920, 1080, true);
-        assert_eq!(r.len(), 4 + 8 * MAX_COPIES);
+        let r = record(&b, 1920, 1080, true, None);
+        assert_eq!(r.len(), 8 + 8 * MAX_COPIES);
+        assert_eq!(&r[r.len() - 4..], &[0.0; 4]);
         assert_eq!(&r[..4], &[1920.0, 1080.0, 1.0, 2.0]);
         // Copy 1 of 2: 180 degrees, up by 60 / 16.
         assert!((r[4 + 4 + 1] + 3.75).abs() < 1e-3);
         assert_eq!(r[4 + 4 * MAX_COPIES + 3], 30.0 / 255.0);
         assert!(r.len() * 4 <= STRIDE as usize);
+    }
+
+    /// PS2 Accuracy: the shifts in 640-wide pixels (x 3 at 1920 across), the source rect last.
+    #[test]
+    fn ps2_records() {
+        let b = BlurDraw { copies: vec![(50.0, [249, 236, 2, 30]), (60.0, [255, 255, 128, 30])], phase: 0 };
+        let plain = record(&b, 1920, 1080, true, None);
+        let ps2 = record(&b, 1920, 1080, true, Some([100, 50, 300, 400]));
+        assert!((ps2[4 + 4 + 1] - 3.0 * plain[4 + 4 + 1]).abs() < 1e-4);
+        assert_eq!(&ps2[ps2.len() - 4..], &[100.0, 50.0, 300.0, 400.0]);
+        assert_eq!(ps2[4 + 4 * MAX_COPIES..ps2.len() - 4], plain[4 + 4 * MAX_COPIES..plain.len() - 4]);
     }
 
     #[test]
