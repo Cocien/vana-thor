@@ -843,6 +843,11 @@ fn facing_of(phase: &Phase) -> f32 {
     w.net.me.lock().ok().map(|m| super::event::rad_of(m.dir)).unwrap_or(0.0)
 }
 
+/// One map dot. The notable-monster name is the catalog entry for the full server id.
+fn dot_of(id: u32, x: f32, z: f32, kind: super::thor_ui::Mark, target: bool) -> super::thor_ui::Dot {
+    super::thor_ui::Dot { x, z, kind, target, nm: super::nmcat::name(id) }
+}
+
 /// Half-width and half-height of the map window, in world units, plus a yalm so an edge marker is not popped.
 #[cfg(target_os = "android")]
 fn map_halves(span: f32, region: super::map::Region, screen: [u32; 2], density: f32) -> Option<(f32, f32)> {
@@ -906,15 +911,29 @@ fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2], density: f3
         if *id == w.my_id || !super::radar::shown(e) || !in_view(w, e, half) {
             continue;
         }
-        dots.push(super::thor_ui::Dot {
-            x: e.pos.x,
-            z: e.pos.z,
-            kind: mark_of(w, *id, e),
-            target: w.target == Some(*id),
-            nm: super::nmcat::name(*id),
-        });
+        let dot = dot_of(*id, e.pos.x, e.pos.z, mark_of(w, *id, e), w.target == Some(*id));
+        if let Some(name) = dot.nm {
+            note_nm(w.pos_zone, *id, name);
+        }
+        dots.push(dot);
     }
     dots
+}
+
+/// Once per zone: an NM id just became a map dot. `log::debug` is silent unless FFXI_LOG=debug.
+#[cfg(target_os = "android")]
+fn note_nm(zone: u16, id: u32, name: &str) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<(u16, Vec<u32>)> = Mutex::new((u16::MAX, Vec::new()));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.0 != zone {
+        *seen = (zone, Vec::new());
+    }
+    if seen.1.contains(&id) {
+        return;
+    }
+    seen.1.push(id);
+    log::debug!("companion map: NM {name} id {id} ({id:#x}) zone {zone}");
 }
 
 /// Stylus or the eraser end. A finger beside either one is a palm.
@@ -1827,6 +1846,26 @@ mod tests {
         assert!(span_in_range(160.0));
         assert!(span_in_range(512.0));
         assert!(!span_in_range(900.0));
+    }
+
+    /// Zone 107, server id 17215868. The catalog name is on the dot, and the label sits clear of the
+    /// player arrow (about 10px from the dot) so standing on her does not hide the name.
+    #[test]
+    fn leaping_lizzy_zone_107_is_labelled() {
+        let id = 17215868u32;
+        assert_eq!(id >> 12 & 0x0fff, 107, "zone from the server id");
+        let dot = dot_of(id, -293.4, -358.0, crate::client::thor_ui::Mark::Mob, true);
+        assert_eq!(dot.nm, Some("Leaping Lizzy"));
+        let (w, line_h) = (90.0, 13.0);
+        let at = crate::client::thor_logic::place_labels(&[(0.0, 0.0, 0.0, w)], line_h);
+        let (x, y) = at[0].expect("a label");
+        let label = [x, y, w, line_h];
+        let arrow = [-10.0, -10.0, 20.0, 20.0];
+        let overlap = label[0] < arrow[0] + arrow[2]
+            && arrow[0] < label[0] + label[2]
+            && label[1] < arrow[1] + arrow[3]
+            && arrow[1] < label[1] + label[3];
+        assert!(!overlap, "label {label:?} sits on the player arrow {arrow:?}");
     }
 
     #[cfg(target_os = "android")]
