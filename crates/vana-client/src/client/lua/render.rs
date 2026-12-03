@@ -253,11 +253,12 @@ pub(super) fn install(lua: &Lua, g: &Table, mod_id: &str) -> mlua::Result<()> {
                 Value::Nil => None,
                 v => Some(Some(lua.unpack::<f32>(v)?)),
             };
-            // The new limits first, so a distance given with them is clamped to them.
-            super::api::push_op(lua, super::Op::Camera(o.get("speed")?, o.get("max_distance")?, battle))?;
-            if let Some(d) = o.get::<Option<f32>>("distance")? {
-                super::api::push_op(lua, super::Op::CameraDistance(d))?;
-            }
+            // Every field read first, so a bad one changes nothing.
+            let (speed, max, dist) = (
+                o.get::<Option<f32>>("speed")?,
+                o.get::<Option<f32>>("max_distance")?,
+                o.get::<Option<f32>>("distance")?,
+            );
             let zoom = match o.get::<Option<String>>("zoom")?.as_deref() {
                 None => None,
                 Some("distance") => Some(true),
@@ -269,6 +270,11 @@ pub(super) fn install(lua: &Lua, g: &Table, mod_id: &str) -> mlua::Result<()> {
             let pct = |k: &str| -> mlua::Result<Option<f32>> { Ok(o.get::<Option<f32>>(k)?.map(|v| v / 100.0)) };
             let (lock, reset) = (o.get::<Option<bool>>("lock")?, o.get::<Option<bool>>("view_reset")?);
             let (x, y) = (pct("offset_x")?, pct("offset_y")?);
+            // The new limits first, so a distance given with them is clamped to them.
+            super::api::push_op(lua, super::Op::Camera(speed, max, battle))?;
+            if let Some(d) = dist {
+                super::api::push_op(lua, super::Op::CameraDistance(d))?;
+            }
             if zoom.is_some() || lock.is_some() || x.is_some() || y.is_some() || reset.is_some() {
                 super::api::push_op(lua, super::Op::CameraExtras { zoom, lock, x, y, reset })?;
             }

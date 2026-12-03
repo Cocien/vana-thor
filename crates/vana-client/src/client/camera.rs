@@ -96,6 +96,8 @@ pub struct State {
     /// The offset in force (screen heights): eased toward Extras::offset, and out to none in first person, an event,
     /// photo mode and the locked camera.
     off: (f32, f32),
+    /// The lock's distance to come back to after a wall pulled the eye in (0: none pulled; Extras::lock).
+    lock_back: f32,
 }
 
 /// The camera extras a mod sets (State::extras); all off is retail.
@@ -622,13 +624,14 @@ fn ease_offset(w: &mut World, ticks: f32) {
 /// The view moved sideways and up by the offset in force, so the player sits off the middle (ours, Extras::offset):
 /// eye and look by the same amount, a share of the eye's distance (tan of half the view's height: one screen height
 /// at that distance), so the player keeps the place at any zoom; held 0.2 short of a wall or floor in the way.
-fn offset_view(w: &World, eye: Vec3, look: Vec3, fov_y: f32) -> (Vec3, Vec3) {
+fn offset_view(w: &World, eye: Vec3, look: Vec3, fov_y: f32, view_up: Vec3) -> (Vec3, Vec3) {
     let (ox, oy) = w.camst.off;
     if ox == 0.0 && oy == 0.0 {
         return (eye, look);
     }
     let fwd = (look - eye).normalize_or_zero();
-    let right = Vec3::NEG_Y.cross(-fwd).normalize_or_zero();
+    // The screen's axes as look_at builds them from the view's up (a camera path's roll tilts it).
+    let right = view_up.cross(-fwd).normalize_or_zero();
     let up = (-fwd).cross(right).normalize_or_zero();
     if right == Vec3::ZERO || up == Vec3::ZERO {
         return (eye, look);
@@ -677,6 +680,10 @@ fn tick(w: &mut World, target: Vec3, player: Vec3, facing: Vec3, chase: bool, in
     let c = &mut w.cam;
     let start = frame_start.unwrap_or(c.eye);
     let lock = st.extras.lock;
+    // Camera input, Home or the lock going off: the distance the player has now is the one to keep.
+    if !lock || inp.v6 != 0.0 || inp.v7 != 0.0 || st.home > 0 {
+        st.lock_back = 0.0;
+    }
     if lock {
         // Ours (Extras::lock): the look on the player at once and the eye carried the whole way with it, heights too,
         // so neither lags, swings round nor tilts on a slope; no path mode (the trail would pull the eye off).
@@ -746,8 +753,8 @@ fn tick(w: &mut World, target: Vec3, player: Vec3, facing: Vec3, chase: bool, in
             if spring(c, d_vec, push, k, ground) {
                 st.hold = MANUAL_HOLD;
             }
-            if lock && st.hold == 0 {
-                lock_out(c, ground);
+            if lock && st.hold == 0 && st.home == 0 && st.lock_back > 0.0 && lock_out(c, ground, st.lock_back) {
+                st.lock_back = 0.0;
             }
         }
         st.hold = (st.hold - 1).max(0);
@@ -771,7 +778,13 @@ fn tick(w: &mut World, target: Vec3, player: Vec3, facing: Vec3, chase: bool, in
         };
         match hit {
             Some(Some(_)) if !lock && st.hold == 0 && st.path_n >= 4 => (st.path_mode, st.hold) = (true, 0),
-            Some(Some(h)) => c.eye = h + (h - c.eye).normalize_or_zero() * WALL_GAP,
+            Some(Some(h)) => {
+                // The lock remembers how far the eye was before the wall took it in (the first pull of a run).
+                if lock && st.lock_back <= 0.0 {
+                    st.lock_back = (c.eye - c.look).length();
+                }
+                c.eye = h + (h - c.eye).normalize_or_zero() * WALL_GAP;
+            }
             // FUN_1001e320: a point 0.1 or more from the newest.
             Some(None) if !lock && (c.look - st.path[0]).length() >= 0.1 => {
                 st.path = [c.look, st.path[0], st.path[1], st.path[2]];
@@ -885,21 +898,22 @@ fn side_bar(g: &Ground, eye: Vec3, look: Vec3) -> Vec3 {
     out
 }
 
-/// The locked camera's way back out (ours, Extras::lock): pulled in by a wall, the eye eases 1/8 a tick back to the
-/// spring's far rest along the view, stopping 0.5 short of anything behind it.
-fn lock_out(c: &mut LockCam, ground: Option<&Ground>) {
+/// The locked camera's way back out (ours, Extras::lock): pulled in by a wall, the eye eases 1/8 a tick back to
+/// `back` (its distance before the pull) along the view, stopping 0.5 short of anything behind it. True once there.
+fn lock_out(c: &mut LockCam, ground: Option<&Ground>, back: f32) -> bool {
     let d = (c.eye - c.look).length();
-    if d >= REST_FAR || d < 1e-3 {
-        return;
+    if d >= back - 0.01 || d < 1e-3 {
+        return d >= back - 0.01;
     }
     let dir = (c.eye - c.look) / d;
-    let mut to = d + (REST_FAR - d) * 0.125;
+    let mut to = d + (back - d) * 0.125;
     if let Some(hit) = ground.and_then(|g| g.cam_ray(c.look, c.look + dir * (to + WALL_GAP))) {
         to = to.min((hit - c.look).length() - WALL_GAP);
     }
     if to > d {
         c.eye = c.look + dir * to;
     }
+    false
 }
 
 /// The distance spring, one tick, `d_vec` = look - eye before the chase: reeled in beyond 6 (past 100 by half the
@@ -944,7 +958,8 @@ fn spring(c: &mut LockCam, d_vec: Vec3, push: bool, k: f32, ground: Option<&Grou
 fn zoom(w: &mut World, ticks: f32, inp: &Inputs) {
     if w.camst.extras.true_zoom {
         let k = scale(&w.camst);
-        let to = dist_step(k, &mut w.camst.zoom_reset, inp, ticks);
+        let home = 1.0f32.clamp(DIST.0, max_dist(&w.camst));
+        let to = dist_step(k, home, &mut w.camst.zoom_reset, inp, ticks);
         if to != k {
             set_dist(w, to);
         }
@@ -993,16 +1008,16 @@ fn zoom_step(mut f: f32, reset: &mut bool, inp: &Inputs, ticks: f32) -> f32 {
 }
 
 /// True zoom (ours, Extras::true_zoom): the drawn eye's scale after `ticks` of the zoom keys, the wheel or the
-/// both-keys reset, the focal left alone. In and out go by a share of the distance (a wheel notch 10 %, the keys
-/// about 0.5 to 3 in 2.5 s); both keys ease back to 1 (retail's rest) as the focal's reset does.
-fn dist_step(mut k: f32, reset: &mut bool, inp: &Inputs, ticks: f32) -> f32 {
+/// both-keys reset (to `home`: 1, within the mod's range), the focal left alone. In and out go by a share of the distance (a wheel notch 10 %, the keys
+/// about 0.5 to 3 in 2.5 s); both keys ease back as the focal's reset does.
+fn dist_step(mut k: f32, home: f32, reset: &mut bool, inp: &Inputs, ticks: f32) -> f32 {
     if inp.zoom_in && inp.zoom_out {
         *reset = true;
     }
     if *reset {
-        let gap = 1.0 - k;
+        let gap = home - k;
         if gap.abs() < 0.01 {
-            k = 1.0;
+            k = home;
             *reset = false;
         } else {
             k += gap * (1.0 - 0.75f32.powf(ticks / 2.0));
@@ -1088,14 +1103,9 @@ pub fn view(w: &World) -> Camera {
     let f = if s.first || w.locked || s.posed || s.out <= 0.0 { 1.0 } else { s.out };
     let fov_y = crate::dat::title::fov_y(focal(w));
     let drawn = look + (eye - look) * f;
-    let (drawn, look) = if s.posed { (drawn, look) } else { offset_view(w, drawn, look, fov_y) };
-    Camera {
-        jitter: glam::Vec2::ZERO,
-        eye: drawn,
-        target: look,
-        up: if s.roll == 0.0 { Vec3::NEG_Y } else { crate::dat::title::up_of(eye, look, s.roll) },
-        fov_y,
-    }
+    let up = if s.roll == 0.0 { Vec3::NEG_Y } else { crate::dat::title::up_of(eye, look, s.roll) };
+    let (drawn, look) = if s.posed { (drawn, look) } else { offset_view(w, drawn, look, fov_y, up) };
+    Camera { jitter: glam::Vec2::ZERO, eye: drawn, target: look, up, fov_y }
 }
 
 #[cfg(test)]
@@ -1132,36 +1142,44 @@ mod tests {
     fn true_zoom_steps_the_distance() {
         let mut reset = false;
         let wheel = |n: f32| Inputs { wheel: n, ..Default::default() };
-        assert!((dist_step(1.0, &mut reset, &wheel(1.0), 1.0) - 0.9).abs() < 1e-6);
-        assert!((dist_step(1.0, &mut reset, &wheel(-2.0), 1.0) - 1.0 / 0.81).abs() < 1e-4);
-        assert_eq!(dist_step(1.7, &mut reset, &Inputs::default(), 1.0), 1.7);
+        assert!((dist_step(1.0, 1.0, &mut reset, &wheel(1.0), 1.0) - 0.9).abs() < 1e-6);
+        assert!((dist_step(1.0, 1.0, &mut reset, &wheel(-2.0), 1.0) - 1.0 / 0.81).abs() < 1e-4);
+        assert_eq!(dist_step(1.7, 1.0, &mut reset, &Inputs::default(), 1.0), 1.7);
         for fps in [30.0f32, 144.0] {
             let mut k = 1.0;
             for _ in 0..fps as usize {
-                k = dist_step(k, &mut reset, &Inputs { zoom_out: true, ..Default::default() }, 60.0 / fps);
+                k = dist_step(k, 1.0, &mut reset, &Inputs { zoom_out: true, ..Default::default() }, 60.0 / fps);
             }
             assert!((k - (0.72f32).exp()).abs() < 1e-3, "{fps} fps: {k}");
-            k = dist_step(k, &mut reset, &Inputs { zoom_in: true, zoom_out: true, ..Default::default() }, 60.0 / fps);
+            k = dist_step(
+                k,
+                1.0,
+                &mut reset,
+                &Inputs { zoom_in: true, zoom_out: true, ..Default::default() },
+                60.0 / fps,
+            );
             let mut frames = 0;
             while reset && frames < 10_000 {
-                k = dist_step(k, &mut reset, &Inputs::default(), 60.0 / fps);
+                k = dist_step(k, 1.0, &mut reset, &Inputs::default(), 60.0 / fps);
                 frames += 1;
             }
             assert!(!reset && k == 1.0, "{fps} fps: {k}");
         }
     }
 
-    /// The locked camera eases back out to the far rest after a wall let go, and leaves one already there alone.
+    /// The locked camera eases back out to where it was before a wall let go, says so once there, and leaves one
+    /// already there alone.
     #[test]
     fn lock_eases_back_out() {
         let mut c = LockCam { eye: Vec3::new(2.0, -1.0, 0.0), look: Vec3::new(0.0, -1.0, 0.0) };
+        let mut done = false;
         for _ in 0..200 {
-            lock_out(&mut c, None);
+            done = lock_out(&mut c, None, 4.5);
         }
-        assert!(((c.eye - c.look).length() - REST_FAR).abs() < 0.01);
+        assert!(done && ((c.eye - c.look).length() - 4.5).abs() < 0.02);
         assert!(c.eye.y == -1.0 && c.eye.z == 0.0);
         let mut far = LockCam { eye: Vec3::new(8.0, 0.0, 0.0), look: Vec3::ZERO };
-        lock_out(&mut far, None);
+        assert!(lock_out(&mut far, None, 6.0));
         assert_eq!(far.eye, Vec3::new(8.0, 0.0, 0.0));
     }
 
