@@ -545,17 +545,9 @@ fn external_banner(search: [f32; 4], web: &mut [f32; 4], keys: Option<[f32; 4]>)
         *web = [web[0], web[1] + line, web[2], (web[3] - line).max(0.0)];
         return Some(banner);
     }
-    if let Some(k) = keys
-        && k[3] >= line
-        && k[2] >= 32.0
-    {
-        let w = (k[2] * 0.48).clamp(16.0, k[2]);
-        return Some([k[0] + k[2] - w, k[1], w, line]);
-    }
-    if web[1] >= line {
-        let y = web[1] - line;
-        return Some([web[0], y, web[2].max(1.0), line]);
-    }
+    // No free line: the keys band holds the typed query and the rows above hold the controls. Skip the banner
+    // rather than paint over either; the nav row still shows the page.
+    let _ = keys;
     None
 }
 

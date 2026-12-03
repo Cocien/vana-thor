@@ -616,7 +616,8 @@ impl Model {
         if !menu {
             self.menu_open = false;
         }
-        let show = self.tab == 5 && !(self.menu_open && menu) && self.help.is_none();
+        // A WebView under one unit tall is a stray strip over the keys: detach it instead.
+        let show = self.tab == 5 && !(self.menu_open && menu) && self.help.is_none() && self.web[3] >= 1.0;
         let url = self.wiki_url.take().unwrap_or_default();
         let cmd = WikiCmd {
             show,
@@ -882,13 +883,26 @@ impl Model {
         row += 1;
         let hp = format!("HP {}{}", p.hp.0, p.hp.1);
         gu.companion_text(&hp, x, y_of(row), 0, WHITE);
-        let hp_gauge = (x + gu.text_width(&hp) + 8.0).min(area[0] + area[2] - 8.0);
-        gu.retail_gauge(hp_gauge, y_of(row), frac(&p.hp.0, &p.hp.1));
+        // Beside the numbers when the column has room, else on its own row: never over the digits.
+        const GAUGE_W: f32 = 100.0;
+        let right = area[0] + area[2] - 4.0;
+        let hp_x = x + gu.text_width(&hp) + 8.0;
+        if hp_x + GAUGE_W > right {
+            row += 1;
+            gu.retail_gauge(x, y_of(row), frac(&p.hp.0, &p.hp.1));
+        } else {
+            gu.retail_gauge(hp_x, y_of(row), frac(&p.hp.0, &p.hp.1));
+        }
         row += 1;
         let mp = format!("MP {}{}", p.mp.0, p.mp.1);
         gu.companion_text(&mp, x, y_of(row), 0, WHITE);
-        let mp_gauge = (x + gu.text_width(&mp) + 8.0).min(area[0] + area[2] - 8.0);
-        gu.retail_gauge(mp_gauge, y_of(row), frac(&p.mp.0, &p.mp.1));
+        let mp_x = x + gu.text_width(&mp) + 8.0;
+        if mp_x + GAUGE_W > right {
+            row += 1;
+            gu.retail_gauge(x, y_of(row), frac(&p.mp.0, &p.mp.1));
+        } else {
+            gu.retail_gauge(mp_x, y_of(row), frac(&p.mp.0, &p.mp.1));
+        }
         row += 1;
         gu.companion_text(&format!("TP {}", p.tp.trim()), x, y_of(row), 0, WHITE);
         row += 1;

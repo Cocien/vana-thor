@@ -77,7 +77,17 @@ public final class ThorScreen {
         }
         String blob = brand + " " + maker + " " + norm(Build.MODEL) + " " + norm(Build.DEVICE) + " " + norm(Build.PRODUCT);
         // Word boundaries, so "author" is not a Thor and "rayn" is not an AYN.
-        return hasWord(blob, "ayn") || hasWord(blob, "thor");
+        // "thor" may carry a suffix ("thor2", "thorpro"); only its left edge must be a word start.
+        return hasWord(blob, "ayn") || startsWord(blob, "thor");
+    }
+
+    private static boolean startsWord(String blob, String word) {
+        for (int at = blob.indexOf(word); at >= 0; at = blob.indexOf(word, at + 1)) {
+            if (at == 0 || !Character.isLetterOrDigit(blob.charAt(at - 1))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String norm(String s) {
