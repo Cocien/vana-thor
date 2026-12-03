@@ -15399,8 +15399,11 @@ impl App {
         };
         // First / third person (0x10: Num5, compact V; FUN_100a4580): SE 0014. The dead are third person.
         if !in_event && !world.dead() && world.photo.is_none() && self.input.test(0x10, input::mode::PRESS) {
-            camera::toggle_first(world);
-            world.sounds.push(14);
+            // Ours (a mod's view_reset): the controller's button swings the camera behind instead.
+            if !(self.input.device_press(0x10) && camera::view_reset(world)) {
+                camera::toggle_first(world);
+                world.sounds.push(14);
+            }
         }
         if world.dead() && world.camst.first {
             camera::toggle_first(world);

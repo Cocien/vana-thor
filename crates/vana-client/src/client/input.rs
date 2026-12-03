@@ -606,6 +606,15 @@ impl Input {
         self.consumed = true;
     }
 
+    /// Key function `id` went down this frame on a game controller's button (ours: not the compact keyboard's keys that
+    /// share the pad word), under the same gates as `test`.
+    pub fn device_press(&self, id: usize) -> bool {
+        if self.consumed || id >= IDS || self.masks[id] == 0 || self.masks[id] & self.context == 0 {
+            return false;
+        }
+        PAD.iter().find(|p| p.0 as usize == id).is_some_and(|&(_, b)| self.pad.edge & self.device & b != 0)
+    }
+
     /// FUN_1011ff30: key function `id` in `mode` (see `mode`).
     pub fn test(&mut self, id: usize, mode: i32) -> bool {
         if (self.consumed && mode != mode::HELD) || id >= IDS {

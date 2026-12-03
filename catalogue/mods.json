@@ -382,25 +382,25 @@
     {
       "authors": [],
       "category": "Screen & Client",
-      "description": "Sets how far the camera stands from you, in and out of battle, and how fast it pans (the camera add-ons).",
+      "description": "Sets how far the camera stands from you, in and out of battle, and how fast it pans; optional zoom by distance, a camera locked to you, your place on screen and a Change View that swings the camera behind you.",
       "files": [
         {
           "path": "init.lua",
-          "sha256": "0a47a6671079c4e292829ae83dfb518d32efaa828e014caad7adddf11c7f9add",
-          "size": 636,
+          "sha256": "9d33a02b9878a43603377d211edd069f5d40202257eb005d6990c2e5d80aade6",
+          "size": 1025,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/camera-range/init.lua"
         },
         {
           "path": "mod.toml",
-          "sha256": "26f6cae6ee7ccb54a1fa9bb05140200ab5e4bfe23c7ef521c0c3b2bace61e95a",
-          "size": 837,
+          "sha256": "0cf8935388cd39ea91227abb21a614951227807b6538686a579ac595e0353783",
+          "size": 2152,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/camera-range/mod.toml"
         }
       ],
       "id": "camera-range",
       "kind": "lua",
       "name": "Camera Range",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "authors": [],
