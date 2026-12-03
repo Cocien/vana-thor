@@ -1529,7 +1529,10 @@ impl ZoneRenderer {
     }
 
     /// A skinned actor's shine group: the shared uniform slots and its vertices.
-    fn shine_group<'a>(&self, gpu: &Gpu, skin: &'a Skinned) -> &'a wgpu::BindGroup {
+    /// A disintegrating actor's group reads the model's corners, not its own copy (the group is shared by the model's
+    /// actors).
+    fn shine_group<'a>(&self, gpu: &Gpu, a: &ActorGpu, skin: &'a Skinned) -> &'a wgpu::BindGroup {
+        let vertices = a.dis.as_ref().map_or(&skin.vertices, |d| &d.shared);
         skin.shine.get_or_init(|| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("actor shine"),
@@ -1543,7 +1546,7 @@ impl ZoneRenderer {
                             size: wgpu::BufferSize::new(32),
                         }),
                     },
-                    wgpu::BindGroupEntry { binding: 1, resource: skin.vertices.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: vertices.as_entire_binding() },
                 ],
             })
         })
@@ -4755,12 +4758,15 @@ impl ZoneRenderer {
         if !self.ps2_accuracy {
             if let Some(st) = actor.dis.take() {
                 skin.vertices = st.shared;
+                actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
             }
             return;
         }
         if skin.frame != self.pose_frame {
             return;
         }
+        // Its mesh changes under the same pose: lamp shadow maps keyed on the pose are made again.
+        actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
         let skin_buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<SkinVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -5467,8 +5473,9 @@ impl ZoneRenderer {
             for (_, a) in actors.iter().enumerate().filter(|(i, a)| a.mips <= done && a.refract.is_none() && solid(*i))
             {
                 let Some(skin) = a.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { continue };
-                // PS2 Accuracy's disintegrate: a breaking body one depth step nearer (render/disint.rs).
-                let near = a.dis.as_ref().and(self.disint.draw_pipes()).map(|p| p.1);
+                // PS2 Accuracy's disintegrate: a breaking body one depth step nearer (render/disint.rs); not under a
+                // shine overlay, whose pass must meet the body's depth.
+                let near = a.dis.as_ref().filter(|_| a.shine.is_none()).and(self.disint.draw_pipes()).map(|p| p.1);
                 if let Some(p) = near {
                     pass.set_pipeline(p);
                 }
@@ -5533,7 +5540,7 @@ impl ZoneRenderer {
                     bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                 );
                 pass.set_pipeline(&self.shine_pipeline);
-                pass.set_bind_group(3, self.shine_group(gpu, skin), &[(slot * SHINE_STRIDE) as u32]);
+                pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[(slot * SHINE_STRIDE) as u32]);
                 pass.set_bind_group(2, group, &[skin.offset]);
                 pass.set_bind_group(1, tex, &[]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
@@ -5759,7 +5766,7 @@ impl ZoneRenderer {
                         bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                     );
                     pass.set_pipeline(&self.shine_pipeline);
-                    pass.set_bind_group(3, self.shine_group(gpu, skin), &[(*shine_slot * SHINE_STRIDE) as u32]);
+                    pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[(*shine_slot * SHINE_STRIDE) as u32]);
                     pass.set_bind_group(1, tex, &[]);
                     for (_, range, wep) in &a.draws {
                         if shown(*wep) {
@@ -6743,7 +6750,7 @@ impl ZoneRenderer {
                     bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                 );
                 pass.set_pipeline(&self.shine_pipeline);
-                pass.set_bind_group(3, self.shine_group(gpu, skin), &[so as u32]);
+                pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[so as u32]);
                 pass.set_bind_group(1, tex, &[]);
                 for (_, range, wep) in &a.draws {
                     if shown(*wep) {

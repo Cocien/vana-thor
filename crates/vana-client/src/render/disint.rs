@@ -7,8 +7,9 @@
 //! disint.wgsl takes the triangles inside that frame's spheres: their world corners go to the triangle state and
 //! their corners in the copy collapse, so every pass (shadows and silhouettes too) drops them. vs_dis_piece then
 //! draws the pieces from the model's own corners (texture coordinates, materials) and that state: depth tested, no
-//! depth write, no blending. From its first sphere the body draws one depth step nearer, so a second form in the
-//! same pose shows only through its holes, as on the PS2. With no sphere for 3 seconds it gets its body back.
+//! depth write, no blending. From its first sphere the body draws one depth step nearer (not under a shine overlay,
+//! whose pass must meet its depth), so a second form in the same pose shows only through its holes, as on the PS2.
+//! With no sphere for 3 seconds it gets its body back.
 //!
 //! Ours, not the PS2's: pieces are lit by the actor's lights each frame with their turned normals (the PS2 keeps
 //! the colours lit when they broke off); the mesh splits into the PC model's triangles; the 3 second hold is
@@ -17,9 +18,9 @@
 use super::{Gpu, Put, SkinMesh};
 use std::time::Instant;
 
-/// Spheres a disintegrating actor takes in one frame (the rest wait for the next).
+/// Spheres a disintegrating actor takes in one frame (the rest are left out).
 const MAX_SPHERES: usize = 64;
-/// Disintegrating actors a frame.
+/// Disintegrating actors taking triangles in one frame (the rest wait until one stops).
 const MAX_JOBS: usize = 8;
 /// The compute uniform's stride (dynamic offset): the spheres, then three vec4s.
 const U_STRIDE: u64 = 1280;
