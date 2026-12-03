@@ -8556,6 +8556,9 @@ struct World {
     /// Photo mode (photo.rs, ours): a mod's free camera while it is on, and the local weather whose effects it set.
     photo: Option<photo::Photo>,
     photo_fx: Option<u16>,
+    /// The wet ground as it was before photo mode's weather, and whether our animation was held last frame.
+    photo_wet: Option<(f32, f32)>,
+    photo_held: bool,
     last_status: u8,
     auto_lock: bool,
     /// The closest auto-target (config closest_auto_target) and its state.
@@ -11436,6 +11439,8 @@ impl App {
                             camst: camera::State::new(),
                             photo: None,
                             photo_fx: None,
+                            photo_wet: None,
+                            photo_held: false,
                             last_status: 0,
                             auto_lock: true,
                             closest: target::Closest::new(self.cfg.closest_auto_target),
@@ -21462,6 +21467,13 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     let put_away: HashSet<u32> = w.actors.keys().copied().filter(|id| fishrod::put_away(w, *id)).collect();
     // Photo mode's held animation of our character: the queues at the hold and the scrub point.
     let mut held_anim = w.photo.as_mut().filter(|p| p.anim.paused).map(|p| (p.anim.snap.take(), p.anim.at));
+    // Let go (or photo mode over): the status motion is picked again, as what the frame queued while held is gone.
+    if std::mem::replace(&mut w.photo_held, held_anim.is_some())
+        && held_anim.is_none()
+        && let Some(a) = w.actors.get_mut(&me)
+    {
+        a.status_blank();
+    }
     for (id, a) in w.actors.iter_mut() {
         // A changed look goes up in the background; the swap is one frame, the old model drawn till then.
         if let Some(nx) = a.next.clone()
@@ -21688,7 +21700,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         if *id == me
             && let Some((snap, at)) = held_anim.as_mut()
         {
-            photo::hold_anim(snap, *at, &mut a.q);
+            photo::hold_anim(snap, Arc::as_ptr(&ch) as usize, *at, &mut a.q);
         }
         // FUN_100cb400: per region, a leader frame in (0, ours] becomes ours.
         if let Some(lf) = leads.get(id) {
@@ -22393,7 +22405,7 @@ fn draw_scene(
     r.set_sway(
         dt * 60.0,
         steps,
-        crate::dat::zone::SWAY_TAGS.iter().position(|t| *t == crate::dat::weather::weather_tag(w.weather)),
+        crate::dat::zone::SWAY_TAGS.iter().position(|t| *t == crate::dat::weather::weather_tag(photo::weather(w))),
     );
     // FUN_1001d240's helper target for faded actors (drawn opaque, then blended as one quad), composited after the
     // effects (draw_effects' end) as retail's sorted transparent list puts them over what is behind them.

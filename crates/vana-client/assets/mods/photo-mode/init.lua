@@ -64,11 +64,23 @@ local function weather_names()
   return out
 end
 
+-- The dropdown's row for weather n: 1 for the server's, nil for one it does not list (thunder, set elsewhere).
 local function weather_at(n)
+  if n == nil then return 1 end
   for i, w in ipairs(WEATHERS) do
     if w[1] == n then return i + 1 end
   end
-  return 1
+end
+
+-- The depth of field slider: 1 the setting's, 2 off, then 10..100 %.
+local function dof_of(at)
+  if at == 1 then return false end
+  return (at - 2) * 10
+end
+
+local function dof_name(d)
+  if not d then return "Setting's" end
+  return d == 0 and "Off" or ("%d%%"):format(d)
 end
 
 local function secs_at(secs)
@@ -110,14 +122,14 @@ local function refresh()
   if not moved.focus then
     ui.update(WIN, "focus", { at = log_at(p.focus, FOCUS_MIN, FOCUS_MAX, FOCUS_STEPS), shown = ("%.1f"):format(p.focus) })
   end
-  if not moved.weather then ui.update(WIN, "weather", { at = weather_at(p.weather) }) end
+  local wa = weather_at(p.weather)
+  if not moved.weather and wa then ui.update(WIN, "weather", { at = wa }) end
   if not moved.hour then
     ui.update(WIN, "hour", { at = p.hour and math.floor(p.hour) + 2 or 1,
       shown = p.hour and ("%d:00"):format(math.floor(p.hour)) or "Server's" })
   end
   if not moved.dof then
-    ui.update(WIN, "dof", { at = p.dof and math.floor(p.dof / 10 + 0.5) + 1 or 1,
-      shown = p.dof and ("%d%%"):format(p.dof) or "Setting's" })
+    ui.update(WIN, "dof", { at = p.dof and math.floor(p.dof / 10 + 0.5) + 2 or 1, shown = dof_name(p.dof) })
   end
   if not moved.frame then
     ui.update(WIN, "frame", { at = math.floor(p.frame / FRAME_SECS * (FRAME_STEPS - 1) + 1.5),
@@ -151,7 +163,7 @@ local function window()
     { type = "dropdown", id = "weather", page = 3, label = "Weather (only you see it)", items = weather_names(), at = 1 },
     { type = "slider", id = "hour", page = 3, label = "Time of Day (only you see it)", steps = 25, at = 1,
       shown = "Server's" },
-    { type = "slider", id = "dof", page = 3, label = "Depth of Field", steps = 11, at = 1, shown = "Setting's",
+    { type = "slider", id = "dof", page = 3, label = "Depth of Field", steps = 12, at = 1, shown = "Setting's",
       tip = "Blurs what lies past the focus distance. Needs Enhanced Graphics." },
     { type = "buttons", id = "anim", page = 3, label = "Your Character", items = { "Moving", "Held" }, marked = 1 },
     { type = "slider", id = "frame", page = 3, label = "Frame", steps = FRAME_STEPS, at = 1, shown = "0.00 s",
@@ -272,8 +284,8 @@ ui.on(WIN, function(_, e)
     render.set_photo({ hour = e.index > 1 and e.index - 2 or false })
     ui.update(WIN, "hour", { shown = e.index > 1 and ("%d:00"):format(e.index - 2) or "Server's" })
   elseif e.id == "dof" and e.kind == "set" then
-    render.set_photo({ dof = e.index > 1 and (e.index - 1) * 10 or false })
-    ui.update(WIN, "dof", { shown = e.index > 1 and ("%d%%"):format((e.index - 1) * 10) or "Setting's" })
+    render.set_photo({ dof = dof_of(e.index) })
+    ui.update(WIN, "dof", { shown = dof_name(dof_of(e.index) or nil) })
   elseif e.id == "anim" and e.kind == "set" then
     render.set_photo({ pause = e.index == 2 })
     ui.update(WIN, "frame", { hidden = e.index ~= 2, at = 1, shown = "0.00 s" })

@@ -36,7 +36,7 @@ pub(super) fn wade(w: &mut World, places: &HashMap<u32, Place>, eye: Vec3) {
     let actors = &w.actors;
     w.wades.retain(|id, _| actors.contains_key(id));
     let Some(g) = &w.ground else { return };
-    let rain_tag = matches!(crate::dat::weather::weather_tag(w.weather), "rain" | "squl" | "bolt");
+    let rain_tag = matches!(crate::dat::weather::weather_tag(super::photo::weather(w)), "rain" | "squl" | "bolt");
     let mut calls = Vec::new();
     for (id, pl) in places {
         let Some(ch) = w.actors.get(id).and_then(|a| a.character.as_ref()) else { continue };
@@ -113,7 +113,8 @@ pub(super) fn steps(w: &mut World, places: &HashMap<u32, Place>, points: Vec<(u6
         // don't have *(inf: taken as clear)*.
         let sound = step_sound(w.area.shown.unwrap_or(w.pos_zone), surface);
         let name = [b'0', b'0' + sound, c, b'1' + ch.cib[2].max(0) as u8];
-        let rain = matches!(crate::dat::weather::weather_tag(w.weather), "rain" | "squl" | "bolt") && !covered;
+        let rain =
+            matches!(crate::dat::weather::weather_tag(super::photo::weather(w)), "rain" | "squl" | "bolt") && !covered;
         // actor+0x824 < 0.5: walking, level 101.6 -> 101; else 127.
         let level = if pl.ratio < 0.5 { 101 } else { 127 };
         w.contacts.insert(id, (pl.pos + foot, g.floor_normal(pl.pos).unwrap_or(Vec3::Y)));

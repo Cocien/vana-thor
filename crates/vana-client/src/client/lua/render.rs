@@ -306,7 +306,12 @@ fn maybe<T: mlua::FromLua>(lua: &Lua, t: &Table, k: &str) -> mlua::Result<Option
 
 /// The local looks and the animation hold a set_photo table gives, as requests (none when it gives none).
 fn look_fields(lua: &Lua, t: &Table) -> mlua::Result<Vec<photo::Req>> {
-    let weather = maybe::<i64>(lua, t, "weather")?.map(|v| v.and_then(|n| u16::try_from(n).ok()));
+    let weather = match maybe::<i64>(lua, t, "weather")? {
+        Some(Some(n)) if !(0..photo::WEATHERS as i64).contains(&n) => {
+            return Err(mlua::Error::runtime("weather is a zone weather number, 0..19"));
+        }
+        v => v.map(|v| v.map(|n| n as u16)),
+    };
     let minute =
         maybe::<f32>(lua, t, "hour")?.map(|v| v.filter(|h| h.is_finite()).map(|h| (h.rem_euclid(24.0) * 60.0) as u32));
     let dof = maybe::<f32>(lua, t, "dof")?.map(|v| v.filter(|d| d.is_finite()).map(|d| d.clamp(0.0, 100.0) as u32));

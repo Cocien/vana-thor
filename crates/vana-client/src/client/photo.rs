@@ -117,6 +117,12 @@ pub struct Photo {
     /// the server's, and a depth of field strength (percent) in place of the setting's.
     pub weather: Option<u16>,
     pub minute: Option<u32>,
+    /// What the mod asked for, eased into the two above (`look`) so nothing flashes: a weather change at most once a
+    /// second, the hour swept at most six hours a second. The hour drawn as it sweeps, in minutes.
+    pub weather_want: Option<u16>,
+    pub minute_want: Option<u32>,
+    pub weather_since: f32,
+    pub minute_shown: Option<f32>,
     pub dof: Option<u32>,
     /// Our character's animation: held, and how far past the held moment it is shown (ticks).
     pub anim: Anim,
@@ -127,8 +133,14 @@ pub struct Photo {
 pub struct Anim {
     pub paused: bool,
     pub at: f32,
-    pub snap: Option<super::actmotion::Queues>,
+    /// The queues at the hold, and the model they were taken on (a new look takes a new snapshot).
+    pub snap: Option<(usize, super::actmotion::Queues)>,
 }
+
+/// The fewest seconds between two weather changes drawn (WCAG: under three flashes a second).
+pub const WEATHER_GAP: f32 = 1.0;
+/// How fast the hour drawn sweeps to a new one (minutes of the day a second).
+pub const HOUR_SWEEP: f32 = 360.0;
 
 /// How far past the held moment the animation can be moved (ticks: 4 seconds).
 pub const ANIM_MAX: f32 = 240.0;
@@ -217,6 +229,10 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
                 play: None,
                 weather: None,
                 minute: None,
+                weather_want: None,
+                minute_want: None,
+                weather_since: WEATHER_GAP,
+                minute_shown: None,
                 dof: None,
                 anim: Anim::default(),
             });
@@ -277,10 +293,10 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
         }
         Req::Look { weather, minute, dof } => {
             if let Some(v) = weather {
-                p.weather = v.filter(|n| *n < WEATHERS);
+                p.weather_want = v.filter(|n| *n < WEATHERS);
             }
             if let Some(v) = minute {
-                p.minute = v.map(|m| m % 1440);
+                p.minute_want = v.map(|m| m % 1440);
             }
             if let Some(v) = dof {
                 p.dof = v.map(|d| d.min(100));
@@ -293,7 +309,8 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
                 }
                 p.anim.paused = h;
             }
-            if let Some(t) = at.filter(|t| t.is_finite()) {
+            // The scrub point only means something while held.
+            if let Some(t) = at.filter(|t| t.is_finite() && p.anim.paused) {
                 p.anim.at = (t * 60.0).clamp(0.0, ANIM_MAX);
             }
         }
@@ -312,7 +329,9 @@ pub fn step(w: &mut World, inp: &Fly, dt: f32) {
         return;
     }
     let anchor = super::drawn_pos(w);
+    let real = w.clock.map(|(t, at)| crate::dat::weather::vana_minute(t, at.elapsed().as_secs_f32()));
     let Some(p) = w.photo.as_mut() else { return };
+    ease_looks(p, real, dt);
     if inp.any() {
         p.play = None;
     }
@@ -354,6 +373,29 @@ pub fn step(w: &mut World, inp: &Fly, dt: f32) {
     q.clamp(anchor);
 }
 
+/// The local looks drawn, eased toward what the mod asked (`real`: the server's minute of the day): the weather
+/// changes at most once every WEATHER_GAP seconds, the hour sweeps the short way round at HOUR_SWEEP, and back to the
+/// real hour before it is given back.
+fn ease_looks(p: &mut Photo, real: Option<f32>, dt: f32) {
+    p.weather_since += dt;
+    if p.weather != p.weather_want && p.weather_since >= WEATHER_GAP {
+        (p.weather, p.weather_since) = (p.weather_want, 0.0);
+    }
+    let Some(target) = p.minute_want.map(|m| m as f32).or(real) else {
+        (p.minute, p.minute_shown) = (p.minute_want, None);
+        return;
+    };
+    let Some(shown) = p.minute_shown.or(real).or(p.minute_want.map(|m| m as f32)) else { return };
+    let d = (target - shown + 720.0).rem_euclid(1440.0) - 720.0;
+    let step = HOUR_SWEEP * dt;
+    if p.minute_want.is_none() && d.abs() <= step {
+        (p.minute, p.minute_shown) = (None, None);
+        return;
+    }
+    let next = (shown + d.clamp(-step, step)).rem_euclid(1440.0);
+    (p.minute, p.minute_shown) = (Some(next as u32 % 1440), Some(next));
+}
+
 /// A mouse drag (as the game camera's drag gives it: yaw radians, the eye's rise): turns the view.
 pub fn look(w: &mut World, yaw: f32, pitch: f32) {
     if let Some(p) = w.photo.as_mut() {
@@ -386,24 +428,57 @@ pub fn dof(w: &World, setting: u32) -> u32 {
 
 /// Each frame: the weather's effects (rain, snow, their sounds) follow photo mode's weather, and go back to the one in
 /// force when it is given back or photo mode ends. `applied` is what was last set for photo mode.
+///
+/// The wet ground goes with it at once (it would take 30 s to soak and 90 to dry), and is put back as it was when the
+/// server's weather comes back. Going back, the effects are set again only while they still show our weather: an
+/// event that ended photo mode may have set or removed them since.
 pub fn sync_weather(w: &mut World) {
     let want = w.photo.as_ref().and_then(|p| p.weather);
     if want == w.photo_fx {
         return;
     }
-    w.photo_fx = want;
-    let n = want.unwrap_or_else(|| super::event::weather(w));
-    let tag = w.effects.weather_tag(n);
-    w.effects.set_weather(tag, 1.0);
+    let was = std::mem::replace(&mut w.photo_fx, want);
+    match want {
+        Some(n) => {
+            if was.is_none() {
+                w.photo_wet = Some((w.wetness.wet, w.wetness.fall));
+            }
+            let v = if crate::render::rain::rains(n) { 1.0 } else { 0.0 };
+            (w.wetness.wet, w.wetness.fall) = (v, v);
+            let tag = w.effects.weather_tag(n);
+            w.effects.set_weather(tag, 1.0);
+        }
+        None => {
+            if let Some((wet, fall)) = w.photo_wet.take() {
+                (w.wetness.wet, w.wetness.fall) = (wet, fall);
+            }
+            let ours = was.map(|n| crate::dat::generator::fourcc(w.effects.weather_tag(n)));
+            if ours.is_some() && w.effects.weather_now() == ours {
+                let tag = w.effects.weather_tag(super::event::weather(w));
+                w.effects.set_weather(tag, 1.0);
+            }
+        }
+    }
 }
 
 /// Our character's motion queues while its animation is held: as at the hold, moved on to the scrub point.
-pub fn hold_anim(snap: &mut Option<super::actmotion::Queues>, at: f32, q: &mut super::actmotion::Queues) {
-    let s = snap.get_or_insert_with(|| q.clone());
+/// `model` names the model the queues play on: on a new one (a look change) the hold starts afresh there. The
+/// queue's end mark is cleared, so the frame does not take a counted motion as just ended every frame.
+pub fn hold_anim(
+    snap: &mut Option<(usize, super::actmotion::Queues)>,
+    model: usize,
+    at: f32,
+    q: &mut super::actmotion::Queues,
+) {
+    if snap.as_ref().is_none_or(|s| s.0 != model) {
+        *snap = Some((model, q.clone()));
+    }
+    let Some((_, s)) = snap.as_ref() else { return };
     *q = s.clone();
     if at > 0.0 {
         q.tick(at);
     }
+    q.done = false;
 }
 
 /// The photo camera, while photo mode is on.
@@ -511,6 +586,52 @@ pub fn sample(shots: &[Shot], play: &Play) -> Option<Pose> {
 
 #[cfg(test)]
 mod tests {
+    fn photo() -> Photo {
+        Photo {
+            owner: "m".into(),
+            pose: Pose { eye: Vec3::ZERO, yaw: 0.0, pitch: 0.0, roll: 0.0, focal: 350.0, focus: 5.0 },
+            speed: 1.0,
+            shots: Vec::new(),
+            play: None,
+            weather: None,
+            minute: None,
+            weather_want: None,
+            minute_want: None,
+            weather_since: WEATHER_GAP,
+            minute_shown: None,
+            dof: None,
+            anim: Anim::default(),
+        }
+    }
+
+    /// Weather changes come at most once a second (no flashing however fast they are asked); the hour sweeps to a
+    /// new one and back to the real one before it is given back.
+    #[test]
+    fn looks_change_without_flashing() {
+        let mut p = photo();
+        let mut changes = 0;
+        for i in 0..120 {
+            p.weather_want = Some(if i % 2 == 0 { 6 } else { 1 });
+            let before = p.weather;
+            ease_looks(&mut p, Some(600.0), 1.0 / 60.0);
+            changes += (p.weather != before) as u32;
+        }
+        assert!(changes <= 2, "{changes} changes in 2 s");
+        let mut p = photo();
+        p.minute_want = Some(960);
+        ease_looks(&mut p, Some(360.0), 0.5);
+        assert_eq!(p.minute, Some(540), "half a second: three hours on");
+        for _ in 0..10 {
+            ease_looks(&mut p, Some(360.0), 0.5);
+        }
+        assert_eq!(p.minute, Some(960));
+        p.minute_want = None;
+        for _ in 0..10 {
+            ease_looks(&mut p, Some(360.0), 0.5);
+        }
+        assert_eq!(p.minute, None, "back on the real clock");
+    }
+
     use super::*;
 
     fn pose(x: f32, yaw: f32) -> Pose {
@@ -647,11 +768,15 @@ mod tests {
     #[test]
     fn held_animation_shows_the_snapshot() {
         let mut q = super::super::actmotion::Queues { done: true, ..Default::default() };
+        q.regions[0].clear();
         let mut snap = None;
-        hold_anim(&mut snap, 0.0, &mut q);
-        assert!(snap.is_some());
-        q.done = false;
-        hold_anim(&mut snap, 0.0, &mut q);
-        assert!(q.done, "the frame's change is undone");
+        hold_anim(&mut snap, 1, 0.0, &mut q);
+        assert!(snap.is_some() && !q.done, "held: no end mark");
+        q.set_rate(2.0);
+        let before = snap.as_ref().map(|s| format!("{:?}", s.1));
+        hold_anim(&mut snap, 1, 0.0, &mut q);
+        assert_eq!(before, snap.as_ref().map(|s| format!("{:?}", s.1)), "the snapshot is kept");
+        hold_anim(&mut snap, 2, 0.0, &mut q);
+        assert_eq!(snap.as_ref().map(|s| s.0), Some(2), "a new model takes a new snapshot");
     }
 }
