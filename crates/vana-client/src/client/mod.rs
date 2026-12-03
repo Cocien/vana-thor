@@ -19164,12 +19164,14 @@ impl App {
         let ctx = gamepad::Ctx { menu, palette, tabs, field, keyboard, party_cursor, capture };
         let phase = &mut self.phase;
         let pad_away = thor_focus::focused();
+        let axis_dead = self.cfg.gamepad_deadzone;
         let mut to_mods = |b: &[u8], a: [f32; 6], on: bool| {
             if pad_away {
                 return Vec::new();
             }
             // Buttons held across leaving the companion are not new downs until they are released.
             let b = thor_focus::mods_see(b, on);
+            let a = thor_focus::mods_axes(a, on, axis_dead);
             match phase {
                 Phase::World(w) => lua::input::pad_filter(w, &b, a, on),
                 _ => Vec::new(),
@@ -19218,14 +19220,14 @@ impl App {
             }
         }
         if routed.exited {
-            thor_focus::note_exit_holds(&pad.buttons);
+            thor_focus::note_exit_holds(&pad.buttons, pad.axes, self.cfg.gamepad_deadzone);
         }
         #[cfg(target_os = "android")]
         if routed.focused || routed.entered {
             let release = thor::on_pad(&mut self.phase, &mut self.cfg, &pad.buttons, pad.axes, routed.entered, dt);
             if release {
                 thor_focus::give_back();
-                thor_focus::note_exit_holds(&pad.buttons);
+                thor_focus::note_exit_holds(&pad.buttons, pad.axes, self.cfg.gamepad_deadzone);
             }
         }
         self.input.set_pad(routed.pad);

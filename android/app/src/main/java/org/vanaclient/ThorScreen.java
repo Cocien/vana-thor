@@ -271,13 +271,10 @@ public final class ThorScreen {
             enabled = on;
             asked = userAsked;
             if (!on) {
-                inkWaiting = false;
-                unwatchWifi();
                 // The download was queued or waiting. Say so, or the pad stays on "Waiting for Wi-Fi"
-                // after the watcher is gone. A model that is already ready stays ready.
-                if (inkClient == null) {
-                    nativeInkState(2);
-                }
+                // after the watcher is gone. A model that is already ready stays ready. State 1
+                // (no Play services, or no recognizer) is left alone.
+                pauseInk();
             }
             if (!logged) {
                 logDisplays(a);
@@ -324,15 +321,13 @@ public final class ThorScreen {
     public static void inkDownload(Activity a, boolean wifiOnly) {
         a.runOnUiThread(() -> {
             if (!enabled) {
-                if (inkClient == null) {
-                    nativeInkState(2);
-                }
+                pauseInk();
                 return;
             }
             inkWifi = wifiOnly;
             inkWaiting = wifiOnly && !onWifi(a);
             if (inkWaiting) {
-                nativeInkState(3);
+                postInk(3);
                 watchWifi(a);
             }
             // requireWifi keeps the download queued until Wi-Fi. It is not abandoned.
@@ -577,6 +572,23 @@ public final class ThorScreen {
 
     private static native void nativeInkState(int state);
 
+    /** Last state told to Rust. Turning the companion off must not overwrite 1. */
+    private static int inkReported;
+
+    private static void postInk(int state) {
+        inkReported = state;
+        nativeInkState(state);
+    }
+
+    /** Waiting or downloading, and no recognizer yet: the pad goes back to "needs the model". */
+    private static void pauseInk() {
+        inkWaiting = false;
+        unwatchWifi();
+        if (inkClient == null && (inkReported == 3 || inkReported == 4)) {
+            postInk(2);
+        }
+    }
+
     private static native void nativeInkText(String text);
 
     private static DigitalInkRecognizer inkClient;
@@ -615,7 +627,7 @@ public final class ThorScreen {
         if (id == null) {
             inkWaiting = false;
             unwatchWifi();
-            nativeInkState(1);
+            postInk(1);
             return;
         }
         DigitalInkRecognitionModel model = DigitalInkRecognitionModel.builder(id).build();
@@ -627,7 +639,7 @@ public final class ThorScreen {
                 inkWaiting = false;
                 unwatchWifi();
                 inkClient = DigitalInkRecognition.getClient(DigitalInkRecognizerOptions.builder(model).build());
-                nativeInkState(5);
+                postInk(5);
             } else {
                 inkFetch(a, model);
             }
@@ -641,7 +653,7 @@ public final class ThorScreen {
                 inkWaiting = false;
                 unwatchWifi();
                 toastPlayServices(a);
-                nativeInkState(1);
+                postInk(1);
             } else {
                 inkFetch(a, model);
             }
@@ -656,8 +668,10 @@ public final class ThorScreen {
             inkWaiting = false;
             unwatchWifi();
         }
-        if (!inkWaiting) {
-            nativeInkState(4);
+        // Downloading only once a route can carry it. Wi-Fi-only uses onWifi; any network still
+        // needs internet that is validated and not a captive portal.
+        if (!inkWaiting && (inkWifi || routeUp(a))) {
+            postInk(4);
         }
         DownloadConditions.Builder conditions = new DownloadConditions.Builder();
         if (inkWifi) {
@@ -670,7 +684,7 @@ public final class ThorScreen {
             inkWaiting = false;
             unwatchWifi();
             inkClient = DigitalInkRecognition.getClient(DigitalInkRecognizerOptions.builder(model).build());
-            nativeInkState(5);
+            postInk(5);
         }).addOnFailureListener(e -> {
             Log.w("ThorScreen", "ink download", e);
             if (!enabled) {
@@ -678,7 +692,7 @@ public final class ThorScreen {
             }
             inkWaiting = false;
             unwatchWifi();
-            nativeInkState(2);
+            postInk(2);
         });
     }
 
@@ -732,7 +746,7 @@ public final class ThorScreen {
         };
     }
 
-    /** State 4 once Wi-Fi or an unmetered network can carry the download. Validation is not required. */
+    /** State 4 once Wi-Fi or an unmetered network has a route the download can use. */
     private static void noteWifiReady(ConnectivityManager cm, Network network) {
         if (!enabled || !inkWaiting) {
             return;
@@ -741,15 +755,24 @@ public final class ThorScreen {
             return;
         }
         inkWaiting = false;
-        nativeInkState(4);
+        postInk(4);
         unwatchWifi();
     }
 
-    /** Same condition as ML Kit's requireWifi: a Wi-Fi transport, or any unmetered network. */
+    /**
+     * A route ML Kit can actually download on: Wi-Fi or unmetered, with internet, and validated.
+     * A captive portal is not a route. The watcher stays until this is true, so a hotel network
+     * keeps "Waiting for Wi-Fi" instead of "Downloading".
+     */
     private static boolean wifiReady(NetworkCapabilities caps) {
-        return caps != null
-                && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                        || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
+        if (caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+            return false;
+        }
+        boolean transport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        return transport
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
     }
 
     private static void unwatchWifi() {
@@ -800,6 +823,8 @@ public final class ThorScreen {
     private static void inkRead(float[] xy) {
         DigitalInkRecognizer client = inkClient;
         if (client == null || xy == null || xy.length < 2) {
+            // No recognizer and no callback would leave Enter waiting on the strokes.
+            nativeInkText("");
             return;
         }
         final int gen = inkGen.incrementAndGet();
@@ -870,18 +895,31 @@ public final class ThorScreen {
         }
     }
 
-    private static boolean onWifi(Activity a) {
+    /** The active network can reach the internet. Not limited to Wi-Fi. */
+    private static boolean routeUp(Activity a) {
+        NetworkCapabilities caps = activeCaps(a);
+        if (caps == null || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL)) {
+            return false;
+        }
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+    }
+
+    private static NetworkCapabilities activeCaps(Activity a) {
         Object service = a.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (!(service instanceof ConnectivityManager)) {
-            return false;
+            return null;
         }
         ConnectivityManager cm = (ConnectivityManager) service;
         Network network = cm.getActiveNetwork();
         if (network == null) {
-            return false;
+            return null;
         }
-        NetworkCapabilities caps = cm.getNetworkCapabilities(network);
-        return wifiReady(caps);
+        return cm.getNetworkCapabilities(network);
+    }
+
+    private static boolean onWifi(Activity a) {
+        return wifiReady(activeCaps(a));
     }
 
     private static final class Screen extends Presentation implements SurfaceHolder.Callback {

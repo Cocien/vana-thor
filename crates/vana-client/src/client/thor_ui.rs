@@ -174,6 +174,8 @@ pub struct Model {
     focus: Option<super::thor_focus::Wid>,
     web_focus: bool,
     write: bool,
+    /// Config `thor_handwriting`. Off skips every ink path.
+    pub(super) handwriting: bool,
     /// 0 unknown, 1 no Play services, 2 needs the model, 3 waiting for Wi-Fi, 4 downloading, 5 ready.
     pub(super) ink_state: u8,
     /// The one pending word. Committed whole, or left here.
@@ -193,6 +195,8 @@ pub struct Model {
     pub(super) ink_hold: bool,
     /// The current strokes have been sent for recognition and the result is not back yet.
     ink_wait: bool,
+    /// Shown when a key is not applied because the word is still pending.
+    ink_note: &'static str,
     /// The companion screen is up. A pending word is not written into chat while it is down.
     companion_up: bool,
     pub(super) wiki_key: Option<i32>,
@@ -232,6 +236,14 @@ enum Decide {
 fn filter_ink(text: &str, fep_open: bool, space_open: bool) -> String {
     let t = if space_open { text.strip_prefix(' ').unwrap_or(text) } else { text };
     t.chars().filter(|c| !c.is_control() && !(fep_open && *c == ' ')).collect()
+}
+
+/// Whether `fep::insert` would take `text` whole. The line is put back either way.
+fn line_fits(world: &mut super::World, text: &str) -> bool {
+    let snap = (world.chat_input.clone(), world.chat_caret, world.chat_anchor, world.space_open);
+    let ok = super::fep::insert(world, text);
+    (world.chat_input, world.chat_caret, world.chat_anchor, world.space_open) = snap;
+    ok
 }
 
 impl Model {
@@ -289,6 +301,7 @@ impl Model {
             focus: None,
             web_focus: false,
             write: false,
+            handwriting: false,
             ink_state: 0,
             ink_text: String::new(),
             live_from: 0,
@@ -302,6 +315,7 @@ impl Model {
             ink_drop: false,
             ink_hold: false,
             ink_wait: false,
+            ink_note: "",
             companion_up: false,
             wiki_key: None,
             wiki_scroll: [0; 2],
@@ -334,6 +348,7 @@ impl Model {
         h ^= (self.status_scroll as u32) as u64;
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
         h ^= (self.write as u64) << 21 ^ (self.web_focus as u64) << 22 ^ self.ink_state as u64;
+        h ^= (self.handwriting as u64) << 23 ^ self.ink_note.len() as u64;
         h ^= self.ink_text.len() as u64
             ^ (self.cands.len() as u64) << 8
             ^ self.strokes.len() as u64
@@ -397,6 +412,7 @@ impl Model {
         screen: [u32; 2],
         span: &mut f32,
     ) -> bool {
+        self.note_handwriting(cfg.thor_handwriting);
         if g.cancelled {
             self.press = None;
         }
@@ -427,10 +443,8 @@ impl Model {
                         self.strokes.remove(0);
                     }
                     self.strokes.push(std::mem::take(&mut self.live));
-                    // The new stroke is the one a result may belong to.
-                    self.ink_hold = false;
-                    self.recognize = true;
-                    self.ink_wait = true;
+                    // The new stroke is the one a result may belong to. Wait only once a recognition is sent.
+                    self.arm_recognize();
                 } else {
                     self.live.clear();
                 }
@@ -441,7 +455,7 @@ impl Model {
         }
         if let Some(px) = g.down {
             let p = at(px);
-            let on_pad = self.write && self.tab == 4 && in_rect(p, self.pad_rect);
+            let on_pad = self.handwriting && self.write && self.tab == 4 && in_rect(p, self.pad_rect);
             let palm = on_pad && g.stylus && g.tool != 2;
             if on_pad && !palm {
                 self.press = Some(Kind::Pad);
@@ -899,7 +913,8 @@ impl Model {
             }
             Kind::Filter(i) => self.filters ^= 1 << i,
             Kind::Mode(1) => {
-                self.write = self.ink_state != 1;
+                // No model probe and no download until Write is opened, and only while the beta is on.
+                self.write = self.handwriting && self.ink_state != 1;
                 if self.write && self.ink_state != 5 {
                     self.ink_want = true;
                 }
@@ -913,7 +928,7 @@ impl Model {
                     self.ink_text.push_str(&t);
                     self.ink_drop = true;
                     self.ink_wait = false;
-                    match self.commit_ink(w) {
+                    match self.commit_ink(w, true) {
                         InkCommit::Done => {}
                         // The line cannot take the word. Strokes stay, so it can be tried again.
                         InkCommit::Hold => self.ink_hold = true,
@@ -934,10 +949,11 @@ impl Model {
         self.tab == 5 && self.search_on
     }
 
-    /// A key, space or backspace. Pending ink is part of the line before the key edits it.
+    /// A key or a space. The pending word goes into the line first. A word that is not ready is left,
+    /// and this key is not applied.
     fn type_user_char(&mut self, mut w: Option<&mut super::World>, ch: char) {
-        if !self.typing_search() && self.tell.is_none() {
-            let _ = self.commit_ink(w.as_deref_mut());
+        if !self.prepare_line_key(w.as_deref_mut()) {
+            return;
         }
         self.type_char(w, ch);
     }
@@ -974,15 +990,39 @@ impl Model {
             t.pop();
             return;
         }
-        let _ = self.commit_ink(w.as_deref_mut());
+        if !self.prepare_line_key(w.as_deref_mut()) {
+            return;
+        }
         self.key(w, egui::Key::Backspace);
     }
 
-    /// Puts the pending word into the chat line. The pad is cleared only after `fep::insert` takes the whole word.
-    fn commit_ink(&mut self, w: Option<&mut super::World>) -> InkCommit {
+    /// Commits a pending word before a key, space or backspace. False: the key is not applied.
+    fn prepare_line_key(&mut self, w: Option<&mut super::World>) -> bool {
+        if self.typing_search() || self.tell.is_some() || !self.handwriting {
+            return true;
+        }
+        match self.commit_ink(w, true) {
+            InkCommit::Hold => {
+                self.ink_note = self.hold_note();
+                false
+            }
+            _ => {
+                self.ink_note = "";
+                true
+            }
+        }
+    }
+
+    fn hold_note(&self) -> &'static str {
+        if self.ink_wait || self.inking { "Wait for the word." } else { "That word does not fit." }
+    }
+
+    /// Puts the pending word into the chat line. `own` is a companion commit (a candidate, a key, Enter on
+    /// the pad): that opens the line. The game's Enter passes false and does not change `typing`.
+    fn commit_ink(&mut self, w: Option<&mut super::World>, own: bool) -> InkCommit {
         let has_world = w.is_some();
         let inserted = match w {
-            Some(world) if matches!(self.decide(true), Decide::Insert) => self.insert_pending(world),
+            Some(world) if matches!(self.decide(true), Decide::Insert) => self.insert_pending(world, own),
             _ => false,
         };
         self.finish_commit(has_world, inserted)
@@ -990,6 +1030,10 @@ impl Model {
 
     /// Nothing to add, recognition still running, not chat-write, or the word is ready to insert.
     fn decide(&self, has_world: bool) -> Decide {
+        // The beta is off: ink is not part of the line, and it does not hold Enter.
+        if !self.handwriting {
+            return Decide::Done;
+        }
         // Search, tell, no world, and a companion that is off never take the word. Recognition
         // still running is not a reason to hold the send in those states: the word is not part of the line.
         if !has_world || !self.companion_up || self.typing_search() || self.tell.is_some() {
@@ -1023,20 +1067,78 @@ impl Model {
     }
 
     /// The chat line's text path: drop a leading space just after the line opens, and spaces while the
-    /// candidate list is open. History is marked edited only when the insert lands.
-    fn insert_pending(&mut self, world: &mut super::World) -> bool {
+    /// candidate list is open. Characters already in `swkbd_out` are applied first. The word then goes
+    /// through that same queue and is applied before this returns, so Enter still sees it, and it cannot
+    /// land ahead of a character that was already waiting. `own` opens the line. The game's Enter does not.
+    fn insert_pending(&mut self, world: &mut super::World, own: bool) -> bool {
+        // The chat line's own queue only. A companion commit while the line is closed leaves a window
+        // field's characters queued. The game's Enter just cleared `typing`; flush then, unless some
+        // other field is open and those characters belong to it.
+        let flush = world.typing || (!own && !super::text_field_open(world));
+        if flush {
+            self.flush_queued(world);
+        }
         let text = filter_ink(&self.ink_text, world.fep.is_some(), world.space_open);
         if text.is_empty() {
             world.space_open = false;
             return true;
         }
-        if !super::fep::insert(world, &text) {
+        if !line_fits(world, &text) {
             return false;
         }
-        world.line_hist.edited();
+        // `text` is already filtered, including one leading space. The apply below must not strip another.
         world.space_open = false;
-        world.typing = true;
+        if flush {
+            // The word goes through the same queue, ahead of a leftover Enter, and is applied before return
+            // so this Enter still sees it.
+            let rest = std::mem::take(&mut world.swkbd_out);
+            world.swkbd_out.push(egui::Event::Text(text));
+            world.swkbd_out.extend(rest);
+            self.flush_queued(world);
+        } else {
+            self.apply_queued_text(world, &text);
+        }
+        if own {
+            world.typing = true;
+        }
         true
+    }
+
+    /// Typed characters and backspaces waiting in `swkbd_out`, through the same filter as the chat line.
+    /// Anything else (Enter) stays queued, after the text this applies.
+    fn flush_queued(&mut self, world: &mut super::World) {
+        let queued = std::mem::take(&mut world.swkbd_out);
+        let mut rest = Vec::new();
+        for ev in queued {
+            match ev {
+                egui::Event::Text(t) | egui::Event::Paste(t) => self.apply_queued_text(world, &t),
+                egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => self.erase_queued(world, true),
+                egui::Event::Key { key: egui::Key::Delete, pressed: true, .. } => self.erase_queued(world, false),
+                egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: false, .. } => {}
+                other => rest.push(other),
+            }
+        }
+        world.swkbd_out = rest;
+    }
+
+    /// Backspace and Delete. The open auto-translate list takes them; they do not delete a chat character then.
+    fn erase_queued(&mut self, world: &mut super::World, back: bool) {
+        let key = if back { egui::Key::Backspace } else { egui::Key::Delete };
+        if world.fep.is_some() && super::fep::key(world, key, false) {
+            return;
+        }
+        world.line_hist.edited();
+        super::fep::erase(world, back);
+    }
+
+    fn apply_queued_text(&mut self, world: &mut super::World, raw: &str) {
+        let t = filter_ink(raw, world.fep.is_some(), std::mem::take(&mut world.space_open));
+        if t.is_empty() {
+            return;
+        }
+        if super::fep::insert(world, &t) {
+            world.line_hist.edited();
+        }
     }
 
     fn accept_clear(&mut self) {
@@ -1074,9 +1176,15 @@ impl Model {
     /// The game's Enter. False keeps the line open: the word does not fit, or recognition is still running.
     /// Search, tell, no world, and a companion that is off leave the word and still let the typed line send.
     pub(super) fn commit_pending(&mut self, w: Option<&mut super::World>) -> bool {
-        match self.commit_ink(w) {
-            InkCommit::Hold => false,
-            InkCommit::Done | InkCommit::Skip => true,
+        match self.commit_ink(w, false) {
+            InkCommit::Hold => {
+                self.ink_note = self.hold_note();
+                false
+            }
+            InkCommit::Done | InkCommit::Skip => {
+                self.ink_note = "";
+                true
+            }
         }
     }
 
@@ -1094,9 +1202,10 @@ impl Model {
             self.ink_drop = true;
             self.ink_hold = true;
             self.ink_wait = false;
+            self.recognize = false;
         } else {
-            self.recognize = true;
-            self.ink_wait = true;
+            // A new recognition, same as a new stroke: a held candidate must not swallow this result.
+            self.arm_recognize();
         }
     }
 
@@ -1136,9 +1245,11 @@ impl Model {
             return;
         }
         // A word that does not fit, or a recognition still running, stays on the pad and this Enter does not send.
-        if matches!(self.commit_ink(w.as_deref_mut()), InkCommit::Hold) {
+        if matches!(self.commit_ink(w.as_deref_mut(), true), InkCommit::Hold) {
+            self.ink_note = self.hold_note();
             return;
         }
+        self.ink_note = "";
         self.key(w, egui::Key::Enter);
     }
 
@@ -1249,11 +1360,48 @@ impl Model {
     }
 
     fn ink_on(&self) -> bool {
-        // 0 is "not asked yet". Write is shown so opening it can download. 1 is unavailable.
-        self.ink_state != 1
+        // Off, or unavailable (state 1): no Write toggle. 0 is "not asked yet", so opening Write can download.
+        self.handwriting && self.ink_state != 1
+    }
+
+    /// The model can take a stroke. `ink_wait` is set only then, when a recognition is actually sent.
+    fn dispatch_ready(&self) -> bool {
+        self.handwriting && self.ink_state == 5
+    }
+
+    fn arm_recognize(&mut self) {
+        self.ink_hold = false;
+        if self.dispatch_ready() {
+            self.recognize = true;
+            self.ink_wait = true;
+        } else {
+            self.recognize = false;
+            self.ink_wait = false;
+            // The stroke ended and nothing was sent. A note from Enter during the stroke is stale.
+            self.ink_note = "";
+        }
+    }
+
+    /// Config `thor_handwriting`. Turning it off drops pending ink and does not leave a recognition running.
+    pub(super) fn note_handwriting(&mut self, on: bool) {
+        if self.handwriting == on {
+            return;
+        }
+        self.handwriting = on;
+        if !on {
+            self.write = false;
+            self.ink_want = false;
+            self.ink_note = "";
+            let _ = self.take_pending_ink();
+            self.recognize = false;
+            self.ink_wait = false;
+        }
     }
 
     pub(super) fn note_ink(&mut self, state: u8) {
+        if !self.handwriting {
+            return;
+        }
         let was = self.ink_state;
         self.ink_state = state;
         if state == 1 {
@@ -1261,28 +1409,34 @@ impl Model {
         }
         // Strokes drawn while the model was still downloading are recognised once it is ready.
         if state == 5 && was != 5 && !self.strokes.is_empty() {
-            self.recognize = true;
+            self.arm_recognize();
         }
     }
 
     pub(super) fn note_ink_text(&mut self, cands: Vec<String>) {
-        // ink_drop is taken once to send the cancel. ink_hold stays until the next stroke,
-        // so a result that arrives after that send is still dropped.
+        // ink_drop is taken once to send the cancel. ink_hold stays until the next stroke or an undo
+        // that asks again, so a result that arrives after that send is still dropped. The wait ends
+        // with it: a dropped result must not leave Enter blocked.
         if self.ink_drop || self.ink_hold {
+            self.ink_wait = false;
             return;
         }
-        // A recognition that failed, or returned nothing, is finished. The word already kept stays.
+        // A recognition that failed, or returned nothing, drops the live word. A prefix kept
+        // because the pad was not in chat-write stays.
         let best = cands.iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
+        self.ink_text.truncate(self.live_from);
         if best.is_empty() {
+            self.cands.clear();
             self.ink_wait = false;
             self.recognize = false;
+            self.ink_note = "";
             return;
         }
-        self.ink_text.truncate(self.live_from);
         self.ink_text.push_str(&best);
-        self.cands = cands.into_iter().take(4).collect();
+        self.cands = cands.into_iter().filter(|s| !s.is_empty()).take(4).collect();
         self.ink_wait = false;
         self.recognize = false;
+        self.ink_note = "";
     }
 
     /// Stroke points in layout units, strokes split by a NaN pair.
@@ -1775,11 +1929,15 @@ impl Model {
         let pad = thor_logic::write_layout(below, layout.target, layout.gap, self.cands.len().min(4));
         self.pad_rect = pad.pad;
         gu.plain_frame(pad.pad[0], pad.pad[1], pad.pad[2], pad.pad[3]);
-        let note = match self.ink_state {
-            3 => "Waiting for Wi-Fi to download handwriting.",
-            4 => "Downloading handwriting model…",
-            0 | 2 => "Handwriting model downloads on first use.",
-            _ => "",
+        let note = if !self.ink_note.is_empty() {
+            self.ink_note
+        } else {
+            match self.ink_state {
+                3 => "Waiting for Wi-Fi to download handwriting.",
+                4 => "Downloading handwriting model…",
+                0 | 2 => "Handwriting model downloads on first use.",
+                _ => "",
+            }
         };
         if !note.is_empty() && self.strokes.is_empty() && self.live.is_empty() {
             gu.companion_text(note, pad.pad[0] + 6.0, pad.pad[1] + 6.0, 0, GREY);
@@ -1882,7 +2040,9 @@ impl Model {
         }
         let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
         let channel = CHANNELS.get(self.channel as usize).copied().unwrap_or("Say");
-        format!("{channel}: {body}{}", self.ink_text)
+        let ink = if self.handwriting { self.ink_text.as_str() } else { "" };
+        let note = if self.ink_note.is_empty() { String::new() } else { format!("  {}", self.ink_note) };
+        format!("{channel}: {body}{ink}{note}")
     }
 
     fn wiki_page(
@@ -2390,10 +2550,13 @@ mod tests {
     #[test]
     fn the_newest_stroke_is_kept_when_the_pad_is_full() {
         let mut m = Model::new();
+        m.handwriting = true;
+        m.ink_state = 5;
         m.inking = true;
         m.live = vec![[9.0, 9.0], [8.0, 8.0]];
         m.strokes = (0..32).map(|i| vec![[i as f32, 0.0], [i as f32, 1.0]]).collect();
         let mut cfg = crate::config::Config::default();
+        cfg.thor_handwriting = true;
         let mut span = 1.0;
         m.apply(None, &mut cfg, &Gesture::default(), [100, 100], [100, 100], &mut span);
         assert_eq!(m.strokes.len(), 32);
@@ -2406,6 +2569,7 @@ mod tests {
     #[test]
     fn keys_do_not_drop_pending_ink_without_a_world() {
         let mut m = Model::new();
+        m.handwriting = true;
         m.ink_text = "yo".into();
         m.cands = vec!["yo".into()];
         m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
@@ -2428,6 +2592,7 @@ mod tests {
     #[test]
     fn choosing_a_candidate_keeps_the_word_and_clears_the_pad_without_a_world() {
         let mut m = Model::new();
+        m.handwriting = true;
         m.ink_text = "he".into();
         m.cands = vec!["he".into(), "hello".into()];
         m.strokes = vec![vec![[0.0, 0.0], [1.0, 1.0]]];
@@ -2446,6 +2611,7 @@ mod tests {
     #[test]
     fn a_chip_does_not_drop_pending_ink_without_a_world() {
         let mut m = Model::new();
+        m.handwriting = true;
         m.ink_text = "yo".into();
         m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
         m.recent = vec!["/echo hi".into()];
@@ -2497,6 +2663,8 @@ mod tests {
 
     fn ready(word: &str) -> Model {
         let mut m = Model::new();
+        m.handwriting = true;
+        m.ink_state = 5;
         m.companion_up = true;
         m.tab = 4;
         m.write = true;
@@ -2551,6 +2719,7 @@ mod tests {
     #[test]
     fn a_kept_candidate_is_not_replaced_by_the_next_stroke() {
         let mut m = Model::new();
+        m.handwriting = true;
         m.ink_text = "he".into();
         m.cands = vec!["he".into(), "hello".into()];
         m.strokes = vec![vec![[0.0, 0.0], [1.0, 1.0]]];
@@ -2591,13 +2760,93 @@ mod tests {
         assert_eq!(m.finish_commit(true, true), InkCommit::Done);
         assert!(m.ink_text.is_empty());
 
-        m.ink_text = "hi".into();
+        m.ink_text = "he".into();
+        m.live_from = 0;
+        m.cands = vec!["he".into()];
         m.ink_wait = true;
         m.ink_hold = false;
         m.ink_drop = false;
         m.note_ink_text(Vec::new());
-        assert_eq!(m.ink_text, "hi", "a failed recognition does not wipe the word");
+        assert!(m.ink_text.is_empty(), "a failed recognition drops the live word");
+        assert!(m.cands.is_empty());
         assert!(!m.ink_wait);
+
+        m.ink_text = "helloX".into();
+        m.live_from = "hello".len();
+        m.cands = vec!["X".into()];
+        m.ink_wait = true;
+        m.note_ink_text(vec![String::new()]);
+        assert_eq!(m.ink_text, "hello", "a kept prefix stays when the live recognition fails");
+        assert!(m.cands.is_empty());
+        assert!(!m.ink_wait);
+    }
+
+    #[test]
+    fn handwriting_off_skips_ink() {
+        let mut m = ready("hi");
+        m.ink_wait = true;
+        m.note_handwriting(false);
+        assert!(!m.handwriting);
+        assert!(!m.ink_on());
+        assert!(m.ink_text.is_empty());
+        assert!(m.strokes.is_empty());
+        assert!(!m.ink_wait);
+        assert_eq!(m.decide(true), Decide::Done);
+        assert!(m.commit_pending(None));
+        let mut span = 1.0;
+        m.ink_text = "hi".into();
+        m.ink_wait = true;
+        m.act(Kind::Char('!'), None, &mut span);
+        assert_eq!(m.ink_text, "hi", "a key does not touch ink while the beta is off");
+        assert_eq!(m.decide(true), Decide::Done);
+    }
+
+    #[test]
+    fn a_stroke_does_not_block_enter_until_recognition_is_sent() {
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.companion_up = true;
+        m.ink_state = 3;
+        m.inking = true;
+        m.live = vec![[0.0, 0.0], [1.0, 1.0]];
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_handwriting = true;
+        let mut span = 1.0;
+        m.apply(None, &mut cfg, &Gesture::default(), [100, 100], [100, 100], &mut span);
+        assert!(!m.ink_wait, "the model is not ready, so nothing was sent");
+        assert!(!m.recognize);
+        assert_eq!(m.strokes.len(), 1);
+        assert_eq!(m.decide(true), Decide::Done);
+
+        m.ink_state = 5;
+        m.inking = true;
+        m.live = vec![[2.0, 2.0], [3.0, 3.0]];
+        m.apply(None, &mut cfg, &Gesture::default(), [100, 100], [100, 100], &mut span);
+        assert!(m.ink_wait);
+        assert!(m.recognize);
+        assert_eq!(m.decide(true), Decide::Hold);
+        assert_eq!(m.hold_note(), "Wait for the word.");
+        // No world is not chat-write, so the key is not held. With a world, decide is Hold and the key is not applied.
+        assert!(m.prepare_line_key(None));
+        assert!(matches!(m.decide(true), Decide::Hold));
+    }
+
+    #[test]
+    fn undo_asks_again_and_accepts_the_result() {
+        let mut m = ready("hello");
+        m.ink_hold = true;
+        m.ink_wait = true;
+        m.strokes.push(vec![[2.0, 0.0], [3.0, 0.0]]);
+        let mut span = 1.0;
+        m.act(Kind::Undo, None, &mut span);
+        assert!(!m.ink_hold);
+        assert!(m.recognize);
+        assert!(m.ink_wait);
+        assert_eq!(m.strokes.len(), 1);
+        m.note_ink_text(vec!["hell".into()]);
+        assert_eq!(m.ink_text, "hell");
+        assert!(!m.ink_wait);
+        assert_eq!(m.hold_note(), "That word does not fit.");
     }
 
     #[test]

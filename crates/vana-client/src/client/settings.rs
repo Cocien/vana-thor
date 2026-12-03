@@ -43,6 +43,8 @@ pub struct Settings {
     pub second_screen: bool,
     /// 0 Select+R3, 1 Select held (config `thor_focus_combo`).
     pub thor_focus_combo: u8,
+    /// Handwriting on the companion (config `thor_handwriting`). Off by default.
+    pub thor_handwriting: bool,
     /// Handwriting model download waits for Wi-Fi (config `thor_ink_wifi`).
     pub thor_ink_wifi: bool,
     pub gpu: String,
@@ -97,6 +99,7 @@ impl Settings {
             monitor: c.monitor.clone(),
             second_screen: c.second_screen,
             thor_focus_combo: c.thor_focus_combo,
+            thor_handwriting: c.thor_handwriting,
             thor_ink_wifi: c.thor_ink_wifi,
             gpu: c.gpu.clone(),
             cursor_size: c.cursor_size,
@@ -117,6 +120,7 @@ impl Settings {
         c.monitor = self.monitor.clone();
         c.second_screen = self.second_screen;
         c.thor_focus_combo = self.thor_focus_combo;
+        c.thor_handwriting = self.thor_handwriting;
         c.thor_ink_wifi = self.thor_ink_wifi;
         c.gpu = self.gpu.clone();
         c.tool = self.tool.clone();
@@ -208,6 +212,8 @@ enum Val {
     SecondScreen,
     /// Select+R3, or Select held, moves the pad to the companion.
     FocusCombo,
+    /// Handwriting on the companion keyboard (config `thor_handwriting`).
+    Handwriting,
     /// Handwriting model download waits for Wi-Fi.
     InkWifi,
     /// Android: write a redacted diagnostics or config file. Not stored. 1 diagnostics, 2 config.
@@ -521,8 +527,16 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         #[cfg(target_os = "android")]
         row(
+            "Handwriting (beta)",
+            "Off leaves the keyboard and the game's Enter as they are. On adds Write on the companion. Ink is recognised on this device and is not uploaded. The model downloads from Google once; Google Play services may report anonymous usage.",
+            Handwriting,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
             "Handwriting Wi-Fi",
-            "On waits for Wi-Fi before the model downloads. Handwriting is recognised on this device. Your ink is not uploaded. The recognizer's model is downloaded from Google once; Google Play services may report anonymous usage.",
+            "On waits for Wi-Fi before the model downloads. Used when Handwriting is on. The recognizer's model is downloaded from Google once; Google Play services may report anonymous usage.",
             InkWifi,
             OFF_ON,
             Now,
@@ -1255,6 +1269,7 @@ impl SettingsUi {
             Val::KeysHideCursor => self.s.keys_hide_cursor as u32,
             Val::SecondScreen => self.s.second_screen as u32,
             Val::FocusCombo => self.s.thor_focus_combo as u32,
+            Val::Handwriting => self.s.thor_handwriting as u32,
             Val::InkWifi => self.s.thor_ink_wifi as u32,
             Val::Export => 0,
             Val::Mod(i) => self.mod_page().and_then(|p| p.rows.get(i)).map_or(0, |r| r.at as u32),
@@ -1332,6 +1347,7 @@ impl SettingsUi {
             Val::KeysHideCursor => self.s.keys_hide_cursor = x != 0,
             Val::SecondScreen => self.s.second_screen = x != 0,
             Val::FocusCombo => self.s.thor_focus_combo = if x == 0 { 0 } else { 1 },
+            Val::Handwriting => self.s.thor_handwriting = x != 0,
             Val::InkWifi => self.s.thor_ink_wifi = x != 0,
             Val::Export => {
                 self.export_diag = x == 1;

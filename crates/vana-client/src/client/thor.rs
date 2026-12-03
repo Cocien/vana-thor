@@ -267,7 +267,10 @@ pub(super) fn after_frame(
 ) -> Option<Instant> {
     sync_enabled(cfg.second_screen, cfg.second_screen_user);
     if !cfg.second_screen {
-        shared().model.note_screen(false);
+        let mut g = shared();
+        g.model.note_handwriting(cfg.thor_handwriting);
+        g.model.note_screen(false);
+        park_ink(&mut g.model);
         push_wiki(&super::thor_ui::WikiCmd {
             show: false,
             url: String::new(),
@@ -279,8 +282,10 @@ pub(super) fn after_frame(
         return None;
     }
     let mut g = shared();
+    g.model.note_handwriting(cfg.thor_handwriting);
     if g.window == 0 || g.width == 0 || g.height == 0 {
         g.model.note_screen(false);
+        park_ink(&mut g.model);
         return None;
     }
     g.model.note_screen(true);
@@ -309,7 +314,7 @@ pub(super) fn after_frame(
     }
     let now = Instant::now();
     let (ink_state, ink_text) = take_ink();
-    if ink_state.is_some() || ink_text.is_some() {
+    if g.model.handwriting && (ink_state.is_some() || ink_text.is_some()) {
         if let Some(s) = ink_state {
             g.model.note_ink(s);
         }
@@ -385,7 +390,11 @@ pub(super) fn after_frame(
     }
     // Stylus ink is recognised even when the gamepad is on the game. The call only posts to the UI thread.
     let ink = take_ink_job(&mut g.model, [width, height], layout.size);
-    send_ink(&ink, cfg.thor_ink_wifi);
+    let handwriting = g.model.handwriting;
+    if send_ink(&ink, cfg.thor_ink_wifi, handwriting) {
+        // The call never reached Java, so no callback will clear the wait.
+        g.model.note_ink_text(Vec::new());
+    }
     if g.model.tab != tab0 {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
@@ -1388,12 +1397,15 @@ pub(super) fn on_pad(
         return false;
     }
     g.model.note_screen(true);
+    g.model.note_handwriting(cfg.thor_handwriting);
     let (ink_state, ink_text) = take_ink();
-    if let Some(s) = ink_state {
-        g.model.note_ink(s);
-    }
-    if let Some(t) = ink_text {
-        g.model.note_ink_text(t);
+    if g.model.handwriting {
+        if let Some(s) = ink_state {
+            g.model.note_ink(s);
+        }
+        if let Some(t) = ink_text {
+            g.model.note_ink_text(t);
+        }
     }
     let layout = super::thor_logic::screen_layout([g.width, g.height], g.density);
     let stored = stored_span(phase, cfg);
@@ -1429,6 +1441,7 @@ pub(super) fn on_pad(
     let screen = [g.width, g.height];
     let ink = take_ink_job(&mut g.model, screen, layout.size);
     let wifi = cfg.thor_ink_wifi;
+    let handwriting = g.model.handwriting;
     drop(g);
     if let Some(k) = key {
         let _ = call_activity("wikiKey", "(I)V", &[jni::objects::JValue::from(k)]);
@@ -1440,7 +1453,9 @@ pub(super) fn on_pad(
             &[jni::objects::JValue::from(scroll[0]), jni::objects::JValue::from(scroll[1])],
         );
     }
-    send_ink(&ink, wifi);
+    if send_ink(&ink, wifi, handwriting) {
+        shared().model.note_ink_text(Vec::new());
+    }
     release
 }
 
@@ -1473,16 +1488,36 @@ fn take_ink_job(model: &mut super::thor_ui::Model, screen: [u32; 2], layout: [u3
     InkJob { want, drop, xy }
 }
 
+/// True when a recognition was asked for and the call did not reach Java. The caller answers with an empty result.
 #[cfg(target_os = "android")]
-fn send_ink(job: &InkJob, wifi: bool) {
+fn send_ink(job: &InkJob, wifi: bool, handwriting: bool) -> bool {
     if job.drop {
         let _ = call_activity("inkCancel", "()V", &[]);
+    }
+    // Off: no download, no model probe, no recognizer.
+    if !handwriting {
+        return false;
     }
     if job.want {
         let _ = call_activity("inkDownload", "(Z)V", &[jni::objects::JValue::from(wifi)]);
     }
-    if !job.xy.is_empty() {
-        let _ = ink_recognize(&job.xy);
+    if job.xy.is_empty() {
+        return false;
+    }
+    ink_recognize(&job.xy).is_err()
+}
+
+/// The beta is off and this frame will not send ink. Drop a late result and cancel one that is still running.
+#[cfg(target_os = "android")]
+fn park_ink(model: &mut super::thor_ui::Model) {
+    if model.handwriting {
+        return;
+    }
+    let _ = take_ink();
+    model.ink_want = false;
+    model.recognize = false;
+    if std::mem::take(&mut model.ink_drop) {
+        let _ = call_activity("inkCancel", "()V", &[]);
     }
 }
 
@@ -1491,6 +1526,11 @@ fn send_ink(job: &InkJob, wifi: bool) {
 #[cfg(target_os = "android")]
 pub(super) fn append_pending_ink(world: &mut super::World) -> bool {
     let mut g = shared();
+    if !g.model.handwriting {
+        // A late result must not sit until the beta is turned on.
+        let _ = take_ink();
+        return true;
+    }
     // A result that finished since the last companion frame is part of this line.
     let (state, lines) = take_ink();
     if let Some(s) = state {

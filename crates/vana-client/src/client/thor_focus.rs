@@ -196,7 +196,11 @@ pub struct Gate {
     /// One frame of Select after a hold that never became the chord.
     replay: u64,
     /// Virtual buttons held across leaving the companion. Hidden from mods until each is released.
-    mod_hold: u16,
+    mod_hold: Vec<u8>,
+    /// Sticks and triggers held across leaving. Each stays zero for mods until that axis is inside the
+    /// game's stick dead zone (`gamepad_deadzone`). A tighter band leaves a resting stick latched, so the
+    /// next push is still reported as zero.
+    mod_axes: [bool; 6],
 }
 
 impl Gate {
@@ -210,7 +214,8 @@ impl Gate {
             fired: false,
             yielded: false,
             replay: 0,
-            mod_hold: 0,
+            mod_hold: Vec::new(),
+            mod_axes: [false; 6],
         }
     }
 
@@ -241,9 +246,11 @@ impl Gate {
     ) -> Route {
         if !screen_up {
             let exited = self.companion;
-            let mod_hold = self.mod_hold;
+            let mod_hold = std::mem::take(&mut self.mod_hold);
+            let mod_axes = self.mod_axes;
             *self = Self::new();
             self.mod_hold = mod_hold;
+            self.mod_axes = mod_axes;
             let mut out = pass(pad, stick, false);
             out.exited = exited;
             return out;
@@ -360,9 +367,19 @@ impl Gate {
         Route { pad, stick, drop_events: self.mute_b, focused: false, entered: false, exited }
     }
 
-    /// Buttons held while leaving the companion. Mods must not see a fresh down until each one comes up.
-    pub fn note_exit_holds(&mut self, buttons: &[u8]) {
-        self.mod_hold |= mask16(buttons);
+    /// Buttons and axes held while leaving the companion. Mods must not see them as a fresh press.
+    /// `dead` is `gamepad_deadzone`: an axis inside it is already neutral to the game.
+    pub fn note_exit_holds(&mut self, buttons: &[u8], axes: [f32; 6], dead: f32) {
+        for &b in buttons {
+            if !self.mod_hold.contains(&b) {
+                self.mod_hold.push(b);
+            }
+        }
+        for (i, a) in axes.iter().enumerate() {
+            if !axis_neutral(*a, dead) {
+                self.mod_axes[i] = true;
+            }
+        }
     }
 
     /// Buttons Lua should see. `on` false means the pad was not read, so a held button is not treated as released.
@@ -370,17 +387,36 @@ impl Gate {
         if !on {
             return buttons.to_vec();
         }
-        self.mod_hold &= mask16(buttons);
-        buttons.iter().copied().filter(|&b| b >= 16 || self.mod_hold & (1 << b) == 0).collect()
+        self.mod_hold.retain(|b| buttons.contains(b));
+        buttons.iter().copied().filter(|b| !self.mod_hold.contains(b)).collect()
     }
+
+    /// Axes Lua should see. One that was outside the dead zone on the way out stays zero until it is back inside.
+    pub fn mods_axes(&mut self, axes: [f32; 6], on: bool, dead: f32) -> [f32; 6] {
+        if !on {
+            return axes;
+        }
+        let mut out = axes;
+        for i in 0..out.len() {
+            if self.mod_axes[i] {
+                if axis_neutral(out[i], dead) {
+                    self.mod_axes[i] = false;
+                } else {
+                    out[i] = 0.0;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Inside the stick dead zone, including a rest of exactly zero when the zone is zero.
+fn axis_neutral(v: f32, dead: f32) -> bool {
+    v.abs() <= dead.max(0.0)
 }
 
 fn pass(pad: u64, stick: [f32; 4], focused: bool) -> Route {
     Route { pad, stick, drop_events: focused, focused, entered: false, exited: false }
-}
-
-fn mask16(buttons: &[u8]) -> u16 {
-    buttons.iter().fold(0u16, |m, &b| if b < 16 { m | 1 << b } else { m })
 }
 
 fn chord_down(buttons: &[u8], di: bool, pad: u64) -> bool {
@@ -409,12 +445,16 @@ pub fn give_back() {
     gate().give_back();
 }
 
-pub fn note_exit_holds(buttons: &[u8]) {
-    gate().note_exit_holds(buttons);
+pub fn note_exit_holds(buttons: &[u8], axes: [f32; 6], dead: f32) {
+    gate().note_exit_holds(buttons, axes, dead);
 }
 
 pub fn mods_see(buttons: &[u8], on: bool) -> Vec<u8> {
     gate().mods_see(buttons, on)
+}
+
+pub fn mods_axes(axes: [f32; 6], on: bool, dead: f32) -> [f32; 6] {
+    gate().mods_axes(axes, on, dead)
 }
 
 pub fn route(
@@ -1193,7 +1233,7 @@ mod tests {
             false,
         );
         assert!(back.exited && !back.focused);
-        g.note_exit_holds(&[SELECT, R3]);
+        g.note_exit_holds(&[SELECT, R3], [0.0; 6], 0.33);
         assert_eq!(g.mods_see(&[SELECT, R3, 3], true), vec![3]);
         assert_eq!(g.mods_see(&[R3, 3], true), vec![3]);
         // A frame that did not read the pad must not treat the hold as a release.
@@ -1216,8 +1256,30 @@ mod tests {
             false,
         );
         g.give_back();
-        g.note_exit_holds(&[0]);
+        g.note_exit_holds(&[0], [0.0; 6], 0.33);
         assert!(!g.focused());
         assert_eq!(g.mods_see(&[0, 3], true), vec![3]);
+    }
+
+    #[test]
+    fn axes_and_high_buttons_stay_hidden_until_released() {
+        let mut g = Gate::new();
+        let dead = 0.33;
+        g.note_exit_holds(&[16, 3], [0.0, 0.6, 0.0, 0.0, 0.9, 0.0], dead);
+        assert_eq!(g.mods_see(&[16, 3, 1], true), vec![1]);
+        assert_eq!(g.mods_axes([0.1, 0.6, 0.0, 0.0, 0.4, 0.0], true, dead), [0.1, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        // A frame that did not read the pad is not a release.
+        assert_eq!(g.mods_see(&[16], false), vec![16]);
+        assert_eq!(g.mods_axes([0.0, 0.6, 0.0, 0.0, 0.9, 0.0], false, dead)[1], 0.6);
+        assert_eq!(g.mods_see(&[3, 1], true), vec![1]);
+        assert_eq!(g.mods_see(&[16], true), vec![16]);
+        let back = g.mods_axes([0.0, 0.0, 0.0, 0.0, 0.0, 0.4], true, dead);
+        assert_eq!(back, [0.0, 0.0, 0.0, 0.0, 0.0, 0.4]);
+        assert_eq!(g.mods_axes([0.0, 0.5, 0.0, 0.0, 0.8, 0.4], true, dead), [0.0, 0.5, 0.0, 0.0, 0.8, 0.4]);
+        // A stick that springs back inside the game's dead zone is released. The next push is seen.
+        let mut g = Gate::new();
+        g.note_exit_holds(&[], [0.0, 0.9, 0.0, 0.0, 0.0, 0.0], dead);
+        assert_eq!(g.mods_axes([0.0, 0.25, 0.0, 0.0, 0.0, 0.0], true, dead)[1], 0.25);
+        assert_eq!(g.mods_axes([0.0, 1.0, 0.0, 0.0, 0.0, 0.0], true, dead)[1], 1.0);
     }
 }

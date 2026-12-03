@@ -537,8 +537,13 @@ pub struct Config {
     /// person on its own. 1 is Select held for about 600 ms.
     #[serde(default)]
     pub thor_focus_combo: u8,
+    /// Handwriting on the companion (beta). Off: no Write control, no model download, no ink in the
+    /// chat line. Default off, including configs saved before this field existed.
+    #[serde(default)]
+    pub thor_handwriting: bool,
     /// Handwriting is recognised on this device. Your ink is not uploaded. The recognizer's model is
     /// downloaded from Google once; Google Play services may report anonymous usage. On waits for Wi-Fi.
+    /// Used only while Handwriting is on.
     #[serde(default = "default_on")]
     pub thor_ink_wifi: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
@@ -915,6 +920,7 @@ impl Default for Config {
             thor_pins: Vec::new(),
             thor_recent: Vec::new(),
             thor_focus_combo: 0,
+            thor_handwriting: false,
             thor_ink_wifi: true,
             gpu: String::new(),
             software_gpu_seen: false,
