@@ -1090,7 +1090,8 @@ impl Model {
         self.swiping = false;
         self.trail.clear();
         self.swipe_locked = false;
-        if !self.swipe || self.sym || (self.write && self.ink_on()) {
+        // A keyboard that scrolls keeps the drag for scrolling: no swipe there (0.3.1; THOR5KR3 revisits).
+        if !self.swipe || self.sym || self.keys_overflow || (self.write && self.ink_on()) {
             return;
         }
         let Some(Kind::Char(ch)) = self.press else { return };
@@ -3726,18 +3727,8 @@ mod tests {
         let box_ = [100u32, 100];
         let down = Gesture { down: Some([10.0, 40.0]), held_ms: Some(10), ..Gesture::default() };
         m.apply(None, &mut cfg, &down, box_, box_, &mut span);
-        assert!(m.swiping);
-        // Sideways: still a swipe, and the page does not scroll under the finger.
-        let side = Gesture {
-            drag: Some([24.0, 1.0]),
-            pos: Some([34.0, 39.0]),
-            moved: true,
-            held_ms: Some(30),
-            ..Gesture::default()
-        };
-        m.apply(None, &mut cfg, &side, box_, box_, &mut span);
-        assert!(m.swiping, "a sideways drag stays a swipe");
-        assert_eq!(m.key_scroll, 0.0);
+        // 0.3.1: a keyboard that scrolls does not swipe at all, so a drag never types a word.
+        assert!(!m.swiping, "no swipe on a scrolling keyboard");
 
         let mut m = Model::new();
         m.tab = 5;
@@ -3924,6 +3915,19 @@ mod tests {
         assert_eq!(page.swipes, 3);
         let ws = thor_focus::widgets(&layout, &page);
         assert!(ws.iter().any(|w| matches!(w.id, Wid::Swipe(_))));
+    }
+
+    #[test]
+    fn an_overflowing_keyboard_does_not_arm_a_swipe() {
+        let mut m = Model::new();
+        m.swipe = true;
+        m.press = Some(Kind::Char('e'));
+        m.keys_overflow = true;
+        m.arm_swipe([10.0, 10.0]);
+        assert!(!m.swiping, "a scrolling keyboard keeps the drag for scrolling");
+        m.keys_overflow = false;
+        m.arm_swipe([10.0, 10.0]);
+        assert!(m.swiping, "a keyboard that fits still swipes");
     }
 
     #[test]

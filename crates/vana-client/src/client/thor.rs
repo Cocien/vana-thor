@@ -1203,6 +1203,10 @@ fn prepare_map(phase: &mut Phase, view: &mut View) {
     };
     let regions = w.map_regions.clone();
     let zone = w.pos_zone;
+    // The companion map shows every zone's map, key item or not (owner's rule). Only for this overlay:
+    // the game screen's own maps keep the retail key-item rule, and a mod's all_maps setting is put back.
+    let all_maps = w.opts.all_maps;
+    w.opts.all_maps = true;
     let mut overlay = match view.overlay.take() {
         Some(mut o) if o.zone == zone => {
             o.follow(w, &regions);
@@ -1210,6 +1214,7 @@ fn prepare_map(phase: &mut Phase, view: &mut View) {
         }
         _ => super::map::Overlay::open(w, &regions),
     };
+    w.opts.all_maps = all_maps;
     let has = overlay.has_map();
     // The pixels are copied only when the image changed: `modern_image` clones the whole RGBA picture (up to
     // ~16 MB with an HD map pack), and this runs on every companion frame.
