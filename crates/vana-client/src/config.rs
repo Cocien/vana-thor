@@ -532,8 +532,9 @@ pub struct Config {
     /// Companion keyboard: the last slash commands sent, newest first, at most 8.
     #[serde(default)]
     pub thor_recent: Vec<String>,
-    /// How the gamepad moves focus onto the companion. 0 is Select+R3 (Select hides windows and R3 is
-    /// first person on their own; nothing uses them together). 1 is Select held for about 600 ms.
+    /// How the gamepad moves focus onto the companion. 0 is Select+R3. Select is held back for about
+    /// 150 ms so the chord can form; a shorter press is replayed and still hides windows. R3 is first
+    /// person on its own. 1 is Select held for about 600 ms.
     #[serde(default)]
     pub thor_focus_combo: u8,
     /// Handwriting is recognised on this device. Your ink is not uploaded. The recognizer's model is

@@ -273,6 +273,11 @@ public final class ThorScreen {
             if (!on) {
                 inkWaiting = false;
                 unwatchWifi();
+                // The download was queued or waiting. Say so, or the pad stays on "Waiting for Wi-Fi"
+                // after the watcher is gone. A model that is already ready stays ready.
+                if (inkClient == null) {
+                    nativeInkState(2);
+                }
             }
             if (!logged) {
                 logDisplays(a);
@@ -319,6 +324,9 @@ public final class ThorScreen {
     public static void inkDownload(Activity a, boolean wifiOnly) {
         a.runOnUiThread(() -> {
             if (!enabled) {
+                if (inkClient == null) {
+                    nativeInkState(2);
+                }
                 return;
             }
             inkWifi = wifiOnly;
@@ -579,6 +587,7 @@ public final class ThorScreen {
     private static final AtomicInteger inkGen = new AtomicInteger();
     private static ConnectivityManager inkCm;
     private static ConnectivityManager.NetworkCallback inkNet;
+    private static ConnectivityManager.NetworkCallback inkNetOpen;
 
     /** The recognizer is bundled and downloads with OkHttp. Play services is not a gate. */
     private static void ensureMlKit(Context context) {
@@ -655,12 +664,18 @@ public final class ThorScreen {
             conditions.requireWifi();
         }
         RemoteModelManager.getInstance().download(model, conditions.build()).addOnSuccessListener(unused -> {
+            if (!enabled) {
+                return;
+            }
             inkWaiting = false;
             unwatchWifi();
             inkClient = DigitalInkRecognition.getClient(DigitalInkRecognizerOptions.builder(model).build());
             nativeInkState(5);
         }).addOnFailureListener(e -> {
             Log.w("ThorScreen", "ink download", e);
+            if (!enabled) {
+                return;
+            }
             inkWaiting = false;
             unwatchWifi();
             nativeInkState(2);
@@ -677,8 +692,34 @@ public final class ThorScreen {
             return;
         }
         ConnectivityManager cm = (ConnectivityManager) service;
-        NetworkRequest req = new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build();
-        ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+        Handler handler = new Handler(Looper.getMainLooper());
+        // ML Kit requireWifi uses Wi-Fi or an unmetered network. A captive portal often has neither
+        // INTERNET nor VALIDATED, so the Wi-Fi request drops the default capabilities on API 31.
+        NetworkRequest.Builder wifi = new NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI);
+        if (Build.VERSION.SDK_INT >= 31) {
+            wifi.clearCapabilities();
+        }
+        NetworkRequest open =
+                new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED).build();
+        ConnectivityManager.NetworkCallback cb = wifiCallback(cm);
+        try {
+            cm.registerNetworkCallback(wifi.build(), cb, handler);
+            inkCm = cm;
+            inkNet = cb;
+            ConnectivityManager.NetworkCallback openCb = wifiCallback(cm);
+            try {
+                cm.registerNetworkCallback(open, openCb, handler);
+                inkNetOpen = openCb;
+            } catch (RuntimeException e) {
+                logw("ink unmetered watch", e);
+            }
+        } catch (RuntimeException e) {
+            logw("ink wifi watch", e);
+        }
+    }
+
+    private static ConnectivityManager.NetworkCallback wifiCallback(ConnectivityManager cm) {
+        return new ConnectivityManager.NetworkCallback() {
             @Override
             public void onAvailable(Network network) {
                 noteWifiReady(cm, network);
@@ -689,16 +730,9 @@ public final class ThorScreen {
                 noteWifiReady(cm, network);
             }
         };
-        try {
-            cm.registerNetworkCallback(req, cb, new Handler(Looper.getMainLooper()));
-            inkCm = cm;
-            inkNet = cb;
-        } catch (RuntimeException e) {
-            logw("ink wifi watch", e);
-        }
     }
 
-    /** State 4 only once Wi-Fi can actually carry the download. An associated network with no route stays "waiting". */
+    /** State 4 once Wi-Fi or an unmetered network can carry the download. Validation is not required. */
     private static void noteWifiReady(ConnectivityManager cm, Network network) {
         if (!enabled || !inkWaiting) {
             return;
@@ -711,24 +745,34 @@ public final class ThorScreen {
         unwatchWifi();
     }
 
+    /** Same condition as ML Kit's requireWifi: a Wi-Fi transport, or any unmetered network. */
     private static boolean wifiReady(NetworkCapabilities caps) {
         return caps != null
-                && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+                && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED));
     }
 
     private static void unwatchWifi() {
         ConnectivityManager cm = inkCm;
         ConnectivityManager.NetworkCallback cb = inkNet;
+        ConnectivityManager.NetworkCallback open = inkNetOpen;
         inkCm = null;
         inkNet = null;
-        if (cm == null || cb == null) {
+        inkNetOpen = null;
+        if (cm == null) {
             return;
         }
-        try {
-            cm.unregisterNetworkCallback(cb);
-        } catch (RuntimeException ignored) {
+        if (cb != null) {
+            try {
+                cm.unregisterNetworkCallback(cb);
+            } catch (RuntimeException ignored) {
+            }
+        }
+        if (open != null) {
+            try {
+                cm.unregisterNetworkCallback(open);
+            } catch (RuntimeException ignored) {
+            }
         }
     }
 
@@ -800,7 +844,14 @@ public final class ThorScreen {
                 return;
             }
             nativeInkText(text.toString());
-        }).addOnFailureListener(e -> Log.w("ThorScreen", "ink recognize", e));
+        }).addOnFailureListener(e -> {
+            Log.w("ThorScreen", "ink recognize", e);
+            // This recognition finished without a word. Tell Rust, or Enter waits forever on the strokes.
+            // A newer stroke or a cancel has a different generation and must not clear that wait.
+            if (gen == inkGen.get()) {
+                nativeInkText("");
+            }
+        });
     }
 
     private static DigitalInkRecognitionModelIdentifier inkLanguage() {

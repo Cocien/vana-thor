@@ -176,7 +176,10 @@ pub struct Model {
     write: bool,
     /// 0 unknown, 1 no Play services, 2 needs the model, 3 waiting for Wi-Fi, 4 downloading, 5 ready.
     pub(super) ink_state: u8,
+    /// The one pending word. Committed whole, or left here.
     ink_text: String,
+    /// Bytes of `ink_text` kept from a word that could not be committed. The rest is the live recognition.
+    live_from: usize,
     cands: Vec<String>,
     strokes: Vec<Vec<[f32; 2]>>,
     live: Vec<[f32; 2]>,
@@ -188,6 +191,10 @@ pub struct Model {
     pub(super) ink_drop: bool,
     /// Stays set after that cancel until the next finished stroke, so a late result cannot return.
     pub(super) ink_hold: bool,
+    /// The current strokes have been sent for recognition and the result is not back yet.
+    ink_wait: bool,
+    /// The companion screen is up. A pending word is not written into chat while it is down.
+    companion_up: bool,
     pub(super) wiki_key: Option<i32>,
     pub(super) wiki_scroll: [i32; 2],
     map_pan: [f32; 2],
@@ -200,6 +207,31 @@ pub struct Model {
     map_tex: String,
     /// Companion item icons, oldest first, capped so a long session does not keep every icon.
     icons: Vec<String>,
+}
+
+/// What a commit of the pending word did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InkCommit {
+    /// The word is in the line, or there was nothing to add.
+    Done,
+    /// The word does not fit, or recognition is still running. Do not send. Nothing was cleared.
+    Hold,
+    /// Search, tell, no world, or the companion is off. The word stays. The typed line may still send.
+    Skip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Decide {
+    Done,
+    Hold,
+    Skip,
+    Insert,
+}
+
+/// The same filtering a chat-line text event applies before `fep::insert`.
+fn filter_ink(text: &str, fep_open: bool, space_open: bool) -> String {
+    let t = if space_open { text.strip_prefix(' ').unwrap_or(text) } else { text };
+    t.chars().filter(|c| !c.is_control() && !(fep_open && *c == ' ')).collect()
 }
 
 impl Model {
@@ -259,6 +291,7 @@ impl Model {
             write: false,
             ink_state: 0,
             ink_text: String::new(),
+            live_from: 0,
             cands: Vec::new(),
             strokes: Vec::new(),
             live: Vec::new(),
@@ -268,6 +301,8 @@ impl Model {
             ink_want: false,
             ink_drop: false,
             ink_hold: false,
+            ink_wait: false,
+            companion_up: false,
             wiki_key: None,
             wiki_scroll: [0; 2],
             map_pan: [0.0; 2],
@@ -395,6 +430,7 @@ impl Model {
                     // The new stroke is the one a result may belong to.
                     self.ink_hold = false;
                     self.recognize = true;
+                    self.ink_wait = true;
                 } else {
                     self.live.clear();
                 }
@@ -873,11 +909,20 @@ impl Model {
             Kind::Clear => self.clear_ink(),
             Kind::Cand(i) => {
                 if let Some(t) = self.cands.get(i as usize).cloned() {
-                    self.ink_text = t;
+                    self.ink_text.truncate(self.live_from);
+                    self.ink_text.push_str(&t);
                     self.ink_drop = true;
-                    // The chosen word is committed. With no world the word stays, and the pad does not.
-                    if !self.commit_ink(w) {
-                        self.clear_pad();
+                    self.ink_wait = false;
+                    match self.commit_ink(w) {
+                        InkCommit::Done => {}
+                        // The line cannot take the word. Strokes stay, so it can be tried again.
+                        InkCommit::Hold => self.ink_hold = true,
+                        // Search, tell, no world, or the companion is off. The word stays, and the next
+                        // stroke's recognition is appended to it.
+                        InkCommit::Skip => {
+                            self.live_from = self.ink_text.len();
+                            self.clear_pad();
+                        }
                     }
                 }
             }
@@ -892,7 +937,7 @@ impl Model {
     /// A key, space or backspace. Pending ink is part of the line before the key edits it.
     fn type_user_char(&mut self, mut w: Option<&mut super::World>, ch: char) {
         if !self.typing_search() && self.tell.is_none() {
-            self.commit_ink(w.as_deref_mut());
+            let _ = self.commit_ink(w.as_deref_mut());
         }
         self.type_char(w, ch);
     }
@@ -929,21 +974,76 @@ impl Model {
             t.pop();
             return;
         }
-        self.commit_ink(w.as_deref_mut());
+        let _ = self.commit_ink(w.as_deref_mut());
         self.key(w, egui::Key::Backspace);
     }
 
-    /// Appends the pending word to chat. False leaves the word where it is (no world, or not the chat line).
-    fn commit_ink(&mut self, mut w: Option<&mut super::World>) -> bool {
-        if self.ink_text.is_empty() || w.is_none() || self.typing_search() || self.tell.is_some() {
+    /// Puts the pending word into the chat line. The pad is cleared only after `fep::insert` takes the whole word.
+    fn commit_ink(&mut self, w: Option<&mut super::World>) -> InkCommit {
+        let has_world = w.is_some();
+        let inserted = match w {
+            Some(world) if matches!(self.decide(true), Decide::Insert) => self.insert_pending(world),
+            _ => false,
+        };
+        self.finish_commit(has_world, inserted)
+    }
+
+    /// Nothing to add, recognition still running, not chat-write, or the word is ready to insert.
+    fn decide(&self, has_world: bool) -> Decide {
+        // Search, tell, no world, and a companion that is off never take the word. Recognition
+        // still running is not a reason to hold the send in those states: the word is not part of the line.
+        if !has_world || !self.companion_up || self.typing_search() || self.tell.is_some() {
+            return if self.ink_text.is_empty() && !self.ink_wait && !self.inking {
+                Decide::Done
+            } else {
+                Decide::Skip
+            };
+        }
+        if self.ink_wait || self.inking {
+            return Decide::Hold;
+        }
+        if self.ink_text.is_empty() {
+            return Decide::Done;
+        }
+        Decide::Insert
+    }
+
+    /// `fits` is `fep::insert`'s result for the whole word. A false result clears nothing.
+    fn finish_commit(&mut self, has_world: bool, fits: bool) -> InkCommit {
+        match self.decide(has_world) {
+            Decide::Done => InkCommit::Done,
+            Decide::Hold => InkCommit::Hold,
+            Decide::Skip => InkCommit::Skip,
+            Decide::Insert if fits => {
+                self.accept_clear();
+                InkCommit::Done
+            }
+            Decide::Insert => InkCommit::Hold,
+        }
+    }
+
+    /// The chat line's text path: drop a leading space just after the line opens, and spaces while the
+    /// candidate list is open. History is marked edited only when the insert lands.
+    fn insert_pending(&mut self, world: &mut super::World) -> bool {
+        let text = filter_ink(&self.ink_text, world.fep.is_some(), world.space_open);
+        if text.is_empty() {
+            world.space_open = false;
+            return true;
+        }
+        if !super::fep::insert(world, &text) {
             return false;
         }
-        let text = std::mem::take(&mut self.ink_text);
-        self.clear_pad();
-        for ch in text.chars() {
-            self.type_char(w.as_deref_mut(), ch);
-        }
+        world.line_hist.edited();
+        world.space_open = false;
+        world.typing = true;
         true
+    }
+
+    fn accept_clear(&mut self) {
+        self.ink_text.clear();
+        self.live_from = 0;
+        self.ink_wait = false;
+        self.clear_pad();
     }
 
     fn clear_pad(&mut self) {
@@ -959,9 +1059,11 @@ impl Model {
         let _ = self.take_pending_ink();
     }
 
-    /// The pending word, for the game's own Enter. Strokes go with it so a late result cannot stick to the next line.
+    /// Drops the pending word on purpose (a chip replaces the line). A recognition still running is cancelled.
     pub(super) fn take_pending_ink(&mut self) -> String {
         let text = std::mem::take(&mut self.ink_text);
+        self.live_from = 0;
+        self.ink_wait = false;
         if text.is_empty() && self.strokes.is_empty() && self.cands.is_empty() && self.live.is_empty() && !self.inking {
             return text;
         }
@@ -969,17 +1071,32 @@ impl Model {
         text
     }
 
+    /// The game's Enter. False keeps the line open: the word does not fit, or recognition is still running.
+    /// Search, tell, no world, and a companion that is off leave the word and still let the typed line send.
+    pub(super) fn commit_pending(&mut self, w: Option<&mut super::World>) -> bool {
+        match self.commit_ink(w) {
+            InkCommit::Hold => false,
+            InkCommit::Done | InkCommit::Skip => true,
+        }
+    }
+
+    pub(super) fn note_screen(&mut self, up: bool) {
+        self.companion_up = up;
+    }
+
     fn undo_stroke(&mut self) {
         self.live.clear();
         self.inking = false;
         self.strokes.pop();
         if self.strokes.is_empty() {
-            self.ink_text.clear();
+            self.ink_text.truncate(self.live_from);
             self.cands.clear();
             self.ink_drop = true;
             self.ink_hold = true;
+            self.ink_wait = false;
         } else {
             self.recognize = true;
+            self.ink_wait = true;
         }
     }
 
@@ -988,17 +1105,14 @@ impl Model {
         self.live.clear();
         self.inking = false;
         self.ink_text.clear();
+        self.live_from = 0;
         self.cands.clear();
         self.ink_drop = true;
         self.ink_hold = true;
-    }
-
-    pub(super) fn pending_ink(&self) -> &str {
-        &self.ink_text
+        self.ink_wait = false;
     }
 
     fn enter(&mut self, mut w: Option<&mut super::World>) {
-        self.commit_ink(w.as_deref_mut());
         if self.typing_search() {
             let q = self.search.trim().to_string();
             if !q.is_empty() {
@@ -1019,6 +1133,10 @@ impl Model {
                 world.chat_anchor = None;
                 world.typing = true;
             }
+            return;
+        }
+        // A word that does not fit, or a recognition still running, stays on the pad and this Enter does not send.
+        if matches!(self.commit_ink(w.as_deref_mut()), InkCommit::Hold) {
             return;
         }
         self.key(w, egui::Key::Enter);
@@ -1153,8 +1271,17 @@ impl Model {
         if self.ink_drop || self.ink_hold {
             return;
         }
-        self.ink_text = cands.first().cloned().unwrap_or_default();
+        // A recognition that failed, or returned nothing, is finished. The word already kept stays.
+        let best = cands.iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
+        if best.is_empty() {
+            self.ink_wait = false;
+            self.recognize = false;
+            return;
+        }
+        self.ink_text.truncate(self.live_from);
+        self.ink_text.push_str(&best);
         self.cands = cands.into_iter().take(4).collect();
+        self.ink_wait = false;
         self.recognize = false;
     }
 
@@ -2169,7 +2296,7 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Gesture, Kind, Model};
+    use super::{Decide, Gesture, InkCommit, Kind, Model, filter_ink};
 
     #[test]
     fn wiki_hides_while_the_menu_or_help_is_open() {
@@ -2366,5 +2493,119 @@ mod tests {
         m.note_ink_text(vec!["hi".into(), "ho".into()]);
         assert_eq!(m.ink_text, "hi");
         assert_eq!(m.cands, vec!["hi".to_string(), "ho".to_string()]);
+    }
+
+    fn ready(word: &str) -> Model {
+        let mut m = Model::new();
+        m.companion_up = true;
+        m.tab = 4;
+        m.write = true;
+        m.ink_text = word.into();
+        m.cands = vec![word.into()];
+        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
+        m
+    }
+
+    #[test]
+    fn a_word_that_does_not_fit_stays_on_the_pad() {
+        let mut m = ready("hello");
+        assert_eq!(m.decide(true), Decide::Insert);
+        // fep::insert returns false for the whole word. Nothing is cleared first.
+        assert_eq!(m.finish_commit(true, false), InkCommit::Hold);
+        assert_eq!(m.ink_text, "hello");
+        assert_eq!(m.strokes.len(), 1);
+        assert_eq!(m.cands, vec!["hello".to_string()]);
+        assert_eq!(m.finish_commit(true, true), InkCommit::Done);
+        assert!(m.ink_text.is_empty());
+        assert!(m.strokes.is_empty());
+        assert!(m.cands.is_empty());
+    }
+
+    #[test]
+    fn game_enter_does_not_commit_outside_chat_write() {
+        let mut m = ready("goblin");
+        m.tab = 5;
+        m.search_on = true;
+        m.search = "gob".into();
+        assert_eq!(m.decide(true), Decide::Skip);
+        assert_eq!(m.finish_commit(true, true), InkCommit::Skip);
+        assert_eq!(m.ink_text, "goblin");
+        assert_eq!(m.strokes.len(), 1);
+
+        let mut m = ready("goblin");
+        m.tell = Some("player".into());
+        assert_eq!(m.finish_commit(true, true), InkCommit::Skip);
+        assert_eq!(m.ink_text, "goblin");
+
+        let mut m = ready("goblin");
+        assert_eq!(m.finish_commit(false, true), InkCommit::Skip);
+        assert_eq!(m.ink_text, "goblin");
+
+        let mut m = ready("goblin");
+        m.companion_up = false;
+        assert_eq!(m.decide(true), Decide::Skip);
+        assert_eq!(m.finish_commit(true, true), InkCommit::Skip);
+        assert_eq!(m.ink_text, "goblin", "a closed companion does not drop the word");
+    }
+
+    #[test]
+    fn a_kept_candidate_is_not_replaced_by_the_next_stroke() {
+        let mut m = Model::new();
+        m.ink_text = "he".into();
+        m.cands = vec!["he".into(), "hello".into()];
+        m.strokes = vec![vec![[0.0, 0.0], [1.0, 1.0]]];
+        let mut span = 1.0;
+        m.act(Kind::Cand(1), None, &mut span);
+        assert_eq!(m.ink_text, "hello");
+        assert!(m.strokes.is_empty());
+        assert_eq!(m.live_from, "hello".len());
+        // The cancel was already sent. The next stroke's result is the one that counts.
+        m.ink_drop = false;
+        m.ink_hold = false;
+        m.note_ink_text(vec!["a".into()]);
+        assert_eq!(m.ink_text, "helloa");
+        assert_eq!(m.cands, vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn enter_waits_while_recognition_is_in_flight() {
+        let mut m = ready("");
+        m.ink_text.clear();
+        m.cands.clear();
+        m.ink_wait = true;
+        assert_eq!(m.decide(true), Decide::Hold);
+        assert_eq!(m.finish_commit(true, true), InkCommit::Hold);
+        assert_eq!(m.strokes.len(), 1, "the strokes stay until the result arrives");
+        // Game Enter always has a world. With none, this is not a chat line, so the send is not held
+        // and the strokes are still not cleared.
+        assert!(m.commit_pending(None));
+        assert_eq!(m.strokes.len(), 1);
+
+        m.ink_wait = false;
+        m.inking = true;
+        assert_eq!(m.decide(true), Decide::Hold);
+        m.inking = false;
+        m.note_ink_text(vec!["hi".into()]);
+        assert_eq!(m.ink_text, "hi");
+        assert!(!m.ink_wait);
+        assert_eq!(m.finish_commit(true, true), InkCommit::Done);
+        assert!(m.ink_text.is_empty());
+
+        m.ink_text = "hi".into();
+        m.ink_wait = true;
+        m.ink_hold = false;
+        m.ink_drop = false;
+        m.note_ink_text(Vec::new());
+        assert_eq!(m.ink_text, "hi", "a failed recognition does not wipe the word");
+        assert!(!m.ink_wait);
+    }
+
+    #[test]
+    fn ink_text_uses_the_chat_lines_filters() {
+        assert_eq!(filter_ink("hello", false, false), "hello");
+        assert_eq!(filter_ink(" hello", false, true), "hello");
+        assert_eq!(filter_ink("hello world", true, false), "helloworld");
+        assert_eq!(filter_ink("a\nb", false, false), "ab");
+        assert_eq!(filter_ink("  x", true, true), "x");
     }
 }

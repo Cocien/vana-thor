@@ -18,6 +18,8 @@ const SLOT_SELECT: u8 = 16;
 const REPEAT_DELAY: u32 = 280;
 const REPEAT_EVERY: u32 = 140;
 const STICK_MOVE: f32 = 0.55;
+/// How long Select is held back so Select+R3 can still form. A shorter press is replayed.
+const CHORD_WINDOW: u32 = 150;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Combo {
@@ -173,6 +175,8 @@ pub struct Route {
     pub focused: bool,
     /// Focus moved to the companion on this frame. Held buttons are not presses.
     pub entered: bool,
+    /// Focus left the companion on this frame. Buttons still held are not new presses for mods.
+    pub exited: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -187,13 +191,27 @@ pub struct Gate {
     armed: bool,
     /// This Select hold already toggled focus, so releasing it must not also hide windows.
     fired: bool,
+    /// This Select hold was given to the game: R3 did not join within the chord window.
+    yielded: bool,
     /// One frame of Select after a hold that never became the chord.
     replay: u64,
+    /// Virtual buttons held across leaving the companion. Hidden from mods until each is released.
+    mod_hold: u16,
 }
 
 impl Gate {
     pub const fn new() -> Self {
-        Self { companion: false, select_ms: 0, latched: false, mute_b: false, armed: false, fired: false, replay: 0 }
+        Self {
+            companion: false,
+            select_ms: 0,
+            latched: false,
+            mute_b: false,
+            armed: false,
+            fired: false,
+            yielded: false,
+            replay: 0,
+            mod_hold: 0,
+        }
     }
 
     /// B at the top of the companion. The game does not also see that B as cancel.
@@ -222,32 +240,71 @@ impl Gate {
         capture: bool,
     ) -> Route {
         if !screen_up {
+            let exited = self.companion;
+            let mod_hold = self.mod_hold;
             *self = Self::new();
-            return pass(pad, stick, false);
+            self.mod_hold = mod_hold;
+            let mut out = pass(pad, stick, false);
+            out.exited = exited;
+            return out;
         }
         if capture {
             return pass(pad, stick, self.companion);
         }
         let both = chord_down(buttons, di, pad);
         let select = select_down(buttons, di, pad);
+        let was_in = self.companion;
         let mut entered = false;
         let mut toggled = false;
         match combo {
             Combo::SelectR3 => {
-                // Select hides windows on its own. It reaches the game until R3 is down as well.
-                self.armed = false;
-                self.select_ms = 0;
-                if both && !self.latched {
-                    self.companion = !self.companion;
-                    self.latched = true;
-                    entered = self.companion;
-                    toggled = true;
-                }
-                if !both {
+                if self.companion {
+                    // Already on the companion: the chord toggles at once. Select is not the game's.
+                    self.armed = false;
+                    self.select_ms = 0;
+                    self.yielded = false;
+                    if both && !self.latched {
+                        self.companion = false;
+                        self.latched = true;
+                        toggled = true;
+                    }
+                    if !both {
+                        self.latched = false;
+                    }
+                    if !select {
+                        self.fired = false;
+                    }
+                } else if select {
+                    // Hold Select back while R3 can still join. After the window, it hides windows.
+                    if !self.armed && !self.fired && !self.yielded {
+                        self.armed = true;
+                        self.select_ms = 0;
+                    }
+                    if self.armed {
+                        self.select_ms = self.select_ms.saturating_add(dt_ms);
+                        if both && !self.latched {
+                            self.companion = true;
+                            self.latched = true;
+                            entered = true;
+                            toggled = true;
+                            self.armed = false;
+                        } else if self.select_ms >= CHORD_WINDOW {
+                            self.armed = false;
+                            self.yielded = true;
+                        }
+                    }
+                    if !both {
+                        self.latched = false;
+                    }
+                } else {
+                    if self.armed && !self.fired && select_slots != 0 {
+                        self.replay = select_slots;
+                    }
+                    self.select_ms = 0;
                     self.latched = false;
-                }
-                if !select {
+                    self.armed = false;
                     self.fired = false;
+                    self.yielded = false;
                 }
             }
             Combo::LongSelect => {
@@ -276,18 +333,19 @@ impl Gate {
         if toggled {
             self.fired = true;
         }
+        let exited = was_in && !self.companion;
         if self.companion {
-            return Route { pad: 0, stick: [0.0; 4], drop_events: true, focused: true, entered };
+            return Route { pad: 0, stick: [0.0; 4], drop_events: true, focused: true, entered, exited: false };
         }
         let b_held = if di { pad & gamepad::bit(gamepad::slot::CANCEL) != 0 } else { buttons.contains(&0) };
         if self.mute_b && !b_held {
             self.mute_b = false;
         }
-        // Select passes through until R3 joins it. After that chord has fired, Select stays out
-        // until the press ends, so releasing R3 first does not hide windows. A long Select is held
-        // back the whole time, and one frame of it is replayed if it never became the chord.
+        // Select is held back while the chord can still form, and after a chord until that press ends,
+        // so releasing R3 first does not hide windows. A short Select that never became the chord is
+        // replayed for one frame. A long Select is held back the whole time.
         let hold_select = match combo {
-            Combo::SelectR3 => both || (self.fired && select),
+            Combo::SelectR3 => self.armed || self.fired,
             Combo::LongSelect => self.latched || self.armed,
         };
         let mut strip = if hold_select { chord_slots | gamepad::bit(SLOT_R3) | gamepad::bit(SLOT_SELECT) } else { 0 };
@@ -299,12 +357,30 @@ impl Gate {
             pad |= self.replay;
             self.replay = 0;
         }
-        Route { pad, stick, drop_events: self.mute_b, focused: false, entered: false }
+        Route { pad, stick, drop_events: self.mute_b, focused: false, entered: false, exited }
+    }
+
+    /// Buttons held while leaving the companion. Mods must not see a fresh down until each one comes up.
+    pub fn note_exit_holds(&mut self, buttons: &[u8]) {
+        self.mod_hold |= mask16(buttons);
+    }
+
+    /// Buttons Lua should see. `on` false means the pad was not read, so a held button is not treated as released.
+    pub fn mods_see(&mut self, buttons: &[u8], on: bool) -> Vec<u8> {
+        if !on {
+            return buttons.to_vec();
+        }
+        self.mod_hold &= mask16(buttons);
+        buttons.iter().copied().filter(|&b| b >= 16 || self.mod_hold & (1 << b) == 0).collect()
     }
 }
 
 fn pass(pad: u64, stick: [f32; 4], focused: bool) -> Route {
-    Route { pad, stick, drop_events: focused, focused, entered: false }
+    Route { pad, stick, drop_events: focused, focused, entered: false, exited: false }
+}
+
+fn mask16(buttons: &[u8]) -> u16 {
+    buttons.iter().fold(0u16, |m, &b| if b < 16 { m | 1 << b } else { m })
 }
 
 fn chord_down(buttons: &[u8], di: bool, pad: u64) -> bool {
@@ -331,6 +407,14 @@ pub fn focused() -> bool {
 
 pub fn give_back() {
     gate().give_back();
+}
+
+pub fn note_exit_holds(buttons: &[u8]) {
+    gate().note_exit_holds(buttons);
+}
+
+pub fn mods_see(buttons: &[u8], on: bool) -> Vec<u8> {
+    gate().mods_see(buttons, on)
 }
 
 pub fn route(
@@ -1022,18 +1106,28 @@ mod tests {
     }
 
     #[test]
-    fn select_reaches_the_game_until_r3_joins_it() {
+    fn select_is_held_back_until_the_chord_window_passes() {
         let mut g = Gate::new();
         let select = gamepad::bit(SLOT_SELECT);
         let both = select | gamepad::bit(SLOT_R3);
         let down = g.step(&[SELECT], false, select, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
         assert!(!down.focused);
-        assert_eq!(down.pad, select, "Select hides windows immediately");
+        assert_eq!(down.pad & select, 0, "Select waits to see if R3 joins");
+        let still = g.step(&[SELECT], false, select, [0.0; 4], both, select, Combo::SelectR3, 100, true, false);
+        assert_eq!(still.pad & select, 0);
+        let open = g.step(&[SELECT], false, select, [0.0; 4], both, select, Combo::SelectR3, 40, true, false);
+        assert_eq!(open.pad & select, select, "after the window Select hides windows");
         let up = g.step(&[], false, 0, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
-        assert_eq!(up.pad, 0, "releasing Select is not a second press");
-        let r3 = g.step(&[R3], false, gamepad::bit(SLOT_R3), [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
-        assert!(!r3.focused);
-        assert_eq!(r3.pad, gamepad::bit(SLOT_R3));
+        assert_eq!(up.pad & select, 0, "a Select that already reached the game is not replayed");
+    }
+
+    #[test]
+    fn select_then_r3_does_not_hide_windows() {
+        let mut g = Gate::new();
+        let select = gamepad::bit(SLOT_SELECT);
+        let both = select | gamepad::bit(SLOT_R3);
+        let down = g.step(&[SELECT], false, select, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
+        assert_eq!(down.pad & select, 0);
         let chord =
             g.step(&[SELECT, R3], false, both, [0.2, 0.0, 0.0, 0.0], both, select, Combo::SelectR3, 16, true, false);
         assert!(chord.focused && chord.entered);
@@ -1041,7 +1135,7 @@ mod tests {
         // Leave, then let R3 up while Select is still held. That Select must not hide windows.
         let _ = g.step(&[], false, 0, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
         let back = g.step(&[SELECT, R3], false, both, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
-        assert!(!back.focused);
+        assert!(!back.focused && back.exited);
         assert_eq!(back.pad & both, 0);
         let r3_up = g.step(&[SELECT], false, select, [0.0; 4], both, select, Combo::SelectR3, 16, true, false);
         assert_eq!(r3_up.pad & select, 0, "Select stays out until this press ends");
@@ -1050,14 +1144,80 @@ mod tests {
     }
 
     #[test]
-    fn a_short_select_is_replayed_only_for_the_long_press_combo() {
+    fn a_short_select_is_replayed_when_the_chord_does_not_fire() {
         let mut g = Gate::new();
         let slots = gamepad::bit(SLOT_SELECT);
+        let down = g.step(&[SELECT], false, slots, [0.0; 4], slots, slots, Combo::SelectR3, 16, true, false);
+        assert_eq!(down.pad & slots, 0);
+        let up = g.step(&[], false, 0, [0.0; 4], slots, slots, Combo::SelectR3, 16, true, false);
+        assert_eq!(up.pad & slots, slots, "Select is replayed on release");
+        let next = g.step(&[], false, 0, [0.0; 4], slots, slots, Combo::SelectR3, 16, true, false);
+        assert_eq!(next.pad & slots, 0);
+
+        let mut g = Gate::new();
         let down = g.step(&[SELECT], false, slots, [0.0; 4], slots, slots, Combo::LongSelect, 16, true, false);
-        assert!(!down.focused);
         assert_eq!(down.pad, 0);
         let up = g.step(&[], false, 0, [0.0; 4], slots, slots, Combo::LongSelect, 16, true, false);
-        assert!(!up.focused);
         assert_eq!(up.pad, slots);
+    }
+
+    #[test]
+    fn held_buttons_stay_hidden_from_mods_until_released() {
+        let mut g = Gate::new();
+        let slots = gamepad::bit(SLOT_R3) | gamepad::bit(SLOT_SELECT);
+        let on = g.step(
+            &[SELECT, R3],
+            false,
+            slots,
+            [0.0; 4],
+            slots,
+            gamepad::bit(SLOT_SELECT),
+            Combo::SelectR3,
+            16,
+            true,
+            false,
+        );
+        assert!(on.entered && !on.exited);
+        // The chord toggles once per hold, so it has to come up before it can leave.
+        let _ = g.step(&[], false, 0, [0.0; 4], slots, gamepad::bit(SLOT_SELECT), Combo::SelectR3, 16, true, false);
+        let back = g.step(
+            &[SELECT, R3],
+            false,
+            slots,
+            [0.0; 4],
+            slots,
+            gamepad::bit(SLOT_SELECT),
+            Combo::SelectR3,
+            16,
+            true,
+            false,
+        );
+        assert!(back.exited && !back.focused);
+        g.note_exit_holds(&[SELECT, R3]);
+        assert_eq!(g.mods_see(&[SELECT, R3, 3], true), vec![3]);
+        assert_eq!(g.mods_see(&[R3, 3], true), vec![3]);
+        // A frame that did not read the pad must not treat the hold as a release.
+        assert_eq!(g.mods_see(&[], false), Vec::<u8>::new());
+        assert_eq!(g.mods_see(&[R3, 3], true), vec![3]);
+        assert_eq!(g.mods_see(&[3], true), vec![3]);
+        assert_eq!(g.mods_see(&[SELECT], true), vec![SELECT]);
+
+        let mut g = Gate::new();
+        let _ = g.step(
+            &[SELECT, R3],
+            false,
+            slots,
+            [0.0; 4],
+            slots,
+            gamepad::bit(SLOT_SELECT),
+            Combo::SelectR3,
+            16,
+            true,
+            false,
+        );
+        g.give_back();
+        g.note_exit_holds(&[0]);
+        assert!(!g.focused());
+        assert_eq!(g.mods_see(&[0, 3], true), vec![3]);
     }
 }

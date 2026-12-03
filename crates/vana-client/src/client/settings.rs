@@ -514,7 +514,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Pad focus",
-            "Select+R3 moves the controller between the game and the companion. Select held does the same after a moment. Select hides windows and R3 is first person on their own; nothing else uses them together. B on the companion's top level comes back.",
+            "Select+R3 moves the controller between the game and the companion. Select is held back for a moment so that chord can form; releasing it sooner still hides windows. Select held does the same after a longer moment. R3 is first person on its own. B on the companion's top level comes back.",
             FocusCombo,
             &[(0, "Select+R3"), (1, "Select held")],
             Now,

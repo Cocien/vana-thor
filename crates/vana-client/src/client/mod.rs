@@ -3097,9 +3097,9 @@ fn world_hud(
                 }
                 egui::Key::Enter if world.typing => {
                     world.typing = false;
-                    // Handwriting still on the companion is part of this line. The companion's own
-                    // Enter has already moved it into the input, so this is empty then. A word that
-                    // does not fit stays on the pad, and this Enter does not send.
+                    // Handwriting still on the companion is part of this line, when the pad is in
+                    // chat-write and the companion is up. A word that does not fit, or a recognition
+                    // still running, stays on the pad and this Enter does not send.
                     #[cfg(target_os = "android")]
                     let send = thor::append_pending_ink(world);
                     #[cfg(not(target_os = "android"))]
@@ -19168,8 +19168,10 @@ impl App {
             if pad_away {
                 return Vec::new();
             }
+            // Buttons held across leaving the companion are not new downs until they are released.
+            let b = thor_focus::mods_see(b, on);
             match phase {
-                Phase::World(w) => lua::input::pad_filter(w, b, a, on),
+                Phase::World(w) => lua::input::pad_filter(w, &b, a, on),
                 _ => Vec::new(),
             }
         };
@@ -19215,11 +19217,15 @@ impl App {
                 let _ = lua::input::pad_filter(w, &[], [0.0; 6], true);
             }
         }
+        if routed.exited {
+            thor_focus::note_exit_holds(&pad.buttons);
+        }
         #[cfg(target_os = "android")]
         if routed.focused || routed.entered {
             let release = thor::on_pad(&mut self.phase, &mut self.cfg, &pad.buttons, pad.axes, routed.entered, dt);
             if release {
                 thor_focus::give_back();
+                thor_focus::note_exit_holds(&pad.buttons);
             }
         }
         self.input.set_pad(routed.pad);

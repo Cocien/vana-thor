@@ -267,6 +267,7 @@ pub(super) fn after_frame(
 ) -> Option<Instant> {
     sync_enabled(cfg.second_screen, cfg.second_screen_user);
     if !cfg.second_screen {
+        shared().model.note_screen(false);
         push_wiki(&super::thor_ui::WikiCmd {
             show: false,
             url: String::new(),
@@ -279,8 +280,10 @@ pub(super) fn after_frame(
     }
     let mut g = shared();
     if g.window == 0 || g.width == 0 || g.height == 0 {
+        g.model.note_screen(false);
         return None;
     }
+    g.model.note_screen(true);
     if g.view.as_ref().is_none_or(|v| v.window != g.window) {
         g.view = None;
         match View::open(gfx, g.window, g.width, g.height) {
@@ -1384,6 +1387,7 @@ pub(super) fn on_pad(
     if g.width == 0 || g.height == 0 {
         return false;
     }
+    g.model.note_screen(true);
     let (ink_state, ink_text) = take_ink();
     if let Some(s) = ink_state {
         g.model.note_ink(s);
@@ -1482,8 +1486,8 @@ fn send_ink(job: &InkJob, wifi: bool) {
     }
 }
 
-/// The game's own Enter. Pending handwriting is inserted at the caret, then the pad is cleared.
-/// False means the word does not fit: it stays on the pad and the line is not sent.
+/// The game's own Enter. The pending word is inserted only in chat-write with the companion up,
+/// and only when the whole word fits. False leaves the line open: recognition is still running, or the word does not fit.
 #[cfg(target_os = "android")]
 pub(super) fn append_pending_ink(world: &mut super::World) -> bool {
     let mut g = shared();
@@ -1495,12 +1499,7 @@ pub(super) fn append_pending_ink(world: &mut super::World) -> bool {
     if let Some(lines) = lines {
         g.model.note_ink_text(lines);
     }
-    let text = g.model.pending_ink().to_string();
-    if !text.is_empty() && !super::fep::insert(world, &text) {
-        return false;
-    }
-    let _ = g.model.take_pending_ink();
-    true
+    g.model.commit_pending(Some(world))
 }
 
 #[cfg(target_os = "android")]
