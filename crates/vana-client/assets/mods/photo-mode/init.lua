@@ -177,12 +177,13 @@ local function go(n)
   end
   warn_far({ s })
   sel = n
-  render.set_photo({ x = s.x, y = s.y, z = s.z, yaw = s.yaw, pitch = s.pitch, roll = s.roll, focal = s.focal })
+  render.set_photo({ x = s.x, y = s.y, z = s.z, yaw = s.yaw, pitch = s.pitch, roll = s.roll, focal = s.focal,
+    focus = s.focus })
 end
 
 local function here(secs)
   local p = render.photo()
-  return { x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll, focal = p.focal,
+  return { x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll, focal = p.focal, focus = p.focus,
     secs = secs or SECS_DEFAULT }
 end
 

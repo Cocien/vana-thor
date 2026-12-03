@@ -260,7 +260,7 @@ pub(super) fn install(lua: &Lua, g: &Table, mod_id: &str) -> mlua::Result<()> {
     Ok(())
 }
 
-/// A pose as Lua sees it: x, y, z, yaw / pitch / roll in degrees, focal.
+/// A pose as Lua sees it: x, y, z, yaw / pitch / roll in degrees, focal, focus.
 fn pose_table(lua: &Lua, p: &photo::Pose) -> mlua::Result<Table> {
     let out = lua.create_table()?;
     out.set("x", p.eye.x)?;
@@ -270,6 +270,7 @@ fn pose_table(lua: &Lua, p: &photo::Pose) -> mlua::Result<Table> {
     out.set("pitch", p.pitch.to_degrees())?;
     out.set("roll", p.roll.to_degrees())?;
     out.set("focal", p.focal)?;
+    out.set("focus", p.focus)?;
     Ok(out)
 }
 
@@ -289,6 +290,7 @@ fn pose_fields(t: &Table) -> mlua::Result<photo::Req> {
         pitch: degrees(t, "pitch")?,
         roll: degrees(t, "roll")?,
         focal: t.get("focal")?,
+        focus: t.get("focus")?,
         speed: t.get("speed")?,
     })
 }
@@ -363,6 +365,7 @@ fn photo_api(lua: &Lua, t: &Table) -> mlua::Result<()> {
                         pitch: degrees(&r, "pitch")?.unwrap_or(0.0),
                         roll: degrees(&r, "roll")?.unwrap_or(0.0),
                         focal: r.get::<Option<f32>>("focal")?.unwrap_or(350.0),
+                        focus: r.get::<Option<f32>>("focus")?.unwrap_or(5.0),
                     },
                     secs: r.get::<Option<f32>>("secs")?.unwrap_or(photo::SECS_DEFAULT),
                 });

@@ -12,6 +12,8 @@ use glam::Vec3;
 pub const RANGE: f32 = 50.0;
 /// The zoom (focal length, as the game camera's: 192 / tan(fov / 2)): wider and narrower than the game's 242..900.
 pub const FOCAL: (f32, f32) = (100.0, 1600.0);
+/// The focus distance (where the view's target point sits: depth of field focuses there, shadows centre on it).
+pub const FOCUS: (f32, f32) = (0.5, 50.0);
 /// Pitch within 86 degrees of level, so the view never turns over.
 pub const PITCH_MAX: f32 = 1.5;
 /// Roll within 45 degrees either way.
@@ -37,6 +39,8 @@ pub struct Pose {
     pub pitch: f32,
     pub roll: f32,
     pub focal: f32,
+    /// How far ahead the camera's target point is: the depth of field's focus.
+    pub focus: f32,
 }
 
 impl Pose {
@@ -55,11 +59,12 @@ impl Pose {
             pitch: (-d.y).clamp(-1.0, 1.0).asin().clamp(-PITCH_MAX, PITCH_MAX),
             roll: roll.clamp(-ROLL_MAX, ROLL_MAX),
             focal: crate::dat::title::focal_of(c.fov_y).clamp(FOCAL.0, FOCAL.1),
+            focus: c.eye.distance(c.target).clamp(FOCUS.0, FOCUS.1),
         }
     }
 
     pub fn camera(&self) -> Camera {
-        let target = self.eye + self.dir();
+        let target = self.eye + self.dir() * self.focus;
         let up = if self.roll == 0.0 { Vec3::NEG_Y } else { crate::dat::title::up_of(self.eye, target, self.roll) };
         Camera { jitter: glam::Vec2::ZERO, eye: self.eye, target, up, fov_y: crate::dat::title::fov_y(self.focal) }
     }
@@ -70,6 +75,7 @@ impl Pose {
         self.pitch = self.pitch.clamp(-PITCH_MAX, PITCH_MAX);
         self.roll = self.roll.clamp(-ROLL_MAX, ROLL_MAX);
         self.focal = self.focal.clamp(FOCAL.0, FOCAL.1);
+        self.focus = self.focus.clamp(FOCUS.0, FOCUS.1);
     }
 
     /// Limited, and the eye within RANGE of `anchor`.
@@ -140,6 +146,7 @@ pub enum Req {
         pitch: Option<f32>,
         roll: Option<f32>,
         focal: Option<f32>,
+        focus: Option<f32>,
         speed: Option<f32>,
     },
     Shots(Vec<Shot>),
@@ -179,9 +186,10 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
     let anchor = super::drawn_pos(w);
     let Some(p) = w.photo.as_mut().filter(|p| p.owner == owner) else { return };
     match req {
-        Req::Set { eye, yaw, pitch, roll, focal, speed } => {
+        Req::Set { eye, yaw, pitch, roll, focal, focus, speed } => {
             // A pose field stops playback; the speed alone does not.
-            if eye.is_some() || yaw.is_some() || pitch.is_some() || roll.is_some() || focal.is_some() {
+            if eye.is_some() || yaw.is_some() || pitch.is_some() || roll.is_some() || focal.is_some() || focus.is_some()
+            {
                 p.play = None;
             }
             let q = &mut p.pose;
@@ -190,6 +198,7 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
             q.pitch = pitch.filter(|v| v.is_finite()).unwrap_or(q.pitch);
             q.roll = roll.filter(|v| v.is_finite()).unwrap_or(q.roll);
             q.focal = focal.filter(|v| v.is_finite()).unwrap_or(q.focal);
+            q.focus = focus.filter(|v| v.is_finite()).unwrap_or(q.focus);
             q.clamp(anchor);
             if let Some(s) = speed.filter(|v| v.is_finite()) {
                 p.speed = s.clamp(0.1, 5.0);
@@ -198,7 +207,7 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
         Req::Shots(mut shots) => {
             shots.retain(|s| {
                 s.pose.eye.is_finite()
-                    && [s.pose.yaw, s.pose.pitch, s.pose.roll, s.pose.focal].iter().all(|v| v.is_finite())
+                    && [s.pose.yaw, s.pose.pitch, s.pose.roll, s.pose.focal, s.pose.focus].iter().all(|v| v.is_finite())
             });
             shots.truncate(MAX_SHOTS);
             // Kept as given (a zone's shots may lie beyond RANGE of where we stand now): the drawn eye is held in
@@ -388,6 +397,7 @@ pub fn sample(shots: &[Shot], play: &Play) -> Option<Pose> {
         roll: cm(&|p| p.roll),
         // Zoom in log space: a doubling takes as long either way.
         focal: cm(&|p| p.focal.ln()).exp(),
+        focus: cm(&|p| p.focus.ln()).exp(),
     };
     pose.limit();
     Some(pose)
@@ -398,7 +408,7 @@ mod tests {
     use super::*;
 
     fn pose(x: f32, yaw: f32) -> Pose {
-        Pose { eye: Vec3::new(x, -2.0, 0.0), yaw, pitch: 0.0, roll: 0.0, focal: 350.0 }
+        Pose { eye: Vec3::new(x, -2.0, 0.0), yaw, pitch: 0.0, roll: 0.0, focal: 350.0, focus: 5.0 }
     }
 
     fn shot(x: f32, yaw: f32, secs: f32) -> Shot {

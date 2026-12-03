@@ -387,7 +387,8 @@ camera's: applied after the mod phase, so `render.photo()` shows them from the n
 
 Poses use the world's coordinates (Y is down, as `game.player()` gives positions), angles in degrees (yaw as
 `math.atan(x, z)` of the view, pitch up positive, roll), and `focal`, the zoom as the game camera's focal length
-(100..1600; 350 is the game's default, larger is narrower).
+(100..1600; 350 is the game's default, larger is narrower), and `focus`, how far ahead of the eye the view's target
+point is (0.5..50): depth of field focuses there, and the shadows centre on it. It starts at the game camera's distance.
 
 ## `render.photo`
 
@@ -397,7 +398,7 @@ render.photo() -> table?
 
 Photo mode's state, or `nil` while it is off.
 
-**Returns** `{x, y, z, yaw, pitch, roll, focal, speed, shots, playing, looped, at, length, mine}`: the pose, the flying
+**Returns** `{x, y, z, yaw, pitch, roll, focal, focus, speed, shots, playing, looped, at, length, mine}`: the pose, the flying
 speed scale, how many shots there are, whether they are playing (and looped), the seconds into playback, playback's
 length in seconds, and whether your mod turned photo mode on.
 
@@ -415,7 +416,7 @@ render.set_photo(photo) -> nothing
 ```
 
 `true` turns photo mode on, starting from where the game camera is; `false` turns it off. A table changes it: `on`
-first (`true` / `false`), then any of `x`, `y`, `z` (the eye, all three), `yaw`, `pitch`, `roll`, `focal` and `speed`
+first (`true` / `false`), then any of `x`, `y`, `z` (the eye, all three), `yaw`, `pitch`, `roll`, `focal`, `focus` and `speed`
 (the flying speed's scale, 0.1..5). Values are kept in range: pitch within 86 degrees, roll within 45, the eye within
 50 of your character. Setting a pose field stops playback; `speed` alone does not. Photo mode does not start during an event, while K.O., fishing
 or zoning.
@@ -441,7 +442,8 @@ while photo mode is off.
 render.set_photo_shots(shots) -> nothing
 ```
 
-Replaces the shots (at most 64): each `{x, y, z, yaw, pitch, roll, focal, secs}` (`secs` 0.5..60, default 4). Stops
+Replaces the shots (at most 64): each `{x, y, z, yaw, pitch, roll, focal, focus, secs}` (`focus` default 5, `secs`
+0.5..60, default 4). Stops
 playback. Shots are kept as given, also when they lie farther than 50 from your character (a zone's saved shots,
 for instance): while one plays or is gone to, the eye is held 50 from your character. Shots last while photo mode is
 on; keep them in your mod's storage to bring them back.
@@ -452,7 +454,8 @@ on; keep them in your mod's storage to bring them back.
 -- Add where the camera is now as a new shot.
 local p = render.photo()
 local shots = render.photo_shots()
-shots[#shots + 1] = { x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll, focal = p.focal, secs = 4 }
+shots[#shots + 1] = { x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll, focal = p.focal,
+  focus = p.focus, secs = 4 }
 render.set_photo_shots(shots)
 ```
 
