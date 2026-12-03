@@ -4216,6 +4216,75 @@ impl Effects {
         out
     }
 
+    /// PS2 Accuracy's disintegrate: `n` triangles of actor `id` broke off, `at` the centres of some of them (world;
+    /// render/disint.rs, read back a frame or two late).
+    pub fn dis_hits(&mut self, id: u32, n: u32, at: Vec<Vec3>) {
+        let h = self.dis_hits.entry(id).or_default();
+        h.0 += n;
+        if !at.is_empty() {
+            h.1 = at;
+        }
+    }
+
+    /// The smoke of PS2 Accuracy's disintegrate, as portfix makes it: once a 30 Hz frame while triangles break off,
+    /// one emission a frame gone by (at most one a triangle and four at once; one after a pause of over 0.15 s), of
+    /// the first generator op 0x3c bursts in the creation list of the generator op 0x65's record names ([1]: g000
+    /// mt01's purple smoke for the Shadow Lord, br00 ds00's heat haze for the others), with the newest sweeping
+    /// element as its parent, moved onto a broken triangle (op 0x45 takes the parent's position). The record's own
+    /// generator is not run (g000's heat haze: portfix draws it by hand).
+    pub(super) fn dis_bursts(&mut self, f: &super::Frame, acts: &dyn super::Actors) {
+        for t in self.dis_smoke.values_mut() {
+            *t += f.seconds;
+        }
+        self.dis_smoke.retain(|_, t| *t < 10.0);
+        for (id, (hits, at)) in std::mem::take(&mut self.dis_hits) {
+            let Some((src, e)) = self.insts.iter().flatten().find_map(|x| {
+                let rec = x.streams[2].iter().find(|o| o.code == 0x65)?;
+                if x.actors[0].id() != Some(id) {
+                    return None;
+                }
+                let e = *x.live.back()?;
+                let g = self.reg.resolve(x.src.0, x.src.1, kind::GENERATOR, rec.u32(1))?;
+                let child = self.reg.libs[g.0].generator(g.1)?.streams[1].iter().find(|o| o.code == 0x3c)?.u32(2);
+                Some((self.reg.resolve(g.0, g.1, kind::GENERATOR, child)?, e))
+            }) else {
+                continue;
+            };
+            if at.is_empty() {
+                continue;
+            }
+            let gap = self.dis_smoke.get(&id).copied().unwrap_or(f32::MAX);
+            let frames = if gap > 0.15 { 1 } else { (gap * 30.0) as u32 };
+            let n = frames.min(hits).min(4);
+            if n == 0 {
+                // Not a 30 Hz frame yet: these count with the next.
+                self.dis_hits.insert(id, (hits, at));
+                continue;
+            }
+            self.dis_smoke.insert(id, if gap > 0.15 { 0.0 } else { gap - n as f32 / 30.0 });
+            let Some(c) = self.elems.get(e as usize).and_then(|c| c.as_ref()) else { continue };
+            let (Some(kept), Some(pf)) = (c.back, self.parent_frame(c)) else { continue };
+            for k in 0..n as usize {
+                // The parent's own position for this world point: world = frame (pos x scale A).
+                let w = at[k % at.len()];
+                let l = pf.matrix.map_or(w, |m| m.inverse().transform_point3(w));
+                let a = pf.scale_a;
+                let pos = Vec3::new(
+                    if a.x != 0.0 { l.x / a.x } else { l.x },
+                    if a.y != 0.0 { l.y / a.y } else { l.y },
+                    if a.z != 0.0 { l.z / a.z } else { l.z },
+                );
+                if let Some(c) = self.elems[e as usize].as_mut() {
+                    c.back = Some(super::emit::Parent { pos, world: w, ..kept });
+                }
+                self.burst(src, e, f, acts, false);
+            }
+            if let Some(c) = self.elems[e as usize].as_mut() {
+                c.back = Some(kept);
+            }
+        }
+    }
+
     /// Actors with the refraction pass on, and its level.
     pub fn refractions(&self) -> impl Iterator<Item = (u32, f32)> + '_ {
         self.shine.iter().filter(|(_, s)| s.refract).map(|(id, s)| (*id, s.level))

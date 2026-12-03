@@ -5,7 +5,7 @@
 struct DisU {
     // World centre and radius.
     spheres: array<vec4<f32>, 64>,
-    // Spheres, triangles.
+    // Spheres, triangles, the job's slot in `hits`.
     info: vec4<u32>,
     // The clock (seconds), this 30 Hz frame's rise drift.
     clock: vec4<f32>,
@@ -19,6 +19,12 @@ struct DisU {
 // 8 vec4s a triangle: (taken, born, drift, 0), the world corners, the world normals, the tumble rates.
 @group(0) @binding(2) var<storage, read_write> tris: array<vec4<f32>>;
 @group(0) @binding(3) var<uniform> du: DisU;
+// Triangles each job took this frame (info.z its slot) and the centres of its first four, read back for the smoke.
+struct Hits {
+    n: atomic<u32>,
+    at: array<vec4<f32>, 4>,
+};
+@group(0) @binding(4) var<storage, read_write> hits: array<Hits>;
 
 const STRIDE: u32 = 21u;
 
@@ -89,6 +95,10 @@ fn cs_dis_take(@builtin(global_invocation_id) id: vec3<u32>) {
     let c2 = corner(3u * t + 2u);
     if (!(inside(c0.p) || inside(c1.p) || inside(c2.p))) {
         return;
+    }
+    let k = atomicAdd(&hits[du.info.z].n, 1u);
+    if (k < 4u) {
+        hits[du.info.z].at[k] = vec4<f32>((c0.p + c1.p + c2.p) / 3.0, 1.0);
     }
     tris[b] = vec4<f32>(1.0, du.clock.x, du.clock.y, 0.0);
     tris[b + 1u] = vec4<f32>(c0.p, 1.0);

@@ -1357,6 +1357,10 @@ pub struct Effects {
     pub decal_version: u64,
     /// Footstep dust to start next tick: generator and actor; actors that left a footprint.
     dust: Vec<(Ref, u32)>,
+    /// PS2 Accuracy's disintegrate: triangles each actor lost in the frames read back since the last tick with the
+    /// centres of some, and seconds since its last smoke (`dis_bursts`).
+    dis_hits: HashMap<u32, (u32, Vec<Vec3>)>,
+    dis_smoke: HashMap<u32, f32>,
     prints: Vec<u32>,
     pub sound_cmds: Vec<sound::SoundCmd>,
     alive: HashSet<u32>,
@@ -1539,6 +1543,8 @@ impl Effects {
             gen_at: HashMap::new(),
             decal_version: 0,
             dust: Vec::new(),
+            dis_hits: HashMap::new(),
+            dis_smoke: HashMap::new(),
             prints: Vec::new(),
             sound_cmds: Vec::new(),
             alive: HashSet::new(),
@@ -2505,6 +2511,7 @@ impl Effects {
         self.knocks.extend(due.into_iter().map(|k| k.1));
         self.last_frame = Some(*f);
         self.start_dust(f, actors);
+        self.dis_bursts(f, actors);
         self.lives_done = false;
         self.first_run.clear();
         // Lives first, as each element's Exec does before its update stream.
@@ -4099,6 +4106,69 @@ mod tests {
                 assert_eq!(r, want, "file {file}");
             }
         }
+    }
+
+    /// PS2 Accuracy's disintegrate smoke: triangles lost by jk01's actor (file 5036, the Shadow Lord) burst mt01, the
+    /// first op 0x3c child of the generator its op 0x65 names (g000, not run itself), once a 30 Hz frame, its parent
+    /// moved onto the broken triangle and put back after.
+    #[test]
+    fn disintegrate_smoke() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let Ok(bytes) = index.read(5036) else { return };
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::new(0.0, -2.0, -10.0),
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        let mut fx = Effects::new();
+        let lib = lib::Library::load(5036, bytes).unwrap();
+        let node = |n: &[u8; 4]| lib.gens.iter().find(|g| &g.name == n).unwrap().node;
+        let (jk01, g000, mt01) = (node(b"jk01"), node(b"g000"), node(b"mt01"));
+        let l = fx.reg.add(lib);
+        let i = fx.start((l, jk01), Owner::Zone).unwrap();
+        fx.insts[i].as_mut().unwrap().actors[0] = sched::Who::Actor(0x1234);
+        for _ in 0..10 {
+            fx.tick(&f, &NoActors);
+        }
+        // Readback positions for jk01's elements.
+        use elem::{BACK_WORDS, back};
+        let mut words = vec![0u32; fx.elems.len() * BACK_WORDS];
+        for (e, c) in fx.elems.iter().enumerate() {
+            if let Some(c) = c {
+                words[e * BACK_WORDS + back::SERIAL] = c.serial;
+            }
+        }
+        fx.take_back(&words);
+        let made =
+            |fx: &Effects, src| fx.insts.iter().flatten().filter(|x| x.src == src).map(|x| x.emitted).sum::<u32>();
+        let hit = vec![Vec3::new(1.0, 2.0, 3.0)];
+        // Another actor's triangles burst nothing.
+        fx.dis_hits(0x99, 5, hit.clone());
+        fx.tick(&f, &NoActors);
+        assert_eq!(made(&fx, (l, mt01)), 0);
+        let e = *fx.insts[i].as_ref().unwrap().live.back().unwrap();
+        let before = fx.elems[e as usize].as_ref().unwrap().back.unwrap().pos;
+        fx.dis_hits(0x1234, 5, hit.clone());
+        fx.tick(&f, &NoActors);
+        let first = made(&fx, (l, mt01));
+        assert!(first > 0, "mt01's smoke");
+        assert_eq!(made(&fx, (l, g000)), 0, "g000 itself is not run");
+        assert_eq!(fx.elems[e as usize].as_ref().unwrap().back.unwrap().pos, before, "the parent is put back");
+        // Within the same 30 Hz frame: held for the next.
+        fx.dis_hits(0x1234, 5, hit);
+        fx.tick(&f, &NoActors);
+        assert_eq!(made(&fx, (l, mt01)), first);
+        fx.tick(&f, &NoActors);
+        assert!(made(&fx, (l, mt01)) > first);
     }
 
     /// Op 0x46: the clone's axes come out as the view's (it faces the camera), at the element's world position.

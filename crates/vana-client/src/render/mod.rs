@@ -4747,6 +4747,7 @@ impl ZoneRenderer {
     pub fn disint_actor(
         &mut self,
         gpu: &Gpu,
+        id: u32,
         actor: &mut ActorGpu,
         ch: &crate::dat::character::Character,
         spheres: &[[f32; 4]],
@@ -4783,6 +4784,7 @@ impl ZoneRenderer {
         };
         self.disint.actor(
             gpu,
+            id,
             &z,
             POSE_BINDING,
             &mut actor.dis,
@@ -4791,6 +4793,11 @@ impl ZoneRenderer {
             || ch.skin.clone().unwrap_or_else(|| std::sync::Arc::new(SkinMesh::build(ch))),
             spheres,
         );
+    }
+
+    /// PS2 Accuracy's disintegrate: triangles each actor lost, read back a frame or two late.
+    pub fn disint_hits(&mut self) -> Vec<disint::Hit> {
+        self.disint.take_hits()
     }
 
     /// The motion pass's buffers while the upscaler wants it, sized as the pose buffer (a new one holds no

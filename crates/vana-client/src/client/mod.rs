@@ -21380,6 +21380,10 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             dis.entry(id).or_default().push(s);
         }
     }
+    // And the triangles they took, for the smoke.
+    for h in r.disint_hits() {
+        w.effects.dis_hits(h.id, h.n, h.at.iter().map(|&p| Vec3::from(p)).collect());
+    }
     let hold_now = Instant::now();
     // FUN_100cb400: each linked follower's leader frames, per region the leader's newest entry (its region 0 one
     // where it has none; last frame's: one frame behind at most).
@@ -22021,7 +22025,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         if drawn {
             r.pose_actor_gpu(g, &ch, &job, over, model, look, &held);
-            r.disint_actor(&gfx.gpu, g, &ch, dis.get(id).map_or(&[], Vec::as_slice));
+            r.disint_actor(&gfx.gpu, *id, g, &ch, dis.get(id).map_or(&[], Vec::as_slice));
             fg.counts.posed += 1;
             // vt+0x1c4 for the heads looking at this actor: its points on the pose drawn, head look included.
             for &k in look_targets.get(id).into_iter().flatten() {

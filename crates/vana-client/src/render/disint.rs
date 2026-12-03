@@ -13,7 +13,8 @@
 //!
 //! Ours, not the PS2's: pieces are lit by the actor's lights each frame with their turned normals (the PS2 keeps
 //! the colours lit when they broke off); the mesh splits into the PC model's triangles; the 3 second hold is
-//! portfix's. The purple smoke and the heat haze that go with the pieces are not drawn yet.
+//! portfix's. The take also counts the triangles each actor lost and keeps the centres of four, read back for the
+//! smoke (fx `dis_bursts`).
 
 use super::{Gpu, Put, SkinMesh};
 use std::time::Instant;
@@ -27,6 +28,8 @@ const U_STRIDE: u64 = 1280;
 const U_SIZE: u64 = (MAX_SPHERES as u64 + 3) * 16;
 /// The clock wraps here, so an f32 keeps it to the half millisecond.
 const CLOCK_WRAP: f64 = 4096.0;
+/// disint.wgsl's Hits: a count, then four centres.
+const HIT_BYTES: u64 = 80;
 /// A triangle's state: 8 vec4s.
 const TRI_BYTES: u64 = 128;
 /// A piece's life (mt00's 40 ticks).
@@ -62,7 +65,16 @@ fn since(now: f32, then: f32) -> f32 {
     (now - then).rem_euclid(CLOCK_WRAP as f32)
 }
 
+/// Triangles an actor lost in one frame and the centres of up to four of them (world).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    pub id: u32,
+    pub n: u32,
+    pub at: Vec<[f32; 3]>,
+}
+
 struct Job {
+    id: u32,
     own: wgpu::Buffer,
     tris: wgpu::Buffer,
     ntri: u32,
@@ -78,6 +90,17 @@ struct Pipes {
     pub piece: wgpu::RenderPipeline,
     pub near: wgpu::RenderPipeline,
     pub clock: wgpu::Buffer,
+    /// Triangles each job took this frame and the centres of the first four (HIT_BYTES each), for the smoke (fx
+    /// `dis_hits`).
+    hits: wgpu::Buffer,
+}
+
+/// A copy of the hit counts on its way back: the actors in job order; free (0), copied (1) or mapping (2).
+struct Back {
+    buf: wgpu::Buffer,
+    ids: Vec<u32>,
+    state: u8,
+    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What a pipeline needs from the zone renderer.
@@ -98,6 +121,7 @@ pub struct Disint {
     spin: [f32; 4],
     jobs: Vec<Job>,
     pipes: Option<Pipes>,
+    backs: Vec<Back>,
 }
 
 impl Default for Disint {
@@ -109,6 +133,7 @@ impl Default for Disint {
             spin: [0.0; 4],
             jobs: Vec::new(),
             pipes: None,
+            backs: Vec::new(),
         }
     }
 }
@@ -157,6 +182,7 @@ impl Pipes {
                 storage(1, S::COMPUTE, false, None),
                 storage(2, S::COMPUTE, false, None),
                 uniform(3, S::COMPUTE, Some(U_SIZE)),
+                storage(4, S::COMPUTE, false, None),
             ],
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -235,7 +261,13 @@ impl Pipes {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Self { take_layout, take, uniform: uniform_buf, piece_layout, piece, near, clock }
+        let hits = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("disintegrate hits"),
+            size: HIT_BYTES * MAX_JOBS as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self { take_layout, take, uniform: uniform_buf, piece_layout, piece, near, clock, hits }
     }
 }
 
@@ -262,12 +294,13 @@ impl Disint {
         self.pipes.as_ref().map(|p| (&p.piece, &p.near, &p.piece_layout, &p.clock))
     }
 
-    /// An actor posed this frame (`skin` its corners, `mesh` its model's) with this frame's spheres: its state
-    /// made, kept or let go (the model's corners back in `vertices`), and its take queued.
+    /// An actor posed this frame (`id`; `vertices` its corners, `mesh` its model's) with this frame's spheres: its
+    /// state made, kept or let go (the model's corners back in `vertices`), and its take queued.
     #[allow(clippy::too_many_arguments)]
     pub fn actor(
         &mut self,
         gpu: &Gpu,
+        id: u32,
         z: &Zone,
         pose_binding: u64,
         state: &mut Option<State>,
@@ -330,10 +363,11 @@ impl Disint {
         let at = 4 * MAX_SPHERES;
         data[at] = f32::from_bits(n as u32);
         data[at + 1] = f32::from_bits(st.ntri);
+        data[at + 2] = f32::from_bits(self.jobs.len() as u32);
         data[at + 4] = now;
         data[at + 5] = self.spin[3];
         data[at + 8..at + 11].copy_from_slice(&self.spin[..3]);
-        self.jobs.push(Job { own: st.own.clone(), tris: st.tris.clone(), ntri: st.ntri, offset, data });
+        self.jobs.push(Job { id, own: st.own.clone(), tris: st.tris.clone(), ntri: st.ntri, offset, data });
     }
 
     /// This frame's takes, after the GPU posing filled `poses`.
@@ -345,6 +379,8 @@ impl Disint {
             self.jobs.clear();
             return;
         };
+        encoder.clear_buffer(&p.hits, 0, None);
+        let ids: Vec<u32> = self.jobs.iter().map(|j| j.id).collect();
         let mut pass = encoder
             .begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("disintegrate"), timestamp_writes: None });
         pass.set_pipeline(&p.take);
@@ -359,11 +395,70 @@ impl Disint {
                     wgpu::BindGroupEntry { binding: 1, resource: whole(&j.own) },
                     wgpu::BindGroupEntry { binding: 2, resource: whole(&j.tris) },
                     wgpu::BindGroupEntry { binding: 3, resource: sized(&p.uniform, U_SIZE) },
+                    wgpu::BindGroupEntry { binding: 4, resource: whole(&p.hits) },
                 ],
             });
             pass.set_bind_group(0, &group, &[j.offset, off as u32]);
             pass.dispatch_workgroups(j.ntri.div_ceil(64), 1, 1);
         }
+        drop(pass);
+        // The counts back for the smoke: a free copy, or none this frame (three on the way at most).
+        let free = match self.backs.iter().position(|b| b.state == 0) {
+            Some(i) => i,
+            None if self.backs.len() < 3 => {
+                self.backs.push(Back {
+                    buf: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("disintegrate hits back"),
+                        size: HIT_BYTES * MAX_JOBS as u64,
+                        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    ids: Vec::new(),
+                    state: 0,
+                    ready: Default::default(),
+                });
+                self.backs.len() - 1
+            }
+            None => return,
+        };
+        let b = &mut self.backs[free];
+        encoder.copy_buffer_to_buffer(&p.hits, 0, &b.buf, 0, HIT_BYTES * MAX_JOBS as u64);
+        (b.ids, b.state) = (ids, 1);
+    }
+
+    /// Triangles each actor lost, as (actor, count, the centres of up to four), from the copies the GPU has finished;
+    /// the copies made in the last frame start their way back.
+    pub fn take_hits(&mut self) -> Vec<Hit> {
+        use std::sync::atomic::Ordering;
+        let mut out = Vec::new();
+        for b in &mut self.backs {
+            match b.state {
+                1 => {
+                    b.state = 2;
+                    b.ready.store(false, Ordering::Release);
+                    let ready = b.ready.clone();
+                    b.buf.slice(..).map_async(wgpu::MapMode::Read, move |r| ready.store(r.is_ok(), Ordering::Release));
+                }
+                2 if b.ready.load(Ordering::Acquire) => {
+                    {
+                        let data = b.buf.slice(..).get_mapped_range().expect("a mapped hits copy");
+                        let words: &[f32] = bytemuck::cast_slice(&data);
+                        for (id, h) in b.ids.iter().zip(words.chunks(HIT_BYTES as usize / 4)) {
+                            let n = h[0].to_bits();
+                            let at =
+                                (0..n.min(4) as usize).map(|k| [h[4 + 4 * k], h[5 + 4 * k], h[6 + 4 * k]]).collect();
+                            if n > 0 {
+                                out.push(Hit { id: *id, n, at });
+                            }
+                        }
+                    }
+                    b.buf.unmap();
+                    b.state = 0;
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// The pieces' group 2: the poses, the actor's triangles, the clock.
@@ -473,7 +568,7 @@ mod tests {
         let shared = vertices.clone();
         let mut d = Disint::default();
         let mut state = None;
-        d.actor(&gpu, &z, POSE_BINDING, &mut state, &mut vertices, 0, || mesh.clone(), &[[10.05, 0.05, 0.0, 0.5]]);
+        d.actor(&gpu, 7, &z, POSE_BINDING, &mut state, &mut vertices, 0, || mesh.clone(), &[[10.05, 0.05, 0.0, 0.5]]);
         let st = state.as_ref().expect("a state");
         assert!(vertices != shared, "the actor draws from its own copy");
         let mut enc = gpu.device.create_command_encoder(&Default::default());
@@ -490,6 +585,13 @@ mod tests {
         assert!(own[..3 * words].chunks(words).all(|c| c[..12].iter().all(|&v| v == 0.0) && c[14] == 0.0));
         assert_eq!(&own[3 * words..3 * words + 3], &[3.0, 0.0, 0.0]);
         assert_eq!(own[3 * words + 14], 1.0);
+        // The count comes back for the smoke: the copy starts its way back, then is read.
+        assert!(d.take_hits().is_empty());
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        let h = d.take_hits();
+        assert!(h.len() == 1 && h[0].id == 7 && h[0].n == 1 && h[0].at.len() == 1);
+        let want = [30.2 / 3.0, 0.2 / 3.0, 0.0];
+        assert!(h[0].at[0].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", h[0].at);
         // Pieces in the air for 40 ticks after the last sphere, across the clock's wrap too (by the clock, not the
         // wall: a software GPU takes seconds over this test).
         let last = st.last;
