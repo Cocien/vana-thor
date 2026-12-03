@@ -21,6 +21,11 @@
   below black, which the 8-bit target clamped, so after a run of subtractive elements a full-view max(scene, 0) pass
   runs before the next element (one per run equals a clamp after each); the distortion iteration's screen region
   (DistIter) is held as halves instead of RGBA8, so its write-back keeps what is above white; the upscaler's scene
-  snapshots, the portraits and the world's screen and scene effects are made in the scene's format.
+  snapshots, the portraits and the world's screen and scene effects are made in the scene's format. The upscalers'
+  colour input (FSR 3.1 is its LDR permutation) goes in as `c / (1 + max(c))` and the scaling pass undoes it; the
+  scene is read clamped to 0..64 (gamma space), so a half that overflowed under stacked DESTCOLOR layers cannot turn
+  into NaN in the filters. DistIter falls back to the render-pass copies when a screen's region buffer would pass
+  the device's storage-binding limit (a 4K window at a 2x Background with the halves); the float pipelines are
+  compiled at start-up while the row is on.
 - Off, the frame is drawn as before: zone-shot of Ru'Lude Gardens at noon, Lower Jeuno at 22:00 with effects and
   Ifrit's Cauldron with effects matched develop pixel for pixel. zone-shot takes FFXI_EG_TONE_MAPPING=1|2.

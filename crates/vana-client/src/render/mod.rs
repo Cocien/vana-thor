@@ -7059,7 +7059,8 @@ pub fn render_pngs_post(
     let format = wgpu::TextureFormat::Rgba8Unorm;
     // FFXI_EG_TONE_MAPPING=1|2 (ours): the scene drawn into Tone Mapping's float target and mapped to the frame by the
     // scaling pass with Neutral or Filmic, as the client does (render/tonemap.rs).
-    let tone = crate::enhanced::Enhanced::from_env().map_or(0, |e| e.tone_mapping);
+    let tone =
+        crate::enhanced::Enhanced::from_env().map_or(0, |e| e.gated(crate::enhanced::Caps::running()).tone_mapping);
     let hdr = tonemap::op(tone) > 0.0;
     let scene_format = if hdr { tonemap::HDR_FORMAT } else { format };
     let mut renderer = ZoneRenderer::new(&gpu, scene, scene_format);

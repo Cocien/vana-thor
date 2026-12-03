@@ -421,6 +421,14 @@ impl DistIter {
         }
     }
 
+    /// Whether a `size` screen's colour and depth fit one storage binding (the device's limit; Tone Mapping's halves
+    /// need twice the colour's). Past it the elements take the render-pass copies instead of the compute iteration.
+    fn fits(&self, device: &wgpu::Device, size: [u32; 2]) -> bool {
+        let l = device.limits();
+        let bytes = size[0] as u64 * size[1] as u64 * self.colour_bytes;
+        bytes <= l.max_storage_buffer_binding_size as u64 && bytes <= l.max_buffer_size
+    }
+
     /// Room for `count` elements and a `size` screen; then this frame's bind groups (region, repeats, write-back) over
     /// the scene `color` (read as stored) and `depth`.
     fn groups(
@@ -2455,6 +2463,7 @@ impl EffectsGpu {
         let dist_groups = color_tex
             .filter(|t| {
                 has_dist
+                    && self.dist_iter.fits(&gpu.device, target.2)
                     && t.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
                     && target.1.texture().usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
             })
@@ -2621,13 +2630,20 @@ impl EffectsGpu {
             // A subtractive element (class 4, the blend its draw picks) continues a run; anything else after one, or a
             // break, is drawn over the floored scene.
             if let Some(fp) = &floor {
+                // The distortions read the scene (copied, squeezed or loaded): drawn over the floored scene whatever
+                // their own blend.
                 let sub = e & crate::fx::TRAIL_ITEM == 0
                     && fx.elems.get(e as usize).and_then(|c| c.as_ref()).is_some_and(|c| {
-                        let b = match (&c.draw, c.gp.as_ref()) {
-                            (Draw::GroundProj(_), Some(gp)) => gp.blend,
-                            _ => c.blend,
-                        };
-                        blend_class(b, false).unwrap_or(class) == 4
+                        !matches!(
+                            c.draw,
+                            Draw::Dist | Draw::VuDist(..) | Draw::DistRing | Draw::DistModel(_) | Draw::DistMorph(_)
+                        ) && {
+                            let b = match (&c.draw, c.gp.as_ref()) {
+                                (Draw::GroundProj(_), Some(gp)) => gp.blend,
+                                _ => c.blend,
+                            };
+                            blend_class(b, false).unwrap_or(class) == 4
+                        }
                     });
                 let breaking = break_before(breaks, next_break, key).is_some();
                 if below && (!sub || breaking) {
@@ -2998,7 +3014,8 @@ impl EffectsGpu {
     }
 }
 
-/// EffectsGpu::floor_pipe: a full-view triangle of zero under BlendOperation::Max (colour only), with no bindings, so
+/// EffectsGpu::floor_pipe: a full-view triangle of zero under BlendOperation::Max (alpha too, as the 8-bit target
+/// clamped it), with no bindings, so
 /// the element passes' groups stay bound.
 fn floor_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3047,7 +3064,7 @@ fn floor_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::R
             targets: &[Some(wgpu::ColorTargetState {
                 format,
                 blend: Some(wgpu::BlendState { color: max, alpha: max }),
-                write_mask: wgpu::ColorWrites::COLOR,
+                write_mask: wgpu::ColorWrites::ALL,
             })],
         }),
         multiview_mask: None,

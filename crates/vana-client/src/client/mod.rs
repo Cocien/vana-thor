@@ -23003,7 +23003,13 @@ impl ApplicationHandler for App {
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default());
         // Zone, posing and mip pipelines are compiled now, off this thread.
-        gpu.warm(&[config.format]);
+        // Tone Mapping's float world (render/tonemap.rs) too while the row is on: its zone pipelines are not compiled on
+        // the first zone's frame.
+        if crate::enhanced::Enhanced::of(&self.cfg).tone_mapping != 0 {
+            gpu.warm(&[config.format, crate::render::tonemap::HDR_FORMAT]);
+        } else {
+            gpu.warm(&[config.format]);
+        }
         window.request_redraw();
         self.next_frame = Some(Instant::now());
         self.gfx = Some(Gfx { window, gpu, surface, config, depth, egui_ctx, egui_state, egui_renderer });

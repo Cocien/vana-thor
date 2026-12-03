@@ -21,6 +21,9 @@ pub const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 pub const KNEE: f32 = 0.85;
 pub const WHITE: f32 = 2.5;
 
+/// The largest scene value the curves and the upscaler's input take (gamma space): past both whites, finite.
+pub const MAX: f32 = 64.0;
+
 /// Filmic's knee and white, in linear units (gamma 2.2 undone; 1.0 = retail's white).
 pub const FILMIC_KNEE: f32 = 0.5;
 pub const FILMIC_WHITE: f32 = 8.0;
@@ -28,7 +31,7 @@ pub const FILMIC_WHITE: f32 = 8.0;
 /// The curves in WGSL: `tonemap(c, op)` on a gamma-space colour (op 0 returns it as it is; the caller clamps).
 pub fn wgsl() -> String {
     format!(
-        "const TM_KNEE: f32 = {KNEE:?};\nconst TM_WHITE: f32 = {WHITE:?};\nconst TM_FILMIC_KNEE: f32 = {FILMIC_KNEE:?};\nconst TM_FILMIC_WHITE: f32 = {FILMIC_WHITE:?};\n{WGSL}"
+        "const TM_KNEE: f32 = {KNEE:?};\nconst TM_WHITE: f32 = {WHITE:?};\nconst TM_FILMIC_KNEE: f32 = {FILMIC_KNEE:?};\nconst TM_FILMIC_WHITE: f32 = {FILMIC_WHITE:?};\nconst TM_MAX: f32 = {MAX:?};\n{WGSL}"
     )
 }
 
@@ -56,7 +59,8 @@ fn tm_filmic(c: vec3<f32>) -> vec3<f32> {
     return pow(f, vec3<f32>(1.0 / 2.2));
 }
 fn tonemap(c0: vec3<f32>, op: f32) -> vec3<f32> {
-    let c = max(c0, vec3<f32>(0.0));
+    // Finite and not below black: a half that overflowed (stacked DESTCOLOR layers) would make NaN of the scaling.
+    let c = clamp(c0, vec3<f32>(0.0), vec3<f32>(TM_MAX));
     if (op > 1.5) { return tm_filmic(c); }
     if (op > 0.5) { return tm_neutral(c); }
     return c0;

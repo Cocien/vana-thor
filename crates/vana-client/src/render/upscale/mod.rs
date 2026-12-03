@@ -537,6 +537,8 @@ impl Upscale {
         u.extend_from_slice(&vp.to_cols_array());
         u.extend_from_slice(&prev_vp.to_cols_array());
         u.extend_from_slice(&[size[0] as f32, size[1] as f32, REACTIVE_SCALE, COMPOSITION_SCALE]);
+        let hdr = scene.texture().format() == crate::render::tonemap::HDR_FORMAT;
+        u.extend_from_slice(&[hdr as u32 as f32, 0.0, 0.0, 0.0]);
         gpu.queue.put(&self.prep_uniform, 0, bytemuck::cast_slice(&u));
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {

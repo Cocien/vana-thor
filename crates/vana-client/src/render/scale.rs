@@ -23,7 +23,9 @@ struct VOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32> };
     o.uv = vec2<f32>(p.x, 1.0 - p.y);
     return o;
 }
-fn tap(uv: vec2<f32>) -> vec3<f32> { return textureSampleLevel(tex, samp, uv, 0.0).rgb; }
+// Clamped finite (Tone Mapping's float scene: a half that overflowed would make NaN of the filters; the 8-bit scene
+// is always inside).
+fn tap(uv: vec2<f32>) -> vec3<f32> { return clamp(textureSampleLevel(tex, samp, uv, 0.0).rgb, vec3<f32>(0.0), vec3<f32>(64.0)); }
 // Box over the footprint: n x n bilinear taps per axis, n = ceil(src / dst).
 fn down(uv: vec2<f32>) -> vec3<f32> {
     let n = clamp(ceil(u.src / u.dst), vec2<f32>(1.0), vec2<f32>(8.0));
@@ -105,7 +107,12 @@ fn finish(c: vec3<f32>) -> vec4<f32> {
         c = up(i.uv);
     }
     // lcd.w: the source is the upscaler's linear output (render/upscale), filtered linear and encoded here.
+    // lcd.w 2: Tone Mapping's float scene, which the upscaler's input held as c / (1 + max(c)) (render/upscale
+    // prep.wgsl, FSR 3.1 taking values up to 1); undone first.
     if (u.lcd.w > 0.5) {
+        if (u.lcd.w > 1.5) {
+            c = c / max(1.0 - max(c.r, max(c.g, c.b)), 1.0 / 64.0);
+        }
         c = pow(max(c, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
     } else if (u.fsr.z > 0.5) {
         c = srgb_encode(c);
@@ -408,7 +415,14 @@ impl SceneScale {
             on,
             strip,
             extra,
-            upscaled.is_some() as u32 as f32,
+            // 2: the upscaler's input was compressed (Tone Mapping's float scene, upscale prep.wgsl).
+            if upscaled.is_none() {
+                0.0
+            } else if self.hdr {
+                2.0
+            } else {
+                1.0
+            },
             0.0,
             0.0,
             0.0,
