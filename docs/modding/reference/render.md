@@ -28,7 +28,7 @@ end
 | [`render.camera_distance()`](#rendercamera_distance) | The camera distance scale (1 the game's). |
 | [`render.set_camera_distance(scale)`](#renderset_camera_distance) | Sets the camera distance scale. |
 | [`render.camera()`](#rendercamera) | The camera's settings and where it is. |
-| [`render.set_camera(camera)`](#renderset_camera) | Changes the camera's distance, limit, speed and battle distance. |
+| [`render.set_camera(camera)`](#renderset_camera) | Changes the camera's distance, limit, speed, battle distance and extras (true zoom, lock, offset, view reset). |
 | [`render.photo()`](#renderphoto) | Photo mode's camera and playback, or `nil` while it is off. |
 | [`render.set_photo(photo)`](#renderset_photo) | Turns photo mode on or off, or moves its camera. |
 | [`render.photo_shots()`](#renderphoto_shots) | Photo mode's saved shots. |
@@ -317,6 +317,10 @@ The camera's settings and where it is now, as drawn.
 | `speed` | `number` | The scale of how fast the camera keys turn and raise the camera (1 unless a mod set it). |
 | `battle_distance` | `number?` | The distance used while engaged; `nil` when none is set. |
 | `first_person` | `boolean` | Whether the camera is in first person. |
+| `zoom` | `string` | `"game"` or `"distance"`, as set with `render.set_camera`. |
+| `lock` | `boolean` | Whether the camera is locked to the character. |
+| `offset_x`, `offset_y` | `number` | Where the character sits on screen, percent of the screen's height right of and above the middle. |
+| `view_reset` | `boolean` | Whether the controller's Change View button swings the camera behind. |
 | `eye` | `{x, y, z}` | The camera's position, in world coordinates. |
 | `look` | `{x, y, z}` | The point it looks at, in world coordinates. |
 
@@ -353,10 +357,14 @@ camera down, or pull out automatically in battle.
 | `max_distance` | `number` | unchanged | The largest distance scale allowed, clamped to 0.5..10 (3 to start with). A current distance above it is pulled in to it. |
 | `speed` | `number` | unchanged | How fast the camera keys turn and raise the camera, as a scale: clamped to 0.1..5 (1 to start with). |
 | `battle_distance` | `number` or `false` | unchanged | The distance scale while engaged (clamped to 0.5..10, and to `max_distance` when used): the camera moves to it on engaging and back to the earlier distance on disengaging. `false` removes it. |
+| `zoom` | `string` | unchanged | `"distance"`: the mouse wheel and the zoom keys move the camera nearer and farther (a notch is 10 %, within 0.5 .. `max_distance`) and leave the field of view alone; both zoom keys at once ease it back to 1. `"game"` (to start with): they narrow and widen the field of view, as the game does. |
+| `lock` | `boolean` | unchanged | `true`: the camera goes with the character at once as it moves, instead of easing after it and swinging round as it sets off and stops; slopes and stairs don't tilt it. Pulled in by a wall, it eases back out to the game's distance. `false` (to start with): the game's camera. |
+| `offset_x`, `offset_y` | `number` | unchanged | Where the character sits on screen: percent of the screen's height right of (negative: left of) and above (negative: below) the middle, clamped to -45..45 (0 to start with). The camera moves aside by a share of its distance, so the character keeps its place at any zoom, and stops short of walls. It eases back to the middle in first person, while locked on, in events and in photo mode. |
+| `view_reset` | `boolean` | unchanged | `true`: the controller's Change View button swings the camera round behind the character, as Home does, instead of going to first person (in first person or locked on it still toggles). The keyboard's first-person key is unchanged. `false` (to start with): the game's. |
 
 **Returns** nothing.
 
-**Errors** A conversion error when a field has the wrong type (for example `battle_distance = true`).
+**Errors** A conversion error when a field has the wrong type (for example `battle_distance = true`); `zoom must be "distance" or "game"` for any other `zoom`.
 
 **Example**
 
@@ -367,7 +375,8 @@ render.set_camera({ max_distance = 5, battle_distance = 4, speed = 0.8 })
 
 Queued: applied after the mod phase, limits first, so a `distance` given in the same call is clamped to the new
 `max_distance`. Setting or removing `battle_distance` while engaged moves the camera at once. The settings last until
-logout, also after the mod unloads.
+logout, also after the mod unloads: a mod that turns on `zoom`, `lock`, an offset or `view_reset` should turn them off
+again when it is turned off or unloaded, as the bundled Camera Range mod does.
 
 ## Photo mode
 

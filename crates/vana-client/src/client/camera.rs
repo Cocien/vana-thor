@@ -29,6 +29,10 @@ const FIRST_FOCAL: f32 = 280.0;
 /// A wheel notch zooms as one retail frame of the keys (2 ticks) *(inf: FUN_10253af0)*.
 const WHEEL_FOCAL: f32 = FOCAL_RATE * 2.0;
 
+/// True zoom: the keys' log-rate of the distance a tick, and a wheel notch's factor (+ in).
+const DIST_RATE: f32 = 0.012;
+const WHEEL_DIST: f32 = 0.9;
+
 /// The free camera's state beyond the eye and look in `World::cam`.
 #[derive(Default)]
 pub struct State {
@@ -84,6 +88,60 @@ pub struct State {
     /// The focal a camera path left (FUN_10015290), and config 0x49 then: it holds until the zoom or the config
     /// changes it.
     held: Option<(f32, u32)>,
+    /// Ours, each off until a mod turns it on (render.set_camera; the Camera Range mod's extras): the wheel and zoom
+    /// keys move the drawn eye nearer and farther and keep the focal (true zoom); the camera goes with the player at
+    /// once (lock); where the player sits on screen, in screen heights right of and above the middle (offset); the
+    /// controller's Change View swings the camera behind as Home does (view_reset).
+    pub extras: Extras,
+    /// The offset in force (screen heights): eased toward Extras::offset, and out to none in first person, an event,
+    /// photo mode and the locked camera.
+    off: (f32, f32),
+}
+
+/// The camera extras a mod sets (State::extras); all off is retail.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Extras {
+    pub true_zoom: bool,
+    pub lock: bool,
+    pub offset: (f32, f32),
+    pub view_reset: bool,
+}
+
+/// The farthest the offset goes either way, in screen heights.
+pub const OFFSET_LIMIT: f32 = 0.45;
+
+/// A mod's camera extras (render.set_camera's zoom, lock, offset_x / offset_y, view_reset; only those given).
+pub fn set_extras(
+    w: &mut World,
+    zoom: Option<bool>,
+    lock: Option<bool>,
+    ox: Option<f32>,
+    oy: Option<f32>,
+    reset: Option<bool>,
+) {
+    let e = &mut w.camst.extras;
+    e.true_zoom = zoom.unwrap_or(e.true_zoom);
+    e.lock = lock.unwrap_or(e.lock);
+    e.view_reset = reset.unwrap_or(e.view_reset);
+    let lim = |v: f32| if v.is_finite() { v.clamp(-OFFSET_LIMIT, OFFSET_LIMIT) } else { 0.0 };
+    if let Some(x) = ox {
+        e.offset.0 = lim(x);
+    }
+    if let Some(y) = oy {
+        e.offset.1 = lim(y);
+    }
+}
+
+/// The controller's Change View with view_reset on, in the free third-person camera: Home's swing behind instead of
+/// first person (false: the button keeps the game's toggle).
+pub fn view_reset(w: &mut World) -> bool {
+    if !w.camst.extras.view_reset || w.camst.first || w.locked {
+        return false;
+    }
+    if w.camst.home < 1 {
+        w.camst.home = HOME_TICKS;
+    }
+    true
 }
 
 /// The farthest a mod may set the distance.
@@ -477,9 +535,12 @@ pub fn scene_reset(w: &mut World) {
 pub fn step(w: &mut World, dt: f32, inp: &Inputs) {
     w.camst.posed = false;
     if super::layout::camera(w, dt * 60.0) || super::garden::camera(w, dt * 60.0) {
+        // The Mog House layout's and garden's own cameras: no offset.
         w.camst.prev = w.cam;
+        w.camst.off = (0.0, 0.0);
         return;
     }
+    ease_offset(w, dt * 60.0);
     let ticks = dt * 60.0;
     if !w.camst.started {
         let yaw = w.yaw;
@@ -547,6 +608,44 @@ pub fn step(w: &mut World, dt: f32, inp: &Inputs) {
     drawn_out(w, ticks);
 }
 
+/// Extras::offset's share in force: a tenth of the way a tick toward it, or toward none while the view is not the
+/// free third-person camera (first person, the lock, an event, photo mode).
+fn ease_offset(w: &mut World, ticks: f32) {
+    let free = !w.camst.first && !w.locked && w.photo.is_none() && !super::event::active(w);
+    let to = if free { w.camst.extras.offset } else { (0.0, 0.0) };
+    let k = 1.0 - 0.9f32.powf(ticks);
+    let st = &mut w.camst;
+    let near = |a: f32, b: f32| if (b - a).abs() < 1e-4 { b } else { a + (b - a) * k };
+    st.off = (near(st.off.0, to.0), near(st.off.1, to.1));
+}
+
+/// The view moved sideways and up by the offset in force, so the player sits off the middle (ours, Extras::offset):
+/// eye and look by the same amount, a share of the eye's distance (tan of half the view's height: one screen height
+/// at that distance), so the player keeps the place at any zoom; held 0.2 short of a wall or floor in the way.
+fn offset_view(w: &World, eye: Vec3, look: Vec3, fov_y: f32) -> (Vec3, Vec3) {
+    let (ox, oy) = w.camst.off;
+    if ox == 0.0 && oy == 0.0 {
+        return (eye, look);
+    }
+    let fwd = (look - eye).normalize_or_zero();
+    let right = Vec3::NEG_Y.cross(-fwd).normalize_or_zero();
+    let up = (-fwd).cross(right).normalize_or_zero();
+    if right == Vec3::ZERO || up == Vec3::ZERO {
+        return (eye, look);
+    }
+    // One screen height at the look's depth is 2 tan(fov / 2) d; the camera moves the other way from where the
+    // player is to sit.
+    let span = 2.0 * (fov_y * 0.5).tan() * (look - eye).length();
+    let mut by = -(right * ox + up * oy) * span;
+    if let Some(g) = w.ground.as_ref().filter(|g| !g.is_empty()) {
+        let len = by.length();
+        if let Some(h) = g.cam_ray(eye, eye + by + by / len * 0.2) {
+            by *= (((h - eye).length() - 0.2) / len).clamp(0.0, 1.0);
+        }
+    }
+    (eye + by, look + by)
+}
+
 /// The drawn eye's factor (State::out): the wheel's scale, held 0.5 short of what the look -> drawn eye ray hits; in
 /// at once, out again eased.
 fn drawn_out(w: &mut World, ticks: f32) {
@@ -577,13 +676,25 @@ fn tick(w: &mut World, target: Vec3, player: Vec3, facing: Vec3, chase: bool, in
     let k = 1.0;
     let c = &mut w.cam;
     let start = frame_start.unwrap_or(c.eye);
-    let step = (target - c.look) * 0.25;
-    c.look += step;
-    // Ours: the right drag's mouse look (the character faces the view) carries the eye along with the look across the
-    // ground, so moving never turns the view: left behind, the eye swung the view toward a strafe and the facing with
-    // it (lenonk/vana-client#98). Heights stay retail's.
-    if mouse_look && st.face.is_none() && !st.path_mode {
-        c.eye += Vec3::new(step.x, 0.0, step.z);
+    let lock = st.extras.lock;
+    if lock {
+        // Ours (Extras::lock): the look on the player at once and the eye carried the whole way with it, heights too,
+        // so neither lags, swings round nor tilts on a slope; no path mode (the trail would pull the eye off).
+        let step = target - c.look;
+        c.look = target;
+        if st.face.is_none() {
+            c.eye += step;
+        }
+        (st.path_mode, st.path_n) = (false, 0);
+    } else {
+        let step = (target - c.look) * 0.25;
+        c.look += step;
+        // Ours: the right drag's mouse look (the character faces the view) carries the eye along with the look across
+        // the ground, so moving never turns the view: left behind, the eye swung the view toward a strafe and the
+        // facing with it (lenonk/vana-client#98). Heights stay retail's.
+        if mouse_look && st.face.is_none() && !st.path_mode {
+            c.eye += Vec3::new(step.x, 0.0, step.z);
+        }
     }
     if let Some(off) = st.face {
         c.eye = c.look + off;
@@ -635,6 +746,9 @@ fn tick(w: &mut World, target: Vec3, player: Vec3, facing: Vec3, chase: bool, in
             if spring(c, d_vec, push, k, ground) {
                 st.hold = MANUAL_HOLD;
             }
+            if lock && st.hold == 0 {
+                lock_out(c, ground);
+            }
         }
         st.hold = (st.hold - 1).max(0);
         // Height memory: walking uphill the eye keeps its height above the look.
@@ -656,10 +770,10 @@ fn tick(w: &mut World, target: Vec3, player: Vec3, facing: Vec3, chase: bool, in
             Some(None)
         };
         match hit {
-            Some(Some(_)) if st.hold == 0 && st.path_n >= 4 => (st.path_mode, st.hold) = (true, 0),
+            Some(Some(_)) if !lock && st.hold == 0 && st.path_n >= 4 => (st.path_mode, st.hold) = (true, 0),
             Some(Some(h)) => c.eye = h + (h - c.eye).normalize_or_zero() * WALL_GAP,
             // FUN_1001e320: a point 0.1 or more from the newest.
-            Some(None) if (c.look - st.path[0]).length() >= 0.1 => {
+            Some(None) if !lock && (c.look - st.path[0]).length() >= 0.1 => {
                 st.path = [c.look, st.path[0], st.path[1], st.path[2]];
                 st.path_n = st.path_n.wrapping_add(1);
             }
@@ -771,6 +885,23 @@ fn side_bar(g: &Ground, eye: Vec3, look: Vec3) -> Vec3 {
     out
 }
 
+/// The locked camera's way back out (ours, Extras::lock): pulled in by a wall, the eye eases 1/8 a tick back to the
+/// spring's far rest along the view, stopping 0.5 short of anything behind it.
+fn lock_out(c: &mut LockCam, ground: Option<&Ground>) {
+    let d = (c.eye - c.look).length();
+    if d >= REST_FAR || d < 1e-3 {
+        return;
+    }
+    let dir = (c.eye - c.look) / d;
+    let mut to = d + (REST_FAR - d) * 0.125;
+    if let Some(hit) = ground.and_then(|g| g.cam_ray(c.look, c.look + dir * (to + WALL_GAP))) {
+        to = to.min((hit - c.look).length() - WALL_GAP);
+    }
+    if to > d {
+        c.eye = c.look + dir * to;
+    }
+}
+
 /// The distance spring, one tick, `d_vec` = look - eye before the chase: reeled in beyond 6 (past 100 by half the
 /// excess), pushed out below 3 and to 3 horizontally unless `push` is off; both rests scaled by `k` (the wheel's
 /// distance, ours). True when it pushed (that holds like manual input).
@@ -811,6 +942,14 @@ fn spring(c: &mut LockCam, d_vec: Vec3, push: bool, k: f32, ground: Option<&Grou
 
 /// Section 3: the zoom keys and wheel change the focal length (config 0x49), both keys ease it back to 350.
 fn zoom(w: &mut World, ticks: f32, inp: &Inputs) {
+    if w.camst.extras.true_zoom {
+        let k = scale(&w.camst);
+        let to = dist_step(k, &mut w.camst.zoom_reset, inp, ticks);
+        if to != k {
+            set_dist(w, to);
+        }
+        return;
+    }
     let before = live_focal(w);
     let st = &mut w.camst;
     let f = zoom_step(before, &mut st.zoom_reset, inp, ticks);
@@ -851,6 +990,31 @@ fn zoom_step(mut f: f32, reset: &mut bool, inp: &Inputs, ticks: f32) -> f32 {
         f += inp.wheel * WHEEL_FOCAL;
     }
     f
+}
+
+/// True zoom (ours, Extras::true_zoom): the drawn eye's scale after `ticks` of the zoom keys, the wheel or the
+/// both-keys reset, the focal left alone. In and out go by a share of the distance (a wheel notch 10 %, the keys
+/// about 0.5 to 3 in 2.5 s); both keys ease back to 1 (retail's rest) as the focal's reset does.
+fn dist_step(mut k: f32, reset: &mut bool, inp: &Inputs, ticks: f32) -> f32 {
+    if inp.zoom_in && inp.zoom_out {
+        *reset = true;
+    }
+    if *reset {
+        let gap = 1.0 - k;
+        if gap.abs() < 0.01 {
+            k = 1.0;
+            *reset = false;
+        } else {
+            k += gap * (1.0 - 0.75f32.powf(ticks / 2.0));
+        }
+    } else if inp.zoom_in {
+        k *= (-DIST_RATE * ticks).exp();
+    } else if inp.zoom_out {
+        k *= (DIST_RATE * ticks).exp();
+    } else if inp.wheel != 0.0 {
+        k *= WHEEL_DIST.powf(inp.wheel);
+    }
+    k
 }
 
 /// Section 7: the eye behind the head, the view where the stick points (eased), springing back when released.
@@ -922,12 +1086,15 @@ pub fn view(w: &World) -> Camera {
     // Not glam's lerp (a(1 - t) + bt): a camera at rest must not wobble in the last bit with t.
     let (eye, look) = (s.prev.eye + (c.eye - s.prev.eye) * t, s.prev.look + (c.look - s.prev.look) * t);
     let f = if s.first || w.locked || s.posed || s.out <= 0.0 { 1.0 } else { s.out };
+    let fov_y = crate::dat::title::fov_y(focal(w));
+    let drawn = look + (eye - look) * f;
+    let (drawn, look) = if s.posed { (drawn, look) } else { offset_view(w, drawn, look, fov_y) };
     Camera {
         jitter: glam::Vec2::ZERO,
-        eye: look + (eye - look) * f,
+        eye: drawn,
         target: look,
         up: if s.roll == 0.0 { Vec3::NEG_Y } else { crate::dat::title::up_of(eye, look, s.roll) },
-        fov_y: crate::dat::title::fov_y(focal(w)),
+        fov_y,
     }
 }
 
@@ -957,6 +1124,45 @@ mod tests {
             }
             assert!((f - start - 360.0).abs() < 1.0, "{fps} fps: {}", f - start);
         }
+    }
+
+    /// True zoom: a notch in is 10 % nearer, the keys go the same at any frame rate, both keys come back to 1, and
+    /// nothing else moves it.
+    #[test]
+    fn true_zoom_steps_the_distance() {
+        let mut reset = false;
+        let wheel = |n: f32| Inputs { wheel: n, ..Default::default() };
+        assert!((dist_step(1.0, &mut reset, &wheel(1.0), 1.0) - 0.9).abs() < 1e-6);
+        assert!((dist_step(1.0, &mut reset, &wheel(-2.0), 1.0) - 1.0 / 0.81).abs() < 1e-4);
+        assert_eq!(dist_step(1.7, &mut reset, &Inputs::default(), 1.0), 1.7);
+        for fps in [30.0f32, 144.0] {
+            let mut k = 1.0;
+            for _ in 0..fps as usize {
+                k = dist_step(k, &mut reset, &Inputs { zoom_out: true, ..Default::default() }, 60.0 / fps);
+            }
+            assert!((k - (0.72f32).exp()).abs() < 1e-3, "{fps} fps: {k}");
+            k = dist_step(k, &mut reset, &Inputs { zoom_in: true, zoom_out: true, ..Default::default() }, 60.0 / fps);
+            let mut frames = 0;
+            while reset && frames < 10_000 {
+                k = dist_step(k, &mut reset, &Inputs::default(), 60.0 / fps);
+                frames += 1;
+            }
+            assert!(!reset && k == 1.0, "{fps} fps: {k}");
+        }
+    }
+
+    /// The locked camera eases back out to the far rest after a wall let go, and leaves one already there alone.
+    #[test]
+    fn lock_eases_back_out() {
+        let mut c = LockCam { eye: Vec3::new(2.0, -1.0, 0.0), look: Vec3::new(0.0, -1.0, 0.0) };
+        for _ in 0..200 {
+            lock_out(&mut c, None);
+        }
+        assert!(((c.eye - c.look).length() - REST_FAR).abs() < 0.01);
+        assert!(c.eye.y == -1.0 && c.eye.z == 0.0);
+        let mut far = LockCam { eye: Vec3::new(8.0, 0.0, 0.0), look: Vec3::ZERO };
+        lock_out(&mut far, None);
+        assert_eq!(far.eye, Vec3::new(8.0, 0.0, 0.0));
     }
 
     /// Retail's rotation turns the view the other way from our yaw, and keeps the eye's distance and height.

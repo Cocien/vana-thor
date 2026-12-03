@@ -63,6 +63,14 @@ pub(super) enum Op {
     CameraDistance(f32),
     /// The camera's pan speed scale, farthest wheel distance, distance while engaged (Some(None) clears it).
     Camera(Option<f32>, Option<f32>, Option<Option<f32>>),
+    /// The camera extras, only those given: true zoom, lock, the offset across / up (screen heights), view reset.
+    CameraExtras {
+        zoom: Option<bool>,
+        lock: Option<bool>,
+        x: Option<f32>,
+        y: Option<f32>,
+        reset: Option<bool>,
+    },
     Sound(audio::Sound),
     /// A message to the same mod in the other clients: (mod, the character it is for, text).
     Ipc(String, Option<String>, String),
@@ -1900,6 +1908,7 @@ fn apply(w: &mut World, gu: Option<&super::game_ui::GameUi>, op: Op) {
         Op::Record(m, r) => w.lua.record_req = Some((m, r)),
         Op::CameraDistance(k) => super::camera::set_distance(w, k),
         Op::Camera(speed, max, battle) => super::camera::set_mod(w, speed, max, battle),
+        Op::CameraExtras { zoom, lock, x, y, reset } => super::camera::set_extras(w, zoom, lock, x, y, reset),
         Op::Photo(mod_id, req) => super::photo::apply(w, &mod_id, req),
         Op::Sound(s) => w.lua.sounds.push(s),
         Op::Music(mod_id, m) => {

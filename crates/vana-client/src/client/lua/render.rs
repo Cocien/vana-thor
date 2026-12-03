@@ -228,6 +228,12 @@ pub(super) fn install(lua: &Lua, g: &Table, mod_id: &str) -> mlua::Result<()> {
             out.set("speed", super::super::camera::speed(st))?;
             out.set("battle_distance", st.battle)?;
             out.set("first_person", st.first)?;
+            let e = &st.extras;
+            out.set("zoom", if e.true_zoom { "distance" } else { "game" })?;
+            out.set("lock", e.lock)?;
+            out.set("offset_x", e.offset.0 * 100.0)?;
+            out.set("offset_y", e.offset.1 * 100.0)?;
+            out.set("view_reset", e.view_reset)?;
             let c = super::super::camera::view(w);
             for (k, v) in [("eye", c.eye), ("look", c.target)] {
                 let p = lua.create_table()?;
@@ -251,6 +257,20 @@ pub(super) fn install(lua: &Lua, g: &Table, mod_id: &str) -> mlua::Result<()> {
             super::api::push_op(lua, super::Op::Camera(o.get("speed")?, o.get("max_distance")?, battle))?;
             if let Some(d) = o.get::<Option<f32>>("distance")? {
                 super::api::push_op(lua, super::Op::CameraDistance(d))?;
+            }
+            let zoom = match o.get::<Option<String>>("zoom")?.as_deref() {
+                None => None,
+                Some("distance") => Some(true),
+                Some("game") => Some(false),
+                Some(z) => {
+                    return Err(mlua::Error::runtime(format!("zoom must be \"distance\" or \"game\", not {z:?}")));
+                }
+            };
+            let pct = |k: &str| -> mlua::Result<Option<f32>> { Ok(o.get::<Option<f32>>(k)?.map(|v| v / 100.0)) };
+            let (lock, reset) = (o.get::<Option<bool>>("lock")?, o.get::<Option<bool>>("view_reset")?);
+            let (x, y) = (pct("offset_x")?, pct("offset_y")?);
+            if zoom.is_some() || lock.is_some() || x.is_some() || y.is_some() || reset.is_some() {
+                super::api::push_op(lua, super::Op::CameraExtras { zoom, lock, x, y, reset })?;
             }
             Ok(())
         })?,
