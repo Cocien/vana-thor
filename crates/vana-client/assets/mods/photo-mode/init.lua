@@ -11,6 +11,8 @@ local SECS_DEFAULT = 4
 
 local sel, zone, ticker, starting, hid = 1, nil, nil, false, false
 local RANGE = 50
+-- Sliders moved since the last tick: their new values reach render.photo() only after the mod phase.
+local moved = {}
 
 local function say(t) chat.add("Photo Mode: " .. t) end
 
@@ -61,15 +63,15 @@ local function status(p)
   return n == 0 and "No shots in this zone yet: Add saves the view." or ("%d shot%s in this zone."):format(n, n == 1 and "" or "s")
 end
 
--- The window from the photo camera's state; `keep` names a slider just moved (its new value is applied after this
--- mod phase, so render.photo() still has the old one).
-local function refresh(keep)
+-- The window from the photo camera's state, but for the sliders just moved (render.photo() still has their old
+-- values until the mod phase ends).
+local function refresh()
   local p = render.photo()
   if not p then return end
-  if keep ~= "zoom" then
+  if not moved.zoom then
     ui.update(WIN, "zoom", { at = zoom_at(p.focal), shown = ("%d"):format(math.floor(p.focal + 0.5)) })
   end
-  if keep ~= "roll" then
+  if not moved.roll then
     local r = math.floor(p.roll / ROLL_STEP + 0.5)
     ui.update(WIN, "roll", { at = r + (ROLL_STEPS + 1) / 2, shown = ("%d"):format(r * ROLL_STEP) })
   end
@@ -125,6 +127,7 @@ local function tick()
   end
   starting = false
   refresh()
+  moved = {}
 end
 
 local function start()
@@ -232,7 +235,8 @@ ui.on(WIN, function(_, e)
       stop()
     end
   end
-  refresh(e.kind == "set" and e.id or nil)
+  if e.kind == "set" then moved[e.id] = true end
+  refresh()
 end)
 
 commands.register("photo", function(cmd, arg)
