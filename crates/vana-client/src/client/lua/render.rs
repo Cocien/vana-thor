@@ -1,6 +1,7 @@
 //! Render overrides for mods (docs/lua-mods.md 4.11): how an entity draws (hidden, name, name colour, alpha, tint,
 //! size) and the camera's distance. Looks last while the mod is loaded; the newest mod's wins per entity.
 
+use super::super::photo;
 use super::api::world;
 use mlua::{Lua, Table, Value};
 
@@ -254,6 +255,185 @@ pub(super) fn install(lua: &Lua, g: &Table, mod_id: &str) -> mlua::Result<()> {
             Ok(())
         })?,
     )?;
+    photo_api(lua, &t)?;
     g.set("render", t)?;
+    Ok(())
+}
+
+/// A pose as Lua sees it: x, y, z, yaw / pitch / roll in degrees, focal, focus.
+fn pose_table(lua: &Lua, p: &photo::Pose) -> mlua::Result<Table> {
+    let out = lua.create_table()?;
+    out.set("x", p.eye.x)?;
+    out.set("y", p.eye.y)?;
+    out.set("z", p.eye.z)?;
+    out.set("yaw", p.yaw.to_degrees())?;
+    out.set("pitch", p.pitch.to_degrees())?;
+    out.set("roll", p.roll.to_degrees())?;
+    out.set("focal", p.focal)?;
+    out.set("focus", p.focus)?;
+    Ok(out)
+}
+
+fn degrees(t: &Table, k: &str) -> mlua::Result<Option<f32>> {
+    Ok(t.get::<Option<f32>>(k)?.map(f32::to_radians))
+}
+
+/// The pose fields a table gives (the eye only with all of x, y and z).
+fn pose_fields(t: &Table) -> mlua::Result<photo::Req> {
+    let eye = match (t.get::<Option<f32>>("x")?, t.get::<Option<f32>>("y")?, t.get::<Option<f32>>("z")?) {
+        (Some(x), Some(y), Some(z)) => Some(glam::Vec3::new(x, y, z)),
+        _ => None,
+    };
+    Ok(photo::Req::Set {
+        eye,
+        yaw: degrees(t, "yaw")?,
+        pitch: degrees(t, "pitch")?,
+        roll: degrees(t, "roll")?,
+        focal: t.get("focal")?,
+        focus: t.get("focus")?,
+        speed: t.get("speed")?,
+    })
+}
+
+/// A local look field: a value, false (given back), or absent.
+fn maybe<T: mlua::FromLua>(lua: &Lua, t: &Table, k: &str) -> mlua::Result<Option<Option<T>>> {
+    match t.get::<Value>(k)? {
+        Value::Nil => Ok(None),
+        Value::Boolean(false) => Ok(Some(None)),
+        v => Ok(Some(Some(lua.unpack::<T>(v)?))),
+    }
+}
+
+/// The local looks and the animation hold a set_photo table gives, as requests (none when it gives none).
+fn look_fields(lua: &Lua, t: &Table) -> mlua::Result<Vec<photo::Req>> {
+    let weather = match maybe::<i64>(lua, t, "weather")? {
+        Some(Some(n)) if !(0..photo::WEATHERS as i64).contains(&n) => {
+            return Err(mlua::Error::runtime("weather is a zone weather number, 0..19"));
+        }
+        v => v.map(|v| v.map(|n| n as u16)),
+    };
+    let minute =
+        maybe::<f32>(lua, t, "hour")?.map(|v| v.filter(|h| h.is_finite()).map(|h| (h.rem_euclid(24.0) * 60.0) as u32));
+    let dof = maybe::<f32>(lua, t, "dof")?.map(|v| v.filter(|d| d.is_finite()).map(|d| d.clamp(0.0, 100.0) as u32));
+    let (paused, at) = (t.get::<Option<bool>>("pause")?, t.get::<Option<f32>>("frame")?);
+    let mut r = Vec::new();
+    if weather.is_some() || minute.is_some() || dof.is_some() {
+        r.push(photo::Req::Look { weather, minute, dof });
+    }
+    if paused.is_some() || at.is_some() {
+        r.push(photo::Req::Anim { paused, at });
+    }
+    Ok(r)
+}
+
+/// render.photo / set_photo / photo_shots / set_photo_shots / photo_play: photo mode (client/photo.rs).
+fn photo_api(lua: &Lua, t: &Table) -> mlua::Result<()> {
+    t.set(
+        "photo",
+        lua.create_function(|lua, ()| {
+            let w = world(lua)?;
+            let Some(p) = w.photo.as_ref() else { return Ok(Value::Nil) };
+            let out = pose_table(lua, &p.pose)?;
+            out.set("speed", p.speed)?;
+            out.set("shots", p.shots.len())?;
+            out.set("playing", p.play.is_some())?;
+            out.set("looped", p.play.is_some_and(|q| q.looped))?;
+            out.set("at", p.play.map_or(0.0, |q| q.at))?;
+            out.set("length", photo::length(&p.shots, p.play.is_some_and(|q| q.looped)))?;
+            out.set("mine", p.owner == super::api::mod_id(lua)?)?;
+            // As asked: the drawn ones ease toward these.
+            out.set("weather", p.weather_want)?;
+            out.set("hour", p.minute_want.map(|m| m as f32 / 60.0))?;
+            out.set("dof", p.dof)?;
+            out.set("paused", p.anim.paused)?;
+            out.set("frame", p.anim.at / 60.0)?;
+            Ok(Value::Table(out))
+        })?,
+    )?;
+    t.set(
+        "set_photo",
+        lua.create_function(|lua, v: Value| {
+            let me = super::api::mod_id(lua)?;
+            let reqs = match v {
+                Value::Boolean(false) | Value::Nil => vec![photo::Req::Stop],
+                Value::Boolean(true) => vec![photo::Req::Start],
+                Value::Table(t) => {
+                    let mut r = Vec::new();
+                    match t.get::<Option<bool>>("on")? {
+                        Some(false) => return push(lua, me, vec![photo::Req::Stop]),
+                        Some(true) => r.push(photo::Req::Start),
+                        None => {}
+                    }
+                    r.push(pose_fields(&t)?);
+                    r.extend(look_fields(lua, &t)?);
+                    r
+                }
+                _ => return Err(mlua::Error::runtime("set_photo takes true, false or a pose table")),
+            };
+            push(lua, me, reqs)
+        })?,
+    )?;
+    t.set(
+        "photo_shots",
+        lua.create_function(|lua, ()| {
+            let out = lua.create_table()?;
+            if let Some(p) = world(lua)?.photo.as_ref() {
+                for (i, s) in p.shots.iter().enumerate() {
+                    let r = pose_table(lua, &s.pose)?;
+                    r.set("secs", s.secs)?;
+                    out.set(i + 1, r)?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+    t.set(
+        "set_photo_shots",
+        lua.create_function(|lua, list: Table| {
+            let mut shots = Vec::new();
+            for r in list.sequence_values::<Table>() {
+                let r = r?;
+                let (Some(x), Some(y), Some(z)) = (r.get("x")?, r.get("y")?, r.get("z")?) else {
+                    return Err(mlua::Error::runtime("a shot needs x, y and z"));
+                };
+                shots.push(photo::Shot {
+                    pose: photo::Pose {
+                        eye: glam::Vec3::new(x, y, z),
+                        yaw: degrees(&r, "yaw")?.unwrap_or(0.0),
+                        pitch: degrees(&r, "pitch")?.unwrap_or(0.0),
+                        roll: degrees(&r, "roll")?.unwrap_or(0.0),
+                        focal: r.get::<Option<f32>>("focal")?.unwrap_or(350.0),
+                        focus: r.get::<Option<f32>>("focus")?.unwrap_or(5.0),
+                    },
+                    secs: r.get::<Option<f32>>("secs")?.unwrap_or(photo::SECS_DEFAULT),
+                });
+            }
+            let me = super::api::mod_id(lua)?;
+            push(lua, me, vec![photo::Req::Shots(shots)])
+        })?,
+    )?;
+    t.set(
+        "photo_play",
+        lua.create_function(|lua, v: Value| {
+            let req = match v {
+                Value::Boolean(false) => photo::Req::Play(None),
+                Value::Nil | Value::Boolean(true) => photo::Req::Play(Some((0, false))),
+                Value::Table(t) => {
+                    let from = (t.get::<Option<i64>>("from")?.unwrap_or(1).max(1) - 1) as usize;
+                    photo::Req::Play(Some((from, t.get::<Option<bool>>("loop")?.unwrap_or(false))))
+                }
+                _ => return Err(mlua::Error::runtime("photo_play takes true, false or {from, loop}")),
+            };
+            let me = super::api::mod_id(lua)?;
+            push(lua, me, vec![req])
+        })?,
+    )?;
+    Ok(())
+}
+
+fn push(lua: &Lua, me: String, reqs: Vec<photo::Req>) -> mlua::Result<()> {
+    for r in reqs {
+        super::api::push_op(lua, super::Op::Photo(me.clone(), r))?;
+    }
     Ok(())
 }

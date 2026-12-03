@@ -679,6 +679,26 @@ function render.camera() end
 ---@param camera {distance: number?, max_distance: number?, speed: number?, battle_distance: number|false|nil} 
 function render.set_camera(camera) end
 
+--- Photo mode, or nil while it is off: the photo camera's pose {x, y, z (the eye), yaw, pitch, roll (degrees; pitch up positive), focal (zoom: the game camera's focal length, 100..1600, 350 the game's default), focus (how far ahead the view's target point is, 0.5..50: depth of field focuses there)}, with the local looks weather (0..19, nil: the server's), hour (0..24, nil: the server's), dof (percent, nil: the setting's), our character's held pose (paused, frame: seconds past the hold), speed (the flying speed's scale), shots (how many), playing, looped, at (seconds into playback), length (playback's seconds) and mine (whether this mod turned it on).
+---@return {x: number, y: number, z: number, yaw: number, pitch: number, roll: number, focal: number, focus: number, weather: integer?, hour: number?, dof: integer?, paused: boolean, frame: number, speed: number, shots: integer, playing: boolean, looped: boolean, at: number, length: number, mine: boolean}?
+function render.photo() end
+
+--- Turns photo mode on (true) or off (false), or changes it (a table: on, then any of x, y, z (all three), yaw, pitch, roll, focal, focus, speed; and the looks only this client draws: weather (a zone weather number 0..19, at most one change drawn a second), hour (0..24, a fixed time of day for the light and sky, swept to rather than jumped), dof (a depth of field strength, 0..100, on adapters with Enhanced Graphics), each false to give the server's or the setting's back; pause (true holds our character's animation, false lets it go) and frame (seconds past the hold, 0..4, the held pose moved on)). Nothing of it is sent; it goes when photo mode ends. While it is on the movement keys or left stick fly a free camera, the camera keys, right stick or a mouse drag turn it, Q / E go down / up (with the default control type), the wheel zooms and Shift / B held flies slowly; the character stands and nothing is sent to the server. The eye stays within 50 of the character. Only the mod that turned it on changes it; any mod may turn it off. Setting a pose field stops playback (the speed alone does not). It ends on its own at an event or talk, zoning, K.O., fishing, the Mog House layout or garden, and when the mod is unloaded or suspended. Applied after the mod's code runs (render.photo() shows it from the next frame on).
+---@param photo boolean|{on: boolean?, x: number?, y: number?, z: number?, yaw: number?, pitch: number?, roll: number?, focal: number?, focus: number?, speed: number?, weather: integer|false|nil, hour: number|false|nil, dof: number|false|nil, pause: boolean?, frame: number?} 
+function render.set_photo(photo) end
+
+--- Photo mode's shots (saved poses) in order: each a pose as render.photo() gives it with secs (the time from it to the next). Empty while photo mode is off.
+---@return {x: number, y: number, z: number, yaw: number, pitch: number, roll: number, focal: number, focus: number, secs: number}[]
+function render.photo_shots() end
+
+--- Replaces photo mode's shots (at most 64): each {x, y, z, yaw, pitch, roll, focal, focus, secs} (degrees; focus default 5; secs 0.5..60, default 4). Kept as given: a shot farther than 50 from the character is drawn with the eye held 50 from it. Stops playback.
+---@param shots {x: number, y: number, z: number, yaw: number?, pitch: number?, roll: number?, focal: number?, focus: number?, secs: number?}[] 
+function render.set_photo_shots(shots) end
+
+--- Plays the shots (two or more): the camera moves along a smooth path through them, starting at rest and, not looped, ending at rest (looped, it goes round from the last to the first). true plays from the first, {from (1-based), loop} from a shot, false stops. Flying the camera stops it too.
+---@param play boolean|{from: integer?, loop: boolean?} 
+function render.photo_play(play) end
+
 --- Plays a sound file from the mod's folder (16-bit PCM WAV, mono or stereo, any rate; or a game SeWave file) at the effects volume.
 ---@param path string 
 ---@param volume? number 0..1, default 1

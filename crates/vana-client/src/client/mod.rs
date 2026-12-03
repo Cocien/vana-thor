@@ -86,6 +86,7 @@ pub mod neural;
 mod notes;
 mod padcfg;
 pub(crate) mod perf;
+mod photo;
 mod portrait;
 pub mod script;
 pub mod select;
@@ -8552,6 +8553,14 @@ struct World {
     unlock_ticks: f32,
     /// The free camera's state (camera.rs), and our status last frame.
     camst: camera::State,
+    /// Photo mode (photo.rs, ours): a mod's free camera while it is on, and the local weather whose effects it set.
+    photo: Option<photo::Photo>,
+    photo_fx: Option<u16>,
+    /// The weather folder the effects loaded for it.
+    photo_fx_tag: Option<[u8; 4]>,
+    /// The wet ground as it was before photo mode's weather, and whether our animation was held last frame.
+    photo_wet: Option<(f32, f32)>,
+    photo_held: bool,
     last_status: u8,
     auto_lock: bool,
     /// The closest auto-target (config closest_auto_target) and its state.
@@ -11430,6 +11439,11 @@ impl App {
                             lock_posed: false,
                             unlock_ticks: 0.0,
                             camst: camera::State::new(),
+                            photo: None,
+                            photo_fx: None,
+                            photo_fx_tag: None,
+                            photo_wet: None,
+                            photo_held: false,
                             last_status: 0,
                             auto_lock: true,
                             closest: target::Closest::new(self.cfg.closest_auto_target),
@@ -12080,7 +12094,7 @@ impl App {
                         world.lamps = Default::default();
                         if let Some(l) = fx {
                             world.effects.load_area(l);
-                            let tag = world.effects.weather_tag(event::weather(world));
+                            let tag = world.effects.weather_tag(photo::weather(world));
                             world.effects.set_weather(tag, 0.0);
                             event::weather_reloaded(world, tag);
                         }
@@ -12581,7 +12595,7 @@ impl App {
             w.area_ease.clear();
             if let Some(l) = fx {
                 w.effects.switch_zone(l, true);
-                let tag = w.effects.weather_tag(event::weather(w));
+                let tag = w.effects.weather_tag(photo::weather(w));
                 w.effects.set_weather(tag, 0.0);
                 event::weather_reloaded(w, tag);
             }
@@ -13734,7 +13748,10 @@ impl App {
                     let tag = world.effects.weather_tag(w);
                     event::weather_object(world, crate::dat::generator::fourcc(tag), secs);
                     world.weather = w;
-                    world.effects.set_weather(tag, secs);
+                    // Photo mode's local weather keeps its effects; the server's come back when it ends.
+                    if world.photo_fx.is_none() {
+                        world.effects.set_weather(tag, secs);
+                    }
                 }
                 NetEvent::Assist { player, target: t } => target::assist(world, player, t),
                 // FUN_10098710: tables 0..7 only; the owned bits, then the seen bits (keyitems::Seen).
@@ -15029,11 +15046,14 @@ impl App {
         if self.keys.contains(&KeyCode::KeyW) || (self.left_down && self.dragging) {
             ay = -1.0;
         }
+        // Photo mode flies on the axes as given, before resting, a root or a move lock holds the character.
+        let photo_mv = (ax, ay);
         // FUN_10157fa0 (config 0x46, on by default): a push past 0.5 on a movement axis stands a resting character
         // up once per push: "/heal off" healing (which also ends a logout), "/sit off", "/sitchair off". The body
         // stays down until the server stands it.
         let resting = matches!(world.my_motion.status, 7 | 0x21 | 0x2f | 0x3f..=0x53);
-        if (ax.abs() > 0.5 || ay.abs() > 0.5) && !in_event {
+        // Not in photo mode: flying the photo camera must not stand a seated character up.
+        if (ax.abs() > 0.5 || ay.abs() > 0.5) && !in_event && world.photo.is_none() {
             if !self.stand_sent && resting && world.game.get(0x46) != 0 {
                 let cmd = match world.my_motion.status {
                     7 | 0x21 => "/heal off",
@@ -15079,11 +15099,41 @@ impl App {
             }
             (ax, ay, cx, cy, px, py) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         }
+        // Photo mode (ours) takes the movement and camera inputs, Q / E (0xa9 / 0xaa: down / up), the wheel and
+        // Shift / B held (slow): the character stands, nothing carries it, and the game camera rests under the photo camera.
+        photo::sync_weather(world);
+        if world.photo.is_some() {
+            let (up, down, slow) = (
+                self.input.test(0xaa, input::mode::HELD),
+                self.input.test(0xa9, input::mode::HELD),
+                self.input.test(0x9c, input::mode::HELD),
+            );
+            let sense = |id: u16, ours: u8| match ours {
+                1 => 1.0,
+                2 => -1.0,
+                _ if world.game.get(id) == 1 => -1.0,
+                _ => 1.0,
+            };
+            let larger = |k: f32, ks: f32, p: f32, ps: f32| if k.abs() >= p.abs() { k * ks } else { p * ps };
+            let fly = photo::Fly {
+                mv: photo_mv,
+                look: (
+                    larger(cx, sense(0x8b, world.cam_keys[1]), px, sense(0x8b, 0)),
+                    larger(cy, sense(0x8c, world.cam_keys[0]), py, sense(0x8c, 0)),
+                ),
+                rise: up as i32 as f32 - down as i32 as f32,
+                wheel: std::mem::take(&mut self.wheel),
+                slow,
+            };
+            photo::step(world, &fly, dt);
+            (ax, ay, cx, cy, px, py) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            (world.autorun, world.follow) = (false, None);
+        }
         // Control type 2 (config 0x42, the default), free camera: Shift / B held is a strafe lock (0x9c, player +0xfb):
         // the camera keeps its offset, its keys and Q / E are off and the heading stays. Q / E turn the player (0xaa /
         // 0xa9, FUN_10253a60 / FUN_102539f0) while the camera axes are idle.
         let type2 = world.game.get(0x42) == 2 && !world.locked;
-        let face_cam = type2 && !world.camst.first && self.input.test(0x9c, input::mode::HELD);
+        let face_cam = type2 && !world.camst.first && world.photo.is_none() && self.input.test(0x9c, input::mode::HELD);
         // First person, free (FUN_100a6240 from 0x100a70ae, every control type): tank controls. Stick X turns the
         // heading 2 degrees a tick at full tilt, Y moves along it (back is the same speed, still facing forward); 0x9c
         // held with |X| > 0.01 (vt+0x344(1)) moves X sideways instead and the heading stays. Not with /follow, which
@@ -15103,7 +15153,15 @@ impl App {
             let f = Vec3::new(h.sin(), 0.0, h.cos());
             -f * ay + if fp_side { f.cross(Vec3::NEG_Y) * ax } else { Vec3::ZERO }
         };
-        let turn = if type2 && !face_cam && cx == 0.0 && cy == 0.0 && px == 0.0 && py == 0.0 && ax == 0.0 {
+        let turn = if type2
+            && world.photo.is_none()
+            && !face_cam
+            && cx == 0.0
+            && cy == 0.0
+            && px == 0.0
+            && py == 0.0
+            && ax == 0.0
+        {
             self.input.test(0xaa, input::mode::HELD) as i32 as f32
                 - self.input.test(0xa9, input::mode::HELD) as i32 as f32
         } else {
@@ -15113,7 +15171,7 @@ impl App {
         if !in_event && self.input.test(0x45, input::mode::PRESS) {
             world.walk = !world.walk;
         }
-        if !in_event && self.input.test(0x1c, input::mode::PRESS) {
+        if !in_event && world.photo.is_none() && self.input.test(0x1c, input::mode::PRESS) {
             world.autorun = !world.autorun;
             world.autorun_dir = Vec3::ZERO;
             world.mod_run = false;
@@ -15332,14 +15390,15 @@ impl App {
             v7: if still { 0.0 } else { v7 },
             turn: turn_delta,
             face_cam,
-            zoom_in: self.input.test(0x4f, input::mode::HELD),
-            zoom_out: self.input.test(0x50, input::mode::HELD),
-            home: self.input.test(0x51, input::mode::HELD),
+            // Not in photo mode: the zoom and home keys would move the game camera unseen under it.
+            zoom_in: world.photo.is_none() && self.input.test(0x4f, input::mode::HELD),
+            zoom_out: world.photo.is_none() && self.input.test(0x50, input::mode::HELD),
+            home: world.photo.is_none() && self.input.test(0x51, input::mode::HELD),
             wheel: std::mem::take(&mut self.wheel),
             ..Default::default()
         };
         // First / third person (0x10: Num5, compact V; FUN_100a4580): SE 0014. The dead are third person.
-        if !in_event && !world.dead() && self.input.test(0x10, input::mode::PRESS) {
+        if !in_event && !world.dead() && world.photo.is_none() && self.input.test(0x10, input::mode::PRESS) {
             camera::toggle_first(world);
             world.sounds.push(14);
         }
@@ -16340,6 +16399,11 @@ impl App {
         match () {
             // The map's input context (0x26) has no camera functions; its drag scrolls the map.
             _ if world.map.is_some() || world.cnq.is_some() => {}
+            // Photo mode: the drag turns its camera, in the third-person camera's sense and turning speed.
+            _ if world.photo.is_some() => {
+                let (ix, iy) = (inv(world, 0x8b), inv(world, 0x8c));
+                photo::look(world, -(dx * 0.008 * ix) as f32, (dy * 0.005 * iy) as f32);
+            }
             // Mouse/Cam. 0x8b / 0x8c invert the third-person camera's X / Y (FUN_1001e030).
             // Down is positive as retail's mode-5 axis 7 (FUN_10122590, the pointer below the drag's start); with
             // 0x8c on, the default, down raises the eye as the camera keys do.
@@ -16542,6 +16606,10 @@ impl App {
     }
 
     fn camera(world: &World) -> Camera {
+        // Photo mode's camera stands apart from the game's: no shake.
+        if let Some(c) = photo::camera(world) {
+            return c;
+        }
         let mut c = rig_camera(world).or_else(|| event::camera(world)).unwrap_or_else(|| camera::view(world));
         world.camst.shake.apply(&mut c);
         c
@@ -21097,7 +21165,8 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
     } else {
         None
     };
-    let ev_clock = event::clock(w);
+    // Photo mode's local hour is drawn as an event's held clock is.
+    let ev_clock = event::clock(w).or_else(|| photo::clock(w));
     // The Lua HUD's portraits: each wanted actor's face camera (client/portrait.rs).
     portrait_cams.extend(
         w.lua
@@ -21143,7 +21212,8 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
     let zw = w.zone_weather.as_ref();
     if let (true, Some((t, at))) = (zw.is_some() || w.zone.is_some(), w.clock) {
         // Op 0x77 sets the hour and weather while an event runs.
-        let ev_weather = w.event.as_ref().and_then(|l| l.st.weather);
+        // Photo mode's local weather stands alone as op 0x77's does.
+        let ev_weather = w.event.as_ref().and_then(|l| l.st.weather).or(w.photo.as_ref().and_then(|p| p.weather));
         let clock = crate::dat::weather::vana_minute(t, at.elapsed().as_secs_f32());
         // The zone's `@ini` (scheduler ops 0xc0 / 0xc3): a fixed sky time stands in for the clock in the light and the
         // weather keys (W+0x1c8 in FUN_10187720 / FUN_10189c60), and the sun's path tilts.
@@ -21409,6 +21479,15 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     // and our place.
     let (fish, my_pos) = (fishing::any_fishing_status(w.my_motion.status) && w.my_model_up(), w.pos);
     let put_away: HashSet<u32> = w.actors.keys().copied().filter(|id| fishrod::put_away(w, *id)).collect();
+    // Photo mode's held animation of our character: the queues at the hold and the scrub point.
+    let mut held_anim = w.photo.as_mut().filter(|p| p.anim.paused).map(|p| (p.anim.snap.take(), p.anim.at));
+    // Let go (or photo mode over): the status motion is picked again, as what the frame queued while held is gone.
+    if std::mem::replace(&mut w.photo_held, held_anim.is_some())
+        && held_anim.is_none()
+        && let Some(a) = w.actors.get_mut(&me)
+    {
+        a.status_blank();
+    }
     for (id, a) in w.actors.iter_mut() {
         // A changed look goes up in the background; the swap is one frame, the old model drawn till then.
         if let Some(nx) = a.next.clone()
@@ -21632,6 +21711,11 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         // FUN_1001a3e0: the queues' fades and frames.
         a.q.tick(ticks);
+        if *id == me
+            && let Some((snap, at)) = held_anim.as_mut()
+        {
+            photo::hold_anim(snap, Arc::as_ptr(&ch) as usize, *at, &mut a.q);
+        }
         // FUN_100cb400: per region, a leader frame in (0, ours] becomes ours.
         if let Some(lf) = leads.get(id) {
             for (l, &f) in a.q.regions.iter_mut().zip(lf) {
@@ -22088,6 +22172,11 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         a.q_layers = layers;
     }
+    if let Some((snap, _)) = held_anim
+        && let Some(p) = w.photo.as_mut()
+    {
+        p.anim.snap = snap;
+    }
     // Test 6: the occlusion results, a frame or two late, drop actors hidden behind scenery.
     r.occl.results.retain(|id, _| visible.contains(id));
     visible.retain(|id| r.occl.results.get(id) != Some(&false));
@@ -22333,7 +22422,7 @@ fn draw_scene(
     r.set_sway(
         dt * 60.0,
         steps,
-        crate::dat::zone::SWAY_TAGS.iter().position(|t| *t == crate::dat::weather::weather_tag(w.weather)),
+        crate::dat::zone::SWAY_TAGS.iter().position(|t| *t == crate::dat::weather::weather_tag(photo::weather(w))),
     );
     // FUN_1001d240's helper target for faded actors (drawn opaque, then blended as one quad), composited after the
     // effects (draw_effects' end) as retail's sorted transparent list puts them over what is behind them.
@@ -22655,8 +22744,9 @@ fn world_overlays(
     // fades: only those turned on, and nothing made while all are off.
     // The ground soaks while it rains on us (render/rain.rs) and dries off after; a new zone starts as its weather.
     // Followed with the effect off too, so turning it on after a shower finds the ground as wet as it is.
-    w.wetness.step(crate::render::rain::rains(event::weather(w)), wf.dt, w.zone);
-    let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    w.wetness.step(crate::render::rain::rains(photo::weather(w)), wf.dt, w.zone);
+    let mut want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    want.dof = photo::dof(w, want.dof);
     // The weather particles (render/weatherfx.rs) ease in and out with the weather (the tag table in force names
     // it), the settings and the sky; they stay drawn while they fade out after the setting is turned off.
     let view = crate::render::weatherfx::View {
@@ -22664,14 +22754,14 @@ fn world_overlays(
         forward: camera.target - camera.eye,
         outdoors: r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed),
     };
-    w.air.step(w.effects.weather_tag(event::weather(w)), w.zone, want.air, wf.dt, view);
+    w.air.step(w.effects.weather_tag(photo::weather(w)), w.zone, want.air, wf.dt, view);
     if let Some(l) = &r.lighting {
         w.air.light = crate::render::weatherfx::light_of(l);
     }
     // The volumetric fog (render/volfog.rs): its mist eases with the weather, its halos with their lamps (the nearest,
     // from the last scan), and all of it with the setting; drawn while it fades out after the setting goes off.
     if want.vol != 0 || w.vol.shows() {
-        let tag = w.effects.weather_tag(event::weather(w));
+        let tag = w.effects.weather_tag(photo::weather(w));
         w.vol.step(tag, w.zone, want.vol, &w.lamps.halos, (camera.eye, camera.target - camera.eye), w.pos.y, wf.dt);
     }
     if want.any() || w.air.shows() || w.vol.shows() {

@@ -31,6 +31,6 @@
 ]
 "Screen & Client" = [
     "auto-advance", "calculator", "camera-range", "client-tweaks", "clock", "countdowns", "cutscene-speed",
-    "dialogue-bubbles", "entity-styles", "hide-rules", "list-trimmer", "look-changer", "music-picker", "quick-play",
-    "screen-capture", "screen-notes", "visual-tweaks", "web-search", "window-placement",
+    "dialogue-bubbles", "entity-styles", "hide-rules", "list-trimmer", "look-changer", "music-picker", "photo-mode",
+    "quick-play", "screen-capture", "screen-notes", "visual-tweaks", "web-search", "window-placement",
 ]

@@ -2544,6 +2544,53 @@
     },
     {
       "authors": [],
+      "category": "Screen & Client",
+      "commands": {
+        "photo": {
+          "args": "",
+          "forms": [
+            {
+              "args": "go <n>",
+              "help": "Moves the photo camera to this zone's shot n."
+            },
+            {
+              "args": "play",
+              "help": "Plays this zone's shots."
+            },
+            {
+              "args": "play loop",
+              "help": "Plays them round and round."
+            },
+            {
+              "args": "stop",
+              "help": "Stops playback."
+            }
+          ],
+          "help": "Turns photo mode on or off."
+        }
+      },
+      "description": "A free camera for screenshots and camera moves, with shots kept per zone and played back along a smooth path, a weather and time of day only you see, depth of field and your character's pose held (the photo mode add-ons).",
+      "files": [
+        {
+          "path": "init.lua",
+          "sha256": "8a4a94203dd3d56e2d8a5509613caf271cf7fcb8bfcca0253757c2ce76cdcf25",
+          "size": 13590,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/photo-mode/init.lua"
+        },
+        {
+          "path": "mod.toml",
+          "sha256": "6a1d4f3462631eef6cf86d660af53503295e410654873de3fd0651fbe8ca3b50",
+          "size": 912,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/photo-mode/mod.toml"
+        }
+      ],
+      "id": "photo-mode",
+      "kind": "lua",
+      "name": "Photo Mode",
+      "version": "1.1.0"
+    },
+    {
+      "authors": [],
       "category": "Combat",
       "description": "Your HP, MP and TP as large bars near the middle of the screen (the player bar add-ons).",
       "files": [
