@@ -1332,7 +1332,8 @@ pub fn place_labels(dots: &[(f32, f32, f32, f32)], line_h: f32) -> Vec<Option<(f
         let (x, y, _, w) = dots[i];
         let w = w.max(8.0);
         let h = line_h;
-        let candidates = [(x + 5.0, y - h), (x + 5.0, y + 2.0), (x - w - 4.0, y - h), (x + 5.0, y - h * 2.0)];
+        // 12px clears the player arrow (it reaches about 10px from the dot). A label at +5 starts under it.
+        let candidates = [(x + 12.0, y - h), (x + 12.0, y + 2.0), (x - w - 4.0, y - h), (x + 12.0, y - h * 2.0)];
         for (lx, ly) in candidates {
             let r = Box4 { x: lx, y: ly, w, h };
             if placed.iter().all(|p| !overlap(*p, r)) {
@@ -1903,7 +1904,7 @@ mod tests {
         // the farther one still fits underneath.
         let dots = [(10.0, 10.0, 5.0, 40.0), (10.0, 10.0, 1.0, 40.0)];
         let at = place_labels(&dots, 12.0);
-        assert_eq!(at[1], Some((15.0, -2.0)));
+        assert_eq!(at[1], Some((22.0, -2.0)));
         assert!(at[0].is_some());
         assert_ne!(at[0], at[1]);
     }
