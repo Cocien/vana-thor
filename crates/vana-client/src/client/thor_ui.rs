@@ -70,10 +70,13 @@ pub struct Gesture {
     pub pointer: i32,
     /// Another pointer landed. A swipe in progress is dropped, not decoded.
     pub second: bool,
-    /// 1 finger, 2 stylus, 0 unknown.
+    /// 1 finger, 2 stylus, 4 eraser, 0 unknown.
     pub tool: u8,
-    /// A stylus is down, so a finger on the handwriting pad is a palm.
+    /// A stylus or its eraser is down, so a finger on the handwriting pad is a palm.
     pub stylus: bool,
+    /// Where a finger lifted in this frame. A new press can share the frame, and Android reuses
+    /// pointer id 0, so this is not `pos` (that is whichever finger is still down).
+    pub lift: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -191,8 +194,6 @@ pub struct Model {
     swiping: bool,
     /// Pointer id that owns `trail`. A different pointer cancels the swipe.
     swipe_ptr: i32,
-    /// The drag already moved far enough sideways to be a word. Later samples do not turn it into a scroll.
-    swipe_locked: bool,
     /// Swipes kept while a handwriting word is still pending, in the order they were drawn.
     /// Each one is inserted after that word commits. A later swipe does not replace an earlier one.
     swipe_hold: Vec<Vec<String>>,
@@ -287,6 +288,18 @@ fn split_before_enter(queued: Vec<egui::Event>) -> (Vec<egui::Event>, Vec<egui::
     (before, after)
 }
 
+/// Events appended after `already` were pushed behind a queue that may already hold Enter.
+/// They belong in front of that queue, as `insert_pending` places a handwriting word.
+fn insert_ahead_of_enter(queued: &mut Vec<egui::Event>, already: usize) {
+    if already == 0 || already >= queued.len() {
+        return;
+    }
+    let appended = queued.split_off(already);
+    let rest = std::mem::take(queued);
+    queued.extend(appended);
+    queued.extend(rest);
+}
+
 /// Whether `fep::insert` would take `text` whole. The line is put back either way.
 fn line_fits(world: &mut super::World, text: &str) -> bool {
     let snap = (world.chat_input.clone(), world.chat_caret, world.chat_anchor, world.space_open);
@@ -355,7 +368,6 @@ impl Model {
             trail: Vec::new(),
             swiping: false,
             swipe_ptr: 0,
-            swipe_locked: false,
             swipe_hold: Vec::new(),
             swipe_word: String::new(),
             swipe_alts: Vec::new(),
@@ -418,7 +430,7 @@ impl Model {
             ^ self.strokes.len() as u64
             ^ self.live.len() as u64;
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
-        h ^= (self.swipe_hold.len() as u64) << 12 ^ (self.swipe_locked as u64) << 16;
+        h ^= (self.swipe_hold.len() as u64) << 12;
         if self.ink_state == 4 {
             let phase = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -485,11 +497,10 @@ impl Model {
             self.press = None;
             self.swiping = false;
             self.trail.clear();
-            self.swipe_locked = false;
         }
         let at = |px: [f32; 2]| thor_logic::to_layout(px, screen, layout);
-        // A stylus landing on a finger throws that stroke away and starts its own. The finger was a palm.
-        let stylus_takes = self.inking && g.cancelled && g.tool == 2 && g.down.is_some();
+        // A stylus or its eraser landing on a finger throws that stroke away and starts its own.
+        let stylus_takes = self.inking && g.cancelled && matches!(g.tool, 2 | 4) && g.down.is_some();
         if stylus_takes {
             self.live.clear();
             self.inking = false;
@@ -527,29 +538,34 @@ impl Model {
             return false;
         }
         // A new press in this frame must not throw away a trail that was never lifted.
-        // The same gesture can still carry the lifted finger's last sample (`pos` differs from `down`).
-        // That point belongs to the swipe in progress, not to the press that is about to start.
-        let mut swipe_sample_used = false;
+        // `lift` is the finger that went up. Android reuses pointer id 0, so `pos` is the finger
+        // still down, and comparing pointer ids cannot tell the two samples apart.
+        let mut tap_handled = false;
         if g.down.is_some() && self.swiping {
-            let foreign = g.pointer != 0 && g.pointer != self.swipe_ptr;
-            if let Some(px) = g.pos {
-                if !foreign || g.down != Some(px) {
-                    self.push_trail_point(at(px));
-                    swipe_sample_used = true;
-                }
-            } else if !foreign && g.drag.is_some() {
-                let dx = g.drag.unwrap_or([0.0, 0.0])[0] * layout[0] as f32 / screen[0].max(1) as f32;
-                let dy = g.drag.unwrap_or([0.0, 0.0])[1] * layout[1] as f32 / screen[1].max(1) as f32;
-                let last = self.trail.last().copied().unwrap_or([0.0; 2]);
-                self.push_trail_point([last[0] + dx, last[1] + dy]);
-                swipe_sample_used = true;
+            if let Some(px) = g.lift {
+                self.push_trail_point(at(px));
             }
-            let _ = self.finish_swipe(true, true, w.as_deref_mut());
+            // The lift finished a word. This frame's tap is that lift, not a second key.
+            tap_handled = self.finish_swipe(true, true, w.as_deref_mut());
+        }
+        // A's tap-up shares this frame with B's down. The tap belongs to the press already held.
+        // Reading it after `down` stores B types B now, drops A, and B's own lift types B again.
+        if !tap_handled && g.down.is_some() && g.tap.is_some() && !g.cancelled && !g.long {
+            if !g.moved && matches!(self.press, Some(Kind::Back)) && self.back_at.is_none() {
+                self.backspace(w.as_deref_mut());
+                self.back_at = Some(std::time::Instant::now());
+            }
+            if matches!(self.press, Some(Kind::Back)) {
+                self.press = None;
+            } else if let Some(kind) = self.press.take().or_else(|| g.tap.and_then(|px| self.hit(at(px)))) {
+                self.act(kind, w.as_deref_mut(), span);
+            }
+            tap_handled = true;
         }
         if let Some(px) = g.down {
             let p = at(px);
             let on_pad = self.handwriting && self.write && self.tab == 4 && in_rect(p, self.pad_rect);
-            let palm = on_pad && g.stylus && g.tool != 2;
+            let palm = on_pad && g.stylus && !matches!(g.tool, 2 | 4);
             if on_pad && !palm {
                 self.press = Some(Kind::Pad);
                 self.inking = true;
@@ -576,15 +592,13 @@ impl Model {
         if let Some(delta) = g.drag {
             let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
             let dx = delta[0] * layout[0] as f32 / screen[0].max(1) as f32;
-            if self.swiping && !swipe_sample_used {
+            if self.swiping {
                 if let Some(px) = g.pos {
                     self.push_trail_point(at(px));
                 } else {
                     let last = self.trail.last().copied().unwrap_or([0.0; 2]);
                     self.push_trail_point([last[0] + dx, last[1] + dy]);
                 }
-                // A search keyboard still scrolls. A straight vertical drag is that scroll, not a word.
-                self.release_swipe_for_scroll();
             }
             match self.press {
                 Some(
@@ -615,7 +629,7 @@ impl Model {
         }
         // A tap deletes once, on release. A hold starts repeating at 380 ms and only while the
         // finger has not moved, so a drag that begins on Back does not erase a character first.
-        if !g.cancelled && !g.moved && matches!(self.press, Some(Kind::Back)) {
+        if !tap_handled && !g.cancelled && !g.moved && matches!(self.press, Some(Kind::Back)) {
             let held = g.held_ms.unwrap_or(0);
             let gap = self.back_at.is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(70));
             let due = if g.tap.is_some() { self.back_at.is_none() } else { g.held_ms.is_some() && held >= 380 && gap };
@@ -629,9 +643,9 @@ impl Model {
         if self.swiping && self.other_pointer(g) {
             self.swiping = false;
             self.trail.clear();
-            self.swipe_locked = false;
         }
-        let swiped = self.finish_swipe(finger_up || g.tap.is_some(), g.moved, w.as_deref_mut());
+        // A tap beside a new press is the finger that lifted. The new finger is still down.
+        let swiped = self.finish_swipe((finger_up || g.tap.is_some()) && g.down.is_none(), g.moved, w.as_deref_mut());
         if swiped {
             self.press = None;
         }
@@ -654,7 +668,8 @@ impl Model {
                 self.press = None;
             }
         }
-        if !swiped
+        if !tap_handled
+            && !swiped
             && !took_long
             && let Some(px) = g.tap
             && let Some(kind) = self.press.take().or_else(|| self.hit(at(px)))
@@ -1079,7 +1094,6 @@ impl Model {
         if !on {
             self.swiping = false;
             self.trail.clear();
-            self.swipe_locked = false;
             self.swipe_alts.clear();
             self.swipe_word.clear();
             self.swipe_hold.clear();
@@ -1089,8 +1103,7 @@ impl Model {
     fn arm_swipe(&mut self, p: [f32; 2]) {
         self.swiping = false;
         self.trail.clear();
-        self.swipe_locked = false;
-        // A keyboard that scrolls keeps the drag for scrolling: no swipe there (0.3.1; THOR5KR3 revisits).
+        // A keyboard that scrolls keeps the drag for scrolling: no swipe there.
         if !self.swipe || self.sym || self.keys_overflow || (self.write && self.ink_on()) {
             return;
         }
@@ -1110,39 +1123,16 @@ impl Model {
         g.pointer != 0 && self.swipe_ptr != 0 && g.pointer != self.swipe_ptr
     }
 
-    /// Search and chat keyboards scroll. A swipe is still read against the row on screen.
-    /// Scroll and swipe are told apart once, on the first movement large enough to judge.
-    /// A scroll is clearly vertical: less than a quarter of a key across while it passes a row.
-    /// E to D, E to X, W to S and R to C are half a key across, so a finger that starts off the
-    /// letter's centre still spells the word. Q to A is the same half key and stays a swipe.
-    fn release_swipe_for_scroll(&mut self) {
-        if !self.swiping || !self.keys_overflow || self.swipe_locked || self.trail.len() < 2 {
-            return;
-        }
-        let Some(&last) = self.trail.last() else { return };
-        let first = self.trail[0];
-        let dx = (last[0] - first[0]).abs();
-        let dy = (last[1] - first[1]).abs();
-        let key = self.swipe_key.max(8.0);
-        let row_gap = (self.swipe_a[1] - self.swipe_q[1]).abs();
-        let row = if row_gap >= 8.0 { row_gap } else { key };
-        let vertical = dx < key * 0.25 && dy >= row;
-        let sizeable = vertical || dx >= key * 0.25 || dy >= row;
-        if !sizeable {
-            return;
-        }
-        if vertical {
-            self.swiping = false;
-            self.trail.clear();
-            self.swipe_locked = false;
-            return;
-        }
-        self.swipe_locked = true;
-    }
-
     fn clear_swipe_offer(&mut self) {
         self.swipe_alts.clear();
         self.swipe_word.clear();
+    }
+
+    /// The game is sending the line and handwriting is not part of it. Chips and a swipe still
+    /// waiting would otherwise show up on the next line.
+    pub(super) fn drop_swipe_for_send(&mut self) {
+        self.clear_swipe_offer();
+        self.swipe_hold.clear();
     }
 
     /// The line context went away (another tab, a chip, search). A parked swipe must not land later.
@@ -1157,7 +1147,6 @@ impl Model {
             return false;
         }
         self.swiping = false;
-        self.swipe_locked = false;
         let path = std::mem::take(&mut self.trail);
         let long = moved && path.len() >= 2 && path_len(&path) >= self.swipe_key.max(8.0) * 0.40;
         if !long {
@@ -1211,8 +1200,15 @@ impl Model {
             Some(world) => {
                 let chat = !self.typing_search() && self.tell.is_none();
                 for words in queued {
+                    // Apply what is already ahead of a leftover Enter, then put this swipe in
+                    // front of that Enter. Appending would land the word on the next line.
+                    if chat {
+                        self.flush_queued(world);
+                    }
+                    let already = world.swkbd_out.len();
                     self.place_swipe(Some(world), words);
                     if chat {
+                        insert_ahead_of_enter(&mut world.swkbd_out, already);
                         self.flush_queued(world);
                     }
                 }
@@ -1685,6 +1681,9 @@ impl Model {
 
     /// Drops the pending word on purpose (a chip replaces the line). A recognition still running is cancelled.
     pub(super) fn take_pending_ink(&mut self) -> String {
+        // A swipe waiting on this word goes with it. Left queued, the next commit flushes it
+        // into a later line. This includes the early return below, when the pad is already empty.
+        self.swipe_hold.clear();
         let text = std::mem::take(&mut self.ink_text);
         self.live_from = 0;
         self.ink_wait = false;
@@ -1933,6 +1932,8 @@ impl Model {
             self.write = false;
             self.ink_want = false;
             self.ink_note = "";
+            // A swipe parked behind the pending word must not flush into a later line.
+            self.swipe_hold.clear();
             let _ = self.take_pending_ink();
             self.recognize = false;
             self.ink_wait = false;
@@ -2873,8 +2874,9 @@ fn caret_on() -> bool {
 }
 
 fn dot_shown(kind: Mark, nm: bool, filters: u8) -> bool {
-    if nm && filters & 8 == 0 {
-        return false;
+    // An NM follows the NM filter alone: NM on shows it even with Mob off, NM off hides it.
+    if nm {
+        return filters & 8 != 0;
     }
     let bit = match kind {
         Mark::Party | Mark::Alliance | Mark::Pc => 1,
@@ -3061,7 +3063,7 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::thor_logic;
-    use super::{Decide, Gesture, InkCommit, Kind, Model, filter_ink};
+    use super::{Decide, Gesture, InkCommit, Kind, Mark, Model, dot_shown, filter_ink};
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
 
@@ -3918,6 +3920,16 @@ mod tests {
     }
 
     #[test]
+    fn the_nm_filter_alone_shows_an_nm() {
+        // NM on, Mob off: the NM still shows. NM off hides it even with Mob on.
+        assert!(dot_shown(Mark::Mob, true, 8));
+        assert!(dot_shown(Mark::Ours, true, 8 | 1));
+        assert!(!dot_shown(Mark::Mob, true, 4));
+        assert!(!dot_shown(Mark::Mob, false, 8));
+        assert!(dot_shown(Mark::Mob, false, 4));
+    }
+
+    #[test]
     fn an_overflowing_keyboard_does_not_arm_a_swipe() {
         let mut m = Model::new();
         m.swipe = true;
@@ -3928,51 +3940,6 @@ mod tests {
         m.keys_overflow = false;
         m.arm_swipe([10.0, 10.0]);
         assert!(m.swiping, "a keyboard that fits still swipes");
-    }
-
-    #[test]
-    fn off_centre_swipes_on_an_overflowing_keyboard_insert_the_word() {
-        let key = 20.0;
-        let anchors = |m: &mut Model| {
-            m.swipe_key = key;
-            m.swipe_q = [0.0, 0.0];
-            m.swipe_p = [9.0 * key, 0.0];
-            m.swipe_a = [0.5 * key, key];
-            m.keys_overflow = true;
-            m.key_max = 80.0;
-            m.swipe = true;
-        };
-        // Left of the letter centre, still on the key. E→X and E→D used to be read as a scroll.
-        let path = |word: &str| {
-            let mut pts: Vec<[f32; 2]> =
-                crate::client::swipe::trace(word).into_iter().map(|p| [p[0] * key, p[1] * key]).collect();
-            pts[0][0] -= 0.2 * key;
-            pts[0][1] += 0.15 * key;
-            pts
-        };
-        for (tab, word) in [(5u8, "extra"), (5, "edge"), (4, "extra"), (4, "edge")] {
-            let mut m = Model::new();
-            anchors(&mut m);
-            m.tab = tab;
-            if tab == 5 {
-                m.search_on = true;
-            }
-            m.swiping = true;
-            m.trail = path(word);
-            // Judge at every sample, including the dip onto the lower row.
-            let samples = m.trail.clone();
-            m.trail = vec![samples[0]];
-            for p in samples.iter().skip(1) {
-                m.trail.push(*p);
-                m.release_swipe_for_scroll();
-                assert!(m.swiping, "{word} on tab {tab} was taken as a scroll at {p:?}");
-            }
-            assert!(m.finish_swipe(true, true, None));
-            assert!(m.swipe_word.starts_with(word), "tab {tab} swipe {:?} for {word}", m.swipe_word);
-            if tab == 5 {
-                assert!(m.search.starts_with(word), "search {:?} for {word}", m.search);
-            }
-        }
     }
 
     #[test]
@@ -4025,11 +3992,9 @@ mod tests {
             &mut cfg,
             &Gesture {
                 down: Some([10.0, 10.0]),
-                pos: Some(last),
-                drag: Some([1.0, 0.0]),
+                lift: Some(last),
                 pointer: 2,
                 held_ms: Some(10),
-                moved: true,
                 ..Gesture::default()
             },
             box_,
@@ -4038,6 +4003,41 @@ mod tests {
         );
         assert!(m.search.contains("cure"), "the last sample is part of the old word: {}", m.search);
         assert_eq!(m.trail, vec![[10.0, 10.0]], "the old point is not the new swipe");
+
+        // Android reuses pointer id 0. `pos` is the new finger (nearest Z). It must not join the old word.
+        let mut path = crate::client::swipe::trace("cure");
+        let last = path.pop().unwrap();
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = true;
+        m.swipe_q = [0.0, 0.0];
+        m.swipe_p = [9.0, 0.0];
+        m.swipe_a = [0.5, 1.0];
+        m.swipe_key = 1.0;
+        m.swiping = true;
+        m.swipe_ptr = 0;
+        m.trail = path;
+        m.hits.push(([0.0, 0.0, 40.0, 40.0], Kind::Char('a')));
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture {
+                down: Some([10.0, 10.0]),
+                pos: Some([1.5, 2.0]),
+                lift: Some(last),
+                drag: Some([0.0, 1.0]),
+                pointer: 0,
+                held_ms: Some(10),
+                moved: true,
+                ..Gesture::default()
+            },
+            box_,
+            box_,
+            &mut span,
+        );
+        assert!(m.search.contains("cure"), "the new finger's point stayed off the old word: {}", m.search);
+        assert_eq!(m.trail, vec![[10.0, 10.0], [1.5, 2.0]], "the new finger's point starts the new swipe");
     }
 
     #[test]
@@ -4083,5 +4083,90 @@ mod tests {
         m.ink_state = 2;
         m.note_handwriting(false);
         assert_eq!(m.ink_state, 2, "needs-the-model stays needs-the-model");
+    }
+
+    #[test]
+    fn turning_handwriting_off_drops_a_parked_swipe() {
+        let mut m = ready("hello");
+        m.ink_wait = true;
+        m.insert_swipe(None, vec!["cure".into(), "cute".into()]);
+        assert_eq!(m.swipe_hold.len(), 1);
+        m.note_handwriting(false);
+        assert!(m.swipe_hold.is_empty());
+        assert_eq!(m.commit_ink(None, true), InkCommit::Done);
+        assert!(m.swipe_word.is_empty(), "a parked swipe must not land on a later line");
+
+        // The pad can already be empty. The early return still drops the swipe that was waiting.
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.swipe_hold = vec![vec!["haste".into()]];
+        assert!(m.take_pending_ink().is_empty());
+        assert!(m.swipe_hold.is_empty());
+        assert_eq!(m.commit_ink(None, true), InkCommit::Done);
+        assert!(m.swipe_word.is_empty(), "the swipe is not flushed after the word was dropped");
+    }
+
+    #[test]
+    fn a_parked_swipe_is_inserted_ahead_of_a_leftover_enter() {
+        let enter = egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        // What `flush_swipe_hold` sees after it has applied everything already ahead of Enter:
+        // the Enter is still queued, and `place_swipe` has appended the word behind it.
+        let mut queued = vec![enter.clone()];
+        let already = queued.len();
+        queued.push(egui::Event::Text("cure ".into()));
+        super::insert_ahead_of_enter(&mut queued, already);
+        let (before, after) = super::split_before_enter(queued);
+        assert!(matches!(before.as_slice(), [egui::Event::Text(t)] if t == "cure "));
+        assert!(matches!(after.as_slice(), [egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }]));
+
+        // Nothing was waiting. The appended word stays at the end.
+        let mut queued = vec![egui::Event::Text("cure ".into())];
+        super::insert_ahead_of_enter(&mut queued, 0);
+        assert!(matches!(queued.as_slice(), [egui::Event::Text(t)] if t == "cure "));
+    }
+
+    #[test]
+    fn a_tap_and_a_new_press_in_one_frame_types_each_key_once() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Char('a')));
+        m.hits.push(([30.0, 0.0, 20.0, 20.0], Kind::Char('b')));
+        m.press = Some(Kind::Char('a'));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        m.apply(
+            None,
+            &mut cfg,
+            &Gesture { tap: Some([10.0, 10.0]), down: Some([40.0, 10.0]), held_ms: Some(10), ..Gesture::default() },
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.search, "a");
+        assert!(matches!(m.press, Some(Kind::Char('b'))));
+        m.apply(None, &mut cfg, &Gesture { tap: Some([40.0, 10.0]), ..Gesture::default() }, box_, box_, &mut span);
+        assert_eq!(m.search, "ab");
+    }
+
+    #[test]
+    fn game_enter_with_handwriting_off_drops_the_swipe() {
+        let mut m = Model::new();
+        assert!(!m.handwriting);
+        m.swipe_word = "cure ".into();
+        m.swipe_alts = vec!["cute".into()];
+        m.swipe_hold = vec![vec!["haste".into()]];
+        // The game's Enter returns before `commit_pending` when handwriting is off.
+        m.drop_swipe_for_send();
+        assert!(m.swipe_word.is_empty() && m.swipe_alts.is_empty() && m.swipe_hold.is_empty());
+        assert_eq!(m.commit_ink(None, false), InkCommit::Done);
+        assert!(m.swipe_word.is_empty(), "the parked swipe is not flushed into the line");
     }
 }
