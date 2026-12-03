@@ -4237,7 +4237,10 @@ impl Effects {
             *t += f.seconds;
         }
         self.dis_smoke.retain(|_, t| *t < 10.0);
-        for (id, (hits, at)) in std::mem::take(&mut self.dis_hits) {
+        // In actor order: the bursts draw on the one random stream.
+        let mut pending: Vec<_> = std::mem::take(&mut self.dis_hits).into_iter().collect();
+        pending.sort_unstable_by_key(|p| p.0);
+        for (id, (hits, at)) in pending {
             let Some((src, e)) = self.insts.iter().flatten().find_map(|x| {
                 let rec = x.streams[2].iter().find(|o| o.code == 0x65)?;
                 if x.actors[0].id() != Some(id) {

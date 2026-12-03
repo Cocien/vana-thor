@@ -100,7 +100,8 @@ struct Back {
     buf: wgpu::Buffer,
     ids: Vec<u32>,
     state: u8,
-    ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The map's outcome: 0 waiting, 1 mapped, 2 failed (the copy is dropped).
+    ready: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 /// What a pipeline needs from the zone renderer.
@@ -435,11 +436,14 @@ impl Disint {
             match b.state {
                 1 => {
                     b.state = 2;
-                    b.ready.store(false, Ordering::Release);
+                    b.ready.store(0, Ordering::Release);
                     let ready = b.ready.clone();
-                    b.buf.slice(..).map_async(wgpu::MapMode::Read, move |r| ready.store(r.is_ok(), Ordering::Release));
+                    b.buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                        ready.store(if r.is_ok() { 1 } else { 2 }, Ordering::Release)
+                    });
                 }
-                2 if b.ready.load(Ordering::Acquire) => {
+                2 if b.ready.load(Ordering::Acquire) == 2 => b.state = 0,
+                2 if b.ready.load(Ordering::Acquire) == 1 => {
                     {
                         let data = b.buf.slice(..).get_mapped_range().expect("a mapped hits copy");
                         let words: &[f32] = bytemuck::cast_slice(&data);

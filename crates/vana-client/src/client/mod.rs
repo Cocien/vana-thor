@@ -21381,7 +21381,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
     }
     // And the triangles they took, for the smoke.
-    for h in r.disint_hits() {
+    for h in r.disint_hits().into_iter().filter(|_| r.ps2_accuracy) {
         w.effects.dis_hits(h.id, h.n, h.at.iter().map(|&p| Vec3::from(p)).collect());
     }
     let hold_now = Instant::now();
