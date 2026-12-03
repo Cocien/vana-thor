@@ -29,6 +29,11 @@ end
 | [`render.set_camera_distance(scale)`](#renderset_camera_distance) | Sets the camera distance scale. |
 | [`render.camera()`](#rendercamera) | The camera's settings and where it is. |
 | [`render.set_camera(camera)`](#renderset_camera) | Changes the camera's distance, limit, speed and battle distance. |
+| [`render.photo()`](#renderphoto) | Photo mode's camera and playback, or `nil` while it is off. |
+| [`render.set_photo(photo)`](#renderset_photo) | Turns photo mode on or off, or moves its camera. |
+| [`render.photo_shots()`](#renderphoto_shots) | Photo mode's saved shots. |
+| [`render.set_photo_shots(shots)`](#renderset_photo_shots) | Replaces photo mode's shots. |
+| [`render.photo_play(play)`](#renderphoto_play) | Plays the shots along a smooth path, or stops. |
 
 ## `render.entity`
 
@@ -363,3 +368,98 @@ render.set_camera({ max_distance = 5, battle_distance = 4, speed = 0.8 })
 Queued: applied after the mod phase, limits first, so a `distance` given in the same call is clamped to the new
 `max_distance`. Setting or removing `battle_distance` while engaged moves the camera at once. The settings last until
 logout, also after the mod unloads.
+
+## Photo mode
+
+Photo mode is a free camera apart from the game's, for screenshots and camera moves. A mod turns it on (the bundled
+Photo Mode mod does with `//photo`). While it is on:
+
+- the movement keys or left stick fly the camera along the view, the camera keys, right stick or a mouse drag turn it,
+  Q / E move it down / up, the wheel zooms, and Shift / B held flies at a quarter speed;
+- your character stands where it is: the inputs go to the photo camera, and nothing is sent to the server for it;
+- the eye stays within 50 of your character, so the view stays where the zone is loaded around you.
+
+The game camera keeps running underneath, so it is where it was when photo mode ends. Photo mode ends on its own when
+an event or a talk starts, on zoning, at K.O., when fishing, in the Mog House layout or the garden, and when the mod
+that turned it on is unloaded. Only that mod can move it; any mod can turn it off. Requests are queued like the
+camera's: applied after the mod phase.
+
+Poses use the world's coordinates (Y is down, as `game.player()` gives positions), angles in degrees (yaw as
+`math.atan(x, z)` of the view, pitch up positive, roll), and `focal`, the zoom as the game camera's focal length
+(100..1600; 350 is the game's default, larger is narrower).
+
+## `render.photo`
+
+```lua
+render.photo() -> table?
+```
+
+Photo mode's state, or `nil` while it is off.
+
+**Returns** `{x, y, z, yaw, pitch, roll, focal, speed, shots, playing, looped, at, length, mine}`: the pose, the flying
+speed scale, how many shots there are, whether they are playing (and looped), the seconds into playback, playback's
+length in seconds, and whether your mod turned photo mode on.
+
+**Example**
+
+```lua
+local p = render.photo()
+if p then print(("Photo camera at %.1f, %.1f, %.1f"):format(p.x, p.y, p.z)) end
+```
+
+## `render.set_photo`
+
+```lua
+render.set_photo(photo) -> nothing
+```
+
+`true` turns photo mode on, starting from where the game camera is; `false` turns it off. A table changes it: `on`
+first (`true` / `false`), then any of `x`, `y`, `z` (the eye, all three), `yaw`, `pitch`, `roll`, `focal` and `speed`
+(the flying speed's scale, 0.1..5). Values are kept in range: pitch within 86 degrees, roll within 45, the eye within
+50 of your character. Setting the pose stops playback. Photo mode does not start during an event, while K.O., fishing
+or zoning.
+
+**Example**
+
+```lua
+render.set_photo({ on = true, focal = 600 })
+```
+
+## `render.photo_shots`
+
+```lua
+render.photo_shots() -> table
+```
+
+The shots, in order: each a pose as `render.photo()` gives it with `secs`, the time from it to the next shot. Empty
+while photo mode is off.
+
+## `render.set_photo_shots`
+
+```lua
+render.set_photo_shots(shots) -> nothing
+```
+
+Replaces the shots (at most 64): each `{x, y, z, yaw, pitch, roll, focal, secs}` (`secs` 0.5..60, default 4). Stops
+playback. Shots last while photo mode is on; keep them in your mod's storage to bring them back.
+
+**Example**
+
+```lua
+-- Add where the camera is now as a new shot.
+local p = render.photo()
+local shots = render.photo_shots()
+shots[#shots + 1] = { x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll, focal = p.focal, secs = 4 }
+render.set_photo_shots(shots)
+```
+
+## `render.photo_play`
+
+```lua
+render.photo_play(play) -> nothing
+```
+
+Plays the shots: the camera moves along a smooth path through each of them in turn, starting and ending at rest, the
+turn, zoom and roll eased with it (yaw the short way round). `true` plays from the first shot, `{from = n, loop =
+true}` from shot `n` (1-based), looping from the last back to the first, and `false` stops. Flying the camera stops
+playback too.

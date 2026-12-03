@@ -1,0 +1,20 @@
+name = "Photo Mode"
+version = "1.0.0"
+description = "A free camera for screenshots and camera moves, with shots kept per zone and played back along a smooth path (the photo mode add-ons)."
+permissions = ["ui.native"]
+
+[settings.on]
+type = "bool"
+default = true
+label = "Photo Mode"
+help = "//photo turns a free camera on and off: the movement keys fly it, a drag or the camera keys turn it, Q / E go down / up, the wheel zooms, Shift slows it. Your character stands and nothing is sent to the server."
+
+[commands.photo]
+help = "Turns photo mode on or off."
+args = ""
+forms = [
+  { args = "go <n>", help = "Moves the photo camera to this zone's shot n." },
+  { args = "play", help = "Plays this zone's shots." },
+  { args = "play loop", help = "Plays them round and round." },
+  { args = "stop", help = "Stops playback." },
+]

@@ -80,6 +80,8 @@ pub(super) enum Op {
     Lobby(lobby::Act),
     /// A mod's recording started (file, frames a second) or stopped (client.record).
     Record(String, Option<(std::path::PathBuf, u32)>),
+    /// Photo mode asked by a mod (render.set_photo and the rest): (mod, request).
+    Photo(String, super::photo::Req),
 }
 
 /// What a mod asked of the game window.
@@ -1393,6 +1395,10 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     if !w.lua.opt_owners.is_empty() {
         release_options(w);
     }
+    if w.photo.is_some() {
+        let loaded = w.lua.mod_ids();
+        super::photo::release(w, &loaded);
+    }
     fire_pending_idle_waiters(w);
     let now = std::time::Instant::now();
     w.pending_action.tick(now);
@@ -1894,6 +1900,7 @@ fn apply(w: &mut World, gu: Option<&super::game_ui::GameUi>, op: Op) {
         Op::Record(m, r) => w.lua.record_req = Some((m, r)),
         Op::CameraDistance(k) => super::camera::set_distance(w, k),
         Op::Camera(speed, max, battle) => super::camera::set_mod(w, speed, max, battle),
+        Op::Photo(mod_id, req) => super::photo::apply(w, &mod_id, req),
         Op::Sound(s) => w.lua.sounds.push(s),
         Op::Music(mod_id, m) => {
             let now = m.map(|m| (mod_id.clone(), m));

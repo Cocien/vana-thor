@@ -86,6 +86,7 @@ pub mod neural;
 mod notes;
 mod padcfg;
 pub(crate) mod perf;
+mod photo;
 mod portrait;
 pub mod script;
 pub mod select;
@@ -8552,6 +8553,8 @@ struct World {
     unlock_ticks: f32,
     /// The free camera's state (camera.rs), and our status last frame.
     camst: camera::State,
+    /// Photo mode (photo.rs, ours): a mod's free camera while it is on.
+    photo: Option<photo::Photo>,
     last_status: u8,
     auto_lock: bool,
     /// The closest auto-target (config closest_auto_target) and its state.
@@ -11430,6 +11433,7 @@ impl App {
                             lock_posed: false,
                             unlock_ticks: 0.0,
                             camst: camera::State::new(),
+                            photo: None,
                             last_status: 0,
                             auto_lock: true,
                             closest: target::Closest::new(self.cfg.closest_auto_target),
@@ -15033,7 +15037,8 @@ impl App {
         // up once per push: "/heal off" healing (which also ends a logout), "/sit off", "/sitchair off". The body
         // stays down until the server stands it.
         let resting = matches!(world.my_motion.status, 7 | 0x21 | 0x2f | 0x3f..=0x53);
-        if (ax.abs() > 0.5 || ay.abs() > 0.5) && !in_event {
+        // Not in photo mode: flying the photo camera must not stand a seated character up.
+        if (ax.abs() > 0.5 || ay.abs() > 0.5) && !in_event && world.photo.is_none() {
             if !self.stand_sent && resting && world.game.get(0x46) != 0 {
                 let cmd = match world.my_motion.status {
                     7 | 0x21 => "/heal off",
@@ -15079,11 +15084,40 @@ impl App {
             }
             (ax, ay, cx, cy, px, py) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         }
+        // Photo mode (ours) takes the movement and camera inputs, Q / E (down / up), the wheel and Shift / B held
+        // (slow): the character stands, nothing carries it, and the game camera rests under the photo camera.
+        if world.photo.is_some() {
+            let (up, down, slow) = (
+                self.input.test(0xa9, input::mode::HELD),
+                self.input.test(0xaa, input::mode::HELD),
+                self.input.test(0x9c, input::mode::HELD),
+            );
+            let sense = |id: u16, ours: u8| match ours {
+                1 => 1.0,
+                2 => -1.0,
+                _ if world.game.get(id) == 1 => -1.0,
+                _ => 1.0,
+            };
+            let larger = |k: f32, ks: f32, p: f32, ps: f32| if k.abs() >= p.abs() { k * ks } else { p * ps };
+            let fly = photo::Fly {
+                mv: (ax, ay),
+                look: (
+                    larger(cx, sense(0x8b, world.cam_keys[1]), px, sense(0x8b, 0)),
+                    larger(cy, sense(0x8c, world.cam_keys[0]), py, sense(0x8c, 0)),
+                ),
+                rise: up as i32 as f32 - down as i32 as f32,
+                wheel: std::mem::take(&mut self.wheel),
+                slow,
+            };
+            photo::step(world, &fly, dt);
+            (ax, ay, cx, cy, px, py) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            (world.autorun, world.follow) = (false, None);
+        }
         // Control type 2 (config 0x42, the default), free camera: Shift / B held is a strafe lock (0x9c, player +0xfb):
         // the camera keeps its offset, its keys and Q / E are off and the heading stays. Q / E turn the player (0xaa /
         // 0xa9, FUN_10253a60 / FUN_102539f0) while the camera axes are idle.
         let type2 = world.game.get(0x42) == 2 && !world.locked;
-        let face_cam = type2 && !world.camst.first && self.input.test(0x9c, input::mode::HELD);
+        let face_cam = type2 && !world.camst.first && world.photo.is_none() && self.input.test(0x9c, input::mode::HELD);
         // First person, free (FUN_100a6240 from 0x100a70ae, every control type): tank controls. Stick X turns the
         // heading 2 degrees a tick at full tilt, Y moves along it (back is the same speed, still facing forward); 0x9c
         // held with |X| > 0.01 (vt+0x344(1)) moves X sideways instead and the heading stays. Not with /follow, which
@@ -15103,7 +15137,15 @@ impl App {
             let f = Vec3::new(h.sin(), 0.0, h.cos());
             -f * ay + if fp_side { f.cross(Vec3::NEG_Y) * ax } else { Vec3::ZERO }
         };
-        let turn = if type2 && !face_cam && cx == 0.0 && cy == 0.0 && px == 0.0 && py == 0.0 && ax == 0.0 {
+        let turn = if type2
+            && world.photo.is_none()
+            && !face_cam
+            && cx == 0.0
+            && cy == 0.0
+            && px == 0.0
+            && py == 0.0
+            && ax == 0.0
+        {
             self.input.test(0xaa, input::mode::HELD) as i32 as f32
                 - self.input.test(0xa9, input::mode::HELD) as i32 as f32
         } else {
@@ -15113,7 +15155,7 @@ impl App {
         if !in_event && self.input.test(0x45, input::mode::PRESS) {
             world.walk = !world.walk;
         }
-        if !in_event && self.input.test(0x1c, input::mode::PRESS) {
+        if !in_event && world.photo.is_none() && self.input.test(0x1c, input::mode::PRESS) {
             world.autorun = !world.autorun;
             world.autorun_dir = Vec3::ZERO;
             world.mod_run = false;
@@ -15339,7 +15381,7 @@ impl App {
             ..Default::default()
         };
         // First / third person (0x10: Num5, compact V; FUN_100a4580): SE 0014. The dead are third person.
-        if !in_event && !world.dead() && self.input.test(0x10, input::mode::PRESS) {
+        if !in_event && !world.dead() && world.photo.is_none() && self.input.test(0x10, input::mode::PRESS) {
             camera::toggle_first(world);
             world.sounds.push(14);
         }
@@ -16340,6 +16382,11 @@ impl App {
         match () {
             // The map's input context (0x26) has no camera functions; its drag scrolls the map.
             _ if world.map.is_some() || world.cnq.is_some() => {}
+            // Photo mode: the drag turns its camera, in the third-person camera's sense.
+            _ if world.photo.is_some() => {
+                let (ix, iy) = (inv(world, 0x8b), inv(world, 0x8c));
+                photo::look(world, -(dx * 0.004 * ix) as f32, (dy * 0.004 * iy) as f32);
+            }
             // Mouse/Cam. 0x8b / 0x8c invert the third-person camera's X / Y (FUN_1001e030).
             // Down is positive as retail's mode-5 axis 7 (FUN_10122590, the pointer below the drag's start); with
             // 0x8c on, the default, down raises the eye as the camera keys do.
@@ -16542,6 +16589,10 @@ impl App {
     }
 
     fn camera(world: &World) -> Camera {
+        // Photo mode's camera stands apart from the game's: no shake.
+        if let Some(c) = photo::camera(world) {
+            return c;
+        }
         let mut c = rig_camera(world).or_else(|| event::camera(world)).unwrap_or_else(|| camera::view(world));
         world.camst.shake.apply(&mut c);
         c
