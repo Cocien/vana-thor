@@ -318,7 +318,7 @@ pub(super) fn after_frame(
     let span_now = g.span_hold.unwrap_or_else(|| companion_span(stored));
     let screen = [width, height];
     let region = g.view.as_ref().and_then(|v| v.map_region);
-    let hash = state_hash(phase, &g.model, span_now, region, screen);
+    let hash = state_hash(phase, &g.model, span_now, region, screen) ^ view_key(g.view.as_ref());
     let dirty = pending || hot || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
     let interval = if pending || hot {
         ACTIVE
@@ -378,7 +378,7 @@ pub(super) fn after_frame(
     let tab_now = g.model.tab;
     let wiki = g.model.take_wiki([width, height], layout);
     let region = g.view.as_ref().and_then(|v| v.map_region);
-    let hashed = state_hash(phase, &g.model, span, region, screen);
+    let hashed = state_hash(phase, &g.model, span, region, screen) ^ view_key(g.view.as_ref());
     {
         let view = g.view.as_mut().unwrap();
         view.hash = Some(hashed);
@@ -459,6 +459,19 @@ fn apply_span(phase: &mut Phase, cfg: &mut crate::config::Config, span: f32, sav
     }
 }
 
+/// What the view itself holds that a tab draws: the map picture's key (a later HD image of the same region) and the
+/// matched equip-set name. Both change without anything in the world moving.
+#[cfg(target_os = "android")]
+fn view_key(view: Option<&View>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut s = std::collections::hash_map::DefaultHasher::new();
+    if let Some(v) = view {
+        v.map_key.hash(&mut s);
+        v.set_name.hash(&mut s);
+    }
+    s.finish()
+}
+
 #[cfg(target_os = "android")]
 fn state_hash(
     phase: &Phase,
@@ -478,7 +491,13 @@ fn state_hash(
         2 => hash_party(h, w),
         3 => hash_items(h, w, model.bag),
         4 => hash_keys(h, w),
-        _ => h,
+        // Wiki: its quick links are the quest and mission titles in the log.
+        _ => {
+            use std::hash::{Hash, Hasher};
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            super::thor_ui::quest_titles(Some(w)).hash(&mut s);
+            mix(h, s.finish())
+        }
     }
 }
 
@@ -554,6 +573,10 @@ fn hash_party(mut h: u64, w: &super::World) -> u64 {
                 ^ (m.zone as u64) << 40
                 ^ i as u64,
         );
+        // A member joining in the same slot with the same bars: the name is what changes on screen.
+        for b in m.name.bytes() {
+            h = mix(h, b as u64);
+        }
     }
     h
 }

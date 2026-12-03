@@ -1176,7 +1176,8 @@ impl UiRenderer {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            // Nearest when magnified (a 512 map stays crisp); linear when an HD map is shrunk, so walls don't flicker.
+            min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let white = Self::sampled(gpu, &texture_layout, &sampler, &point_sampler, 1, 1, &[255; 4]);

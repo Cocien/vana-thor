@@ -495,6 +495,10 @@ public final class ThorScreen {
                     || (src & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD) {
                 return true;
             }
+            // A keyboard's arrows share the D-pad keycodes: they belong to a focused wiki field, not the game.
+            if ((src & InputDevice.SOURCE_KEYBOARD) == InputDevice.SOURCE_KEYBOARD) {
+                return false;
+            }
             int k = e.getKeyCode();
             return (k >= KeyEvent.KEYCODE_DPAD_UP && k <= KeyEvent.KEYCODE_DPAD_CENTER)
                     || (k >= KeyEvent.KEYCODE_BUTTON_A && k <= KeyEvent.KEYCODE_BUTTON_MODE);

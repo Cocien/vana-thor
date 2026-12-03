@@ -834,7 +834,8 @@ impl Model {
         if self.sort_name {
             rows.sort_by(|a, b| item_name(w, a.id).cmp(&item_name(w, b.id)));
         }
-        self.list_rows = (area[3] / ROW).max(1.0);
+        // Whole rows: item_list draws only those, so a fraction here left the last item out of reach.
+        self.list_rows = (area[3] / ROW).floor().max(1.0);
         self.list_len = rows.len();
         let max = (self.list_len as f32 - self.list_rows).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
@@ -1166,7 +1167,7 @@ fn symbol_rows() -> Vec<Vec<(String, Kind)>> {
     rows
 }
 
-fn quest_titles(w: Option<&super::World>) -> Vec<String> {
+pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
     let Some(w) = w else { return Vec::new() };
     let Some(logs) = w.logs.as_ref() else { return Vec::new() };
     let mut out = Vec::new();
