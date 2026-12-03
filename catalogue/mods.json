@@ -2569,25 +2569,25 @@
           "help": "Turns photo mode on or off."
         }
       },
-      "description": "A free camera for screenshots and camera moves, with shots kept per zone and played back along a smooth path (the photo mode add-ons).",
+      "description": "A free camera for screenshots and camera moves, with shots kept per zone and played back along a smooth path, a weather and time of day only you see, depth of field and your character's pose held (the photo mode add-ons).",
       "files": [
         {
           "path": "init.lua",
-          "sha256": "eda197eb05149e0ace1d403aaa682f87e644a5e05daf8bef578b734cc2f60ac9",
-          "size": 8805,
+          "sha256": "b3d6e0cef9daf64d6b97f8e20ffe3bcd8893ea50a369c35f6ddf69a37cfd4f9a",
+          "size": 13256,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/photo-mode/init.lua"
         },
         {
           "path": "mod.toml",
-          "sha256": "4eeeed3a2234fa5a2d570b8409677b76824094d8867a6af86368f7aafcd0fbf9",
-          "size": 825,
+          "sha256": "6a1d4f3462631eef6cf86d660af53503295e410654873de3fd0651fbe8ca3b50",
+          "size": 912,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/photo-mode/mod.toml"
         }
       ],
       "id": "photo-mode",
       "kind": "lua",
       "name": "Photo Mode",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "authors": [],

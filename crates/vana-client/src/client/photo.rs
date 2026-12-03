@@ -113,7 +113,27 @@ pub struct Photo {
     pub speed: f32,
     pub shots: Vec<Shot>,
     pub play: Option<Play>,
+    /// Local-only looks, drawn for us alone: a weather (its number, 0..19) and an hour (minute of the day) in place of
+    /// the server's, and a depth of field strength (percent) in place of the setting's.
+    pub weather: Option<u16>,
+    pub minute: Option<u32>,
+    pub dof: Option<u32>,
+    /// Our character's animation: held, and how far past the held moment it is shown (ticks).
+    pub anim: Anim,
 }
+
+/// Our character's animation while held: the motion queues as they were at the hold, shown `at` ticks on.
+#[derive(Default)]
+pub struct Anim {
+    pub paused: bool,
+    pub at: f32,
+    pub snap: Option<super::actmotion::Queues>,
+}
+
+/// How far past the held moment the animation can be moved (ticks: 4 seconds).
+pub const ANIM_MAX: f32 = 240.0;
+/// The weathers (0..19, the zone's weather numbers).
+pub const WEATHERS: u16 = 20;
 
 /// One frame's input for the photo camera.
 #[derive(Clone, Copy, Debug, Default)]
@@ -152,6 +172,18 @@ pub enum Req {
     Shots(Vec<Shot>),
     /// Play from shot n (0-based), looped or not; None stops.
     Play(Option<(usize, bool)>),
+    /// The local looks given (Some(None) gives the server's or the setting's back): weather number, minute of the
+    /// day, depth of field percent.
+    Look {
+        weather: Option<Option<u16>>,
+        minute: Option<Option<u32>>,
+        dof: Option<Option<u32>>,
+    },
+    /// Our character's animation held or let go, and how far past the held moment it shows (seconds).
+    Anim {
+        paused: Option<bool>,
+        at: Option<f32>,
+    },
 }
 
 /// Whether photo mode may run now: in the field, alive, no event or talk, not laying out the Mog House, in the garden
@@ -177,7 +209,17 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
         if w.photo.is_none() && allowed(w) {
             let c = super::rig_camera(w).or_else(|| super::event::camera(w)).unwrap_or_else(|| super::camera::view(w));
             let pose = Pose::of(&c, w.camst.roll);
-            w.photo = Some(Photo { owner: owner.into(), pose, speed: 1.0, shots: Vec::new(), play: None });
+            w.photo = Some(Photo {
+                owner: owner.into(),
+                pose,
+                speed: 1.0,
+                shots: Vec::new(),
+                play: None,
+                weather: None,
+                minute: None,
+                dof: None,
+                anim: Anim::default(),
+            });
             // The character stands from here: no autorun or /follow carries it off unseen.
             (w.autorun, w.follow, w.mouse_look) = (false, None, false);
         }
@@ -231,6 +273,28 @@ pub fn apply(w: &mut World, owner: &str, req: Req) {
                     q.clamp(anchor);
                     p.pose = q;
                 }
+            }
+        }
+        Req::Look { weather, minute, dof } => {
+            if let Some(v) = weather {
+                p.weather = v.filter(|n| *n < WEATHERS);
+            }
+            if let Some(v) = minute {
+                p.minute = v.map(|m| m % 1440);
+            }
+            if let Some(v) = dof {
+                p.dof = v.map(|d| d.min(100));
+            }
+        }
+        Req::Anim { paused, at } => {
+            if let Some(h) = paused {
+                if !h {
+                    p.anim = Anim::default();
+                }
+                p.anim.paused = h;
+            }
+            if let Some(t) = at.filter(|t| t.is_finite()) {
+                p.anim.at = (t * 60.0).clamp(0.0, ANIM_MAX);
             }
         }
         Req::Start | Req::Stop => {}
@@ -297,6 +361,48 @@ pub fn look(w: &mut World, yaw: f32, pitch: f32) {
         p.pose.yaw += yaw;
         p.pose.pitch += pitch;
         p.pose.limit();
+    }
+}
+
+/// The local hour, as an event's held clock is drawn (lighting, sky, the effects' day).
+pub fn clock(w: &World) -> Option<super::event::HeldClock> {
+    let minute = w.photo.as_ref()?.minute?;
+    Some(super::event::HeldClock { day: None, minute, moon: false })
+}
+
+/// The weather drawn: photo mode's local one, else the event's or the server's.
+pub fn weather(w: &World) -> u16 {
+    w.photo.as_ref().and_then(|p| p.weather).unwrap_or_else(|| super::event::weather(w))
+}
+
+/// The depth of field strength drawn: photo mode's, else the setting's (`setting`); only on an adapter that runs
+/// Enhanced Graphics.
+pub fn dof(w: &World, setting: u32) -> u32 {
+    match w.photo.as_ref().and_then(|p| p.dof) {
+        Some(d) if crate::enhanced::Caps::running().enhanced => d,
+        _ => setting,
+    }
+}
+
+/// Each frame: the weather's effects (rain, snow, their sounds) follow photo mode's weather, and go back to the one in
+/// force when it is given back or photo mode ends. `applied` is what was last set for photo mode.
+pub fn sync_weather(w: &mut World) {
+    let want = w.photo.as_ref().and_then(|p| p.weather);
+    if want == w.photo_fx {
+        return;
+    }
+    w.photo_fx = want;
+    let n = want.unwrap_or_else(|| super::event::weather(w));
+    let tag = w.effects.weather_tag(n);
+    w.effects.set_weather(tag, 1.0);
+}
+
+/// Our character's motion queues while its animation is held: as at the hold, moved on to the scrub point.
+pub fn hold_anim(snap: &mut Option<super::actmotion::Queues>, at: f32, q: &mut super::actmotion::Queues) {
+    let s = snap.get_or_insert_with(|| q.clone());
+    *q = s.clone();
+    if at > 0.0 {
+        q.tick(at);
     }
 }
 
@@ -534,5 +640,18 @@ mod tests {
         assert!(p.eye.length() <= RANGE + 1e-3);
         assert_eq!(p.pitch, PITCH_MAX);
         assert_eq!(p.focal, FOCAL.0);
+    }
+
+    /// A held animation shows the queues as they were at the hold, moved on by the scrub point, every frame alike:
+    /// whatever the frame did to them meanwhile is undone.
+    #[test]
+    fn held_animation_shows_the_snapshot() {
+        let mut q = super::super::actmotion::Queues { done: true, ..Default::default() };
+        let mut snap = None;
+        hold_anim(&mut snap, 0.0, &mut q);
+        assert!(snap.is_some());
+        q.done = false;
+        hold_anim(&mut snap, 0.0, &mut q);
+        assert!(q.done, "the frame's change is undone");
     }
 }

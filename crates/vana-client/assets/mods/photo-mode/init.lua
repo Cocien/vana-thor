@@ -8,6 +8,15 @@ local SPEEDS = { 0.25, 0.5, 1, 2, 4 }
 local SPEED_NAMES = { "1/4", "1/2", "1", "2", "4" }
 local SECS = { 1, 2, 3, 4, 6, 8, 10, 15, 20, 30 }
 local SECS_DEFAULT = 4
+local FOCUS_MIN, FOCUS_MAX, FOCUS_STEPS = 0.5, 50, 31
+local FRAME_STEPS, FRAME_SECS = 49, 4
+-- The zone weathers (their numbers) photo mode may draw. Thunder and thunderstorms are left out: their lightning
+-- flashes the whole screen.
+local WEATHERS = {
+  { 0, "Clear" }, { 1, "Sunshine" }, { 2, "Clouds" }, { 3, "Fog" }, { 4, "Hot Spells" }, { 5, "Heat Wave" },
+  { 6, "Rain" }, { 7, "Squall" }, { 8, "Dust Storm" }, { 9, "Sand Storm" }, { 10, "Wind" }, { 11, "Gales" },
+  { 12, "Snow" }, { 13, "Blizzards" }, { 16, "Auroras" }, { 17, "Stellar Glare" }, { 18, "Gloom" }, { 19, "Darkness" },
+}
 
 local sel, zone, ticker, starting, hid = 1, nil, nil, false, false
 local RANGE = 50
@@ -37,6 +46,29 @@ end
 
 local function zoom_focal(at)
   return math.exp(math.log(FOCAL_MIN) + (at - 1) / (ZOOM_STEPS - 1) * (math.log(FOCAL_MAX) - math.log(FOCAL_MIN)))
+end
+
+-- A value on a log slider of `steps` between lo and hi, and back.
+local function log_at(v, lo, hi, steps)
+  local k = (math.log(v) - math.log(lo)) / (math.log(hi) - math.log(lo))
+  return math.max(1, math.min(steps, math.floor(k * (steps - 1) + 1.5)))
+end
+
+local function log_value(at, lo, hi, steps)
+  return math.exp(math.log(lo) + (at - 1) / (steps - 1) * (math.log(hi) - math.log(lo)))
+end
+
+local function weather_names()
+  local out = { "Server's" }
+  for i, w in ipairs(WEATHERS) do out[i + 1] = w[2] end
+  return out
+end
+
+local function weather_at(n)
+  for i, w in ipairs(WEATHERS) do
+    if w[1] == n then return i + 1 end
+  end
+  return 1
 end
 
 local function secs_at(secs)
@@ -75,6 +107,23 @@ local function refresh()
     local r = math.floor(p.roll / ROLL_STEP + 0.5)
     ui.update(WIN, "roll", { at = r + (ROLL_STEPS + 1) / 2, shown = ("%d"):format(r * ROLL_STEP) })
   end
+  if not moved.focus then
+    ui.update(WIN, "focus", { at = log_at(p.focus, FOCUS_MIN, FOCUS_MAX, FOCUS_STEPS), shown = ("%.1f"):format(p.focus) })
+  end
+  if not moved.weather then ui.update(WIN, "weather", { at = weather_at(p.weather) }) end
+  if not moved.hour then
+    ui.update(WIN, "hour", { at = p.hour and math.floor(p.hour) + 2 or 1,
+      shown = p.hour and ("%d:00"):format(math.floor(p.hour)) or "Server's" })
+  end
+  if not moved.dof then
+    ui.update(WIN, "dof", { at = p.dof and math.floor(p.dof / 10 + 0.5) + 1 or 1,
+      shown = p.dof and ("%d%%"):format(p.dof) or "Setting's" })
+  end
+  if not moved.frame then
+    ui.update(WIN, "frame", { at = math.floor(p.frame / FRAME_SECS * (FRAME_STEPS - 1) + 1.5),
+      shown = ("%.2f s"):format(p.frame), hidden = not p.paused })
+  end
+  if not moved.anim then ui.update(WIN, "anim", { marked = p.paused and 2 or 1 }) end
   local list = shots()
   sel = math.max(1, math.min(sel, #list))
   ui.update(WIN, "shots", { rows = rows(), at = sel })
@@ -84,18 +133,29 @@ local function refresh()
 end
 
 local function window()
-  ui.window(WIN, { title = "Photo Mode", width = 380, elements = {
+  ui.window(WIN, { title = "Photo Mode", width = 400, elements = {
     { type = "text", dim = true, text = "Fly: movement keys or left stick. Turn: drag, camera keys or right stick." },
     { type = "text", dim = true, text = "Q / E: down / up. Wheel: zoom. Shift held: slow." },
-    { type = "slider", id = "zoom", label = "Zoom", steps = ZOOM_STEPS, at = zoom_at(350), shown = "350" },
-    { type = "slider", id = "roll", label = "Roll (degrees)", steps = ROLL_STEPS, at = (ROLL_STEPS + 1) / 2, shown = "0" },
-    { type = "buttons", id = "speed", label = "Flying Speed", items = SPEED_NAMES, marked = 3 },
-    { type = "separator" },
-    { type = "list", id = "shots", rows = rows(), at = sel, height = 6 },
-    { type = "buttons", id = "edit", items = { "Add", "Replace", "Remove", "Go To" } },
-    { type = "slider", id = "secs", label = "Seconds to the Next Shot", steps = #SECS, at = secs_at(SECS_DEFAULT),
-      shown = ("%g s"):format(SECS_DEFAULT) },
-    { type = "buttons", id = "play", items = { "Play", "Play Looped", "Stop" } },
+    { type = "tabs", id = "tabs", items = { "Camera", "Shots", "Scene" }, at = 1 },
+    { type = "slider", id = "zoom", page = 1, label = "Zoom", steps = ZOOM_STEPS, at = zoom_at(350), shown = "350" },
+    { type = "slider", id = "focus", page = 1, label = "Focus Distance", steps = FOCUS_STEPS, at = 1, shown = "",
+      tip = "Where depth of field is sharp, and where the shadows centre." },
+    { type = "slider", id = "roll", page = 1, label = "Roll (degrees)", steps = ROLL_STEPS, at = (ROLL_STEPS + 1) / 2,
+      shown = "0" },
+    { type = "buttons", id = "speed", page = 1, label = "Flying Speed", items = SPEED_NAMES, marked = 3 },
+    { type = "list", id = "shots", page = 2, rows = rows(), at = sel, height = 6 },
+    { type = "buttons", id = "edit", page = 2, items = { "Add", "Replace", "Remove", "Go To" } },
+    { type = "slider", id = "secs", page = 2, label = "Seconds to the Next Shot", steps = #SECS,
+      at = secs_at(SECS_DEFAULT), shown = ("%g s"):format(SECS_DEFAULT) },
+    { type = "buttons", id = "play", page = 2, items = { "Play", "Play Looped", "Stop" } },
+    { type = "dropdown", id = "weather", page = 3, label = "Weather (only you see it)", items = weather_names(), at = 1 },
+    { type = "slider", id = "hour", page = 3, label = "Time of Day (only you see it)", steps = 25, at = 1,
+      shown = "Server's" },
+    { type = "slider", id = "dof", page = 3, label = "Depth of Field", steps = 11, at = 1, shown = "Setting's",
+      tip = "Blurs what lies past the focus distance. Needs Enhanced Graphics." },
+    { type = "buttons", id = "anim", page = 3, label = "Your Character", items = { "Moving", "Held" }, marked = 1 },
+    { type = "slider", id = "frame", page = 3, label = "Frame", steps = FRAME_STEPS, at = 1, shown = "0.00 s",
+      hidden = true, tip = "Moves the held pose on, up to 4 seconds past where it was held." },
     { type = "separator" },
     { type = "buttons", id = "leave", items = { "Hide Interface", "Exit Photo Mode" },
       tip = "Hide Interface hides every window for a clean shot; Escape brings them back." },
@@ -201,6 +261,27 @@ ui.on(WIN, function(_, e)
   elseif e.id == "roll" and e.kind == "set" then
     render.set_photo({ roll = (e.index - (ROLL_STEPS + 1) / 2) * ROLL_STEP })
     ui.update(WIN, "roll", { shown = ("%d"):format((e.index - (ROLL_STEPS + 1) / 2) * ROLL_STEP) })
+  elseif e.id == "focus" and e.kind == "set" then
+    local f = log_value(e.index, FOCUS_MIN, FOCUS_MAX, FOCUS_STEPS)
+    render.set_photo({ focus = f })
+    ui.update(WIN, "focus", { shown = ("%.1f"):format(f) })
+  elseif e.id == "weather" and e.kind == "set" then
+    local w = WEATHERS[e.index - 1]
+    render.set_photo({ weather = w and w[1] or false })
+  elseif e.id == "hour" and e.kind == "set" then
+    render.set_photo({ hour = e.index > 1 and e.index - 2 or false })
+    ui.update(WIN, "hour", { shown = e.index > 1 and ("%d:00"):format(e.index - 2) or "Server's" })
+  elseif e.id == "dof" and e.kind == "set" then
+    render.set_photo({ dof = e.index > 1 and (e.index - 1) * 10 or false })
+    ui.update(WIN, "dof", { shown = e.index > 1 and ("%d%%"):format((e.index - 1) * 10) or "Setting's" })
+  elseif e.id == "anim" and e.kind == "set" then
+    render.set_photo({ pause = e.index == 2 })
+    ui.update(WIN, "frame", { hidden = e.index ~= 2, at = 1, shown = "0.00 s" })
+    moved.frame = true
+  elseif e.id == "frame" and e.kind == "set" then
+    local t = (e.index - 1) / (FRAME_STEPS - 1) * FRAME_SECS
+    render.set_photo({ frame = t })
+    ui.update(WIN, "frame", { shown = ("%.2f s"):format(t) })
   elseif e.id == "speed" and e.kind == "set" then
     render.set_photo({ speed = SPEEDS[e.index] or 1 })
   elseif e.id == "shots" and e.kind == "select" then

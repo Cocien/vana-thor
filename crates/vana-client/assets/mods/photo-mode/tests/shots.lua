@@ -2,7 +2,7 @@
 -- and //photo go n move the camera there, Play needs two shots; the window closing turns photo mode off.
 
 local on, sent, said, handler, open = nil, {}, {}, nil, false
-local pose = { x = 1, y = -2, z = 3, yaw = 90, pitch = 10, roll = 0, focal = 350 }
+local pose = { x = 1, y = -2, z = 3, yaw = 90, pitch = 10, roll = 0, focal = 350, focus = 5, frame = 0 }
 render.photo = function()
   if not on then return nil end
   local p = {}
@@ -69,3 +69,19 @@ C.photo()
 storage.account.shots["230"] = { { x = 0, y = 0, z = 0, secs = 4 }, { x = 200, y = 0, z = 0, secs = 4 } }
 C.photo("play")
 assert(said[#said]:find("shot 2 is more than 50 away"), said[#said])
+
+-- The Scene page: weather (thunder left out), hour, depth of field and the held pose go to set_photo.
+handler("photo", { kind = "set", id = "weather", index = 8 })
+assert(sent[#sent].weather == 6, "Rain is weather 6")
+handler("photo", { kind = "set", id = "weather", index = 16 })
+assert(sent[#sent].weather == 16, "after Blizzards comes Auroras: no thunder")
+handler("photo", { kind = "set", id = "weather", index = 1 })
+assert(sent[#sent].weather == false, "Server's gives it back")
+handler("photo", { kind = "set", id = "hour", index = 20 })
+assert(sent[#sent].hour == 18)
+handler("photo", { kind = "set", id = "dof", index = 6 })
+assert(sent[#sent].dof == 50)
+handler("photo", { kind = "set", id = "anim", index = 2 })
+assert(sent[#sent].pause == true)
+handler("photo", { kind = "set", id = "frame", index = 49 })
+assert(sent[#sent].frame == 4)

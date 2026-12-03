@@ -1,6 +1,6 @@
 name = "Photo Mode"
-version = "1.0.0"
-description = "A free camera for screenshots and camera moves, with shots kept per zone and played back along a smooth path (the photo mode add-ons)."
+version = "1.1.0"
+description = "A free camera for screenshots and camera moves, with shots kept per zone and played back along a smooth path, a weather and time of day only you see, depth of field and your character's pose held (the photo mode add-ons)."
 permissions = ["ui.native"]
 
 [settings.on]

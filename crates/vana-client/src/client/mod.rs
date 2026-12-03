@@ -8553,8 +8553,9 @@ struct World {
     unlock_ticks: f32,
     /// The free camera's state (camera.rs), and our status last frame.
     camst: camera::State,
-    /// Photo mode (photo.rs, ours): a mod's free camera while it is on.
+    /// Photo mode (photo.rs, ours): a mod's free camera while it is on, and the local weather whose effects it set.
     photo: Option<photo::Photo>,
+    photo_fx: Option<u16>,
     last_status: u8,
     auto_lock: bool,
     /// The closest auto-target (config closest_auto_target) and its state.
@@ -11434,6 +11435,7 @@ impl App {
                             unlock_ticks: 0.0,
                             camst: camera::State::new(),
                             photo: None,
+                            photo_fx: None,
                             last_status: 0,
                             auto_lock: true,
                             closest: target::Closest::new(self.cfg.closest_auto_target),
@@ -12084,7 +12086,7 @@ impl App {
                         world.lamps = Default::default();
                         if let Some(l) = fx {
                             world.effects.load_area(l);
-                            let tag = world.effects.weather_tag(event::weather(world));
+                            let tag = world.effects.weather_tag(photo::weather(world));
                             world.effects.set_weather(tag, 0.0);
                             event::weather_reloaded(world, tag);
                         }
@@ -12585,7 +12587,7 @@ impl App {
             w.area_ease.clear();
             if let Some(l) = fx {
                 w.effects.switch_zone(l, true);
-                let tag = w.effects.weather_tag(event::weather(w));
+                let tag = w.effects.weather_tag(photo::weather(w));
                 w.effects.set_weather(tag, 0.0);
                 event::weather_reloaded(w, tag);
             }
@@ -13738,7 +13740,10 @@ impl App {
                     let tag = world.effects.weather_tag(w);
                     event::weather_object(world, crate::dat::generator::fourcc(tag), secs);
                     world.weather = w;
-                    world.effects.set_weather(tag, secs);
+                    // Photo mode's local weather keeps its effects; the server's come back when it ends.
+                    if world.photo_fx.is_none() {
+                        world.effects.set_weather(tag, secs);
+                    }
                 }
                 NetEvent::Assist { player, target: t } => target::assist(world, player, t),
                 // FUN_10098710: tables 0..7 only; the owned bits, then the seen bits (keyitems::Seen).
@@ -15088,6 +15093,7 @@ impl App {
         }
         // Photo mode (ours) takes the movement and camera inputs, Q / E (0xa9 / 0xaa: down / up), the wheel and
         // Shift / B held (slow): the character stands, nothing carries it, and the game camera rests under the photo camera.
+        photo::sync_weather(world);
         if world.photo.is_some() {
             let (up, down, slow) = (
                 self.input.test(0xaa, input::mode::HELD),
@@ -21151,7 +21157,8 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
     } else {
         None
     };
-    let ev_clock = event::clock(w);
+    // Photo mode's local hour is drawn as an event's held clock is.
+    let ev_clock = event::clock(w).or_else(|| photo::clock(w));
     // The Lua HUD's portraits: each wanted actor's face camera (client/portrait.rs).
     portrait_cams.extend(
         w.lua
@@ -21197,7 +21204,8 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
     let zw = w.zone_weather.as_ref();
     if let (true, Some((t, at))) = (zw.is_some() || w.zone.is_some(), w.clock) {
         // Op 0x77 sets the hour and weather while an event runs.
-        let ev_weather = w.event.as_ref().and_then(|l| l.st.weather);
+        // Photo mode's local weather stands alone as op 0x77's does.
+        let ev_weather = w.event.as_ref().and_then(|l| l.st.weather).or(w.photo.as_ref().and_then(|p| p.weather));
         let clock = crate::dat::weather::vana_minute(t, at.elapsed().as_secs_f32());
         // The zone's `@ini` (scheduler ops 0xc0 / 0xc3): a fixed sky time stands in for the clock in the light and the
         // weather keys (W+0x1c8 in FUN_10187720 / FUN_10189c60), and the sun's path tilts.
@@ -21452,6 +21460,8 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     // and our place.
     let (fish, my_pos) = (fishing::any_fishing_status(w.my_motion.status) && w.my_model_up(), w.pos);
     let put_away: HashSet<u32> = w.actors.keys().copied().filter(|id| fishrod::put_away(w, *id)).collect();
+    // Photo mode's held animation of our character: the queues at the hold and the scrub point.
+    let mut held_anim = w.photo.as_mut().filter(|p| p.anim.paused).map(|p| (p.anim.snap.take(), p.anim.at));
     for (id, a) in w.actors.iter_mut() {
         // A changed look goes up in the background; the swap is one frame, the old model drawn till then.
         if let Some(nx) = a.next.clone()
@@ -21675,6 +21685,11 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         // FUN_1001a3e0: the queues' fades and frames.
         a.q.tick(ticks);
+        if *id == me
+            && let Some((snap, at)) = held_anim.as_mut()
+        {
+            photo::hold_anim(snap, *at, &mut a.q);
+        }
         // FUN_100cb400: per region, a leader frame in (0, ours] becomes ours.
         if let Some(lf) = leads.get(id) {
             for (l, &f) in a.q.regions.iter_mut().zip(lf) {
@@ -22129,6 +22144,11 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             (c.tick, c.at) = (wind.0, at);
         }
         a.q_layers = layers;
+    }
+    if let Some((snap, _)) = held_anim
+        && let Some(p) = w.photo.as_mut()
+    {
+        p.anim.snap = snap;
     }
     // Test 6: the occlusion results, a frame or two late, drop actors hidden behind scenery.
     r.occl.results.retain(|id, _| visible.contains(id));
@@ -22694,8 +22714,9 @@ fn world_overlays(
     // fades: only those turned on, and nothing made while all are off.
     // The ground soaks while it rains on us (render/rain.rs) and dries off after; a new zone starts as its weather.
     // Followed with the effect off too, so turning it on after a shower finds the ground as wet as it is.
-    w.wetness.step(crate::render::rain::rains(event::weather(w)), wf.dt, w.zone);
-    let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    w.wetness.step(crate::render::rain::rains(photo::weather(w)), wf.dt, w.zone);
+    let mut want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    want.dof = photo::dof(w, want.dof);
     // The weather particles (render/weatherfx.rs) ease in and out with the weather (the tag table in force names
     // it), the settings and the sky; they stay drawn while they fade out after the setting is turned off.
     let view = crate::render::weatherfx::View {
@@ -22703,14 +22724,14 @@ fn world_overlays(
         forward: camera.target - camera.eye,
         outdoors: r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed),
     };
-    w.air.step(w.effects.weather_tag(event::weather(w)), w.zone, want.air, wf.dt, view);
+    w.air.step(w.effects.weather_tag(photo::weather(w)), w.zone, want.air, wf.dt, view);
     if let Some(l) = &r.lighting {
         w.air.light = crate::render::weatherfx::light_of(l);
     }
     // The volumetric fog (render/volfog.rs): its mist eases with the weather, its halos with their lamps (the nearest,
     // from the last scan), and all of it with the setting; drawn while it fades out after the setting goes off.
     if want.vol != 0 || w.vol.shows() {
-        let tag = w.effects.weather_tag(event::weather(w));
+        let tag = w.effects.weather_tag(photo::weather(w));
         w.vol.step(tag, w.zone, want.vol, &w.lamps.halos, (camera.eye, camera.target - camera.eye), w.pos.y, wf.dt);
     }
     if want.any() || w.air.shows() || w.vol.shows() {

@@ -295,6 +295,32 @@ fn pose_fields(t: &Table) -> mlua::Result<photo::Req> {
     })
 }
 
+/// A local look field: a value, false (given back), or absent.
+fn maybe<T: mlua::FromLua>(lua: &Lua, t: &Table, k: &str) -> mlua::Result<Option<Option<T>>> {
+    match t.get::<Value>(k)? {
+        Value::Nil => Ok(None),
+        Value::Boolean(false) => Ok(Some(None)),
+        v => Ok(Some(Some(lua.unpack::<T>(v)?))),
+    }
+}
+
+/// The local looks and the animation hold a set_photo table gives, as requests (none when it gives none).
+fn look_fields(lua: &Lua, t: &Table) -> mlua::Result<Vec<photo::Req>> {
+    let weather = maybe::<i64>(lua, t, "weather")?.map(|v| v.and_then(|n| u16::try_from(n).ok()));
+    let minute =
+        maybe::<f32>(lua, t, "hour")?.map(|v| v.filter(|h| h.is_finite()).map(|h| (h.rem_euclid(24.0) * 60.0) as u32));
+    let dof = maybe::<f32>(lua, t, "dof")?.map(|v| v.filter(|d| d.is_finite()).map(|d| d.clamp(0.0, 100.0) as u32));
+    let (paused, at) = (t.get::<Option<bool>>("pause")?, t.get::<Option<f32>>("frame")?);
+    let mut r = Vec::new();
+    if weather.is_some() || minute.is_some() || dof.is_some() {
+        r.push(photo::Req::Look { weather, minute, dof });
+    }
+    if paused.is_some() || at.is_some() {
+        r.push(photo::Req::Anim { paused, at });
+    }
+    Ok(r)
+}
+
 /// render.photo / set_photo / photo_shots / set_photo_shots / photo_play: photo mode (client/photo.rs).
 fn photo_api(lua: &Lua, t: &Table) -> mlua::Result<()> {
     t.set(
@@ -310,6 +336,11 @@ fn photo_api(lua: &Lua, t: &Table) -> mlua::Result<()> {
             out.set("at", p.play.map_or(0.0, |q| q.at))?;
             out.set("length", photo::length(&p.shots, p.play.is_some_and(|q| q.looped)))?;
             out.set("mine", p.owner == super::api::mod_id(lua)?)?;
+            out.set("weather", p.weather)?;
+            out.set("hour", p.minute.map(|m| m as f32 / 60.0))?;
+            out.set("dof", p.dof)?;
+            out.set("paused", p.anim.paused)?;
+            out.set("frame", p.anim.at / 60.0)?;
             Ok(Value::Table(out))
         })?,
     )?;
@@ -328,6 +359,7 @@ fn photo_api(lua: &Lua, t: &Table) -> mlua::Result<()> {
                         None => {}
                     }
                     r.push(pose_fields(&t)?);
+                    r.extend(look_fields(lua, &t)?);
                     r
                 }
                 _ => return Err(mlua::Error::runtime("set_photo takes true, false or a pose table")),

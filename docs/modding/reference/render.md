@@ -398,8 +398,9 @@ render.photo() -> table?
 
 Photo mode's state, or `nil` while it is off.
 
-**Returns** `{x, y, z, yaw, pitch, roll, focal, focus, speed, shots, playing, looped, at, length, mine}`: the pose, the flying
-speed scale, how many shots there are, whether they are playing (and looped), the seconds into playback, playback's
+**Returns** `{x, y, z, yaw, pitch, roll, focal, focus, weather, hour, dof, paused, frame, speed, shots, playing, looped,
+at, length, mine}`: the pose, the local looks (`nil` where the server's or the setting's are drawn), whether our
+character's animation is held and how far past the hold it shows (seconds), the flying speed scale, how many shots there are, whether they are playing (and looped), the seconds into playback, playback's
 length in seconds, and whether your mod turned photo mode on.
 
 **Example**
@@ -421,10 +422,23 @@ first (`true` / `false`), then any of `x`, `y`, `z` (the eye, all three), `yaw`,
 50 of your character. Setting a pose field stops playback; `speed` alone does not. Photo mode does not start during an event, while K.O., fishing
 or zoning.
 
+Local looks, drawn by this client alone and never sent (`false` gives each back):
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `weather` | `integer` or `false` | A zone weather number (0 clear, 1 sunshine, 2 clouds, 3 fog, 4 hot spells, 5 heat wave, 6 rain, 7 squall, 8 dust storm, 9 sand storm, 10 wind, 11 gales, 12 snow, 13 blizzards, 14 thunder, 15 thunderstorms, 16 auroras, 17 stellar glare, 18 gloom, 19 darkness): the light, sky and the weather's effects (rain, snow and their sounds) as in that weather. A zone without that weather's data keeps its own light. |
+| `hour` | `number` or `false` | A fixed time of day, 0..24: the light, the sky and the effects that follow the hour, as when a cutscene holds the clock. The clock, the music and everything else keep the real time. |
+| `dof` | `number` or `false` | A depth of field strength, 0..100, in place of the setting's; only on an adapter that runs Enhanced Graphics. |
+| `pause` | `boolean` | `true` holds your character's animation where it is; `false` lets it go on from there. Other actors keep moving. |
+| `frame` | `number` | While held: shows the pose this many seconds past the hold (0..4), as a frame slider. |
+
+They all go when photo mode ends. Thunder and thunderstorms bring their lightning, which flashes the screen: the
+bundled Photo Mode mod leaves them out.
+
 **Example**
 
 ```lua
-render.set_photo({ on = true, focal = 600 })
+render.set_photo({ on = true, focal = 600, weather = 12, hour = 18 })
 ```
 
 ## `render.photo_shots`
