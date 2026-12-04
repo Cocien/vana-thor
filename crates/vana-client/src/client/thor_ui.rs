@@ -267,6 +267,8 @@ pub struct Model {
     ink_wait: bool,
     /// Shown when a key is not applied because the word is still pending.
     ink_note: &'static str,
+    /// A finished word that belongs to the chat line while a GM or camp prompt is open.
+    chat_word: String,
     /// The companion screen is up. A pending word is not written into chat while it is down.
     companion_up: bool,
     pub(super) wiki_key: Option<i32>,
@@ -299,10 +301,15 @@ pub struct Model {
     page_max: f32,
     /// `/say` lines waiting on the one-second chat gate. A refresh stays last.
     queued: Vec<super::thor_page::PendingSay>,
-    /// A refused say is not tried again until this instant. The chat gate was not stamped.
+    /// A refused say is not tried again until this instant.
     say_hold: Option<std::time::Instant>,
+    /// One list refresh after a camp action's BC reply, or at this instant.
+    refresh_wait: Option<super::thor_page::RefreshWait>,
     /// Spot ids in the order their buttons were first drawn. A hit stores the index, not the row.
     spot_slots: Vec<String>,
+    /// How many times this frame's slot pass has reclaimed. Tests check it stays at one per pass.
+    #[cfg(test)]
+    reclaim_n: u32,
 }
 
 /// What a commit of the pending word did.
@@ -459,6 +466,7 @@ impl Model {
             ink_hold: false,
             ink_wait: false,
             ink_note: "",
+            chat_word: String::new(),
             companion_up: false,
             wiki_key: None,
             wiki_scroll: [0; 2],
@@ -486,7 +494,10 @@ impl Model {
             page_max: 0.0,
             queued: Vec::new(),
             say_hold: None,
+            refresh_wait: None,
             spot_slots: Vec::new(),
+            #[cfg(test)]
+            reclaim_n: 0,
         }
     }
 
@@ -1414,6 +1425,7 @@ impl Model {
                 }
                 self.ask = None;
                 self.ask_text.clear();
+                self.restore_chat_word();
                 self.discard_swipe();
                 self.channel = c;
                 self.sym = false;
@@ -2246,6 +2258,7 @@ impl Model {
             }
             self.pending = done.pending;
             self.tab = done.tab;
+            self.restore_chat_word();
             self.discard_swipe();
             return;
         }
@@ -3326,10 +3339,15 @@ impl Model {
     pub(super) fn pull_inbox(&mut self) -> bool {
         let (camp, gm) = super::thor_page::take_mail();
         let mut changed = false;
+        let mut reply = false;
         for line in camp {
             if super::thor_page::apply_camp(&mut self.camp, &line) {
                 changed = true;
+                reply = true;
             }
+        }
+        if reply {
+            self.fire_refresh(true, std::time::Instant::now());
         }
         if !gm.is_empty() {
             self.gm_lines.extend(gm);
@@ -3349,9 +3367,9 @@ impl Model {
         w.and_then(target_name).unwrap_or_default()
     }
 
-    fn open_ask(&mut self, ask: super::thor_page::Ask, prefill: String) {
-        // A word already on the pad belongs to the chat line. The prompt starts from its prefill.
-        self.clear_ink();
+    fn open_ask(&mut self, w: Option<&mut super::World>, ask: super::thor_page::Ask, prefill: String) {
+        // A finished word belongs to the chat line. Commit it before the prompt can take the pad.
+        self.keep_chat_word(w);
         self.ask = Some(ask);
         self.ask_text = prefill;
         self.write = false;
@@ -3359,6 +3377,36 @@ impl Model {
         self.tell = None;
         self.discard_swipe();
         self.tab = 4;
+    }
+
+    /// Puts a recognised word on the chat line. A stroke that has not finished is cancelled, so it
+    /// cannot fall into the prompt. A word the line cannot take yet is kept until the prompt closes.
+    fn keep_chat_word(&mut self, w: Option<&mut super::World>) {
+        if !self.ink_text.is_empty() {
+            // With a prompt already up, `commit_ink` would put the word in that prompt instead.
+            let placed = self.ask.is_none()
+                && matches!(self.commit_ink(w, false), InkCommit::Done)
+                && self.ink_text.is_empty();
+            if !placed {
+                self.chat_word = std::mem::take(&mut self.ink_text);
+                self.live_from = 0;
+                self.clear_pad();
+            }
+            return;
+        }
+        // No finished word. A stroke still being recognised is not the prompt's text.
+        self.clear_ink();
+    }
+
+    /// The prompt is gone. The word that was waiting for the chat line is back on the pad.
+    fn restore_chat_word(&mut self) {
+        if self.chat_word.is_empty() || !self.ink_text.is_empty() {
+            return;
+        }
+        self.ink_text = std::mem::take(&mut self.chat_word);
+        self.live_from = 0;
+        self.ink_wait = false;
+        // ink_drop / ink_hold stay: a result for the strokes cancelled at open must not replace the word.
     }
 
     /// A stroke is still on its way into a word. Enter waits, the same as it does for chat.
@@ -3398,11 +3446,15 @@ impl Model {
                 self.take_ink_for_ask();
             }
         }
-        let Some(ask) = self.ask.take() else { return };
+        let Some(ask) = self.ask.take() else {
+            self.restore_chat_word();
+            return;
+        };
         let text = std::mem::take(&mut self.ask_text);
         if ask == super::thor_page::Ask::CampName {
             self.camp_name = text.split_whitespace().collect::<Vec<_>>().join(" ");
         }
+        self.restore_chat_word();
     }
 
     fn push_ask(&mut self, ch: char) {
@@ -3447,34 +3499,49 @@ impl Model {
         super::thor_page::enqueue_says(&mut self.queued, lines, listen);
     }
 
-    /// One say packet when the chat gate will take it and no sub-target prompt is up.
-    /// A refusal leaves the line queued and does not mark the list fresh or arm the reply window.
+    /// One say when the chat gate is free, no sub-target prompt is up, and the player is not typing.
+    /// The line leaves the queue when it is handed to `textcmd`, unless that call refuses it.
+    /// A refusal (`>>`, or a typed filter that blocks the line) retries at most three times.
     fn pump(&mut self, world: &mut super::World, now: std::time::Instant) -> bool {
         if self.say_hold.is_some_and(|t| now < t) {
             return false;
         }
-        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world));
+        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world), world.typing);
         if self.queued.is_empty() || !open {
             return false;
         }
         let line = self.queued[0].line.clone();
         let listen = self.queued[0].listen;
+        let tries = self.queued[0].tries;
+        let log_from = world.chat.len();
         let before = world.call_gate.get(&super::net::C2S_CHAT).copied();
-        let log_at = world.chat.iter_timed().count();
         super::textcmd::run(world, &line, super::textcmd::Mode::Typed);
         let after = world.call_gate.get(&super::net::C2S_CHAT).copied();
         let gate_moved = after.is_some() && after != before;
-        // The echo is appended. A full queue stamps the gate and prints ">> …" instead.
-        let echoed: Vec<String> =
-            world.chat.iter_timed().skip(log_at).map(|((text, _), _)| text.clone()).collect();
-        let echoed_ref: Vec<&str> = echoed.iter().map(String::as_str).collect();
-        let sent = super::thor_page::say_left(gate_moved, &echoed_ref, super::thor_page::say_body(&line));
-        let step = super::thor_page::on_say(&line, listen, sent);
-        if !step.dequeue {
+        // New lines by absolute number, so a trim cannot hide a `>>` error. The echo is not matched.
+        let added = lines_after(&world.chat, log_from);
+        let added_ref: Vec<&str> = added.iter().map(String::as_str).collect();
+        let refused = super::thor_page::say_refused(gate_moved, &added_ref);
+        let step = super::thor_page::on_say(&line, listen, tries, refused);
+        if step.retry {
+            self.queued[0].tries = tries.saturating_add(1);
             self.say_hold = Some(now + std::time::Duration::from_secs(1));
             return false;
         }
         self.queued.remove(0);
+        self.say_hold = None;
+        if step.give_up {
+            let msg = super::thor_page::couldnt_send(&line);
+            self.camp.status = msg.clone();
+            if listen {
+                self.gm_lines.push(msg);
+                let extra = self.gm_lines.len().saturating_sub(6);
+                if extra > 0 {
+                    self.gm_lines.drain(..extra);
+                }
+            }
+            return true;
+        }
         if step.fresh {
             self.camp.fresh = true;
         }
@@ -3482,12 +3549,25 @@ impl Model {
             self.gm_lines.clear();
             super::thor_page::arm_gm_listen();
         }
+        if super::thor_page::camp_action(&line) {
+            self.refresh_wait = Some(super::thor_page::arm_refresh(now));
+        }
+        true
+    }
+
+    /// Queues the one list refresh when its BC reply has arrived, or when the wait has run out.
+    fn fire_refresh(&mut self, reply: bool, now: std::time::Instant) -> bool {
+        if !super::thor_page::take_refresh(&mut self.refresh_wait, reply, now) {
+            return false;
+        }
+        self.enqueue(&[super::thor_page::REFRESH.to_string()], false);
         true
     }
 
     /// Sends the next queued line once the chat gate will take it. Called every frame, including idle ones.
     pub(super) fn flush_camp(&mut self, w: Option<&mut super::World>, now: std::time::Instant) -> bool {
         let Some(world) = w else { return false };
+        self.fire_refresh(false, now);
         self.pump(world, now)
     }
 
@@ -3506,7 +3586,7 @@ impl Model {
                 super::thor_page::Ask::Goto | super::thor_page::Ask::Bring => self.name_for(w.as_deref()),
                 _ => String::new(),
             };
-            self.open_ask(ask, prefill);
+            self.open_ask(w, ask, prefill);
             return;
         }
         if let Some(line) = out.line {
@@ -3522,7 +3602,7 @@ impl Model {
         self.camp_hi = out.hi;
         self.pending = out.pending;
         if out.ask {
-            self.open_ask(super::thor_page::Ask::CampName, self.camp_name.clone());
+            self.open_ask(w, super::thor_page::Ask::CampName, self.camp_name.clone());
             return;
         }
         if !out.lines.is_empty() {
@@ -3540,6 +3620,10 @@ impl Model {
 
     /// Ids that have left the list free their slots. A slot under a drawn button or the focus stays.
     fn reclaim_slots(&mut self) {
+        #[cfg(test)]
+        {
+            self.reclaim_n = self.reclaim_n.saturating_add(1);
+        }
         let live: std::collections::HashSet<String> = self.camp.spots.iter().map(|s| s.id.clone()).collect();
         for i in 0..self.spot_slots.len() {
             let id = self.spot_slots[i].clone();
@@ -3555,7 +3639,6 @@ impl Model {
     }
 
     fn slot_for(&mut self, id: &str) -> Option<u8> {
-        self.reclaim_slots();
         if let Some(i) = self.spot_slots.iter().position(|s| s == id) {
             return u8::try_from(i).ok();
         }
@@ -3571,6 +3654,7 @@ impl Model {
     }
 
     fn spot_hits(&mut self) -> Vec<super::thor_page::SpotHit> {
+        self.reclaim_slots();
         let rows: Vec<(String, bool)> =
             self.camp.spots.iter().take(255).map(|s| (s.id.clone(), s.kind == "gm")).collect();
         let mut out = Vec::new();
@@ -3780,6 +3864,7 @@ impl Model {
         cy = self.flow_camp(gu, view, cy, scroll, t, gap, &header);
         let spots = self.camp.spots.clone();
         let wide = view[2] >= t * 4.0 + gap * 3.0;
+        self.reclaim_slots();
         for spot in spots.iter().take(255) {
             let Some(slot) = self.slot_for(&spot.id) else { continue };
             let dist = if spot.dist < 0.0 { "other zone".to_string() } else { format!("{:.0}y", spot.dist) };
@@ -3880,6 +3965,12 @@ impl Model {
             ring(gu, [c[0], c[1]], c[2], 2.0, edge);
         }
     }
+}
+
+/// Lines pushed at or after absolute index `from`. A trim drops the oldest lines and keeps these
+/// numbers, so a `>>` error is still visible when the push itself crosses the log cap.
+fn lines_after(log: &super::combat::ChatLog, from: usize) -> Vec<String> {
+    (from..log.len()).filter_map(|k| log.timed(k).map(|(text, _)| text.0.clone())).collect()
 }
 
 /// True when a say packet will pass the chat gate. Matches `net::gate_open` (more than 1000 ms) and
@@ -5123,15 +5214,32 @@ mod tests {
         assert!(m.ink_text.is_empty());
         assert_eq!(m.picked, "Alice");
 
-        // A word left on the pad from chat is not part of the prefill.
+        // A word left on the pad belongs to the chat line. The prompt does not take it or throw it away.
         let mut m = Model::new();
         m.handwriting = true;
-        m.ink_text = "hi".into();
-        m.open_ask(thor_page::Ask::Goto, "Alice".into());
-        assert!(m.ink_text.is_empty());
+        m.companion_up = true;
+        m.ink_text = "hello".into();
+        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
+        assert!(m.ink_text.is_empty(), "the prompt must not keep the word on the pad");
+        assert_eq!(m.chat_word, "hello");
+        assert_eq!(m.ask_text, "Alice");
         assert_eq!(m.preview_line(None, false), "Goto: Alice");
         m.enter(None);
         assert_eq!(m.picked, "Alice");
+        assert_eq!(m.ink_text, "hello", "the word is back on the chat line once the prompt closes");
+        assert!(m.chat_word.is_empty());
+        assert_eq!(m.preview_line(None, false), "Say: hello");
+
+        // A second prompt opened over the first does not put the chat word into the old prompt.
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.companion_up = true;
+        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
+        m.ink_text = "hey".into();
+        m.ask_text.clear();
+        m.open_ask(None, thor_page::Ask::CampName, String::new());
+        assert_eq!(m.chat_word, "hey");
+        assert!(m.ask_text.is_empty());
 
         // A word recognised during the prompt is on the prompt line, then submitted with it.
         let mut m = Model::new();
@@ -5191,6 +5299,44 @@ mod tests {
         assert_eq!(m.spot_slots[0], "gone", "a drawn button still names the spot it was drawn for");
         assert_eq!(m.spot_slots[hits[0].slot as usize], "new-1");
         assert_ne!(hits[0].slot, 0);
+    }
+
+    #[test]
+    fn spot_slots_are_reclaimed_once_per_pass() {
+        let mut m = Model::new();
+        m.spot_slots = vec!["gone".into()];
+        m.camp.spots = (0..200).map(|i| camp_spot(&format!("id-{i}"), "gm")).collect();
+        m.reclaim_n = 0;
+        let hits = m.spot_hits();
+        assert_eq!(hits.len(), 200);
+        assert_eq!(m.reclaim_n, 1, "one reclaim for the whole list, not one per spot");
+        assert_eq!(m.spot_slots[hits[0].slot as usize], "id-0");
+
+        // The camps draw reclaims once, then looks each spot up.
+        m.reclaim_n = 0;
+        m.reclaim_slots();
+        for spot in m.camp.spots.clone() {
+            assert!(m.slot_for(&spot.id).is_some());
+        }
+        assert_eq!(m.reclaim_n, 1);
+    }
+
+    #[test]
+    fn a_trimmed_log_still_shows_a_refusal_without_matching_the_echo() {
+        // Past KEPT + DROP the push drops the oldest 1000. Counting held lines and skipping that
+        // many misses the new line. Absolute numbers still name it.
+        let mut log = super::super::combat::ChatLog::default();
+        for i in 0..9000 {
+            log.push(format!("line {i}"));
+        }
+        let from = log.len();
+        log.push(">> /say !botcamp add 1 3 --json");
+        log.push("...A command error occurred.");
+        let added = super::lines_after(&log, from);
+        assert_eq!(added.len(), 2, "the refusal is still there after the trim");
+        assert!(thor_page::say_refused(true, &added.iter().map(String::as_str).collect::<Vec<_>>()));
+        // The echo itself is not required. A moved gate and no `>>` line is a send.
+        assert!(!thor_page::say_refused(true, &[]));
     }
 
     #[test]

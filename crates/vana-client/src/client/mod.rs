@@ -2014,10 +2014,12 @@ fn expand_phrases(world: &World, line: &str) -> String {
 
 /// A chat line in its mode, `gm` from s2c 0x017's Attr bit 0, `who` its record's name.
 fn push_chat_line(world: &mut World, line: String, mode: u8, kind: u8, gm: bool, who: Option<(String, u8)>) {
-    // Camp replies are a machine line on the system channel. The camps tab reads them; the log and the
-    // Chat tab (both windows read this log) do not.
-    if thor_page::hide_from_log(&line) {
-        thor_page::stash_hidden(&line);
+    // A camp reply is `BC {` on the system channel. Only that line leaves the log; the camps tab reads it.
+    let (line, hidden) = thor_page::split_log(kind, &line);
+    for h in &hidden {
+        thor_page::stash_hidden(h);
+    }
+    if line.is_empty() {
         return;
     }
     thor_page::note_gm_reply(kind, &line);
