@@ -46,6 +46,8 @@ pub enum Wid {
     Status,
     Bag(u8),
     Sort,
+    /// The game's sort of the open bag (c2s 0x03A).
+    Pack,
     Item(u16),
     List,
     Party(u8),
@@ -909,6 +911,7 @@ fn party_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
 fn item_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     let items = thor_logic::items_layout(layout, page.bags.max(1));
     push(out, Wid::Sort, items.sort);
+    push(out, Wid::Pack, items.pack);
     for (i, r) in items.visible_bags(page.bag_scroll) {
         push(out, Wid::Bag(i as u8), r);
     }
@@ -917,16 +920,18 @@ fn item_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         push(out, Wid::List, items.list);
         return;
     }
-    let mut y = items.list[1];
-    let mut n = 0.0;
-    let rows = (items.list[3] / row_h).floor().max(1.0);
-    for i in page.list_scroll.floor() as usize..page.items {
-        if y + row_h > items.list[1] + items.list[3] + 0.4 || n >= rows {
+    // The list scrolls in pixels: a row cut by the top or bottom edge is still there, clipped to the list.
+    let scroll = page.list_scroll.max(0.0);
+    let mut y = items.list[1] - scroll.fract() * row_h;
+    let bottom = items.list[1] + items.list[3];
+    for i in scroll.floor() as usize..page.items {
+        if y >= bottom - 0.4 {
             break;
         }
-        push(out, Wid::Item(i as u16), [items.list[0], y, items.list[2], (row_h - 1.0).max(1.0)]);
+        let top = y.max(items.list[1]);
+        let h = (y + row_h - 1.0).min(bottom) - top;
+        push(out, Wid::Item(i as u16), [items.list[0], top, items.list[2], h]);
         y += row_h;
-        n += 1.0;
     }
 }
 

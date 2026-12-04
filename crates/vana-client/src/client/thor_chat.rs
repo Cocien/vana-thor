@@ -511,6 +511,12 @@ impl Board {
         self.offer = false;
     }
 
+    /// A fling of `dy` (finger direction) has nowhere to go: the oldest row is up, or the log follows the bottom.
+    pub fn fling_blocked(&self, dy: f32) -> bool {
+        let max_back = self.rows.len().saturating_sub(self.visible.max(1));
+        if dy > 0.0 { self.follow.back >= max_back } else { self.follow.back == 0 }
+    }
+
     pub fn note_rail(&mut self, rail: bool, tab_max: f32) {
         self.rail = rail;
         self.tab_max = tab_max.max(0.0);

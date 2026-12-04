@@ -1193,7 +1193,7 @@ pub(super) fn auto_sort_c(w: &mut World, c: u8) {
 /// LSB drops a 0x03A for a container within 1 s of its last and logs the player out at the 4th it drops
 /// (map.LIGHTLUGGAGE_BLOCK). Datagrams go every 400 ms at most, so two sends a second apart here can land closer than
 /// that: each container's sorts stay this far apart.
-const SORT_SPACING: std::time::Duration = std::time::Duration::from_millis(1500);
+pub(super) const SORT_SPACING: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// c2s 0x03A {c} (the server merges the container's stacks). Held by the net thread for FUN_100fc3c0's gate (one
 /// 0x03A a second over every container), where retail drops it, so sorting several containers merges each; a

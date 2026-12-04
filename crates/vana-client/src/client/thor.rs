@@ -104,6 +104,8 @@ pub(crate) struct TouchEv {
     pub(crate) y: f32,
     /// 1 finger, 2 stylus, 4 eraser.
     pub(crate) tool: u8,
+    /// When the sample reached us (fling speed). None in tests that do not care.
+    pub(crate) at: Option<std::time::Instant>,
 }
 
 #[cfg(target_os = "android")]
@@ -293,7 +295,8 @@ pub(super) fn after_frame(
     let pending = touch_pending() || ime_pending();
     let hot = g.hot_until.is_some_and(|t| now < t);
     // A finger still down (held Backspace) is touched, even after the 400 ms hot window.
-    let finger = g.model.finger_down();
+    // A fling animates like a held finger (ACTIVE pacing), and only while it moves.
+    let finger = g.model.finger_down() || g.model.flinging();
     // The game calls this every frame. Skip the entity walk until this companion frame is actually due.
     if !pending && !hot && !finger {
         if let Some(view) = g.view.as_ref()
@@ -333,7 +336,7 @@ pub(super) fn after_frame(
     let mut span = span_now;
     let tab0 = g.model.tab;
     // Pinch zoom is applied per event, and only while the map tab is up.
-    let events = take_touches();
+    let (events, stamps) = take_touches();
     if !events.is_empty() {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
@@ -350,7 +353,8 @@ pub(super) fn after_frame(
         // A long press that did something is remembered on the model, so the lift is not also a tap.
         let density = g.density;
         g.model.note_density(density);
-        let _ = g.model.apply(world.as_deref_mut(), cfg, &events, layout.size, [width, height], &mut span);
+        let _ =
+            g.model.apply_stamped(world.as_deref_mut(), cfg, &events, &stamps, layout.size, [width, height], &mut span);
         let typed = take_ime_input();
         if !typed.is_empty() {
             g.hot_until = Some(now + Duration::from_millis(400));
@@ -407,6 +411,7 @@ pub(super) fn after_frame(
     IME_READY.store(ime.show && ime.enabled, Ordering::Relaxed);
     let region = g.view.as_ref().and_then(|v| v.map_region);
     let hashed = state_hash(phase, &g.model, span, region, screen, g.density) ^ view_key(g.view.as_ref());
+    let flinging = g.model.flinging();
     let held = g.model.finger_down();
     let gesturing = g.model.pinching() || held;
     {
@@ -414,7 +419,7 @@ pub(super) fn after_frame(
         view.hash = Some(hashed);
         view.presented = Some(Instant::now());
         let zoomed = (span - span_now).abs() > 0.01;
-        view.idle = !(dirty || tab_now != tab0 || zoomed || held);
+        view.idle = !(dirty || tab_now != tab0 || zoomed || held || flinging);
         if zoomed {
             view.span_dirty = true;
         }
@@ -436,7 +441,8 @@ pub(super) fn after_frame(
     push_wiki(&wiki);
     push_ime(ime);
     answer_ime(&ime_answers);
-    let next = if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 || held { ACTIVE } else { IDLE };
+    let next =
+        if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 || held || flinging { ACTIVE } else { IDLE };
     Some(Instant::now() + next)
 }
 
@@ -661,6 +667,8 @@ fn hash_map(
         );
         acc ^= eh;
     }
+    // Wide Scan NMs: a new list, and its age-out.
+    h = mix(h, w.scan.generation ^ (scan_fresh(w) as u64) << 63);
     mix(h, acc)
 }
 
@@ -726,6 +734,11 @@ fn hash_items(mut h: u64, w: &super::World, bag: u8) -> u64 {
             continue;
         }
         acc ^= mix(0, (i as u64) << 16 ^ id as u64 ^ count as u64);
+    }
+    // The Sort button's state (greyed while pending or in an event) and the order a sort just set.
+    h = mix(h, super::thor_ui::pack_gate(w, bag) as u64);
+    for (n, i) in w.inv.order.get(&bag).into_iter().flatten().enumerate() {
+        h = mix(h, (n as u64) << 8 ^ *i as u64);
     }
     mix(h, acc)
 }
@@ -843,7 +856,64 @@ fn facing_of(phase: &Phase) -> f32 {
 /// One map dot. The notable-monster name is the catalog entry for the full server id.
 #[cfg(any(test, target_os = "android"))]
 fn dot_of(id: u32, x: f32, z: f32, kind: super::thor_ui::Mark, target: bool) -> super::thor_ui::Dot {
-    super::thor_ui::Dot { x, z, kind, target, nm: super::nmcat::name(id) }
+    super::thor_ui::Dot { x, z, kind, target, nm: super::nmcat::name(id), scan: false }
+}
+
+/// NMs from the last Wide Scan list (s2c 0x0F4) that no live dot already shows: monsters only, at the scan's
+/// position (origin + offset), inside the map window `half` around `me`. Each entry's ActIndex is mapped to the
+/// server id with the zone, then looked up in the NM catalog. Drawn hollow (`scan`) until the live one is in range.
+#[cfg(any(test, target_os = "android"))]
+fn scan_nm_dots<'a>(
+    zone: u16,
+    entries: impl IntoIterator<Item = &'a super::widescan::Entry>,
+    origin: (f32, f32),
+    live: &std::collections::HashSet<u32>,
+    me: (f32, f32),
+    half: (f32, f32),
+) -> Vec<super::thor_ui::Dot> {
+    let mut out = Vec::new();
+    for e in entries {
+        if e.kind != 2 {
+            continue;
+        }
+        let id = super::thor_logic::npc_id(zone, e.index);
+        if live.contains(&id) {
+            continue;
+        }
+        let Some(name) = super::nmcat::name(id) else { continue };
+        let (x, z) = (origin.0 + e.dx as f32, origin.1 + e.dz as f32);
+        if (x - me.0).abs() > half.0 || (z - me.1).abs() > half.1 {
+            continue;
+        }
+        out.push(super::thor_ui::Dot {
+            x,
+            z,
+            kind: super::thor_ui::Mark::Mob,
+            target: false,
+            nm: Some(name),
+            scan: true,
+        });
+    }
+    out
+}
+
+/// The scan list's generation and when it last changed, so its dots age out ([`thor_logic::SCAN_TTL_SECS`]).
+#[cfg(target_os = "android")]
+fn scan_fresh(w: &super::World) -> bool {
+    static SEEN: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    if w.scan.entries.is_empty() {
+        return false;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let at = match *seen {
+        Some((g, at)) if g == w.scan.generation => at,
+        _ => {
+            let now = Instant::now();
+            *seen = Some((w.scan.generation, now));
+            now
+        }
+    };
+    super::thor_logic::scan_fresh(at.elapsed())
 }
 
 /// Half-width and half-height of the map window, in world units, plus a yalm so an edge marker is not popped.
@@ -905,8 +975,16 @@ fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2], density: f3
     let Phase::World(w) = phase else { return Vec::new() };
     let Some(half) = map_halves(span, region, screen, density) else { return Vec::new() };
     let mut dots = Vec::new();
+    let mut live = std::collections::HashSet::new();
     for (id, e) in &w.entities {
-        if *id == w.my_id || !super::radar::shown(e) || !in_view(w, e, half) {
+        if *id == w.my_id || !super::radar::shown(e) {
+            continue;
+        }
+        // The live entity wins over its scan spot, wherever it is now (in this window or not).
+        if id >> 24 == 1 {
+            live.insert(*id);
+        }
+        if !in_view(w, e, half) {
             continue;
         }
         let dot = dot_of(*id, e.pos.x, e.pos.z, mark_of(w, *id, e), w.target == Some(*id));
@@ -914,6 +992,11 @@ fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2], density: f3
             note_nm(w.pos_zone, *id, name);
         }
         dots.push(dot);
+    }
+    // Out past the entity range: the NMs Wide Scan found, until the scan ages out. None when the job has no scan.
+    if scan_fresh(w) {
+        let me = (w.pos.x, w.pos.z);
+        dots.extend(scan_nm_dots(w.pos_zone, w.scan.entries.values(), w.scan.origin, &live, me, half));
     }
     dots
 }
@@ -935,14 +1018,26 @@ fn note_nm(zone: u16, id: u32, name: &str) {
 }
 
 #[cfg(target_os = "android")]
-fn take_touches() -> Vec<super::thor_ui::Touch> {
+fn take_touches() -> (Vec<super::thor_ui::Touch>, Vec<Option<Instant>>) {
     let (batch, reset) = {
         let mut q = touches().lock().unwrap_or_else(|e| e.into_inner());
         let reset = q.reset;
         q.reset = false;
         (std::mem::take(&mut q.ev), reset)
     };
-    gesture_from_batch(batch, reset)
+    let stamps = gesture_stamps(&batch, reset);
+    (gesture_from_batch(batch, reset), stamps)
+}
+
+/// Each gesture event's arrival, index for index with [`gesture_from_batch`].
+#[cfg(any(test, target_os = "android"))]
+pub(crate) fn gesture_stamps(batch: &[TouchEv], reset: bool) -> Vec<Option<std::time::Instant>> {
+    let mut out = Vec::with_capacity(batch.len() + usize::from(reset));
+    if reset {
+        out.push(None);
+    }
+    out.extend(batch.iter().filter(|t| matches!(t.action, 0 | 1 | 2 | 3 | 5 | 6)).map(|t| t.at));
+    out
 }
 
 /// Each platform sample, in order. Palm rejection, rollover, and pinch happen when the model
@@ -1259,7 +1354,7 @@ fn on_destroyed() {
 
 #[cfg(target_os = "android")]
 fn on_touch(action: i32, id: i32, x: f32, y: f32, tool: u8) {
-    push_touch(TouchEv { action, id, x, y, tool });
+    push_touch(TouchEv { action, id, x, y, tool, at: Some(Instant::now()) });
 }
 
 #[cfg(target_os = "android")]
@@ -1850,7 +1945,7 @@ mod tests {
     #[cfg(target_os = "android")]
     #[test]
     fn touch_queue_keeps_downs_and_ups() {
-        let move_ev = |x| TouchEv { action: 2, id: 1, x, y: 0.0, tool: 1 };
+        let move_ev = |x| TouchEv { action: 2, id: 1, x, y: 0.0, tool: 1, at: None };
         let mut q = Vec::new();
         for i in 0..70 {
             note_touch(&mut q, move_ev(i as f32));
@@ -1861,20 +1956,22 @@ mod tests {
         assert_eq!(q.last().unwrap().x, 69.0);
         q.clear();
         for i in 0..70 {
-            note_touch(&mut q, TouchEv { action: 2, id: i, x: 0.0, y: 0.0, tool: 1 });
+            note_touch(&mut q, TouchEv { action: 2, id: i, x: 0.0, y: 0.0, tool: 1, at: None });
         }
-        note_touch(&mut q, TouchEv { action: 1, id: 3, x: 1.0, y: 1.0, tool: 1 });
+        note_touch(&mut q, TouchEv { action: 1, id: 3, x: 1.0, y: 1.0, tool: 1, at: None });
         assert!(q.len() <= TOUCH_CAP);
         assert!(q.iter().any(|e| e.action == 1 && e.id == 3));
         // No MOVE left to drop. Past the cap the queue is cleared and the caller must reset pointers.
-        let mut ups: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1 }).collect();
-        let reset = note_touch(&mut ups, TouchEv { action: 0, id: 70, x: 0.0, y: 0.0, tool: 1 });
+        let mut ups: Vec<_> =
+            (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1, at: None }).collect();
+        let reset = note_touch(&mut ups, TouchEv { action: 0, id: 70, x: 0.0, y: 0.0, tool: 1, at: None });
         assert!(reset);
         assert_eq!(ups.len(), 1);
         assert_eq!(ups[0].action, 0);
         assert_eq!(ups[0].id, 70);
-        let mut ups2: Vec<_> = (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1 }).collect();
-        assert!(note_touch(&mut ups2, TouchEv { action: 1, id: 70, x: 0.0, y: 0.0, tool: 1 }));
+        let mut ups2: Vec<_> =
+            (0..70).map(|i| TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1, at: None }).collect();
+        assert!(note_touch(&mut ups2, TouchEv { action: 1, id: 70, x: 0.0, y: 0.0, tool: 1, at: None }));
         assert!(ups2.is_empty());
     }
 
@@ -1883,9 +1980,9 @@ mod tests {
     fn cancel_and_overflow_drop_the_press() {
         use super::super::thor_ui::{Model, Touch};
         clear_touches();
-        push_touch(TouchEv { action: 0, id: 1, x: 10.0, y: 10.0, tool: 1 });
-        push_touch(TouchEv { action: 3, id: 1, x: 10.0, y: 10.0, tool: 1 });
-        let ev = take_touches();
+        push_touch(TouchEv { action: 0, id: 1, x: 10.0, y: 10.0, tool: 1, at: None });
+        push_touch(TouchEv { action: 3, id: 1, x: 10.0, y: 10.0, tool: 1, at: None });
+        let ev = take_touches().0;
         // A cancel is its own event. It is not a tap, and it clears a finger that was down.
         assert!(ev.iter().any(|e| matches!(e, Touch::Cancel)));
         assert!(ev.iter().all(|e| !matches!(e, Touch::Up { .. })));
@@ -1899,9 +1996,9 @@ mod tests {
 
         clear_touches();
         for i in 0..(TOUCH_CAP as i32 + 8) {
-            push_touch(TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1 });
+            push_touch(TouchEv { action: 1, id: i, x: 0.0, y: 0.0, tool: 1, at: None });
         }
-        let ev = take_touches();
+        let ev = take_touches().0;
         assert!(matches!(ev.first(), Some(Touch::Cancel)));
         m.apply(None, &mut cfg, &[Touch::Down { id: 1, pos: [1.0, 1.0], tool: 1 }], [100, 100], [100, 100], &mut span);
         assert!(m.finger_down());
@@ -1915,13 +2012,13 @@ mod tests {
         use super::super::thor_ui::Touch;
         let ev = gesture_from_batch(
             vec![
-                TouchEv { action: 0, id: 0, x: 1.0, y: 2.0, tool: 1 },
-                TouchEv { action: 2, id: 0, x: 3.0, y: 4.0, tool: 1 },
-                TouchEv { action: 1, id: 0, x: 5.0, y: 6.0, tool: 1 },
-                TouchEv { action: 5, id: 1, x: 7.0, y: 8.0, tool: 2 },
-                TouchEv { action: 6, id: 1, x: 9.0, y: 10.0, tool: 4 },
-                TouchEv { action: 3, id: 1, x: 0.0, y: 0.0, tool: 1 },
-                TouchEv { action: 9, id: 2, x: 0.0, y: 0.0, tool: 1 },
+                TouchEv { action: 0, id: 0, x: 1.0, y: 2.0, tool: 1, at: None },
+                TouchEv { action: 2, id: 0, x: 3.0, y: 4.0, tool: 1, at: None },
+                TouchEv { action: 1, id: 0, x: 5.0, y: 6.0, tool: 1, at: None },
+                TouchEv { action: 5, id: 1, x: 7.0, y: 8.0, tool: 2, at: None },
+                TouchEv { action: 6, id: 1, x: 9.0, y: 10.0, tool: 4, at: None },
+                TouchEv { action: 3, id: 1, x: 0.0, y: 0.0, tool: 1, at: None },
+                TouchEv { action: 9, id: 2, x: 0.0, y: 0.0, tool: 1, at: None },
             ],
             false,
         );
@@ -1937,7 +2034,7 @@ mod tests {
             ]
         );
         // Overflow forgets the fingers, then the down the queue kept is a new press.
-        let ev = gesture_from_batch(vec![TouchEv { action: 0, id: 4, x: 8.0, y: 9.0, tool: 1 }], true);
+        let ev = gesture_from_batch(vec![TouchEv { action: 0, id: 4, x: 8.0, y: 9.0, tool: 1, at: None }], true);
         assert_eq!(ev, vec![Touch::Cancel, Touch::Down { id: 4, pos: [8.0, 9.0], tool: 1 }]);
     }
 
@@ -1984,5 +2081,56 @@ mod tests {
         worn[0] = Some(0x1234);
         let name = best_set_name(std::iter::once(set), &worn).unwrap();
         assert!(name.starts_with("Set"), "{name}");
+    }
+
+    fn scan_entry(index: u16, kind: u8, dx: i16, dz: i16) -> crate::client::widescan::Entry {
+        crate::client::widescan::Entry { index, level: 30, kind, dx, dz, name: String::new() }
+    }
+
+    #[test]
+    fn wide_scan_nms_are_hollow_until_the_live_one_is_in_range() {
+        use crate::client::thor_ui::Mark;
+        let zone = 107;
+        let entries = [
+            scan_entry(0x17C, 2, 120, -50), // Leaping Lizzy (17215868), far out
+            scan_entry(0x190, 2, -30, 10),  // the other Lizzy (17215888), live below
+            scan_entry(0x17E, 2, 5, 5),     // not an NM
+            scan_entry(0x17C, 1, 0, 0),     // kind 1 (an NPC): not a monster
+            scan_entry(0x17C, 2, 900, 0),   // off the map window
+        ];
+        let origin = (100.0, 200.0);
+        let me = (110.0, 190.0);
+        let live: std::collections::HashSet<u32> = [17215888u32].into_iter().collect();
+        let dots = scan_nm_dots(zone, entries.iter(), origin, &live, me, (400.0, 300.0));
+        assert_eq!(dots.len(), 1, "only the far Lizzy comes from the scan");
+        let d = dots[0];
+        assert!(d.scan, "scan-only dots are drawn hollow");
+        assert_eq!(d.nm, Some("Leaping Lizzy"));
+        assert!(d.kind == Mark::Mob && !d.target);
+        assert_eq!((d.x, d.z), (220.0, 150.0), "origin plus the scan's offset");
+        // The live entity is a solid dot from the entity list.
+        let live_dot = dot_of(17215888, 70.0, 210.0, Mark::Mob, false);
+        assert!(!live_dot.scan && live_dot.nm == Some("Leaping Lizzy"));
+        // No scan, no extra dots.
+        assert!(scan_nm_dots(zone, [].iter(), origin, &live, me, (400.0, 300.0)).is_empty());
+        // The distance label for the scan dot, from where we stand.
+        let dist = (d.x - me.0).hypot(d.z - me.1);
+        assert_eq!(crate::client::thor_logic::nm_label("Leaping Lizzy", dist), "Leaping Lizzy 117y");
+    }
+
+    #[test]
+    fn touch_stamps_line_up_with_the_gesture_events() {
+        let t = std::time::Instant::now();
+        let at = |n: u64| Some(t + std::time::Duration::from_millis(n));
+        let batch = vec![
+            TouchEv { action: 0, id: 0, x: 1.0, y: 2.0, tool: 1, at: at(0) },
+            TouchEv { action: 9, id: 0, x: 0.0, y: 0.0, tool: 1, at: at(1) },
+            TouchEv { action: 2, id: 0, x: 3.0, y: 4.0, tool: 1, at: at(16) },
+            TouchEv { action: 1, id: 0, x: 5.0, y: 6.0, tool: 1, at: at(32) },
+        ];
+        let stamps = gesture_stamps(&batch, true);
+        let ev = gesture_from_batch(batch, true);
+        assert_eq!(ev.len(), stamps.len());
+        assert_eq!(stamps, vec![None, at(0), at(16), at(32)]);
     }
 }

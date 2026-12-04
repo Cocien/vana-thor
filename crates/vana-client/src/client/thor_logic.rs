@@ -369,6 +369,8 @@ pub struct ItemsLayout {
     pub count: [f32; 4],
     pub gil: [f32; 4],
     pub sort: [f32; 4],
+    /// The game's own sort of the open bag (c2s 0x03A), beside the view-order toggle.
+    pub pack: [f32; 4],
     pub bags: Vec<[f32; 4]>,
     pub bag_clip: [f32; 4],
     pub bag_max: f32,
@@ -410,25 +412,30 @@ pub fn items_layout(layout: &ScreenLayout, bags: usize) -> ItemsLayout {
         let list = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
         // Sort sits in the content's top-left so the rail stays a bag list. It is target-tall.
         let sort = [list[0], list[1], sort_w.min(list[2]), t];
+        let pack = pack_beside(sort, list, g, sort_w);
         let list = [list[0], list[1] + t, list[2], (list[3] - t).max(1.0)];
-        return ItemsLayout { count, gil, sort, bags: bag_rects, bag_clip: clip, bag_max, list, rail: true };
+        return ItemsLayout { count, gil, sort, pack, bags: bag_rects, bag_clip: clip, bag_max, list, rail: true };
     }
     // Three rows (count, sort, bags) only when the list still has room under them.
     // A short page puts count, gil and sort on one row, then the bags, then the list.
     let stacked = body[3] >= t * 3.0 + g;
-    let (count, gil, sort, clip) = if stacked {
+    let (count, gil, sort, pack, clip) = if stacked {
+        let sort = [body[0], body[1] + t, sort_w.min(body[2]), t];
         (
             [body[0], body[1], (body[2] * 0.45).max(t), t],
             [body[0] + body[2] * 0.55, body[1], (body[2] * 0.45).max(1.0), t],
-            [body[0], body[1] + t, sort_w.min(body[2]), t],
+            sort,
+            pack_beside(sort, body, g, sort_w),
             [body[0], body[1] + t * 2.0, body[2], t],
         )
     } else {
-        let w3 = body[2] / 3.0;
+        // One row: count and gil share the first half, then the two sort buttons.
+        let w4 = body[2] / 4.0;
         (
-            [body[0], body[1], w3, t],
-            [body[0] + w3, body[1], w3, t],
-            [body[0] + w3 * 2.0, body[1], (body[2] - w3 * 2.0).max(1.0), t],
+            [body[0], body[1], w4, t],
+            [body[0] + w4, body[1], w4, t],
+            [body[0] + w4 * 2.0, body[1], w4, t],
+            [body[0] + w4 * 3.0, body[1], (body[2] - w4 * 3.0).max(1.0), t],
             [body[0], body[1] + t, body[2], t.min((body[3] - t).max(0.0))],
         )
     };
@@ -441,7 +448,14 @@ pub fn items_layout(layout: &ScreenLayout, bags: usize) -> ItemsLayout {
     let list_y = clip[1] + clip[3];
     let list_h = (body[1] + body[3] - list_y).max(0.0);
     let list = [body[0], list_y.min(body[1] + body[3]), body[2], list_h];
-    ItemsLayout { count, gil, sort, bags: bag_rects, bag_clip: clip, bag_max, list, rail: false }
+    ItemsLayout { count, gil, sort, pack, bags: bag_rects, bag_clip: clip, bag_max, list, rail: false }
+}
+
+/// The Sort button right of the view-order toggle, inside `row`.
+fn pack_beside(sort: [f32; 4], row: [f32; 4], g: f32, sort_w: f32) -> [f32; 4] {
+    let x = sort[0] + sort[2] + g;
+    let room = (row[0] + row[2] - x).max(1.0);
+    [x.min(row[0] + row[2] - 1.0), sort[1], sort_w.min(room), sort[3]]
 }
 
 pub struct WikiLayout {
@@ -1604,6 +1618,163 @@ pub fn place_labels(dots: &[(f32, f32, f32, f32)], line_h: f32) -> Vec<Option<(f
     out
 }
 
+/// Momentum scrolling: velocity from the last [`FLING_WINDOW_MS`] of drag samples, then friction per 60 Hz frame.
+pub const FLING_WINDOW_MS: u64 = 80;
+/// Speed kept per 1/60 s while flinging (an Android list's feel).
+pub const FLING_FRICTION: f32 = 0.95;
+/// A lift slower than this (layout px/s) is a plain drag release, not a fling.
+pub const FLING_MIN: f32 = 60.0;
+/// A fling under this speed has stopped.
+pub const FLING_STOP: f32 = 15.0;
+pub const FLING_MAX: f32 = 6000.0;
+
+/// Finger-equivalent motion after a lift. `step` returns the drag (layout px, same sign as the finger's) to
+/// apply this frame; the caller stops it at the list's ends and on any touch.
+pub struct Fling {
+    /// Drag samples: when, and the finger's travel since the sample before.
+    samples: Vec<(std::time::Instant, f32)>,
+    /// Layout px per second, finger direction.
+    v: f32,
+    /// Last step while flinging. None when still.
+    at: Option<std::time::Instant>,
+}
+
+impl Fling {
+    pub const fn new() -> Self {
+        Self { samples: Vec::new(), v: 0.0, at: None }
+    }
+
+    pub fn active(&self) -> bool {
+        self.at.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn velocity(&self) -> f32 {
+        self.v
+    }
+
+    /// A touch, a tab change, or an end stop.
+    pub fn stop(&mut self) {
+        self.samples.clear();
+        self.v = 0.0;
+        self.at = None;
+    }
+
+    /// One drag sample (the finger moved `dy` since the last one). A drag in progress is not a fling.
+    pub fn track(&mut self, t: std::time::Instant, dy: f32) {
+        (self.v, self.at) = (0.0, None);
+        if !dy.is_finite() {
+            return;
+        }
+        self.samples.push((t, dy));
+        let keep = std::time::Duration::from_millis(FLING_WINDOW_MS * 2);
+        self.samples.retain(|(at, _)| t.saturating_duration_since(*at) <= keep);
+        if self.samples.len() > 32 {
+            let cut = self.samples.len() - 32;
+            self.samples.drain(..cut);
+        }
+    }
+
+    /// The finger lifted at `t`: the speed over the samples in the window that ends there. True when it flings.
+    pub fn release(&mut self, t: std::time::Instant) -> bool {
+        let window = std::time::Duration::from_millis(FLING_WINDOW_MS);
+        let recent: Vec<(std::time::Instant, f32)> =
+            self.samples.iter().copied().filter(|(at, _)| t.saturating_duration_since(*at) <= window).collect();
+        self.samples.clear();
+        self.v = 0.0;
+        self.at = None;
+        let (Some(first), Some(last)) = (recent.first(), recent.last()) else { return false };
+        let span = last.0.saturating_duration_since(first.0).as_secs_f32();
+        // One sample, or a batch that arrived at once: no time to measure a speed over.
+        if recent.len() < 2 || span < 0.008 {
+            return false;
+        }
+        // The first sample's travel happened before the window opened.
+        let travel: f32 = recent[1..].iter().map(|(_, d)| d).sum();
+        let v = (travel / span).clamp(-FLING_MAX, FLING_MAX);
+        if v.abs() < FLING_MIN {
+            return false;
+        }
+        (self.v, self.at) = (v, Some(t));
+        true
+    }
+
+    /// Travel from the last step to `now`, with friction applied continuously (frame-rate independent).
+    pub fn step(&mut self, now: std::time::Instant) -> f32 {
+        let Some(at) = self.at else { return 0.0 };
+        let dt = now.saturating_duration_since(at).as_secs_f32().min(0.25);
+        let n = dt * 60.0;
+        let k = FLING_FRICTION.powf(n);
+        let d = self.v * (k - 1.0) / (FLING_FRICTION.ln() * 60.0);
+        self.v *= k;
+        self.at = Some(now);
+        if self.v.abs() < FLING_STOP {
+            self.stop();
+        }
+        d
+    }
+}
+
+/// Why the Items tab's Sort (c2s 0x03A, the client's own Auto sort) is off, or Ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortGate {
+    Ready,
+    /// A sort of this bag was just sent or is waiting on the 0x03A spacing.
+    Pending,
+    /// An event (cutscene, NPC talk) runs: retail closes the menus then.
+    Event,
+    /// Mog Safe, Safe 2, Storage and Locker are read-only away from the moogle.
+    Moogle,
+    Empty,
+}
+
+impl SortGate {
+    pub fn hint(self) -> &'static str {
+        match self {
+            SortGate::Ready => "",
+            SortGate::Pending => "Sorting...",
+            SortGate::Event => "Not during an event",
+            SortGate::Moogle => "At the moogle only",
+            SortGate::Empty => "Nothing to sort",
+        }
+    }
+}
+
+pub fn sort_gate(container: u8, used: usize, in_event: bool, pending: bool, at_moogle: bool) -> SortGate {
+    if in_event {
+        SortGate::Event
+    } else if matches!(container, 1 | 2 | 4 | 9) && !at_moogle {
+        SortGate::Moogle
+    } else if pending {
+        SortGate::Pending
+    } else if used == 0 {
+        SortGate::Empty
+    } else {
+        SortGate::Ready
+    }
+}
+
+/// A zone actor's server id from its ActIndex (target index), the way the map server numbers them:
+/// 0x01000000 | zone << 12 | index. Wide Scan entries carry only the index.
+pub fn npc_id(zone: u16, index: u16) -> u32 {
+    0x0100_0000 | ((zone as u32) & 0xfff) << 12 | (index as u32 & 0xfff)
+}
+
+/// An NM label with Wide Scan's distance, in whole yalms: "Leaping Lizzy 132y".
+pub fn nm_label(name: &str, dist: f32) -> String {
+    let y = if dist.is_finite() { dist.max(0.0).round() as u32 } else { 0 };
+    format!("{name} {y}y")
+}
+
+/// How long a Wide Scan position stays on the map once the list came in. Monsters roam; the client keeps the
+/// results until the next scan or the zone changes, but a minute-old spot is already a guess.
+pub const SCAN_TTL_SECS: u64 = 60;
+
+/// Wide Scan results last arrived `age` ago: are they still drawn?
+pub fn scan_fresh(age: std::time::Duration) -> bool {
+    age <= std::time::Duration::from_secs(SCAN_TTL_SECS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1768,7 +1939,7 @@ mod tests {
                         }
                         3 => {
                             let items = items_layout(&l, 6);
-                            for r in [items.count, items.gil, items.sort] {
+                            for r in [items.count, items.gil, items.sort, items.pack] {
                                 assert!(big(r, t) && inside_panel(r, &l), "items chrome {r:?}");
                                 rects.push(r);
                             }
@@ -2281,5 +2452,182 @@ mod tests {
             && label[1] < arrow[1] + arrow[3]
             && arrow[1] < label[1] + label[3];
         assert!(!overlap, "label {label:?} sits on the player arrow {arrow:?}");
+    }
+
+    fn ms(t0: std::time::Instant, n: u64) -> std::time::Instant {
+        t0 + std::time::Duration::from_millis(n)
+    }
+
+    #[test]
+    fn fling_speed_is_the_last_80_ms_of_samples() {
+        let t0 = std::time::Instant::now();
+        let mut f = Fling::new();
+        // A slow start (1 px per 16 ms), then fast: 40 px every 16 ms for the last 80 ms.
+        for i in 0..6 {
+            f.track(ms(t0, i * 16), 1.0);
+        }
+        for i in 6..12 {
+            f.track(ms(t0, i * 16), 40.0);
+        }
+        assert!(!f.active(), "no fling while the finger is down");
+        assert!(f.release(ms(t0, 11 * 16)));
+        // 40 px / 16 ms = 2500 px/s; the slow samples are outside the window.
+        let v = f.velocity();
+        assert!((v - 2500.0).abs() < 1.0, "speed {v}");
+        // The other way flings the other way.
+        let mut g = Fling::new();
+        for i in 0..6 {
+            g.track(ms(t0, i * 16), -20.0);
+        }
+        assert!(g.release(ms(t0, 5 * 16)));
+        assert!((g.velocity() + 1250.0).abs() < 1.0, "speed {}", g.velocity());
+    }
+
+    #[test]
+    fn a_pause_before_the_lift_or_a_slow_drag_does_not_fling() {
+        let t0 = std::time::Instant::now();
+        let mut f = Fling::new();
+        for i in 0..6 {
+            f.track(ms(t0, i * 16), 40.0);
+        }
+        // Held still for 200 ms, then lifted: every fast sample is older than the window.
+        f.track(ms(t0, 280), 0.0);
+        assert!(!f.release(ms(t0, 280)));
+        assert!(!f.active());
+        // 0.5 px per 16 ms is ~31 px/s: under FLING_MIN.
+        for i in 0..6 {
+            f.track(ms(t0, 400 + i * 16), 0.5);
+        }
+        assert!(!f.release(ms(t0, 480)));
+        // Samples that arrived together give no time to measure over.
+        f.track(ms(t0, 600), 30.0);
+        f.track(ms(t0, 600), 30.0);
+        assert!(!f.release(ms(t0, 600)));
+    }
+
+    #[test]
+    fn fling_friction_is_point_95_a_frame_and_frame_rate_independent() {
+        let t0 = std::time::Instant::now();
+        let start = |f: &mut Fling| {
+            for i in 0..6 {
+                f.track(ms(t0, i * 16), 32.0);
+            }
+            assert!(f.release(ms(t0, 80)));
+        };
+        let mut a = Fling::new();
+        start(&mut a);
+        let v0 = a.velocity();
+        let one = std::time::Duration::from_secs_f64(1.0 / 60.0);
+        let d1 = a.step(ms(t0, 80) + one);
+        assert!((a.velocity() / v0 - FLING_FRICTION).abs() < 1e-3, "one frame keeps 0.95: {}", a.velocity() / v0);
+        assert!(d1 > 0.0 && d1 < v0 / 60.0, "first frame travel {d1}");
+        // 60 Hz steps and 30 Hz steps end in the same place.
+        let (mut b, mut c) = (Fling::new(), Fling::new());
+        start(&mut b);
+        start(&mut c);
+        let (mut db, mut dc) = (0.0, 0.0);
+        for i in 1..=30u32 {
+            db += b.step(ms(t0, 80) + one * i);
+        }
+        for i in 1..=15u32 {
+            dc += c.step(ms(t0, 80) + one * (2 * i));
+        }
+        assert!((db - dc).abs() < 0.5, "60 Hz {db} vs 30 Hz {dc}");
+        // It comes to rest by itself, near v0 / (60 ln(1/0.95)).
+        let mut total = 0.0;
+        let mut t = ms(t0, 80);
+        for _ in 0..2000 {
+            t += one;
+            total += a.step(t);
+            if !a.active() {
+                break;
+            }
+        }
+        assert!(!a.active(), "the fling stops");
+        let ideal = v0 / (60.0 * (1.0 / FLING_FRICTION).ln());
+        assert!((total + d1 - ideal).abs() < ideal * 0.05, "travel {} vs {ideal}", total + d1);
+    }
+
+    #[test]
+    fn a_touch_stops_the_fling() {
+        let t0 = std::time::Instant::now();
+        let mut f = Fling::new();
+        for i in 0..6 {
+            f.track(ms(t0, i * 16), 32.0);
+        }
+        assert!(f.release(ms(t0, 80)));
+        assert!(f.active());
+        f.stop();
+        assert!(!f.active());
+        assert_eq!(f.step(ms(t0, 200)), 0.0);
+        // A new drag sample also ends a fling still running.
+        for i in 0..6 {
+            f.track(ms(t0, 300 + i * 16), 32.0);
+        }
+        assert!(f.release(ms(t0, 380)));
+        f.track(ms(t0, 390), 1.0);
+        assert!(!f.active());
+    }
+
+    #[test]
+    fn sort_is_gated_like_the_game() {
+        use SortGate::*;
+        assert_eq!(sort_gate(0, 10, false, false, false), Ready);
+        assert_eq!(sort_gate(0, 10, true, false, false), Event, "no sort while an event runs");
+        assert_eq!(sort_gate(0, 10, false, true, false), Pending, "one sort at a time (LSB 0x03A spacing)");
+        assert_eq!(sort_gate(0, 0, false, false, false), Empty);
+        for c in [1u8, 2, 4, 9] {
+            assert_eq!(sort_gate(c, 10, false, false, false), Moogle, "container {c} away from the moogle");
+            assert_eq!(sort_gate(c, 10, false, false, true), Ready, "container {c} at the moogle");
+        }
+        for c in [5u8, 6, 7, 8, 10, 16] {
+            assert_eq!(sort_gate(c, 3, false, false, false), Ready, "container {c} anywhere");
+        }
+        assert_eq!(sort_gate(1, 10, true, false, true), Event, "the event wins");
+        assert!(Ready.hint().is_empty());
+        for g in [Pending, Event, Moogle, Empty] {
+            assert!(!g.hint().is_empty());
+        }
+    }
+
+    #[test]
+    fn items_header_has_a_sort_button_beside_the_view_toggle() {
+        let sizes = [[1240u32, 1080], [1080, 1240], [1920, 1080], [800, 480], [720, 720]];
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in sizes {
+                let l = screen_layout(px, density);
+                let it = items_layout(&l, 6);
+                assert!(big(it.pack, l.target) && inside_panel(it.pack, &l), "pack {:?} {px:?} d={density}", it.pack);
+                no_overlap(&[it.count, it.gil, it.sort, it.pack, it.list]);
+            }
+        }
+    }
+
+    #[test]
+    fn wide_scan_index_maps_to_catalogued_nms() {
+        use crate::client::nmcat::name;
+        for (zone, index, id, nm) in [
+            (107u16, 0x17Cu16, 17215868u32, "Leaping Lizzy"),
+            (107, 0x190, 17215888, "Leaping Lizzy"),
+            (218, 0x1A7, 17670567, "Amarok"),
+            (100, 0x127, 17187111, "Jaggedy-Eared Jack"),
+            (103, 0x14E, 17199438, "Valkurm Emperor"),
+            (102, 0x136, 17195318, "Bloodtear Baldurf"),
+        ] {
+            assert_eq!(npc_id(zone, index), id, "{nm}");
+            assert_eq!(name(npc_id(zone, index)), Some(nm));
+        }
+        // Another zone's index is a different mob.
+        assert_eq!(name(npc_id(106, 0x17C)), None);
+    }
+
+    #[test]
+    fn nm_labels_carry_wide_scans_distance() {
+        assert_eq!(nm_label("Leaping Lizzy", 132.0), "Leaping Lizzy 132y");
+        assert_eq!(nm_label("Leaping Lizzy", 131.6), "Leaping Lizzy 132y");
+        assert_eq!(nm_label("Amarok", 4.4), "Amarok 4y");
+        assert_eq!(nm_label("Amarok", f32::NAN), "Amarok 0y");
+        assert!(scan_fresh(std::time::Duration::from_secs(5)));
+        assert!(!scan_fresh(std::time::Duration::from_secs(SCAN_TTL_SECS + 1)));
     }
 }
