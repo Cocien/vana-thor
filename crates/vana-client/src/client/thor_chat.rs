@@ -849,12 +849,10 @@ fn note_append(s: &mut Follow, added: usize) {
 
 fn clamp_follow(s: &mut Follow, total: usize, visible: usize) {
     let max_back = total.saturating_sub(visible.max(1));
+    // Only the scroll is clamped. Following comes back when the user scrolls to the bottom (scroll_rows) or
+    // jumps, never because a short log has nowhere to scroll: a picked line must stay picked.
     if s.back > max_back {
         s.back = max_back;
-        if s.back == 0 {
-            s.follow = true;
-            s.fresh = 0;
-        }
     }
 }
 
@@ -979,6 +977,16 @@ pub fn find_keys(body: [f32; 4], target: f32) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_short_log_keeps_the_picked_line_when_a_message_arrives() {
+        let mut f = Follow { back: 0, follow: false, fresh: 0 };
+        // 4 lines on a 6-row page: back gets clamped, but follow must stay off.
+        f.back = 1;
+        clamp_follow(&mut f, 4, 6);
+        assert_eq!(f.back, 0);
+        assert!(!f.follow, "a picked line on a short tab is not snapped back to following");
+    }
 
     fn measure_chars(s: &str) -> f32 {
         s.chars().count() as f32 * 8.0
