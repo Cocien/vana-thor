@@ -26,7 +26,7 @@ pub enum Pending {
     Remove(String),
 }
 
-/// One camp spot from a `BOTCAMP` object. `id` empty is a text reply, not a spot.
+/// One camp spot from a `BC` object. `id` empty is a text reply, not a spot. `y` is not on the wire.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spot {
     pub op: String,
@@ -74,52 +74,49 @@ pub const REFRESH: &str = "!botcamp list --json";
 const RADIUS_MIN: i32 = 15;
 const RADIUS_MAX: i32 = 120;
 
-/// A system line the chat log and the Chat tab must not keep. Only a `BOTCAMP` line this page
-/// can apply: the chat packet holds 150 bytes, and a cut that loses a field stays in the log.
+/// A system line the chat log and the Chat tab must not keep. Any `BC` line, including one the
+/// 150-byte chat packet cut off before it parsed.
 pub fn hide_from_log(line: &str) -> bool {
-    line.lines().any(|l| l.trim_start().starts_with("BOTCAMP ")) && parse_botcamp(line).is_some()
+    line.lines().any(|l| l.trim_start().starts_with("BC "))
 }
 
-/// Lines that stay in the log. A `BOTCAMP` line is dropped whole, including a system header on it.
+/// Lines that stay in the log. A `BC` line is dropped whole, including a system header on it.
 pub fn visible_log<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<&'a str> {
     lines.into_iter().filter(|l| !hide_from_log(l)).collect()
 }
 
-/// `BOTCAMP {json}` as `jsonOf` / `pushText` write it. Empty `id` is a text reply (`name` is the text).
+/// `BC {json}` as `jsonOf` / `pushText` write it. Short keys, no `y`, name last.
+/// Empty `i` is a text reply (`n` is the text, `k` is `gm`, `d` is -1).
+/// A chat line cut at 150 bytes is kept when `n` was reached: a cut name is shown with `…`.
+/// A number that ends at the cut is not a value.
 pub fn parse_botcamp(line: &str) -> Option<CampMsg> {
-    let raw = line.lines().find(|l| l.trim_start().starts_with("BOTCAMP "))?;
-    let json = raw.trim_start().strip_prefix("BOTCAMP ")?.trim();
+    let raw = line.lines().find(|l| l.trim_start().starts_with("BC "))?;
+    let json = raw.trim_start().strip_prefix("BC ")?.trim();
     let obj = parse_object(json)?;
-    let op = obj.string("op")?;
-    let id = obj.string("id")?;
-    let name = obj.string("name").unwrap_or_default();
+    let op = obj.string("o")?;
+    let id = obj.string("i")?;
+    let (name, cut) = obj.name()?;
+    let name = if cut { format!("{name}…") } else { name };
     if id.is_empty() {
         return Some(CampMsg::Text { op, text: name });
     }
+    // Every number before `n` is whole when `n` parsed. One that stops mid-digit is absent here,
+    // so it cannot become a distance or a bot count.
     Some(CampMsg::Spot(Spot {
         op,
         id,
-        zone: obj.number("zone")? as u16,
+        zone: obj.number("zn")? as u16,
         x: obj.number("x")?,
-        y: obj.number("y")?,
+        y: 0.0,
         z: obj.number("z")?,
         r: obj.number("r")?,
         lo: obj.number("lo")? as i32,
         hi: obj.number("hi")? as i32,
         name,
-        kind: obj.string("kind")?,
+        kind: obj.string("k")?,
         on: obj.bool("on")?,
-        dist: {
-            // jsonOf writes dist as `-1` or one decimal. A 150-byte cut can end on a digit of
-            // `100.0`, and that prefix must not become a distance.
-            let (dist, dotted) = obj.number_dotted("dist")?;
-            if !obj.closed && dist >= 0.0 && !dotted {
-                return None;
-            }
-            dist
-        },
-        // `bots` is the last field. A 150-byte chat line often ends inside it.
-        bots: obj.number("bots").map(|n| n as i32).unwrap_or(0),
+        dist: obj.number("d")?,
+        bots: obj.number("b")? as i32,
     }))
 }
 
@@ -228,7 +225,13 @@ pub fn step_band(lo: i32, hi: i32, high: bool, dir: i32) -> (i32, i32) {
 }
 
 pub fn step_speed(speed: i32, dir: i32) -> i32 {
-    (speed + dir * 10).clamp(-1, 255)
+    // Below 0 is Bind: the player cannot move. 0 is "no override", labelled on the button.
+    (speed + dir * 10).clamp(0, 255)
+}
+
+/// The speed stepper's value. 0 has not sent an override.
+pub fn speed_label(speed: i32) -> String {
+    if speed == 0 { "override".to_string() } else { speed.to_string() }
 }
 
 pub fn step_weather(weather: i32, dir: i32) -> i32 {
@@ -514,6 +517,100 @@ pub fn press_spot(action: u8, spot: &Spot, pending: Option<Pending>) -> CampOut 
     out
 }
 
+/// A spot button's identity. `slot` indexes a stable id table, not the current row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpotHit {
+    pub slot: u8,
+    pub gm: bool,
+}
+
+/// Built spots (`k` other than `gm`) only toggle. A GM mark also has radius and remove.
+pub fn spot_actions(gm: bool) -> &'static [u8] {
+    if gm { &[0, 1, 2, 3] } else { &[0] }
+}
+
+pub fn spot_command_allowed(kind: &str, action: u8) -> bool {
+    action == 0 || kind == "gm"
+}
+
+/// The spot a drawn button named, after a reply may have reordered the list.
+/// `None` when that id is no longer in the list.
+pub fn spot_by_slot<'a>(slots: &[String], spots: &'a [Spot], slot: u8) -> Option<&'a Spot> {
+    let id = slots.get(slot as usize)?;
+    spots.iter().find(|s| &s.id == id)
+}
+
+/// One `/say` waiting on the chat gate. `listen` opens the GM reply window when this line is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSay {
+    pub line: String,
+    pub listen: bool,
+}
+
+/// What to do with the line at the head of the queue once `textcmd` has been asked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SayStep {
+    /// Take it off the queue. A refusal leaves it there.
+    pub dequeue: bool,
+    /// This was the list refresh, and it went out, so the next spots replace the list.
+    pub fresh: bool,
+    /// Open the GM reply window. Only after this line was actually sent.
+    pub arm: bool,
+}
+
+/// Puts commands ahead of a refresh that is already waiting, and does not queue that refresh twice.
+/// `listen` stays on the command, not on the refresh.
+pub fn enqueue_says(queued: &mut Vec<PendingSay>, lines: &[String], listen: bool) {
+    let mut cmds = Vec::new();
+    let mut want_refresh = false;
+    for line in lines {
+        if line == REFRESH {
+            want_refresh = true;
+        } else {
+            cmds.push(PendingSay { line: say_line(line), listen });
+        }
+    }
+    if queued.last().is_some_and(|l| l.line.contains(REFRESH)) {
+        let at = queued.len() - 1;
+        for (i, line) in cmds.into_iter().enumerate() {
+            queued.insert(at + i, line);
+        }
+    } else {
+        queued.extend(cmds);
+        if want_refresh {
+            queued.push(PendingSay { line: say_line(REFRESH), listen: false });
+        }
+    }
+}
+
+/// The chat gate stamps its second before it checks the queue, so a full queue still moves the stamp
+/// and then refuses. The say left only when the echo is in the new log lines. ">> …" is the refusal.
+pub fn say_left(gate_moved: bool, new_lines: &[&str], body: &str) -> bool {
+    if !gate_moved || body.is_empty() {
+        return false;
+    }
+    new_lines.iter().any(|s| !s.starts_with(">> ") && s.contains(body))
+}
+
+/// The text of a queued `/say`, which is what the echo carries.
+pub fn say_body(line: &str) -> &str {
+    let line = line.trim();
+    line.strip_prefix("/say ").unwrap_or(line)
+}
+
+/// `sent` is whether the say packet left. A refusal does not drop the line, mark the list fresh, or arm.
+pub fn on_say(line: &str, listen: bool, sent: bool) -> SayStep {
+    if !sent {
+        return SayStep { dequeue: false, fresh: false, arm: false };
+    }
+    SayStep { dequeue: true, fresh: line.contains(REFRESH), arm: listen }
+}
+
+/// The chat gate is open and a sub-target prompt is not eating typed lines.
+pub fn pump_open(chat_ready: bool, sub_up: bool) -> bool {
+    chat_ready && !sub_up
+}
+
 /// Newest first, six names, no duplicates.
 pub fn remember_name(names: &mut Vec<String>, name: &str) {
     let name = name.trim();
@@ -576,7 +673,7 @@ fn reply_body(line: &str) -> Option<String> {
     let text = line
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.contains("SystemMessage") && !l.starts_with("BOTCAMP "))
+        .filter(|l| !l.is_empty() && !l.contains("SystemMessage") && !l.starts_with("BC "))
         .collect::<Vec<_>>()
         .join(" ");
     if text.is_empty() { None } else { Some(text) }
@@ -589,13 +686,13 @@ pub fn take_mail() -> (Vec<String>, Vec<String>) {
 
 struct Obj {
     keys: Vec<(String, Val)>,
-    /// A `}` was seen. A chat line cut at 150 bytes has no closer.
-    closed: bool,
 }
 
 enum Val {
     Str(String),
-    /// The number, and whether its text had a decimal point.
+    /// The chat packet ended inside this string.
+    StrCut(String),
+    /// The number, and whether its text had a decimal point. A cut number is not stored.
     Num(f32, bool),
     Bool(bool),
 }
@@ -622,6 +719,15 @@ impl Obj {
     fn bool(&self, key: &str) -> Option<bool> {
         self.keys.iter().rev().find(|(k, _)| k == key).and_then(|(_, v)| match v {
             Val::Bool(b) => Some(*b),
+            _ => None,
+        })
+    }
+
+    /// `n`, and whether the packet cut the string off.
+    fn name(&self) -> Option<(String, bool)> {
+        self.keys.iter().rev().find(|(k, _)| k == "n").and_then(|(_, v)| match v {
+            Val::Str(s) => Some((s.clone(), false)),
+            Val::StrCut(s) => Some((s.clone(), true)),
             _ => None,
         })
     }
@@ -657,7 +763,11 @@ fn parse_object(text: &str) -> Option<Obj> {
                 break;
             }
         }
-        let Some(key) = p.string() else { break };
+        let Some((key, cut)) = p.string() else { break };
+        // A key cut off mid-word is not a field.
+        if cut {
+            break;
+        }
         p.skip();
         if p.peek() != Some(b':') {
             break;
@@ -671,7 +781,7 @@ fn parse_object(text: &str) -> Option<Obj> {
     if closed && p.i != p.s.len() {
         return None;
     }
-    if keys.is_empty() { None } else { Some(Obj { keys, closed }) }
+    if keys.is_empty() { None } else { Some(Obj { keys }) }
 }
 
 struct Parser<'a> {
@@ -692,11 +802,18 @@ impl<'a> Parser<'a> {
 
     fn value(&mut self) -> Option<Val> {
         match self.peek()? {
-            b'"' => Some(Val::Str(self.string()?)),
+            b'"' => {
+                let (s, cut) = self.string()?;
+                Some(if cut { Val::StrCut(s) } else { Val::Str(s) })
+            }
             b't' => self.lit(b"true").then_some(Val::Bool(true)),
             b'f' => self.lit(b"false").then_some(Val::Bool(false)),
             b'-' | b'0'..=b'9' => {
-                let (n, dotted) = self.number()?;
+                let (n, dotted, cut) = self.number()?;
+                // The packet ended on a digit. `12` cut from `120` is not 12.
+                if cut {
+                    return None;
+                }
                 Some(Val::Num(n, dotted))
             }
             _ => None,
@@ -712,7 +829,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn number(&mut self) -> Option<(f32, bool)> {
+    fn number(&mut self) -> Option<(f32, bool, bool)> {
         let start = self.i;
         if self.peek() == Some(b'-') {
             self.i += 1;
@@ -732,26 +849,35 @@ impl<'a> Parser<'a> {
                 self.i += 1;
             }
             if self.i == frac {
+                // A cut on the decimal point, or a trailing dot, is not a number.
                 return None;
             }
             dotted = true;
         }
         let text = std::str::from_utf8(&self.s[start..self.i]).ok()?;
-        Some((text.parse().ok()?, dotted))
+        // No delimiter after the digits: the packet stopped inside the number.
+        let cut = self.peek().is_none();
+        Some((text.parse().ok()?, dotted, cut))
     }
 
-    fn string(&mut self) -> Option<String> {
+    fn string(&mut self) -> Option<(String, bool)> {
         if self.peek() != Some(b'"') {
             return None;
         }
         self.i += 1;
         let mut out = String::new();
-        while let Some(c) = self.peek() {
+        loop {
+            let Some(c) = self.peek() else {
+                // The name is last. A cut keeps the characters that arrived.
+                return Some((out, true));
+            };
             self.i += 1;
             match c {
-                b'"' => return Some(out),
+                b'"' => return Some((out, false)),
                 b'\\' => {
-                    let e = self.peek()?;
+                    let Some(e) = self.peek() else {
+                        return Some((out, true));
+                    };
                     self.i += 1;
                     match e {
                         b'"' | b'\\' | b'/' => out.push(e as char),
@@ -759,10 +885,16 @@ impl<'a> Parser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let hex = self.s.get(self.i..self.i + 4)?;
+                            let Some(hex) = self.s.get(self.i..self.i + 4) else {
+                                return Some((out, true));
+                            };
+                            let Some(text) = std::str::from_utf8(hex).ok() else {
+                                return Some((out, true));
+                            };
+                            let Some(code) = u32::from_str_radix(text, 16).ok() else {
+                                return None;
+                            };
                             self.i += 4;
-                            let text = std::str::from_utf8(hex).ok()?;
-                            let code = u32::from_str_radix(text, 16).ok()?;
                             out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                         }
                         _ => return None,
@@ -772,14 +904,24 @@ impl<'a> Parser<'a> {
                 c if c < 0x80 => out.push(c as char),
                 _ => {
                     self.i -= 1;
-                    let rest = std::str::from_utf8(&self.s[self.i..]).ok()?;
-                    let ch = rest.chars().next()?;
-                    self.i += ch.len_utf8();
-                    out.push(ch);
+                    let rest = &self.s[self.i..];
+                    match std::str::from_utf8(rest) {
+                        Ok(text) => {
+                            let ch = text.chars().next()?;
+                            self.i += ch.len_utf8();
+                            out.push(ch);
+                        }
+                        Err(e) if e.valid_up_to() > 0 => {
+                            let text = std::str::from_utf8(&rest[..e.valid_up_to()]).ok()?;
+                            let ch = text.chars().next()?;
+                            self.i += ch.len_utf8();
+                            out.push(ch);
+                        }
+                        Err(_) => return Some((out, true)),
+                    }
                 }
             }
         }
-        None
     }
 }
 
@@ -861,8 +1003,9 @@ fn step_buttons(view: [f32; 4], cy: f32, scroll: f32, t: f32, gap: f32, down: u8
     (cy + t + gap, out)
 }
 
-/// Camp header buttons, then each spot's On/Off, radius and Remove.
-pub fn camp_buttons(body: [f32; 4], target: f32, gap: f32, scroll: f32, spots: usize) -> (Vec<Btn>, Vec<Btn>) {
+/// Camp header buttons, then each spot's actions. `Btn.id` is the spot's stable slot.
+/// A built spot (`gm` false) is On/Off only.
+pub fn camp_buttons(body: [f32; 4], target: f32, gap: f32, scroll: f32, spots: &[SpotHit]) -> (Vec<Btn>, Vec<Btn>) {
     let status_h = target.min(body[3]);
     let view = content_view(body, gap, status_h);
     let t = target;
@@ -870,27 +1013,27 @@ pub fn camp_buttons(body: [f32; 4], target: f32, gap: f32, scroll: f32, spots: u
     let (mut cy, header) = flow_ids(view, cy, scroll, t, gap, &[0, 1, 2, 3, 4, 5, 6]);
     let wide = view[2] >= t * 4.0 + gap * 3.0;
     let mut actions = Vec::new();
-    for i in 0..spots.min(255) {
+    for hit in spots.iter().take(255) {
         cy += t;
-        let i = i as u8;
+        let acts = spot_actions(hit.gm);
         if wide {
             let bw = ((view[2] - gap * 3.0) / 4.0).max(1.0);
             if shown(view, cy, t, scroll) {
                 let y = view[1] + cy - scroll;
-                for (n, action) in [0u8, 1, 2, 3].into_iter().enumerate() {
+                for (n, action) in acts.iter().enumerate() {
                     let r = [view[0] + n as f32 * (bw + gap), y, bw, t];
-                    actions.push(Btn { id: i, sub: action, rect: r });
+                    actions.push(Btn { id: hit.slot, sub: *action, rect: r });
                 }
             }
             cy += t + gap;
         } else {
             let bw = ((view[2] - gap) / 2.0).max(1.0);
-            for pair in [[0u8, 1], [2, 3]] {
+            for pair in acts.chunks(2) {
                 if shown(view, cy, t, scroll) {
                     let y = view[1] + cy - scroll;
-                    for (n, action) in pair.into_iter().enumerate() {
+                    for (n, action) in pair.iter().enumerate() {
                         let r = [view[0] + n as f32 * (bw + gap), y, bw, t];
-                        actions.push(Btn { id: i, sub: action, rect: r });
+                        actions.push(Btn { id: hit.slot, sub: *action, rect: r });
                     }
                 }
                 cy += t + gap;
@@ -904,20 +1047,20 @@ pub fn camp_buttons(body: [f32; 4], target: f32, gap: f32, scroll: f32, spots: u
 mod tests {
     use super::*;
 
-    /// As `jsonOf` writes a spot (`near`, inside the radius).
+    /// As `jsonOf` writes a spot (`near`, inside the radius). Integers, name last, no y.
     const SPOT: &str = concat!(
-        r#"BOTCAMP {"op":"near","id":"gm-3","zone":101,"x":-120.5,"y":4.0,"z":88.2,"r":40.0,"#,
-        r#""lo":20,"hi":24,"name":"creek","kind":"gm","on":true,"dist":12.4,"bots":2}"#
+        r#"BC {"o":"near","i":"gm-3","zn":101,"x":-120,"z":88,"r":40,"#,
+        r#""lo":20,"hi":24,"k":"gm","on":true,"d":12,"b":2,"n":"creek"}"#
     );
-    /// As `jsonOf` writes a built spot from `list`, another zone (`dist` is -1, not -1.0).
+    /// As `jsonOf` writes a built spot from `list`, another zone (`d` is -1).
     const BUILT: &str = concat!(
-        r#"BOTCAMP {"op":"list","id":"1842","zone":102,"x":10.0,"y":0.0,"z":-5.5,"r":25.0,"#,
-        r#""lo":40,"hi":45,"name":"La Theine Plateau spot 1","kind":"built","on":false,"dist":-1,"bots":0}"#
+        r#"BC {"o":"list","i":"1842","zn":102,"x":10,"z":-5,"r":25,"#,
+        r#""lo":40,"hi":45,"k":"built","on":false,"d":-1,"b":0,"n":"La Theine Plateau spot 1"}"#
     );
-    /// As `pushText` writes a note: empty id, `on` false, `dist` -1, the text in `name`.
+    /// As `pushText` writes a note: empty id, `k` gm, `d` -1, the text in `n`.
     const NOTE: &str = concat!(
-        r#"BOTCAMP {"op":"near","id":"","zone":0,"x":0.0,"y":0.0,"z":0.0,"r":0.0,"lo":0,"hi":0,"#,
-        r#""name":"CAMP_SPOTS is off. Bots are using the built spots only.","kind":"gm","on":false,"dist":-1,"bots":0}"#
+        r#"BC {"o":"near","i":"","zn":0,"x":0,"z":0,"r":0,"lo":0,"hi":0,"#,
+        r#""k":"gm","on":false,"d":-1,"b":0,"n":"CAMP_SPOTS is off. Bots are using the built spots only."}"#
     );
 
     #[test]
@@ -926,8 +1069,9 @@ mod tests {
         assert_eq!(s.op, "near");
         assert_eq!(s.id, "gm-3");
         assert_eq!(s.zone, 101);
-        assert!((s.x - -120.5).abs() < 0.01);
-        assert!((s.z - 88.2).abs() < 0.01);
+        assert!((s.x - -120.0).abs() < 0.01);
+        assert!((s.y).abs() < 0.01, "the line has no y");
+        assert!((s.z - 88.0).abs() < 0.01);
         assert!((s.r - 40.0).abs() < 0.01);
         assert_eq!((s.lo, s.hi, s.bots), (20, 24, 2));
         assert!(s.on);
@@ -945,19 +1089,21 @@ mod tests {
 
     #[test]
     fn escaped_name_and_malformed_lines() {
-        let line = r#"BOTCAMP {"op":"add","id":"gm-1","zone":1,"x":0.0,"y":0.0,"z":0.0,"r":40.0,"lo":1,"hi":3,"name":"say \"hi\"","kind":"gm","on":true,"dist":0.0,"bots":0}"#;
+        let line = r#"BC {"o":"add","i":"gm-1","zn":1,"x":0,"z":0,"r":40,"lo":1,"hi":3,"k":"gm","on":true,"d":0,"b":0,"n":"say \"hi\""}"#;
         let CampMsg::Spot(s) = parse_botcamp(line).unwrap() else { panic!("spot") };
         assert_eq!(s.name, "say \"hi\"");
 
-        let unicode = r#"BOTCAMP {"op":"add","id":"","zone":0,"x":0.0,"y":0.0,"z":0.0,"r":0.0,"lo":0,"hi":0,"name":"a\u0042c","kind":"gm","on":false,"dist":-1,"bots":0}"#;
+        let unicode = r#"BC {"o":"add","i":"","zn":0,"x":0,"z":0,"r":0,"lo":0,"hi":0,"k":"gm","on":false,"d":-1,"b":0,"n":"a\u0042c"}"#;
         let CampMsg::Text { text, .. } = parse_botcamp(unicode).unwrap() else { panic!("text") };
         assert_eq!(text, "aBc");
 
-        assert!(parse_botcamp("BOTCAMP {not json").is_none());
-        assert!(parse_botcamp(r#"BOTCAMP {"op":"near"}"#).is_none());
-        assert!(parse_botcamp("BOTCAMP").is_none());
+        assert!(parse_botcamp("BC {not json").is_none());
+        assert!(parse_botcamp(r#"BC {"o":"near"}"#).is_none());
+        assert!(parse_botcamp("BC").is_none());
         assert!(parse_botcamp("hello").is_none());
-        assert!(parse_botcamp("BOTCAMP {\"op\":\"near\",\"id\":\"gm-1\"} trailing").is_none());
+        assert!(parse_botcamp(r#"BC {"o":"near","i":"gm-1"} trailing"#).is_none());
+        // The old long keys are not this wire format.
+        assert!(parse_botcamp(r#"BOTCAMP {"op":"near","id":"gm-3"}"#).is_none());
     }
 
     #[test]
@@ -972,19 +1118,19 @@ mod tests {
         let mut listed = CampView::new();
         listed.fresh = true;
         assert!(apply_camp(&mut listed, BUILT));
-        let second = BUILT.replace("\"id\":\"1842\"", "\"id\":\"1843\"");
+        let second = BUILT.replace("\"i\":\"1842\"", "\"i\":\"1843\"");
         assert!(apply_camp(&mut listed, &second));
         assert_eq!(listed.spots.len(), 2, "the same list op appends");
 
         let circles = map_circles(&listed.spots, 102, [100.0, 200.0], 2.0, [10.0, 20.0, 256.0, 256.0], 256.0, [0.0, 0.0]);
         assert_eq!(circles.len(), 2);
         assert!(!circles[0].1, "off is still drawn");
-        // player (100, 200), spot x 10 z -5.5, s = 2, span 256, area origin (10, 20)
+        // player (100, 200), spot x 10 z -5, s = 2, span 256, area origin (10, 20)
         // z = 1, centre (138, 148), px = 200, py = -400
-        // at_x = 138 + (20 - 200) = -42, at_y = 148 + (11 - -400) = 559, rad = 50
+        // at_x = 138 + (20 - 200) = -42, at_y = 148 + (10 - -400) = 558, rad = 50
         let [x, y, rad] = circles[0].0;
         assert!((x - -42.0).abs() < 0.01, "{x}");
-        assert!((y - 559.0).abs() < 0.01, "{y}");
+        assert!((y - 558.0).abs() < 0.01, "{y}");
         assert!((rad - 50.0).abs() < 0.01, "{rad}");
 
         let here = map_circles(&listed.spots, 101, [0.0, 0.0], 1.0, [0.0, 0.0, 100.0, 100.0], 100.0, [4.0, -3.0]);
@@ -1013,64 +1159,91 @@ mod tests {
 
         let mut gone = CampView::new();
         apply_camp(&mut gone, SPOT);
-        let removed = SPOT.replace("\"op\":\"near\"", "\"op\":\"remove\"");
+        let removed = SPOT.replace("\"o\":\"near\"", "\"o\":\"remove\"");
         apply_camp(&mut gone, &removed);
         assert!(gone.spots.is_empty(), "a remove reply drops the spot");
     }
 
     #[test]
-    fn botcamp_lines_stay_out_of_the_log() {
+    fn bc_lines_stay_out_of_the_log() {
         let lines = [
             SPOT,
             "Alice : hi",
-            "----== SystemMessage ==----\nBOTCAMP {\"op\":\"near\"}",
+            "----== SystemMessage ==----\nBC {\"o\":\"near\"",
             "You are now GM hidden from other players.",
-            "BOTCAMP",
+            "BC {",
         ];
         assert_eq!(
             visible_log(lines),
-            vec![
-                "Alice : hi",
-                "----== SystemMessage ==----\nBOTCAMP {\"op\":\"near\"}",
-                "You are now GM hidden from other players.",
-                "BOTCAMP",
-            ]
+            vec!["Alice : hi", "You are now GM hidden from other players."]
         );
         assert!(hide_from_log(SPOT));
-        assert!(!hide_from_log("Alice : !botcamp near --json"));
-        // The chat packet keeps 150 bytes. `bots` is cut off; the rest of the spot is kept.
-        let cut = wire(SPOT);
+        assert!(!hide_from_log("Alice : !botcamp list --json"));
+        assert!(hide_from_log("BC {not json"), "a cut that does not parse still stays out of the log");
+        // Name is last, so a 150-byte cut keeps bots and shortens the name.
+        let long = "c".repeat(80);
+        let full = format!(
+            concat!(
+                r#"BC {{"o":"list","i":"gm-3","zn":101,"x":-120,"z":88,"r":40,"#,
+                r#""lo":20,"hi":24,"k":"gm","on":true,"d":12,"b":2,"n":"{}"}}"#,
+            ),
+            long
+        );
+        assert!(full.len() > 150, "{}", full.len());
+        let cut = wire(&full);
         assert!(cut.len() <= 150);
         let CampMsg::Spot(s) = parse_botcamp(&cut).unwrap() else { panic!("wire spot") };
-        assert_eq!(s.id, "gm-3");
-        assert_eq!(s.bots, 0);
+        assert_eq!(s.bots, 2, "bots is whole because it comes before the name");
+        assert!(s.name.ends_with('…'), "{}", s.name);
+        assert!(s.name.starts_with('c'));
         assert!(hide_from_log(&cut));
-        // A long built name loses `on`. That line stays in the log instead of vanishing.
-        let cut_built = wire(BUILT);
-        assert!(parse_botcamp(&cut_built).is_none());
-        assert!(!hide_from_log(&cut_built));
-        let CampMsg::Text { text, .. } = parse_botcamp(&wire(NOTE)).unwrap() else { panic!("wire note") };
+        let CampMsg::Text { text, .. } = parse_botcamp(NOTE).unwrap() else { panic!("note") };
         assert!(text.starts_with("CAMP_SPOTS is off"));
-        // "No camp spot…" is 162 bytes. The name is whole; `dist` is cut. It still clears the list.
+        // A cut name on a "No camp spot…" note still clears the list.
         let empty = NOTE.replace(
             "CAMP_SPOTS is off. Bots are using the built spots only.",
-            "No camp spot in this zone.",
+            "No camp spot in this zone, and the rest of this sentence is long enough to be cut",
         );
         let cut_empty = wire(&empty);
+        assert!(parse_botcamp(&cut_empty).is_some(), "{cut_empty}");
         let mut view = CampView::new();
         apply_camp(&mut view, SPOT);
         assert!(apply_camp(&mut view, &cut_empty));
         assert!(view.spots.is_empty());
+        assert!(view.status.ends_with('…'));
         assert!(hide_from_log(&cut_empty));
-        // A cut through `100.0` must not become dist 10 or 1 and then leave the log.
-        let chopped = concat!(
-            r#"BOTCAMP {"op":"near","id":"gm-1","zone":1,"x":0.0,"y":0.0,"z":0.0,"r":40.0,"#,
-            r#""lo":1,"hi":3,"name":"a","kind":"gm","on":true,"dist":10"#
+    }
+
+    #[test]
+    fn a_number_cut_off_mid_digit_is_not_a_value() {
+        // `b` ends on a digit. The old parser kept that prefix (`bots` was last and missing became 0,
+        // or a cut `bots":1` from 12 became 1). It is not a count.
+        let cut_b = concat!(
+            r#"BC {"o":"list","i":"gm-3","zn":101,"x":-120,"z":88,"r":40,"#,
+            r#""lo":20,"hi":24,"k":"gm","on":true,"d":12,"b":1"#
         );
-        assert!(parse_botcamp(chopped).is_none());
-        assert!(!hide_from_log(chopped));
-        assert!(parse_botcamp(&chopped.replace("\"dist\":10", "\"dist\":10.0")).is_some());
-        assert!(parse_botcamp(&chopped.replace("\"dist\":10", "\"dist\":-1")).is_some());
+        assert!(parse_botcamp(cut_b).is_none());
+        assert!(hide_from_log(cut_b));
+        let cut_d = concat!(
+            r#"BC {"o":"near","i":"gm-1","zn":1,"x":0,"z":0,"r":40,"lo":1,"hi":3,"k":"gm","on":true,"d":1"#
+        );
+        assert!(parse_botcamp(cut_d).is_none(), "dist 1 cut from 12 or 120 is not a distance");
+        assert!(hide_from_log(cut_d));
+        // The same digits, finished, then the name: that count is real.
+        let whole = r#"BC {"o":"list","i":"gm-3","zn":101,"x":-120,"z":88,"r":40,"lo":20,"hi":24,"k":"gm","on":true,"d":12,"b":12,"n":"creek"}"#;
+        let CampMsg::Spot(s) = parse_botcamp(whole).unwrap() else { panic!("spot") };
+        assert_eq!(s.bots, 12);
+        assert!((s.dist - 12.0).abs() < 0.01);
+        // The previous wire, cut inside `bots`, must not come back as bots 1.
+        let old = concat!(
+            r#"BOTCAMP {"op":"near","id":"gm-1","zone":1,"x":0.0,"y":0.0,"z":0.0,"r":40.0,"#,
+            r#""lo":1,"hi":3,"name":"a","kind":"gm","on":true,"dist":12.4,"bots":1"#
+        );
+        match parse_botcamp(old) {
+            Some(CampMsg::Spot(s)) => assert_ne!(s.bots, 1, "a digit cut out of bots is not the count"),
+            Some(_) => panic!("text"),
+            None => {}
+        }
     }
 
     #[test]
@@ -1114,7 +1287,11 @@ mod tests {
         let speed = press_gm(11, None, 50, 0);
         assert_eq!(speed.speed, 60);
         assert_eq!(speed.line.as_deref(), Some("!speed 60"));
-        assert!(press_gm(10, None, -1, 0).line.is_none());
+        assert_eq!(step_speed(0, -1), 0, "speed does not go negative");
+        assert!(press_gm(10, None, 0, 0).line.is_none(), "0 is already the floor");
+        assert_eq!(press_gm(11, None, 0, 0).line.as_deref(), Some("!speed 10"));
+        assert_eq!(speed_label(0), "override");
+        assert_eq!(speed_label(60), "60");
         let weather = press_gm(13, None, 50, 19);
         assert_eq!(weather.weather, 19);
         assert!(weather.line.is_none(), "stepping the id does not change the zone");
@@ -1184,6 +1361,64 @@ mod tests {
     }
 
     #[test]
+    fn a_spot_hit_follows_its_id_when_the_list_moves() {
+        let a = sample_id("gm-1", "gm");
+        let b = sample_id("gm-9", "built");
+        let slots = vec!["gm-1".to_string(), "gm-9".to_string()];
+        let moved = vec![b.clone(), a.clone()];
+        let hit = spot_by_slot(&slots, &moved, 0).unwrap();
+        assert_eq!(hit.id, "gm-1");
+        assert_ne!(moved[0].id, hit.id, "row 0 is a different spot after the reply");
+        assert!(spot_by_slot(&slots, &moved[..1], 0).is_none(), "the id left the list");
+        assert!(!spot_command_allowed("built", 1));
+        assert!(!spot_command_allowed("built", 3));
+        assert!(spot_command_allowed("built", 0));
+        assert!(spot_command_allowed("gm", 2));
+    }
+
+    #[test]
+    fn a_built_spot_shows_only_on_off() {
+        let hits = [SpotHit { slot: 0, gm: false }, SpotHit { slot: 4, gm: true }];
+        let (_, actions) = camp_buttons([0.0, 0.0, 400.0, 800.0], 36.0, 4.0, 0.0, &hits);
+        let built: Vec<u8> = actions.iter().filter(|b| b.id == 0).map(|b| b.sub).collect();
+        let gm: Vec<u8> = actions.iter().filter(|b| b.id == 4).map(|b| b.sub).collect();
+        assert_eq!(built, vec![0], "no radius and no remove on a built spot");
+        assert_eq!(gm, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_refused_say_stays_queued_and_the_window_waits() {
+        let mut q = Vec::new();
+        enqueue_says(&mut q, &["!pos".into(), REFRESH.into()], true);
+        assert_eq!(q.len(), 2);
+        assert!(q[0].listen);
+        assert!(q[0].line.starts_with("/say !pos"));
+        assert!(!q[1].listen);
+        assert!(q[1].line.contains(REFRESH));
+        let held = on_say(&q[0].line, q[0].listen, false);
+        assert!(!held.dequeue && !held.fresh && !held.arm);
+        let sent = on_say(&q[0].line, q[0].listen, true);
+        assert!(sent.dequeue && sent.arm && !sent.fresh);
+        let list = on_say(&q[1].line, q[1].listen, true);
+        assert!(list.dequeue && list.fresh && !list.arm);
+        let refused_list = on_say(&q[1].line, false, false);
+        assert!(!refused_list.fresh, "a refresh that did not go out does not wipe the spots");
+        assert!(!pump_open(true, true), "a sub-target prompt refuses the say");
+        assert!(pump_open(true, false));
+        assert!(!pump_open(false, false));
+        // The gate moving is not the send. A full queue stamps the second and prints the command error.
+        assert!(!say_left(true, &[">> /say !pos", "...A command error occurred."], "!pos"));
+        assert!(say_left(true, &["Hero : !pos"], "!pos"));
+        assert!(!say_left(false, &["Hero : !pos"], "!pos"));
+        assert_eq!(say_body("/say !pos"), "!pos");
+        // A second command waits in front of a refresh that is still queued.
+        enqueue_says(&mut q, &["!hide".into()], true);
+        assert_eq!(q.len(), 3);
+        assert!(q[1].line.contains("!hide"));
+        assert!(q[2].line.contains(REFRESH));
+    }
+
+    #[test]
     fn recent_names_keep_the_last_six() {
         let mut names = Vec::new();
         for n in ["A", "B", "C", "D", "E", "F", "G"] {
@@ -1202,19 +1437,26 @@ mod tests {
     }
 
     fn sample_spot(on: bool, r: f32) -> Spot {
+        let mut s = sample_id("gm-3", "gm");
+        s.on = on;
+        s.r = r;
+        s
+    }
+
+    fn sample_id(id: &str, kind: &str) -> Spot {
         Spot {
             op: "near".into(),
-            id: "gm-3".into(),
+            id: id.into(),
             zone: 101,
             x: 0.0,
             y: 0.0,
             z: 0.0,
-            r,
+            r: 40.0,
             lo: 20,
             hi: 24,
             name: "creek".into(),
-            kind: "gm".into(),
-            on,
+            kind: kind.into(),
+            on: true,
             dist: 12.0,
             bots: 1,
         }

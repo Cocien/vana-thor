@@ -139,8 +139,6 @@ pub struct FocusIn {
     pub chips: usize,
     /// Recent names drawn on the GM page, at most 6.
     pub names: usize,
-    /// Camp spots drawn, at most 255.
-    pub spots: usize,
     pub quests: usize,
     pub cands: usize,
     /// Swipe suggestions drawn on the preview line.
@@ -171,7 +169,6 @@ impl Default for FocusIn {
             items: 8,
             chips: 4,
             names: 0,
-            spots: 0,
             quests: 3,
             cands: 0,
             swipes: 0,
@@ -823,6 +820,11 @@ fn push(out: &mut Vec<Widget>, id: Wid, rect: [f32; 4]) {
 
 /// Focusable widgets for one page. Only what is on screen: a scrolled-away key is reached by the stick.
 pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
+    widgets_at(layout, page, &[])
+}
+
+/// `spots` carries each camp button's stable slot. An empty slice draws the header only.
+pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_page::SpotHit]) -> Vec<Widget> {
     let mut out = Vec::new();
     let frame = thor_logic::bars(layout);
     if let Some(r) = frame.menu_button {
@@ -861,7 +863,7 @@ pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
         4 => key_widgets(&mut out, layout, page),
         5 => wiki_widgets(&mut out, layout, page),
         6 => gm_widgets(&mut out, layout, page),
-        7 => camp_widgets(&mut out, layout, page),
+        7 => camp_widgets(&mut out, layout, page, spots),
         _ => {}
     }
     out
@@ -877,8 +879,8 @@ fn gm_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     }
 }
 
-fn camp_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
-    let (header, actions) = super::thor_page::camp_buttons(layout.body, layout.target, layout.gap, page.list_scroll, page.spots);
+fn camp_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_page::SpotHit]) {
+    let (header, actions) = super::thor_page::camp_buttons(layout.body, layout.target, layout.gap, page.list_scroll, spots);
     for b in header {
         push(out, Wid::Camp(b.id), b.rect);
     }

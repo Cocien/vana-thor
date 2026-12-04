@@ -134,7 +134,7 @@ enum Kind {
     Gm(u8),
     /// A camps header button.
     Camp(u8),
-    /// One camp spot's button: the row, then 0 on/off, 1 radius −, 2 radius +, 3 remove.
+    /// One camp spot's button: the stable slot, then 0 on/off, 1 radius −, 2 radius +, 3 remove.
     Spot(u8, u8),
     /// A recent name on the GM page.
     Pick(u8),
@@ -298,7 +298,11 @@ pub struct Model {
     ask_text: String,
     page_max: f32,
     /// `/say` lines waiting on the one-second chat gate. A refresh stays last.
-    queued: Vec<String>,
+    queued: Vec<super::thor_page::PendingSay>,
+    /// A refused say is not tried again until this instant. The chat gate was not stamped.
+    say_hold: Option<std::time::Instant>,
+    /// Spot ids in the order their buttons were first drawn. A hit stores the index, not the row.
+    spot_slots: Vec<String>,
 }
 
 /// What a commit of the pending word did.
@@ -474,13 +478,15 @@ impl Model {
             gm_lines: Vec::new(),
             gm_names: Vec::new(),
             picked: String::new(),
-            speed: 50,
+            speed: 0,
             weather: 0,
             pending: None,
             ask: None,
             ask_text: String::new(),
             page_max: 0.0,
             queued: Vec::new(),
+            say_hold: None,
+            spot_slots: Vec::new(),
         }
     }
 
@@ -525,7 +531,11 @@ impl Model {
         h ^= self.camp_lo as u64 ^ (self.camp_hi as u64) << 8;
         h ^= (self.pending.is_some() as u64) ^ (self.ask.is_some() as u64) << 1;
         for (i, s) in self.camp.spots.iter().enumerate().take(12) {
-            h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add((s.on as u64) ^ (s.zone as u64) << 1 ^ i as u64);
+            let mut idh = 0u64;
+            for b in s.id.bytes() {
+                idh = idh.wrapping_mul(131).wrapping_add(b as u64);
+            }
+            h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add((s.on as u64) ^ ((s.zone as u64) << 1) ^ i as u64 ^ idh);
             h ^= s.r.to_bits() as u64 ^ s.dist.to_bits() as u64;
         }
         if let Some(last) = self.gm_lines.last() {
@@ -1087,7 +1097,8 @@ impl Model {
             dt_ms,
         );
         self.prev_pad = buttons.to_vec();
-        let ws = super::thor_focus::widgets(layout, &self.focus_in());
+        let spots = self.spot_hits();
+        let ws = super::thor_focus::widgets_at(layout, &self.focus_in(), &spots);
         let mut release = false;
         for c in cmds {
             match c {
@@ -1396,6 +1407,11 @@ impl Model {
                 self.gear = None;
             }
             Kind::Channel(c) => {
+                if self.ask.is_some() {
+                    self.ink_text.clear();
+                    self.live_from = 0;
+                    self.clear_pad();
+                }
                 self.ask = None;
                 self.ask_text.clear();
                 self.discard_swipe();
@@ -1971,6 +1987,16 @@ impl Model {
     /// Puts the pending word into the chat line. `own` is a companion commit (a candidate, a key, Enter on
     /// the pad): that opens the line. The game's Enter passes false and does not change `typing`.
     fn commit_ink(&mut self, mut w: Option<&mut super::World>, own: bool) -> InkCommit {
+        // A Goto / Bring / id / camp-name prompt is open. The word belongs in that field.
+        // A stroke still being recognised stays on the pad: dropping it here would also let the
+        // game's Enter send the chat line while the word is still in flight.
+        if self.ask.is_some() {
+            if self.ask_ink_pending() {
+                return InkCommit::Hold;
+            }
+            self.take_ink_for_ask();
+            return InkCommit::Skip;
+        }
         let has_world = w.is_some();
         let inserted = match w.as_deref_mut() {
             Some(world) if matches!(self.decide(true), Decide::Insert) => self.insert_pending(world, own),
@@ -2197,6 +2223,13 @@ impl Model {
     }
 
     fn enter(&mut self, mut w: Option<&mut super::World>) {
+        if self.ask.is_some() {
+            if self.ask_ink_pending() {
+                self.ink_note = self.hold_note();
+                return;
+            }
+            self.take_ink_for_ask();
+        }
         if let Some(ask) = self.ask.take() {
             let text = std::mem::take(&mut self.ask_text);
             let done = super::thor_page::finish_ask(ask, &text);
@@ -2356,7 +2389,6 @@ impl Model {
             items: self.list_len,
             chips: self.pins.len() + self.recent.len(),
             names: self.gm_names.len().min(6),
-            spots: self.camp.spots.len().min(255),
             quests: self.links.len(),
             cands: self.cands.len().min(4),
             swipes: if self.swipe && !self.sym { self.swipe_alts.len().min(3) } else { 0 },
@@ -2494,7 +2526,8 @@ impl Model {
     }
 
     fn draw_hand(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
-        let ws = super::thor_focus::widgets(layout, &self.focus_in());
+        let spots = self.spot_hits();
+        let ws = super::thor_focus::widgets_at(layout, &self.focus_in(), &spots);
         let known = self.focus.is_some_and(|id| ws.iter().any(|w| w.id == id));
         if !known {
             self.focus = ws.first().map(|w| w.id);
@@ -3093,7 +3126,9 @@ impl Model {
 
     fn preview_line(&self, w: Option<&super::World>, search: bool) -> String {
         if let Some(ask) = self.ask {
-            return format!("{}{}", super::thor_page::ask_label(ask), self.ask_text);
+            // The word on the pad is part of this prompt. Show it before Enter submits it.
+            let ink = if self.handwriting { self.ink_text.as_str() } else { "" };
+            return format!("{}{}{ink}", super::thor_page::ask_label(ask), self.ask_text);
         }
         if let Some(name) = self.tell.as_deref() {
             return format!("Tell: {name}");
@@ -3315,6 +3350,8 @@ impl Model {
     }
 
     fn open_ask(&mut self, ask: super::thor_page::Ask, prefill: String) {
+        // A word already on the pad belongs to the chat line. The prompt starts from its prefill.
+        self.clear_ink();
         self.ask = Some(ask);
         self.ask_text = prefill;
         self.write = false;
@@ -3324,7 +3361,43 @@ impl Model {
         self.tab = 4;
     }
 
+    /// A stroke is still on its way into a word. Enter waits, the same as it does for chat.
+    fn ask_ink_pending(&self) -> bool {
+        if !self.handwriting {
+            return false;
+        }
+        self.ink_wait
+            || self.inking
+            || (!self.strokes.is_empty() && self.ink_text.is_empty() && !self.ink_drop)
+    }
+
+    /// A recognised word joins the open prompt. It does not stay around to land in chat later.
+    fn take_ink_for_ask(&mut self) {
+        if self.ask.is_none() {
+            return;
+        }
+        let text = std::mem::take(&mut self.ink_text);
+        for ch in text.chars() {
+            self.push_ask(ch);
+        }
+        self.live_from = 0;
+        self.ink_wait = false;
+        self.clear_pad();
+        self.swipe_hold.clear();
+        self.clear_swipe_offer();
+    }
+
     fn keep_ask(&mut self) {
+        if self.ask.is_some() {
+            if self.ask_ink_pending() {
+                // The stroke never finished. Drop it so a later chat commit cannot take it.
+                self.ink_text.clear();
+                self.live_from = 0;
+                self.clear_pad();
+            } else {
+                self.take_ink_for_ask();
+            }
+        }
         let Some(ask) = self.ask.take() else { return };
         let text = std::mem::take(&mut self.ask_text);
         if ask == super::thor_page::Ask::CampName {
@@ -3364,49 +3437,51 @@ impl Model {
             }
             return;
         };
-        if listen {
-            super::thor_page::arm_gm_listen();
-            self.gm_lines.clear();
-        }
-        self.enqueue(lines);
+        self.enqueue(lines, listen);
         self.pump(world, std::time::Instant::now());
     }
 
     /// Puts commands ahead of a refresh that is already waiting, and does not queue that refresh twice.
-    fn enqueue(&mut self, lines: &[String]) {
-        let refresh = super::thor_page::REFRESH;
-        let mut cmds = Vec::new();
-        let mut want_refresh = false;
-        for line in lines {
-            if line == refresh {
-                want_refresh = true;
-            } else {
-                cmds.push(super::thor_page::say_line(line));
-            }
-        }
-        if self.queued.last().is_some_and(|l| l.contains(refresh)) {
-            let at = self.queued.len() - 1;
-            for (i, line) in cmds.into_iter().enumerate() {
-                self.queued.insert(at + i, line);
-            }
-        } else {
-            self.queued.extend(cmds);
-            if want_refresh {
-                self.queued.push(super::thor_page::say_line(refresh));
-            }
-        }
+    /// The listen flag stays on the command until that line is actually sent.
+    fn enqueue(&mut self, lines: &[String], listen: bool) {
+        super::thor_page::enqueue_says(&mut self.queued, lines, listen);
     }
 
-    /// One say packet when the chat gate will take it. A refused line stays queued.
+    /// One say packet when the chat gate will take it and no sub-target prompt is up.
+    /// A refusal leaves the line queued and does not mark the list fresh or arm the reply window.
     fn pump(&mut self, world: &mut super::World, now: std::time::Instant) -> bool {
-        if self.queued.is_empty() || !chat_ready(world, now) {
+        if self.say_hold.is_some_and(|t| now < t) {
             return false;
         }
-        let line = self.queued.remove(0);
-        if line.contains(super::thor_page::REFRESH) {
+        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world));
+        if self.queued.is_empty() || !open {
+            return false;
+        }
+        let line = self.queued[0].line.clone();
+        let listen = self.queued[0].listen;
+        let before = world.call_gate.get(&super::net::C2S_CHAT).copied();
+        let log_at = world.chat.iter_timed().count();
+        super::textcmd::run(world, &line, super::textcmd::Mode::Typed);
+        let after = world.call_gate.get(&super::net::C2S_CHAT).copied();
+        let gate_moved = after.is_some() && after != before;
+        // The echo is appended. A full queue stamps the gate and prints ">> …" instead.
+        let echoed: Vec<String> =
+            world.chat.iter_timed().skip(log_at).map(|((text, _), _)| text.clone()).collect();
+        let echoed_ref: Vec<&str> = echoed.iter().map(String::as_str).collect();
+        let sent = super::thor_page::say_left(gate_moved, &echoed_ref, super::thor_page::say_body(&line));
+        let step = super::thor_page::on_say(&line, listen, sent);
+        if !step.dequeue {
+            self.say_hold = Some(now + std::time::Duration::from_secs(1));
+            return false;
+        }
+        self.queued.remove(0);
+        if step.fresh {
             self.camp.fresh = true;
         }
-        super::textcmd::run(world, &line, super::textcmd::Mode::Typed);
+        if step.arm {
+            self.gm_lines.clear();
+            super::thor_page::arm_gm_listen();
+        }
         true
     }
 
@@ -3455,8 +3530,82 @@ impl Model {
         }
     }
 
-    fn press_spot(&mut self, w: Option<&mut super::World>, index: u8, action: u8) {
-        let Some(spot) = self.camp.spots.get(index as usize).cloned() else { return };
+    /// A slot a finger or the pad can still press. Its id stays put until that press has happened.
+    fn slot_pinned(&self, slot: u8) -> bool {
+        if matches!(self.focus, Some(super::thor_focus::Wid::Spot(s, _)) if s == slot) {
+            return true;
+        }
+        self.hits.iter().any(|(_, k)| matches!(k, Kind::Spot(s, _) if *s == slot))
+    }
+
+    /// Ids that have left the list free their slots. A slot under a drawn button or the focus stays.
+    fn reclaim_slots(&mut self) {
+        let live: std::collections::HashSet<String> = self.camp.spots.iter().map(|s| s.id.clone()).collect();
+        for i in 0..self.spot_slots.len() {
+            let id = self.spot_slots[i].clone();
+            let gone = !id.is_empty() && !live.contains(&id);
+            let pinned = self.slot_pinned(i as u8);
+            if gone && !pinned {
+                self.spot_slots[i].clear();
+            }
+        }
+        while self.spot_slots.last().is_some_and(|s| s.is_empty()) {
+            self.spot_slots.pop();
+        }
+    }
+
+    fn slot_for(&mut self, id: &str) -> Option<u8> {
+        self.reclaim_slots();
+        if let Some(i) = self.spot_slots.iter().position(|s| s == id) {
+            return u8::try_from(i).ok();
+        }
+        if let Some(i) = self.spot_slots.iter().position(|s| s.is_empty()) {
+            self.spot_slots[i] = id.to_string();
+            return u8::try_from(i).ok();
+        }
+        if self.spot_slots.len() >= 255 {
+            return None;
+        }
+        self.spot_slots.push(id.to_string());
+        u8::try_from(self.spot_slots.len() - 1).ok()
+    }
+
+    fn spot_hits(&mut self) -> Vec<super::thor_page::SpotHit> {
+        let rows: Vec<(String, bool)> =
+            self.camp.spots.iter().take(255).map(|s| (s.id.clone(), s.kind == "gm")).collect();
+        let mut out = Vec::new();
+        for (id, gm) in rows {
+            if let Some(slot) = self.slot_for(&id) {
+                out.push(super::thor_page::SpotHit { slot, gm });
+            }
+        }
+        out
+    }
+
+    fn spot_labels(&self, spot: &super::thor_page::Spot) -> Vec<(u8, String)> {
+        let toggle = if spot.on { "Off" } else { "On" };
+        let mut out = vec![(0u8, toggle.to_string())];
+        if spot.kind != "gm" {
+            return out;
+        }
+        let remove = if matches!(&self.pending, Some(super::thor_page::Pending::Remove(id)) if id == &spot.id) {
+            "Confirm"
+        } else {
+            "Remove"
+        };
+        out.push((1, "R−".into()));
+        out.push((2, "R+".into()));
+        out.push((3, remove.into()));
+        out
+    }
+
+    fn press_spot(&mut self, w: Option<&mut super::World>, slot: u8, action: u8) {
+        let Some(spot) = super::thor_page::spot_by_slot(&self.spot_slots, &self.camp.spots, slot).cloned() else {
+            return;
+        };
+        if !super::thor_page::spot_command_allowed(&spot.kind, action) {
+            return;
+        }
         let out = super::thor_page::press_spot(action, &spot, self.pending.clone());
         self.pending = out.pending;
         if !out.lines.is_empty() {
@@ -3527,8 +3676,10 @@ impl Model {
         let specs = [(0u8, "Pos"), (1, "Time"), (2, "Hide"), (3, "God mode"), (4, "Goto"), (5, "Bring"), (6, "Goto id"), (7, "Spawn"), (8, "Zone"), (9, "All maps"), (14, "Weather")];
         let labels: Vec<(u8, String)> = specs.iter().map(|(id, plain)| (*id, self.gm_label(*id, plain))).collect();
         cy = self.flow_gm(gu, view, cy, scroll, t, gap, &labels);
-        cy = self.step_row(gu, view, cy, scroll, t, gap, "Speed", self.speed, 10, 11);
-        cy = self.step_row(gu, view, cy, scroll, t, gap, "Sky", self.weather, 12, 13);
+        let speed = super::thor_page::speed_label(self.speed);
+        cy = self.step_row(gu, view, cy, scroll, t, gap, "Speed", &speed, 10, 11);
+        let sky = self.weather.to_string();
+        cy = self.step_row(gu, view, cy, scroll, t, gap, "Sky", &sky, 12, 13);
         self.page_max = (cy - view[3]).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.page_max);
         gu.parts().0.set_clip(None);
@@ -3581,7 +3732,7 @@ impl Model {
         t: f32,
         gap: f32,
         title: &str,
-        value: i32,
+        value: &str,
         down: u8,
         up: u8,
     ) -> f32 {
@@ -3629,7 +3780,8 @@ impl Model {
         cy = self.flow_camp(gu, view, cy, scroll, t, gap, &header);
         let spots = self.camp.spots.clone();
         let wide = view[2] >= t * 4.0 + gap * 3.0;
-        for (i, spot) in spots.iter().enumerate().take(255) {
+        for spot in spots.iter().take(255) {
+            let Some(slot) = self.slot_for(&spot.id) else { continue };
             let dist = if spot.dist < 0.0 { "other zone".to_string() } else { format!("{:.0}y", spot.dist) };
             let line = format!(
                 "{}  {}-{}  r{:.0}  {dist}  {}  {} bots  {}",
@@ -3646,21 +3798,14 @@ impl Model {
                 gu.companion_text(&fit_label(gu, &line, view[2] - 8.0), view[0] + 4.0, y, 0, WHITE);
             }
             cy += t;
-            let toggle = if spot.on { "Off" } else { "On" };
-            let remove = if matches!(&self.pending, Some(super::thor_page::Pending::Remove(id)) if id == &spot.id) {
-                "Confirm"
-            } else {
-                "Remove"
-            };
-            let actions = [(0u8, toggle), (1, "R−"), (2, "R+"), (3, remove)];
-            let i = i as u8;
+            let actions = self.spot_labels(spot);
             if wide {
                 let bw = ((view[2] - gap * 3.0) / 4.0).max(1.0);
                 if row_in(view, cy, t, scroll) {
                     let y = view[1] + cy - scroll;
                     for (n, (action, label)) in actions.iter().enumerate() {
                         let r = [view[0] + n as f32 * (bw + gap), y, bw, t];
-                        self.button(gu, r, label, Kind::Spot(i, *action));
+                        self.button(gu, r, label, Kind::Spot(slot, *action));
                     }
                 }
                 cy += t + gap;
@@ -3671,7 +3816,7 @@ impl Model {
                         let y = view[1] + cy - scroll;
                         for (n, (action, label)) in pair.iter().enumerate() {
                             let r = [view[0] + n as f32 * (bw + gap), y, bw, t];
-                            self.button(gu, r, label, Kind::Spot(i, *action));
+                            self.button(gu, r, label, Kind::Spot(slot, *action));
                         }
                     }
                     cy += t + gap;
@@ -4072,6 +4217,7 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::thor_page;
     use super::thor_logic;
     use super::{Decide, InkCommit, Kind, Mark, Model, Touch, dot_shown, filter_ink};
     use crate::client::swipe;
@@ -4919,6 +5065,132 @@ mod tests {
         assert!(!dot_shown(Mark::Mob, true, 4));
         assert!(!dot_shown(Mark::Mob, false, 8));
         assert!(dot_shown(Mark::Mob, false, 4));
+    }
+
+    fn camp_spot(id: &str, kind: &str) -> thor_page::Spot {
+        thor_page::Spot {
+            op: "list".into(),
+            id: id.into(),
+            zone: 101,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            r: 40.0,
+            lo: 1,
+            hi: 5,
+            name: id.into(),
+            kind: kind.into(),
+            on: true,
+            dist: 1.0,
+            bots: 0,
+        }
+    }
+
+    #[test]
+    fn a_prompt_takes_the_handwritten_word() {
+        let mut span = 48.0;
+        let mut m = Model::new();
+        m.ask = Some(thor_page::Ask::Goto);
+        m.ask_text = "Al".into();
+        m.handwriting = true;
+        m.companion_up = true;
+        m.ink_text = "xx".into();
+        m.cands = vec!["ice".into()];
+        m.act(Kind::Cand(0), None, &mut span);
+        assert_eq!(m.ask_text, "Alice");
+        assert!(m.ink_text.is_empty(), "the word must not stay queued for the chat line");
+        assert!(m.ask == Some(thor_page::Ask::Goto));
+
+        let mut m = Model::new();
+        m.ask = Some(thor_page::Ask::Zone);
+        m.cands = vec!["zone 230".into()];
+        m.act(Kind::Cand(0), None, &mut span);
+        assert_eq!(m.ask_text, "230", "an id prompt keeps digits only");
+        assert!(m.ink_text.is_empty());
+
+        let mut m = Model::new();
+        m.ask = Some(thor_page::Ask::CampName);
+        m.cands = vec!["creek bed".into()];
+        m.act(Kind::Cand(0), None, &mut span);
+        assert_eq!(m.ask_text, "creek bed");
+
+        // Enter on the prompt takes the word that was recognised but not tapped, and leaves nothing for chat.
+        let mut m = Model::new();
+        m.ask = Some(thor_page::Ask::Goto);
+        m.ink_text = "Alice".into();
+        m.enter(None);
+        assert!(m.ask.is_none());
+        assert!(m.ink_text.is_empty());
+        assert_eq!(m.picked, "Alice");
+
+        // A word left on the pad from chat is not part of the prefill.
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.ink_text = "hi".into();
+        m.open_ask(thor_page::Ask::Goto, "Alice".into());
+        assert!(m.ink_text.is_empty());
+        assert_eq!(m.preview_line(None, false), "Goto: Alice");
+        m.enter(None);
+        assert_eq!(m.picked, "Alice");
+
+        // A word recognised during the prompt is on the prompt line, then submitted with it.
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.ask = Some(thor_page::Ask::Goto);
+        m.ask_text = "Al".into();
+        m.ink_text = "ice".into();
+        assert_eq!(m.preview_line(None, false), "Goto: Alice");
+        m.enter(None);
+        assert_eq!(m.picked, "Alice");
+        assert!(m.ink_text.is_empty());
+
+        // Enter waits while the stroke is still being recognised, and does not send the prefill alone.
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.ask = Some(thor_page::Ask::Goto);
+        m.ask_text = "Alice".into();
+        m.ink_wait = true;
+        m.enter(None);
+        assert_eq!(m.ask, Some(thor_page::Ask::Goto));
+        assert_eq!(m.ask_text, "Alice");
+    }
+
+    #[test]
+    fn a_spot_button_keeps_the_id_it_was_drawn_with() {
+        let mut m = Model::new();
+        m.camp.spots = vec![camp_spot("gm-9", "gm"), camp_spot("gm-1", "gm")];
+        // Drawn when gm-1 was row 0. A reply then put gm-9 first.
+        m.spot_slots = vec!["gm-1".into(), "gm-9".into()];
+        m.press_spot(None, 0, 3);
+        assert_eq!(m.pending, Some(thor_page::Pending::Remove("gm-1".into())));
+
+        let mut m = Model::new();
+        m.camp.spots = vec![camp_spot("1842", "built")];
+        m.spot_slots = vec!["1842".into()];
+        m.press_spot(None, 0, 2);
+        assert!(m.pending.is_none());
+        assert!(m.camp.status.is_empty(), "radius is not offered on a built spot");
+        m.press_spot(None, 0, 0);
+        assert_eq!(m.camp.status, "Commands send once you are in game.");
+
+        // Slots left by spots that have gone are reused. A button still on screen keeps its slot.
+        let mut m = Model::new();
+        m.spot_slots = (0..255).map(|i| format!("old-{i}")).collect();
+        m.camp.spots = vec![camp_spot("new-1", "gm")];
+        let hits = m.spot_hits();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(m.spot_slots[hits[0].slot as usize], "new-1");
+        m.press_spot(None, hits[0].slot, 3);
+        assert_eq!(m.pending, Some(thor_page::Pending::Remove("new-1".into())));
+
+        let mut m = Model::new();
+        m.spot_slots = vec!["gone".into()];
+        m.hits = vec!(([0.0; 4], Kind::Spot(0, 0)));
+        m.camp.spots = vec![camp_spot("new-1", "gm")];
+        let hits = m.spot_hits();
+        assert_eq!(m.spot_slots[0], "gone", "a drawn button still names the spot it was drawn for");
+        assert_eq!(m.spot_slots[hits[0].slot as usize], "new-1");
+        assert_ne!(hits[0].slot, 0);
     }
 
     #[test]
