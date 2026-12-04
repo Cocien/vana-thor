@@ -218,6 +218,8 @@ pub fn bars(layout: &ScreenLayout) -> Bars {
 pub struct MapLayout {
     pub zoom: [[f32; 4]; 2],
     pub filters: [[f32; 4]; 4],
+    /// Auto Wide Scan (Off / 15 s / 30 s, cycling): two targets wide, after the filters.
+    pub scan: [f32; 4],
     pub map: [f32; 4],
 }
 
@@ -226,7 +228,7 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     let g = layout.gap;
     let body = layout.body;
     let rail_w = t * 2.0 + g;
-    let controls_h = t + g + 2.0 * (t + g);
+    let controls_h = t + g + 3.0 * (t + g);
     if layout.rails && body[2] >= rail_w + t * 4.0 && body[3] >= controls_h {
         let rail = [body[0], body[1], rail_w, body[3]];
         let zoom = [[rail[0], rail[1], t, t], [rail[0] + t + g, rail[1], t, t]];
@@ -236,8 +238,9 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
             let row = i / 2;
             filters[i] = [rail[0] + col as f32 * (t + g), rail[1] + t + g + row as f32 * (t + g), t, t];
         }
+        let scan = [rail[0], rail[1] + 3.0 * (t + g), rail_w, t];
         let map = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
-        return MapLayout { zoom, filters, map };
+        return MapLayout { zoom, filters, scan, map };
     }
     let mut zoom = [[body[0], body[1], t, t], [body[0] + t + g, body[1], t, t]];
     let mut filters = [[0.0; 4]; 4];
@@ -253,6 +256,13 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
         filters[i] = [x, y, t, t];
         x += t + g;
     }
+    let scan_w = t * 2.0 + g;
+    if x + scan_w > body[0] + body[2] && x > body[0] {
+        x = body[0];
+        y += t + g;
+        rows += 1;
+    }
+    let scan = [x, y, scan_w.min(body[2]), t];
     let used = rows as f32 * t + rows.saturating_sub(1) as f32 * g;
     // The zoom pair stays on the first row. A wrapped filter row is below it.
     if rows > 1 {
@@ -262,7 +272,66 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     let map_y = body[1] + used;
     let map_h = (body[1] + body[3] - map_y).max(0.0);
     let map = [body[0], map_y.min(body[1] + body[3]), body[2], map_h];
-    MapLayout { zoom, filters, map }
+    MapLayout { zoom, filters, scan, map }
+}
+
+/// Never an auto Wide Scan more often than this (seconds), whatever the setting says.
+pub const AUTO_SCAN_FLOOR: u16 = 15;
+
+/// The Auto Wide Scan button's next setting (config `thor_auto_scan`, seconds): 15 s, 30 s, Off, 15 s...
+pub fn auto_scan_next(secs: u16) -> u16 {
+    match secs {
+        0 => 15,
+        s if s < 30 => 30,
+        _ => 0,
+    }
+}
+
+/// The interval a setting runs at (seconds), None when Off. Never under `AUTO_SCAN_FLOOR`.
+pub fn auto_scan_every(secs: u16) -> Option<u16> {
+    (secs != 0).then(|| secs.max(AUTO_SCAN_FLOOR))
+}
+
+/// The Auto Wide Scan button's face.
+pub fn auto_scan_label(secs: u16) -> String {
+    match auto_scan_every(secs) {
+        Some(s) => format!("Scan {s}s"),
+        None => "Scan Off".into(),
+    }
+}
+
+/// What the auto Wide Scan looks at each companion frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AutoScanIn {
+    /// The companion's Map tab is showing.
+    pub map_tab: bool,
+    /// The app is in front (the main surface is up).
+    pub foreground: bool,
+    /// In the game world, standing in the zone (not loading).
+    pub in_world: bool,
+    /// An event or cutscene runs or waits (the server refuses c2s 0x0F4 InEvent).
+    pub event: bool,
+    pub zoning: bool,
+    /// The top screen's map window is open: its scanlist owns the results.
+    pub top_map: bool,
+    /// The server's last list is still open (start would send c2s 0x0F6, which ends tracking).
+    pub list_open: bool,
+    /// A track is asked for or running: a new list would clear it, so no auto scan while tracking.
+    pub tracking: bool,
+    /// Seconds since the last Wide Scan from anywhere (its ask or its last result); None: none since zoning in.
+    pub since_scan: Option<f32>,
+    /// Seconds since our own last auto scan.
+    pub since_auto: Option<f32>,
+}
+
+/// An auto Wide Scan is due now: the setting is on, every condition holds and the interval has passed since any
+/// scan (so the first one goes at once when the tab opens on an old list), never sooner than `AUTO_SCAN_FLOOR`.
+pub fn auto_scan_due(secs: u16, i: &AutoScanIn) -> bool {
+    let Some(every) = auto_scan_every(secs) else { return false };
+    if !(i.map_tab && i.foreground && i.in_world) || i.event || i.zoning || i.top_map || i.list_open || i.tracking {
+        return false;
+    }
+    i.since_scan.is_none_or(|s| s >= every as f32) && i.since_auto.is_none_or(|s| s >= AUTO_SCAN_FLOOR as f32)
 }
 
 /// Retail font cell. Status lines step by this so one glyph does not sit on the next.
@@ -1950,7 +2019,7 @@ mod tests {
                     match tab {
                         0 => {
                             let m = map_layout(&l);
-                            for r in m.zoom.iter().chain(m.filters.iter()) {
+                            for r in m.zoom.iter().chain(m.filters.iter()).chain(std::iter::once(&m.scan)) {
                                 assert!(big(*r, t) && inside_panel(*r, &l), "map control {r:?}");
                                 rects.push(*r);
                             }
@@ -2672,6 +2741,81 @@ mod tests {
         }
         // Another zone's index is a different mob.
         assert_eq!(name(npc_id(106, 0x17C)), None);
+    }
+
+    fn auto_ready() -> AutoScanIn {
+        AutoScanIn { map_tab: true, foreground: true, in_world: true, ..Default::default() }
+    }
+
+    #[test]
+    fn thor_auto_scan_fires_only_when_every_condition_holds() {
+        assert!(auto_scan_due(15, &auto_ready()), "Map tab up, in front, in the world, no scan yet");
+        let blocked: [(&str, fn(&mut AutoScanIn)); 9] = [
+            ("another tab", |i| i.map_tab = false),
+            ("backgrounded", |i| i.foreground = false),
+            ("not in the world", |i| i.in_world = false),
+            ("event", |i| i.event = true),
+            ("zoning", |i| i.zoning = true),
+            ("top map open", |i| i.top_map = true),
+            ("list still open", |i| i.list_open = true),
+            ("tracking", |i| i.tracking = true),
+            ("our last one 1 s ago", |i| i.since_auto = Some(1.0)),
+        ];
+        for (why, f) in blocked {
+            let mut i = auto_ready();
+            f(&mut i);
+            assert!(!auto_scan_due(15, &i) && !auto_scan_due(30, &i), "{why}");
+        }
+    }
+
+    #[test]
+    fn thor_auto_scan_honours_its_interval_and_the_15_s_floor() {
+        let at = |scan: f32, ours: Option<f32>| AutoScanIn { since_scan: Some(scan), since_auto: ours, ..auto_ready() };
+        assert!(!auto_scan_due(15, &at(14.9, Some(14.9))));
+        assert!(auto_scan_due(15, &at(15.0, Some(15.0))));
+        assert!(!auto_scan_due(30, &at(29.9, Some(29.9))));
+        assert!(auto_scan_due(30, &at(30.0, Some(30.0))));
+        // Someone else's scan (the player's, the modern panel's) counts: no extra one on top of it.
+        assert!(!auto_scan_due(15, &at(3.0, Some(60.0))));
+        // A zone change empties the store, but ours never goes again within 15 s.
+        assert!(!auto_scan_due(15, &AutoScanIn { since_auto: Some(14.0), ..auto_ready() }));
+        assert!(auto_scan_due(15, &AutoScanIn { since_auto: Some(15.0), ..auto_ready() }));
+        // A hand-edited setting under the floor still runs at 15 s.
+        assert_eq!(auto_scan_every(5), Some(15));
+        assert!(!auto_scan_due(5, &at(10.0, None)));
+        assert!(auto_scan_due(5, &at(15.0, None)));
+    }
+
+    #[test]
+    fn thor_auto_scan_goes_at_once_when_the_tab_opens_on_an_old_list() {
+        // On another tab nothing goes, however old the list.
+        let away = AutoScanIn { map_tab: false, since_scan: Some(300.0), since_auto: Some(300.0), ..auto_ready() };
+        assert!(!auto_scan_due(15, &away));
+        // The first companion frame with the tab up: at once.
+        assert!(auto_scan_due(15, &AutoScanIn { map_tab: true, ..away }));
+        // A list younger than the interval waits for it.
+        assert!(!auto_scan_due(30, &AutoScanIn { map_tab: true, since_scan: Some(20.0), ..away }));
+    }
+
+    #[test]
+    fn thor_auto_scan_off_never_fires() {
+        for scan in [None, Some(0.0), Some(15.0), Some(1e6)] {
+            let i = AutoScanIn { since_scan: scan, since_auto: scan, ..auto_ready() };
+            assert!(!auto_scan_due(0, &i));
+        }
+        assert_eq!(auto_scan_every(0), None);
+        assert_eq!(auto_scan_label(0), "Scan Off");
+    }
+
+    #[test]
+    fn thor_auto_scan_button_cycles_15_30_off() {
+        assert_eq!(auto_scan_next(15), 30);
+        assert_eq!(auto_scan_next(30), 0);
+        assert_eq!(auto_scan_next(0), 15);
+        assert_eq!(auto_scan_next(20), 30);
+        assert_eq!(auto_scan_next(90), 0);
+        assert_eq!(auto_scan_label(15), "Scan 15s");
+        assert_eq!(auto_scan_label(30), "Scan 30s");
     }
 
     #[test]
