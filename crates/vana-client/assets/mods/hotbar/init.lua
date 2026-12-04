@@ -71,12 +71,12 @@ local function game_palette_up()
   return false
 end
 
+-- Without the ui.native grant the call raises: it is tried again each pass, so the palette hides once it is granted.
 local stock_hidden = nil
 local function apply_stock_palette()
   local hide = (settings.get("on") and settings.get("hide_stock") and not game_palette_up()) and true or false
   if hide == stock_hidden then return end
-  stock_hidden = hide
-  ui.native.hide("palette", hide)
+  if pcall(ui.native.hide, "palette", hide) then stock_hidden = hide end
 end
 
 local function clear_drag_state()
