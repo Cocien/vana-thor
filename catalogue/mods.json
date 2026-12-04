@@ -1363,13 +1363,13 @@
       "files": [
         {
           "path": "init.lua",
-          "sha256": "029c42773c4099c5977e3639e2017decddc8b1fa21ff3f0d4f3d620b47a55471",
-          "size": 6684,
+          "sha256": "30ed9211225fdb98798adb96879299b86b3f1a3f7082836610c99d2d9e356c3a",
+          "size": 6819,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/init.lua"
         },
         {
           "path": "mod.toml",
-          "sha256": "9299039e9651b94f32ead9d11c2fef9b5be929815e75a0c044fed32f95f587c2",
+          "sha256": "1ad89cbd06a4490cf7d418a5b067de9b575c5a1da431bf0f7dcbf56ace3739fe",
           "size": 4415,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/mod.toml"
         },
@@ -1497,7 +1497,7 @@
       "id": "hotbar",
       "kind": "lua",
       "name": "Hotbars",
-      "version": "1.16.5"
+      "version": "1.16.6"
     },
     {
       "authors": [],
