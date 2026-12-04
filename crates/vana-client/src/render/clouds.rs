@@ -19,7 +19,8 @@ use glam::{DVec2, Mat4, Vec3};
 
 /// One weather's clouds: how much of the sky they cover (0..1), how soft their edges are, the size of their shapes
 /// (the noise's scale: larger is smaller clouds), the overcast deck under them (0..1), how dark they are (0..1),
-/// the storm cores (0..1) and how fast the wind carries them (x the base speed).
+/// the storm cores (0..1), how fast the wind carries them (x the base speed) and the high wisps over them (0..1,
+/// drawn on Strong).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub cover: f32,
@@ -29,21 +30,23 @@ pub struct Look {
     pub dark: f32,
     pub core: f32,
     pub speed: f32,
+    pub wisp: f32,
 }
 
 impl Look {
-    const FIELDS: usize = 7;
+    const FIELDS: usize = 8;
 
     fn to_array(self) -> [f32; Self::FIELDS] {
-        [self.cover, self.soft, self.scale, self.deck, self.dark, self.core, self.speed]
+        [self.cover, self.soft, self.scale, self.deck, self.dark, self.core, self.speed, self.wisp]
     }
 
     fn from_array(a: [f32; Self::FIELDS]) -> Self {
-        Self { cover: a[0], soft: a[1], scale: a[2], deck: a[3], dark: a[4], core: a[5], speed: a[6] }
+        Self { cover: a[0], soft: a[1], scale: a[2], deck: a[3], dark: a[4], core: a[5], speed: a[6], wisp: a[7] }
     }
 }
 
-const FAIR: Look = Look { cover: 0.38, soft: 0.16, scale: 0.42, deck: 0.0, dark: 0.0, core: 0.0, speed: 1.0 };
+const FAIR: Look =
+    Look { cover: 0.38, soft: 0.16, scale: 0.42, deck: 0.0, dark: 0.0, core: 0.0, speed: 1.0, wisp: 0.6 };
 
 /// The look of weather `tag` (either of retail's two tag tables, dat::weather::WEATHER_TAGS and WEATHER_TAGS_1).
 pub fn look_of_tag(tag: &str) -> Look {
@@ -55,31 +58,37 @@ pub fn look_of_tag(tag: &str) -> Look {
         .map_or(tag, |n| crate::dat::weather::WEATHER_TAGS[n as usize]);
     match tag {
         // Sunshine: a few small heaps.
-        "suny" => Look { cover: 0.3, ..FAIR },
+        "suny" => Look { cover: 0.3, wisp: 0.7, ..FAIR },
         // Clouds: bigger, joined ones.
-        "clod" => Look { cover: 0.7, soft: 0.25, scale: 0.3, deck: 0.6, dark: 0.3, ..FAIR },
+        "clod" => Look { cover: 0.7, soft: 0.25, scale: 0.3, deck: 0.6, dark: 0.3, wisp: 0.35, ..FAIR },
         // Fog: a low pale deck, little shape.
-        "mist" => Look { cover: 0.5, soft: 0.3, scale: 0.25, deck: 0.7, dark: 0.08, speed: 0.4, ..FAIR },
+        "mist" => Look { cover: 0.5, soft: 0.3, scale: 0.25, deck: 0.7, dark: 0.08, speed: 0.4, wisp: 0.0, ..FAIR },
         // Hot spells and heat waves: clear but for a few.
-        "dryw" | "heat" => Look { cover: 0.15, speed: 0.6, ..FAIR },
+        "dryw" | "heat" => Look { cover: 0.15, speed: 0.6, wisp: 0.8, ..FAIR },
         // Rain and squalls: a grey overcast deck.
-        "rain" => Look { cover: 0.75, soft: 0.25, scale: 0.28, deck: 0.82, dark: 0.45, core: 0.15, ..FAIR },
-        "squl" => Look { cover: 0.8, soft: 0.25, scale: 0.28, deck: 0.88, dark: 0.55, core: 0.25, speed: 1.8 },
+        "rain" => Look { cover: 0.75, soft: 0.25, scale: 0.28, deck: 0.82, dark: 0.45, core: 0.15, wisp: 0.1, ..FAIR },
+        "squl" => {
+            Look { cover: 0.8, soft: 0.25, scale: 0.28, deck: 0.88, dark: 0.55, core: 0.25, speed: 1.8, wisp: 0.1 }
+        }
         // Dust and sand: thin broken haze, fast.
-        "dust" => Look { cover: 0.35, soft: 0.3, scale: 0.5, dark: 0.1, speed: 2.0, ..FAIR },
-        "sand" => Look { cover: 0.5, soft: 0.3, scale: 0.5, deck: 0.3, dark: 0.18, speed: 2.6, ..FAIR },
+        "dust" => Look { cover: 0.35, soft: 0.3, scale: 0.5, dark: 0.1, speed: 2.0, wisp: 0.3, ..FAIR },
+        "sand" => Look { cover: 0.5, soft: 0.3, scale: 0.5, deck: 0.3, dark: 0.18, speed: 2.6, wisp: 0.2, ..FAIR },
         // Wind and gales: broken heaps, fast.
-        "wind" => Look { cover: 0.42, soft: 0.14, scale: 0.48, speed: 2.4, ..FAIR },
-        "stom" => Look { cover: 0.55, soft: 0.14, scale: 0.48, dark: 0.15, speed: 3.4, ..FAIR },
+        "wind" => Look { cover: 0.42, soft: 0.14, scale: 0.48, speed: 2.4, wisp: 0.85, ..FAIR },
+        "stom" => Look { cover: 0.55, soft: 0.14, scale: 0.48, dark: 0.15, speed: 3.4, wisp: 0.7, ..FAIR },
         // Snow and blizzards: a pale grey deck.
-        "snow" => Look { cover: 0.7, soft: 0.28, scale: 0.3, deck: 0.75, dark: 0.22, ..FAIR },
-        "bliz" => Look { cover: 0.8, soft: 0.28, scale: 0.3, deck: 0.9, dark: 0.35, speed: 2.6, ..FAIR },
+        "snow" => Look { cover: 0.7, soft: 0.28, scale: 0.3, deck: 0.75, dark: 0.22, wisp: 0.15, ..FAIR },
+        "bliz" => Look { cover: 0.8, soft: 0.28, scale: 0.3, deck: 0.9, dark: 0.35, speed: 2.6, wisp: 0.1, ..FAIR },
         // Thunder: dark towering cores in a dark deck.
-        "thdr" => Look { cover: 0.72, soft: 0.18, scale: 0.26, deck: 0.82, dark: 0.6, core: 0.7, speed: 1.4 },
-        "bolt" => Look { cover: 0.82, soft: 0.18, scale: 0.26, deck: 0.85, dark: 0.72, core: 0.85, speed: 1.8 },
+        "thdr" => {
+            Look { cover: 0.72, soft: 0.18, scale: 0.26, deck: 0.85, dark: 0.78, core: 0.7, speed: 1.4, wisp: 0.2 }
+        }
+        "bolt" => {
+            Look { cover: 0.82, soft: 0.18, scale: 0.26, deck: 0.88, dark: 0.86, core: 0.85, speed: 1.8, wisp: 0.15 }
+        }
         // Auroras, stellar glare, gloom and darkness: retail's own sky effects carry them; a thin few.
         "aura" | "ligt" => Look { cover: 0.15, ..FAIR },
-        "fogd" | "dark" => Look { cover: 0.3, soft: 0.3, deck: 0.2, dark: 0.5, speed: 0.5, ..FAIR },
+        "fogd" | "dark" => Look { cover: 0.3, soft: 0.3, deck: 0.2, dark: 0.5, speed: 0.5, wisp: 0.2, ..FAIR },
         // None (`fine`) and anything else.
         _ => FAIR,
     }
@@ -94,6 +103,10 @@ pub const OUTDOORS_SECS: f32 = 3.0;
 /// The wind's base drift and the shapes' change, in noise texture units a second.
 const DRIFT: f64 = 0.0035;
 const MORPH: f64 = 0.0015;
+/// The high wisps' drift (in their own stretched texture units: they move along their streaks) and how far their
+/// wind veers from the low one (radians).
+const HIGH_DRIFT: f64 = 0.0012;
+const HIGH_VEER: f64 = 0.5;
 
 /// What the settings turn on: Sky 0 Retail, 1 Subtle, 2 Strong; Cloud amount and Cloud speed in percent (100 =
 /// the weather's own).
@@ -142,8 +155,9 @@ pub struct Sky {
     span: [f32; Look::FIELDS],
     /// The zone it is for, whose number also sets the wind's direction.
     pub zone: Option<u16>,
-    /// The wind's offset and the shapes' change, wrapped to the texture.
+    /// The wind's offset and the shapes' change, wrapped to the texture; the high wisps' own offset.
     wind: DVec2,
+    high: DVec2,
     morph: f64,
     clock: f64,
     /// How much shows for the setting (0..1, eased over SHOW_SECS) and outdoors (eased over OUTDOORS_SECS).
@@ -151,7 +165,34 @@ pub struct Sky {
     pub outdoors: f32,
     /// The setting the clouds draw with (the last one on, while they fade out after it goes off).
     pub strength: u32,
+    /// How much of the sun and of the moon the clouds hide now (0..1, Sky::veil_step: eased, at most VEIL_RATE a
+    /// second).
+    pub veil: [f32; 2],
+    /// The camera's view and clock at the last frame, and how fast it turns lately (radians a second, Sky::turn_step).
+    last_view: Option<(Vec3, f64)>,
+    turn: f32,
+    /// How far the high wisps are hushed for the camera's turning (0..1, eased at most HUSH_RATE a second).
+    hush: f32,
 }
+
+/// The camera's turning as the high wisps see it: a jump counts at once and settles back over about this long
+/// (seconds), counted at most TURN_MAX (radians a second). A turn of more than CUT (radians) in one frame is a camera
+/// cut (a zone-in, a warp, a cutscene), not a sweep: it starts the count afresh.
+const TURN_SETTLE: f32 = 0.4;
+const TURN_MAX: f32 = 6.0;
+const CUT: f32 = 1.5;
+/// The high wisps fade out as the camera turns faster than HUSH_FROM (radians a second) and are gone by HUSH_TO: swept
+/// across the view that fast their streaks would pass a spot more often than a flash may (no_pixel_flashes).
+const HUSH_FROM: f32 = 1.2;
+const HUSH_TO: f32 = 2.4;
+/// The most the wisps' hush changes in a second (they fade, never blink).
+const HUSH_RATE: f32 = 1.5;
+
+/// The most the sun's or the moon's veil changes in a second: a cloud's edge crossing the sun dims it over a second
+/// or more, never as a flash.
+pub const VEIL_RATE: f32 = 0.6;
+/// The share of the sun's glow (and the moon's) a full cloud hides: the brightest of it still tints the cloud.
+const VEIL_MAX: f32 = 0.9;
 
 impl Sky {
     /// `dt` seconds on in the weather `tag` names in `zone`, as `want` has the settings; `outdoors` when the frame
@@ -162,8 +203,13 @@ impl Sky {
         let amount = want.amount.min(200) as f32 / 100.0;
         target.cover = (target.cover * amount).min(0.97);
         target.deck *= amount.min(1.0);
+        target.wisp *= amount.min(1.0);
         let target = target.to_array();
         let new_zone = zone != self.zone || self.look == [0.0; Look::FIELDS];
+        if new_zone {
+            // The camera's turning starts afresh in a new zone (its first view is a cut).
+            (self.last_view, self.turn) = (None, 0.0);
+        }
         self.zone = zone;
         if target != self.goal {
             self.goal = target;
@@ -194,6 +240,7 @@ impl Sky {
         let speed = f64::from(self.look[6]) * f64::from(want.speed.min(400)) / 100.0;
         let dir = self.wind_dir();
         self.wind = (self.wind + dir * DRIFT * speed * f64::from(dt)).rem_euclid(DVec2::ONE);
+        self.high = (self.high + self.high_dir() * HIGH_DRIFT * speed * f64::from(dt)).rem_euclid(DVec2::ONE);
         self.morph = (self.morph + MORPH * f64::from(dt)).rem_euclid(1.0);
     }
 
@@ -202,6 +249,33 @@ impl Sky {
         let base = f64::from(self.zone.unwrap_or(0)) * 2.399_963;
         let a = base + 0.3 * (self.clock * std::f64::consts::TAU / 180.0).sin();
         DVec2::new(a.cos(), a.sin())
+    }
+
+    /// The way the wind blows up where the wisps are: veered from the low wind, and along their streaks.
+    fn high_dir(&self) -> DVec2 {
+        DVec2::from_angle(HIGH_VEER).rotate(self.wind_dir())
+    }
+
+    /// The camera's view `forward` this frame (after Sky::step): how fast it turns, and the high wisps' hush with it.
+    /// A frame at the same clock keeps the last; across a long gap (over half a second) the turn only settles.
+    pub fn turn_step(&mut self, forward: Vec3) {
+        let forward = forward.normalize_or(Vec3::Z);
+        if let Some((f0, c0)) = self.last_view {
+            let dt = (self.clock - c0) as f32;
+            if dt.abs() > 1e-4 {
+                let angle = f0.angle_between(forward);
+                let now = if dt > 0.0 && dt < 0.5 && angle <= CUT { angle / dt } else { 0.0 };
+                let now = if now.is_finite() { now.min(TURN_MAX) } else { 0.0 };
+                let dt = dt.abs().min(0.5);
+                self.turn = now.max(self.turn * (-dt / TURN_SETTLE).exp());
+                let goal = smoothstep(HUSH_FROM, HUSH_TO, self.turn);
+                let step = HUSH_RATE * dt;
+                self.hush += (goal - self.hush).clamp(-step, step);
+            }
+        }
+        if self.last_view.is_none_or(|l| l.1 != self.clock) {
+            self.last_view = Some((forward, self.clock));
+        }
     }
 
     /// The look as it is now.
@@ -219,11 +293,52 @@ impl Sky {
         self.show > 0.0 && self.outdoors > 0.0 && self.strength != 0
     }
 
+    /// The clouds' alpha toward `to` (world, y down; 0..1), as clouds.wgsl draws it (from the noise's level 0, without
+    /// the high wisps): a point's worth, the sun's or the moon's centre, at this frame's wind.
+    pub fn alpha_toward(&self, to: Vec3) -> f32 {
+        if !self.shows() {
+            return 0.0;
+        }
+        let ray = to.normalize_or(Vec3::NEG_Y);
+        let up = -ray.y;
+        let upc = up.max(0.02);
+        let r = SHELL_R;
+        let t = (r * r * upc * upc + 2.0 * r + 1.0).sqrt() - r * upc;
+        let l = self.look();
+        let uv = glam::Vec2::new(ray.x, ray.z) * t * l.scale * 0.4 + self.wind.as_vec2();
+        let m = self.morph as f32;
+        let n = sample(uv, 0) * 0.6
+            + sample(uv * 3.1 + glam::Vec2::new(0.37, m), 1) * 0.22
+            + sample(uv * 0.5 + glam::Vec2::new(m * 0.5, 0.71), 2) * 0.18;
+        let (thr, spread) = threshold(l.cover);
+        let w = l.soft * spread * 2.0;
+        let dens = smoothstep(thr - w * 0.25, thr + w, n);
+        let erode = (1.0 - sample(uv * 1.3 + glam::Vec2::new(m * 0.7, 0.19), 3)) * 0.45;
+        let dens = ((dens - erode) / (1.0 - erode)).clamp(0.0, 1.0).max(l.deck * (0.78 + 0.22 * n));
+        dens * smoothstep(0.02, 0.16, up) * self.show * self.outdoors * smoothstep(0.0, 0.05, l.cover + l.deck)
+    }
+
+    /// The sun's and the moon's veils as they would end up (Sky::veil, not eased: zone-shot's still frames).
+    pub fn veil_now(&self, sun: Vec3, moon: Vec3) -> [f32; 2] {
+        [sun, moon].map(|to| self.alpha_toward(to) * VEIL_MAX)
+    }
+
+    /// The sun's and the moon's veils (Sky::veil) eased `dt` seconds toward the clouds' alpha toward each (`sun`,
+    /// `moon`: the way to them, world, y down).
+    pub fn veil_step(&mut self, sun: Vec3, moon: Vec3, dt: f32) {
+        let step = dt.clamp(0.0, 0.5) * VEIL_RATE;
+        let goals = self.veil_now(sun, moon);
+        for (v, goal) in self.veil.iter_mut().zip(goals) {
+            *v = if *v < goal { (*v + step).min(goal) } else { (*v - step).max(goal) };
+        }
+    }
+
     /// The cover and deck scaled by Cloud amount `percent`, at once (zone-shot's FFXI_SKY_AMOUNT).
     pub fn amount(&mut self, percent: u32) {
         let a = percent.min(200) as f32 / 100.0;
         self.look[0] = (self.look[0] * a).min(0.97);
         self.look[3] *= a.min(1.0);
+        self.look[7] *= a.min(1.0);
     }
 
     /// The weather's look in full, outdoors, at `clock` seconds of wind: zone-shot's frames (FFXI_SKY_CLOUDS).
@@ -234,6 +349,7 @@ impl Sky {
         s.clock = clock;
         let dir = s.wind_dir();
         s.wind = (dir * DRIFT * f64::from(s.look[6]) * clock).rem_euclid(DVec2::ONE);
+        s.high = (s.high_dir() * HIGH_DRIFT * f64::from(s.look[6]) * clock).rem_euclid(DVec2::ONE);
         s.morph = (MORPH * clock).rem_euclid(1.0);
         s
     }
@@ -278,6 +394,7 @@ pub struct CloudU {
     wind: [f32; 4],
     sun: [f32; 4],
     light: [f32; 4],
+    high: [f32; 4],
 }
 
 /// The uniform for `frame` with the clouds in `sky`, None when nothing shows.
@@ -301,6 +418,9 @@ pub fn uniform(frame: &CloudFrame, sky: &Sky) -> Option<CloudU> {
     let to = -frame.light_dir.normalize_or(Vec3::NEG_Y);
     u.sun = [to.x, to.y, to.z, frame.moon as u32 as f32];
     u.light = [frame.light.x, frame.light.y, frame.light.z, 0.0];
+    let hd = sky.high_dir();
+    let wisp = if sky.strength >= 2 { l.wisp * (1.0 - sky.hush) } else { 0.0 };
+    u.high = [sky.high.x as f32, sky.high.y as f32, wisp, hd.y.atan2(hd.x) as f32];
     Some(u)
 }
 
@@ -316,7 +436,7 @@ impl CloudU {
 pub fn threshold(cover: f32) -> (f32, f32) {
     static SORTED: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
     let v = SORTED.get_or_init(|| {
-        let n = noise();
+        let n = noise_bytes();
         let mut v: Vec<f32> = n
             .as_chunks::<4>()
             .0
@@ -328,6 +448,37 @@ pub fn threshold(cover: f32) -> (f32, f32) {
     });
     let q = |f: f32| v[((f.clamp(0.0, 1.0) * (v.len() - 1) as f32) as usize).min(v.len() - 1)];
     (q(1.0 - cover), q(0.84) - q(0.16))
+}
+
+/// The SHELL_R of clouds.wgsl: the shell's radius in layer heights.
+const SHELL_R: f32 = 12.0;
+
+fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
+    let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The noise texture (noise()), made once.
+fn noise_bytes() -> &'static [u8] {
+    static NOISE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    NOISE.get_or_init(noise)
+}
+
+/// Channel `ch` of the noise at `uv` (wrapped, bilinear: the texture's level 0 as the sampler reads it), 0..1.
+fn sample(uv: glam::Vec2, ch: usize) -> f32 {
+    let n = noise_bytes();
+    let side = NOISE_SIDE as f32;
+    let p = uv * side - 0.5;
+    let (x0, y0) = (p.x.floor(), p.y.floor());
+    let (fx, fy) = (p.x - x0, p.y - y0);
+    let at = |x: f32, y: f32| {
+        let (x, y) =
+            ((x as i64).rem_euclid(NOISE_SIDE as i64) as usize, (y as i64).rem_euclid(NOISE_SIDE as i64) as usize);
+        f32::from(n[(y * NOISE_SIDE + x) * 4 + ch]) / 255.0
+    };
+    let a = at(x0, y0) + (at(x0 + 1.0, y0) - at(x0, y0)) * fx;
+    let b = at(x0, y0 + 1.0) + (at(x0 + 1.0, y0 + 1.0) - at(x0, y0 + 1.0)) * fx;
+    a + (b - a) * fy
 }
 
 /// The noise texture's side; its four channels tile at it.
@@ -415,6 +566,13 @@ pub struct Clouds {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
+    /// The sky veil (fs_veil): its pipeline and layout, and the scene kept before retail's sky elements (snap) with
+    /// its bind group.
+    veil_pipe: wgpu::RenderPipeline,
+    veil_layout: wgpu::BindGroupLayout,
+    before: Option<(wgpu::Texture, wgpu::TextureFormat, wgpu::BindGroup)>,
+    /// snap kept this frame's scene (veil draws only then).
+    snapped: bool,
 }
 
 impl Clouds {
@@ -461,6 +619,24 @@ impl Clouds {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let veil_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky veil"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let veil_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky veil"),
+            bind_group_layouts: &[Some(&layout), Some(&veil_layout)],
+            immediate_size: 0,
+        });
         // Over the dome by the clouds' alpha; the scene's alpha kept.
         let blend = wgpu::BlendState {
             color: wgpu::BlendComponent {
@@ -495,6 +671,32 @@ impl Clouds {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_clouds"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: scene,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        // The veil: no depth test (where only scenery is, the scene is the same before and after the sky elements).
+        let veil_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky veil"),
+            layout: Some(&veil_pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_clouds"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_veil"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: scene,
@@ -557,7 +759,77 @@ impl Clouds {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        Self { pipeline, uniform, group }
+        Self { pipeline, uniform, group, veil_pipe, veil_layout, before: None, snapped: false }
+    }
+
+    /// Keeps the scene in `tex` as it is before retail's sky elements are drawn (veil puts them under the clouds),
+    /// read through a view of `format` (the format the clouds draw in). False, and nothing kept (the copy freed when
+    /// `tex` is None: the clouds don't show), when `tex` can't be copied or `format` isn't one of its own.
+    pub fn snap(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        tex: Option<&wgpu::Texture>,
+        format: wgpu::TextureFormat,
+    ) -> bool {
+        let Some(tex) = tex else {
+            (self.snapped, self.before) = (false, None);
+            return false;
+        };
+        let same = format == tex.format() || format.remove_srgb_suffix() == tex.format().remove_srgb_suffix();
+        self.snapped = tex.usage().contains(wgpu::TextureUsages::COPY_SRC) && same;
+        if !self.snapped {
+            return false;
+        }
+        if self
+            .before
+            .as_ref()
+            .is_none_or(|(t, f, _)| t.size() != tex.size() || t.format() != tex.format() || *f != format)
+        {
+            let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sky veil before"),
+                size: tex.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: tex.format(),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: if format == tex.format() { &[] } else { std::slice::from_ref(&format) },
+            });
+            let view = t.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
+            let g = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sky veil before"),
+                layout: &self.veil_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+            });
+            self.before = Some((t, format, g));
+        }
+        let Some((t, _, _)) = &self.before else { return false };
+        encoder.copy_texture_to_texture(tex.as_image_copy(), t.as_image_copy(), tex.size());
+        true
+    }
+
+    /// What retail's sky elements added since snap, under the clouds pixel by pixel, into `color` (the view of snap's
+    /// texture in its format); nothing without a snap this frame. Its uniform is the frame's (prepare).
+    pub fn veil(&self, encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView) {
+        let Some((_, _, before)) = self.before.as_ref().filter(|_| self.snapped) else { return };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sky veil"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.veil_pipe);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_bind_group(1, before, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Writes this frame's uniform; false when nothing shows (then `draw` must not run).
@@ -631,6 +903,249 @@ mod tests {
         }
         assert!(s.look().cover <= 0.97);
         assert!((0.0..1.0).contains(&s.wind.x) && (0.0..1.0).contains(&s.wind.y), "{:?}", s.wind);
+    }
+
+    /// The high wisps hush while the camera turns fast, never all at once, and come back once it slows.
+    #[test]
+    fn wisps_hush_while_turning() {
+        let mut s = Sky::full("suny", 102, 2, 95.0);
+        let fps = 60.0;
+        let step = |s: &mut Sky, a: f32| {
+            s.step("suny", Some(102), Want { strength: 2, ..Default::default() }, 1.0 / fps, true);
+            s.turn_step(Vec3::new(a.sin(), -0.5, a.cos()));
+        };
+        let (mut a, mut last) = (0.0f32, 0.0f32);
+        for _ in 0..120 {
+            step(&mut s, a);
+            assert!(s.hush - last <= HUSH_RATE / fps + 1e-5, "eased");
+            last = s.hush;
+            a += 3.0 / fps;
+        }
+        assert!(s.hush > 0.99, "hushed turning 3 radians a second: {}", s.hush);
+        for _ in 0..120 {
+            step(&mut s, a);
+            assert!(last - s.hush <= HUSH_RATE / fps + 1e-5, "eased");
+            last = s.hush;
+            a += 0.3 / fps;
+        }
+        assert!(s.hush < 0.01, "back turning slowly: {}", s.hush);
+        // A cut (half a turn in one frame) is not a sweep.
+        for k in 0..60 {
+            step(&mut s, a + if k >= 30 { std::f32::consts::PI } else { 0.0 });
+        }
+        assert!(s.hush < 0.01, "a cut leaves them: {}", s.hush);
+    }
+
+    /// The sun's and the moon's veils follow the clouds toward each, never faster than VEIL_RATE a second, and are
+    /// nothing with the setting off or Cloud Amount None.
+    #[test]
+    fn veil_follows_the_clouds_slowly() {
+        let sun = Vec3::new(0.3, -0.8, 0.2);
+        let moon = Vec3::new(-0.4, -0.6, 0.1);
+        let mut s = Sky::default();
+        let want = Want { strength: 1, amount: 200, speed: 400 };
+        let dt = 1.0 / 75.0;
+        let mut last = s.veil;
+        let mut most = 0.0f32;
+        let mut seen = [0.0f32; 2];
+        for _ in 0..75 * 60 {
+            s.step("thdr", Some(102), want, dt, true);
+            s.veil_step(sun, moon, dt);
+            for k in 0..2 {
+                most = most.max((s.veil[k] - last[k]).abs() / dt);
+                seen[k] = seen[k].max(s.veil[k]);
+            }
+            last = s.veil;
+        }
+        assert!(most <= VEIL_RATE * 1.001, "{most}");
+        assert!(seen[0] > 0.3 && seen[1] > 0.3, "the thunder deck covers them: {seen:?}");
+        for _ in 0..75 * 5 {
+            s.veil_step(sun, moon, dt);
+        }
+        for (v, to) in s.veil.into_iter().zip([sun, moon]) {
+            assert!((v - s.alpha_toward(to) * VEIL_MAX).abs() < 0.05, "{v}");
+        }
+        let mut none = Sky::default();
+        for _ in 0..75 * 5 {
+            none.step("thdr", Some(102), Want { amount: 0, ..want }, dt, true);
+            none.veil_step(sun, moon, dt);
+        }
+        assert_eq!(none.veil, [0.0; 2]);
+        let mut off = Sky::default();
+        for _ in 0..75 * 5 {
+            off.step("thdr", Some(102), Want::default(), dt, true);
+            off.veil_step(sun, moon, dt);
+        }
+        assert_eq!(off.veil, [0.0; 2]);
+    }
+
+    /// The CPU's alpha toward a direction (alpha_toward, for the sun's and moon's veils) is the pass's own: at the
+    /// centre of the GPU's frame, looking that way, in sunshine, clouds and thunder.
+    #[test]
+    fn alpha_toward_matches_the_pass() {
+        use super::super::scenefx::test_util::filled;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let size = [512u32, 512];
+        let row = size[0] as usize * 4;
+        let clouds = Clouds::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        let depth = gpu
+            .device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: super::super::DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let mut checked = 0;
+        let mut worst = 0.0f32;
+        for tag in ["suny", "clod", "thdr"] {
+            for clock in [30.0, 95.0, 210.0] {
+                for look in [Vec3::new(0.2, -0.9, 0.3), Vec3::new(-0.6, -0.5, 0.4), Vec3::new(0.7, -0.3, -0.5)] {
+                    let s = Sky::full(tag, 102, 1, clock);
+                    let fr = frame(look, Vec3::splat(0.5), Vec3::ONE);
+                    assert!(clouds.prepare(&gpu, Some(&fr), &s));
+                    // Over black and over white: the alpha is 1 less their difference.
+                    let mut px = [[0.0f32; 3]; 2];
+                    for (k, v) in [0u8, 255].into_iter().enumerate() {
+                        let (tex, view) = filled(&gpu, size, |_, _| [v, v, v, 255]);
+                        let mut enc = gpu.device.create_command_encoder(&Default::default());
+                        {
+                            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: None,
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: &view,
+                                    resolve_target: None,
+                                    depth_slice: None,
+                                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                                })],
+                                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                    view: &depth,
+                                    depth_ops: Some(wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(1.0),
+                                        store: wgpu::StoreOp::Discard,
+                                    }),
+                                    stencil_ops: None,
+                                }),
+                                ..Default::default()
+                            });
+                            clouds.draw(&mut pass);
+                        }
+                        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: None,
+                            size: (row * size[1] as usize) as u64,
+                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                            mapped_at_creation: false,
+                        });
+                        enc.copy_texture_to_buffer(
+                            tex.as_image_copy(),
+                            wgpu::TexelCopyBufferInfo {
+                                buffer: &buf,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(row as u32),
+                                    rows_per_image: Some(size[1]),
+                                },
+                            },
+                            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                        );
+                        gpu.queue.submit([enc.finish()]);
+                        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+                        let data = buf.slice(..).get_mapped_range().unwrap();
+                        // The centre: between pixels 255 and 256 of each axis, their mean.
+                        for (x, y) in [(255usize, 255usize), (256, 255), (255, 256), (256, 256)] {
+                            for c in 0..3 {
+                                px[k][c] += f32::from(data[y * row + x * 4 + c]) / 255.0 / 4.0;
+                            }
+                        }
+                    }
+                    let gpu_alpha = 1.0 - (0..3).map(|c| px[1][c] - px[0][c]).sum::<f32>() / 3.0;
+                    let cpu = s.alpha_toward(look);
+                    worst = worst.max((gpu_alpha - cpu).abs());
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 27);
+        assert!(worst < 0.05, "worst difference {worst}");
+    }
+
+    /// The sky veil: what was drawn after the snap shows by 1 less the clouds' alpha (a star under a thick deck goes,
+    /// in a gap it stays), and where nothing was drawn the scene is unchanged to the byte.
+    #[test]
+    fn veil_hides_what_the_sky_drew() {
+        use super::super::scenefx::test_util::filled;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let size = [64u32, 64];
+        let row = size[0] as usize * 4;
+        let mut clouds = Clouds::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        let mut worst = 0.0f32;
+        for (tag, clock) in [("suny", 30.0), ("suny", 95.0), ("thdr", 30.0), ("clod", 210.0)] {
+            let look = Vec3::new(0.2, -0.9, 0.3);
+            let s = Sky::full(tag, 102, 2, clock);
+            let fr = frame(look, Vec3::splat(0.5), Vec3::ONE);
+            assert!(clouds.prepare(&gpu, Some(&fr), &s));
+            let (tex, view) = filled(&gpu, size, |_, _| [100, 120, 140, 255]);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            assert!(clouds.snap(&gpu, &mut enc, Some(&tex), wgpu::TextureFormat::Rgba8Unorm));
+            gpu.queue.submit([enc.finish()]);
+            // A white star over the four centre pixels, after the snap.
+            for (x, y) in [(31u32, 31u32), (32, 31), (31, 32), (32, 32)] {
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &[255, 255, 255, 255],
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+                    wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
+            }
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            clouds.veil(&mut enc, &view);
+            let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (row * size[1] as usize) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row as u32),
+                        rows_per_image: Some(size[1]),
+                    },
+                },
+                wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit([enc.finish()]);
+            buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            let data = buf.slice(..).get_mapped_range().unwrap();
+            for y in 0..size[1] as usize {
+                for x in 0..size[0] as usize {
+                    let p = &data[y * row + x * 4..y * row + x * 4 + 3];
+                    if !(31..=32).contains(&x) || !(31..=32).contains(&y) {
+                        assert_eq!(p, [100, 120, 140], "{tag} {clock}: unchanged at {x},{y}");
+                    }
+                }
+            }
+            // The star's red: 100 + 155 x (1 - alpha), alpha as the CPU has it toward the centre.
+            let red = f32::from(data[31 * row + 31 * 4]);
+            let want = 100.0 + 155.0 * (1.0 - s.alpha_toward(look));
+            worst = worst.max((red - want).abs() / 155.0);
+        }
+        assert!(worst < 0.08, "worst {worst}");
     }
 
     /// The noise tiles: its first and last columns and rows are neighbours.
@@ -724,7 +1239,9 @@ mod tests {
                         let t = f as f32 / fps as f32;
                         s.step(tag, Some(102), want(2), 1.0 / fps as f32, true);
                         let a = turn * t;
-                        let fr = frame(Vec3::new(a.sin(), -0.5, a.cos()), sky, light);
+                        let look = Vec3::new(a.sin(), -0.5, a.cos());
+                        s.turn_step(look);
+                        let fr = frame(look, sky, light);
                         assert!(clouds.prepare(&gpu, Some(&fr), &s));
                         for (k, (tex, view)) in [(&black, &black_view), (&white, &white_view)].into_iter().enumerate() {
                             let val = if k == 0 { 0u8 } else { 255 };

@@ -744,6 +744,9 @@ pub struct EffectsGpu {
     pub water: Option<crate::render::reflect::FxWater>,
     /// Enhanced Graphics' PS2 Accuracy (ours): a zone's additive ripple layer drawn after the tint over it (ps2_ripples).
     pub ps2_accuracy: bool,
+    /// Ours (the Sky setting's clouds, render/clouds.rs): retail's sky items first (sky_first), so the caller's break
+    /// keyed SKY_BREAK puts them under the clouds (the veil) before every other effect is drawn.
+    pub sky_first: bool,
     back: wgpu::Buffer,
     parts: wgpu::Buffer,
     staging: Vec<Staging>,
@@ -1556,6 +1559,7 @@ impl EffectsGpu {
             light_two: None,
             water: None,
             ps2_accuracy: false,
+            sky_first: false,
         })
     }
 
@@ -2436,6 +2440,7 @@ impl EffectsGpu {
         let items = self.draw_items(fx, cam.2);
         let sides = view_sides(cam.0 * cam.1);
         let (items, held) = if self.ps2_accuracy { self.ps2_layers(fx, items) } else { (items, Vec::new()) };
+        let items = if self.sky_first { sky_first(fx, items) } else { items };
         let stages = self.stage_walk(fx, &items);
         for &k in stages.spec.values() {
             self.spec_group(gpu, fx, k);
@@ -3099,6 +3104,54 @@ fn floor_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::R
     })
 }
 
+/// The sort key a sky element carries in retail's data, or more: the stars 50000, the weather's cloud layers 30000 and
+/// 40000, the sun's disc and glow and the moon 20000 (their lens flares are -10000, drawn last over everything). Every
+/// other element's key is its view depth, which the draw table clamps to 512.
+pub const SKY_KEY: f32 = 10000.0;
+
+/// The break key that draws a pass between the sky elements and the rest (sky_first): after the sky's, before any
+/// other item and any other break (all keyed by view depth).
+pub const SKY_BREAK: f32 = f32::MAX / 2.0;
+
+/// `items` with the sky's elements first, keyed f32::MAX so a SKY_BREAK break (the Sky setting's veil, render/
+/// clouds.rs: what they drew put under the clouds) comes after them and before the rest; each group keeps its order.
+/// The sky's: key SKY_KEY or more but the sun's disc and glow (fx sky_veil_kind 3: its wide glow lights the clouds
+/// round the sun, so it stays over them, dimmed as a whole), and the weather's `star` folder (its pole star is keyed
+/// by its view depth). Retail's table already puts them in its first bucket (clamped to 512), mixed only with effects
+/// farther than that, which then come after the break.
+fn sky_first(fx: &Effects, items: Vec<(f32, u32)>) -> Vec<(f32, u32)> {
+    sky_first_by(items, |e| e & crate::fx::TRAIL_ITEM == 0 && is_sky(fx, e as usize))
+}
+
+/// Whether element `e` is one of the sky's (sky_first): a weather's, keyed SKY_KEY or more but the sun's glow, or in
+/// its `star` folder.
+fn is_sky(fx: &Effects, e: usize) -> bool {
+    fx.elems.get(e).and_then(|c| c.as_ref()).is_some_and(|c| {
+        fx.insts.get(c.inst).and_then(|x| x.as_ref()).is_some_and(|x| {
+            matches!(x.owner, crate::fx::Owner::Weather(_)) && (x.star || c.key >= SKY_KEY && x.veil != 3)
+        })
+    })
+}
+
+/// Whether any of the sky's elements (sky_first) is drawn this frame: only then is the scene kept for the Sky
+/// setting's veil (render/clouds.rs).
+pub fn has_sky(fx: &Effects) -> bool {
+    fx.elems
+        .iter()
+        .enumerate()
+        .any(|(e, c)| c.as_ref().is_some_and(|c| c.draw != Draw::None && !c.hidden) && is_sky(fx, e))
+}
+
+fn sky_first_by(items: Vec<(f32, u32)>, sky: impl Fn(u32) -> bool) -> Vec<(f32, u32)> {
+    let (mut first, rest): (Vec<_>, Vec<_>) = items.into_iter().partition(|&(_, e)| sky(e));
+    for f in &mut first {
+        f.0 = f32::MAX;
+    }
+    // The rest under the break whatever their key (water_first keys its sheets infinite).
+    first.extend(rest.into_iter().map(|(k, e)| (k.min(f32::MAX / 4.0), e)));
+    first
+}
+
 /// The next break (from `next`) farther than an item at `key`, if any: breaks are back to front, so it is `next`
 /// when its key is larger.
 fn break_before(breaks: &[f32], next: usize, key: f32) -> Option<usize> {
@@ -3107,6 +3160,30 @@ fn break_before(breaks: &[f32], next: usize, key: f32) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// With the Sky setting's clouds, retail's sky elements come first (each group in its order), the clouds' break
+    /// right after them, and every other item and break after it.
+    #[test]
+    fn clouds_break_after_the_sky() {
+        use super::{SKY_BREAK, break_before, sky_first_by};
+        // Retail's order: the sky (2, 4) clamped to 512 among a far effect (3), then nearer ones and a flare (7).
+        // A water sheet (1) water_first keyed infinite.
+        let items = vec![(f32::INFINITY, 1), (512.0, 2), (512.0, 3), (512.0, 4), (80.0, 5), (10.0, 6), (0.0, 7)];
+        let out = sky_first_by(items, |e| e == 2 || e == 4);
+        assert_eq!(out.iter().map(|i| i.1).collect::<Vec<_>>(), [2, 4, 1, 3, 5, 6, 7]);
+        // The clouds (break 0) then a faded actor at 50 (break 1).
+        let breaks = [SKY_BREAK, 50.0];
+        let mut next = 0;
+        let mut drawn = Vec::new();
+        for (key, e) in out {
+            while let Some(i) = break_before(&breaks, next, key) {
+                drawn.push(format!("b{i}"));
+                next = i + 1;
+            }
+            drawn.push(e.to_string());
+        }
+        assert_eq!(drawn, ["2", "4", "b0", "1", "3", "5", "b1", "6", "7"]);
+    }
+
     /// The reflection's view test: a sheet ahead, or one off to the side that still reaches the view's edge, may show;
     /// one wholly behind the eye or past a side may not.
     #[test]

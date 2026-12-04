@@ -2158,6 +2158,12 @@ fn main() -> Result<()> {
                             {
                                 fx.voyage = v;
                             }
+                            // The sky veil (FFXI_SKY_CLOUDS) at once, toward where the effects put the sun and moon.
+                            if let Some(l) = l {
+                                let [s, m] = fx.sky_dirs();
+                                let v = zr.cloud_sky().veil_now(s.unwrap_or(-l.two[0]), m.unwrap_or(-l.two[2]));
+                                fx.set_sky_veil(v);
+                            }
                             fx.tick(&f, &fx::NoActors);
                             let mut e = gpu.device.create_command_encoder(&Default::default());
                             eg.update(gpu, &mut e, &mut fx, &f);
@@ -2175,6 +2181,10 @@ fn main() -> Result<()> {
                             .map(|x| String::from_utf8_lossy(&x.name).into_owned())
                             .collect();
                         println!("sky layers: {layers:?}");
+                        // The Sky setting's veil on the sun's and moon's glow and flares (fx sky_veil_kind).
+                        if std::env::var("FFXI_SKY_CLOUDS").is_ok_and(|v| v != "0") {
+                            println!("sky veil {:?}: {:?}", fx.sky_veil(), fx.veil_report());
+                        }
                         // FFXI_FX_DESCRIBE: every live element, as F12's list.
                         if std::env::var_os("FFXI_FX_DESCRIBE").is_some() {
                             for l in fx.describe() {
@@ -2323,7 +2333,10 @@ fn main() -> Result<()> {
                         let (fog_color, fog) =
                             l.map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
                         eg.ps2_accuracy = enhanced::Enhanced::from_env().is_ok_and(|e| e.gated(caps).ps2_accuracy);
-                        eg.draw(
+                        // Retail's sky elements under the Sky setting's clouds, as the client draws them.
+                        let veil = render::effects::has_sky(&fx) && zr.snap_sky(gpu, enc, color_tex);
+                        eg.sky_first = veil;
+                        let ran = eg.draw_with_breaks(
                             gpu,
                             enc,
                             (color, depth, [color_tex.width(), color_tex.height()]),
@@ -2333,8 +2346,14 @@ fn main() -> Result<()> {
                             [crate::render::NEAR, crate::render::FAR],
                             fog_color,
                             fog,
+                            if veil { &[render::effects::SKY_BREAK] } else { &[] },
+                            &mut |enc, _| zr.draw_sky_veil(enc, color),
                         );
+                        if veil && ran == 0 {
+                            zr.draw_sky_veil(enc, color);
+                        }
                         eg.water = None;
+                        eg.sky_first = false;
                         Ok(())
                     };
                     // Twice: the effects write the point lights the scenery reads on the next frame.

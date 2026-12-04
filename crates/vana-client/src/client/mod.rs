@@ -22516,7 +22516,16 @@ fn draw_scene(
     let outdoors = r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
         && !w.zone.is_some_and(crate::render::clouds::retail_sky_zone);
     w.clouds.step(w.effects.weather_tag(photo::weather(w)), w.zone, sky_want, dt, outdoors);
+    // The high wisps hush while the camera turns fast (their streaks would sweep past too often).
+    w.clouds.turn_step(camera.target - camera.eye);
     w.effects.set_sky_keep(1.0 - w.clouds.cover_share());
+    // The sun's glow and the sun's and moon's lens flares (drawn over the clouds) dim by the cloud toward each: toward
+    // where the effects put them (a voyage turns them), else the zone's light.
+    // With no light (no sky) the veils ease off (toward below the horizon: no cloud there).
+    let [sun, moon] = w.effects.sky_dirs();
+    let two = r.lighting.as_ref().map_or([glam::Vec3::NEG_Y; 4], |l| l.two);
+    w.clouds.veil_step(sun.unwrap_or(-two[0]), moon.unwrap_or(-two[2]), dt);
+    w.effects.set_sky_veil(w.clouds.veil);
     r.set_clouds(&gfx.gpu, w.clouds);
     // FUN_1001d240's helper target for faded actors (drawn opaque, then blended as one quad), composited after the
     // effects (draw_effects' end) as retail's sorted transparent list puts them over what is behind them.
@@ -22788,11 +22797,18 @@ fn draw_effects(
         fg.mark("fx update");
         let (fog_color, fog) =
             r.lighting.as_ref().map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
-        let keys: Vec<f32> = late.iter().map(|p| p.0).collect();
+        // The Sky setting's clouds (render/clouds.rs, ours): retail's sky elements (the stars, the moon) drawn first
+        // and put under the clouds pixel by pixel at the first break, keyed SKY_BREAK (effects::sky_first), from the
+        // scene kept before them.
+        let veil = crate::render::effects::has_sky(&w.effects) && r.snap_sky(&gfx.gpu, &mut fg.encoder, &scene_tex);
+        let sky = usize::from(veil);
+        let keys: Vec<f32> =
+            veil.then_some(crate::render::effects::SKY_BREAK).into_iter().chain(late.iter().map(|p| p.0)).collect();
+        eg.sky_first = veil;
         // Water reflections (ours, render/reflect.rs) on the zone's effect water, drawn by the effects draw.
         eg.water = r.fx_water(&gfx.gpu, eg, &scene_depth);
         eg.ps2_accuracy = r.ps2_accuracy;
-        late_done = eg.draw_with_breaks(
+        let ran = eg.draw_with_breaks(
             &gfx.gpu,
             &mut fg.encoder,
             (&scene_raw, &scene_depth, bg),
@@ -22803,9 +22819,21 @@ fn draw_effects(
             fog_color,
             fog,
             &keys,
-            &mut |enc, i| late_one(&mut *r, enc, &late[i].1),
+            &mut |enc, i| {
+                if i < sky {
+                    r.draw_sky_veil(enc, &scene_raw);
+                } else {
+                    late_one(&mut *r, enc, &late[i - sky].1)
+                }
+            },
         );
+        // Nothing but the sky's drawn (or nothing at all): the veil after them.
+        if veil && ran == 0 {
+            r.draw_sky_veil(&mut fg.encoder, &scene_raw);
+        }
+        late_done = ran.saturating_sub(sky);
         eg.water = None;
+        eg.sky_first = false;
         fg.mark("fx draw");
     }
     // Those nearer than every effect (or all of them, with no effects drawn).

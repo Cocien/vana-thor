@@ -5068,6 +5068,37 @@ impl ZoneRenderer {
         }
     }
 
+    /// Whether this frame's clouds show (render drew them and wrote their uniform: clouds::uniform with
+    /// CloudFrame::of's dome and no fixed light, over a cleared target), so retail's sky elements go under them
+    /// (snap_sky before the effects draw, draw_sky_veil at its sky break).
+    pub fn sky_veil_on(&self) -> bool {
+        self.clouds.is_some()
+            && self.clear_color
+            && self.cloud_sky.shows()
+            && self.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
+    }
+
+    /// The scene in `tex` (the target the effects draw into) kept as it is before retail's sky elements are drawn
+    /// over it (clouds::Clouds::snap); false when it can't be (then draw_sky_veil draws nothing).
+    pub fn snap_sky(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> bool {
+        let on = self.sky_veil_on();
+        let format = self.color_format;
+        self.clouds.as_mut().is_some_and(|c| c.snap(gpu, encoder, on.then_some(tex), format))
+    }
+
+    /// Retail's sky elements drawn since snap_sky put under the clouds, pixel by pixel (clouds::Clouds::veil), into
+    /// `color` (the view of snap_sky's texture). The effects draw calls it at its sky break (effects::SKY_BREAK).
+    pub fn draw_sky_veil(&self, encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView) {
+        if let Some(c) = self.clouds.as_ref().filter(|_| self.sky_veil_on()) {
+            c.veil(encoder, color);
+        }
+    }
+
+    /// The clouds' state this frame.
+    pub fn cloud_sky(&self) -> &clouds::Sky {
+        &self.cloud_sky
+    }
+
     pub fn set_sway(&mut self, ticks: f32, steps: u32, tag: Option<usize>) {
         if let Some(s) = &mut self.sway {
             s.next = (ticks, steps, tag.unwrap_or(1) as u32);
