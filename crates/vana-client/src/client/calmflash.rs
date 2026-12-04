@@ -16,43 +16,48 @@ pub const FALL_SECS: f32 = 1.2;
 /// Seconds the flash's last peak is held before it may fall (a strobe is one long flash).
 pub const HOLD_SECS: f32 = 0.6;
 
-/// The flash as shown: its brightest channel's level and the colour it is drawn in.
+/// The flash as shown, per channel (B, G, R as the effects give them).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CalmFlash {
-    level: f32,
-    /// Each channel's share of the brightest (B, G, R as the effects give them), from the last flash seen.
-    colour: [f32; 3],
-    /// The peak being held and how long since it was reached.
-    held: f32,
-    age: f32,
+    level: [f32; 3],
+    /// Each channel's peak being held and how long since it was reached.
+    held: [f32; 3],
+    age: [f32; 3],
 }
 
 impl CalmFlash {
     /// The flash to show this frame for the effects' `add` (bytes), `dt` seconds after the last; `on` the setting.
-    /// Off, the flash is retail's; the level follows it, capped, so turning the setting on mid-flash starts no
-    /// brighter than CAP.
+    /// The flash is scaled as a whole so its brightest channel is at most CAP (it keeps its colour); each channel
+    /// holds its peak and eases toward it, the dimmer ones at their share of the rate, so a colour comes in and goes
+    /// as one and a change of colour eases too. Off, the flash is retail's; the levels follow it, capped, so turning
+    /// the setting on mid-flash starts no brighter than CAP.
     pub fn step(&mut self, add: [u8; 3], dt: f32, on: bool) -> [u8; 3] {
         let dt = dt.clamp(0.0, 0.5);
-        let top = add.iter().copied().max().unwrap_or(0);
-        if top > 0 {
-            self.colour = add.map(|a| f32::from(a) / f32::from(top));
-        }
-        let want = (f32::from(top) / 255.0).min(CAP);
+        let top = f32::from(add.iter().copied().max().unwrap_or(0)) / 255.0;
+        let scale = if top > CAP { CAP / top } else { 1.0 };
+        let want = add.map(|a| f32::from(a) / 255.0 * scale);
         if !on {
-            (self.level, self.held, self.age) = (want, want, 0.0);
+            (self.level, self.held, self.age) = (want, want, [0.0; 3]);
             return add;
         }
-        self.age += dt;
-        if want >= self.held || self.age > HOLD_SECS {
-            (self.held, self.age) = (want, 0.0);
+        for k in 0..3 {
+            self.age[k] += dt;
+            if want[k] >= self.held[k] || self.age[k] > HOLD_SECS {
+                (self.held[k], self.age[k]) = (want[k], 0.0);
+            }
         }
-        let t = self.held;
-        self.level = if t > self.level {
-            (self.level + dt * CAP / RISE_SECS).min(t)
-        } else {
-            (self.level - dt * CAP / FALL_SECS).max(t)
-        };
-        self.colour.map(|c| (c * self.level * 255.0).round() as u8)
+        let peak = self.held.iter().copied().fold(0.0f32, f32::max).max(1e-3);
+        for k in 0..3 {
+            let (l, t) = (&mut self.level[k], self.held[k]);
+            // A channel's share of the rate: by its own peak against the brightest's, or by how far it has to fall.
+            let share = (t.max(*l) / peak.max(*l)).clamp(0.05, 1.0);
+            *l = if t > *l {
+                (*l + dt * share * CAP / RISE_SECS).min(t)
+            } else {
+                (*l - dt * share * CAP / FALL_SECS).max(t)
+            };
+        }
+        self.level.map(|l| (l * 255.0).round() as u8)
     }
 }
 
@@ -83,6 +88,19 @@ mod tests {
         let r = red.step([20, 60, 255], 1.0 / 60.0, true);
         assert_eq!(r[2], cap);
         assert!(r[0] < r[1] && r[1] < r[2] / 3, "{r:?}");
+        // A faint red flash over a held white glow does not turn it red; blue and red frames alternating do not strobe.
+        let mut w = CalmFlash::default();
+        for _ in 0..60 {
+            w.step([255; 3], 1.0 / 60.0, true);
+        }
+        let tinted = w.step([0, 0, 8], 1.0 / 60.0, true);
+        assert_eq!(tinted, [cap; 3]);
+        let mut alt = CalmFlash::default();
+        let seen: Vec<[u8; 3]> =
+            (0..180).map(|f| alt.step(if f % 2 == 0 { [255, 0, 0] } else { [0, 0, 255] }, 1.0 / 60.0, true)).collect();
+        for p in seen[60..].windows(2) {
+            assert!(p[0].iter().zip(p[1]).all(|(a, b)| a.abs_diff(b) <= 2), "{p:?}");
+        }
         // Turned on mid-flash: never over the cap, and gone within the hold and the fall.
         let on = c.step([255, 128, 0], 1.0 / 60.0, true);
         assert!(on[0] <= cap, "{on:?}");
