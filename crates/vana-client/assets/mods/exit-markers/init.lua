@@ -5,9 +5,9 @@
 
 local POST = 2.0
 local FADE = 3.0 -- yalms over which a curtain fades out toward its ends
-local STEP = 2.0 -- the most yalms between the curtain's columns (each set on the floor under it)
+local STEP = 1.0 -- the most yalms between the curtain's columns (each set on the floor under it)
 local PEAK = 0.5 -- the curtain's brightest alpha as a share of the colour's
-local KEEP = 10 -- yalms past Marker Range a shown zone line stays drawn (so one at the edge never blinks on and off)
+local KEEP = 10 -- yalms past Marker Range a shown curtain stays drawn (so one at the edge never pops on and off)
 local drawn = {}
 -- The floor under each curtain column, worked out once per zone line and zone from the box itself (so the curtain
 -- never moves as we walk).
@@ -43,8 +43,8 @@ local function outline(i, z, y, col, now)
   end
 end
 
--- The columns along the box's long middle: {at (on the floor), fade (0..1 toward the ends)}, or nil while the
--- floor under it is not known (the zone's collision not loaded yet).
+-- The columns along the box's long middle: {at (on the floor), fade (0..1 toward the ends)}, or nil when no floor
+-- is under it.
 local function columns(i, z)
   local c = z.corners
   local a, b
@@ -72,22 +72,51 @@ local function columns(i, z)
   end
   local key = z.name .. i
   local fl = floors[key]
+  if fl == false then return nil end
   if not fl then
     fl = {}
     local any
-    -- The first floor below a yalm above the box's middle, or, when no column has one there, below the box's top.
-    -- game.floor falls back to the nearest surface, which inside a wall at a gate's sides is above where we ask
-    -- (the wall's top): such a column takes its neighbour's floor.
-    for _, from in ipairs({ z.centre.y - 1, z.centre.y - z.size.y / 2 }) do
-      for k, t in ipairs(ts) do
-        local p = lerp(a, b, l > 0 and t / l or 0)
-        local v = game.floor(p.x, p.z, from)
-        fl[k] = v and v >= from and v or nil
-        any = any or fl[k]
-      end
-      if any then break end
+    local function at(k) return lerp(a, b, l > 0 and ts[k] / l or 0) end
+    -- The first floor below a yalm above the box's middle. game.floor falls back to the nearest surface, which inside
+    -- a wall at a gate's sides is above where we ask (the wall's top): not a floor.
+    local from = z.centre.y - 1
+    for k = 1, #ts do
+      local p = at(k)
+      local v = game.floor(p.x, p.z, from)
+      fl[k] = v and v >= from and v or nil
+      any = any or fl[k]
     end
-    if not any then return nil end
+    -- A column without one asks again from the box's top (ground rising across the box, a ramp or stairs), kept only
+    -- when it is within a slope of 1 (plus half a yalm) of the nearest column that found one: a wall's top is not.
+    local top = z.centre.y - z.size.y / 2
+    local first = {}
+    for k = 1, #ts do first[k] = fl[k] end
+    for k = 1, #ts do
+      local p = at(k)
+      if not first[k] then
+        local v = game.floor(p.x, p.z, top)
+        if v and v >= top then
+          if not any then
+            fl[k] = v
+          else
+            for d = 1, #ts do
+              local n = first[k - d] and k - d or first[k + d] and k + d
+              if n then
+                if math.abs(v - first[n]) <= math.abs(ts[k] - ts[n]) + 0.5 then fl[k] = v end
+                break
+              end
+            end
+          end
+        end
+      end
+    end
+    any = false
+    for k = 1, #ts do any = any or fl[k] end
+    if not any then
+      -- No floor under it at all (over the void): never drawn as a curtain in this zone.
+      floors[key] = false
+      return nil
+    end
     -- A column with no floor found takes its nearest neighbour's.
     for k = 1, #ts do
       if not fl[k] then
@@ -111,7 +140,8 @@ end
 local function curtain(i, z, col, now)
   local h = settings.get("height") or 3
   -- Rows up from the floor (y down): height above it and alpha share, rising in height for every Curtain Height.
-  local peak = math.min(0.6, 0.2 * h)
+  -- The bright row at least 0.4 up, so a bump between two columns cuts the sheet where it is still faint.
+  local peak = math.min(0.6, math.max(0.4, 0.2 * h))
   local rows = { { 0, 0 }, { peak, 1 }, { math.max(peak + 0.1, 0.45 * h), 0.4 }, { h, 0 } }
   local cs = columns(i, z)
   if not cs then return end
@@ -141,7 +171,8 @@ local function refresh()
     shown = {}
     for i, z in ipairs(game.zone_lines()) do
       local dx, dz = z.centre.x - p.pos.x, z.centre.z - p.pos.z
-      local r = was[i] and range + KEEP or range
+      -- Outline keeps 1.0.0's plain range; a curtain, a large area, keeps KEEP more once shown.
+      local r = was[i] and style ~= "Outline" and range + KEEP or range
       if dx * dx + dz * dz <= r * r then
         shown[i] = true
         -- The box reaches below the ground: our feet' height while that is within it (y down).

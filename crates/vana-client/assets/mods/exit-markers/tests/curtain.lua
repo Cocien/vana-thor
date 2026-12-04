@@ -2,7 +2,7 @@
 -- set on the floor under the box's middle once per zone line (it stays put as we move), clear at the ground line, the
 -- top and both ends, its rows rising for every height; a zone line shown stays shown 10 yalms past the range.
 
-E, tick, lines, quads, floors = {}, nil, {}, {}, 0
+E, tick, lines, quads, floors, ramp = {}, nil, {}, {}, 0, false
 S = { on = true, style = "Outline", height = 3, range = 60 }
 settings = { get = function(k) return S[k] end }
 events = { on = function(n, f) E[n] = f end }
@@ -26,7 +26,13 @@ game = {
   -- middle (not a floor), and below the box's top (taken only when no column has a floor from the middle).
   floor = function(x, z, y)
     floors = floors + 1
-    assert(y == -2, "the floor asked from " .. y .. ", not a yalm above the box's middle")
+    assert(y == -2 or y == -4, "the floor asked from " .. y .. ", not a yalm above the box's middle or its top")
+    if ramp then
+      -- Ground rising 0.5 a yalm from x 4: past x 10 it is above a yalm over the box's middle.
+      local g = -0.5 * (x - 4)
+      if g >= y then return g end
+      return nil
+    end
     if x > 14 then return -3 end
     return 0.25 * x / 16
   end,
@@ -95,13 +101,41 @@ assert(count(quads) == 0, "still drawn 31 yalms away")
 me.z = 25
 tick()
 assert(count(quads) == 0, "drawn again at 25 yalms before coming within range")
+-- Outline keeps the plain range.
+S.style = "Outline"
+me.z = 0
+tick()
+me.z = 25
+tick()
+assert(count(lines) == 0, "Outline kept past its range")
+S.style = "Curtain"
 me.z = 0
 S.range = 60
 tick()
 
+
 -- A new zone asks again; off draws nothing.
 E.zone_change()
 assert(floors == 2 * sampled, "a new zone kept the old floors")
+
+-- Ground rising across the box: the high end's columns found from the box's top, following the slope (to x 12,
+-- where it reaches the box's top).
+ramp = true
+E.zone_change()
+local bottom = {}
+for _, q in pairs(quads) do
+  for _, p in ipairs(q.corners) do
+    local k = ("%.3f"):format(p.x)
+    bottom[k] = math.max(bottom[k] or -math.huge, p.y)
+  end
+end
+for k, y in pairs(bottom) do
+  local x = tonumber(k)
+  if x <= 12 then
+    assert(math.abs(y + 0.5 * (x - 4)) < 1e-6, ("the curtain's foot at x %.1f is at %.2f, not on the ramp"):format(x, y))
+  end
+end
+ramp = false
 S.on = false
 tick()
 assert(count(quads) == 0 and count(lines) == 0, "off still draws")
