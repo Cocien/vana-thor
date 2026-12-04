@@ -6455,7 +6455,8 @@ impl ZoneRenderer {
             Some(d) if !l.fixed && d.y > 0.0 => {
                 let lum = l.diffuse.dot(Vec3::new(0.299, 0.587, 0.114));
                 // The moon's while the sun is under the horizon (clouds::CloudFrame::of).
-                let veil = self.cloud_sky.veil[(l.two[0].y <= 0.0) as usize];
+                // Only where the clouds are drawn (a cleared sky: render's cloud_frame).
+                let veil = if self.clear_color { self.cloud_sky.veil[(l.two[0].y <= 0.0) as usize] } else { 0.0 };
                 (lum / 0.3).clamp(0.0, 1.0) * self.shadow_level.clamp(0.0, 1.0) * (1.0 - veil)
             }
             _ => 0.0,

@@ -260,6 +260,8 @@ fn tap(uv: vec2<f32>, f: f32) -> vec4<f32> {
 // twice as much: the clouds in the water are read no finer than that bend, so as the ripples sway the reflection
 // drifts over soft shapes and never steps across an edge.
 const RIPPLE_TILT: f32 = 0.048;
+// The rain's rings tilt it up to about this much more at a ring's crest (their slope, about 19, times RAIN_TILT).
+const RING_TILT: f32 = 0.08;
 
 // The sky toward `dir` with the sky clouds over it (render/clouds.rs), in the target's colour, their detail no finer
 // than `spread` radians across; retail's dome alone when none show. Composited as the clouds' pass does over the dome.
@@ -699,7 +701,8 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         // where the mirrored scene covers it wholly, the dome alone (it doesn't show).
         var colour = to_target(sky(r));
         if (fade < 1.0) {
-            let spread = 2.0 / (u.proj[1][1] * size.y) + 2.0 * RIPPLE_TILT * clamp(1.0 - dist / 60.0, 0.0, 1.0);
+            let spread = 2.0 / (u.proj[1][1] * size.y) + 2.0 * RIPPLE_TILT * clamp(1.0 - dist / 60.0, 0.0, 1.0)
+                + 2.0 * RING_TILT * rain;
             colour = sky_clouds(r, spread);
         }
         if (u.water.y > 0.5 && u.info.w > 0.5 && fade < 1.0) {

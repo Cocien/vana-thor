@@ -2634,8 +2634,8 @@ mod tests {
     }
 
     /// The sky clouds in the water (render/clouds.rs) flash nowhere (photosensitive epilepsy): the GPU's own frames of
-    /// a pond under the camera, 75 a second for 6 seconds, its ripples moving, in fair weather, clouds and thunder at
-    /// the most amount and the fastest wind, by day and by night, the camera standing or turning (1.6 and 3 radians a
+    /// a pond under the camera, 75 a second for 6 seconds, its ripples moving, in fair weather, clouds, thunder and
+    /// rain (Water's surface on, its rings falling) at the most amount and the fastest wind, by day and by night, the camera standing or turning (1.6 and 3 radians a
     /// second). Both ways the water shows the sky: the screen-space reflections' sky (every ray misses: no frame copy)
     /// and Water's High mirrored scene (its layer the clouds' sky alone). Counted as clouds.rs `no_pixel_flashes`
     /// does (WCAG 2.3.1's general flash: at most one a second on average and three in any second; turning, on blocks
@@ -2661,11 +2661,12 @@ mod tests {
         let mut failed = Vec::new();
         let mut shown = [0u32; 2];
         for mirror in [false, true] {
-            for tag in ["suny", "clod", "thdr"] {
+            for tag in ["suny", "clod", "thdr", "rain"] {
                 for (sky_c, light) in [day, night] {
                     for turn in [0.0f32, 1.6, 3.0] {
                         let mut r =
                             Reflections::new(&gpu, format, water.clone(), Default::default(), Default::default());
+                        r.surface = tag == "rain";
                         let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                             label: None,
                             size: frame_bytes * 2 * frames as u64,
@@ -2702,6 +2703,10 @@ mod tests {
                             s.turn_step(cam.target - cam.eye);
                             let mut p = params(&cam, [0.0, 0.0, 0.0, 1.0]);
                             p.info = [1.0, 1.0, t, 0.0];
+                            // In rain, Water's surface with its rings (they tilt the reflection too).
+                            if tag == "rain" {
+                                p.water = [1.0, 1.0, 1.0, t];
+                            }
                             for k in 0..8 {
                                 p.sky_colors[k] = sky_c.extend(1.0).to_array();
                                 p.sky_stops[k / 4][k % 4] = stops[k];
