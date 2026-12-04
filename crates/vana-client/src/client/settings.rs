@@ -45,7 +45,6 @@ pub struct Settings {
     pub grass_range: u32,
     pub grass_plants: std::collections::BTreeMap<String, u32>,
     pub reflections: bool,
-    pub reflect_floors: bool,
     pub water: u32,
     pub bloom: u32,
     pub height_fog: u32,
@@ -123,7 +122,6 @@ impl Settings {
             grass_range: c.grass_range,
             grass_plants: c.grass_plants.clone(),
             reflections: c.reflections,
-            reflect_floors: c.reflect_floors,
             water: c.water,
             bloom: c.bloom,
             height_fog: c.height_fog,
@@ -195,7 +193,6 @@ impl Settings {
         c.grass_range = self.grass_range;
         c.grass_plants = self.grass_plants.clone();
         c.reflections = self.reflections;
-        c.reflect_floors = self.reflect_floors;
         c.water = self.water;
         c.bloom = self.bloom;
         c.height_fog = self.height_fog;
@@ -252,7 +249,6 @@ preset_rows!(
     night_shadows,
     ssao,
     reflections,
-    reflect_floors,
     water,
     bloom,
     height_fog,
@@ -269,9 +265,7 @@ preset_rows!(
 impl Settings {
     /// The Graphics Quality row: the preset the rows match, else CUSTOM.
     fn quality(&self) -> u32 {
-        let mut now = self.preset();
-        // Floors reflect only with Reflections on, as the row reads them (a hand-edited config can hold one alone).
-        now.reflect_floors &= now.reflections;
+        let now = self.preset();
         crate::enhanced::PRESETS.iter().position(|p| *p == now).map_or(CUSTOM, |i| i as u32)
     }
 }
@@ -1132,9 +1126,9 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "Reflections",
-            "Water reflects the sky, the scenery and characters around it; with Floors, polished floors in a few towns do too (not retail).",
+            "Water reflects the sky, the scenery and characters around it (not retail).",
             Reflections,
-            &[(0, "Off"), (1, "Water"), (2, "Water and Floors")],
+            OFF_ON,
             Now,
         ),
     ];
@@ -1819,7 +1813,7 @@ impl SettingsUi {
             Val::GrassWidth => self.s.grass_width,
             Val::GrassRange => self.s.grass_range,
             Val::GrassPlant(i) => crate::grasslib::shares(&self.s.grass_plants)[i].into(),
-            Val::Reflections => self.s.reflections as u32 + (self.s.reflections && self.s.reflect_floors) as u32,
+            Val::Reflections => self.s.reflections as u32,
             Val::Water => self.s.water,
             Val::Bloom => self.s.bloom,
             Val::HeightFog => self.s.height_fog,
@@ -1943,7 +1937,7 @@ impl SettingsUi {
                     self.s.grass_plants.insert(key.into(), x);
                 }
             }
-            Val::Reflections => (self.s.reflections, self.s.reflect_floors) = (x != 0, x >= 2),
+            Val::Reflections => self.s.reflections = x != 0,
             Val::Water => self.s.water = x,
             Val::Bloom => self.s.bloom = x,
             Val::HeightFog => self.s.height_fog = x,
@@ -4216,14 +4210,14 @@ mod tests {
     #[test]
     fn quality_presets_set_rows() {
         type Want = [u32; 17];
-        // Lighting, Indirect Light, Shadows, Night Shadows, Ambient Occlusion, Reflections (0 Off, 1 Water, 2 and
-        // Floors), Water, Bloom, Fog, Volumetric Fog, Light Shafts, Wet Ground, Anti-aliasing, Grass, Draw Distance,
-        // Model Detail, Weather Particles.
+        // Lighting, Indirect Light, Shadows, Night Shadows, Ambient Occlusion, Reflections, Water, Bloom, Fog,
+        // Volumetric Fog, Light Shafts, Wet Ground, Anti-aliasing, Grass, Draw Distance, Model Detail, Weather
+        // Particles.
         let want: [Want; 4] = [
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0],
             [1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 150, 1, 1],
-            [1, 1, 2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 2, 200, 2, 1],
-            [1, 1, 3, 1, 1, 2, 2, 1, 1, 1, 1, 1, 1, 3, 300, 3, 1],
+            [1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 200, 2, 1],
+            [1, 1, 3, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 3, 300, 3, 1],
         ];
         let c = Config::default();
         let mut ui = SettingsUi::open(&c, [1280, 800]);
@@ -4292,12 +4286,14 @@ mod tests {
         }
     }
 
-    /// The rows a preset leaves alone keep the player's values, and don't make it Custom; nor do Floors saved with
-    /// Reflections off (the row reads Off).
+    /// The rows a preset leaves alone keep the player's values, and don't make it Custom; nor does the dropped
+    /// `reflect_floors` key an older config may hold (kept unread in `unknown`).
     #[test]
     fn quality_keeps_taste_rows() {
-        let c = Config { reflect_floors: true, ..Config::default() };
+        let c: Config = serde_json::from_str(r#"{"reflect_floors": true}"#).unwrap();
         assert_eq!(SettingsUi::open(&c, [1280, 800]).get(Val::Quality), 0);
+        let c: Config = serde_json::from_str(r#"{"reflections": true, "reflect_floors": true}"#).unwrap();
+        assert_eq!(SettingsUi::open(&c, [1280, 800]).get(Val::Reflections), 1);
         let c = Config { depth_of_field: 40, grading: 2, grass_height: 150, weather_kinds: 1, ..Config::default() };
         let mut ui = SettingsUi::open(&c, [1280, 800]);
         assert_eq!(ui.get(Val::Quality), 0);

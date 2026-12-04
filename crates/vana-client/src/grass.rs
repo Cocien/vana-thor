@@ -626,7 +626,6 @@ mod tests {
             list_base: 0,
             sway: SwayCurves::default(),
             bumps: Vec::new(),
-            floors: Vec::new(),
         }
     }
 

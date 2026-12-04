@@ -21,6 +21,6 @@
 - Depth: an opaque effect sheet (op flag 0x1000) wrote its depth with the effects' bias (-15 constant and slope), so
   its pixels are matched with that allowance and take no shallow-water fade.
 - FFXI_REFLECT_DEBUG: the water found in flat colours (scenery magenta, effect meshes cyan). zone-shot takes
-  FFXI_REFLECTIONS=1/2 with --effects.
+  FFXI_REFLECTIONS=1 with --effects.
 - Tests: render::reflect::tests (levels, is_water, colours, plane grid's level fallback, GPU passes),
   render::effects::tests::flat_meshes_for_water; `level_census` (ignored) lists levels and scenery water per zone.

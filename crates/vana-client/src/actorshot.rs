@@ -190,7 +190,7 @@ pub fn run(a: &Args) -> Result<()> {
     r.prepare_world_shadow(&gpu, eg.shadows);
     r.prepare_lamp_shadows(&gpu, eg.shadows);
     r.prepare_ssao(&gpu, eg.ssao, [w, h]);
-    r.prepare_reflections(&gpu, eg.reflections, eg.reflect_floors, eg.water);
+    r.prepare_reflections(&gpu, eg.reflections, eg.water);
     if eg.water > 0 {
         r.build_shore();
     }
