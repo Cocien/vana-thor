@@ -637,7 +637,8 @@ impl Model {
         );
         let primary_moved = self.primary.is_some_and(|pid| self.contacts.get(&pid).is_some_and(|c| c.moved));
         // A leftover finger stays where it is. It is not the click. This down is, once nothing else owns it.
-        if self.primary.is_none() && self.pinch.is_none() {
+        // A primary left over from a pinch (down_at cleared) owns no click: this down takes over.
+        if (self.primary.is_none() || self.down_at.is_none()) && self.pinch.is_none() {
             self.begin_primary(id, pos, tool, layout, screen, now, w.as_deref());
         } else if self.primary.is_some() && !primary_moved && self.pinch.is_none() && self.down_at.is_some() {
             // The first finger has not slid, and nothing is pinching: type it now.
@@ -1037,9 +1038,13 @@ impl Model {
             && self.tab == 0
         {
             let ratio = d / prev;
+            // The reference moves only when a zoom is applied: small per-sample steps add up instead of
+            // being thrown away, so a slow or one-finger-anchored pinch still zooms.
             if (ratio - 1.0).abs() > 0.02 {
                 *span = super::thor::zoom_span(*span, ratio.log(1.25));
+                self.pinch = Some(d);
             }
+            return;
         }
         self.pinch = Some(d);
     }
@@ -5686,6 +5691,22 @@ mod tests {
         m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Tab(3)));
         second(&mut m, &mut cfg, &mut span);
         assert_eq!(m.tab, 0, "the tab bar does not switch under a second finger");
+    }
+
+    #[test]
+    fn a_slow_pinch_adds_up_small_steps() {
+        let mut m = Model::new();
+        m.tab = 0;
+        let mut span = 256.0;
+        let a = [0.0, 0.0];
+        m.zoom_pair(a, [400.0, 0.0], &mut span);
+        // 1% per sample, under the 2% step: the steps must add up, not be dropped.
+        let mut x = 400.0;
+        for _ in 0..10 {
+            x *= 1.01;
+            m.zoom_pair(a, [x, 0.0], &mut span);
+        }
+        assert!(span < 256.0, "a slow spread zooms in, span {span}");
     }
 
     #[test]
