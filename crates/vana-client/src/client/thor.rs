@@ -341,7 +341,7 @@ pub(super) fn after_frame(
     let noted = drain_noted();
     g.model.absorb(noted, cfg);
     // Which Android keyboard lines were taken. Java empties its box only for those.
-    let mut ime_answers: Vec<(i32, bool)> = Vec::new();
+    let mut ime_answers: Vec<(i32, bool, bool)> = Vec::new();
     {
         let mut world = match phase {
             Phase::World(w) => Some(w.as_mut()),
@@ -357,7 +357,9 @@ pub(super) fn after_frame(
         }
         for (seq, text, enter) in typed {
             let taken = g.model.ime_input(world.as_deref_mut(), &text, enter);
-            ime_answers.push((seq, taken));
+            // A refused Tell line is not joined with other text when Java puts it back.
+            let tell = !taken && g.model.ime_tell_line(&text);
+            ime_answers.push((seq, taken, tell));
         }
     }
     // Stylus ink is recognised even when the gamepad is on the game. The call only posts to the UI thread.
@@ -1567,7 +1569,10 @@ static IME_IN: Mutex<ImeQueue> = Mutex::new(ImeQueue::new());
 
 /// Lines from Android's keyboard waiting for the next companion frame. Each one gets exactly one answer:
 /// taken or refused by that frame, refused when a frame can't run, or cancelled by Java before any frame saw
-/// it. Java sends a line again only after one of those, so a line is never sent twice.
+/// it. Java clears its box optimistically on Enter and keeps the line in flight; a refused or cancelled line
+/// comes back into the box (later lines still queued are cancelled and come back with it, in order). If no
+/// answer comes 15 s after a frame took a line, Java assumes it was sent and never re-sends it, so a line is
+/// never sent twice.
 #[cfg(any(test, target_os = "android"))]
 struct ImeQueue {
     lines: Vec<(i32, String, bool)>,
@@ -1594,9 +1599,9 @@ impl ImeQueue {
         std::mem::take(&mut self.lines)
     }
 
-    /// Everything queued, answered "not taken".
-    fn refuse(&mut self) -> Vec<(i32, bool)> {
-        self.take().into_iter().map(|(seq, _, _)| (seq, false)).collect()
+    /// Everything queued, answered "not taken" (and not a Tell refusal).
+    fn refuse(&mut self) -> Vec<(i32, bool, bool)> {
+        self.take().into_iter().map(|(seq, _, _)| (seq, false, false)).collect()
     }
 
     /// True: `seq` was still waiting and is gone, so no frame will take it. False: a frame already has it,
@@ -1628,7 +1633,7 @@ fn take_ime_input() -> Vec<(i32, String, bool)> {
 }
 
 /// No companion frame will run now (companion off, no surface, the surface failed): queued lines are refused,
-/// so Java keeps them in the box and may send them again.
+/// so Java puts them back into the box (the box was cleared when they were sent).
 #[cfg(target_os = "android")]
 fn refuse_ime_input() {
     IME_READY.store(false, Ordering::Relaxed);
@@ -1636,12 +1641,15 @@ fn refuse_ime_input() {
     answer_ime(&refused);
 }
 
-/// Tells Java which lines were taken (`imeDone(seq, taken)`). Java clears its box only after a yes.
+/// Tells Java which lines were taken (`imeDone(seq, taken, tell)`; `tell`: refused on the Tell channel).
+/// Java already cleared its box on Enter: a yes forgets the line, a no puts it back (with any later lines
+/// Java can still cancel).
 #[cfg(target_os = "android")]
-fn answer_ime(answers: &[(i32, bool)]) {
-    for &(seq, taken) in answers {
-        let args = [jni::objects::JValue::from(seq), jni::objects::JValue::from(taken)];
-        if let Err(e) = call_activity("imeDone", "(IZ)V", &args) {
+fn answer_ime(answers: &[(i32, bool, bool)]) {
+    for &(seq, taken, tell) in answers {
+        let args =
+            [jni::objects::JValue::from(seq), jni::objects::JValue::from(taken), jni::objects::JValue::from(tell)];
+        if let Err(e) = call_activity("imeDone", "(IZZ)V", &args) {
             log::warn!("thor: imeDone: {e}");
         }
     }
@@ -1677,7 +1685,9 @@ fn push_ime(cmd: super::thor_ui::ImeCmd) {
 }
 
 /// A line from Android's keyboard. Returns false when it cannot be taken now (no box, not in the game world,
-/// queue full): Java keeps the text. Otherwise the answer comes later through `imeDone(seq, taken)`.
+/// queue full): Java puts the text straight back into the box. Otherwise it is queued (true, even if waking
+/// the loop then fails: the next frame still takes it) and the answer comes later through
+/// `imeDone(seq, taken, tell)`.
 #[cfg(target_os = "android")]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -1695,14 +1705,18 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeImeText(
         }
         // One line: a pasted newline must not send part of it.
         let line = owned.unwrap_or_default().replace(['\r', '\n'], " ");
-        if !IME_IN.lock().unwrap_or_else(|e| e.into_inner()).push(seq, line, enter != 0) {
-            return false;
-        }
-        super::android::wake_loop();
-        true
+        IME_IN.lock().unwrap_or_else(|e| e.into_inner()).push(seq, line, enter != 0)
     });
     match queued {
-        Ok(q) => q as jni::sys::jboolean,
+        Ok(true) => {
+            // The line is queued: answer true whatever happens here, or Java would put back a line that a
+            // later frame still takes (sent twice).
+            if std::panic::catch_unwind(super::android::wake_loop).is_err() {
+                log::error!("thor: wake_loop panicked after an IME line was queued");
+            }
+            1
+        }
+        Ok(false) => 0,
         Err(_) => {
             log::error!("thor: JNI callback panicked");
             0
@@ -1710,8 +1724,9 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeImeText(
     }
 }
 
-/// Java gave up waiting for line `seq`. True: it was still queued and is now dropped, so Java may send the
-/// text again. False: a frame already took or refused it, and `imeDone` is on the way.
+/// Java takes back line `seq` (no answer after 3 s, or a line before it was refused). True: it was still
+/// queued and is now dropped, never sent; Java puts the text back. False: a frame already took or refused it,
+/// and `imeDone` is on the way.
 #[cfg(target_os = "android")]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -1748,7 +1763,7 @@ mod tests {
         // A frame that can't run refuses what is queued, once.
         assert!(q.push(3, "a".into(), true));
         assert!(q.push(4, "b".into(), false));
-        assert_eq!(q.refuse(), vec![(3, false), (4, false)]);
+        assert_eq!(q.refuse(), vec![(3, false, false), (4, false, false)]);
         assert!(q.refuse().is_empty());
         assert!(q.take().is_empty());
     }

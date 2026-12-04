@@ -2437,6 +2437,12 @@ impl Model {
         self.channel == 5 && (self.tell.is_some() || self.ime_tell_to.is_none())
     }
 
+    /// A line from Android's keyboard goes to the Tell channel (not a `/command`). Java does not join such a
+    /// line with other text when it was refused and goes back into the box.
+    pub(super) fn ime_tell_line(&self, text: &str) -> bool {
+        self.channel == 5 && !text.trim_start().starts_with('/')
+    }
+
     /// A line from Android's keyboard; `enter` then sends it through the companion's Enter. The selected
     /// channel applies to each line (a line starting with `/` is a command and goes as typed). On Tell, the
     /// line is the message; with no name yet, its first word is the name, and a line of just a name sets it.

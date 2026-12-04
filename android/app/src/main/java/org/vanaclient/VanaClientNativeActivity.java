@@ -156,9 +156,12 @@ public class VanaClientNativeActivity extends NativeActivity {
         ThorScreen.setImeField(this, show, enabled, hint, x, y, w, h);
     }
 
-    /** Whether the companion took the Android keyboard's line {@code seq}. Safe from the game thread. */
-    public void imeDone(int seq, boolean taken) {
-        ThorScreen.imeDone(this, seq, taken);
+    /**
+     * Whether the companion took the Android keyboard's line {@code seq}; {@code tell}: refused on the Tell
+     * channel. Safe from the game thread.
+     */
+    public void imeDone(int seq, boolean taken, boolean tell) {
+        ThorScreen.imeDone(this, seq, taken, tell);
     }
 
     /** D-pad or Enter for the wiki page. Safe from the game thread. */

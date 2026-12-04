@@ -307,12 +307,15 @@ public final class ThorScreen {
         });
     }
 
-    /** Rust's answer for the box's line {@code seq}: taken (done) or not (the text goes back into the box). */
-    public static void imeDone(Activity a, int seq, boolean taken) {
+    /**
+     * Rust's answer for the box's line {@code seq}: taken (done) or not (the text goes back into the box);
+     * {@code tell}: refused on the Tell channel.
+     */
+    public static void imeDone(Activity a, int seq, boolean taken, boolean tell) {
         a.runOnUiThread(() -> {
             Screen screen = presentation;
             if (screen != null) {
-                screen.onImeDone(seq, taken);
+                screen.onImeDone(seq, taken, tell);
             }
         });
     }
@@ -1125,9 +1128,15 @@ public final class ThorScreen {
          * sent; a refused one is put back. Typing and sending more go on meanwhile. UI thread only.
          */
         private final java.util.LinkedHashMap<Integer, InFlight> inFlight = new java.util.LinkedHashMap<>();
-        /** Marks the text last put back in the box (a span), so a later refused line goes after it, in order. */
+        /**
+         * Lines that came back and wait behind the box, in order: each Enter sends the box, then the first of
+         * these goes into it. Shown as "N more lines waiting" over the box's right end. UI thread only.
+         */
+        private final java.util.ArrayList<String> waiting = new java.util.ArrayList<>();
+        /** The note over the box for {@link #waiting}. */
+        private android.widget.TextView waitingNote;
+        /** Marks box text that was put back (a span): such a line is never joined with another one. */
         private final Object restoredMark = new Object();
-        private int restoredSeq;
         /** The last "Not sent" hint, replaced by the next one. */
         private Toast notSentToast;
         /** Shared by every Screen, so an answer for an old Screen's line never matches a new one's. UI thread only. */
@@ -1440,6 +1449,7 @@ public final class ThorScreen {
                 if (field != null) {
                     field.setVisibility(View.GONE);
                 }
+                showWaiting();
                 return;
             }
             ensureField();
@@ -1461,6 +1471,7 @@ public final class ThorScreen {
             if (was == null || !h2.contentEquals(was)) {
                 field.setHint(h2);
             }
+            showWaiting();
         }
 
         /**
@@ -1516,51 +1527,156 @@ public final class ThorScreen {
 
         /**
          * Rust's answer for line {@code seq}; answers for lines not in flight are ignored. Taken: done (the box
-         * was already cleared). Refused: the text goes back into the box.
+         * was already cleared). Refused: the text comes back ({@link #pullBack}).
          */
-        void onImeDone(int seq, boolean taken) {
-            InFlight line = inFlight.remove(seq);
+        void onImeDone(int seq, boolean taken, boolean tell) {
+            InFlight line = inFlight.get(seq);
             if (line == null) {
                 return;
             }
             if (taken) {
+                inFlight.remove(seq);
                 return;
             }
             logi("android keyboard: line " + seq + " not taken; put back in the box");
-            restoreLine(seq, line.text);
+            pullBack(seq, line.text, tell);
         }
 
         /**
-         * Puts a line that was not sent back in the box, editing the Editable in place (the keyboard's composing
-         * word survives). An empty box gets just the text. Otherwise it goes at the start followed by a space, or
-         * right after text put back for an earlier line that is still there, so restored lines keep their order.
-         * Then a short "Not sent" hint.
+         * Line {@code seq} (still in {@link #inFlight}) was refused or cancelled: it comes back, and so does every
+         * later line that can still be cancelled ({@link #nativeImeCancel} true: still queued, never sent), so
+         * nothing sent after a refused line goes out before it. They keep their order: the refused one first.
+         * A later line whose cancel returns false was already taken by a frame, which judged it before this
+         * refusal reached Java; it is left alone (sent, or refused with its own answer). That narrow race can put
+         * one line out of order and is accepted.
          */
-        private void restoreLine(int seq, String text) {
-            if (field == null || text.isEmpty()) {
+        private void pullBack(int seq, String text, boolean tell) {
+            java.util.ArrayList<Integer> later = new java.util.ArrayList<>();
+            boolean after = false;
+            for (Integer k : inFlight.keySet()) {
+                if (after) {
+                    later.add(k);
+                } else if (k == seq) {
+                    after = true;
+                }
+            }
+            inFlight.remove(seq);
+            java.util.ArrayList<String> back = new java.util.ArrayList<>();
+            back.add(text);
+            for (Integer k : later) {
+                if (nativeImeCancel(k)) {
+                    InFlight l = inFlight.remove(k);
+                    back.add(l.text);
+                    logi("android keyboard: line " + k + " taken back after line " + seq + " was refused");
+                } else {
+                    logi("android keyboard: line " + k + " already with a frame; left alone");
+                }
+            }
+            putBack(back, tell);
+        }
+
+        /**
+         * Puts lines that were not sent back, in order, in front of the box and {@link #waiting}: the first goes
+         * into the box, the rest wait (a one-line box can't hold several lines). The box is edited in place, so
+         * the keyboard's composing word survives where the box's text stays. One line coming back to a box with
+         * new typing (and nothing waiting) is joined in front of it with a space, unless either starts with '/'
+         * (a command) or the line is a refused Tell, or the box itself holds a line that came back: then the line
+         * goes into the box alone and what was in the box waits right after it. Then a short "Not sent" hint.
+         */
+        private void putBack(java.util.List<String> back, boolean tell) {
+            if (field == null || back.isEmpty()) {
                 return;
             }
             android.text.Editable e = field.getText();
             if (e == null) {
                 return;
             }
-            int markStart = e.getSpanStart(restoredMark);
-            int markEnd = e.getSpanEnd(restoredMark);
-            if (markStart >= 0 && markEnd > markStart && seq > restoredSeq) {
-                e.insert(markEnd, " " + text);
-                e.setSpan(restoredMark, markStart, markEnd + 1 + text.length(),
-                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            String first = back.get(0);
+            String box = e.toString();
+            boolean boxRestored = e.getSpanStart(restoredMark) >= 0;
+            if (box.isEmpty()) {
+                e.append(first);
+            } else if (back.size() == 1 && waiting.isEmpty() && !tell && !boxRestored
+                    && !first.trim().startsWith("/") && !box.trim().startsWith("/")) {
+                e.insert(0, first + " ");
             } else {
-                e.insert(0, e.length() == 0 ? text : text + " ");
-                e.setSpan(restoredMark, 0, text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                waiting.add(0, box);
+                e.replace(0, e.length(), first);
             }
-            restoredSeq = seq;
-            notSent(text);
+            e.setSpan(restoredMark, 0, e.length(), android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+            waiting.addAll(0, back.subList(1, back.size()));
+            showWaiting();
+            notSent(first);
+        }
+
+        /** After the box was sent: the next waiting line goes into it. */
+        private void nextWaiting() {
+            if (field == null || waiting.isEmpty()) {
+                return;
+            }
+            android.text.Editable e = field.getText();
+            if (e == null || e.length() > 0) {
+                return;
+            }
+            e.append(waiting.remove(0));
+            e.setSpan(restoredMark, 0, e.length(), android.text.Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+            showWaiting();
+        }
+
+        private String waitingText() {
+            int n = waiting.size();
+            return n == 1 ? "1 more line waiting" : n + " more lines waiting";
+        }
+
+        /** The "N more lines waiting" note over the box's right end, and room for it in the box. */
+        private void showWaiting() {
+            if (field == null) {
+                return;
+            }
+            boolean show = !waiting.isEmpty() && field.getVisibility() == View.VISIBLE;
+            if (waitingNote == null) {
+                if (!show) {
+                    return;
+                }
+                waitingNote = new android.widget.TextView(getContext());
+                waitingNote.setTextColor(0xFFE0B860);
+                waitingNote.setGravity(android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL);
+                waitingNote.setPadding(0, 0, 16, 0);
+                // Not clickable: taps fall through to the box underneath.
+                waitingNote.setClickable(false);
+                waitingNote.setFocusable(false);
+                root.addView(waitingNote, new FrameLayout.LayoutParams(1, 1));
+            }
+            int right = 16;
+            if (show) {
+                waitingNote.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, field.getTextSize() * 0.7f);
+                String t = waitingText();
+                waitingNote.setText(t);
+                android.view.ViewGroup.LayoutParams flp = field.getLayoutParams();
+                if (flp instanceof FrameLayout.LayoutParams) {
+                    FrameLayout.LayoutParams f = (FrameLayout.LayoutParams) flp;
+                    FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(f.width, f.height);
+                    lp.leftMargin = f.leftMargin;
+                    lp.topMargin = f.topMargin;
+                    waitingNote.setLayoutParams(lp);
+                }
+                waitingNote.setVisibility(View.VISIBLE);
+                waitingNote.bringToFront();
+                right = 32 + (int) Math.ceil(waitingNote.getPaint().measureText(t));
+            } else {
+                waitingNote.setVisibility(View.GONE);
+            }
+            if (field.getPaddingRight() != right) {
+                field.setPadding(16, 0, right, 0);
+            }
         }
 
         /** A short, non-blocking note that a line went back into the box. */
         private void notSent(String text) {
             String shown = text.length() > 40 ? text.substring(0, 40) + "…" : text;
+            if (!waiting.isEmpty()) {
+                shown += " (" + waitingText() + ")";
+            }
             if (notSentToast != null) {
                 notSentToast.cancel();
             }
@@ -1583,9 +1699,8 @@ public final class ThorScreen {
                     return;
                 }
                 if (nativeImeCancel(seq)) {
-                    inFlight.remove(seq);
                     logi("android keyboard: line " + seq + " not answered in time; taken back, put back in the box");
-                    restoreLine(seq, line.text);
+                    pullBack(seq, line.text, false);
                     return;
                 }
                 long waited = android.os.SystemClock.uptimeMillis() - line.sentAt;
@@ -1676,7 +1791,8 @@ public final class ThorScreen {
          * The box's text goes to the chat line, then Enter. Optimistic: the box is cleared at once (in place, the
          * IME connection stays) and the line is kept in {@link #inFlight} until Rust answers ({@link #onImeDone}).
          * A refused line (a handwriting word still pending, a bad tell name, no game world by then) goes back into
-         * the box. More lines may be sent meanwhile. The keyboard stays up for the next line.
+         * the box, with later lines that can still be taken back ({@link #pullBack}). More lines may be sent
+         * meanwhile. After a send, the next line in {@link #waiting} goes into the box. The keyboard stays up.
          */
         private void sendField(boolean enter) {
             if (field == null || !field.isEnabled()) {
@@ -1695,17 +1811,21 @@ public final class ThorScreen {
             }
             if (text.isEmpty()) {
                 // A bare Enter: nothing to clear or put back. Its answer is ignored.
-                nativeImeText(seq, text, enter);
+                if (nativeImeText(seq, text, enter)) {
+                    nextWaiting();
+                }
                 return;
             }
+            e.removeSpan(restoredMark);
             e.clear();
             if (!nativeImeText(seq, text, enter)) {
                 logi("android keyboard: line refused (no chat line here); put back in the box");
-                restoreLine(seq, text);
+                putBack(java.util.Collections.singletonList(text), false);
                 return;
             }
             inFlight.put(seq, new InFlight(text, now));
             watchInFlight(seq);
+            nextWaiting();
         }
 
         private void ensureWeb() {
