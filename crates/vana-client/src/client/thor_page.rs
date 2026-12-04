@@ -103,7 +103,16 @@ pub fn split_log(kind: u8, message: &str) -> (String, Vec<String>) {
     if hidden.is_empty() {
         return (message.to_string(), hidden);
     }
+    // Kinds 6 and 7 come with a SystemMessage header. A header with nothing under it is not a line.
+    if keep.iter().all(|l| l.trim().is_empty() || is_system_header(l)) {
+        return (String::new(), hidden);
+    }
     (keep.join("\n"), hidden)
+}
+
+/// The banner `chat_line` puts above a kind 6 / 7 message.
+fn is_system_header(line: &str) -> bool {
+    line.trim() == "----== SystemMessage ==----"
 }
 
 /// What the log still shows. A system `BC {` line is gone; the rest of its message is not.
@@ -578,22 +587,69 @@ pub struct PendingSay {
     pub tries: u8,
 }
 
+/// What `textcmd` did with a queued line, from its own answers (not from the log).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Said {
+    /// The chat gate gave the say a slot: the packet is queued.
+    Sent,
+    /// The chat gate refused it (its second, or no queue slot). Nothing went out; try again.
+    Full,
+    /// A typed filter dropped it, or textcmd refused it before the gate. Retrying gets the same answer.
+    Blocked,
+    /// A mod's command, or the line a typed filter rewrote it into, took it. It was acted on: never again.
+    Handled,
+}
+
+/// `taken`: a mod's command took the line (`lua.takes`). `filtered`: the typed filters' answer
+/// (`None` blocked it). `gate`: what the chat gate answered during the call (`None`: never asked).
+pub fn said(taken: bool, line: &str, filtered: Option<&str>, gate: Option<bool>) -> Said {
+    if taken {
+        return Said::Handled;
+    }
+    let Some(filtered) = filtered else { return Said::Blocked };
+    match gate {
+        Some(true) => Said::Sent,
+        Some(false) => Said::Full,
+        // Rewritten into something that is not a chat send: that command ran.
+        None if filtered.trim() != line.trim() => Said::Handled,
+        None => Said::Blocked,
+    }
+}
+
+thread_local! {
+    /// The chat gate's last answer to `textcmd::chat`. Main thread only, like the call that reads it.
+    static CHAT_GATE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// textcmd's hook: records whether the chat gate gave the say a slot, and passes the answer on.
+pub fn note_chat_gate(given: bool) -> bool {
+    CHAT_GATE.with(|c| c.set(Some(given)));
+    given
+}
+
+/// The answer since the last take, and forget it.
+pub fn take_chat_gate() -> Option<bool> {
+    CHAT_GATE.with(std::cell::Cell::take)
+}
+
 /// What to do with the line at the head of the queue once `textcmd` has been asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SayStep {
-    /// Take it off the queue. A refusal leaves it there until the retries run out.
+    /// Take it off the queue. A full gate leaves it there until the retries run out.
     pub dequeue: bool,
+    /// The say packet went out (`Said::Sent`). Only then does a camp action wait for its reply.
+    pub sent: bool,
     /// This was the list refresh, and it went out, so the next spots replace the list.
     pub fresh: bool,
     /// Open the GM reply window. Only after this line was actually sent.
     pub arm: bool,
     /// The same line again, one second from now.
     pub retry: bool,
-    /// Retries are used up. Show `couldnt_send` and drop the line.
+    /// Show `couldnt_send` and drop the line: blocked, or the retries are used up.
     pub give_up: bool,
 }
 
-/// A refused say is tried again this many times, one second apart, then dropped.
+/// A say the full gate refused is tried again this many times, one second apart, then dropped.
 pub const SAY_RETRIES: u8 = 3;
 
 /// A camp action's list refresh waits this long for the BC reply, then goes out anyway.
@@ -630,59 +686,68 @@ pub fn say_body(line: &str) -> &str {
     line.strip_prefix("/say ").unwrap_or(line)
 }
 
-/// A `>>` line is the command error (`textcmd` refused it, including a full send queue).
-/// The gate not moving is a typed filter that blocked the line: nothing was sent and nothing was echoed.
-/// The say body is not looked up. A rewritten echo, a hidden echo, or a log trim is still a send.
-pub fn say_refused(gate_moved: bool, new_lines: &[&str]) -> bool {
-    new_lines.iter().any(|s| s.trim_start().starts_with(">> ")) || !gate_moved
-}
-
 /// Status line after the retries are used up.
 pub fn couldnt_send(line: &str) -> String {
     format!("Couldn't send: {}", say_body(line))
 }
 
-/// `refused` is `say_refused`. A send leaves the queue. A refusal waits a second.
-/// `tries` refusals have already happened; the next one past `SAY_RETRIES` drops the line.
-pub fn on_say(line: &str, listen: bool, tries: u8, refused: bool) -> SayStep {
-    if !refused {
-        return SayStep { dequeue: true, fresh: line.contains(REFRESH), arm: listen, retry: false, give_up: false };
-    }
-    if tries >= SAY_RETRIES {
-        SayStep { dequeue: true, fresh: false, arm: false, retry: false, give_up: true }
-    } else {
-        SayStep { dequeue: false, fresh: false, arm: false, retry: true, give_up: false }
+/// `tries` full-gate refusals have already happened; the next one past `SAY_RETRIES` drops the line.
+/// Blocked drops it at once; handled leaves the queue without a refresh or a GM window.
+pub fn on_say(line: &str, listen: bool, tries: u8, said: Said) -> SayStep {
+    let done = SayStep { dequeue: true, sent: false, fresh: false, arm: false, retry: false, give_up: false };
+    match said {
+        Said::Sent => SayStep { sent: true, fresh: line.contains(REFRESH), arm: listen, ..done },
+        Said::Handled => done,
+        Said::Blocked => SayStep { give_up: true, ..done },
+        Said::Full if tries >= SAY_RETRIES => SayStep { give_up: true, ..done },
+        Said::Full => SayStep { dequeue: false, retry: true, ..done },
     }
 }
 
-/// A `!botcamp` command other than the list itself. Sending one arms a single later refresh.
-pub fn camp_action(line: &str) -> bool {
+/// The op of a `!botcamp` command other than the list itself (`add`, `on`, `off`, `radius`,
+/// `remove`). The server tags its replies with that op. Sending one arms a single later refresh.
+pub fn camp_action(line: &str) -> Option<String> {
     let body = say_body(line);
-    body.starts_with("!botcamp ") && body != REFRESH
+    if body == REFRESH {
+        return None;
+    }
+    let op = body.strip_prefix("!botcamp ")?.split_whitespace().next()?.to_ascii_lowercase();
+    if op == "list" || op == "near" { None } else { Some(op) }
 }
 
-/// When the follow-up list is due if no BC reply arrives first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// When the follow-up list is due if no reply to the action arrives first, and that action's op.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefreshWait {
     pub due: Instant,
+    pub op: String,
 }
 
-pub fn arm_refresh(now: Instant) -> RefreshWait {
-    RefreshWait { due: now + REFRESH_AFTER }
+pub fn arm_refresh(now: Instant, op: String) -> RefreshWait {
+    RefreshWait { due: now + REFRESH_AFTER, op }
 }
 
-/// One list refresh. A BC reply fires it, and so does `due`. A second call does not.
-pub fn take_refresh(wait: &mut Option<RefreshWait>, reply: bool, now: Instant) -> bool {
-    let fire = wait.is_some_and(|w| reply || now >= w.due);
+/// One list refresh. A BC reply with the action's own op fires it (a list or near reply does not),
+/// and so does `due`. A second call does not.
+pub fn take_refresh(wait: &mut Option<RefreshWait>, reply_ops: &[String], now: Instant) -> bool {
+    let fire = wait.as_ref().is_some_and(|w| reply_ops.iter().any(|op| *op == w.op) || now >= w.due);
     if fire {
         *wait = None;
     }
     fire
 }
 
-/// The chat gate is open, a sub-target prompt is not eating typed lines, and the player is not typing.
-pub fn pump_open(chat_ready: bool, sub_up: bool, typing: bool) -> bool {
-    chat_ready && !sub_up && !typing
+/// The op of one BC reply line (spots and text notes alike).
+pub fn reply_op(line: &str) -> Option<String> {
+    match parse_botcamp(line)? {
+        CampMsg::Text { op, .. } => Some(op),
+        CampMsg::Spot(spot) => Some(spot.op),
+    }
+}
+
+/// The chat gate is open and a sub-target prompt is not eating typed lines. An open chat line does
+/// not hold the queue: the say goes through textcmd, which leaves that line alone.
+pub fn pump_open(chat_ready: bool, sub_up: bool) -> bool {
+    chat_ready && !sub_up
 }
 
 /// Newest first, six names, no duplicates.
@@ -1263,6 +1328,18 @@ mod tests {
         let (kept, hidden) = split_log(6, "----== SystemMessage ==----\nBC {\"o\":\"near\"\nYou found a camp.");
         assert_eq!(hidden, vec!["BC {\"o\":\"near\"".to_string()]);
         assert_eq!(kept, "----== SystemMessage ==----\nYou found a camp.");
+        // Kinds 6 and 7: a camp reply is the header plus the BC line. Nothing is left to show.
+        for kind in [6, 7] {
+            let (kept, hidden) = split_log(kind, &format!("----== SystemMessage ==----\n{SPOT}"));
+            assert_eq!(kept, "", "no bare SystemMessage header in the log");
+            assert_eq!(hidden.len(), 1);
+        }
+        let (kept, _) = split_log(6, "----== SystemMessage ==----\n  \nBC {\"o\":\"list\"\n");
+        assert_eq!(kept, "", "the header and blank lines alone are not a message");
+        assert!(visible_log(6, [format!("----== SystemMessage ==----\n{SPOT}")]).is_empty());
+        // A header with no BC line is an ordinary system message and stays whole.
+        let (kept, _) = split_log(6, "----== SystemMessage ==----");
+        assert_eq!(kept, "----== SystemMessage ==----");
         // A say (kind 0) is not the system channel, even when the text is a BC object.
         let said = format!("Hero : {SPOT}");
         let (kept, hidden) = split_log(0, &said);
@@ -1479,7 +1556,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refused_say_retries_then_drops_and_an_echo_is_not_required() {
+    fn a_full_gate_retries_then_drops_and_blocked_or_handled_lines_never_retry() {
         let mut q = Vec::new();
         enqueue_says(&mut q, &["!pos".into(), REFRESH.into()], true);
         assert_eq!(q.len(), 2);
@@ -1488,31 +1565,32 @@ mod tests {
         assert!(q[0].line.starts_with("/say !pos"));
         assert!(!q[1].listen);
         assert!(q[1].line.contains(REFRESH));
-        // A refusal leaves the line. The first three still retry; the fourth drops it.
-        let held = on_say(&q[0].line, q[0].listen, 0, true);
-        assert!(held.retry && !held.dequeue && !held.fresh && !held.arm && !held.give_up);
-        let third = on_say(&q[0].line, q[0].listen, 2, true);
+        // A full gate leaves the line. The first three still retry; the fourth drops it.
+        let held = on_say(&q[0].line, q[0].listen, 0, Said::Full);
+        assert!(held.retry && !held.dequeue && !held.sent && !held.fresh && !held.arm && !held.give_up);
+        let third = on_say(&q[0].line, q[0].listen, 2, Said::Full);
         assert!(third.retry && !third.give_up, "the third retry is still allowed");
-        let dropped = on_say(&q[0].line, q[0].listen, SAY_RETRIES, true);
+        let dropped = on_say(&q[0].line, q[0].listen, SAY_RETRIES, Said::Full);
         assert!(dropped.dequeue && dropped.give_up && !dropped.retry && !dropped.arm && !dropped.fresh);
         assert_eq!(couldnt_send(&q[0].line), "Couldn't send: !pos");
-        // A send does not need the echo. A rewritten line, or no new line at all, still left.
-        assert!(!say_refused(true, &["Hero : something else"]));
-        assert!(!say_refused(true, &[]), "a trimmed or filtered echo is not a reason to send again");
-        let sent = on_say(&q[0].line, q[0].listen, 0, false);
-        assert!(sent.dequeue && sent.arm && !sent.fresh && !sent.retry && !sent.give_up);
-        let list = on_say(&q[1].line, q[1].listen, 0, false);
+        let sent = on_say(&q[0].line, q[0].listen, 0, Said::Sent);
+        assert!(sent.dequeue && sent.sent && sent.arm && !sent.fresh && !sent.retry && !sent.give_up);
+        let list = on_say(&q[1].line, q[1].listen, 0, Said::Sent);
         assert!(list.dequeue && list.fresh && !list.arm);
-        let refused_list = on_say(&q[1].line, false, 0, true);
-        assert!(!refused_list.fresh && refused_list.retry, "a refresh that did not go out does not wipe the spots");
-        // `>>` is the refusal, including when the full queue stamped the gate.
-        assert!(say_refused(true, &[">> /say !pos", "...A command error occurred."]));
-        assert!(say_refused(false, &[]), "a typed filter blocks the line and moves nothing");
+        let full_list = on_say(&q[1].line, false, 0, Said::Full);
+        assert!(!full_list.fresh && full_list.retry, "a refresh that did not go out does not wipe the spots");
+        // A filter that blocks the line: gone at once with 'Couldn't send', no retries.
+        let blocked = on_say(&q[0].line, true, 0, Said::Blocked);
+        assert!(blocked.dequeue && blocked.give_up && !blocked.retry && !blocked.sent && !blocked.arm);
+        // A mod that took the line acted on it: done, no retry, no error, no GM window, no refresh.
+        let handled = on_say(&q[0].line, true, 0, Said::Handled);
+        assert!(handled.dequeue && !handled.give_up && !handled.retry && !handled.sent && !handled.arm);
+        let handled_list = on_say(&q[1].line, false, 0, Said::Handled);
+        assert!(!handled_list.fresh, "a list a mod took never reached the server");
         assert_eq!(say_body("/say !pos"), "!pos");
-        assert!(!pump_open(true, true, false), "a sub-target prompt refuses the say");
-        assert!(!pump_open(true, false, true), "the player is typing");
-        assert!(pump_open(true, false, false));
-        assert!(!pump_open(false, false, false));
+        assert!(!pump_open(true, true), "a sub-target prompt refuses the say");
+        assert!(pump_open(true, false), "an open chat line does not hold the queue");
+        assert!(!pump_open(false, false));
         // A second command waits in front of a refresh that is still queued.
         enqueue_says(&mut q, &["!hide".into()], true);
         assert_eq!(q.len(), 3);
@@ -1521,27 +1599,67 @@ mod tests {
     }
 
     #[test]
-    fn a_camp_action_refreshes_once_after_the_reply_or_three_seconds() {
+    fn what_textcmd_did_comes_from_its_answers_not_the_log() {
+        let line = "/say !pos";
+        // The gate gave a slot: sent, whatever the log shows (a filter may hide the echo).
+        assert_eq!(said(false, line, Some(line), Some(true)), Said::Sent);
+        // The gate stamped its second but had no queue slot. No `>>` line is needed to see it.
+        assert_eq!(said(false, line, Some(line), Some(false)), Said::Full);
+        // A typed filter dropped the line.
+        assert_eq!(said(false, line, None, None), Said::Blocked);
+        // A typed filter rewrote it into a command that is not a say (an /echo, a mod command).
+        assert_eq!(said(false, line, Some("/echo pos"), None), Said::Handled);
+        // A rewrite that is still a say goes by the gate.
+        assert_eq!(said(false, line, Some("/say !pos 1"), Some(true)), Said::Sent);
+        // A mod's own command took it.
+        assert_eq!(said(true, line, None, None), Said::Handled);
+        // The unchanged say never reached the gate: textcmd refused it.
+        assert_eq!(said(false, line, Some(line), None), Said::Blocked);
+        // The hook passes the gate's answer through and is read once.
+        take_chat_gate();
+        assert!(!note_chat_gate(false));
+        assert_eq!(take_chat_gate(), Some(false));
+        assert_eq!(take_chat_gate(), None);
+        assert!(note_chat_gate(true));
+        assert_eq!(take_chat_gate(), Some(true));
+    }
+
+    #[test]
+    fn a_camp_action_refreshes_once_after_its_own_reply_or_three_seconds() {
         let on = sample_spot(true, 40.0);
         let toggle = press_spot(0, &on, None);
         let mut q = Vec::new();
         enqueue_says(&mut q, &toggle.lines, false);
         assert_eq!(q.len(), 1, "the list is not queued with the toggle");
-        assert!(camp_action(&q[0].line));
-        assert!(!camp_action("/say !botcamp list --json"));
+        let op = camp_action(&q[0].line).expect("a toggle is a camp action");
+        assert!(op == "on" || op == "off");
+        assert_eq!(camp_action("/say !botcamp list --json"), None);
+        assert_eq!(camp_action("/say !botcamp near --json"), None);
+        assert_eq!(camp_action("/say !botcamp remove gm-3 --json").as_deref(), Some("remove"));
+        assert_eq!(camp_action("/say !pos"), None);
 
         let t0 = Instant::now();
-        let mut wait = Some(arm_refresh(t0));
-        assert!(!take_refresh(&mut wait, false, t0 + Duration::from_secs(2)));
+        let at = t0 + Duration::from_secs(2);
+        let mut wait = Some(arm_refresh(t0, "remove".into()));
+        assert!(!take_refresh(&mut wait, &[], at));
+        // A list reply (to an earlier or a manual refresh) is not this action's reply.
+        assert!(!take_refresh(&mut wait, &["list".into(), "near".into()], at), "a list reply does not fire it");
+        assert!(!take_refresh(&mut wait, &["radius".into()], at), "another action's reply does not fire it");
         assert!(wait.is_some());
-        assert!(take_refresh(&mut wait, true, t0 + Duration::from_secs(2)), "the BC reply sends one list");
+        assert!(take_refresh(&mut wait, &["remove".into()], at), "its own reply sends one list");
         assert!(wait.is_none());
-        assert!(!take_refresh(&mut wait, true, t0 + Duration::from_secs(2)), "a second reply does not send another");
+        assert!(!take_refresh(&mut wait, &["remove".into()], at), "a second reply does not send another");
 
-        let mut wait = Some(arm_refresh(t0));
-        assert!(!take_refresh(&mut wait, false, t0 + Duration::from_millis(2999)));
-        assert!(take_refresh(&mut wait, false, t0 + REFRESH_AFTER), "three seconds with no reply still refreshes");
+        let mut wait = Some(arm_refresh(t0, "on".into()));
+        assert!(!take_refresh(&mut wait, &[], t0 + Duration::from_millis(2999)));
+        assert!(take_refresh(&mut wait, &[], t0 + REFRESH_AFTER), "three seconds with no reply still refreshes");
         assert!(wait.is_none());
+
+        // The reply's op is read from spots and text notes alike.
+        assert_eq!(reply_op(SPOT).as_deref(), Some("near"));
+        let removed = SPOT.replace("\"o\":\"near\"", "\"o\":\"remove\"");
+        assert_eq!(reply_op(&removed).as_deref(), Some("remove"));
+        assert_eq!(reply_op("Alice : hi"), None);
     }
 
     #[test]

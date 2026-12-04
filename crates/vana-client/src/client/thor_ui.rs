@@ -3339,15 +3339,15 @@ impl Model {
     pub(super) fn pull_inbox(&mut self) -> bool {
         let (camp, gm) = super::thor_page::take_mail();
         let mut changed = false;
-        let mut reply = false;
+        let mut ops = Vec::new();
         for line in camp {
             if super::thor_page::apply_camp(&mut self.camp, &line) {
                 changed = true;
-                reply = true;
+                ops.extend(super::thor_page::reply_op(&line));
             }
         }
-        if reply {
-            self.fire_refresh(true, std::time::Instant::now());
+        if !ops.is_empty() {
+            self.fire_refresh(&ops, std::time::Instant::now());
         }
         if !gm.is_empty() {
             self.gm_lines.extend(gm);
@@ -3381,14 +3381,17 @@ impl Model {
 
     /// Puts a recognised word on the chat line. A stroke that has not finished is cancelled, so it
     /// cannot fall into the prompt. A word the line cannot take yet is kept until the prompt closes.
+    /// With a prompt already up the word was written for that prompt, and goes there.
     fn keep_chat_word(&mut self, w: Option<&mut super::World>) {
         if !self.ink_text.is_empty() {
-            // With a prompt already up, `commit_ink` would put the word in that prompt instead.
-            let placed = self.ask.is_none()
-                && matches!(self.commit_ink(w, false), InkCommit::Done)
-                && self.ink_text.is_empty();
+            if self.ask.is_some() {
+                self.take_ink_for_ask();
+                return;
+            }
+            let placed = matches!(self.commit_ink(w, false), InkCommit::Done) && self.ink_text.is_empty();
             if !placed {
-                self.chat_word = std::mem::take(&mut self.ink_text);
+                let word = std::mem::take(&mut self.ink_text);
+                park_word(&mut self.chat_word, &word);
                 self.live_from = 0;
                 self.clear_pad();
             }
@@ -3398,12 +3401,15 @@ impl Model {
         self.clear_ink();
     }
 
-    /// The prompt is gone. The word that was waiting for the chat line is back on the pad.
+    /// The prompt is gone. The word that was waiting for the chat line is back on the pad, ahead of
+    /// anything written since.
     fn restore_chat_word(&mut self) {
-        if self.chat_word.is_empty() || !self.ink_text.is_empty() {
+        if self.chat_word.is_empty() {
             return;
         }
+        let later = std::mem::take(&mut self.ink_text);
         self.ink_text = std::mem::take(&mut self.chat_word);
+        park_word(&mut self.ink_text, &later);
         self.live_from = 0;
         self.ink_wait = false;
         // ink_drop / ink_hold stay: a result for the strokes cancelled at open must not replace the word.
@@ -3499,30 +3505,23 @@ impl Model {
         super::thor_page::enqueue_says(&mut self.queued, lines, listen);
     }
 
-    /// One say when the chat gate is free, no sub-target prompt is up, and the player is not typing.
-    /// The line leaves the queue when it is handed to `textcmd`, unless that call refuses it.
-    /// A refusal (`>>`, or a typed filter that blocks the line) retries at most three times.
+    /// One say when the chat gate is free and no sub-target prompt is up. An open chat line does not
+    /// hold it: the say runs through textcmd with that line saved and put back.
+    /// What happened comes from textcmd itself (`Said`): sent leaves the queue, a full gate retries
+    /// at most three times, a blocked line is dropped at once, a handled one is never sent again.
     fn pump(&mut self, world: &mut super::World, now: std::time::Instant) -> bool {
         if self.say_hold.is_some_and(|t| now < t) {
             return false;
         }
-        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world), world.typing);
+        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world));
         if self.queued.is_empty() || !open {
             return false;
         }
         let line = self.queued[0].line.clone();
         let listen = self.queued[0].listen;
         let tries = self.queued[0].tries;
-        let log_from = world.chat.len();
-        let before = world.call_gate.get(&super::net::C2S_CHAT).copied();
-        super::textcmd::run(world, &line, super::textcmd::Mode::Typed);
-        let after = world.call_gate.get(&super::net::C2S_CHAT).copied();
-        let gate_moved = after.is_some() && after != before;
-        // New lines by absolute number, so a trim cannot hide a `>>` error. The echo is not matched.
-        let added = lines_after(&world.chat, log_from);
-        let added_ref: Vec<&str> = added.iter().map(String::as_str).collect();
-        let refused = super::thor_page::say_refused(gate_moved, &added_ref);
-        let step = super::thor_page::on_say(&line, listen, tries, refused);
+        let said = say_through_textcmd(world, &line);
+        let step = super::thor_page::on_say(&line, listen, tries, said);
         if step.retry {
             self.queued[0].tries = tries.saturating_add(1);
             self.say_hold = Some(now + std::time::Duration::from_secs(1));
@@ -3542,22 +3541,31 @@ impl Model {
             }
             return true;
         }
+        self.after_send(&line, step, now);
+        true
+    }
+
+    /// Bookkeeping once a queued line has left: a sent list replaces the spots and drops any armed
+    /// refresh (it is that refresh), a sent camp action waits for its own reply.
+    fn after_send(&mut self, line: &str, step: super::thor_page::SayStep, now: std::time::Instant) {
         if step.fresh {
             self.camp.fresh = true;
+            self.refresh_wait = None;
         }
         if step.arm {
             self.gm_lines.clear();
             super::thor_page::arm_gm_listen();
         }
-        if super::thor_page::camp_action(&line) {
-            self.refresh_wait = Some(super::thor_page::arm_refresh(now));
+        if step.sent
+            && let Some(op) = super::thor_page::camp_action(line)
+        {
+            self.refresh_wait = Some(super::thor_page::arm_refresh(now, op));
         }
-        true
     }
 
     /// Queues the one list refresh when its BC reply has arrived, or when the wait has run out.
-    fn fire_refresh(&mut self, reply: bool, now: std::time::Instant) -> bool {
-        if !super::thor_page::take_refresh(&mut self.refresh_wait, reply, now) {
+    fn fire_refresh(&mut self, reply_ops: &[String], now: std::time::Instant) -> bool {
+        if !super::thor_page::take_refresh(&mut self.refresh_wait, reply_ops, now) {
             return false;
         }
         self.enqueue(&[super::thor_page::REFRESH.to_string()], false);
@@ -3567,7 +3575,7 @@ impl Model {
     /// Sends the next queued line once the chat gate will take it. Called every frame, including idle ones.
     pub(super) fn flush_camp(&mut self, w: Option<&mut super::World>, now: std::time::Instant) -> bool {
         let Some(world) = w else { return false };
-        self.fire_refresh(false, now);
+        self.fire_refresh(&[], now);
         self.pump(world, now)
     }
 
@@ -3967,10 +3975,42 @@ impl Model {
     }
 }
 
-/// Lines pushed at or after absolute index `from`. A trim drops the oldest lines and keeps these
-/// numbers, so a `>>` error is still visible when the push itself crosses the log cap.
-fn lines_after(log: &super::combat::ChatLog, from: usize) -> Vec<String> {
-    (from..log.len()).filter_map(|k| log.timed(k).map(|(text, _)| text.0.clone())).collect()
+/// Adds a word to a parked one (space between), so a word already waiting is never replaced.
+fn park_word(parked: &mut String, word: &str) {
+    let word = word.trim();
+    if word.is_empty() {
+        return;
+    }
+    if !parked.is_empty() {
+        parked.push(' ');
+    }
+    parked.push_str(word);
+}
+
+/// `textcmd::run` for a queued say, keeping what it decided: a mod's command (`lua.takes`), the typed
+/// filters (`lua::filter_typed`), then `run_unfiltered` with the chat gate's answer from textcmd's
+/// hook. Same steps and order as `run` in Typed mode. An open chat line (text, caret, typing) is
+/// saved first and put back, so a mod reacting to the line cannot clear what the player is writing.
+fn say_through_textcmd(world: &mut super::World, line: &str) -> super::thor_page::Said {
+    let line = line.trim();
+    let open_line = world.typing.then(|| (world.chat_input.clone(), world.chat_caret, world.chat_anchor));
+    let taken = line.starts_with('/') && world.lua.takes(line);
+    let said = if taken {
+        world.lua.type_line(line);
+        super::thor_page::said(true, line, None, None)
+    } else {
+        let filtered = super::lua::filter_typed(world, line);
+        super::thor_page::take_chat_gate();
+        if let Some(f) = filtered.as_deref() {
+            super::textcmd::run_unfiltered(world, f, super::textcmd::Mode::Typed);
+        }
+        super::thor_page::said(false, line, filtered.as_deref(), super::thor_page::take_chat_gate())
+    };
+    if let Some((input, caret, anchor)) = open_line {
+        (world.chat_input, world.chat_caret, world.chat_anchor) = (input, caret, anchor);
+        world.typing = true;
+    }
+    said
 }
 
 /// True when a say packet will pass the chat gate. Matches `net::gate_open` (more than 1000 ms) and
@@ -5230,7 +5270,8 @@ mod tests {
         assert!(m.chat_word.is_empty());
         assert_eq!(m.preview_line(None, false), "Say: hello");
 
-        // A second prompt opened over the first does not put the chat word into the old prompt.
+        // A word written while a prompt is up was for that prompt. A second prompt opened over it
+        // hands the word to the first prompt (which closes), not to the chat line.
         let mut m = Model::new();
         m.handwriting = true;
         m.companion_up = true;
@@ -5238,8 +5279,9 @@ mod tests {
         m.ink_text = "hey".into();
         m.ask_text.clear();
         m.open_ask(None, thor_page::Ask::CampName, String::new());
-        assert_eq!(m.chat_word, "hey");
+        assert!(m.chat_word.is_empty(), "the prompt's word does not end up in chat");
         assert!(m.ask_text.is_empty());
+        assert!(m.ink_text.is_empty());
 
         // A word recognised during the prompt is on the prompt line, then submitted with it.
         let mut m = Model::new();
@@ -5322,21 +5364,66 @@ mod tests {
     }
 
     #[test]
-    fn a_trimmed_log_still_shows_a_refusal_without_matching_the_echo() {
-        // Past KEPT + DROP the push drops the oldest 1000. Counting held lines and skipping that
-        // many misses the new line. Absolute numbers still name it.
-        let mut log = super::super::combat::ChatLog::default();
-        for i in 0..9000 {
-            log.push(format!("line {i}"));
-        }
-        let from = log.len();
-        log.push(">> /say !botcamp add 1 3 --json");
-        log.push("...A command error occurred.");
-        let added = super::lines_after(&log, from);
-        assert_eq!(added.len(), 2, "the refusal is still there after the trim");
-        assert!(thor_page::say_refused(true, &added.iter().map(String::as_str).collect::<Vec<_>>()));
-        // The echo itself is not required. A moved gate and no `>>` line is a send.
-        assert!(!thor_page::say_refused(true, &[]));
+    fn a_manual_refresh_clears_the_wait_and_only_the_actions_reply_fires_it() {
+        let t0 = std::time::Instant::now();
+        let sent = |line: &str| thor_page::on_say(line, false, 0, thor_page::Said::Sent);
+        // Toggle A, then a manual Refresh goes out: that list is the refresh, nothing else is queued.
+        let mut m = Model::new();
+        let toggle = "/say !botcamp off gm-1 --json";
+        m.after_send(toggle, sent(toggle), t0);
+        assert_eq!(m.refresh_wait.as_ref().map(|w| w.op.as_str()), Some("off"));
+        let list = format!("/say {}", thor_page::REFRESH);
+        m.after_send(&list, sent(&list), t0);
+        assert!(m.refresh_wait.is_none(), "the manual list clears the armed wait");
+        assert!(m.camp.fresh);
+        assert!(!m.fire_refresh(&["list".into()], t0));
+        assert!(m.queued.is_empty(), "no second list");
+
+        // An action's wait ignores list replies and fires on its own op.
+        let mut m = Model::new();
+        m.after_send(toggle, sent(toggle), t0);
+        assert!(!m.fire_refresh(&["list".into()], t0), "a reply to an earlier list does not fire it");
+        assert!(m.queued.is_empty());
+        assert!(m.fire_refresh(&["off".into()], t0));
+        assert_eq!(m.queued.len(), 1);
+        assert!(m.queued[0].line.contains(thor_page::REFRESH));
+
+        // A line that did not go out arms nothing.
+        let mut m = Model::new();
+        m.after_send(toggle, thor_page::on_say(toggle, false, 0, thor_page::Said::Handled), t0);
+        assert!(m.refresh_wait.is_none(), "a mod took it: no reply is coming");
+    }
+
+    #[test]
+    fn a_parked_chat_word_is_never_overwritten() {
+        // 'hello' is parked by Goto. 'Bob' written for that prompt goes to the prompt when a second
+        // GM button opens another one, not over 'hello'.
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.companion_up = true;
+        m.ink_text = "hello".into();
+        m.open_ask(None, thor_page::Ask::Goto, String::new());
+        assert_eq!(m.chat_word, "hello");
+        m.ink_text = "Bob".into();
+        m.open_ask(None, thor_page::Ask::Bring, String::new());
+        assert_eq!(m.chat_word, "hello", "the parked word survives a second prompt");
+        assert!(m.ink_text.is_empty());
+        m.enter(None);
+        assert_eq!(m.ink_text, "hello", "the chat line gets its own word back, not the prompt's");
+
+        // A second word that the line cannot take joins the first instead of replacing it.
+        let mut m = Model::new();
+        m.chat_word = "hello".into();
+        m.ink_text = "there".into();
+        m.keep_chat_word(None);
+        assert_eq!(m.chat_word, "hello there");
+        // A word on the pad when the prompt closes does not keep the parked one away.
+        let mut m = Model::new();
+        m.chat_word = "hello".into();
+        m.ink_text = "again".into();
+        m.restore_chat_word();
+        assert_eq!(m.ink_text, "hello again");
+        assert!(m.chat_word.is_empty());
     }
 
     #[test]
