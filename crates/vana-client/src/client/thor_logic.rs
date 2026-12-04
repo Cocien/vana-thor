@@ -4,9 +4,13 @@
 const TEXT_MM: f32 = 2.6;
 /// Smallest control, in millimetres. 7 mm is about 48 dp.
 const MIN_MM: f32 = 7.0;
-pub const TAB_COUNT: u32 = 8;
+pub const TAB_COUNT: u32 = 9;
 /// Chat sits on the bottom edge, next to Keyboard.
 pub const CHAT_TAB: u8 = 7;
+/// GM commands (THOR6), in the bottom row's old "GM" slot.
+pub const GM_TAB: u8 = 6;
+/// Camp spots (THOR6), last on the bottom row.
+pub const CAMPS_TAB: u8 = 8;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
@@ -23,9 +27,9 @@ pub fn chip_slop_px(density: f32) -> f32 {
     8.0 * d
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
-pub const BOTTOM_TABS: [u8; 4] = [4, 7, 5, 6];
+pub const BOTTOM_TABS: [u8; 5] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB];
 
 /// L1/R1 steps along the bars: top row left to right, then the bottom row.
 pub fn step_frame(tab: u8, delta: i8) -> u8 {
@@ -82,7 +86,7 @@ pub struct ScreenLayout {
     pub portrait: bool,
     /// A side rail fits: landscape, not the menu fallback, and wide enough for a rail plus content.
     pub rails: bool,
-    /// One Menu button. The seven tabs are columns inside `body` (scrolled if they still will not fit).
+    /// One Menu button. The tabs are columns inside `body` (scrolled if they still will not fit).
     pub menu: bool,
 }
 
@@ -98,9 +102,11 @@ pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
     let size = [(pw / scale).round().max(1.0) as u32, (ph / scale).round().max(1.0) as u32];
     let (lw, lh) = (size[0] as f32, size[1] as f32);
     let portrait = ph > pw + 1.0;
-    // Two bars of `target` leave a page only when the panel is at least four targets tall, and four
-    // top tabs are each at least a target wide. Otherwise one Menu button, and the list fits in the page.
-    let menu = lh < target * 4.0 || lw < target * 4.0;
+    // Two bars of `target` leave a page only when the panel is at least four targets tall, and the
+    // tabs of the fuller bar (five on the bottom: Keyboard, Chat, Wiki, GM, Camps) are each at least a
+    // target wide. Otherwise one Menu button, and the list fits in the page.
+    let per_bar = TOP_TABS.len().max(BOTTOM_TABS.len()) as f32;
+    let menu = lh < target * 4.0 || lw < target * per_bar;
     let top = [0.0, 0.0, lw, target];
     let (bottom, body) = if menu {
         ([0.0, lh, lw, 0.0], [0.0, target, lw, (lh - target).max(1.0)])
@@ -176,7 +182,7 @@ pub fn bars(layout: &ScreenLayout) -> Bars {
     let t = layout.target;
     let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
     if !layout.menu {
-        let mut tabs = Vec::with_capacity(7);
+        let mut tabs = Vec::with_capacity(TAB_COUNT as usize);
         let top_w = lw / TOP_TABS.len() as f32;
         for (i, id) in TOP_TABS.iter().enumerate() {
             tabs.push((*id, [i as f32 * top_w, 0.0, top_w, t]));
@@ -196,7 +202,7 @@ pub fn bars(layout: &ScreenLayout) -> Bars {
         cols += 1;
     }
     let cell_w = body[2] / cols as f32;
-    let mut menu = Vec::with_capacity(7);
+    let mut menu = Vec::with_capacity(TAB_COUNT as usize);
     for i in 0..TAB_COUNT {
         let col = i % cols;
         let row = i / cols;

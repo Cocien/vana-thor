@@ -73,6 +73,14 @@ pub enum Wid {
     ChatLine(u16),
     ChatReply,
     ChatJump,
+    /// One GM command button. The id matches `thor_page::press_gm`.
+    Gm(u8),
+    /// One Camps header button.
+    Camp(u8),
+    /// One spot action. `sub` is on/off, radius down, radius up, or remove.
+    Spot(u8, u8),
+    /// A recent name on the GM page.
+    Pick(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -141,6 +149,8 @@ pub struct FocusIn {
     pub party: usize,
     pub items: usize,
     pub chips: usize,
+    /// Recent names drawn on the GM page, at most 6.
+    pub names: usize,
     pub quests: usize,
     pub cands: usize,
     /// Swipe suggestions drawn on the preview line.
@@ -178,6 +188,7 @@ impl Default for FocusIn {
             party: 6,
             items: 8,
             chips: 4,
+            names: 0,
             quests: 3,
             cands: 0,
             swipes: 0,
@@ -788,6 +799,15 @@ fn better(dir: Dir, src: [f32; 4], a: [f32; 4], b: [f32; 4]) -> bool {
     if beam_beats(dir, src, b, a) {
         return false;
     }
+    // Both in the beam: the nearer edge wins. A short full-width strip between two aligned
+    // rows (the wiki page on a short panel, under four bottom tabs) was scored by its centre
+    // and skipped, so the stick could not land on it.
+    if beams(dir, src, a) && beams(dir, src, b) {
+        let (am, bm) = (major(dir, src, a), major(dir, src, b));
+        if (am - bm).abs() > 0.5 {
+            return am < bm;
+        }
+    }
     weighted(dir, src, a) < weighted(dir, src, b)
 }
 
@@ -831,6 +851,11 @@ fn push(out: &mut Vec<Widget>, id: Wid, rect: [f32; 4]) {
 
 /// Focusable widgets for one page. Only what is on screen: a scrolled-away key is reached by the stick.
 pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
+    widgets_at(layout, page, &[])
+}
+
+/// `spots` carries each camp button's stable slot. An empty slice draws the header only.
+pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_page::SpotHit]) -> Vec<Widget> {
     let mut out = Vec::new();
     let frame = thor_logic::bars(layout);
     if let Some(r) = frame.menu_button {
@@ -869,9 +894,31 @@ pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
         4 => key_widgets(&mut out, layout, page),
         5 => wiki_widgets(&mut out, layout, page),
         thor_logic::CHAT_TAB => chat_widgets(&mut out, layout, page),
+        thor_logic::GM_TAB => gm_widgets(&mut out, layout, page),
+        thor_logic::CAMPS_TAB => camp_widgets(&mut out, layout, page, spots),
         _ => {}
     }
     out
+}
+
+fn gm_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    let (picks, buttons) = super::thor_page::gm_buttons(layout.body, layout.target, layout.gap, page.list_scroll, page.names);
+    for b in picks {
+        push(out, Wid::Pick(b.id), b.rect);
+    }
+    for b in buttons {
+        push(out, Wid::Gm(b.id), b.rect);
+    }
+}
+
+fn camp_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_page::SpotHit]) {
+    let (header, actions) = super::thor_page::camp_buttons(layout.body, layout.target, layout.gap, page.list_scroll, spots);
+    for b in header {
+        push(out, Wid::Camp(b.id), b.rect);
+    }
+    for b in actions {
+        push(out, Wid::Spot(b.id, b.sub), b.rect);
+    }
 }
 
 fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
@@ -1280,7 +1327,8 @@ mod tests {
         assert_eq!(ws[step(&ws, at(Wid::Tab(4)), Dir::Right).unwrap()].id, Wid::Tab(7));
         assert_eq!(ws[step(&ws, at(Wid::Tab(7)), Dir::Right).unwrap()].id, Wid::Tab(5));
         assert_eq!(ws[step(&ws, at(Wid::Tab(5)), Dir::Right).unwrap()].id, Wid::Tab(6));
-        assert!(step(&ws, at(Wid::Tab(6)), Dir::Right).is_none(), "the last bottom tab does not wrap");
+        assert_eq!(ws[step(&ws, at(Wid::Tab(6)), Dir::Right).unwrap()].id, Wid::Tab(8));
+        assert!(step(&ws, at(Wid::Tab(8)), Dir::Right).is_none(), "the last bottom tab does not wrap");
     }
 
     #[test]
