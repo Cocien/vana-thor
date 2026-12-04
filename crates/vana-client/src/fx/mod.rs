@@ -510,8 +510,8 @@ pub struct Instance {
     /// One of the weather's cloud layers over the sky (Registry::sky_layer): faded by Effects::sky_keep while the
     /// Sky setting's clouds (render/clouds.rs, ours) are drawn in its place.
     pub sky_layer: bool,
-    /// The sun's (1) or the moon's (2) lens flare among the weather's effects (sky_flare), dimmed by
-    /// Effects::sky_veil while the Sky setting's clouds cover them; 0 for anything else.
+    /// Among the weather's effects (sky_veil_kind): the sun's (1) or the moon's (2) lens flare, or the sun's disc and
+    /// glow (3), dimmed by Effects::sky_veil while the Sky setting's clouds cover them; 0 for anything else.
     pub veil: u8,
     /// In a weather's `star` folder (the stars, and the pole star whose key is its view depth): drawn under the Sky
     /// setting's clouds with the sky's elements (render::effects::sky_first; ours).
@@ -811,27 +811,31 @@ pub struct Audit {
 }
 
 /// How much of instance `x` shows under the Sky setting's clouds (ours): its weather weight (`keep` for retail's own
-/// cloud layers, else 1) and its lens flare's share (1 less the sun's or the moon's veil for theirs, else 1; slot
-/// VEIL).
+/// cloud layers, else 1) and its sky veil share (slot VEIL: 1 less the sun's veil for the sun's flare, disc and glow,
+/// 1 less the moon's for the moon's flare, else 1).
 fn sky_keep_of(x: &Instance, keep: f32, veil: [f32; 2]) -> (f32, f32) {
     let w = if x.sky_layer { keep } else { 1.0 };
     let v = match x.veil {
-        1 => 1.0 - veil[0],
+        1 | 3 => 1.0 - veil[0],
         2 => 1.0 - veil[1],
         _ => 1.0,
     };
     (w, v)
 }
 
-/// Whether weather generator `g` is the sun's (1) or the moon's (2) lens flare: a flare (draw kind 0x39) held at the
-/// sun (attach mode 0x0e: `lf01`, `lf02`) or the moon (0x0f: `kas1`), else 0. The sun's and moon's discs and the
-/// stars (sort keys 20000 and 50000) are drawn under the clouds instead (render::effects::sky_first); the flares
-/// (-10000) draw last, over everything (census of La Theine, Ronfaure, Gustaberg, Sarutabaruta and Qufim, 2026-12-04).
-fn sky_flare(g: &crate::dat::generator::Generator) -> u8 {
+/// What weather generator `g` is to the Sky setting's clouds' veil (ours): the sun's lens flare (1: draw kind 0x39
+/// held at the sun, attach mode 0x0e: `lf01`, `lf02`, `lf03`, `lf31`), the moon's (2: at the moon, 0x0f: `kas1`), the
+/// sun's disc and glow (3: anything else held at the sun: `sun0`, `sun1`, whose wide additive glow lights the clouds
+/// round the sun, so it stays over them and dims as a whole), else 0. The flares (key -10000) draw last, over
+/// everything; the flares' visible count (render/flare.wgsl) and the glow's fade (render/effects.wgsl) take slot
+/// VEIL. The moon's disc and halo and the stars go under the clouds pixel by pixel instead (render::effects::
+/// sky_first). Census of La Theine, Ronfaure, Gustaberg, Sarutabaruta and Qufim, 2026-12-04.
+fn sky_veil_kind(g: &crate::dat::generator::Generator) -> u8 {
     let flare = g.template().is_some_and(|op1| op1.byte(0x21) == 0x39);
     match g.attach_mode() {
         0x0e if flare => 1,
         0x0f if flare => 2,
+        0x0e => 3,
         _ => 0,
     }
 }
@@ -1968,6 +1972,22 @@ impl Effects {
         self.sky_veil = veil.map(|v| v.clamp(0.0, 1.0));
     }
 
+    /// The way from the eye to the sun and to the moon as the weather's effects place them (instances held at the sun,
+    /// attach mode 0x0e, and at the moon, 0x0f; a voyage turns them), None when none is placed (ours: the Sky
+    /// setting's veil, render/clouds.rs).
+    pub fn sky_dirs(&self) -> [Option<Vec3>; 2] {
+        let Some(eye) = self.last_frame.map(|f| f.eye) else { return [None; 2] };
+        let at = |mode: u8| {
+            self.insts.iter().flatten().find_map(|x| {
+                (x.mode == mode && matches!(x.owner, Owner::Weather(_)))
+                    .then_some(x.matrix?)
+                    .map(|m| m.w_axis.truncate() - eye)
+                    .filter(|d| d.length_squared() > 1.0)
+            })
+        };
+        [at(0x0e), at(0x0f)]
+    }
+
     /// FUN_1018d0e0: the tag of weather `number` in the zone object's table (+0x1d8).
     pub fn weather_tag(&self, number: u16) -> &'static str {
         crate::dat::weather::table_tag(self.weather_table, number)
@@ -2300,7 +2320,7 @@ impl Effects {
             de |= 0x83;
         }
         let sky_layer = in_weat && self.reg.sky_layer(src.0, &g);
-        let veil = if in_weat { sky_flare(&g) } else { 0 };
+        let veil = if in_weat { sky_veil_kind(&g) } else { 0 };
         let star = in_weat && self.reg.libs[src.0].tree.path(src.1).contains(&crate::dat::generator::fourcc("star"));
         let mslot = self.alloc_slot();
         self.serial = self.serial.wrapping_add(1);
@@ -4035,10 +4055,10 @@ fn sky_point(sun: bool, minute: f32, tilt: i16, eye: Vec3, voyage: Mat4) -> Vec3
 mod tests {
     use super::*;
 
-    /// The sun's and the moon's lens flares are found among La Theine's weather generators (lf01, lf02; kas1), and
-    /// nothing else there is: not the discs, the moon's halo, the stars or the cloud layers.
+    /// The sun's and the moon's lens flares and the sun's glow are found among La Theine's weather generators, and
+    /// nothing else there is: not the moon's disc or halo, the stars or the cloud layers.
     #[test]
-    fn sky_flares_are_the_sun_and_moon_flares() {
+    fn sky_veil_kinds_of_la_theine() {
         let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
         let file = crate::dat::zone::file_id(102);
         let Ok(lib) = index.read(file).and_then(|d| lib::Library::load(file, d)) else { return };
@@ -4049,16 +4069,19 @@ mod tests {
                 continue;
             }
             let Some(g) = lib.generator(n) else { continue };
-            let v = sky_flare(g);
+            let v = sky_veil_kind(g);
             let name = node.name().trim_end_matches(['\0', ' ']).to_string();
             let was = *found.entry(name.clone()).or_insert(v);
             assert_eq!(was, v, "{name}");
         }
-        for (name, want) in [("lf01", 1), ("lf02", 1), ("kas1", 2), ("sun0", 0), ("kasa", 0), ("moon", 0), ("star", 0)]
-        {
-            assert_eq!(found.get(name), Some(&want), "{name}: {found:?}");
+        let want = [("lf01", 1), ("lf02", 1), ("lf03", 1), ("lf31", 1), ("kas1", 2), ("sun0", 3), ("sun1", 3)];
+        for (name, k) in want.into_iter().chain([("kasa", 0), ("moon", 0), ("star", 0), ("cld1", 0)]) {
+            assert_eq!(found.get(name), Some(&k), "{name}: {found:?}");
         }
-        assert_eq!(found.values().filter(|v| **v != 0).count(), 3, "{found:?}");
+        // Any other glow held at the sun is a sun's (sun*); no other flare.
+        for (name, k) in &found {
+            assert!(*k == 0 || *k == 3 && name.starts_with("sun") || want.iter().any(|w| w.0 == name), "{name} {k}");
+        }
     }
 
     /// Retail's element walk (task bucket 0xb, each new element at its front): newest first. Within one tick the

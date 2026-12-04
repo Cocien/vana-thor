@@ -2158,6 +2158,12 @@ fn main() -> Result<()> {
                             {
                                 fx.voyage = v;
                             }
+                            // The sky veil (FFXI_SKY_CLOUDS) at once, toward where the effects put the sun and moon.
+                            if let Some(l) = l {
+                                let [s, m] = fx.sky_dirs();
+                                let v = zr.cloud_sky().veil_now(s.unwrap_or(-l.two[0]), m.unwrap_or(-l.two[2]));
+                                fx.set_sky_veil(v);
+                            }
                             fx.tick(&f, &fx::NoActors);
                             let mut e = gpu.device.create_command_encoder(&Default::default());
                             eg.update(gpu, &mut e, &mut fx, &f);
@@ -2323,9 +2329,9 @@ fn main() -> Result<()> {
                         let (fog_color, fog) =
                             l.map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
                         eg.ps2_accuracy = enhanced::Enhanced::from_env().is_ok_and(|e| e.gated(caps).ps2_accuracy);
-                        // The sky's clouds over retail's sky elements and under the rest, as the client draws them.
-                        let late = zr.clouds_late();
-                        eg.sky_first = late;
+                        // Retail's sky elements under the Sky setting's clouds, as the client draws them.
+                        let veil = zr.snap_sky(gpu, enc, color_tex);
+                        eg.sky_first = veil;
                         let ran = eg.draw_with_breaks(
                             gpu,
                             enc,
@@ -2336,28 +2342,23 @@ fn main() -> Result<()> {
                             [crate::render::NEAR, crate::render::FAR],
                             fog_color,
                             fog,
-                            if late { &[render::effects::SKY_BREAK] } else { &[] },
-                            &mut |enc, _| zr.draw_clouds(enc, color, depth),
+                            if veil { &[render::effects::SKY_BREAK] } else { &[] },
+                            &mut |enc, _| zr.draw_sky_veil(enc, color),
                         );
-                        if late && ran == 0 {
-                            zr.draw_clouds(enc, color, depth);
+                        if veil && ran == 0 {
+                            zr.draw_sky_veil(enc, color);
                         }
                         eg.water = None;
                         eg.sky_first = false;
                         Ok(())
                     };
                     // Twice: the effects write the point lights the scenery reads on the next frame.
-                    // The clouds go in the effects draw (its sky break), as the client draws them.
-                    let setup_fx = |g: &render::Gpu, r: &mut render::ZoneRenderer| {
-                        r.clouds_after_sky = true;
-                        setup(g, r)
-                    };
                     render::render_pngs_post(
                         &scene,
                         &[(&camera, out.as_path(), lighting), (&camera, out.as_path(), lighting)],
                         1600,
                         900,
-                        &setup_fx,
+                        &setup,
                         &mut post,
                     )?
                 }

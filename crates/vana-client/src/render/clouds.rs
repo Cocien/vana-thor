@@ -81,10 +81,10 @@ pub fn look_of_tag(tag: &str) -> Look {
         "bliz" => Look { cover: 0.8, soft: 0.28, scale: 0.3, deck: 0.9, dark: 0.35, speed: 2.6, wisp: 0.1, ..FAIR },
         // Thunder: dark towering cores in a dark deck.
         "thdr" => {
-            Look { cover: 0.72, soft: 0.18, scale: 0.26, deck: 0.82, dark: 0.66, core: 0.7, speed: 1.4, wisp: 0.2 }
+            Look { cover: 0.72, soft: 0.18, scale: 0.26, deck: 0.85, dark: 0.78, core: 0.7, speed: 1.4, wisp: 0.2 }
         }
         "bolt" => {
-            Look { cover: 0.82, soft: 0.18, scale: 0.26, deck: 0.85, dark: 0.77, core: 0.85, speed: 1.8, wisp: 0.15 }
+            Look { cover: 0.82, soft: 0.18, scale: 0.26, deck: 0.88, dark: 0.86, core: 0.85, speed: 1.8, wisp: 0.15 }
         }
         // Auroras, stellar glare, gloom and darkness: retail's own sky effects carry them; a thin few.
         "aura" | "ligt" => Look { cover: 0.15, ..FAIR },
@@ -274,11 +274,16 @@ impl Sky {
         dens * smoothstep(0.02, 0.16, up) * self.show * self.outdoors * smoothstep(0.0, 0.05, l.cover + l.deck)
     }
 
+    /// The sun's and the moon's veils as they would end up (Sky::veil, not eased: zone-shot's still frames).
+    pub fn veil_now(&self, sun: Vec3, moon: Vec3) -> [f32; 2] {
+        [sun, moon].map(|to| self.alpha_toward(to) * VEIL_MAX)
+    }
+
     /// The sun's and the moon's veils (Sky::veil) eased `dt` seconds toward the clouds' alpha toward each (`sun`,
     /// `moon`: the way to them, world, y down).
     pub fn veil_step(&mut self, sun: Vec3, moon: Vec3, dt: f32) {
         let step = dt.clamp(0.0, 0.5) * VEIL_RATE;
-        let goals = [sun, moon].map(|to| self.alpha_toward(to) * VEIL_MAX);
+        let goals = self.veil_now(sun, moon);
         for (v, goal) in self.veil.iter_mut().zip(goals) {
             *v = if *v < goal { (*v + step).min(goal) } else { (*v - step).max(goal) };
         }
@@ -517,6 +522,13 @@ pub struct Clouds {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
+    /// The sky veil (fs_veil): its pipeline and layout, and the scene kept before retail's sky elements (snap) with
+    /// its bind group.
+    veil_pipe: wgpu::RenderPipeline,
+    veil_layout: wgpu::BindGroupLayout,
+    before: Option<(wgpu::Texture, wgpu::TextureFormat, wgpu::BindGroup)>,
+    /// snap kept this frame's scene (veil draws only then).
+    snapped: bool,
 }
 
 impl Clouds {
@@ -563,6 +575,24 @@ impl Clouds {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let veil_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("sky veil"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let veil_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("sky veil"),
+            bind_group_layouts: &[Some(&layout), Some(&veil_layout)],
+            immediate_size: 0,
+        });
         // Over the dome by the clouds' alpha; the scene's alpha kept.
         let blend = wgpu::BlendState {
             color: wgpu::BlendComponent {
@@ -597,6 +627,32 @@ impl Clouds {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_clouds"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: scene,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        // The veil: no depth test (where only scenery is, the scene is the same before and after the sky elements).
+        let veil_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky veil"),
+            layout: Some(&veil_pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_clouds"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_veil"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: scene,
@@ -659,7 +715,73 @@ impl Clouds {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
             ],
         });
-        Self { pipeline, uniform, group }
+        Self { pipeline, uniform, group, veil_pipe, veil_layout, before: None, snapped: false }
+    }
+
+    /// Keeps the scene in `tex` as it is before retail's sky elements are drawn (veil puts them under the clouds),
+    /// read through a view of `format` (the format the clouds draw in). False, and nothing kept, when `tex` can't be
+    /// copied or `format` isn't one of its own.
+    pub fn snap(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        tex: &wgpu::Texture,
+        format: wgpu::TextureFormat,
+    ) -> bool {
+        let same = format == tex.format() || format.remove_srgb_suffix() == tex.format().remove_srgb_suffix();
+        self.snapped = tex.usage().contains(wgpu::TextureUsages::COPY_SRC) && same;
+        if !self.snapped {
+            return false;
+        }
+        if self
+            .before
+            .as_ref()
+            .is_none_or(|(t, f, _)| t.size() != tex.size() || t.format() != tex.format() || *f != format)
+        {
+            let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("sky veil before"),
+                size: tex.size(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: tex.format(),
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: if format == tex.format() { &[] } else { std::slice::from_ref(&format) },
+            });
+            let view = t.create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() });
+            let g = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("sky veil before"),
+                layout: &self.veil_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }],
+            });
+            self.before = Some((t, format, g));
+        }
+        let Some((t, _, _)) = &self.before else { return false };
+        encoder.copy_texture_to_texture(tex.as_image_copy(), t.as_image_copy(), tex.size());
+        true
+    }
+
+    /// What retail's sky elements added since snap, under the clouds pixel by pixel, into `color` (the view of snap's
+    /// texture in its format); nothing without a snap this frame. Its uniform is the frame's (prepare).
+    pub fn veil(&self, encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView) {
+        let Some((_, _, before)) = self.before.as_ref().filter(|_| self.snapped) else { return };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sky veil"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.veil_pipe);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_bind_group(1, before, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Writes this frame's uniform; false when nothing shows (then `draw` must not run).
@@ -872,6 +994,79 @@ mod tests {
         }
         assert_eq!(checked, 27);
         assert!(worst < 0.05, "worst difference {worst}");
+    }
+
+    /// The sky veil: what was drawn after the snap shows by 1 less the clouds' alpha (a star under a thick deck goes,
+    /// in a gap it stays), and where nothing was drawn the scene is unchanged to the byte.
+    #[test]
+    fn veil_hides_what_the_sky_drew() {
+        use super::super::scenefx::test_util::filled;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let size = [64u32, 64];
+        let row = size[0] as usize * 4;
+        let mut clouds = Clouds::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        let mut worst = 0.0f32;
+        for (tag, clock) in [("suny", 30.0), ("suny", 95.0), ("thdr", 30.0), ("clod", 210.0)] {
+            let look = Vec3::new(0.2, -0.9, 0.3);
+            let s = Sky::full(tag, 102, 2, clock);
+            let fr = frame(look, Vec3::splat(0.5), Vec3::ONE);
+            assert!(clouds.prepare(&gpu, Some(&fr), &s));
+            let (tex, view) = filled(&gpu, size, |_, _| [100, 120, 140, 255]);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            assert!(clouds.snap(&gpu, &mut enc, &tex, wgpu::TextureFormat::Rgba8Unorm));
+            gpu.queue.submit([enc.finish()]);
+            // A white star over the four centre pixels, after the snap.
+            for (x, y) in [(31u32, 31u32), (32, 31), (31, 32), (32, 32)] {
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &[255, 255, 255, 255],
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+                    wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
+            }
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            clouds.veil(&mut enc, &view);
+            let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (row * size[1] as usize) as u64,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(row as u32),
+                        rows_per_image: Some(size[1]),
+                    },
+                },
+                wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            );
+            gpu.queue.submit([enc.finish()]);
+            buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+            let data = buf.slice(..).get_mapped_range().unwrap();
+            for y in 0..size[1] as usize {
+                for x in 0..size[0] as usize {
+                    let p = &data[y * row + x * 4..y * row + x * 4 + 3];
+                    if !(31..=32).contains(&x) || !(31..=32).contains(&y) {
+                        assert_eq!(p, [100, 120, 140], "{tag} {clock}: unchanged at {x},{y}");
+                    }
+                }
+            }
+            // The star's red: 100 + 155 x (1 - alpha), alpha as the CPU has it toward the centre.
+            let red = f32::from(data[31 * row + 31 * 4]);
+            let want = 100.0 + 155.0 * (1.0 - s.alpha_toward(look));
+            worst = worst.max((red - want).abs() / 155.0);
+        }
+        assert!(worst < 0.08, "worst {worst}");
     }
 
     /// The noise tiles: its first and last columns and rows are neighbours.

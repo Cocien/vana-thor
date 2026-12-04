@@ -368,6 +368,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
     el[b + E_CTRL] = 0u;
     set_ef(b, E_FADE, 1.0);
     let parent = el[b + E_PARENT];
+    // Ours: the sun's disc and glow under the Sky setting's clouds (slot VEIL, 1 for everything else; the flares take
+    // it in their visible count, render/flare.wgsl).
+    if (parent != NONE && el[b + E_KIND] != DK_FLARE) { set_ef(b, E_FADE, slot_f(parent, S_VEIL)); }
     let old_pos = ev3(b, E_POS);
     var kill = 0u;
     // Op 0x60's additions to the screen flash (B, G, R bytes, saturating as FUN_10014f90 does).

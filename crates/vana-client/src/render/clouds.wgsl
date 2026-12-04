@@ -83,14 +83,30 @@ fn wisps(ray: vec3<f32>, upc: f32) -> f32 {
     // Along the wind (x) stretched, across it (y) tight.
     let q = vec2<f32>(p.x * cos(a) + p.y * sin(a), -p.x * sin(a) + p.y * cos(a));
     let s = c.shape.z * 0.4;
-    let streak = textureSample(noise, nsamp, vec2<f32>(q.x * s * 0.12, q.y * s * 0.9) + c.high.xy).g;
-    let patches = textureSample(noise, nsamp, p * s * 0.18 + c.high.yx * 0.5).b;
-    return smoothstep(0.45, 0.9, streak) * smoothstep(0.38, 0.72, patches);
+    let streak = textureSample(noise, nsamp, vec2<f32>(q.x * s * 0.3, q.y * s * 2.2) + c.high.xy).g;
+    let patches = textureSample(noise, nsamp, p * s * 0.7 + c.high.yx * 0.5).r;
+    return smoothstep(0.45, 0.9, streak) * smoothstep(0.5, 0.78, patches);
 }
 
 @fragment
 fn fs_clouds(in: CloudOut) -> @location(0) vec4<f32> {
-    let far = c.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    return clouds_at(in.ndc);
+}
+
+// The scene as it was before retail's sky elements (the stars, the moon) were drawn over it (clouds.rs Clouds::snap).
+@group(1) @binding(0) var before: texture_2d<f32>;
+
+// The sky veil (clouds.rs Clouds::veil): over the scene with the sky elements, the scene without them by the clouds'
+// alpha, so what they added shows only where the clouds let it through. Where they drew nothing the two are the same.
+@fragment
+fn fs_veil(in: CloudOut) -> @location(0) vec4<f32> {
+    let a = clouds_at(in.ndc).a;
+    return vec4<f32>(textureLoad(before, vec2<i32>(in.clip.xy), 0).rgb, a);
+}
+
+// The clouds' colour (gamma or linear as the target wants) and alpha at `ndc`.
+fn clouds_at(ndc: vec2<f32>) -> vec4<f32> {
+    let far = c.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
     let ray = normalize(far.xyz / far.w - c.eye.xyz);
     let up = -ray.y;
     // The texture is sampled with its own derivatives everywhere (no early return before the samples), so the

@@ -745,7 +745,7 @@ pub struct EffectsGpu {
     /// Enhanced Graphics' PS2 Accuracy (ours): a zone's additive ripple layer drawn after the tint over it (ps2_ripples).
     pub ps2_accuracy: bool,
     /// Ours (the Sky setting's clouds, render/clouds.rs): retail's sky items first (sky_first), so the caller's break
-    /// keyed SKY_BREAK draws the clouds over them and under every other effect.
+    /// keyed SKY_BREAK puts them under the clouds (the veil) before every other effect is drawn.
     pub sky_first: bool,
     back: wgpu::Buffer,
     parts: wgpu::Buffer,
@@ -3104,26 +3104,26 @@ fn floor_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::R
     })
 }
 
-/// The next break (from `next`) farther than an item at `key`, if any: breaks are back to front, so it is `next`
-/// when its key is larger.
 /// The sort key a sky element carries in retail's data, or more: the stars 50000, the weather's cloud layers 30000 and
-/// 40000, the sun's disc and the moon 20000 (their lens flares are -10000, drawn last over everything). Every other
-/// element's key is its view depth, which the draw table clamps to 512.
+/// 40000, the sun's disc and glow and the moon 20000 (their lens flares are -10000, drawn last over everything). Every
+/// other element's key is its view depth, which the draw table clamps to 512.
 pub const SKY_KEY: f32 = 10000.0;
 
 /// The break key that draws a pass between the sky elements and the rest (sky_first): after the sky's, before any
 /// other item and any other break (all keyed by view depth).
 pub const SKY_BREAK: f32 = f32::MAX / 2.0;
 
-/// `items` with the sky's elements (key SKY_KEY or more, or in a weather's `star` folder: the pole star's key is its
-/// view depth) first, keyed f32::MAX so a SKY_BREAK break comes after them
-/// and before the rest; each group keeps its order. Retail's table already puts them in its first bucket (clamped to
-/// 512), mixed only with effects farther than that, which then come after the clouds.
+/// `items` with the sky's elements first, keyed f32::MAX so a SKY_BREAK break (the Sky setting's veil, render/
+/// clouds.rs: what they drew put under the clouds) comes after them and before the rest; each group keeps its order.
+/// The sky's: key SKY_KEY or more but the sun's disc and glow (fx sky_veil_kind 3: its wide glow lights the clouds
+/// round the sun, so it stays over them, dimmed as a whole), and the weather's `star` folder (its pole star is keyed
+/// by its view depth). Retail's table already puts them in its first bucket (clamped to 512), mixed only with effects
+/// farther than that, which then come after the break.
 fn sky_first(fx: &Effects, items: Vec<(f32, u32)>) -> Vec<(f32, u32)> {
     sky_first_by(items, |e| {
         e & crate::fx::TRAIL_ITEM == 0
             && fx.elems.get(e as usize).and_then(|c| c.as_ref()).is_some_and(|c| {
-                c.key >= SKY_KEY || fx.insts.get(c.inst).and_then(|x| x.as_ref()).is_some_and(|x| x.star)
+                fx.insts.get(c.inst).and_then(|x| x.as_ref()).is_some_and(|x| x.star || c.key >= SKY_KEY && x.veil != 3)
             })
     })
 }
@@ -3137,6 +3137,8 @@ fn sky_first_by(items: Vec<(f32, u32)>, sky: impl Fn(u32) -> bool) -> Vec<(f32, 
     first
 }
 
+/// The next break (from `next`) farther than an item at `key`, if any: breaks are back to front, so it is `next`
+/// when its key is larger.
 fn break_before(breaks: &[f32], next: usize, key: f32) -> Option<usize> {
     breaks.get(next).filter(|&&b| b > key).map(|_| next)
 }
