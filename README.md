@@ -96,7 +96,7 @@ SDK with NDK 27.1.12297006 (`ANDROID_HOME`, `ANDROID_NDK_HOME`). See [android/RE
 
 ```
 release/build-android-apk.sh                                   # debug-signed, for quick tests
-VANA_ANDROID_APK_VARIANT=release VANA_ANDROID_RELEASE_TAG=thor-0.1.0 \
+VANA_ANDROID_APK_VARIANT=release VANA_ANDROID_RELEASE_TAG=thor-0.3.3 \
   release/build-android-apk.sh                                 # signed release
 ```
 
@@ -119,12 +119,29 @@ git merge upstream/android     # on a branch; resolve, build, test on the Thor
 `upstream` is arusiasotto/vana-client with pushing disabled. The Thor changes stay small and in their own files so
 these merges stay easy.
 
-## Roadmap
+## Status and roadmap
 
-- **0.1** – bottom-screen companion: Map, Gear, Party. *(testing)*
-- **Next** – an on-screen keyboard on the bottom screen that types into the game's chat line (channel toggle, Enter
-  sends), so Android's keyboard no longer covers the game, plus a row of recent and pinned `/` commands.
-- **Then** – a GM page on the bottom screen: the GM Tools command list and NM spawn picker.
+**Released (test builds on the Releases page):**
+- **0.1–0.2** – bottom-screen companion: Map (mob, NM and party dots), Gear with character stats, Party, Items with
+  gil, a BG-Wiki tab, retail-style framed tabs.
+- **0.3.0** – controller control of the bottom screen (Select + R3), handwriting input (beta, off by default),
+  on-screen keyboard that types into the game's chat line.
+- **0.3.1–0.3.2** – space-bar row, swipe typing with guess chips, the map shows every zone's map without its key
+  item, closer zoom, the NM filter works on its own, NM names drawn above the player arrow.
+- **0.3.3** – touch handling rebuilt (fast and two-thumb typing, rollover, multi-touch), slow map pinch zooms.
+
+**In progress (0.3.4):**
+- Chat tab with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts and
+  Reply.
+- Quick-command chips (`/sea all`, `/pcmd leave`, …): tap sends, long-press to edit or pin; a swipe trail.
+- GM page and Camps tab (mark, list and toggle bot camp spots via the server's `!botcamp`).
+- Smoother Items scrolling with a Sort button; NMs shown out to Wide Scan range with distances.
+- Trying the phone's own keyboard (Gboard etc.) on the bottom screen.
+
+**Later:** a Fight tab (gauges, alerts, swing timer), touch hotbars, treasure pool, and an optional Modern look.
+
+Release builds number their Android `versionCode` from the tag (`thor-x.y.z` → x·10000 + y·100 + z), so an older
+build can't be installed over a newer one.
 
 ## License and credits
 
