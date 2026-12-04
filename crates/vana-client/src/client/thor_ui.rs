@@ -130,6 +130,26 @@ enum Kind {
     Cand(u8),
     /// One of the three swipe suggestions.
     Swipe(u8),
+    /// Action row under a long-pressed chip.
+    ChipEdit,
+    ChipPinToggle,
+    ChipDismiss,
+    ChipUndoPin,
+}
+
+/// The row under a long-pressed chip. Nothing is edited or pinned until a button is tapped.
+#[derive(Clone)]
+struct ChipAction {
+    cmd: String,
+    from_pin: bool,
+    anchor: [f32; 4],
+}
+
+/// An unpin that can be put back until `until`. No extra confirm, including a default.
+struct ChipUndo {
+    cmd: String,
+    index: usize,
+    until: std::time::Instant,
 }
 
 pub struct WikiCmd {
@@ -157,15 +177,26 @@ pub struct Model {
     swallowed: BTreeSet<i32>,
     /// When the current click went down. Empty during a pinch, so a resting pair is not a held key.
     down_at: Option<std::time::Instant>,
-    /// The hold already crossed the pin time, so it is not offered again until the finger lifts.
+    /// The hold already opened the action row, so it is not offered again until the finger lifts.
     long_armed: bool,
-    /// The long press ran a command. The release is not also a tap.
+    /// The long press opened the row. The release is not also a tap.
     long_sent: bool,
-    /// A chip hold already put the command in the line. The lift does not also send it.
+    /// Edit was chosen from the action row. The lift does not also send.
+    /// Read by the frame stamp and by tests.
     chip_edited: bool,
+    /// The finger left the press origin at all. A long-press then does not open the row.
+    chip_drift: bool,
     /// Last chip gesture: 0 none, 1 sent, 2 edited, 3 pinned. Not drawn.
     chip_did: u8,
+    /// Action row under a chip, and the buttons hit before the keys.
+    chip_action: Option<ChipAction>,
+    chip_buttons: Vec<([f32; 4], Kind)>,
+    /// Undo for the unpin that just happened.
+    chip_undo: Option<ChipUndo>,
+    /// Layout size from the last frame, so the action row stays on the companion.
+    layout_size: [f32; 2],
     /// The line a chip tap just queued behind Enter. That Enter sends it without handwriting.
+    /// The next model pass clears it, so a swallowed Enter cannot drop a later word.
     bare_line: Option<String>,
     gear: Option<u8>,
     help: Option<(u16, u8, u8, bool)>,
@@ -365,7 +396,12 @@ impl Model {
             long_armed: false,
             long_sent: false,
             chip_edited: false,
+            chip_drift: false,
             chip_did: 0,
+            chip_action: None,
+            chip_buttons: Vec::new(),
+            chip_undo: None,
+            layout_size: [0.0; 2],
             bare_line: None,
             gear: None,
             help: None,
@@ -473,6 +509,9 @@ impl Model {
             (self.shift as u64) | ((self.caps as u64) << 1) | ((self.sym as u64) << 2) | ((self.sort_name as u64) << 3);
         h ^= self.search.len() as u64 ^ self.tell.as_ref().map(|s| s.len() as u64).unwrap_or(0) << 8;
         h ^= self.recent.len() as u64 ^ (self.pins.len() as u64) << 4 ^ (self.search_on as u64) << 12;
+        h ^= (self.chip_action.is_some() as u64) << 26
+            ^ (self.chip_undo.is_some() as u64) << 27
+            ^ (self.chip_edited as u64) << 28;
         h ^= (self.menu_open as u64) << 20;
         h ^= self.filters as u64;
         h ^= (self.gear_scroll as u32) as u64 ^ ((self.bag_scroll as u32) as u64) << 8;
@@ -512,7 +551,7 @@ impl Model {
     /// Pulls pinned and recent commands out of config once, then folds in newly sent ones.
     pub fn absorb(&mut self, cmds: Vec<String>, cfg: &mut crate::config::Config) {
         if !self.loaded {
-            let (pins, ready) = thor_logic::seed_pins(&cfg.thor_pins, cfg.thor_pins_ready);
+            let (pins, ready) = thor_logic::seed_pins(&cfg.thor_pins, cfg.thor_pins_ready, cfg.thor_quick_prior);
             let mut recent = thor_logic::load_recents(&cfg.thor_recent);
             // A command that is already pinned is not also a recent chip.
             recent.retain(|r| !pins.iter().any(|p| p == r));
@@ -521,12 +560,7 @@ impl Model {
             self.recent = recent;
             self.loaded = true;
             if dirty {
-                cfg.thor_pins = self.pins.clone();
-                cfg.thor_pins_ready = ready;
-                cfg.thor_recent = self.recent.clone();
-                if let Err(e) = cfg.save() {
-                    log::warn!("thor: saving quick commands: {e:#}");
-                }
+                self.persist_quick(cfg, ready);
             }
         }
         let mut changed = false;
@@ -545,10 +579,7 @@ impl Model {
             changed = true;
         }
         if changed {
-            cfg.thor_recent = self.recent.clone();
-            if let Err(e) = cfg.save() {
-                log::warn!("thor: saving recent commands: {e:#}");
-            }
+            self.persist_quick(cfg, cfg.thor_pins_ready);
         }
     }
 
@@ -575,6 +606,10 @@ impl Model {
         span: &mut f32,
         now: std::time::Instant,
     ) -> bool {
+        // A chip Enter from the previous frame has had its chance. A later Enter must not drop ink.
+        self.layout_size = [layout[0] as f32, layout[1] as f32];
+        self.retire_bare();
+        self.expire_chip_undo(now);
         self.note_handwriting(cfg.thor_handwriting);
         self.ink_wifi = cfg.thor_ink_wifi;
         self.note_swipe(cfg.thor_swipe);
@@ -668,15 +703,18 @@ impl Model {
         }
         let is_primary = self.primary == Some(id);
         let click = self.down_at.is_some();
-        let (delta, moved) = {
+        let (delta, moved, left_origin) = {
             let Some(c) = self.contacts.get_mut(&id) else { return };
             let delta = [pos[0] - c.pos[0], pos[1] - c.pos[1]];
             c.pos = pos;
             if dist2(pos, c.origin) > SLIDE_PX {
                 c.moved = true;
             }
-            (delta, c.moved)
+            (delta, c.moved, dist2(pos, c.origin) > 0.5)
         };
+        if is_primary && left_origin {
+            self.chip_drift = true;
+        }
         if is_primary && click && self.pinch.is_none() {
             let p = thor_logic::to_layout(pos, screen, layout);
             if self.inking {
@@ -722,6 +760,9 @@ impl Model {
         let click = self.down_at.is_some();
         // A batch can be down then up, with no move in between. The lift is still a flick.
         let moved = contact.moved || dist2(pos, contact.origin) > SLIDE_PX;
+        if dist2(pos, contact.origin) > 0.5 {
+            self.chip_drift = true;
+        }
         if was_primary && click && self.pinch.is_none() && moved {
             let delta = [pos[0] - contact.pos[0], pos[1] - contact.pos[1]];
             if delta[0].abs() > 0.01 || delta[1].abs() > 0.01 {
@@ -735,6 +776,7 @@ impl Model {
             self.primary = None;
             self.down_at = None;
             self.long_armed = false;
+            self.chip_drift = false;
             if click {
                 self.back_at = None;
             }
@@ -759,6 +801,8 @@ impl Model {
         self.long_armed = false;
         self.long_sent = false;
         self.chip_edited = false;
+        self.chip_drift = false;
+        self.close_chip_menu();
         self.back_at = None;
     }
 
@@ -776,6 +820,8 @@ impl Model {
         self.long_armed = false;
         self.long_sent = false;
         self.chip_edited = false;
+        self.chip_drift = false;
+        self.close_chip_menu();
         let fingers: Vec<i32> = self.contacts.iter().filter(|(_, c)| !is_stylus(c.tool)).map(|(id, _)| *id).collect();
         for id in fingers {
             self.contacts.remove(&id);
@@ -818,6 +864,7 @@ impl Model {
         self.long_armed = false;
         self.long_sent = false;
         self.chip_edited = false;
+        self.chip_drift = false;
         let p = thor_logic::to_layout(pos, screen, layout);
         let on_pad = self.handwriting && self.write && self.tab == 4 && in_rect(p, self.pad_rect);
         let palm = on_pad && self.stylus_held() && !is_stylus(tool);
@@ -831,6 +878,10 @@ impl Model {
             self.press = self.hit(p);
             self.swipe_ptr = id;
             self.arm_swipe(p, now);
+        }
+        // A press that is not one of the row's buttons dismisses it. Undo goes with it.
+        if !self.press.is_some_and(is_chip_button) {
+            self.close_chip_menu();
         }
     }
 
@@ -864,6 +915,7 @@ impl Model {
         self.down_at = None;
         self.long_armed = false;
         self.long_sent = false;
+        self.chip_drift = false;
         // That click is finished. The finger now down can delete on its own lift.
         self.back_at = None;
     }
@@ -903,7 +955,7 @@ impl Model {
     }
 
     /// A tap, or a rollover. Back deletes once here; the hold-repeat path is the frame tick.
-    /// A chip lift sends, edits, or pins from how long the finger was down.
+    /// A chip lift sends. The action row is a separate tap.
     fn type_unmoved(
         &mut self,
         pos: [f32; 2],
@@ -914,50 +966,33 @@ impl Model {
         screen: [u32; 2],
         cfg: &mut crate::config::Config,
     ) {
+        if let Some(kind) = self.press
+            && is_chip_button(kind)
+        {
+            self.press = None;
+            self.chip_menu_act(kind, w, cfg, now);
+            return;
+        }
         if self.long_sent {
             self.press = None;
             return;
         }
         let held_ms = self.down_at.map(|t| now.saturating_duration_since(t).as_millis() as u64).unwrap_or(0);
         if self.chip_text(self.press).is_some() {
-            if held_ms >= thor_logic::CHIP_PIN_MS {
-                if !self.chip_edited {
+            let scrolling = self.keys_overflow && self.chip_drift;
+            match thor_logic::chip_gesture(held_ms, self.chip_drift, scrolling) {
+                thor_logic::ChipGesture::Send => {
                     if let Some(cmd) = self.chip_text(self.press) {
-                        self.chip_edited = true;
-                        self.use_chip(&cmd, false, w.as_deref_mut());
+                        self.use_chip(&cmd, true, w);
                     }
                 }
-                let took = match self.press {
-                    Some(Kind::Recent(i)) => {
-                        self.pin(i, cfg);
-                        true
-                    }
-                    Some(Kind::Pin(i)) => {
-                        self.unpin(i, cfg);
-                        true
-                    }
-                    _ => false,
-                };
-                self.press = None;
-                if took {
-                    self.long_sent = true;
-                    self.long_armed = true;
-                    self.chip_did = 3;
-                }
-                return;
-            }
-            if self.chip_edited || held_ms >= thor_logic::CHIP_EDIT_MS {
-                if !self.chip_edited {
-                    if let Some(cmd) = self.chip_text(self.press) {
-                        self.chip_edited = true;
-                        self.use_chip(&cmd, false, w);
+                thor_logic::ChipGesture::Menu => {
+                    // The lift crossed the hold with no frame in between. Open the row, do not send.
+                    if self.chip_action.is_none() {
+                        self.open_chip_menu();
                     }
                 }
-                self.press = None;
-                return;
-            }
-            if let Some(cmd) = self.chip_text(self.press) {
-                self.use_chip(&cmd, true, w);
+                thor_logic::ChipGesture::Ignore => {}
             }
             self.press = None;
             return;
@@ -1050,6 +1085,7 @@ impl Model {
         self.press = None;
         self.down_at = None;
         self.long_armed = false;
+        self.chip_drift = false;
     }
 
     fn end_pinch_if_broken(&mut self) {
@@ -1065,8 +1101,8 @@ impl Model {
     fn tick_hold(
         &mut self,
         now: std::time::Instant,
-        mut w: Option<&mut super::World>,
-        cfg: &mut crate::config::Config,
+        w: Option<&mut super::World>,
+        _cfg: &mut crate::config::Config,
     ) -> bool {
         let Some(start) = self.down_at else { return false };
         let Some(id) = self.primary else { return false };
@@ -1075,32 +1111,15 @@ impl Model {
         }
         let held = now.saturating_duration_since(start);
         let held_ms = held.as_millis() as u64;
-        // A hold fills the line while the finger is still down, so the lift is not a send.
-        if !self.chip_edited && held_ms >= thor_logic::CHIP_EDIT_MS {
-            if let Some(cmd) = self.chip_text(self.press) {
-                self.chip_edited = true;
-                self.use_chip(&cmd, false, w.as_deref_mut());
+        // The hold changes nothing. At 500 ms a still finger opens the row; a moving one never does.
+        if self.chip_text(self.press).is_some() {
+            let scrolling = self.keys_overflow && self.chip_drift;
+            if thor_logic::chip_gesture(held_ms, self.chip_drift, scrolling) == thor_logic::ChipGesture::Menu
+                && !self.long_armed
+            {
+                self.open_chip_menu();
             }
-        }
-        if !self.long_armed && held_ms >= thor_logic::CHIP_PIN_MS {
-            self.long_armed = true;
-            let took = match self.press {
-                Some(Kind::Recent(i)) => {
-                    self.pin(i, cfg);
-                    true
-                }
-                Some(Kind::Pin(i)) => {
-                    self.unpin(i, cfg);
-                    true
-                }
-                _ => false,
-            };
-            if took {
-                self.press = None;
-                self.long_sent = true;
-                self.chip_did = 3;
-                return true;
-            }
+            return false;
         }
         if !self.long_sent && matches!(self.press, Some(Kind::Back)) {
             let gap =
@@ -1361,6 +1380,9 @@ impl Model {
     }
 
     fn hit(&self, p: [f32; 2]) -> Option<Kind> {
+        if let Some((_, k)) = self.chip_buttons.iter().rev().find(|(r, _)| in_rect(p, *r)) {
+            return Some(*k);
+        }
         self.hits
             .iter()
             .rev()
@@ -1368,33 +1390,135 @@ impl Model {
             .map(|(_, k)| *k)
     }
 
-    fn pin(&mut self, i: u8, cfg: &mut crate::config::Config) {
-        let Some(cmd) = self.recent.get(i as usize).cloned() else { return };
-        if !self.pins.iter().any(|p| p == &cmd) {
-            self.pins.insert(0, cmd.clone());
-            self.pins.truncate(16);
-        }
-        // It is a pin now, so it is not also a recent chip.
-        self.recent.retain(|r| r != &cmd);
+    /// Writes the pin row. Tests skip the file so a gesture check cannot replace the player's config.
+    fn persist_quick(&self, cfg: &mut crate::config::Config, ready: bool) {
         cfg.thor_pins = self.pins.clone();
-        cfg.thor_pins_ready = true;
         cfg.thor_recent = self.recent.clone();
+        cfg.thor_pins_ready = ready;
+        if cfg!(test) {
+            return;
+        }
         if let Err(e) = cfg.save() {
-            log::warn!("thor: saving pinned commands: {e:#}");
+            log::warn!("thor: saving quick commands: {e:#}");
         }
     }
 
-    fn unpin(&mut self, i: u8, cfg: &mut crate::config::Config) {
-        let i = i as usize;
-        if i >= self.pins.len() {
-            return;
+    fn open_chip_menu(&mut self) {
+        let Some(kind) = self.press else { return };
+        let Some(cmd) = self.chip_text(Some(kind)) else { return };
+        let anchor = self
+            .hits
+            .iter()
+            .find(|(_, k)| *k == kind)
+            .map(|(r, _)| *r)
+            .unwrap_or([0.0, 0.0, 160.0, 36.0]);
+        self.chip_action = Some(ChipAction { cmd, from_pin: matches!(kind, Kind::Pin(_)), anchor });
+        self.long_armed = true;
+        self.long_sent = true;
+        self.layout_chip_buttons();
+    }
+
+    fn layout_chip_buttons(&mut self) {
+        self.chip_buttons.clear();
+        let Some(action) = &self.chip_action else { return };
+        let undo = self.chip_undo.is_some();
+        let kinds: Vec<Kind> = if undo {
+            vec![Kind::ChipUndoPin, Kind::ChipDismiss]
+        } else {
+            vec![Kind::ChipEdit, Kind::ChipPinToggle, Kind::ChipDismiss]
+        };
+        let bounds = if self.layout_size[0] < 1.0 || self.layout_size[1] < 1.0 {
+            [0.0, 0.0, 10_000.0, 10_000.0]
+        } else {
+            [0.0, 0.0, self.layout_size[0], self.layout_size[1]]
+        };
+        let rects = thor_logic::chip_action_rects(action.anchor, kinds.len(), bounds);
+        self.chip_buttons = rects.into_iter().zip(kinds).collect();
+    }
+
+    fn close_chip_menu(&mut self) {
+        self.chip_action = None;
+        self.chip_buttons.clear();
+        self.chip_undo = None;
+    }
+
+    fn expire_chip_undo(&mut self, now: std::time::Instant) {
+        if self.chip_undo.as_ref().is_some_and(|u| now >= u.until) {
+            self.close_chip_menu();
         }
-        self.pins.remove(i);
-        cfg.thor_pins = self.pins.clone();
-        cfg.thor_pins_ready = true;
-        if let Err(e) = cfg.save() {
-            log::warn!("thor: saving pinned commands: {e:#}");
+    }
+
+    fn chip_menu_act(
+        &mut self,
+        kind: Kind,
+        w: Option<&mut super::World>,
+        cfg: &mut crate::config::Config,
+        now: std::time::Instant,
+    ) {
+        match kind {
+            Kind::ChipEdit => {
+                if let Some(cmd) = self.chip_action.as_ref().map(|a| a.cmd.clone()) {
+                    self.chip_edited = true;
+                    self.use_chip(&cmd, false, w);
+                }
+                self.close_chip_menu();
+            }
+            Kind::ChipPinToggle => {
+                let Some(action) = self.chip_action.clone() else { return };
+                if action.from_pin {
+                    self.unpin_cmd(&action.cmd, cfg, now);
+                } else {
+                    self.pin_cmd(&action.cmd, cfg);
+                    self.close_chip_menu();
+                }
+            }
+            Kind::ChipUndoPin => {
+                self.undo_chip_unpin(cfg);
+            }
+            Kind::ChipDismiss => self.close_chip_menu(),
+            _ => {}
         }
+    }
+
+    fn pin_cmd(&mut self, cmd: &str, cfg: &mut crate::config::Config) {
+        if !self.pins.iter().any(|p| p == cmd) {
+            self.pins.insert(0, cmd.to_string());
+            self.pins.truncate(16);
+        }
+        self.recent.retain(|r| r != cmd);
+        self.chip_did = 3;
+        self.persist_quick(cfg, true);
+    }
+
+    /// Removes the pin at once. Undo puts it back for [`thor_logic::CHIP_UNDO_MS`], including a default.
+    fn unpin_cmd(&mut self, cmd: &str, cfg: &mut crate::config::Config, now: std::time::Instant) {
+        let Some(index) = self.pins.iter().position(|p| p == cmd) else { return };
+        self.pins.remove(index);
+        self.chip_undo = Some(ChipUndo {
+            cmd: cmd.to_string(),
+            index,
+            until: now + std::time::Duration::from_millis(thor_logic::CHIP_UNDO_MS),
+        });
+        self.chip_did = 3;
+        self.persist_quick(cfg, true);
+        self.layout_chip_buttons();
+    }
+
+    fn undo_chip_unpin(&mut self, cfg: &mut crate::config::Config) {
+        let Some(undo) = self.chip_undo.take() else { return };
+        let index = undo.index.min(self.pins.len());
+        self.pins.insert(index, undo.cmd);
+        self.pins.truncate(16);
+        self.persist_quick(cfg, true);
+        self.close_chip_menu();
+    }
+
+    fn retire_bare(&mut self) {
+        self.bare_line = None;
+    }
+
+    fn forget_bare(&mut self) {
+        self.bare_line = None;
     }
 
     fn chip_text(&self, kind: Option<Kind>) -> Option<String> {
@@ -1410,6 +1534,14 @@ impl Model {
         let send = want_send && thor_logic::command_chip(cmd).as_deref() == Some(cmd);
         self.chip_did = if send { 1 } else { 2 };
         self.discard_swipe();
+        if send {
+            // The token is the Enter queued with this tap. The next model frame retires it if that
+            // Enter was swallowed, so a later Enter can still keep a handwriting word.
+            // A pad confirm's Enter is already in this game frame, before that model pass.
+            self.bare_line = Some(cmd.to_string());
+        } else {
+            self.forget_bare();
+        }
         let Some(world) = w.as_deref_mut() else { return };
         self.drop_ink();
         self.tell = None;
@@ -1423,24 +1555,27 @@ impl Model {
         world.typing = true;
         if send {
             // Enter on Android folds in a pending handwriting word. This line is the command alone.
-            self.bare_line = Some(cmd.to_string());
             self.key(Some(world), egui::Key::Enter);
         }
     }
 
     /// True when this Enter is the chip tap's send, and the line is still that command.
     pub(super) fn bare_chip_send(&mut self, line: &str) -> bool {
-        match self.bare_line.take() {
-            Some(cmd) => cmd == line,
-            None => false,
-        }
+        let matched = self.bare_line.as_deref() == Some(line);
+        self.forget_bare();
+        matched
     }
 
     fn act(&mut self, kind: Kind, w: Option<&mut super::World>, span: &mut f32) {
+        // The row is only its own buttons. A key, a chip tap, or a pad confirm dismisses it.
+        if !is_chip_button(kind) {
+            self.close_chip_menu();
+        }
         match kind {
             Kind::Menu => self.menu_open = !self.menu_open,
             Kind::Tab(t) => {
                 self.discard_swipe();
+                self.close_chip_menu();
                 self.tab = t;
                 self.menu_open = false;
                 self.help = None;
@@ -1516,7 +1651,7 @@ impl Model {
             Kind::Sym => self.sym = !self.sym,
             Kind::Recent(_) | Kind::Pin(_) => {
                 if let Some(cmd) = self.chip_text(Some(kind)) {
-                    // A tap sends. The pad's confirm is that tap. A finger hold edits before this runs.
+                    // A tap sends. The pad's confirm is that tap. The action row is the touch hold.
                     self.use_chip(&cmd, true, w);
                 }
             }
@@ -1579,6 +1714,7 @@ impl Model {
                     }
                 }
             }
+            Kind::ChipEdit | Kind::ChipPinToggle | Kind::ChipDismiss | Kind::ChipUndoPin => {}
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::Pad | Kind::Mode(_) => {}
         }
     }
@@ -1741,14 +1877,14 @@ impl Model {
         self.under = None;
     }
 
-    /// Drops points older than 600 ms. The line on screen is only the recent part of the swipe.
+    /// Drops points older than 600 ms. The point under the finger stays, and stays visible.
     fn retain_trail(&mut self, now: std::time::Instant) {
         const KEEP: std::time::Duration = std::time::Duration::from_millis(600);
         if self.trail_at.len() != self.trail.len() {
             self.trail_at = vec![now; self.trail.len()];
         }
         let mut i = 0;
-        while i < self.trail.len() {
+        while i + 1 < self.trail.len() {
             if now.saturating_duration_since(self.trail_at[i]) > KEEP {
                 self.trail.remove(i);
                 self.trail_at.remove(i);
@@ -1756,11 +1892,22 @@ impl Model {
                 i += 1;
             }
         }
+        // A resting finger adds no point. The one under it must not fade off the keys.
+        if let Some(t) = self.trail_at.last_mut() {
+            *t = now;
+        }
+        if self.trail.is_empty()
+            && let Some(p) = self.swipe_path.last().copied()
+        {
+            self.trail.push(p);
+            self.trail_at.push(now);
+        }
     }
 
     fn push_trail_point(&mut self, p: [f32; 2], now: std::time::Instant) {
         self.retain_trail(now);
-        let last = self.swipe_path.last().copied().or_else(|| self.trail.last().copied());
+        // An empty drawn line compares as if there were no previous point, so a still finger puts the dot back.
+        let last = if self.trail.is_empty() { None } else { self.trail.last().copied() };
         let far = last.is_none_or(|q| (q[0] - p[0]).abs() > 0.2 || (q[1] - p[1]).abs() > 0.2);
         if !far {
             return;
@@ -1967,6 +2114,8 @@ impl Model {
     }
 
     fn type_char(&mut self, w: Option<&mut super::World>, ch: char) {
+        // An edit is not the chip's Enter, even when the text is still that command.
+        self.forget_bare();
         self.clear_swipe_offer();
         if self.typing_search() {
             if self.search.chars().count() < 48 {
@@ -1991,6 +2140,7 @@ impl Model {
     }
 
     fn backspace(&mut self, mut w: Option<&mut super::World>) {
+        self.forget_bare();
         if self.typing_search() {
             self.search.pop();
             self.clear_swipe_offer();
@@ -2387,6 +2537,10 @@ impl Model {
         self.keys_overflow = false;
         self.row_h = layout.target;
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+        self.layout_size = [lw, lh];
+        if self.chip_action.is_some() {
+            self.layout_chip_buttons();
+        }
         gu.plain_frame(0.0, 0.0, lw, lh);
         let frame = thor_logic::bars(layout);
         self.draw_bars(gu, &frame);
@@ -3190,6 +3344,18 @@ impl Model {
         if self.swiping {
             self.draw_trail(gu);
         }
+        self.draw_chip_row(gu);
+    }
+
+    fn draw_chip_row(&mut self, gu: &mut GameUi) {
+        let Some(action) = self.chip_action.clone() else { return };
+        if self.chip_buttons.is_empty() {
+            self.layout_chip_buttons();
+        }
+        let buttons = self.chip_buttons.clone();
+        for (r, kind) in buttons {
+            self.key_face(gu, r, chip_button_label(kind, action.from_pin), kind, WHITE);
+        }
     }
 
     fn preview_line(&self, w: Option<&super::World>, search: bool) -> String {
@@ -3483,6 +3649,21 @@ fn path_len(path: &[[f32; 2]]) -> f32 {
             dx.hypot(dy)
         })
         .sum()
+}
+
+fn is_chip_button(kind: Kind) -> bool {
+    matches!(kind, Kind::ChipEdit | Kind::ChipPinToggle | Kind::ChipDismiss | Kind::ChipUndoPin)
+}
+
+fn chip_button_label(kind: Kind, from_pin: bool) -> &'static str {
+    match kind {
+        Kind::ChipEdit => "Edit",
+        Kind::ChipPinToggle if from_pin => "Unpin",
+        Kind::ChipPinToggle => "Pin",
+        Kind::ChipDismiss => "Cancel",
+        Kind::ChipUndoPin => "Undo",
+        _ => "",
+    }
 }
 
 fn in_rect(p: [f32; 2], r: [f32; 4]) -> bool {
@@ -5420,17 +5601,27 @@ mod tests {
         m.apply_at(None, &mut cfg, &[up], box_, box_, &mut span, t0 + std::time::Duration::from_millis(40));
         assert_eq!(m.chip_did, 1, "a short lift sends");
         assert!(!m.chip_edited);
+        assert!(m.chip_action.is_none());
 
+        // The hold itself does not fill the line. At 500 ms a still finger opens the row.
         let mut m = Model::new();
         m.tab = 4;
         m.recent = vec!["/sea all".into()];
+        m.swipe_word = "omw ".into();
         m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Recent(0)));
         m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
         m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(400));
-        assert_eq!(m.chip_did, 2, "holding the chip puts it in the line");
-        assert!(m.chip_edited);
-        m.apply_at(None, &mut cfg, &[up], box_, box_, &mut span, t0 + std::time::Duration::from_millis(420));
-        assert_eq!(m.chip_did, 2, "the lift after a hold does not send");
+        assert_eq!(m.chip_did, 0, "400 ms changes nothing");
+        assert!(m.chip_action.is_none());
+        assert_eq!(m.swipe_word, "omw ");
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(500));
+        assert!(m.chip_action.is_some(), "a still 500 ms hold opens the row");
+        assert_eq!(m.chip_did, 0, "opening the row does not edit or pin");
+        assert_eq!(m.recent, vec!["/sea all".to_string()]);
+        assert_eq!(m.swipe_word, "omw ");
+        m.apply_at(None, &mut cfg, &[up], box_, box_, &mut span, t0 + std::time::Duration::from_millis(520));
+        assert_eq!(m.chip_did, 0, "the lift does not send");
+        assert!(m.chip_action.is_some(), "the row stays for a tap");
 
         // A second finger is not a lift. The chip must not send.
         let mut m = Model::new();
@@ -5460,6 +5651,242 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_hold_on_a_pin_opens_the_row_and_does_not_unpin() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let t0 = std::time::Instant::now();
+        let mut m = Model::new();
+        m.tab = 4;
+        m.pins = vec!["/sea all".into(), "/logout".into()];
+        m.swipe_word = "zone ".into();
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Pin(0)));
+        let down = Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 };
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(750));
+        assert_eq!(m.pins, vec!["/sea all".to_string(), "/logout".to_string()]);
+        assert_eq!(m.chip_did, 0);
+        assert_eq!(m.swipe_word, "zone ");
+        assert!(m.chip_action.as_ref().is_some_and(|a| a.from_pin && a.cmd == "/sea all"));
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Up { id: 1, pos: [10.0, 10.0] }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(800),
+        );
+        assert_eq!(m.pins.len(), 2, "lifting a slow hold does not remove the pin");
+        assert!(!cfg.thor_pins_ready);
+    }
+
+    #[test]
+    fn unpin_is_one_tap_and_undo_puts_a_default_back() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let t0 = std::time::Instant::now();
+        let mut m = Model::new();
+        m.tab = 4;
+        m.pins = vec!["/logout".into(), "/sit".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Pin(0)));
+        let down = Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 };
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(500));
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Up { id: 1, pos: [10.0, 10.0] }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(540),
+        );
+        let unpin = m.chip_buttons.iter().find(|(_, k)| *k == Kind::ChipPinToggle).unwrap().0;
+        let at = [unpin[0] + unpin[2] * 0.5, unpin[1] + unpin[3] * 0.5];
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 2, pos: at, tool: 1 }, Touch::Up { id: 2, pos: at }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(600),
+        );
+        assert_eq!(m.pins, vec!["/sit".to_string()], "unpin asks for no second confirm");
+        assert!(cfg.thor_pins_ready);
+        assert!(m.chip_undo.is_some());
+        let undo = m.chip_buttons.iter().find(|(_, k)| *k == Kind::ChipUndoPin).unwrap().0;
+        let at = [undo[0] + undo[2] * 0.5, undo[1] + undo[3] * 0.5];
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 3, pos: at, tool: 1 }, Touch::Up { id: 3, pos: at }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(700),
+        );
+        assert_eq!(m.pins, vec!["/logout".to_string(), "/sit".to_string()]);
+        assert!(m.chip_undo.is_none());
+
+        // The offer lasts 5 s, then the default stays gone.
+        m.pins = vec!["/logout".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Pin(0)));
+        let t1 = t0 + std::time::Duration::from_secs(2);
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t1);
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t1 + std::time::Duration::from_millis(500));
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Up { id: 1, pos: [10.0, 10.0] }],
+            box_,
+            box_,
+            &mut span,
+            t1 + std::time::Duration::from_millis(540),
+        );
+        let unpin = m.chip_buttons.iter().find(|(_, k)| *k == Kind::ChipPinToggle).unwrap().0;
+        let at = [unpin[0] + unpin[2] * 0.5, unpin[1] + unpin[3] * 0.5];
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 4, pos: at, tool: 1 }, Touch::Up { id: 4, pos: at }],
+            box_,
+            box_,
+            &mut span,
+            t1 + std::time::Duration::from_millis(600),
+        );
+        assert!(m.pins.is_empty());
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t1 + std::time::Duration::from_millis(600 + 4999));
+        assert!(m.chip_undo.is_some(), "undo is still there just before 5 s");
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t1 + std::time::Duration::from_millis(600 + 5000));
+        assert!(m.chip_undo.is_none() && m.chip_action.is_none());
+        assert!(m.pins.is_empty());
+        assert!(cfg.thor_pins_ready);
+    }
+
+    #[test]
+    fn edit_from_the_row_fills_the_line_and_keeps_the_pin() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let t0 = std::time::Instant::now();
+        let mut m = Model::new();
+        m.tab = 4;
+        m.pins = vec!["/sea all".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Pin(0)));
+        let down = Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 };
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(500));
+        let edit = m.chip_buttons.iter().find(|(_, k)| *k == Kind::ChipEdit).unwrap().0;
+        let at = [edit[0] + edit[2] * 0.5, edit[1] + edit[3] * 0.5];
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 2, pos: at, tool: 1 }, Touch::Up { id: 2, pos: at }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(600),
+        );
+        assert_eq!(m.chip_did, 2);
+        assert_eq!(m.pins, vec!["/sea all".to_string()]);
+        assert!(m.chip_action.is_none());
+    }
+
+    #[test]
+    fn a_creep_on_an_overflowing_keyboard_does_not_fill_the_line() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let t0 = std::time::Instant::now();
+        let mut m = Model::new();
+        m.tab = 4;
+        m.keys_overflow = true;
+        m.key_max = 80.0;
+        m.recent = vec!["/logout".into()];
+        m.swipe_word = "keep ".into();
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Recent(0)));
+        let down = Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 };
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        // Under the slide slop, so the old hold still treated this as a still finger.
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Move { id: 1, pos: [14.0, 10.0] }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(300),
+        );
+        assert_eq!(m.chip_did, 0);
+        assert!(m.chip_action.is_none());
+        assert_eq!(m.swipe_word, "keep ");
+        assert!(m.key_scroll.abs() < 0.01);
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Move { id: 1, pos: [14.0, -20.0] }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(360),
+        );
+        assert!(m.key_scroll > 0.0, "the drag scrolls");
+        assert_eq!(m.chip_did, 0);
+        assert!(m.chip_action.is_none());
+        assert_eq!(m.swipe_word, "keep ");
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(700),
+        );
+        assert!(m.chip_action.is_none(), "a finger that moved never opens the row");
+    }
+
+    #[test]
+    fn a_swallowed_chip_enter_does_not_drop_a_later_word() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let t0 = std::time::Instant::now();
+        let down = Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 };
+        let up = Touch::Up { id: 1, pos: [10.0, 10.0] };
+        let mut m = Model::new();
+        m.tab = 4;
+        m.recent = vec!["/check".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Recent(0)));
+        m.hits.push(([90.0, 10.0, 20.0, 20.0], Kind::Char('a')));
+        m.apply_at(None, &mut cfg, &[down, up], box_, box_, &mut span, t0);
+        assert!(m.bare_chip_send("/check"), "the enter queued with the tap still matches");
+
+        m.apply_at(None, &mut cfg, &[down, up], box_, box_, &mut span, t0 + std::time::Duration::from_millis(30));
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(50));
+        assert!(!m.bare_chip_send("/check"), "the next model frame retires a swallowed enter");
+
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[
+                down,
+                up,
+                Touch::Down { id: 2, pos: [95.0, 15.0], tool: 1 },
+                Touch::Up { id: 2, pos: [95.0, 15.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(80),
+        );
+        assert!(!m.bare_chip_send("/check"), "typing retires the chip enter in the same frame");
+    }
+
+    #[test]
     fn a_swipe_trail_keeps_the_last_600ms() {
         let mut m = Model::new();
         let t0 = std::time::Instant::now();
@@ -5475,7 +5902,19 @@ mod tests {
         m.retain_trail(t0 + ms(500 + 600));
         assert_eq!(m.trail, vec![[12.0, 0.0]], "a point exactly 600 ms old stays");
         m.retain_trail(t0 + ms(500 + 601));
-        assert!(m.trail.is_empty() && m.trail_at.is_empty());
+        assert_eq!(m.trail, vec![[12.0, 0.0]], "the point under a resting finger is not aged off");
+    }
+
+    #[test]
+    fn a_paused_finger_keeps_the_dot_when_the_trail_was_emptied() {
+        let mut m = Model::new();
+        let t0 = std::time::Instant::now();
+        m.swipe_path = vec![[1.0, 2.0], [5.0, 2.0]];
+        // The drawn line has already faded. The finger has not moved past the last sample.
+        m.push_trail_point([5.0, 2.0], t0);
+        assert_eq!(m.trail, vec![[5.0, 2.0]], "a still finger puts the dot back");
+        m.retain_trail(t0 + std::time::Duration::from_millis(700));
+        assert_eq!(m.trail.len(), 1, "pausing does not erase the dot");
     }
 
     #[test]

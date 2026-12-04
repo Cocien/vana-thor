@@ -1246,30 +1246,69 @@ pub fn open_bags(sizes: &[u8], locker_leased: bool, mh_floors: bool) -> Vec<Bag>
         .collect()
 }
 
-/// How long a chip has to be held before it is edited instead of sent, and before a pin.
-/// A lift before the edit time sends. Still down at the pin time pins or unpins.
-pub const CHIP_EDIT_MS: u64 = 280;
-pub const CHIP_PIN_MS: u64 = 700;
+/// How long a still finger must hold a chip before the action row opens.
+/// The hold itself does not fill the line, drop ink, or change a pin.
+pub const CHIP_HOLD_MS: u64 = 500;
+/// How long Undo stays after an unpin. A default asks for no extra confirm.
+pub const CHIP_UNDO_MS: u64 = 5_000;
 
-/// What lifting a chip does, from how long the finger was down.
+/// What a chip press is. A short lift sends. A still hold opens the action row.
+/// A finger that moved, or a scroll of an overflowing keyboard, does neither.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChipGesture {
-    /// Shorter than [`CHIP_EDIT_MS`]: send the command.
+    /// Lifted before [`CHIP_HOLD_MS`]. The caller has already kept it inside the slide slop.
     Send,
-    /// Held, but lifted before the pin: put the command in the line.
-    Edit,
-    /// Still down at [`CHIP_PIN_MS`]: pin a recent, or unpin a pin.
-    Pin,
+    /// Still within slop at [`CHIP_HOLD_MS`], and the keyboard is not scrolling: open the row.
+    Menu,
+    /// The finger moved during the hold, or the overflowing keyboard is scrolling.
+    Ignore,
 }
 
-pub fn chip_gesture(held_ms: u64) -> ChipGesture {
-    if held_ms >= CHIP_PIN_MS {
-        ChipGesture::Pin
-    } else if held_ms >= CHIP_EDIT_MS {
-        ChipGesture::Edit
-    } else {
-        ChipGesture::Send
+/// `drifted` is any travel from the press origin. `overflow_scrolling` is that travel on a
+/// keyboard that scrolls. Either one means the hold is not the action row.
+pub fn chip_gesture(held_ms: u64, drifted: bool, overflow_scrolling: bool) -> ChipGesture {
+    if held_ms < CHIP_HOLD_MS {
+        return ChipGesture::Send;
     }
+    if drifted || overflow_scrolling {
+        ChipGesture::Ignore
+    } else {
+        ChipGesture::Menu
+    }
+}
+
+/// Button rects for a chip, left to right. `n` is 3 (Edit, Pin or Unpin, Cancel) or 2 (Undo, Cancel).
+/// The row sits under the chip when it fits in `bounds`, otherwise above it, and it is shifted so
+/// every button stays inside the companion. A chip on the right or the bottom is still tappable.
+pub fn chip_action_rects(anchor: [f32; 4], n: usize, bounds: [f32; 4]) -> Vec<[f32; 4]> {
+    let n = n.max(1);
+    let gap = 4.0;
+    let h = 32.0;
+    let min_w = 52.0;
+    let room_w = bounds[2].max(1.0);
+    let want = anchor[2].max(n as f32 * min_w + gap * (n as f32 - 1.0));
+    let span = want.min(room_w);
+    let gaps = gap * (n as f32 - 1.0);
+    let width = ((span - gaps).max(n as f32) / n as f32).max(1.0);
+    let span = n as f32 * width + gaps;
+    let right = bounds[0] + bounds[2];
+    let x0 = (anchor[0].min(right - span)).max(bounds[0]);
+    let below = anchor[1] + anchor[3] + 4.0;
+    let above = anchor[1] - 4.0 - h;
+    let bottom = bounds[1] + bounds[3];
+    let y = if below + h <= bottom {
+        below
+    } else if above >= bounds[1] {
+        above
+    } else {
+        (bottom - h).max(bounds[1])
+    };
+    (0..n)
+        .map(|i| {
+            let x = x0 + i as f32 * (width + gap);
+            [x, y, width, h]
+        })
+        .collect()
 }
 
 /// Built-in quick commands, shown as pins until the owner unpins one. Each line is a complete
@@ -1291,17 +1330,40 @@ pub const QUICK_DEFAULTS: &[&str] = &[
     "/logout",
 ];
 
-/// First launch (nothing pinned, and the owner has not edited the row) takes [`QUICK_DEFAULTS`].
-/// After that, an empty row stays empty. At most 16, matching the pin cap.
-pub fn seed_pins(saved: &[String], ready: bool) -> (Vec<String>, bool) {
+/// First launch (no saved pin row yet) takes [`QUICK_DEFAULTS`].
+/// `row_existed` means the file already had `thor_pins` or `thor_recent` before `thor_pins_ready`.
+/// An empty row that already existed stays empty. A saved pin is kept, with the defaults shown first.
+/// After [`ready`], the row is whatever the owner left. At most 16.
+pub fn seed_pins(saved: &[String], ready: bool, row_existed: bool) -> (Vec<String>, bool) {
     let saved: Vec<String> = saved.iter().take(16).cloned().collect();
     if ready {
-        (saved, true)
-    } else if saved.is_empty() {
-        (QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect(), true)
-    } else {
-        (saved, true)
+        return (saved, true);
     }
+    if saved.is_empty() {
+        return if row_existed { (Vec::new(), true) } else { (default_pins(), true) };
+    }
+    (merge_defaults(&saved), true)
+}
+
+fn default_pins() -> Vec<String> {
+    QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Defaults first, then every saved pin that is not already one of them. A saved pin is never
+/// dropped to make room: defaults fill only the slots left under the cap of 16.
+fn merge_defaults(saved: &[String]) -> Vec<String> {
+    let saved: Vec<String> = saved.iter().take(16).cloned().collect();
+    let mut front = Vec::new();
+    for d in QUICK_DEFAULTS {
+        if front.len() + saved.len() >= 16 {
+            break;
+        }
+        if !saved.iter().any(|s| s == d) {
+            front.push((*d).to_string());
+        }
+    }
+    front.extend(saved);
+    front
 }
 
 /// Saved recents that are not a short command are dropped. Order is kept, duplicates go, at most 8.
@@ -1344,6 +1406,8 @@ pub fn command_chip(line: &str) -> Option<String> {
         "/assistj",
         "/ae",
         "/assiste",
+        "/em",
+        "/emote",
     ];
     const MAX_CHARS: usize = 24;
     const MAX_ARG: usize = 16;
@@ -1890,6 +1954,9 @@ mod tests {
         assert_eq!(command_chip("/ma Cure <t>").as_deref(), Some("/ma Cure <t>"));
         assert!(command_chip("/t Bob hello there").is_none());
         assert!(command_chip("/echo some long text").is_none());
+        assert!(command_chip("/em laughs").is_none(), "emote chat is not a chip");
+        assert!(command_chip("/emote hi").is_none(), "emote chat is not a chip");
+        assert!(command_chip("/em").is_none());
         assert!(command_chip("hello there").is_none());
         assert!(command_chip("/ma Cure II <t>").is_none(), "two argument words");
         assert!(command_chip(&format!("/check {}", "x".repeat(30))).is_none(), "over 24 characters");
@@ -1901,12 +1968,27 @@ mod tests {
     }
 
     #[test]
-    fn a_chip_lift_sends_holds_or_pins_by_time() {
-        assert_eq!(chip_gesture(0), ChipGesture::Send);
-        assert_eq!(chip_gesture(CHIP_EDIT_MS - 1), ChipGesture::Send);
-        assert_eq!(chip_gesture(CHIP_EDIT_MS), ChipGesture::Edit);
-        assert_eq!(chip_gesture(CHIP_PIN_MS - 1), ChipGesture::Edit);
-        assert_eq!(chip_gesture(CHIP_PIN_MS), ChipGesture::Pin);
+    fn a_chip_lift_sends_and_a_still_hold_opens_the_row() {
+        assert_eq!(chip_gesture(0, false, false), ChipGesture::Send);
+        assert_eq!(chip_gesture(CHIP_HOLD_MS - 1, false, false), ChipGesture::Send);
+        assert_eq!(chip_gesture(CHIP_HOLD_MS, false, false), ChipGesture::Menu);
+        assert_eq!(chip_gesture(CHIP_HOLD_MS + 200, false, false), ChipGesture::Menu);
+        // A finger that moved at all during the hold never opens the row, and a scroll does not either.
+        assert_eq!(chip_gesture(CHIP_HOLD_MS, true, false), ChipGesture::Ignore);
+        assert_eq!(chip_gesture(900, false, true), ChipGesture::Ignore);
+        let wide = [0.0, 0.0, 400.0, 400.0];
+        let rects = chip_action_rects([0.0, 0.0, 80.0, 40.0], 3, wide);
+        assert_eq!(rects.len(), 3);
+        assert!(rects[0][1] >= 40.0, "the row sits under the chip");
+        // A chip in the corner used to grow the buttons off the companion.
+        let bounds = [0.0, 0.0, 200.0, 80.0];
+        let corner = chip_action_rects([160.0, 40.0, 36.0, 36.0], 3, bounds);
+        assert_eq!(corner.len(), 3);
+        for r in &corner {
+            assert!(r[0] >= bounds[0] - 0.1 && r[1] >= bounds[1] - 0.1, "inside {r:?}");
+            assert!(r[0] + r[2] <= bounds[0] + bounds[2] + 0.1, "right edge {r:?}");
+            assert!(r[1] + r[3] <= bounds[1] + bounds[3] + 0.1, "bottom edge {r:?}");
+        }
     }
 
     #[test]
@@ -1929,15 +2011,30 @@ mod tests {
 
     #[test]
     fn default_pins_seed_once() {
-        let (pins, ready) = seed_pins(&[], false);
+        let (pins, ready) = seed_pins(&[], false, false);
         assert!(ready);
         assert_eq!(pins, QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
-        let (again, ready) = seed_pins(&[], true);
+        let (again, ready) = seed_pins(&[], true, true);
         assert!(ready && again.is_empty(), "unpinning the last one does not bring the defaults back");
+        // An older file that already had a pin row: empty stays empty, a saved pin gains the defaults in front.
+        let (empty, ready) = seed_pins(&[], false, true);
+        assert!(ready && empty.is_empty(), "unpinned everything before this field existed");
         let custom = vec!["/wave".to_string()];
-        let (kept, ready) = seed_pins(&custom, false);
+        let (kept, ready) = seed_pins(&custom, false, true);
         assert!(ready);
-        assert_eq!(kept, custom);
+        let defaults = QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        assert_eq!(&kept[..defaults.len()], defaults.as_slice(), "the default set is shown first");
+        assert_eq!(kept.last().map(String::as_str), Some("/wave"));
+        let (locked, ready) = seed_pins(&custom, true, true);
+        assert!(ready && locked == custom, "once the owner has the new row, it is left alone");
+        // A full saved row stays. Defaults fill only the slots the saved pins leave.
+        let full: Vec<String> = (0..16).map(|i| format!("/c{i}")).collect();
+        let (merged, ready) = seed_pins(&full, false, true);
+        assert!(ready && merged == full, "a saved pin is not dropped to make room for a default");
+        let four: Vec<String> = (0..4).map(|i| format!("/c{i}")).collect();
+        let (merged, _) = seed_pins(&four, false, true);
+        assert_eq!(merged.len(), 16);
+        assert!(merged.ends_with(four.as_slice()));
     }
 
     /// THOR4R2: the search keyboard, gear stats, the external-site line, and party rows.
