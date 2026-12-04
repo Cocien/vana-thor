@@ -650,6 +650,11 @@ impl Runtime {
         self.done
     }
 
+    /// The event ends cancelled (DAT_104881e4): its c2s 0x05B carries option 0x40000000 (FUN_100a0660).
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+
     pub fn message_open(&self) -> bool {
         self.window == 1
     }
@@ -2294,6 +2299,16 @@ impl Runtime {
                 self.adv(v, len);
                 self.yield_(v);
             }
+            // FUN_100b10f0 sub 0: the event actor's name (FUN_10093430) is the 16-byte string var@2 (FUN_100af970, byte
+            // 15 zeroed); 4 bytes, and the frame ends. The table's path gave the host the variable's number, not its
+            // text. Other subs stay on that path (retail does not advance over them).
+            0xb5 if sub == Some(0) => {
+                let b = self.str_at(v, 2);
+                let name = crate::dat::font::decode_sjis(&b[..b.iter().position(|&c| c == 0).unwrap_or(15)]);
+                host.effect(Effect::Op { op: opc, sub, actor, args: vec![Arg::Name(name)] });
+                self.adv(v, len);
+                self.yield_(v);
+            }
             0xda => {
                 let v32 = host.game_config(0x43);
                 self.set_at(v, 1, 0, v32);
@@ -3554,6 +3569,24 @@ mod tests {
             ops[..3],
             [(0xa8, Some(0), vec![230, 5]), (0xb9, Some(1), vec![230, 3, 5]), (0xa8, Some(2), vec![])]
         );
+    }
+
+    /// Op 0xb5 sub 0 hands the host the text of the string var@2 (the event actor's new name), not the variable.
+    #[test]
+    fn actor_name_b5_is_the_string() {
+        let mut code = vec![0xb4, 0x00, 0x10, 0x00];
+        code.extend_from_slice(b"Iroha\0\0\0\0\0\0\0\0\0\0\0");
+        code.extend_from_slice(&[0xb5, 0x00, 0x10, 0x00, 0x21, 0x00]);
+        let actor = 0x0110_51fc;
+        let blocks = vec![event::Block { actor, events: vec![(1, 0)], consts: vec![], code }];
+        let mut host = Scripted::new(&[]);
+        let start = Start { zone: 261, event: 1, target: actor, ..Default::default() };
+        let mut rt = Runtime::start(blocks, None, start, Memory::default(), &mut host);
+        run_scripted(&mut rt, &mut host, 60).expect("finished");
+        let seen: Vec<String> =
+            host.log.iter().filter(|e| matches!(e, Effect::Op { op: 0xb5, .. })).map(|e| format!("{e:?}")).collect();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].contains("sub: Some(0)") && seen[0].contains("[Name(\"Iroha\")]"), "{}", seen[0]);
     }
 
     /// Op 0xb4 sub 2 hands the host the 16-byte string var@2 and val@4 (the target window's event mode); sub 3 closes.

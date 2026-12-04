@@ -899,7 +899,7 @@ impl LiveHost<'_> {
         if model_npc && sub == 0 {
             let source = super::Source::Npc(NpcLook::Model(v(0)));
             if cur.is_none_or(|c| format!("{c:?}") != format!("{source:?}")) {
-                self.w.event_looks.push((id, source));
+                remake_look(self.w, id, source);
             }
             return;
         }
@@ -966,7 +966,7 @@ impl LiveHost<'_> {
             _ => return,
         };
         if cur.is_none_or(|c| format!("{c:?}") != format!("{source:?}")) {
-            self.w.event_looks.push((id, source));
+            remake_look(self.w, id, source);
         }
     }
 
@@ -2837,6 +2837,7 @@ fn actors_idle(w: &mut World, wt: &mut Waiting) -> bool {
 fn begin(w: &mut World, mut wt: Box<Waiting>, index: &DatIndex) {
     let s = wt.start.clone();
     let (cancel, event) = (wt.cancel, s.event);
+    let (start_zone, start_actor) = (s.zone, s.target);
     let fz = file_zone(&s, w.zone.unwrap_or(s.zone));
     let blocks = wt.blocks.take().unwrap_or_default();
     log::info!("event {:#x}: actors ready after {:.2} s", s.event, wt.since.elapsed().as_secs_f32());
@@ -2885,6 +2886,9 @@ fn begin(w: &mut World, mut wt: Box<Waiting>, index: &DatIndex) {
     // the talk request's, a zone-in event under the one `queue` set, and one the server starts on its own under none.
     w.lock_carry = false;
     w.event = Some(Box::new(Live { rt, st }));
+    // The mods' event_start (ours, not retail's), once the event is loaded: where FUN_100aea40 returns 1 to
+    // FUN_10096640 (0x10096866, DAT_104819a5 = 1). The packet came earlier (`queue`).
+    w.lua.event_start(event, start_zone, start_actor);
     if cancel && let Some(l) = &mut w.event {
         // The 0x052 mode 2 that came while it waited cancels it once loaded (0x10096a99).
         l.rt.release(2, event);
@@ -3015,13 +3019,14 @@ pub fn update(w: &mut World, dt: f32) {
                 mode: 0,
             });
             log::info!("event {:#x}: idle, cancelled", s.event);
-            finish(w, live);
+            finish(w, live, true);
             return;
         }
     }
     if live.rt.done() {
         log::info!("event {:#x} done", live.st.start.event);
-        finish(w, live);
+        let cancelled = live.rt.cancelled();
+        finish(w, live, cancelled);
         return;
     }
     w.event = Some(live);
@@ -3179,7 +3184,10 @@ fn left_hidden(
     bound.iter().filter(|&&id| id != me && reserved(id)).map(|&id| (id, hidden.contains(&id))).collect()
 }
 
-fn finish(w: &mut World, live: Box<Live>) {
+fn finish(w: &mut World, live: Box<Live>, cancelled: bool) {
+    // The mods' event_end (ours, not retail's). `cancelled`: the c2s 0x05B went with option 0x40000000, which retail
+    // sends under DAT_104881e4 (FUN_100a0660), or it is our idle ending's.
+    w.lua.event_end(live.st.start.event, live.st.start.zone, cancelled);
     w.screen.release_black();
     // FUN_100ae960: the credits roll closes with the event.
     w.credits = None;
@@ -3360,6 +3368,34 @@ fn remake_model(w: &mut World, id: u32) {
     if let Some(src) = src {
         w.event_looks.push((id, src));
     }
+}
+
+/// A look an event gives an actor (op 0xb6, FUN_100b1150 subs 0..0xe and 0x16: the changed parts marked in +0xf4 /
+/// +0x120 bit 0, and +0x130 bit 17 set). With bit 17 FUN_10095850 holds nothing back, so FUN_10095dd0 frees the model
+/// and what rides with it at once (FUN_10092900), and FUN_1008f740 makes the next one with +0x128 bits 29 / 31
+/// cleared: the new model's weapon hide bytes start clear and FUN_1008c480 plays its `init` again. A cutscene's
+/// actors depend on it: they start as the blank model 52 and are dressed by op 0xb6 0, and the model's own `init`
+/// puts away the weapons the scene has not shown (Iroha's bow and Balamor's hammer, zone 261 event 0x22, lay at
+/// their feet without it).
+///
+/// What retail keeps on the entity and ours keeps on the actor goes over to the new one: the script's scale
+/// (+0x204), the turn and head-look speeds (+0xdc / +0xe0), the spoken line's face motion (+0x168), the death
+/// scheduler pick (+0x130 bits 5..6) and the InvisFlag colour mark (+0x128 bit 7).
+///
+/// *(Ours, on purpose not retail's.)* Retail rebuilds on every look change, a server's too; ours does it for an
+/// event's only, and a gear change keeps the swap without a blink (see `Actor::adopt`). The player's own look
+/// (sub 0x16, and any sub while `id` is the player) keeps the swap as well: retail marks the player's entity the
+/// same way, but our player's actor is not made again inside an event *(not followed)*.
+fn remake_look(w: &mut World, id: u32, source: super::Source) {
+    let old = w.actors.get(&id).filter(|a| a.character.is_some() && id != w.my_id);
+    if let Some(old) = old {
+        let kept = (old.event_scale, old.turn_pct, old.look_pct, old.mouth_name, old.death_pick, old.invis_colour);
+        free_model(w, id);
+        let mut a = super::Actor::new();
+        (a.event_scale, a.turn_pct, a.look_pct, a.mouth_name, a.death_pick, a.invis_colour) = kept;
+        w.actors.insert(id, a);
+    }
+    w.event_looks.push((id, source));
 }
 
 /// FUN_10092900: the entity's model goes, with what rides with it (its riding animal, chair, Geomancy aura and fishing
@@ -3611,6 +3647,23 @@ pub fn own_step(w: &World) -> Option<Vec3> {
 
 pub fn active(w: &World) -> bool {
     w.event.is_some() || w.event_pending.is_some()
+}
+
+/// The event whose script runs (not one that still waits for its actors): its id and zone, the start packet's
+/// EventPara and EventNum (DAT_10480cea and DAT_1048712c, which the c2s 0x05B sends back: FUN_100a0660).
+pub fn running(w: &World) -> Option<(u16, u16)> {
+    w.event.as_ref().map(|l| (l.st.start.event, l.st.start.zone))
+}
+
+/// Leaving the field with an event's script running: the event goes without its c2s 0x05B. Retail ends it in the
+/// teardown (FUN_10093b70 calls FUN_100ae3f0 at 0x10093be1 while DAT_10488ff8 is set, without FUN_100ae960 and so
+/// without FUN_100a0660); ours drops it here, when the next zone's 0x00A comes. An event that still waited for its
+/// actors goes unseen by the mods: it never started for them. The mods' event_end is ours, not retail's.
+pub fn drop_on_zone(w: &mut World) {
+    if let Some((event, zone)) = running(w) {
+        w.lua.event_end(event, zone, true);
+    }
+    (w.event, w.event_pending) = (None, None);
 }
 
 /// DAT_10481aac | DAT_10480cf0: op 0x38's flags and the Mode of the event that runs or still waits for its actors

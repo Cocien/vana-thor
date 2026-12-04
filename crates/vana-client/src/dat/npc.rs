@@ -82,7 +82,7 @@ pub struct InitScheduler {
     pub hidden_weapons: [[bool; 2]; 10],
 }
 
-/// Op 0x3b calls a scheduler by name (u32 @8); op 0x75 (byte 0) and 0xa3 (byte 1) hide (u32 @8 = 1) or show
+/// Ops 0x3b and 0x57 call a scheduler by name (u32 @8); op 0x75 (byte 0) and 0xa3 (byte 1) hide (u32 @8 = 1) or show
 /// (0) every `wepN` mesh, N = i16 @0xc (FUN_100d3cc0 / FUN_100d3e90). A mesh draws only while all its bytes are 0.
 /// Durations (timed hides, FUN_100609b0) are not modelled: the state after the op counts.
 fn weapon_ops(chunks: &[super::Chunk], name: &str, depth: u32, hide: &mut HashMap<u8, [bool; 2]>) {
@@ -96,7 +96,8 @@ fn weapon_ops(chunks: &[super::Chunk], name: &str, depth: u32, hide: &mut HashMa
         }
         let r = &d[at..at + len];
         match op {
-            0x3b if len >= 12 && depth < 4 => {
+            // 0x57 starts the named scheduler on the task's own actor (fx/tasks.rs), here the same file's.
+            0x3b | 0x57 if len >= 12 && depth < 4 => {
                 let callee = String::from_utf8_lossy(&r[8..12]).trim_end_matches(['\0', ' ']).to_string();
                 weapon_ops(chunks, &callee, depth + 1, hide);
             }
@@ -455,6 +456,18 @@ mod tests {
             }
         }
         assert!(flips > 100, "{flips}");
+    }
+
+    /// Iroha (model 2449, file 52744): init starts w4of and w3of with op 0x57, whose op 0xa3 hides wep4 and wep3
+    /// (the bow), which an event shows with w3on / w4on. Reads the model from the game files and passes without
+    /// them, so CI does not run it.
+    #[test]
+    fn iroha_init_hides_both_weapons() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let Ok(file) = index.read(model_file(2449)) else { return };
+        let mut want = [[false; 2]; 10];
+        (want[3][1], want[4][1]) = (true, true);
+        assert_eq!(init_scheduler(&file).hidden_weapons, want);
     }
 
     /// Trion (model 64, file 1364): init calls wof4, whose op 0x75 hides the wep4 sword and scabbard (kept, seeded

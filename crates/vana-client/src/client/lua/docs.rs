@@ -2464,6 +2464,16 @@ pub const EVENTS: &[Event] = &[
         args: &[("id", "integer"), ("actor", "integer"), ("plain", "boolean"), ("packet", "integer")],
     },
     Event {
+        name: "event_start",
+        doc: "An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).",
+        args: &[("id", "integer"), ("zone", "integer"), ("actor", "integer")],
+    },
+    Event {
+        name: "event_end",
+        doc: "The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.",
+        args: &[("id", "integer"), ("zone", "integer"), ("cancelled", "boolean")],
+    },
+    Event {
         name: "damage",
         doc: "A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.",
         args: &[("actor", "integer"), ("target", "integer"), ("value", "integer"), ("message", "integer")],

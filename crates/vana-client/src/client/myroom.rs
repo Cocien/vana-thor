@@ -8,8 +8,9 @@ use super::net::MyRoom;
 pub const DOOR_ID: u32 = 0x0100_0000;
 pub const DOOR_INDEX: u16 = 0x900;
 pub const DOOR_NAME: &str = "Door: Back to Town";
-/// The RID record the door stands at (0x3032375f).
+/// The RID record the door stands at, also its door id (FUN_101d2ff0: FUN_100acba0(0x3032375f)).
 pub const DOOR_RECT: &str = "_720";
+pub const DOOR: u32 = u32::from_le_bytes(*b"_720");
 /// Layout names are kept trimmed (dat::ui::norm_name), so no trailing pad here.
 pub const WINDOW: &str = "menu    mogdoor";
 /// RectID of the exit request.

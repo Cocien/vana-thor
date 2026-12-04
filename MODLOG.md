@@ -4463,12 +4463,12 @@ From the Mog House spec (scratchpad moghouse_spec/SPEC.md).
   @0x27 bit 0, not parsed), 0xb9 select an area: the list DAT_1037ec30[bit] in the same window, zone names); without
   one the prompt group 0xc 0x2f "Exit your Mog House?" (0x2e in an exit-list city). A choice sends c2s 0x05E RectID
   'zmrq', MyRoomExitBit @0x16 (FUN_10097bc0: on 1F only the house's bit), MyRoomExitMode @0x17 (0, 1..4, 0x7d /
-  0x7e floors, 0x7f Mog Garden). The door's opening swing before it is not played yet (door system).
+  0x7e floors, 0x7f Mog Garden), sent when the door's open swing ends ("The Mog House door swings open").
 - Zone 230 group 0xc is now loaded with the lobby message groups.
 - Scene changes within one zone number (city <-> Mog House) reload the scene; until it is in, nothing settles,
   falls or fades in on the old ground (World::in_scene).
 - Not done: furniture (Mog Safe / Mog Safe 2 items with exdata installed bit; s2c 0x020 exdata), s2c 0x02E and the
-  myroom / mogext moogle menus, 2F unlock and owner from s2c 0x067, the door animation.
+  myroom / mogext moogle menus, 2F unlock and owner from s2c 0x067.
 
 ## Doors (2026-10-22)
 
@@ -4499,7 +4499,7 @@ From the door spec (scratchpad doors_spec/SPEC.md).
   (state table, first sight, changes, event overrides), door entities in the fx placement table (their sounds), and
   talk() treats a door as having a model.
 - Not done: the y + id generator intensity (FUN_100acd30; none in 230), solid doors during a sub-area load
-  (FUN_10176dd0), elevators ('@' groups, kind 4, mv?? schedulers, op 0x1d), ships (kind 5), the Mog House door's swing.
+  (FUN_10176dd0), elevators ('@' groups, kind 4, mv?? schedulers, op 0x1d), ships (kind 5).
 
 ## Scenery blending and the alpha cutoff (2026-10-22)
 
@@ -7674,6 +7674,7 @@ From the research notes:
   (tabcull spec step 6). Ours had made World::visible a candidate rule (3cef4a5) but never put the door in it: it has
   no model and door 0, so Tab and the mouse skipped it and nobody could leave the Mog House. Now always visible, and
   the mouse pick gives it the doors' 0.5-tall box (FUN_100ad320; it is an XiDoorActor, kind 3). Confirmed by the user.
+  Since 2026-12-03 it has door `_720`, so the pick uses that RID box ("The Mog House door swings open").
 - Test tool: `act:goto:X,Z` adds a walk waypoint (as --goto) from a script.
 
 ## Search: the search server client and name lookups (2026-10-24)
@@ -25344,3 +25345,177 @@ the door's entity (0x11010b3); no door op (0x4c / 0x4d / 0x4f / 0x8e / 0x8f) and
 - Test: client::doors::tests::castle_hall_door_schedulers (area 584: `_gi0`, `_gi1`, `_gi2` with two parts each; one
   'open' / 'clos' pair in the file, in `_gi0`'s folder; running and stop by pair). Seen in game: the hall's doors
   open and close in event 0x5dc. The wait and the stop are not seen in game yet.
+
+## Mod events event_start / event_end (ours, not retail; 2026-11-30)
+
+FFXiMain 30261102_0. Two Lua events for the mods; retail has nothing like them. What follows is retail's event
+lifecycle as read for them, and where ours raises each.
+
+- The start packets' handlers are registered in FUN_10094190: 0x32 FUN_100a0200, 0x34 FUN_100a02d0, 0x33
+  FUN_100a03c0 (and 0x52 FUN_100a2050). Each refuses a second event while DAT_10488ff8 is set (group 9 message 0x81)
+  and anything outside game mode 0x60, then sets DAT_10488ff8 = 1, stores Mode | 0x2000 (DAT_10480cf0) and calls the
+  init FUN_100aed00 (0x100a0296 / 0x100a0381 / 0x100a04d4) with EventNum, EventPara, EventNum2 and the current zone
+  (S+0x3c40a). After it: DAT_1048712c = EventNum, DAT_10480cea = EventPara, DAT_10481c54 = UniqueNo, DAT_104840ca =
+  ActIndex.
+
+  | Packet | UniqueNo | ActIndex | EventNum | EventPara | Mode | EventNum2 | EventPara2 | Other |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 0x032 | @4 | @8 | @0xa | @0xc | @0xe | @0x10 | @0x12 | |
+  | 0x034 | @4 | @0x28 | @0x2a | @0x2c | @0x2e | @0x30 | @0x32 | num[8] @8 -> DAT_104899b0 |
+  | 0x033 | @4 | @8 | @0xa | @0xc | @0xe | (EventNum) | (0) | String[4][16] @0x10; Data[8] @0x50 -> DAT_104899b0 with Mode & 8 |
+
+- A zone-in event comes with the 0x00A: FUN_10094190 sets DAT_10488ff8 = 1 while S+0x40e40 is not 0 (0x10095345),
+  and FUN_10096640 then calls FUN_100aed00 (0x100967dd) with S+0x40e40 / +0x40e42 / +0x40e3e, Mode from S+0x40e44 as
+  sent, on our own entity (DAT_10481c54 = its +0x78, DAT_104840ca = DAT_1048712a), and zeroes S+0x40e40.
+- FUN_100aed00 clears DAT_104819a5 (loaded), DAT_10481672 (end asked), DAT_10481aa0 and DAT_104881e4 (cancelled)
+  among the event's state. Each frame FUN_10096640 calls FUN_100aea40 (0x10096866) while DAT_10488ff8 is set and
+  DAT_104819a5 is not 1, and stores its result there: 1 once the event's files are in (FUN_100aec60 / FUN_100ae350),
+  FUN_100aeea0 passes and no bound entity (+0x120 bit 7) is left with its body's +0x25b clear.
+- The end is asked by DAT_10481672 = 1. Alone: op 0x21 (FUN_100b34e0). With DAT_104881e4 = 1, a cancel: s2c 0x052
+  mode 2 for this event (FUN_100a2050 keeps the id in DAT_10486728 and sets DAT_104840d0; FUN_10096640 takes it at
+  0x10096a99 once DAT_104819a5 is set, 0x10096ad5), FUN_10124f00(0x3e, 0xf, 1, -1) while the event is loaded, allows
+  it (DAT_10486c20) and has no message window (DAT_104893b8 == 0), 0x10096c79 *(inf: the cancel key; FUN_10124f00 not
+  read)*, op 0x23 with DAT_104893b8 == 2 (FUN_100b2dd0: the message window was cancelled) and op 0x25 when its choice
+  returns 0xff (FUN_100b2940).
+- With DAT_10481672 set and DAT_10481aa0 back to 0, FUN_10096640 calls FUN_100ae960 (0x10096af4): FUN_100a0660
+  builds the c2s 0x05B {UniqueNo @4 = DAT_10481c54, option @8, ActIndex @0xc = DAT_104840ca, mode @0xe = 0, EventNum
+  @0x10 = DAT_1048712c, EventPara @0x12 = DAT_10480cea}; the option is 0x40000000 under DAT_104881e4, else
+  DAT_104899ac. FUN_100ae3f0 runs (0x100ae972) only when FUN_100a0660 returned 1 (the packet was made): the event's
+  end, which clears DAT_10488ff8 (0x100ae82b) and DAT_104819a5 (0x100ae87b).
+- FUN_100ae3f0 has one other caller: FUN_10093b70 (0x10093be1), the field's teardown, while DAT_10488ff8 is set.
+  FUN_10093b70 is reached through FUN_10014c90 from the main state machine FUN_10011a00's states 0xb (FUN_100149b0,
+  0x10012147; it goes on to state 4, the next zone's load), 0xc (FUN_10014a20, 0x10012164) and 0xd (FUN_10014a30,
+  0x100121b6, game mode 0xa0), and through FUN_10014c10 (from FUN_100013c0 and FUN_10001520, not followed) *(inf:
+  0xb is the zone change and 0xd the logout; the states were not followed further)*. So an event still running when
+  the field is left ends there, without FUN_100ae960: no c2s 0x05B. The next field's init (FUN_10093720, from states
+  6 to 9) clears the flags again.
+- Ours: `event_start(id, zone, actor)` is raised in client/event.rs `begin`, where `World::event` becomes Some: the
+  point FUN_100aea40 returns 1, not the packet's arrival. `id` / `zone` / `actor` are EventPara / EventNum / UniqueNo.
+  `event_end(id, zone, cancelled)` is raised at the top of `finish` (our FUN_100ae3f0); `cancelled` is the VM's flag
+  (as DAT_104881e4: the 0x05B's option 0x40000000), and true for our idle ending (every thread ended without op
+  0x21: we send the 0x05B with 0x40000000 after the server's release or 10 s; retail has no such ending).
+- A zone change: ours drops the event when the next zone's 0x00A comes (`event::drop_on_zone`), not at the teardown,
+  and without `finish`; `event_end` is raised there with cancelled = true (ours: retail's cancel flag is not set by
+  the teardown). At logout Host::stop gives the mods the `event_end` before `logout`. Not changed here: ours holds
+  the event from the 0x00B to the 0x00A (game.event() stays non-nil until then) and the zone-in resets what it needs
+  itself, where retail runs FUN_100ae3f0 before the next zone loads.
+- An event that never loads raises neither: one a zone change drops while it waits for its actors, and one whose
+  zone file has no script (ours answers that with a 0x05B at once).
+- Test: client::lua::tests::event_start_and_end_reach_the_mods.
+- Seen in game (the user, 2026-12-01, with Mod Dev Utils' /evlog; each id, zone and actor is the one in the client's
+  own "event start:" line): a plain talk (zone 257 event 0x22d, cancelled = false); an event with parameters and
+  menus (0x21fc, a home point: Escape on the menu gives cancelled = true, an option cancelled = false, and a warp
+  gives event_end before zone_change, the script having ended first); a zone-in event (zone 280 event 0x3e8: actor
+  is our own id and event_start comes after zone_change); a reload of the mod during an event (no second
+  event_start, one event_end). Not seen: a cancel by s2c 0x052 mode 2, the idle ending, a zone change that drops a
+  running event, and Host::stop with an event running (the user's /logout and /shutdown during an event did not log
+  out).
+
+## Event maps under zone 0 have no place name (2026-12-01)
+
+FFXiMain 30261102_0. Seen in Western Adoulin's event 0x8: three illustrations (zones -100, -101, -102), each logging
+"no place name (group 0x14) for zone 65436" (65435, 65434). Nothing was wrong on screen: we took the zone as a u16,
+found no name and showed none, as retail shows none; only the error line was ours.
+- FUN_101fb060 (the map's open, every mode) calls FUN_101f9970 with the zone as the signed short at +0x100.
+- FUN_101f9970 asks FUN_101cd1e0(zone, 1) (group 0x14 through FUN_101544f0) and writes +0xb4 (and 0 to +0xb8) only
+  when a name comes back.
+- FUN_101544f0 goes to FUN_10258ee0 when group 0x14's object at 0x10579800 holds data (an unsigned test of the
+  index against the count) and to FUN_10154690 otherwise (`-1 < index`): an index under 0 gives nothing either way.
+- FUN_101f01a0 gives helpwind slot 2 its text (FUN_1013b720(text, 2)) only for a +0xb4 that is not 0; -1 clears
+  the slot. The other writers of +0xb4: FUN_101efb50 (a method in the frame's vtable; sets +0x14 bit 0x40, clears
+  slot 2 and zeroes +0xb4 / +0xb8), and FUN_101fa9e0 and FUN_101fab40 (mode 6's -1 and its name per point).
+Ours: `MapWin::help_zone` is none for a zone under 0 (illustrations and region maps), so the lookup and its error
+are skipped (test help_zone_only_for_a_zone).
+
+## Modern UI on macOS: Hiragino Sans before Hiragino Sans GB (2026-12-01)
+
+- User report (macOS): a line ending in a music note (zone 261 message 8317, "...hope to die!" then U+266A) drew
+  a missing-glyph box in the modern chat.
+- Ours, not retail's: the modern interface's faces (Fira Sans and egui's own) have no U+266A, and the only macOS
+  entry of modern/theme.rs `CJK` was `Hiragino Sans GB.ttc`, a Chinese face without it. `ヒラギノ角ゴシック W3.ttc`
+  (Hiragino Sans, the Japanese face macOS ships beside it) has the symbol and the kana and kanji, and is now tried
+  first; GB stays after it.
+- Checked with CoreText (the face's character set) and seen in game: the line ends in the note.
+
+## A look an event sets makes the model anew: its `init` runs again (2026-12-01)
+
+- User report: in zone 261's event 0x22 Iroha's bow and Balamor's hammer lay at their feet through the scene.
+  Their models (2449, file 52744; 2742, file 53037) each have `wep3` / `wep4` meshes bound to carry bones that rest
+  on the ground, and the model's own `init` hides them: Balamor's with op 0xa3 on 3 and 4, Iroha's by starting
+  `w4of` / `w3of` with op 0x57 (each an op 0xa3). An event shows them with `w3on` / `w4on`; this one does not.
+- Retail (Ghidra, FFXiMain 30261102_0). Op 0xb6 (FUN_100b1150) subs 0..0xe on the event actor, and 0x16 on the
+  player, store the new look words, mark what changed (+0xf4, +0x120 bit 0) and set +0x130 bit 17. FUN_10095dd0:
+  when FUN_10095850 allows and something is marked, bit 17 is cleared, FUN_10092900 runs and the marks are cleared.
+  FUN_10095850 holds a look back while the actor is busy (+0x11c, +0xf2 >= 1, +0x120 bits 7 / 8, statuses 4, 0x1a..
+  0x1f, 0x2c, 0x31, +0x12c bit 5) but returns 1 at once for SubKinds 6 / 7 / 8 and for +0x130 bit 17: an event's
+  look is never held. FUN_10092900 frees the riding animal (FUN_10092870, +0xa4), the +0xa8 object (FUN_10092800),
+  the ten +0xac slots (FUN_10092760 / FUN_10092780), +0xcc and +0xd0 (FUN_10092710 / FUN_100926c0), then the model
+  (+0xa0, +0x120 bit 9 off). FUN_1008f740 makes a model for an entity without bit 9 and clears +0x128 bits 29 and
+  31 (`& 0x5fffffff`); FUN_1008c480 plays `init` when bit 29 is clear and sets it, and bit 31 gates the weapon glows
+  (FUN_100cf100). Nothing else clears bit 29. So every look change gives a new model whose hide bytes start clear
+  and whose `init` runs.
+- Ours played `init` once per entity (Entity::init_done) and swapped a changed look in under the same actor
+  (Actor::next, adopt without a seed), so an event actor that started as the blank model 52 never ran the `init` of
+  the model it was dressed in.
+- Now: a look set by op 0xb6 on an actor other than the player goes through client/event.rs `remake_look`:
+  free_model (the model, its riders and what ran on them; init_done cleared) and a new actor that loads the look, so
+  `init` runs and the hides are seeded from it. What retail keeps on the entity and ours on the actor is carried
+  over (+0x204 scale, +0xdc / +0xe0 speeds, +0x168 face motion, +0x130 bits 5..6, +0x128 bit 7).
+- **Left different from retail on purpose.** Retail does the same for a look the server sends: that is the gear-swap
+  blink (the character gone until its files load, faded in from 0, dropped as a target, what ran on it ended). Ours
+  keeps the swap for those looks so a gear change does not blink; fx/tasks.rs and fx/equip.rs imitate the parts that
+  show (the changed files' tasks end, `!in?` runs again). Following retail there would also need the state our
+  Actor holds for the entity moved off it, and the +0xac slots, +0xcc and +0xd0 named. The player's own look in an
+  event (sub 0x16) keeps the swap too *(not followed)*.
+- dat/npc.rs `weapon_ops` (the hides `init` leaves, seeded on a new actor until `init` itself runs) followed op 0x3b
+  calls only; it follows op 0x57 too (the named scheduler on the task's own actor, fx/tasks.rs), which is how
+  Iroha's `init` reaches its hides.
+- Test: dat::npc::tests::iroha_init_hides_both_weapons. It reads Iroha's model from the game files and returns
+  early without them, so CI does not run it. Seen in game (the user, 2026-12-01, a local LSB, `!cs 34` in zone 261),
+  with `remake_look`: both actors are made anew when dressed, each new model's `init` runs, and neither weapon is
+  drawn in the scene. An earlier form of the change (`init` again only when the model file changed) showed the
+  same. `npc-shot` draws every mesh and cannot show it.
+
+## Event op 0xb5 0: the actor's name is the string's text (2026-12-01)
+
+- User report: in zone 261's event 0x22 (Iroha and Balamor, played on a local LSB with `!cs 34`) every line's
+  speaker was empty (" : Master..."). Both actors are blank model-52 NPCs without a name of their own (retail's
+  0x00E for them carries none); each one's `event_0022` names it: op 0xb4 0 puts "Iroha" / "Balamor" in a string
+  variable and op 0xb5 0 gives it to the actor.
+- Retail (Ghidra, FFXiMain 30261102_0): op 0xb5 is FUN_100b10f0. Sub 0 calls FUN_10093430(FUN_100af960(2)) when
+  the VM's own actor exists, and advances pc by 4 whether or not it does; every sub ends the frame (+0x25a = 1), and
+  no other sub advances.
+  FUN_100af960 -> FUN_100af970(arg, 0): the variable at u16@2 (locals below 0x50, zone 0x1000.., memorize 0x1100..,
+  0x1700..) as 16 bytes, the last one zeroed. FUN_10093430: unless the entity's +0x210 is set (a Monstrosity name),
+  24 bytes go to its name +0x7c and +0x94 = 0.
+- Ours: client/event.rs had the handler (it takes the text and sets the entity's name), but the VM sent the op
+  through the opcode table's path, whose Kind::Str operand is the variable's number, so the handler never matched.
+  event_vm.rs now has an arm for sub 0 that reads the string (str_at, decode_sjis) and ends the frame.
+- Test: event_vm::tests::actor_name_b5_is_the_string. `event-run 261 0x22` prints `op b5.0 npc1fc [Name("Iroha")]`.
+  Seen in game: the scene's lines read "Balamor : ..." and "Iroha : ...".
+
+## The Mog House door swings open (2026-12-03)
+
+- User report: leaving the Mog House, retail's door swings open before the zone fades; ours did not move.
+- Retail (FFXiMain 30261006_0 decompile): the client-made door is a plain door. FUN_101d2ff0 makes an XiDoorActor
+  (FUN_100ac8e0) and calls FUN_100acba0(0x3032375f, `_720`), the same set-up as a server door: RID box +0x870,
+  collision on, door group +0x664, open / clos into +0x884 / +0x888.
+- Opening any door is FUN_100ad1e0(keep_solid): the open scheduler, +0x87c = its resource +0x7c (data u32 @0x1c, the
+  header length in ticks), and the box off unless keep_solid. FUN_100ad270 closes (clos, box on). FUN_1008c6c0 (server
+  door states) uses both: 8 / 0x1a / 0x1d FUN_100ad1e0(0), 0x2d FUN_100ad1e0(1), 9 / 0x1b / 0x1e / 0x2e FUN_100ad270.
+- FUN_100ac4e0 (per frame) counts +0x87c down by the frame's ticks and, when it drops below 1, calls +0x880 once and
+  clears it. The countdown runs only after a scheduler was found, so with no open scheduler +0x880 never runs.
+- The exit: the menu's choice (FUN_101d6540) and the prompt's Yes (LAB_101d5f90) set door +0x880 (LAB_101d6190 /
+  LAB_101d5f70) and call FUN_100ad1e0(0). They also set DAT_106631d0 (the door no longer talks; ours
+  leaving_room) and DAT_10482f18, the control lock (ours control_lock on the door, taken in leave_room, so no walk
+  or c2s 0x015 through the swing; released by the zone change). DAT_106218e6 is set too (not copied: only ever
+  written, no direct read found). The callback sends c2s 0x05E 'zmrq' through FUN_1008aec0 (mode from the menu
+  +0x15, or 0 from the prompt). So the request goes out when the swing ends, 63 ticks in every nation's room
+  (60 in Whitegate's).
+- Ours: the door entity has door = `_720` (myroom::DOOR), so it uses the shared door path: client/doors.rs open /
+  close (FUN_100ad1e0 / FUN_100ad270, used by server doors too), Doors.swing (+0x87c / +0x880, kept across a
+  restart), Effects::door_scheduler_len. leave_room opens the door with the 'zmrq' send as its end. Picking it with
+  the mouse now uses the `_720` RID box (+0x870), as retail does, and not the 0.5-tall box (that was only because
+  door was 0). The occlusion query skips it (never culled, +0x12c bit 17).
+- Mog Garden (0x2d4) and the Feretory (0x2d9) have no `_720`, so no door (FUN_100ad010 fails, FUN_101d30b0).
+- Test: doors::tests::mog_house_rooms_have_door_data (every room with a door: two parts, an open with a length).

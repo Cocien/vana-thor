@@ -445,7 +445,7 @@ pub fn font(name: &str) -> Option<&'static [u8]> {
 
 /// System fonts with Japanese (game text, Japanese players' chat) and their face index, tried in order *(ours: none of
 /// the bundled faces has kana or kanji)*.
-const CJK: [(&str, u32); 12] = [
+const CJK: [(&str, u32); 13] = [
     ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0),
     ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0),
     ("/usr/share/fonts/google-noto-sans-cjk-fonts/NotoSansCJK-Regular.ttc", 0),
@@ -457,6 +457,9 @@ const CJK: [(&str, u32); 12] = [
     ("C:\\Windows\\Fonts\\YuGothM.ttc", 0),
     ("C:\\Windows\\Fonts\\meiryo.ttc", 0),
     ("C:\\Windows\\Fonts\\msgothic.ttc", 0),
+    // macOS: Hiragino Sans (Japanese) before Hiragino Sans GB, a Chinese face without JIS row 2's symbols: the
+    // game's U+266A (a line ending in a music note) drew as a missing glyph with GB alone.
+    ("/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc", 0),
     ("/System/Library/Fonts/Hiragino Sans GB.ttc", 0),
 ];
 

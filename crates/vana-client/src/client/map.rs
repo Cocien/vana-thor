@@ -1996,9 +1996,12 @@ impl MapWin {
         out
     }
 
-    /// helpwind slot 2's place (+0xb4): the map's zone, in mode 6 only while a point shows it.
+    /// helpwind slot 2's place (+0xb4): the map's zone, in mode 6 only while a point shows it. A region map or an
+    /// illustration (zone under 0) has none: FFXiMain 30261102_0's FUN_101f9970 asks FUN_101cd1e0(zone, 1) with the
+    /// zone as the signed short it is at +0x100, both of FUN_101544f0's lookups (FUN_10258ee0, FUN_10154690) give
+    /// nothing for an index under 0, and +0xb4 is written only for a name found.
     pub fn help_zone(&self) -> Option<u16> {
-        self.help.then_some(self.region.zone as u16)
+        u16::try_from(self.region.zone).ok().filter(|_| self.help)
     }
 
     /// The image has loaded (FUN_101f9a20: the last request done).
@@ -3396,6 +3399,17 @@ fn load_shaded(index: Arc<DatIndex>, file: u32) -> Receiver<ShadedLoaded> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An event's illustration (zone -100) and region map (-1) give helpwind no place; a zone's map gives its own.
+    #[test]
+    fn help_zone_only_for_a_zone() {
+        let open = |zone: i16| {
+            let region = Region { zone, key: 0, num: 0, flags: 0, scale: 0, ki: -1, file: 0, ox: 0, oy: 0 };
+            let mode = Mode::of_event_zone(zone);
+            MapWin::new(region, true, None, (0.0, 0.0), 0.0, 1024.0, 896.0, mode, 0, false).help_zone()
+        };
+        assert_eq!((open(-100), open(-1), open(256)), (None, None, Some(256)));
+    }
 
     /// Windurst Waters (238): two pages and no key 0, north key 1 (file 5501), south key 2 (5502), told apart by the
     /// collision under the player.
