@@ -610,10 +610,17 @@ pub fn said(taken: bool, line: &str, filtered: Option<&str>, gate: Option<bool>)
     match gate {
         Some(true) => Said::Sent,
         Some(false) => Said::Full,
+        // Rewritten into nothing, or still a say that never reached the gate: nothing went out.
+        None if filtered.trim().is_empty() || is_say(filtered) => Said::Blocked,
         // Rewritten into something that is not a chat send: that command ran.
         None if filtered.trim() != line.trim() => Said::Handled,
         None => Said::Blocked,
     }
+}
+
+/// A `/say` (or `/s`) line: a chat send that goes through the gate.
+fn is_say(line: &str) -> bool {
+    line.split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("/say") || w.eq_ignore_ascii_case("/s"))
 }
 
 thread_local! {
@@ -1617,6 +1624,14 @@ mod tests {
         assert_eq!(said(true, line, None, None), Said::Handled);
         // The unchanged say never reached the gate: textcmd refused it.
         assert_eq!(said(false, line, Some(line), None), Said::Blocked);
+        // THOR-NITS8: a rewrite into nothing, or into another say the gate never saw, sent nothing either.
+        assert_eq!(said(false, line, Some(""), None), Said::Blocked);
+        assert_eq!(said(false, line, Some("   "), None), Said::Blocked);
+        assert_eq!(said(false, line, Some("/say !pos 1"), None), Said::Blocked);
+        assert_eq!(said(false, line, Some("/s !pos"), None), Said::Blocked);
+        assert_eq!(said(false, line, Some("/Say !pos"), None), Said::Blocked);
+        // A rewrite into a command whose name only starts like a say is still that command.
+        assert_eq!(said(false, line, Some("/shout hi"), None), Said::Handled);
         // The hook passes the gate's answer through and is read once.
         take_chat_gate();
         assert!(!note_chat_gate(false));

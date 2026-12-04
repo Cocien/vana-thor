@@ -483,29 +483,44 @@ fn auto_scan_tick(at: &mut Option<Instant>, w: &mut super::World, secs: u16, map
         zoning: w.zoning_since.is_some(),
         top_map: w.map.is_some(),
         list_open: w.scan.list_state == 1,
-        tracking: w.scan.track.index != 0,
-        since_scan: since(w.scan.changed),
+        tracking: track_held(&w.scan, now),
+        // Our own ask counts as a scan: a held list keeps its arrival (for its age-out), not the ask.
+        since_scan: since(w.scan.changed.max(*at)),
         since_auto: since(*at),
     };
     if !super::thor_logic::auto_scan_due(secs, &i) {
         return;
     }
-    if let Some((id, body)) = auto_scan_packet(&mut w.scan, (w.pos.x, w.pos.z)) {
+    if let Some((id, body)) = auto_scan_packet(&mut w.scan, (w.pos.x, w.pos.z), now) {
         let _ = w.net.commands.send(super::NetCommand::Packet { id, body });
         *at = Some(now);
     }
 }
 
-/// The silent auto scan's c2s 0x0F4, through the client's own `start` (a fresh list), marked silent, its origin
-/// where we stand. Never 0x0F6 (the last list still open) and never over a track: None then, nothing changed.
+/// For the auto scan only: a track asked for or running. An ask the server has not confirmed within 2 s is gone
+/// (it refuses silently; the same 2 s rule as the modern panel), so it no longer holds auto scans until zoning.
 #[cfg(any(test, target_os = "android"))]
-fn auto_scan_packet(scan: &mut super::widescan::Scan, origin: (f32, f32)) -> Option<(u16, Vec<u8>)> {
-    if scan.list_state == 1 || scan.track.index != 0 {
+fn track_held(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
+    scan.track.index != 0
+        && (scan.tracking().is_some()
+            || scan.asked.is_none_or(|t| now.saturating_duration_since(t).as_secs_f32() < 2.0))
+}
+
+/// The silent auto scan's c2s 0x0F4, through the client's own `start` (a fresh list), marked silent. The last list
+/// stays until the server answers (`start_held`), and the new origin (where we stand) is taken then. Never 0x0F6
+/// (the last list still open) and never over a track: None then, nothing changed.
+#[cfg(any(test, target_os = "android"))]
+fn auto_scan_packet(
+    scan: &mut super::widescan::Scan,
+    origin: (f32, f32),
+    now: std::time::Instant,
+) -> Option<(u16, Vec<u8>)> {
+    if scan.list_state == 1 || track_held(scan, now) {
         return None;
     }
-    let id = scan.start();
+    let id = scan.start_held(origin);
     debug_assert_eq!(id, 0x0F4);
-    (scan.silent, scan.origin) = (true, origin);
+    scan.silent = true;
     Some((id, 1u32.to_le_bytes().to_vec()))
 }
 
@@ -2215,13 +2230,16 @@ mod tests {
         scan.on_state(2);
         scan.seen.insert(0x0100_017C);
         let generation = scan.generation;
-        let (id, body) = auto_scan_packet(&mut scan, (10.0, -20.0)).expect("sent");
+        let now = std::time::Instant::now();
+        let (id, body) = auto_scan_packet(&mut scan, (10.0, -20.0), now).expect("sent");
         // The client's own request: c2s 0x0F4 with 1, as the window's scan sends it.
         assert_eq!((id, body), (0x0F4, vec![1, 0, 0, 0]));
         assert!(scan.silent, "the list end leaves the map's scanlist alone");
         assert!(!scan.busy, "no busy strip on the top screen");
+        // The server's first answer: the new list replaces the old one, placed from where it was asked, with the
+        // R2 dot rules starting over.
+        scan.on_state(1);
         assert_eq!(scan.origin, (10.0, -20.0));
-        // The new list replaces the old one, with the R2 dot rules starting over.
         assert!(scan.entries.is_empty() && scan.seen.is_empty() && scan.generation != generation);
         // Any other scan (the player's window) is not silent.
         scan.on_state(2);
@@ -2233,23 +2251,97 @@ mod tests {
     fn thor_auto_scan_never_touches_a_track() {
         use crate::client::widescan::Scan;
         let mut scan = Scan::default();
+        let now = std::time::Instant::now();
         scan.start();
         scan.on_state(1);
         scan.on_entry(scan_entry(0x45, 2, 5, 5));
         // A list still open: start would send 0x0F6 and end tracking. Nothing goes.
-        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0)), None);
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), now), None);
         assert_eq!(scan.list_state, 1);
         scan.on_state(2);
         // Asked for, then confirmed: neither is cleared.
         scan.track(0x45);
-        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0)), None);
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), std::time::Instant::now()), None);
         scan.on_pos(0x45, 30, [1.0, 2.0, 3.0], 1);
-        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0)), None);
+        // Confirmed: held however old the ask was.
+        let late = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), late), None);
         assert_eq!(scan.tracking().map(|t| t.index), Some(0x45));
         assert_eq!(scan.entries.len(), 1, "the list the track came from stays");
         // Tracking ends: auto scans resume.
         scan.on_pos(0x45, 30, [0.0; 3], 2);
-        assert!(auto_scan_packet(&mut scan, (0.0, 0.0)).is_some());
+        assert!(auto_scan_packet(&mut scan, (0.0, 0.0), now).is_some());
+    }
+
+    #[test]
+    fn thor_auto_scan_keeps_the_last_list_until_the_server_answers() {
+        use crate::client::widescan::Scan;
+        let mut scan = Scan::default();
+        scan.start_at((1.0, 2.0));
+        scan.on_state(1);
+        scan.on_entry(scan_entry(0x17C, 2, 120, -50));
+        scan.on_state(2);
+        scan.seen.insert(0x0100_0100);
+        let (generation, changed) = (scan.generation, scan.changed);
+        // Mog House / refused: the server never answers. The old list, its origin, its dot rules and its age stay.
+        for _ in 0..3 {
+            assert!(auto_scan_packet(&mut scan, (50.0, 60.0), std::time::Instant::now()).is_some());
+            assert_eq!(scan.entries.len(), 1);
+            assert_eq!((scan.origin, scan.generation, scan.changed), ((1.0, 2.0), generation, changed));
+            assert!(scan.seen.contains(&0x0100_0100) && scan.silent);
+        }
+        // The first entry of the answer replaces it, placed from where the scan was asked.
+        scan.on_entry(scan_entry(0x200, 2, 3, 4));
+        assert_eq!(scan.entries.keys().copied().collect::<Vec<_>>(), vec![0x200]);
+        assert_eq!(scan.origin, (50.0, 60.0));
+        assert!(scan.seen.is_empty() && scan.generation != generation && scan.held.is_none());
+        // An empty answer (list state only) clears it too.
+        scan.on_state(2);
+        assert!(auto_scan_packet(&mut scan, (7.0, 8.0), std::time::Instant::now()).is_some());
+        assert_eq!(scan.entries.len(), 1);
+        scan.on_state(2);
+        assert!(scan.entries.is_empty() && scan.origin == (7.0, 8.0));
+        // The player's own scan clears at once, as the client's start always did.
+        scan.on_entry(scan_entry(0x201, 2, 3, 4));
+        scan.on_state(2);
+        assert!(auto_scan_packet(&mut scan, (9.0, 9.0), std::time::Instant::now()).is_some());
+        assert_eq!(scan.start_at((3.0, 3.0)), 0x0F4);
+        assert!(scan.entries.is_empty() && scan.held.is_none() && scan.origin == (3.0, 3.0));
+    }
+
+    #[test]
+    fn thor_auto_scan_drops_a_track_ask_the_server_never_confirmed() {
+        use crate::client::widescan::Scan;
+        let mut scan = Scan::default();
+        scan.start();
+        scan.on_state(2);
+        scan.track(0x45);
+        let asked = scan.asked.expect("asked");
+        let at = |s: f32| asked + std::time::Duration::from_secs_f32(s);
+        assert!(track_held(&scan, at(1.9)), "still waiting for the server");
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), at(1.9)), None);
+        assert!(!track_held(&scan, at(2.0)), "no confirmation in 2 s: gone");
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), at(2.0)).map(|p| p.0), Some(0x0F4));
+        // Confirmed later than that: held again.
+        let mut scan = Scan::default();
+        scan.track(0x45);
+        scan.on_pos(0x45, 30, [0.0; 3], 1);
+        assert!(track_held(&scan, at(30.0)));
+    }
+
+    #[test]
+    fn thor_scan_origin_moves_only_with_a_new_list() {
+        use crate::client::widescan::Scan;
+        let mut scan = Scan::default();
+        // The top-screen map's scan and `scan_request` both go through `start_at`.
+        assert_eq!(scan.start_at((1.0, 2.0)), 0x0F4);
+        assert_eq!(scan.origin, (1.0, 2.0));
+        scan.on_state(1);
+        scan.on_entry(scan_entry(0x17C, 2, 120, -50));
+        // The list still open: 0x0F6 (tracking end) keeps the list, so its origin stays.
+        assert_eq!(scan.start_at((30.0, 40.0)), 0x0F6);
+        assert_eq!(scan.origin, (1.0, 2.0));
+        assert_eq!(scan.entries.len(), 1);
     }
 
     #[test]

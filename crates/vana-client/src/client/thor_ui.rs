@@ -419,6 +419,8 @@ pub struct Model {
     pending: Option<super::thor_page::Pending>,
     ask: Option<super::thor_page::Ask>,
     ask_text: String,
+    /// The tab the open prompt was asked from (a prompt over a prompt keeps the first one's).
+    ask_from: u8,
     page_max: f32,
     /// `/say` lines waiting on the one-second chat gate. A refresh stays last.
     queued: Vec<super::thor_page::PendingSay>,
@@ -645,6 +647,7 @@ impl Model {
             pending: None,
             ask: None,
             ask_text: String::new(),
+            ask_from: super::thor_logic::GM_TAB,
             page_max: 0.0,
             queued: Vec::new(),
             say_hold: None,
@@ -1940,12 +1943,12 @@ impl Model {
     }
 
     /// Painted hits, or the layout this batch has already changed.
-    fn resolve(&self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
+    fn resolve(&mut self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
         if self.hits_stale { self.fresh_hit(p, screen, w) } else { self.hit(p) }
     }
 
     /// Keys and controls from the current tab, shift, and symbol layer. Not the last paint.
-    fn fresh_hit(&self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
+    fn fresh_hit(&mut self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
         let layout = thor_logic::screen_layout(screen, self.density);
         let mut page = self.focus_in();
         // Item rows are counted at paint. A tab in this batch has not painted, so read the inventory.
@@ -1959,7 +1962,10 @@ impl Model {
             }
             page.items = self.viewed_rows(world).len();
         }
-        let ws = super::thor_focus::widgets(&layout, &page);
+        // The Camps page lays its spot rows out from the stable slots, as its paint does (`spot_hits`), so a spot
+        // tap in the same batch as a tab change still lands.
+        let spots = if self.tab == super::thor_logic::CAMPS_TAB { self.spot_hits() } else { Vec::new() };
+        let ws = super::thor_focus::widgets_at(&layout, &page, &spots);
         let id = ws.iter().rev().find(|w| in_rect(p, w.rect)).map(|w| w.id)?;
         use super::thor_focus::Wid;
         match id {
@@ -2224,6 +2230,43 @@ impl Model {
         matched
     }
 
+    /// A tab change: every page's transient state reset, the prompt kept, Camps refreshed when it opens.
+    fn change_tab(&mut self, t: u8, w: Option<&mut super::World>) {
+        self.hits_stale = true;
+        let open_camps = t == super::thor_logic::CAMPS_TAB && self.tab != super::thor_logic::CAMPS_TAB;
+        if self.tab == 4 && t != 4 {
+            self.keep_ask();
+        }
+        self.discard_swipe();
+        self.close_chip_menu();
+        self.tab = t;
+        self.stop_fling();
+        self.menu_open = false;
+        self.help = None;
+        self.gear = None;
+        self.scroll = 0.0;
+        self.party_scroll = 0.0;
+        self.key_scroll = 0.0;
+        self.gear_scroll = 0.0;
+        self.status_scroll = 0.0;
+        self.bag_scroll = 0.0;
+        self.menu_scroll = 0.0;
+        self.search_on = false;
+        self.tell = None;
+        self.chat.find = false;
+        self.web_focus = false;
+        self.map_pan = [0.0; 2];
+        if t != 4 {
+            self.write = false;
+        }
+        if t != 5 {
+            self.wiki_url = None;
+        }
+        if open_camps {
+            self.refresh_camps(w);
+        }
+    }
+
     fn act(&mut self, kind: Kind, w: Option<&mut super::World>, span: &mut f32) {
         // The row is only its own buttons. A key, a chip tap, or a pad confirm dismisses it.
         if !is_chip_button(kind) {
@@ -2234,41 +2277,7 @@ impl Model {
                 self.hits_stale = true;
                 self.menu_open = !self.menu_open;
             }
-            Kind::Tab(t) => {
-                self.hits_stale = true;
-                let open_camps = t == super::thor_logic::CAMPS_TAB && self.tab != super::thor_logic::CAMPS_TAB;
-                if self.tab == 4 && t != 4 {
-                    self.keep_ask();
-                }
-                self.discard_swipe();
-                self.close_chip_menu();
-                self.tab = t;
-                self.stop_fling();
-                self.menu_open = false;
-                self.help = None;
-                self.gear = None;
-                self.scroll = 0.0;
-                self.party_scroll = 0.0;
-                self.key_scroll = 0.0;
-                self.gear_scroll = 0.0;
-                self.status_scroll = 0.0;
-                self.bag_scroll = 0.0;
-                self.menu_scroll = 0.0;
-                self.search_on = false;
-                self.tell = None;
-                self.chat.find = false;
-                self.web_focus = false;
-                self.map_pan = [0.0; 2];
-                if t != 4 {
-                    self.write = false;
-                }
-                if t != 5 {
-                    self.wiki_url = None;
-                }
-                if open_camps {
-                    self.refresh_camps(w);
-                }
-            }
+            Kind::Tab(t) => self.change_tab(t, w),
             Kind::Zoom(n) if self.tab == 0 => *span = super::thor::zoom_span(*span, n as f32),
             Kind::Gear(slot) => {
                 self.hits_stale = true;
@@ -3337,7 +3346,13 @@ impl Model {
                 self.send_lines(w.as_deref_mut(), &[line], done.listen);
             }
             self.pending = done.pending;
-            self.tab = done.tab;
+            if done.tab == self.ask_from {
+                self.tab = done.tab;
+            } else {
+                // Another page than the prompt came from (a camp name asked on GM lands on Camps): a real tab
+                // change, with its own scroll and the Camps refresh.
+                self.change_tab(done.tab, w);
+            }
             // A chip menu opened over the prompt must not leave hidden buttons on the GM/Camps page.
             self.close_chip_menu();
             // The page changes: later taps in this batch must not hit the keyboard's old keys.
@@ -4223,10 +4238,18 @@ impl Model {
         self.item_list(gu, world, &bags, placed.list);
         // No room beside the button: over the list's foot, after the rows and on its own backing, so it stays legible.
         if let Some(hint) = foot {
-            let r = thor_logic::pack_hint_foot(placed.list);
+            let r = self.pack_foot_hit(placed.list);
             gu.rect(r[0], r[1], r[2].max(1.0), r[3].max(1.0), [0.10, 0.12, 0.18, 0.94]);
             gu.companion_text(&fit_label(gu, hint, r[2] - 8.0), r[0] + 4.0, r[1] + (r[3] - 16.0) / 2.0, 0, GREY);
         }
+    }
+
+    /// The Sort hint's strip over the list's foot, with a hit of its own over the rows' (a tap on the hint does not
+    /// open the item beneath it; a drag from it still scrolls the list).
+    fn pack_foot_hit(&mut self, list: [f32; 4]) -> [f32; 4] {
+        let r = thor_logic::pack_hint_foot(list);
+        self.hits.push((r, Kind::List));
+        r
     }
 
     fn item_list(&mut self, gu: &mut GameUi, w: &super::World, bags: &[Bag], area: [f32; 4]) {
@@ -4888,11 +4911,28 @@ impl Model {
     }
 
     fn open_ask(&mut self, w: Option<&mut super::World>, ask: super::thor_page::Ask, prefill: String) {
+        // A prompt already open: the word handwritten for it goes on into this one (below), and this one returns
+        // to the page the first was opened from.
+        let over = self.ask.is_some();
+        let carried = if over { self.ink_text.trim().to_string() } else { String::new() };
+        if !over {
+            self.ask_from = self.tab;
+        }
         // A finished word belongs to the chat line. Commit it before the prompt can take the pad.
         self.keep_chat_word(w);
         self.close_chip_menu();
         self.ask = Some(ask);
         self.ask_text = prefill;
+        if !carried.is_empty() {
+            // In place of the prefill, as far as this prompt takes it (an id prompt keeps digits only).
+            let prefill = std::mem::take(&mut self.ask_text);
+            for ch in carried.chars() {
+                self.push_ask(ch);
+            }
+            if self.ask_text.is_empty() {
+                self.ask_text = prefill;
+            }
+        }
         self.write = false;
         self.search_on = false;
         self.tell = None;
@@ -6983,7 +7023,8 @@ mod tests {
         m.ask_text.clear();
         m.open_ask(None, thor_page::Ask::CampName, String::new());
         assert!(m.chat_word.is_empty(), "the prompt's word does not end up in chat");
-        assert!(m.ask_text.is_empty());
+        // THOR-NITS8: and it is carried into the new prompt, not lost with the first one.
+        assert_eq!(m.ask_text, "hey");
         assert!(m.ink_text.is_empty());
 
         // A word recognised during the prompt is on the prompt line, then submitted with it.
@@ -7006,6 +7047,113 @@ mod tests {
         m.enter(None);
         assert_eq!(m.ask, Some(thor_page::Ask::Goto));
         assert_eq!(m.ask_text, "Alice");
+    }
+
+    #[test]
+    fn thor_nits8_a_second_prompt_keeps_the_first_prompts_word() {
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.companion_up = true;
+        m.tab = thor_logic::GM_TAB;
+        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
+        m.ink_text = "Bob".into();
+        // Bring opened over Goto: 'Bob' replaces Bring's prefill.
+        m.open_ask(None, thor_page::Ask::Bring, "Alice".into());
+        assert_eq!((m.ask, m.ask_text.as_str()), (Some(thor_page::Ask::Bring), "Bob"));
+        assert!(m.ink_text.is_empty() && m.chat_word.is_empty());
+        m.enter(None);
+        assert_eq!(m.pending, Some(thor_page::Pending::Bring("Bob".into())));
+        // An id prompt takes only what it can: digits; a word with none leaves its prefill.
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.open_ask(None, thor_page::Ask::Goto, String::new());
+        m.ink_text = "17a3".into();
+        m.open_ask(None, thor_page::Ask::GotoId, String::new());
+        assert_eq!(m.ask_text, "173");
+        let mut m = Model::new();
+        m.handwriting = true;
+        m.open_ask(None, thor_page::Ask::Goto, String::new());
+        m.ink_text = "Bob".into();
+        m.open_ask(None, thor_page::Ask::Spawn, "5".into());
+        assert_eq!(m.ask_text, "5");
+        // Nothing written for the first prompt: the new one gets its own prefill.
+        let mut m = Model::new();
+        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
+        m.open_ask(None, thor_page::Ask::CampName, "creek".into());
+        assert_eq!(m.ask_text, "creek");
+    }
+
+    #[test]
+    fn thor_nits8_a_camp_name_asked_on_gm_lands_on_camps_as_a_tab_change() {
+        // Asked on GM: Camps opens as a tab change does, at its top and refreshed.
+        let mut m = Model::new();
+        m.tab = thor_logic::GM_TAB;
+        m.scroll = 120.0;
+        m.open_ask(None, thor_page::Ask::CampName, String::new());
+        m.ask_text = "creek".into();
+        m.enter(None);
+        assert_eq!(m.tab, thor_logic::CAMPS_TAB);
+        assert_eq!(m.camp_name, "creek");
+        assert_eq!(m.scroll, 0.0, "not GM's scroll");
+        assert_eq!(m.camp.status, "Commands send once you are in game.", "the refresh was asked for");
+        assert!(m.hits_stale);
+        // Asked on Camps: back where it was, as before (no second refresh, the scroll kept).
+        let mut m = Model::new();
+        m.tab = thor_logic::CAMPS_TAB;
+        m.scroll = 40.0;
+        m.open_ask(None, thor_page::Ask::CampName, String::new());
+        m.ask_text = "ridge".into();
+        m.enter(None);
+        assert_eq!((m.tab, m.scroll), (thor_logic::CAMPS_TAB, 40.0));
+        assert!(m.camp.status.is_empty());
+        // A GM prompt returns to GM unchanged.
+        let mut m = Model::new();
+        m.tab = thor_logic::GM_TAB;
+        m.scroll = 30.0;
+        m.open_ask(None, thor_page::Ask::Spawn, String::new());
+        m.ask_text = "12".into();
+        m.enter(None);
+        assert_eq!((m.tab, m.scroll), (thor_logic::GM_TAB, 30.0));
+    }
+
+    #[test]
+    fn thor_nits8_a_spot_tap_in_a_stale_batch_lands() {
+        let screen = [1240u32, 1080];
+        let density = 2.0;
+        let sl = thor_logic::screen_layout(screen, density);
+        let mut m = Model::new();
+        m.note_density(density);
+        m.camp.spots = vec![camp_spot("gm-1", "gm"), camp_spot("1842", "built")];
+        // Camps opened in this batch; the new spot has no slot yet (never painted).
+        m.spot_slots = vec!["gm-1".into()];
+        m.tab = thor_logic::CAMPS_TAB;
+        m.hits_stale = true;
+        let hits = [thor_page::SpotHit { slot: 0, gm: true }, thor_page::SpotHit { slot: 1, gm: false }];
+        let ws = thor_focus::widgets_at(&sl, &m.focus_in(), &hits);
+        let centre = |r: [f32; 4]| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+        for (slot, sub) in [(0u8, 0u8), (0, 3), (1, 0)] {
+            let r = ws.iter().find(|w| w.id == Wid::Spot(slot, sub)).map(|w| w.rect).expect("on screen");
+            let k = m.fresh_hit(centre(r), screen, None);
+            assert!(matches!(k, Some(Kind::Spot(s, a)) if s == slot && a == sub), "{slot}/{sub}");
+        }
+        // The slot it named is the one the tap acts on.
+        m.press_spot(None, 1, 0);
+        assert_eq!(m.camp.status, "Commands send once you are in game.");
+    }
+
+    #[test]
+    fn thor_nits8_the_sort_hint_strip_is_not_the_row_beneath() {
+        let mut m = Model::new();
+        let list = [0.0, 100.0, 400.0, 300.0];
+        m.hits.push((list, Kind::List));
+        // The last row runs under the foot strip.
+        m.hits.push(([0.0, 370.0, 400.0, 30.0], Kind::Item(0, 5)));
+        let r = m.pack_foot_hit(list);
+        assert_eq!(r, thor_logic::pack_hint_foot(list));
+        let p = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+        assert!(matches!(m.hit(p), Some(Kind::List)), "a tap on the hint opens no item");
+        // Above the strip the row is still the row.
+        assert!(matches!(m.hit([200.0, r[1] - 2.0]), Some(Kind::Item(0, 5))));
     }
 
     #[test]

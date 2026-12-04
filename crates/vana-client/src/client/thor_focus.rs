@@ -852,6 +852,7 @@ fn push(out: &mut Vec<Widget>, id: Wid, rect: [f32; 4]) {
 }
 
 /// Focusable widgets for one page. Only what is on screen: a scrolled-away key is reached by the stick.
+#[cfg(test)]
 pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
     widgets_at(layout, page, &[])
 }

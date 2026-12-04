@@ -52,6 +52,9 @@ pub struct Scan {
     /// Ours: the companion's auto scan asked for this list (no window, no busy strip); its end does not reach the
     /// map's scanlist. Cleared by `start`, so any other scan is not silent.
     pub silent: bool,
+    /// Ours: a silent scan asked for a new list but nothing came back yet, so the last list (entries, `seen`, its
+    /// origin, generation and arrival) stays shown; holds the new list's origin until its first entry or list state.
+    pub held: Option<(f32, f32)>,
 }
 
 fn next_generation() -> u64 {
@@ -71,10 +74,44 @@ impl Scan {
         }
         (self.entries, self.track, self.list_state) = (BTreeMap::new(), Track::default(), 0);
         self.seen.clear();
-        self.silent = false;
+        (self.silent, self.held) = (false, None);
         self.generation = next_generation();
         self.changed = Some(std::time::Instant::now());
         0x0F4
+    }
+
+    /// `start` from where we stand: the origin moves only when a new list is asked for (c2s 0x0F4); 0x0F6 keeps the
+    /// last list, placed from where it was asked (ours: the companion's scan dots read it).
+    pub fn start_at(&mut self, origin: (f32, f32)) -> u16 {
+        let id = self.start();
+        if id == 0x0F4 {
+            self.origin = origin;
+        }
+        id
+    }
+
+    /// Ours (the companion's auto scan): as `start` with c2s 0x0F4, but the last list stays until the server's
+    /// first answer to this one (an entry or a list state), so a scan it never answers (Mog House) loses nothing.
+    /// `origin` is where we stand now, taken when the answer comes. 0x0F6 (a list still open) is `start` unchanged.
+    pub fn start_held(&mut self, origin: (f32, f32)) -> u16 {
+        let old = (std::mem::take(&mut self.entries), std::mem::take(&mut self.seen), self.generation, self.changed);
+        let id = self.start();
+        if id == 0x0F4 {
+            (self.entries, self.seen, self.generation, self.changed) = old;
+            self.held = Some(origin);
+        }
+        id
+    }
+
+    /// The first answer to a held scan: the last list goes now, and the new one is placed from its own origin.
+    fn drop_held(&mut self) {
+        if let Some(origin) = self.held.take() {
+            self.entries.clear();
+            self.seen.clear();
+            self.origin = origin;
+            self.generation = next_generation();
+            self.changed = Some(std::time::Instant::now());
+        }
     }
 
     /// FUN_100f93c0 (c2s 0x0F5): the block zeroed with the index set.
@@ -96,6 +133,7 @@ impl Scan {
 
     /// LAB_100f9510: indexes 0x900 and up are dropped.
     pub fn on_entry(&mut self, e: Entry) {
+        self.drop_held();
         if e.index < 0x900 {
             self.entries.insert(e.index, e);
             self.generation = next_generation();
@@ -116,6 +154,7 @@ impl Scan {
 
     /// LAB_100f95e0: true at list end (state 2).
     pub fn on_state(&mut self, s: u32) -> bool {
+        self.drop_held();
         self.list_state = s;
         s == 2
     }

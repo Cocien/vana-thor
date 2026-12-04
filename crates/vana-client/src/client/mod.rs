@@ -4503,7 +4503,7 @@ fn world_hud(
                 }
                 // FUN_101fb7d0: the strip for either packet (0x0F6 while the last list is still open).
                 map::Out::Scan => {
-                    let id = world.scan.start();
+                    let id = world.scan.start_at((world.pos.x, world.pos.z));
                     send(world, id, (id == 0x0F4) as u32);
                     world.scan.busy = true;
                 }
@@ -6973,8 +6973,7 @@ fn draw_item_info(gu: &mut GameUi, world: &World, sw: f32, sh: f32, log_top: f32
 /// Wide Scan (FUN_101fb7d0): c2s 0x0F4 for a new list (0x0F6 while the last one is still open), the help bar's busy
 /// strip on until the list ends.
 fn scan_request(world: &mut World) {
-    let id = world.scan.start();
-    world.scan.origin = (world.pos.x, world.pos.z);
+    let id = world.scan.start_at((world.pos.x, world.pos.z));
     let _ = world.net.commands.send(NetCommand::Packet { id, body: ((id == 0x0F4) as u32).to_le_bytes().to_vec() });
     world.scan.busy = true;
 }
