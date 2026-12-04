@@ -111,10 +111,12 @@ fn mirrored(px: vec2<f32>, size: vec2<f32>, bend: vec2<f32>, y: f32) -> vec4<f32
 const STEPS: i32 = 32;
 const REFINE: i32 = 5;
 // The march gives up after this many candidates turn out to be the ray passing behind something thin (`march`).
-const MISSES: i32 = 2;
-// What a reflected ray meets lies at least this far over the surface it leaves (world units, `march`): the water's
-// own surface is not flat to a hair (scenery water meshes rise and fall a little, Mhaura's by a tenth or two).
+const MISSES: i32 = 4;
+// What a reflected ray from water meets lies at least this far over the surface it leaves (world units, `march`'s
+// `lift`): the water's own surface is not flat to a hair (scenery water meshes rise and fall a little, Mhaura's by a
+// tenth or two). A floor's faces are flat: anything over it counts, but for rounding.
 const SELF: f32 = 0.3;
+const FLOOR_LIFT: f32 = 0.02;
 // How far a reflected ray is followed, in world units.
 const RAY: f32 = 80.0;
 // Fresnel for water (F0 = 0.02), capped so the water's own colour always shows through. No floor under it: looking
@@ -663,7 +665,7 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         let off = abs(i.world.y - u.mirror_heights.x);
         let fade = select(0.0, u.scene.y * (1.0 - smoothstep(0.5 * PLANE_MATCH, PLANE_MATCH, off)), whole);
         if (u.water.y > 0.5 && u.info.w > 0.5 && fade < 1.0) {
-            let b = march(i.world, r, RAY, size, jitter(i.pos.xy));
+            let b = march(i.world, r, RAY, size, jitter(i.pos.xy), SELF);
             if (b > 0.0) {
                 let uv = to_uv(project(i.world + r * b));
                 let texel = vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0));
@@ -752,16 +754,23 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
     return vec4<f32>(rgb, a);
 }
 
-// The first scene point the reflected ray from `p` along `r` meets on screen within `reach`, as its distance along the
-// ray, or a negative distance on a miss.
+// The height of the scene point on the same line from the eye as the ray's point `b` along it (at depth `w`), the
+// scene there being `s` deep.
+fn scene_height(p: vec3<f32>, r: vec3<f32>, b: f32, w: f32, s: f32) -> f32 {
+    return u.eye.y + (p.y + r.y * b - u.eye.y) * s / w;
+}
+
+// The first scene point the reflected ray from `p` along `r` meets on screen within `reach`, at least `lift` over `p`,
+// as its distance along the ray, or a negative distance on a miss.
 //
 // The march steps evenly across the screen, not along the ray: the ray's ends are projected, cut at the near plane,
 // and walked in at most STEPS equal screen steps (every pixel or more), with depth interpolated as 1/w, as the
 // rasteriser does. Steps fixed in world units land on different pixels as the camera moves, which made reflections
 // warp and bubble on floors. Each pixel starts its steps at its own fraction `j` of a step (a fixed screen pattern),
 // so neighbouring rays sample between each other's steps and thin things show as fine grain, not bands.
-// A step is a candidate when the ray goes from in front of the scene there (at the step before, within the step's own
-// margin) to behind it: REFINE halvings between the two steps then find where it passes behind, and the candidate is
+// A step is a candidate when the ray is behind the scene there by less than its depth change since the step before
+// (plus a margin): it was in front of that scene at the step before. REFINE halvings between the two steps then find
+// where it passes behind, and the candidate is
 // a hit when the ray lies at most THICK (plus 1% of the distance, plus the last halving's depth change) behind the
 // scene there. Judged at the refined point, not at the step: a long step lands far behind a wall it really meets
 // (most steps on a far wall are several units deep), and judged there only the pixels whose start happened to land
@@ -770,13 +779,7 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
 // miss, and the march goes on, at most MISSES such times.
 // It reads the depth from before the effects drew (`before`): a sheet that wrote its own is no scene to mirror, and
 // the frame copy there holds the bed from before the sheet.
-// The height of the scene point on the same line from the eye as the ray's point `b` along it (at depth `w`), the
-// scene there being `s` deep.
-fn scene_height(p: vec3<f32>, r: vec3<f32>, b: f32, w: f32, s: f32) -> f32 {
-    return u.eye.y + (p.y + r.y * b - u.eye.y) * s / w;
-}
-
-fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32 {
+fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32, lift: f32) -> f32 {
     let near = u.fog.z * 2.0;
     let c0 = project(p);
     var len = reach;
@@ -807,11 +810,11 @@ fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32
         let s = linear(textureLoad(before, vec2<i32>(px), 0).x);
         let d = w - s;
         let front = d > 0.0 && d < abs(w - w_prev) + 0.1 + 0.01 * w;
-        // The scene point there must lie SELF over the surface the ray leaves. Near its start the ray runs just over
+        // The scene point there must lie `lift` over the surface the ray leaves. Near its start the ray runs just over
         // the water, and the water's own surface a little higher ahead (scenery water writes its depth) met it there:
         // the water's own colour as dots where a pixel's first step falls nearest its start. Not counted, and the
         // step before stays the last in front: a wall's foot the ray does meet is met again at the next step, higher.
-        if (front && scene_height(p, r, len * f * iw1 / mix(iw0, iw1, f), w, s) >= p.y - SELF) {
+        if (front && scene_height(p, r, len * f * iw1 / mix(iw0, iw1, f), w, s) >= p.y - lift) {
             continue;
         }
         if (front) {
@@ -833,9 +836,12 @@ fn march(p: vec3<f32>, r: vec3<f32>, reach: f32, size: vec2<f32>, j: f32) -> f32
             }
             let w_hi = 1.0 / mix(iw0, iw1, hi);
             let w_lo = 1.0 / mix(iw0, iw1, lo);
+            // The halvings are not held to `lift`: from a step up a wall they come back down to its foot, which the
+            // ray does meet (held, every waterline would show a line of sky).
+            let b_hi = len * hi * iw1 / mix(iw0, iw1, hi);
             if (w_hi - s_hi < THICK + 0.01 * w_hi + abs(w_hi - w_lo)) {
                 // The screen fraction back to the distance along the ray (perspective-correct).
-                return len * hi * iw1 / mix(iw0, iw1, hi);
+                return b_hi;
             }
             misses = misses + 1;
             if (misses >= MISSES) {
@@ -867,7 +873,7 @@ fn floor_reflection(i: VOut, d: f32, size: vec2<f32>) -> vec4<f32> {
     var rgb = vec3<f32>(0.0);
     var found = 0.0;
     if (u.info.w > 0.5) {
-        let b = march(i.world, r, FLOOR_RAY, size, jitter(i.pos.xy));
+        let b = march(i.world, r, FLOOR_RAY, size, jitter(i.pos.xy), FLOOR_LIFT);
         if (b > 0.0) {
             let uv = to_uv(project(i.world + r * b));
             let texel = vec2<i32>(clamp(uv * size, vec2<f32>(0.0), size - 1.0));

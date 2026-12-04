@@ -2358,18 +2358,18 @@ mod tests {
         // The water's top rows on screen (from the wall's foot), whose reflected rays meet the wall on screen; not near
         // the screen's sides, where a reflection fades to the sky by design.
         let top = (0..n).find(|&y| px[((y * n + n / 2) * 4) as usize..][..3] != [0, 0, 0]).expect("water drawn");
-        let (mut wall_px, mut sky_px) = (0, 0);
+        let (mut wall_px, mut other) = (0, 0);
         for y in top..top + 24 {
             for x in n / 8..n - n / 8 {
                 let at = ((y * n + x) * 4) as usize;
-                if px[at] > px[at + 2] {
+                if px[at] > 0 && px[at + 2] == 0 {
                     wall_px += 1;
-                } else if px[at + 2] > 0 {
-                    sky_px += 1;
+                } else {
+                    other += 1;
                 }
             }
         }
-        assert!(wall_px > 0 && sky_px == 0, "the wall's reflection: {wall_px} pixels, the sky between: {sky_px}");
+        assert_eq!(other, 0, "the wall's reflection: {wall_px} pixels, the sky or nothing between: {other}");
     }
 
     /// An effect water sheet in front of a wall: its reflection marches the depth from before the effects drew, not the
