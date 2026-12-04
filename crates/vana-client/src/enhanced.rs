@@ -67,7 +67,6 @@ pub struct Enhanced {
     pub grass_range: u32,
     pub grass_plants: crate::grasslib::Shares,
     pub reflections: bool,
-    pub reflect_floors: bool,
     /// 0 Retail, 1 Enhanced, 2 High.
     pub water: u32,
     pub material_maps: u32,
@@ -115,7 +114,6 @@ impl Enhanced {
         grass_range: 0,
         grass_plants: crate::grasslib::DEFAULT,
         reflections: false,
-        reflect_floors: false,
         water: 0,
         material_maps: 0,
         bloom: 0,
@@ -153,7 +151,6 @@ impl Enhanced {
             grass_range: c.grass_range,
             grass_plants: crate::grasslib::shares(&c.grass_plants),
             reflections: c.reflections,
-            reflect_floors: c.reflect_floors,
             water: c.water,
             material_maps: c.material_maps,
             bloom: c.bloom,
@@ -231,7 +228,6 @@ impl Enhanced {
             e.grass_plants = crate::grasslib::shares(&map);
         }
         flag("REFLECTIONS", &mut e.reflections)?;
-        flag("REFLECT_FLOORS", &mut e.reflect_floors)?;
         num("WATER", &mut e.water)?;
         num("MATERIAL_MAPS", &mut e.material_maps)?;
         // Off or On (config migrate_material_maps); the tools' own strength is FFXI_MATERIAL_STRENGTH.
@@ -297,7 +293,6 @@ pub struct Preset {
     pub night_shadows: u32,
     pub ssao: bool,
     pub reflections: bool,
-    pub reflect_floors: bool,
     pub water: u32,
     pub bloom: u32,
     pub height_fog: u32,
@@ -321,7 +316,6 @@ pub const PRESETS: [Preset; 4] = [
         night_shadows: 0,
         ssao: false,
         reflections: false,
-        reflect_floors: false,
         water: 0,
         bloom: 0,
         height_fog: 0,
@@ -334,7 +328,7 @@ pub const PRESETS: [Preset; 4] = [
         model_detail: 0,
         weather_particles: 0,
     },
-    // Balanced: the cheap ones, Low shadows and grass, water reflections only.
+    // Balanced: the cheap ones, Low shadows and grass, water reflections.
     Preset {
         lighting: 1,
         indirect_light: true,
@@ -342,7 +336,6 @@ pub const PRESETS: [Preset; 4] = [
         night_shadows: 1,
         ssao: false,
         reflections: true,
-        reflect_floors: false,
         water: 1,
         bloom: 1,
         height_fog: 0,
@@ -355,7 +348,7 @@ pub const PRESETS: [Preset; 4] = [
         model_detail: 1,
         weather_particles: 1,
     },
-    // High: Medium shadows and grass, ambient occlusion, floor reflections, both fogs.
+    // High: Medium shadows and grass, ambient occlusion, both fogs.
     Preset {
         lighting: 1,
         indirect_light: true,
@@ -363,7 +356,6 @@ pub const PRESETS: [Preset; 4] = [
         night_shadows: 1,
         ssao: true,
         reflections: true,
-        reflect_floors: true,
         water: 1,
         bloom: 1,
         height_fog: 1,
@@ -384,7 +376,6 @@ pub const PRESETS: [Preset; 4] = [
         night_shadows: 1,
         ssao: true,
         reflections: true,
-        reflect_floors: true,
         water: 2,
         bloom: 1,
         height_fog: 1,
@@ -475,7 +466,6 @@ mod tests {
                 night_shadows: r.night_shadows,
                 ssao: r.ssao,
                 reflections: r.reflections,
-                reflect_floors: r.reflect_floors,
                 water: r.water,
                 bloom: r.bloom,
                 height_fog: r.height_fog,

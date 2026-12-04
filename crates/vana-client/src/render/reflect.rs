@@ -20,11 +20,6 @@
 //! fades out where it is shallow (the scene's depth lies little below the surface). Ripples bend the surface normal,
 //! worked out in the shader.
 //!
-//! Floors (the option's "Water and Floors"): polished floors chosen by hand, per zone and texture (`floor_textures`).
-//! Their upward-facing triangles are copied out of the scenery at load, in world space, and drawn in the same pass
-//! with the strength listed for them. A floor reflects only what the march finds on screen, fading with the ray's
-//! length (a glossy look, and no sky under a roof); it has no ripples and no shoreline fade.
-//!
 //! Cost: one scene-sized copy in a zone with water, a draw of the scenery water in view, and one extra draw (in a pass
 //! of its own) per effect water mesh in view (render/effects.rs may_show; a river is a hundred sheets); nothing in a
 //! zone without water. The scenery faces go in tiles at load (a sort, linear apart from it) and each frame tests only
@@ -44,28 +39,12 @@ const OPEN_SEA: f32 = 20.0;
 /// A face is flat when its normal is within about 18 degrees of straight up or down.
 const FLAT: f32 = 0.95;
 
-/// Polished floors by zone: (texture name past its 8-byte prefix, reflection strength). Picked by looking at each
-/// zone's large upward-facing textures; cobbles, grass and carpets are left out.
-pub fn floor_textures(zone: u32) -> &'static [(&'static str, f32)] {
-    match zone {
-        // Ru'Lude Gardens: the patterned marble, then the smooth stone.
-        243 => &[("e_yuka", 0.35), ("yuka02", 0.35), ("yuka01", 0.25), ("kaka", 0.2)],
-        // Lower Jeuno: the smooth grey floor.
-        245 => &[("yuka1", 0.2)],
-        // Port Jeuno: the diamond-tiled stone.
-        246 => &[("p", 0.25)],
-        // Aht Urhgan Whitegate: the tiled floor.
-        50 => &[("yu", 0.25)],
-        _ => &[],
-    }
-}
+/// An upward triangle's world normal must point this far up (y grows downward).
+const FACE_UP: f32 = 0.9;
 
-/// A floor triangle's world normal must point this far up (y grows downward).
-const FLOOR_UP: f32 = 0.9;
-
-/// Whether a placed triangle is floor: every corner's normal, through the placement's matrix, points up.
-pub fn faces_up(m: &Mat4, normals: [[f32; 3]; 3]) -> bool {
-    normals.iter().all(|n| m.transform_vector3(Vec3::from(*n)).normalize_or_zero().y < -FLOOR_UP)
+/// Whether a placed triangle faces up: every corner's normal, through the placement's matrix, points up.
+fn faces_up(m: &Mat4, normals: [[f32; 3]; 3]) -> bool {
+    normals.iter().all(|n| m.transform_vector3(Vec3::from(*n)).normalize_or_zero().y < -FACE_UP)
 }
 
 /// A drawn water surface lies within this of its collision water height (Bibiki Bay's sea sits about half a unit
@@ -379,7 +358,7 @@ pub fn water_mask(tris: &[[Vec3; 3]], levels: &[Level], wet: &WetGrid) -> Option
 }
 
 /// Characters are mirrored in a reflecting surface this far below their feet at most (y grows downward), or this far
-/// above them (feet in shallow water, or a floor's own unevenness).
+/// above them (feet in shallow water).
 const MIRROR_BELOW: f32 = 3.0;
 const MIRROR_ABOVE: f32 = 0.5;
 /// Characters farther than this from the eye are not mirrored.
@@ -393,8 +372,8 @@ const PLANE_CELL: f32 = 4.0;
 /// faces on the CPU), the exact water level whose box holds the feet.
 #[derive(Default)]
 pub struct PlaneGrid {
-    /// Each face's x/z corners and its plane as y = a x + b z + c, and whether it is a floor.
-    faces: Vec<([[f32; 2]; 3], [f32; 3], bool)>,
+    /// Each face's x/z corners and its plane as y = a x + b z + c.
+    faces: Vec<([[f32; 2]; 3], [f32; 3])>,
     /// Per cell, the faces whose box covers it.
     cells: std::collections::HashMap<(i32, i32), Vec<u32>>,
     /// The exact water levels.
@@ -403,24 +382,22 @@ pub struct PlaneGrid {
 
 impl PlaneGrid {
     /// Each face over the cells its box covers (faces standing on edge are left out).
-    pub fn build(water: &WaterSurface, floors: &WaterSurface, levels: &[Level]) -> Self {
+    pub fn build(water: &WaterSurface, levels: &[Level]) -> Self {
         let mut grid = Self { levels: levels.iter().filter(|l| l.exact).copied().collect(), ..Default::default() };
-        for (s, floor) in [(water, false), (floors, true)] {
-            for f in s.verts.as_chunks::<3>().0 {
-                let [p0, p1, p2] = f.map(|v| Vec3::from(v.pos));
-                let n = (p1 - p0).cross(p2 - p0);
-                if n.y.abs() < 1e-6 {
-                    continue;
-                }
-                // n . (p - p0) = 0 solved for y.
-                let plane = [-n.x / n.y, -n.z / n.y, p0.y + (n.x * p0.x + n.z * p0.z) / n.y];
-                let id = grid.faces.len() as u32;
-                grid.faces.push(([[p0.x, p0.z], [p1.x, p1.z], [p2.x, p2.z]], plane, floor));
-                let c = |v: f32| (v / PLANE_CELL).floor() as i32;
-                for cx in c(p0.x.min(p1.x).min(p2.x))..=c(p0.x.max(p1.x).max(p2.x)) {
-                    for cz in c(p0.z.min(p1.z).min(p2.z))..=c(p0.z.max(p1.z).max(p2.z)) {
-                        grid.cells.entry((cx, cz)).or_default().push(id);
-                    }
+        for f in water.verts.as_chunks::<3>().0 {
+            let [p0, p1, p2] = f.map(|v| Vec3::from(v.pos));
+            let n = (p1 - p0).cross(p2 - p0);
+            if n.y.abs() < 1e-6 {
+                continue;
+            }
+            // n . (p - p0) = 0 solved for y.
+            let plane = [-n.x / n.y, -n.z / n.y, p0.y + (n.x * p0.x + n.z * p0.z) / n.y];
+            let id = grid.faces.len() as u32;
+            grid.faces.push(([[p0.x, p0.z], [p1.x, p1.z], [p2.x, p2.z]], plane));
+            let c = |v: f32| (v / PLANE_CELL).floor() as i32;
+            for cx in c(p0.x.min(p1.x).min(p2.x))..=c(p0.x.max(p1.x).max(p2.x)) {
+                for cz in c(p0.z.min(p1.z).min(p2.z))..=c(p0.z.max(p1.z).max(p2.z)) {
+                    grid.cells.entry((cx, cz)).or_default().push(id);
                 }
             }
         }
@@ -428,9 +405,9 @@ impl PlaneGrid {
     }
 
     /// The reflecting surface's height under `feet`: of the faces whose triangle holds the feet's x/z, the height
-    /// nearest the feet from MIRROR_ABOVE above them to MIRROR_BELOW below; floors only when `floors`. With no face,
-    /// an exact water level in that range whose box holds the feet (the sea an effect mesh draws).
-    pub fn under(&self, feet: Vec3, floors: bool) -> Option<f32> {
+    /// nearest the feet from MIRROR_ABOVE above them to MIRROR_BELOW below. With no face, an exact water level in
+    /// that range whose box holds the feet (the sea an effect mesh draws).
+    pub fn under(&self, feet: Vec3) -> Option<f32> {
         let key = ((feet.x / PLANE_CELL).floor() as i32, (feet.z / PLANE_CELL).floor() as i32);
         let (x, z) = (feet.x, feet.z);
         let in_range = |h: &f32| *h >= feet.y - MIRROR_ABOVE && *h <= feet.y + MIRROR_BELOW;
@@ -438,8 +415,8 @@ impl PlaneGrid {
         let face = self.cells.get(&key).and_then(|cell| {
             cell.iter()
                 .map(|&i| &self.faces[i as usize])
-                .filter(|(t, _, fl)| (floors || !fl) && inside(t, x, z))
-                .map(|(_, p, _)| p[0] * x + p[1] * z + p[2])
+                .filter(|(t, _)| inside(t, x, z))
+                .map(|(_, p)| p[0] * x + p[1] * z + p[2])
                 .filter(in_range)
                 .min_by(nearest)
         });
@@ -531,12 +508,12 @@ pub fn oblique(proj: Mat4, plane: Vec4) -> Mat4 {
 }
 
 /// A face's kind (vertex `kind`): see-through water fades out where shallow; opaque water (it writes the depth the
-/// fade would read) does not; a floor's is its strength.
+/// fade would read) does not.
 pub const SEE_THROUGH: f32 = 0.0;
 pub const OPAQUE: f32 = -1.0;
 
 /// A reflecting face's corner as the shader takes it: world position, kind, and the surface's own colour (RGBA8,
-/// gamma; a floor's is unused).
+/// gamma).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct SurfVert {
@@ -545,7 +522,7 @@ pub struct SurfVert {
     pub color: [u8; 4],
 }
 
-/// A reflecting face: world corners, kind (SEE_THROUGH, OPAQUE or a floor's strength) and colour.
+/// A reflecting face: world corners, kind (SEE_THROUGH or OPAQUE) and colour.
 #[derive(Clone, Copy, Debug)]
 pub struct Face {
     pub corners: [Vec3; 3],
@@ -790,8 +767,8 @@ pub struct Reflections {
     shader: wgpu::ShaderModule,
     format: wgpu::TextureFormat,
     uniform: wgpu::Buffer,
-    /// The water's and the floors' faces, each with its vertex buffer.
-    surfaces: [(std::sync::Arc<WaterSurface>, wgpu::Buffer); 2],
+    /// The scenery water's faces and their vertex buffer.
+    water: (std::sync::Arc<WaterSurface>, wgpu::Buffer),
     /// The zone's water levels; with none, no effect mesh is water.
     pub levels: std::sync::Arc<Vec<Level>>,
     /// Where the water meets the land (render/shore.rs), and its texture (distance, bed depth).
@@ -801,8 +778,6 @@ pub struct Reflections {
     shore_ready: bool,
     /// The field was uploaded, or turned out empty or too large.
     shore_settled: bool,
-    /// Floors are drawn too (the option's "Water and Floors").
-    pub floors: bool,
     /// The reflections are on (Settings' Reflections); without them only Water's surface draws.
     pub reflect: bool,
     /// Enhanced Graphics' Water: the surface's own look (highlight, refraction, clarity, foam, rain rings).
@@ -899,7 +874,6 @@ impl Reflections {
         gpu: &Gpu,
         format: wgpu::TextureFormat,
         water: std::sync::Arc<WaterSurface>,
-        floors: std::sync::Arc<WaterSurface>,
         levels: std::sync::Arc<Vec<Level>>,
         shore: std::sync::Arc<super::shore::Shore>,
     ) -> Self {
@@ -1006,8 +980,8 @@ impl Reflections {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let upload = |s: &WaterSurface| {
-            let bytes: &[u8] = bytemuck::cast_slice(&s.verts);
+        let water_buf = {
+            let bytes: &[u8] = bytemuck::cast_slice(&water.verts);
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("reflections faces"),
                 size: (bytes.len() as u64).max(20),
@@ -1019,7 +993,6 @@ impl Reflections {
             }
             buf
         };
-        let (wb, fb) = (upload(&water), upload(&floors));
         let blank_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("reflections blank"),
             size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
@@ -1036,14 +1009,12 @@ impl Reflections {
             ..Default::default()
         });
         log::info!(
-            "reflections: {} water levels, {} scenery water faces in {} tiles, {} floor faces in {} tiles",
+            "reflections: {} water levels, {} scenery water faces in {} tiles",
             levels.len(),
             water.verts.len() / 3,
-            water.tiles.len(),
-            floors.verts.len() / 3,
-            floors.tiles.len()
+            water.tiles.len()
         );
-        let planes = PlaneGrid::build(&water, &floors, &levels);
+        let planes = PlaneGrid::build(&water, &levels);
         let shore_view = shore_texture(gpu, [1, 1], &[[255; 2]]);
         let linear = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("reflections layer"),
@@ -1059,13 +1030,12 @@ impl Reflections {
             shader,
             format,
             uniform,
-            surfaces: [(water, wb), (floors, fb)],
+            water: (water, water_buf),
             levels,
             shore,
             shore_view,
             shore_ready: false,
             shore_settled: false,
-            floors: false,
             reflect: true,
             surface: false,
             high: false,
@@ -1222,11 +1192,10 @@ impl Reflections {
         true
     }
 
-    /// Takes the frame copy (when the zone has water or floors are in view), then draws the scenery water and floors
-    /// in view over `color` (the scene, `color_tex` its texture when it can be copied), reading the scene's `depth`.
-    /// `encode_gamma`: the zone pass writes gamma bytes (the copy is read the same way). `mirrored`: the heights of
-    /// this frame's mirrored-character layers, when any was drawn. The copy, the uniforms and the mirrored layers
-    /// stay for `fx_water` this frame.
+    /// Takes the frame copy (when the zone has water), then draws the scenery water in view over `color` (the scene,
+    /// `color_tex` its texture when it can be copied), reading the scene's `depth`. `encode_gamma`: the zone pass
+    /// writes gamma bytes (the copy is read the same way). `mirrored`: the heights of this frame's mirrored-character
+    /// layers, when any was drawn. The copy, the uniforms and the mirrored layers stay for `fx_water` this frame.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
@@ -1241,17 +1210,12 @@ impl Reflections {
     ) {
         let vp = Mat4::from_cols_array_2d(&params.view_proj);
         let eye = Vec3::new(params.eye[0], params.eye[1], params.eye[2]);
-        let ranges: Vec<Vec<std::ops::Range<u32>>> = self
-            .surfaces
-            .iter()
-            .enumerate()
-            .map(|(k, (s, _))| if k == 1 && !self.floors { Vec::new() } else { s.visible(&vp, eye) })
-            .collect();
+        let ranges = self.water.0.visible(&vp, eye);
         self.copied = false;
         self.before_copied = false;
         self.mirrored = None;
         // Effect water may draw later this frame wherever the zone has a level.
-        if ranges.iter().all(Vec::is_empty) && self.levels.is_empty() {
+        if ranges.is_empty() && self.levels.is_empty() {
             return;
         }
         let src = color_tex.filter(|t| t.usage().contains(wgpu::TextureUsages::COPY_SRC));
@@ -1315,7 +1279,7 @@ impl Reflections {
             None => [0.0; 4],
         };
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&params));
-        if ranges.iter().all(Vec::is_empty) {
+        if ranges.is_empty() {
             return;
         }
         let group = self.group(gpu, depth, None);
@@ -1334,14 +1298,9 @@ impl Reflections {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &group, &[]);
-        for ((_, buf), ranges) in self.surfaces.iter().zip(ranges) {
-            if ranges.is_empty() {
-                continue;
-            }
-            pass.set_vertex_buffer(0, buf.slice(..));
-            for r in ranges {
-                pass.draw(r, 0..1);
-            }
+        pass.set_vertex_buffer(0, self.water.1.slice(..));
+        for r in ranges {
+            pass.draw(r, 0..1);
         }
     }
 
@@ -1826,14 +1785,7 @@ mod tests {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let pond = [Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 0.0, -500.0), Vec3::new(0.0, 0.0, 500.0)];
         let water = WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]);
-        let mut r = Reflections::new(
-            &gpu,
-            format,
-            std::sync::Arc::new(water),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
+        let mut r = Reflections::new(&gpu, format, std::sync::Arc::new(water), Default::default(), Default::default());
         let n = 32u32;
         let cam = crate::render::Camera {
             jitter: glam::Vec2::ZERO,
@@ -1947,8 +1899,7 @@ mod tests {
         let pond = [Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 0.0, -500.0), Vec3::new(0.0, 0.0, 500.0)];
         let water = std::sync::Arc::new(WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]));
         let format = wgpu::TextureFormat::Rgba8Unorm;
-        let mut r =
-            Reflections::new(&gpu, format, water.clone(), Default::default(), Default::default(), Default::default());
+        let mut r = Reflections::new(&gpu, format, water.clone(), Default::default(), Default::default());
         r.reflect = false;
         let n = 32u32;
         let cam = crate::render::Camera {
@@ -1991,14 +1942,7 @@ mod tests {
             texels: vec![[0, 40]],
             open: None,
         };
-        let mut r2 = Reflections::new(
-            &gpu,
-            format,
-            water,
-            Default::default(),
-            Default::default(),
-            std::sync::Arc::new(field.into()),
-        );
+        let mut r2 = Reflections::new(&gpu, format, water, Default::default(), std::sync::Arc::new(field.into()));
         r2.surface = true;
         r2.reflect = false;
         let mut foam = night;
@@ -2188,95 +2132,12 @@ mod tests {
     }
 
     #[test]
-    fn floors_face_up_and_keep_their_strength() {
+    fn faces_up_through_the_placement() {
         let up = [[0.0, -1.0, 0.0]; 3];
         assert!(faces_up(&Mat4::IDENTITY, up));
         assert!(!faces_up(&Mat4::IDENTITY, [[0.0, 1.0, 0.0]; 3]));
         // A placement turned over: its "up" normals now point down.
         assert!(!faces_up(&Mat4::from_rotation_x(std::f32::consts::PI), up));
-        let s = WaterSurface::from_faces(vec![face(flat(0.0, 0.0), 0.3)]);
-        assert!(s.verts.iter().all(|v| v.kind == 0.3));
-        assert_eq!(floor_textures(243).len(), 4);
-        assert!(floor_textures(100).is_empty());
-    }
-
-    /// A floor under the camera with a wall of scenery standing across the view (constant depth): the floor in front
-    /// of the wall reflects the wall (the copy is red), by its strength; without a copy it draws nothing (no sky).
-    #[test]
-    fn gpu_floor_reflects_the_scene_only() {
-        let Ok(gpu) = Gpu::headless() else { return };
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let n = 32u32;
-        let cam = crate::render::Camera {
-            jitter: glam::Vec2::ZERO,
-            eye: Vec3::new(0.0, -1.6, -6.0),
-            target: Vec3::new(0.0, -1.0, 0.0),
-            up: Vec3::NEG_Y,
-            fov_y: 0.9,
-        };
-        let floor =
-            vec![face([Vec3::new(-50.0, 0.0, -50.0), Vec3::new(50.0, 0.0, -50.0), Vec3::new(0.0, 0.0, 50.0)], 0.5)];
-        let floors = std::sync::Arc::new(WaterSurface::from_faces(floor));
-        let mut r = Reflections::new(&gpu, format, Default::default(), floors, Default::default(), Default::default());
-        r.floors = true;
-        let vp = cam.view_proj(1.0);
-        // The wall: everything 5 units in front of the eye.
-        let wall = vp.project_point3(cam.eye + (cam.target - cam.eye).normalize() * 5.0).z;
-        let params = params(&cam, [0.0, 0.0, 1.0, 1.0]);
-        let tex = |clear: wgpu::Color, enc: &mut wgpu::CommandEncoder| {
-            let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let v = t.create_view(&Default::default());
-            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &v,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            (t, v)
-        };
-        let mut got = Vec::new();
-        for copy in [true, false] {
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            let (target, view) = tex(wgpu::Color::BLACK, &mut enc);
-            let (red, _) = tex(wgpu::Color::RED, &mut enc);
-            let depth = crate::render::depth_view(&gpu.device, n, n);
-            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(wall), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            r.draw(&gpu, &mut enc, &view, copy.then_some(&red), &depth, params, true, None);
-            gpu.queue.submit([enc.finish()]);
-            let px = read(&gpu, &target, n, n);
-            // Near the bottom of the screen: floor close to the eye, in front of the wall.
-            let at = ((n - 3) * n + n / 2) as usize * 4;
-            got.push([px[at], px[at + 1], px[at + 2]]);
-        }
-        assert!(got[0][0] > 20 && got[0][2] == 0, "floor reflecting the wall: {:?}", got[0]);
-        assert_eq!(got[1], [0, 0, 0], "no copy: nothing, not the sky");
     }
 
     /// A pond with a wall of scenery standing across the view far off (constant depth), seen low over the water on a
@@ -2297,14 +2158,7 @@ mod tests {
         };
         let pond = [Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 0.0, -500.0), Vec3::new(0.0, 0.0, 500.0)];
         let water = WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]);
-        let mut r = Reflections::new(
-            &gpu,
-            format,
-            std::sync::Arc::new(water),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
+        let mut r = Reflections::new(&gpu, format, std::sync::Arc::new(water), Default::default(), Default::default());
         let vp = cam.view_proj(1.0);
         // The wall: everything 30 units in front of the eye.
         let wall = vp.project_point3(cam.eye + (cam.target - cam.eye).normalize() * 30.0).z;
@@ -2388,14 +2242,8 @@ mod tests {
             fov_y: 0.9,
         };
         let sea = Level { y: 0.0, exact: true, lo: [-50.0; 2], hi: [50.0; 2], faces: 1 };
-        let mut r = Reflections::new(
-            &gpu,
-            format,
-            Default::default(),
-            Default::default(),
-            std::sync::Arc::new(vec![sea]),
-            Default::default(),
-        );
+        let mut r =
+            Reflections::new(&gpu, format, Default::default(), std::sync::Arc::new(vec![sea]), Default::default());
         let params = params(&cam, [0.0, 0.0, 1.0, 1.0]);
         // Everything 5 units in front of the eye.
         let wall = cam.view_proj(1.0).project_point3(cam.eye + (cam.target - cam.eye).normalize() * 5.0).z;
@@ -2540,7 +2388,6 @@ mod tests {
                 &gpu,
                 format,
                 Default::default(),
-                Default::default(),
                 std::sync::Arc::new(vec![sea]),
                 std::sync::Arc::new(field.into()),
             );
@@ -2564,114 +2411,35 @@ mod tests {
     #[test]
     fn planes_under_feet_and_the_mirror() {
         let water = WaterSurface::from_faces(vec![face(flat(0.0, 2.0), SEE_THROUGH)]);
-        let floors = WaterSurface::from_faces(vec![face(flat(0.0, 0.0), 0.3)]);
-        let g = PlaneGrid::build(&water, &floors, &[]);
-        // Standing on the floor at y 0: the floor; with floors off, the water 2 below.
-        assert_eq!(g.under(Vec3::new(0.2, 0.0, 0.2), true), Some(0.0));
-        assert_eq!(g.under(Vec3::new(0.2, 0.0, 0.2), false), Some(2.0));
-        // Far above both (y grows downward), or away from them: none.
-        assert_eq!(g.under(Vec3::new(0.2, -10.0, 0.2), true), None);
-        assert_eq!(g.under(Vec3::new(40.0, 0.0, 0.2), true), None);
-        // In the faces' cell but outside the triangles (a dry bank by a diagonal shore): none.
-        assert_eq!(g.under(Vec3::new(0.9, 0.0, 0.9), true), None);
+        let g = PlaneGrid::build(&water, &[]);
+        // Standing at y 0: the water 2 below.
+        assert_eq!(g.under(Vec3::new(0.2, 0.0, 0.2)), Some(2.0));
+        // Far above it (y grows downward), or away from it: none.
+        assert_eq!(g.under(Vec3::new(0.2, -10.0, 0.2)), None);
+        assert_eq!(g.under(Vec3::new(40.0, 0.0, 0.2)), None);
+        // In the face's cell but outside the triangle (a dry bank by a diagonal shore): none.
+        assert_eq!(g.under(Vec3::new(0.9, 0.0, 0.9)), None);
         // A sloped face: the height under the feet, not the corners' mean.
         let slope = WaterSurface::from_faces(vec![face(
             [Vec3::new(0.0, 0.0, 0.0), Vec3::new(4.0, 0.0, 0.0), Vec3::new(0.0, 2.0, 4.0)],
-            0.3,
+            SEE_THROUGH,
         )]);
-        let g = PlaneGrid::build(&Default::default(), &slope, &[]);
-        let h = g.under(Vec3::new(1.0, 0.0, 0.5), true).unwrap();
+        let g = PlaneGrid::build(&slope, &[]);
+        let h = g.under(Vec3::new(1.0, 0.0, 0.5)).unwrap();
         assert!((h - 0.25).abs() < 1e-5, "{h}");
         // Over effect water (no faces): an exact level whose box holds the feet, within reach; not a bed level.
         let sea = Level { y: 20.0, exact: true, lo: [0.0, 0.0], hi: [100.0, 100.0], faces: 1 };
         let bed = Level { y: 10.0, exact: false, ..sea };
-        let g = PlaneGrid::build(&Default::default(), &Default::default(), &[sea, bed]);
-        assert_eq!(g.under(Vec3::new(50.0, 19.5, 50.0), false), Some(20.0));
-        assert_eq!(g.under(Vec3::new(50.0, 10.0, 50.0), false), None);
-        assert_eq!(g.under(Vec3::new(150.0, 19.5, 50.0), false), None);
+        let g = PlaneGrid::build(&Default::default(), &[sea, bed]);
+        assert_eq!(g.under(Vec3::new(50.0, 19.5, 50.0)), Some(20.0));
+        assert_eq!(g.under(Vec3::new(50.0, 10.0, 50.0)), None);
+        assert_eq!(g.under(Vec3::new(150.0, 19.5, 50.0)), None);
         // The mirror in y = 1 takes a point 1 above the plane (y 0) to 1 below it (y 2), x and z kept.
         assert!(mirror(1.0).transform_point3(Vec3::new(3.0, 0.0, -4.0)).abs_diff_eq(Vec3::new(3.0, 2.0, -4.0), 1e-6));
     }
 
-    /// The mirrored characters' layer (here filled green over its whole size) shows on a floor even where the march
-    /// finds nothing (no frame copy), and is left out when the frame has none (`mirrored` false).
-    #[test]
-    fn gpu_mirrored_layer_on_the_floor() {
-        let Ok(gpu) = Gpu::headless() else { return };
-        let format = wgpu::TextureFormat::Rgba8Unorm;
-        let n = 32u32;
-        let cam = crate::render::Camera {
-            jitter: glam::Vec2::ZERO,
-            eye: Vec3::new(0.0, -1.6, -6.0),
-            target: Vec3::new(0.0, -1.0, 0.0),
-            up: Vec3::NEG_Y,
-            fov_y: 0.9,
-        };
-        let floor =
-            vec![face([Vec3::new(-50.0, 0.0, -50.0), Vec3::new(50.0, 0.0, -50.0), Vec3::new(0.0, 0.0, 50.0)], 0.5)];
-        let floors = std::sync::Arc::new(WaterSurface::from_faces(floor));
-        let mut r = Reflections::new(&gpu, format, Default::default(), floors, Default::default(), Default::default());
-        r.floors = true;
-        let params = params(&cam, [0.0, 0.0, 1.0, 1.0]);
-        let mut got = Vec::new();
-        for mirrored in [true, false] {
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
-                label: None,
-                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-                view_formats: &[],
-            });
-            let view = target.create_view(&Default::default());
-            let depth = crate::render::depth_view(&gpu.device, n, n);
-            let layers = r.layer(&gpu, [n, n], format).0;
-            let (green, red) = (layers[0].clone(), layers[1].clone());
-            for (v, c) in [(&view, wgpu::Color::BLACK), (&green, wgpu::Color::GREEN), (&red, wgpu::Color::RED)] {
-                enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: None,
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: v,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(c), store: wgpu::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-            }
-            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: None,
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            // The floor (y 0) takes layer 0's characters, not layer 1's (another plane's).
-            let heights = mirrored.then_some([0.0, -4.0, NO_PLANE, NO_PLANE]);
-            r.draw(&gpu, &mut enc, &view, None, &depth, params, true, heights);
-            gpu.queue.submit([enc.finish()]);
-            let px = read(&gpu, &target, n, n);
-            let at = ((n - 3) * n + n / 2) as usize * 4;
-            got.push([px[at], px[at + 1], px[at + 2]]);
-        }
-        assert!(got[0][1] > 40 && got[0][0] == 0, "the floor's own mirrored character only: {:?}", got[0]);
-        assert_eq!(got[1], [0, 0, 0], "no layer this frame");
-    }
-
     /// Water's High: water on the plane the whole scene is mirrored in takes that layer (here green), with Reflections
-    /// off too; without the scene flag the layer is characters only, which Reflections off leaves out; a floor on the
-    /// same plane never takes the whole scene.
+    /// off too; without the scene flag the layer is characters only, which Reflections off leaves out.
     #[test]
     fn gpu_scene_mirror_on_the_water() {
         let Ok(gpu) = Gpu::headless() else { return };
@@ -2686,13 +2454,10 @@ mod tests {
         };
         let corners = [Vec3::new(-50.0, 0.0, -50.0), Vec3::new(50.0, 0.0, -50.0), Vec3::new(0.0, 0.0, 50.0)];
         let water = std::sync::Arc::new(WaterSurface::from_faces(vec![face(corners, OPAQUE)]));
-        let floors = std::sync::Arc::new(WaterSurface::from_faces(vec![face(corners, 0.5)]));
-        let shot = |scene: bool, floor: bool| {
-            let (w, f) = if floor { (Default::default(), floors.clone()) } else { (water.clone(), Default::default()) };
-            let mut r = Reflections::new(&gpu, format, w, f, Default::default(), Default::default());
-            r.floors = floor;
+        let shot = |scene: bool| {
+            let mut r = Reflections::new(&gpu, format, water.clone(), Default::default(), Default::default());
             let mut p = params(&cam, [0.0, 0.0, 1.0, 1.0]);
-            p.water = [0.0, floor as u32 as f32, 0.0, 0.0];
+            p.water = [0.0; 4];
             p.scene = [scene as u32 as f32, 1.0, 0.0, 0.0];
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -2741,10 +2506,9 @@ mod tests {
             let at = ((n - 3) * n + n / 2) as usize * 4;
             [px[at], px[at + 1], px[at + 2]]
         };
-        let whole = shot(true, false);
+        let whole = shot(true);
         assert!(whole[1] > 10 && whole[0] == 0 && whole[2] == 0, "the mirrored scene: {whole:?}");
-        assert_eq!(shot(false, false), [0, 0, 0], "characters only, Reflections off");
-        assert_eq!(shot(true, true), [0, 0, 0], "a floor takes no mirrored scene");
+        assert_eq!(shot(false), [0, 0, 0], "characters only, Reflections off");
     }
 
     /// The water faces of some zones and the time to find them (by hand: `cargo test --release water_census --
@@ -2760,24 +2524,11 @@ mod tests {
         // A GPU short of what the effects need has no effect water either.
         let Ok(eg) = crate::render::effects::EffectsGpu::new(&gpu, format) else { return };
         let depth = crate::render::depth_view(&gpu.device, 8, 8);
-        let mut none = Reflections::new(
-            &gpu,
-            format,
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        );
+        let mut none = Reflections::new(&gpu, format, Default::default(), Default::default(), Default::default());
         assert!(none.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).is_none());
         let sea = Level { y: 20.0, exact: true, lo: [0.0; 2], hi: [1.0; 2], faces: 1 };
-        let mut r = Reflections::new(
-            &gpu,
-            format,
-            Default::default(),
-            Default::default(),
-            std::sync::Arc::new(vec![sea]),
-            Default::default(),
-        );
+        let mut r =
+            Reflections::new(&gpu, format, Default::default(), std::sync::Arc::new(vec![sea]), Default::default());
         let w = r.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).expect("pipelines");
         assert!(w.near_level(25.0) && !w.near_level(40.0));
         // The march's depth from before the effects: taken with the frame copy, kept for its size.

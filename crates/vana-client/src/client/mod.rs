@@ -8184,11 +8184,6 @@ type ZoneData = (
     ZoneEffects,
 );
 
-/// A zone's reflecting floors (render/reflect.rs), as the scene carries them.
-fn floor_list(zone: u32) -> Vec<(String, f32)> {
-    crate::render::reflect::floor_textures(zone).iter().map(|(n, w)| (n.to_string(), *w)).collect()
-}
-
 /// Reads and builds a zone (on a loader thread): `bump` config 0017's bump maps, `need_global` DAT 0's effects too.
 fn load_zone_data(
     index: &DatIndex,
@@ -8200,7 +8195,6 @@ fn load_zone_data(
 ) -> Result<ZoneData> {
     let file = index.read(crate::dat::zone::file_id(map_no as u32))?;
     let mut scene = zone::load_scene(keys, &file)?;
-    scene.floors = floor_list(map_no as u32);
     if bump {
         scene.bumps =
             crate::dat::bump::parse(&index.read(crate::dat::bump::file_id(map_no as u32)).unwrap_or_default());
@@ -12644,7 +12638,6 @@ impl App {
                         (|| {
                             let file = index.read(crate::dat::zone::file_id(area as u32))?;
                             let mut scene = zone::load_scene(&keys, &file)?;
-                            scene.floors = floor_list(area as u32);
                             if bump {
                                 scene.bumps = crate::dat::bump::parse(
                                     &index.read(crate::dat::bump::file_id(area as u32)).unwrap_or_default(),
@@ -22298,7 +22291,7 @@ fn shadow_setup(
     // Water reflections and Enhanced Graphics' Water (ours, render/reflect.rs); the rain on the water as the ground
     // has it (render/rain.rs, last frame's).
     r.water_rain = [w.wetness.fall, w.wetness.clock];
-    r.prepare_reflections(&gfx.gpu, eg.reflections, eg.reflect_floors, eg.water);
+    r.prepare_reflections(&gfx.gpu, eg.reflections, eg.water);
     // Grass (ours, render/grass.rs), swaying unless Environment Animation (config 0011) is off.
     if let Some((index, scene)) = w.index.clone().zip(w.area.shown.or(w.scene)) {
         let sway = if cx.cfg.tool("0011") == 0 { 0.0 } else { 1.0 };

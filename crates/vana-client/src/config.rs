@@ -483,8 +483,6 @@ pub struct Config {
     pub grass_plants: std::collections::BTreeMap<String, u32>,
     /// Reflections on water (render/reflect.rs). Not a retail option.
     pub reflections: bool,
-    /// With `reflections`, polished floors reflect too (render/reflect.rs). Not a retail option.
-    pub reflect_floors: bool,
     /// The water's own surface (render/reflect.rs, ours): 0 Retail, 1 Enhanced (the sun's and moon's highlight,
     /// refraction, clarity by depth, foam at the shore, rain rings), 2 High (Enhanced, and the scene mirrored in the
     /// nearest water level). Not a retail option.
@@ -918,7 +916,6 @@ impl Default for Config {
             grass_range: 0,
             grass_plants: Default::default(),
             reflections: false,
-            reflect_floors: false,
             water: 0,
             bloom: 0,
             height_fog: 0,

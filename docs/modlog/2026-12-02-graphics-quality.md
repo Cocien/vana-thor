@@ -14,8 +14,8 @@
   and the weather kinds as they were; those don't make the row Custom either.
 - Retail is Enhanced::RETAIL's values. Balanced: Enhanced lighting, Low shadows (moonlit nights), water reflections,
   Enhanced water, SMAA, Low grass, 1.5x draw distance, Far model detail. High: Medium shadows, ambient occlusion,
-  floor reflections, Height fog, Volumetric Fog, Medium grass, 2x, Very far. Ultra: High shadows, High water, High
-  grass, 3x, Max. Bloom, Light Shafts, Wet Ground, Weather Particles and Volumetric Fog are never Strong: where a
-  preset turns one on it is Subtle, as Strong is a look, not more quality, and stays a choice of its own.
+  Height fog, Volumetric Fog, Medium grass, 2x, Very far. Ultra: High shadows, High water, High grass, 3x, Max.
+  Bloom, Light Shafts, Wet Ground, Weather Particles and Volumetric Fog are never Strong: where a preset turns one on
+  it is Subtle, as Strong is a look, not more quality, and stays a choice of its own.
 - The modern picker wraps round its ends as every picker there does (Left on Retail is Ultra); the classic slider
   stops at them. Custom can't be stepped back to once left: it is the rows as they were, not a saved set.

@@ -749,7 +749,6 @@ pub struct ZoneRenderer {
     grass: Option<grass::Grass>,
     /// Water reflections (ours, render/reflect.rs): the zone's water faces, and the pass while the option is on.
     water: std::sync::Arc<reflect::WaterSurface>,
-    floors: std::sync::Arc<reflect::WaterSurface>,
     levels: std::sync::Arc<Vec<reflect::Level>>,
     shore: std::sync::Arc<shore::Shore>,
     reflections: Option<reflect::Reflections>,
@@ -2823,8 +2822,6 @@ pub struct ZoneGeometry {
     bumps: Vec<(u32, u32, Vec<u8>)>,
     /// The water faces reflections draw on (render/reflect.rs); empty for a sub-area.
     water: std::sync::Arc<reflect::WaterSurface>,
-    /// The polished floors' upward faces in world space (the scene's `floors`).
-    floors: std::sync::Arc<reflect::WaterSurface>,
     /// The collision's water levels (render/reflect.rs); empty for a sub-area.
     levels: std::sync::Arc<Vec<reflect::Level>>,
     /// Where the collision's water meets the land (render/shore.rs); empty for a sub-area.
@@ -3002,12 +2999,6 @@ impl ZoneGeometry {
             (!t.is_empty()).then(|| bump_keys.iter().position(|k| *k == t)).flatten()
         };
         let mut bumps: Vec<(u32, u32, Vec<u8>)> = Vec::new();
-        // Reflecting floors (render/reflect.rs): a listed texture's strength, by its name past the 8-byte prefix.
-        let floor_of = |texture: &str| -> Option<f32> {
-            let t = texture.get(8..)?.trim_end_matches([' ', '\0']);
-            scene.floors.iter().find(|(n, _)| n == t).map(|f| f.1)
-        };
-        let mut floor_faces: Vec<reflect::Face> = Vec::new();
         // The collision's water levels and the scenery water on them (render/reflect.rs); none for a sub-area.
         let (levels, wet, shore) = match (&scene.collision, animate) {
             (Some(c), true) => (reflect::water_levels(c), reflect::WetGrid::build(c), shore::Shore::of(c)),
@@ -3064,31 +3055,6 @@ impl ZoneGeometry {
             // FUN_1017a... placement +0xd6 = 2 for a '#' name: FUN_1017c9c0 draws it with stage 0's ADDRESSU / ADDRESSV
             // CLAMP and no alpha test (vertex flag bit 2).
             let clamp_uv = (mesh.name.starts_with('#') as u32) << 2;
-            // A listed floor's upward faces in world space, from each placement drawn at full detail (or always),
-            // not a door part or a voyage's world. Only the listed textures' triangles are walked.
-            for model in mesh.models.iter().filter(|_| animate) {
-                let Some(strength) = floor_of(&model.texture) else { continue };
-                let indices = if model.strip { strip_to_list(&model.indices) } else { model.indices.clone() };
-                for inst in matrices[start as usize..]
-                    .iter()
-                    .filter(|i| i.band[0] <= 0.0 && i.band[2] == 0.0 && i.band[3] == 0.0)
-                {
-                    let m = Mat4::from_cols_array_2d(&inst.model);
-                    for t in indices.as_chunks::<3>().0 {
-                        let Some(v) = t.iter().map(|&k| model.vertices.get(k as usize)).collect::<Option<Vec<_>>>()
-                        else {
-                            continue;
-                        };
-                        if reflect::faces_up(&m, [v[0].normal, v[1].normal, v[2].normal]) {
-                            floor_faces.push(reflect::Face {
-                                corners: std::array::from_fn(|k| m.transform_point3(Vec3::from(v[k].pos))),
-                                kind: strength,
-                                color: [0; 4],
-                            });
-                        }
-                    }
-                }
-            }
             // Scenery water (render/reflect.rs water_mask): each model placed at full detail whose faces lie on the
             // collision's water levels, its upward water faces with its colour. Only placements whose box may hold
             // water (reflect::may_hold_water) are walked.
@@ -3296,7 +3262,6 @@ impl ZoneGeometry {
             sway_curves,
             bumps,
             water: std::sync::Arc::new(reflect::WaterSurface::from_faces(water_faces)),
-            floors: std::sync::Arc::new(reflect::WaterSurface::from_faces(floor_faces)),
             levels: std::sync::Arc::new(levels),
             shore: std::sync::Arc::new(shore),
         }
@@ -3638,7 +3603,6 @@ impl ZoneRenderer {
             ssao: None,
             grass: None,
             water: geo.water.clone(),
-            floors: geo.floors.clone(),
             levels: geo.levels.clone(),
             shore: geo.shore.clone(),
             reflections: None,
@@ -6327,13 +6291,11 @@ impl ZoneRenderer {
     }
 
     /// Water reflections and Enhanced Graphics' Water (ours, render/reflect.rs), each on or off; the pass is made at
-    /// the first use in a zone with water. `on`: reflections; `floors`: polished floors too; `water`: Water's level
-    /// (0 Retail, 1 Enhanced: the surface's own look, with or without the reflections).
-    pub fn prepare_reflections(&mut self, gpu: &Gpu, on: bool, floors: bool, water: u32) {
-        let floors = on && floors;
+    /// the first use in a zone with water. `on`: reflections; `water`: Water's level (0 Retail, 1 Enhanced: the
+    /// surface's own look, with or without the reflections).
+    pub fn prepare_reflections(&mut self, gpu: &Gpu, on: bool, water: u32) {
         let surface = water >= 1;
-        if !(on || surface) || (self.water.is_empty() && self.levels.is_empty() && (!floors || self.floors.is_empty()))
-        {
+        if !(on || surface) || (self.water.is_empty() && self.levels.is_empty()) {
             self.reflections = None;
             return;
         }
@@ -6342,12 +6304,10 @@ impl ZoneRenderer {
                 gpu,
                 self.color_format,
                 self.water.clone(),
-                self.floors.clone(),
                 self.levels.clone(),
                 self.shore.clone(),
             )
         });
-        r.floors = floors;
         r.reflect = on;
         r.surface = surface;
         r.high = water >= 2;
@@ -6479,7 +6439,7 @@ impl ZoneRenderer {
         near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         let mut planes: Vec<(f32, Vec<&ActorGpu>)> = scene.map(|h| (h, Vec::new())).into_iter().collect();
         for (_, a) in near {
-            let Some(h) = r.planes.under(a.origin, r.floors) else { continue };
+            let Some(h) = r.planes.under(a.origin) else { continue };
             // On the mirrored scene's level: a drawn face lies within LEVEL_TOL of its level's height.
             if let Some(p) = planes.first_mut().filter(|p| scene == Some(p.0) && (p.0 - h).abs() <= reflect::LEVEL_TOL)
             {
@@ -7596,7 +7556,6 @@ mod faded_tests {
             list_base: 0,
             sway: Default::default(),
             bumps: vec![],
-            floors: vec![],
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut r = super::ZoneRenderer::new(&gpu, &scene, format);
@@ -7712,7 +7671,6 @@ mod faded_tests {
             list_base: 0,
             sway: Default::default(),
             bumps: vec![],
-            floors: vec![],
         };
         let bands = |lod: [f32; 2]| -> Vec<[f32; 2]> {
             super::ZoneGeometry::build(&scene(lod)).matrices.iter().map(|i| [i.band[0], i.band[1]]).collect()
@@ -7753,7 +7711,6 @@ mod faded_tests {
             list_base: 0,
             sway: Default::default(),
             bumps: vec![],
-            floors: vec![],
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut r = super::ZoneRenderer::new(&gpu, &scene, format);
@@ -7826,7 +7783,6 @@ mod dynamic_shadow_tests {
             list_base: 0,
             sway: Default::default(),
             bumps: vec![],
-            floors: vec![],
         }
     }
 

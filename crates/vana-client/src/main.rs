@@ -2290,9 +2290,9 @@ fn main() -> Result<()> {
                                 }
                             }
                         }
-                        // FFXI_REFLECTIONS=1 (water) or 2 (water and floors): water reflections, as the client
-                        // draws them (after the actors, then on the effect water in the effects draw). FFXI_EG_WATER=1:
-                        // Enhanced Graphics' Water, with or without them; FFXI_WET_GROUND's frames rain on it.
+                        // FFXI_REFLECTIONS=1: water reflections, as the client draws them (after the actors, then on
+                        // the effect water in the effects draw). FFXI_EG_WATER=1: Enhanced Graphics' Water, with or
+                        // without them; FFXI_WET_GROUND's frames rain on it.
                         let refl = std::env::var("FFXI_REFLECTIONS").ok().and_then(|v| v.parse::<u32>().ok());
                         let caps = enhanced::Caps::detect(&gpu.adapter.get_info());
                         let water = enhanced::Enhanced::from_env().map_or(0, |e| e.gated(caps).water);
@@ -2301,7 +2301,7 @@ fn main() -> Result<()> {
                             if render::scenefx::Want::from_env().wet > 0 {
                                 zr.water_rain = [1.0, 1.3];
                             }
-                            zr.prepare_reflections(gpu, k > 0, k > 1, water);
+                            zr.prepare_reflections(gpu, k > 0, water);
                             if water > 0 {
                                 zr.build_shore();
                             }
