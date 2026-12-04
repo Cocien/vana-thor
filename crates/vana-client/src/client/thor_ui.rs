@@ -3994,6 +3994,7 @@ impl Model {
         self.key_face(gu, placed.pack, "Sort", Kind::Pack, if ready { WHITE } else { GREY });
         // The hint stays while Sort is off. A tap on it also shows it on a short page with no room beside it.
         let hint = if ready { self.pack_note.map(|n| n.0) } else { Some(gate.hint()) };
+        let mut foot = None;
         if let Some(hint) = hint.filter(|h| !h.is_empty()) {
             let x = placed.pack[0] + placed.pack[2] + 6.0;
             let room = layout.body[0] + layout.body[2] - x - 4.0;
@@ -4001,8 +4002,7 @@ impl Model {
             if let Some(text) = shown {
                 gu.companion_text(&text, x, mid(placed.pack), 0, GREY);
             } else if self.pack_note.is_some() {
-                let l = placed.list;
-                gu.companion_text(&fit_label(gu, hint, l[2] - 8.0), l[0] + 4.0, l[1] + l[3] - 18.0, 0, GREY);
+                foot = Some(hint);
             }
         }
         for (i, r) in placed.visible_bags(self.bag_scroll) {
@@ -4011,6 +4011,12 @@ impl Model {
             self.key_face(gu, r, b.name, Kind::Bag(b.container), ink);
         }
         self.item_list(gu, world, &bags, placed.list);
+        // No room beside the button: over the list's foot, after the rows and on its own backing, so it stays legible.
+        if let Some(hint) = foot {
+            let r = thor_logic::pack_hint_foot(placed.list);
+            gu.rect(r[0], r[1], r[2].max(1.0), r[3].max(1.0), [0.10, 0.12, 0.18, 0.94]);
+            gu.companion_text(&fit_label(gu, hint, r[2] - 8.0), r[0] + 4.0, r[1] + (r[3] - 16.0) / 2.0, 0, GREY);
+        }
     }
 
     fn item_list(&mut self, gu: &mut GameUi, w: &super::World, bags: &[Bag], area: [f32; 4]) {
@@ -4721,17 +4727,16 @@ fn caret_on() -> bool {
 }
 
 /// The Items tab Sort for container `c`, from the game's state: an event runs, the moogle-only bags away from the
-/// storage view at the moogle, a sort of this bag still inside the 0x03A spacing or waiting on it, an empty bag.
+/// storage view at the moogle, a sort of this bag still inside the 0x03A spacing (from its real release) or waiting on
+/// it, any 0x03A still held by the net gate, an empty bag.
 pub(super) fn pack_gate(w: &super::World, c: u8) -> thor_logic::SortGate {
     let in_event = super::event::active(w);
     let at_moogle = matches!(&w.win, Some(super::items::Win::Items { store: Some(b), .. }) if b.at_moogle);
+    // sort_sent is when each 0x03A was queued; the net gate may hold it a while (one a second over all containers).
+    let ages: Vec<Option<f32>> = w.sort_sent.iter().map(|t| t.map(|t| t.elapsed().as_secs_f32())).collect();
+    // Any sort still waiting (sort_due, any container) or held counts: it takes the gate's next second.
     let pending = c < 32
-        && (w.sort_due.0 >> c & 1 != 0
-            || w.sort_sent
-                .get(c as usize)
-                .copied()
-                .flatten()
-                .is_some_and(|t| t.elapsed() < super::items::SORT_SPACING));
+        && (w.sort_due.0 != 0 || thor_logic::sort_pending(c, &ages, super::items::SORT_SPACING.as_secs_f32()));
     thor_logic::sort_gate(c, used_of(&w.inv, c), in_event, pending, at_moogle)
 }
 

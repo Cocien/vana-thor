@@ -224,6 +224,11 @@ pub(super) fn after_frame(
     gu: Option<&mut super::game_ui::GameUi>,
 ) -> Option<Instant> {
     sync_enabled(cfg.second_screen, cfg.second_screen_user);
+    // Every game frame, whatever tab is up: a scanned NM seen in the entity list stays off the scan dots.
+    if let Phase::World(w) = phase {
+        let (zone, ents) = (w.pos_zone, &w.entities);
+        note_scan_seen(&mut w.scan, zone, |id| ents.contains_key(&id));
+    }
     if !cfg.second_screen {
         let mut g = shared();
         g.model.note_handwriting(cfg.thor_handwriting);
@@ -667,8 +672,13 @@ fn hash_map(
         );
         acc ^= eh;
     }
-    // Wide Scan NMs: a new list, and its age-out.
-    h = mix(h, w.scan.generation ^ (scan_fresh(w) as u64) << 63);
+    // Wide Scan NMs: a new list, its age-out, and which of its NMs a live entity hides (anywhere in the zone).
+    let fresh = scan_fresh(w);
+    h = mix(h, w.scan.generation ^ (fresh as u64) << 63);
+    if fresh {
+        let live = scan_hidden(w.entities.keys(), &w.scan.seen);
+        h = mix(h, scan_live_hash(w.pos_zone, w.scan.entries.values(), &live));
+    }
     mix(h, acc)
 }
 
@@ -753,7 +763,7 @@ fn hash_keys(mut h: u64, w: &super::World) -> u64 {
     h
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 fn mix(h: u64, v: u64) -> u64 {
     h.wrapping_mul(0x100000001b3).wrapping_add(v)
 }
@@ -897,23 +907,67 @@ fn scan_nm_dots<'a>(
     out
 }
 
-/// The scan list's generation and when it last changed, so its dots age out ([`thor_logic::SCAN_TTL_SECS`]).
+/// The scan list is still drawn: not empty, and it last changed (`Scan::changed`, stamped when the list arrives)
+/// within [`thor_logic::SCAN_TTL_SECS`], whether or not the map was open then.
 #[cfg(target_os = "android")]
 fn scan_fresh(w: &super::World) -> bool {
-    static SEEN: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
-    if w.scan.entries.is_empty() {
-        return false;
-    }
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let at = match *seen {
-        Some((g, at)) if g == w.scan.generation => at,
-        _ => {
-            let now = Instant::now();
-            *seen = Some((w.scan.generation, now));
-            now
+    scan_fresh_at(&w.scan, Instant::now())
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn scan_fresh_at(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
+    !scan.entries.is_empty()
+        && scan.changed.is_some_and(|t| super::thor_logic::scan_fresh(now.saturating_duration_since(t)))
+}
+
+/// The zone actors (id >> 24 == 1) in the entity list, shown or not: a hidden, untargetable or dead NM still there
+/// suppresses its Wide Scan spot (it is no longer where the scan saw it).
+#[cfg(any(test, target_os = "android"))]
+fn live_npcs<'a>(ids: impl IntoIterator<Item = &'a u32>) -> std::collections::HashSet<u32> {
+    ids.into_iter().copied().filter(|id| id >> 24 == 1).collect()
+}
+
+/// Owner rule ("the NM disappeared once the corpse despawned"): a listed monster that has been in the entity list
+/// at any point since the scan (live, dead or hidden) never gets its scan dot back for that scan; once its corpse
+/// despawns it is gone from the map until a new scan lists it again. `Scan::start` and the zone change clear it.
+#[cfg(any(test, target_os = "android"))]
+fn note_scan_seen(scan: &mut super::widescan::Scan, zone: u16, present: impl Fn(u32) -> bool) {
+    let super::widescan::Scan { entries, seen, .. } = scan;
+    for e in entries.values().filter(|e| e.kind == 2) {
+        let id = super::thor_logic::npc_id(zone, e.index);
+        if present(id) {
+            seen.insert(id);
         }
-    };
-    super::thor_logic::scan_fresh(at.elapsed())
+    }
+}
+
+/// The scanned ids whose scan spot is not drawn: in the entity list now, or seen there since the scan.
+#[cfg(any(test, target_os = "android"))]
+fn scan_hidden<'a>(
+    ids: impl IntoIterator<Item = &'a u32>,
+    seen: &std::collections::HashSet<u32>,
+) -> std::collections::HashSet<u32> {
+    let mut live = live_npcs(ids);
+    live.extend(seen.iter().copied());
+    live
+}
+
+/// The Wide Scan NMs a live entity hides (`scan_nm_dots` skips them), order-free: when one spawns or despawns
+/// anywhere, the map hash changes even though the entity is outside the window.
+#[cfg(any(test, target_os = "android"))]
+fn scan_live_hash<'a>(
+    zone: u16,
+    entries: impl IntoIterator<Item = &'a super::widescan::Entry>,
+    live: &std::collections::HashSet<u32>,
+) -> u64 {
+    let mut acc = 0u64;
+    for e in entries {
+        let id = super::thor_logic::npc_id(zone, e.index);
+        if e.kind == 2 && live.contains(&id) {
+            acc ^= mix(0x5ca1, id as u64);
+        }
+    }
+    acc
 }
 
 /// Half-width and half-height of the map window, in world units, plus a yalm so an edge marker is not popped.
@@ -975,16 +1029,11 @@ fn dots_for(phase: &Phase, view: &View, span: f32, screen: [u32; 2], density: f3
     let Phase::World(w) = phase else { return Vec::new() };
     let Some(half) = map_halves(span, region, screen, density) else { return Vec::new() };
     let mut dots = Vec::new();
-    let mut live = std::collections::HashSet::new();
+    // The live entity wins over its scan spot, wherever it is now and whether or not it is drawn; one seen since the
+    // scan (a despawned corpse) keeps it off too.
+    let live = scan_hidden(w.entities.keys(), &w.scan.seen);
     for (id, e) in &w.entities {
-        if *id == w.my_id || !super::radar::shown(e) {
-            continue;
-        }
-        // The live entity wins over its scan spot, wherever it is now (in this window or not).
-        if id >> 24 == 1 {
-            live.insert(*id);
-        }
-        if !in_view(w, e, half) {
+        if *id == w.my_id || !super::radar::shown(e) || !in_view(w, e, half) {
             continue;
         }
         let dot = dot_of(*id, e.pos.x, e.pos.z, mark_of(w, *id, e), w.target == Some(*id));
@@ -2085,6 +2134,98 @@ mod tests {
 
     fn scan_entry(index: u16, kind: u8, dx: i16, dz: i16) -> crate::client::widescan::Entry {
         crate::client::widescan::Entry { index, level: 30, kind, dx, dz, name: String::new() }
+    }
+
+    #[test]
+    fn scan_ttl_counts_from_the_scans_arrival_not_the_first_map_view() {
+        use crate::client::widescan::Scan;
+        let mut scan = Scan::default();
+        assert!(!scan_fresh_at(&scan, std::time::Instant::now()), "no scan");
+        scan.start();
+        scan.on_entry(scan_entry(0x17C, 2, 120, -50));
+        let arrived = scan.changed.expect("stamped on arrival");
+        let ttl = std::time::Duration::from_secs(crate::client::thor_logic::SCAN_TTL_SECS);
+        assert!(scan_fresh_at(&scan, arrived + std::time::Duration::from_secs(5)));
+        // Review scenario: the map is first opened 5 minutes after the scan: already aged out, and checking it
+        // first then does not restart the clock.
+        let later = arrived + std::time::Duration::from_secs(300);
+        assert!(!scan_fresh_at(&scan, later));
+        assert!(!scan_fresh_at(&scan, later + std::time::Duration::from_secs(1)));
+        assert!(!scan_fresh_at(&scan, arrived + ttl + std::time::Duration::from_millis(1)));
+        // A new list restarts it.
+        scan.on_entry(scan_entry(0x190, 2, -30, 10));
+        assert!(scan.changed.unwrap() >= arrived);
+        assert!(scan_fresh_at(&scan, scan.changed.unwrap() + std::time::Duration::from_secs(59)));
+    }
+
+    #[test]
+    fn any_listed_nm_hides_its_scan_spot_shown_or_not() {
+        // Review scenario: Leaping Lizzy is killed; its entity stays listed but hidden/untargetable
+        // (radar::shown false). It still counts as live, so no hollow 'NM here' dot at the stale spot.
+        let zone = 107;
+        let entries = [scan_entry(0x17C, 2, 120, -50)];
+        let ids = [17215868u32, 0x0001_2345 /* a PC */, 0x0200_0001];
+        let live = live_npcs(ids.iter());
+        assert!(live.contains(&17215868) && live.len() == 1);
+        let dots = scan_nm_dots(zone, entries.iter(), (100.0, 200.0), &live, (110.0, 190.0), (400.0, 300.0));
+        assert!(dots.is_empty());
+    }
+
+    #[test]
+    fn a_scanned_nm_once_seen_stays_off_the_map_after_its_corpse_despawns() {
+        use crate::client::widescan::Scan;
+        let zone = 107;
+        let lizzy = 17215868u32;
+        let (origin, me, half) = ((100.0, 200.0), (110.0, 190.0), (400.0, 300.0));
+        let mut scan = Scan::default();
+        scan.start();
+        scan.origin = origin;
+        scan.on_entry(scan_entry(0x17C, 2, 120, -50));
+        let dots = |scan: &Scan, ents: &[u32]| {
+            let hidden = scan_hidden(ents.iter(), &scan.seen);
+            scan_nm_dots(zone, scan.entries.values(), scan.origin, &hidden, me, half)
+        };
+        // 1. Listed, not in the entity list yet: the hollow scan dot.
+        note_scan_seen(&mut scan, zone, |_| false);
+        assert_eq!(dots(&scan, &[]).len(), 1);
+        // 2. It comes into range (live), 3. dies (still listed, hidden): drawn from the entity, no scan dot.
+        for _ in 0..2 {
+            note_scan_seen(&mut scan, zone, |id| id == lizzy);
+            assert!(dots(&scan, &[lizzy]).is_empty());
+        }
+        // 4. The corpse despawns: gone from the map, no dot back at the old scan spot.
+        note_scan_seen(&mut scan, zone, |_| false);
+        assert!(dots(&scan, &[]).is_empty());
+        assert!(scan_fresh_at(&scan, scan.changed.unwrap()), "still inside the TTL, yet not drawn");
+        // A new scan that lists it again (it has left the entity list): back.
+        scan.start();
+        scan.on_entry(scan_entry(0x17C, 2, 120, -50));
+        note_scan_seen(&mut scan, zone, |_| false);
+        assert_eq!(dots(&scan, &[]).len(), 1);
+        // The zone change zeroes the store (World::scan = Default), the seen set with it.
+        scan.seen.insert(lizzy);
+        scan = Scan::default();
+        assert!(scan.seen.is_empty());
+    }
+
+    #[test]
+    fn map_hash_sees_a_scan_nm_spawn_or_despawn_anywhere() {
+        let zone = 107;
+        let entries = [scan_entry(0x17C, 2, 120, -50), scan_entry(0x190, 2, -30, 10), scan_entry(0x17E, 2, 5, 5)];
+        let none = live_npcs([].iter());
+        let lizzy = live_npcs([17215868u32].iter());
+        let both = live_npcs([17215868u32, 17215888].iter());
+        let h0 = scan_live_hash(zone, entries.iter(), &none);
+        let h1 = scan_live_hash(zone, entries.iter(), &lizzy);
+        let h2 = scan_live_hash(zone, entries.iter(), &both);
+        assert!(h0 != h1 && h1 != h2 && h0 != h2);
+        // Mobs that are not on the scan list (or not monsters on it) do not change it.
+        let other = live_npcs([17215868u32, npc_id_of(zone, 0x200)].iter());
+        assert_eq!(scan_live_hash(zone, entries.iter(), &other), h1);
+    }
+
+    fn npc_id_of(zone: u16, index: u16) -> u32 {
+        crate::client::thor_logic::npc_id(zone, index)
     }
 
     #[test]

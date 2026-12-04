@@ -1754,6 +1754,41 @@ pub fn sort_gate(container: u8, used: usize, in_event: bool, pending: bool, at_m
     }
 }
 
+/// The Items Sort hint's strip when there is no room beside the button: the foot of the list, one text line high
+/// (drawn after the rows, over a backing).
+pub fn pack_hint_foot(list: [f32; 4]) -> [f32; 4] {
+    let h = 20.0_f32.min(list[3].max(0.0));
+    [list[0], list[1] + list[3] - h, list[2], h]
+}
+
+/// The net thread's gate on c2s 0x03A (FUN_100fc3c0, `net::gate_open`): one a second over every container, opened
+/// past 1000 ms and checked once a pass of the net loop (up to ~20 ms apart). A model of it, a little slow on purpose.
+pub const SORT_GATE_GAP: f32 = 1.05;
+
+/// When each container's last queued 0x03A leaves the net gate, in seconds from now (<= 0: already gone). `queued_ago`
+/// is the seconds since each was queued (`World::sort_sent`, stamped by items::send_sort when it is queued, not when
+/// it goes): the held ones go in the order they came, one per [`SORT_GATE_GAP`].
+pub fn sort_releases(queued_ago: &[Option<f32>]) -> Vec<Option<f32>> {
+    let mut order: Vec<(usize, f32)> = queued_ago.iter().enumerate().filter_map(|(i, a)| a.map(|a| (i, -a))).collect();
+    order.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut out = vec![None; queued_ago.len()];
+    let mut prev: Option<f32> = None;
+    for (i, q) in order {
+        let r = prev.map_or(q, |p| q.max(p + SORT_GATE_GAP));
+        out[i] = Some(r);
+        prev = Some(r);
+    }
+    out
+}
+
+/// The Sort button's Pending: while any 0x03A is still held by the net gate, and until `spacing` has passed since
+/// this container's last one really left (so two real sends of one bag never land under the server's 1 s).
+pub fn sort_pending(container: u8, queued_ago: &[Option<f32>], spacing: f32) -> bool {
+    let rel = sort_releases(queued_ago);
+    let held = rel.iter().flatten().any(|&r| r > 0.0);
+    held || rel.get(container as usize).copied().flatten().is_some_and(|r| r + spacing > 0.0)
+}
+
 /// A zone actor's server id from its ActIndex (target index), the way the map server numbers them:
 /// 0x01000000 | zone << 12 | index. Wide Scan entries carry only the index.
 pub fn npc_id(zone: u16, index: u16) -> u32 {
@@ -2629,5 +2664,64 @@ mod tests {
         assert_eq!(nm_label("Amarok", f32::NAN), "Amarok 0y");
         assert!(scan_fresh(std::time::Duration::from_secs(5)));
         assert!(!scan_fresh(std::time::Duration::from_secs(SCAN_TTL_SECS + 1)));
+    }
+
+    #[test]
+    fn sort_hint_foot_is_a_strip_at_the_list_bottom() {
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in [[1240u32, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]] {
+                let l = screen_layout(px, density);
+                let list = items_layout(&l, 3).list;
+                let r = pack_hint_foot(list);
+                assert_eq!((r[0], r[2]), (list[0], list[2]));
+                assert!((r[1] + r[3] - (list[1] + list[3])).abs() < 1e-3, "{r:?} {list:?}");
+                assert!(r[1] >= list[1] - 1e-3 && r[3] <= 20.0 && r[3] >= 0.0);
+            }
+        }
+        assert_eq!(pack_hint_foot([0.0, 10.0, 50.0, 8.0]), [0.0, 10.0, 50.0, 8.0], "a short list: all of it");
+    }
+
+    #[test]
+    fn sort_pending_follows_the_real_release_not_the_queue() {
+        let spacing = 1.5;
+        let ages = |b: f32, a: f32| {
+            let mut v = vec![None; 32];
+            (v[5], v[6]) = (Some(b), Some(a));
+            v
+        };
+        // Review scenario: bag 5 (B) sorted at t=0 and sent; bag 6 (A) at t=0.1 is held until ~t=1.05. At t=1.65
+        // A's queue stamp is 1.55 s old, but it left only 0.6 s ago: still Pending.
+        let at = ages(1.65, 1.55);
+        let rel = sort_releases(&at);
+        assert!((rel[6].unwrap() + 0.6).abs() < 1e-4, "{:?}", rel[6]);
+        assert!(sort_pending(6, &at, spacing));
+        assert!(!sort_pending(5, &at, spacing), "B left 1.65 s ago and nothing is held");
+        // Ready once 1.5 s passed since the real release (t = 1.05 + 1.5).
+        assert!(sort_pending(6, &ages(2.5, 2.4), spacing));
+        assert!(!sort_pending(6, &ages(2.62, 2.52), spacing));
+        // A lone bag: from its own send.
+        let mut one = vec![None; 32];
+        one[3] = Some(1.4);
+        assert!(sort_pending(3, &one, spacing));
+        one[3] = Some(1.6);
+        assert!(!sort_pending(3, &one, spacing));
+        assert!(!sort_pending(0, &[None; 32], spacing));
+    }
+
+    #[test]
+    fn sort_pending_while_any_0x03a_is_held() {
+        // Three bags sorted at once: the third goes 2.1 s after the first. Every bag waits, even one never sorted.
+        let mut v = vec![None; 32];
+        (v[0], v[1], v[2]) = (Some(0.3), Some(0.2), Some(0.1));
+        let rel = sort_releases(&v);
+        assert!((rel[2].unwrap() - 1.8).abs() < 1e-4, "{:?}", rel[2]);
+        for c in [0u8, 1, 2, 7] {
+            assert!(sort_pending(c, &v, 1.5), "bag {c}");
+        }
+        // Once the last left 1.5 s ago, all are Ready.
+        (v[0], v[1], v[2]) = (Some(3.9), Some(3.8), Some(3.7));
+        for c in [0u8, 1, 2, 7] {
+            assert!(!sort_pending(c, &v, 1.5), "bag {c}");
+        }
     }
 }
