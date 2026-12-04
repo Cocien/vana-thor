@@ -335,6 +335,9 @@ pub(super) fn after_frame(
             Phase::World(w) => Some(w.as_mut()),
             _ => None,
         };
+        // The chip-hold slop is 8 dp at the panel density.
+        let density = g.density;
+        g.model.set_density(density);
         // A long press that did something is remembered on the model, so the lift is not also a tap.
         let _ = g.model.apply(world, cfg, &events, layout.size, [width, height], &mut span);
     }
@@ -920,6 +923,13 @@ pub(crate) fn gesture_from_batch(batch: Vec<TouchEv>, reset: bool) -> Vec<super:
 
 #[cfg(target_os = "android")]
 static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The game frame just appended `swkbd_out` into its input. The chip-enter token stays until the
+/// next companion pass, so this frame can still match the Enter it just took.
+#[cfg(target_os = "android")]
+pub(super) fn note_swkbd_drained() {
+    shared().model.note_swkbd_drained();
+}
 
 /// A sent line that is a short `/` command (one argument word, or a macro target). Hardware and
 /// companion Enter both come through here.

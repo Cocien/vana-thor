@@ -14,6 +14,13 @@ pub fn mm_to_px(mm: f32, density: f32) -> f32 {
     mm / 25.4 * (d * 160.0)
 }
 
+/// How far a finger may wander and still count as a still tap. 8 dp at the panel density,
+/// the slide rule: a resting finger's 1–3 px of jitter stays inside it.
+pub fn chip_slop_px(density: f32) -> f32 {
+    let d = if density.is_finite() && density >= 0.5 { density } else { 1.0 };
+    8.0 * d
+}
+
 /// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Wiki, GM.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
 pub const BOTTOM_TABS: [u8; 3] = [4, 5, 6];
@@ -1264,8 +1271,8 @@ pub enum ChipGesture {
     Ignore,
 }
 
-/// `drifted` is any travel from the press origin. `overflow_scrolling` is that travel on a
-/// keyboard that scrolls. Either one means the hold is not the action row.
+/// `drifted` is travel from the press origin past the 8 dp hold slop. `overflow_scrolling` is a
+/// drag on a keyboard that scrolls. Either one means the hold is not the action row.
 pub fn chip_gesture(held_ms: u64, drifted: bool, overflow_scrolling: bool) -> ChipGesture {
     if held_ms < CHIP_HOLD_MS {
         return ChipGesture::Send;
@@ -1330,17 +1337,19 @@ pub const QUICK_DEFAULTS: &[&str] = &[
     "/logout",
 ];
 
-/// First launch (no saved pin row yet) takes [`QUICK_DEFAULTS`].
-/// `row_existed` means the file already had `thor_pins` or `thor_recent` before `thor_pins_ready`.
-/// An empty row that already existed stays empty. A saved pin is kept, with the defaults shown first.
+/// First launch, and an empty row that is not marked ready, takes [`QUICK_DEFAULTS`].
+/// `row_existed` is the load flag for a file that already had the keys. It does not keep an
+/// empty, not-ready row empty: that row never received the defaults.
+/// Saved pins stay in front. Missing defaults are appended once, and a saved pin is never dropped.
 /// After [`ready`], the row is whatever the owner left. At most 16.
-pub fn seed_pins(saved: &[String], ready: bool, row_existed: bool) -> (Vec<String>, bool) {
+pub fn seed_pins(saved: &[String], ready: bool, _row_existed: bool) -> (Vec<String>, bool) {
     let saved: Vec<String> = saved.iter().take(16).cloned().collect();
     if ready {
         return (saved, true);
     }
+    // Not ready: never seeded, even when the file already had the keys written as [].
     if saved.is_empty() {
-        return if row_existed { (Vec::new(), true) } else { (default_pins(), true) };
+        return (default_pins(), true);
     }
     (merge_defaults(&saved), true)
 }
@@ -1349,21 +1358,19 @@ fn default_pins() -> Vec<String> {
     QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect()
 }
 
-/// Defaults first, then every saved pin that is not already one of them. A saved pin is never
+/// Saved pins first, then each default that is not already one of them. A saved pin is never
 /// dropped to make room: defaults fill only the slots left under the cap of 16.
 fn merge_defaults(saved: &[String]) -> Vec<String> {
-    let saved: Vec<String> = saved.iter().take(16).cloned().collect();
-    let mut front = Vec::new();
+    let mut out: Vec<String> = saved.iter().take(16).cloned().collect();
     for d in QUICK_DEFAULTS {
-        if front.len() + saved.len() >= 16 {
+        if out.len() >= 16 {
             break;
         }
-        if !saved.iter().any(|s| s == d) {
-            front.push((*d).to_string());
+        if !out.iter().any(|s| s == d) {
+            out.push((*d).to_string());
         }
     }
-    front.extend(saved);
-    front
+    out
 }
 
 /// Saved recents that are not a short command are dropped. Order is kept, duplicates go, at most 8.
@@ -2011,20 +2018,21 @@ mod tests {
 
     #[test]
     fn default_pins_seed_once() {
+        let defaults = QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
         let (pins, ready) = seed_pins(&[], false, false);
         assert!(ready);
-        assert_eq!(pins, QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        assert_eq!(pins, defaults);
         let (again, ready) = seed_pins(&[], true, true);
         assert!(ready && again.is_empty(), "unpinning the last one does not bring the defaults back");
-        // An older file that already had a pin row: empty stays empty, a saved pin gains the defaults in front.
+        // Empty and not ready, even when the file already had the keys written as [].
         let (empty, ready) = seed_pins(&[], false, true);
-        assert!(ready && empty.is_empty(), "unpinned everything before this field existed");
-        let custom = vec!["/wave".to_string()];
+        assert!(ready && empty == defaults, "an empty row that was never marked ready gets the defaults");
+        let custom = vec!["/wave".to_string(), "/check".to_string()];
         let (kept, ready) = seed_pins(&custom, false, true);
         assert!(ready);
-        let defaults = QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
-        assert_eq!(&kept[..defaults.len()], defaults.as_slice(), "the default set is shown first");
-        assert_eq!(kept.last().map(String::as_str), Some("/wave"));
+        assert_eq!(&kept[..2], custom.as_slice(), "saved pins stay in front");
+        assert_eq!(kept.iter().filter(|s| s.as_str() == "/check").count(), 1, "a saved default is not copied");
+        assert!(kept.iter().any(|s| s == "/sea all") && kept.iter().any(|s| s == "/logout"));
         let (locked, ready) = seed_pins(&custom, true, true);
         assert!(ready && locked == custom, "once the owner has the new row, it is left alone");
         // A full saved row stays. Defaults fill only the slots the saved pins leave.
@@ -2034,7 +2042,15 @@ mod tests {
         let four: Vec<String> = (0..4).map(|i| format!("/c{i}")).collect();
         let (merged, _) = seed_pins(&four, false, true);
         assert_eq!(merged.len(), 16);
-        assert!(merged.ends_with(four.as_slice()));
+        assert_eq!(&merged[..4], four.as_slice(), "saved pins stay in front of the defaults");
+        assert_eq!(merged[4], "/sea all");
+    }
+
+    #[test]
+    fn chip_hold_slop_is_eight_dp() {
+        assert!((chip_slop_px(1.0) - 8.0).abs() < 0.01);
+        assert!((chip_slop_px(2.5) - 20.0).abs() < 0.01);
+        assert!((chip_slop_px(0.0) - 8.0).abs() < 0.01, "a bad density still has a real slop");
     }
 
     /// THOR4R2: the search keyboard, gear stats, the external-site line, and party rows.

@@ -376,10 +376,14 @@ fn default_on() -> bool {
     true
 }
 
-/// True when a saved config already had the quick-command row. A missing key is a first launch.
+/// True when a saved config already had a pin row the owner filled or marked ready.
+/// An empty `thor_pins` with ready still false is not a row yet: the defaults still belong there.
+/// A bare `thor_recent` key does not count. Those keys have been written empty since the row existed.
 fn json_has_quick_row(bytes: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return false };
-    v.get("thor_pins").is_some() || v.get("thor_recent").is_some()
+    let ready = v.get("thor_pins_ready").and_then(|b| b.as_bool()) == Some(true);
+    let pins = v.get("thor_pins").and_then(|p| p.as_array()).is_some_and(|a| !a.is_empty());
+    ready || pins
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -533,14 +537,15 @@ pub struct Config {
     #[serde(default)]
     pub thor_fps_migrated: bool,
     /// Companion keyboard: `/` commands the owner pinned, newest first.
-    /// The built-in set is written once, on a first launch. An older empty row is left empty.
+    /// An empty row that is not marked ready is filled with the built-in set once.
+    /// Saved pins stay in front; missing defaults are appended after them.
     #[serde(default)]
     pub thor_pins: Vec<String>,
     /// The pin row has been seeded or the owner has edited it. Empty pins then stay empty.
     #[serde(default)]
     pub thor_pins_ready: bool,
-    /// The loaded file already contained `thor_pins` or `thor_recent`. Not saved. Distinguishes a
-    /// first launch from an older config whose pin row was emptied before `thor_pins_ready` existed.
+    /// The loaded file had a non-empty pin row, or the owner had marked it ready. Not saved.
+    /// An empty row with ready still false is seeded with the defaults.
     #[serde(skip)]
     pub thor_quick_prior: bool,
     /// Companion keyboard: the last short slash commands sent, newest first, at most 8.
@@ -1531,7 +1536,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An older file that already had the pin row is not a first launch, even when the row is empty.
+    /// An empty pin row that was never marked ready is still a first seed. A filled row, or one
+    /// the owner marked ready, is not.
     #[test]
     fn an_older_pin_row_is_not_a_first_launch() {
         let dir = std::env::temp_dir().join(format!("vana-thor-pins-{}", std::process::id()));
@@ -1540,14 +1546,17 @@ mod tests {
         let path = dir.join("config.json");
         std::fs::write(&path, b"{}").unwrap();
         assert!(!Config::load_from(&path).thor_quick_prior);
-        std::fs::write(&path, br#"{"thor_pins":[]}"#).unwrap();
+        std::fs::write(&path, br#"{"thor_pins":[],"thor_pins_ready":false}"#).unwrap();
         let empty = Config::load_from(&path);
-        assert!(empty.thor_quick_prior && empty.thor_pins.is_empty() && !empty.thor_pins_ready);
+        assert!(!empty.thor_quick_prior && empty.thor_pins.is_empty() && !empty.thor_pins_ready);
+        std::fs::write(&path, br#"{"thor_pins":[],"thor_pins_ready":true}"#).unwrap();
+        let ready = Config::load_from(&path);
+        assert!(ready.thor_quick_prior && ready.thor_pins_ready && ready.thor_pins.is_empty());
         std::fs::write(&path, br#"{"thor_pins":["/wave"]}"#).unwrap();
         let one = Config::load_from(&path);
         assert!(one.thor_quick_prior && one.thor_pins == vec!["/wave".to_string()]);
         std::fs::write(&path, br#"{"thor_recent":[]}"#).unwrap();
-        assert!(Config::load_from(&path).thor_quick_prior);
+        assert!(!Config::load_from(&path).thor_quick_prior, "an empty recent list is not a pin row");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

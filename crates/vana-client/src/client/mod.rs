@@ -19248,6 +19248,8 @@ impl App {
         // What the software keyboard typed, as the keys a field reads.
         if let Phase::World(w) = &mut self.phase {
             raw.events.append(&mut w.swkbd_out);
+            #[cfg(target_os = "android")]
+            thor::note_swkbd_drained();
             // A middle click is the numpad's minus (middle_release).
             if minus_pressed(&w.mouse_keys) {
                 self.numpad_minus = true;
