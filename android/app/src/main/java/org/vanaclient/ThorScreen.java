@@ -307,7 +307,7 @@ public final class ThorScreen {
         });
     }
 
-    /** Rust's answer for the box's line {@code seq}: taken (empty the box) or not (keep the text). */
+    /** Rust's answer for the box's line {@code seq}: taken (done) or not (the text goes back into the box). */
     public static void imeDone(Activity a, int seq, boolean taken) {
         a.runOnUiThread(() -> {
             Screen screen = presentation;
@@ -606,18 +606,21 @@ public final class ThorScreen {
 
     /**
      * A line from Android's keyboard for the chat line; `enter` sends it. False: refused now (the box is not up
-     * in the game world); the text stays. True: queued, and Rust answers with {@link #imeDone}.
+     * in the game world); the caller puts the text back. True: queued, and Rust answers with {@link #imeDone}.
      */
     private static native boolean nativeImeText(int seq, String text, boolean enter);
 
     /**
      * Gives up on line {@code seq}. True: it was still queued and is dropped, so it will never be taken and the
-     * text may be sent again. False: a frame already has it and {@link #imeDone} is on the way.
+     * text goes back into the box. False: a frame already has it and {@link #imeDone} is on the way.
      */
     private static native boolean nativeImeCancel(int seq);
 
     /** No answer for a line this long: try to take it back ({@link #nativeImeCancel}); checked again as often. */
     private static final long IME_WAIT_MS = 3000;
+
+    /** A frame had the line but no answer came for this long: assume it was sent and stop waiting (never re-send). */
+    private static final long IME_GIVE_UP_MS = 15000;
 
     /** No Android keyboard activity for this long while it is not seen on either screen: give keys back. */
     private static final long IME_IDLE_MS = 20000;
@@ -1117,9 +1120,16 @@ public final class ThorScreen {
         private long textAt;
         /** The IME was seen on the top screen (display 0) during this show. Its hiding there then closes ours. */
         private boolean topImeSeen;
-        /** The box's line waiting for Rust's answer (0 none) and the text sent. Typing goes on meanwhile. */
-        private int pendingSeq;
-        private String pendingText = "";
+        /**
+         * Lines sent from the box and not answered yet, by seq in send order. The box was cleared when each was
+         * sent; a refused one is put back. Typing and sending more go on meanwhile. UI thread only.
+         */
+        private final java.util.LinkedHashMap<Integer, InFlight> inFlight = new java.util.LinkedHashMap<>();
+        /** Marks the text last put back in the box (a span), so a later refused line goes after it, in order. */
+        private final Object restoredMark = new Object();
+        private int restoredSeq;
+        /** The last "Not sent" hint, replaced by the next one. */
+        private Toast notSentToast;
         /** Shared by every Screen, so an answer for an old Screen's line never matches a new one's. UI thread only. */
         private static int nextSeq = 1;
         /** Last typing, Enter or tap in the box: the idle release counts from here. */
@@ -1493,52 +1503,100 @@ public final class ThorScreen {
                     && c.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO;
         }
 
-        /**
-         * Rust's answer for line {@code seq}; answers for any other line are ignored. Taken: the sent text leaves
-         * the start of the box if the box still starts with it (anything typed since stays). Not taken: the box
-         * stays as it is.
-         */
-        void onImeDone(int seq, boolean taken) {
-            if (seq == 0 || seq != pendingSeq) {
-                return;
-            }
-            String text = pendingText;
-            pendingSeq = 0;
-            pendingText = "";
-            if (field == null) {
-                return;
-            }
-            if (!taken) {
-                logi("android keyboard: line not taken; kept in the box");
-                return;
-            }
-            String cur = field.getText() == null ? "" : field.getText().toString();
-            if (cur.startsWith(text)) {
-                field.setText(cur.substring(text.length()));
-                field.setSelection(field.length());
+        /** A line sent from the box: its text (to put back if refused) and when it was sent. */
+        private static final class InFlight {
+            final String text;
+            final long sentAt;
+
+            InFlight(String text, long sentAt) {
+                this.text = text;
+                this.sentAt = sentAt;
             }
         }
 
         /**
-         * Every {@link #IME_WAIT_MS} while line {@code seq} has no answer: take it back if no frame has it yet
-         * (the text is still in the box; Enter sends it again). Otherwise a frame has it and its answer is on the
-         * way: keep waiting.
+         * Rust's answer for line {@code seq}; answers for lines not in flight are ignored. Taken: done (the box
+         * was already cleared). Refused: the text goes back into the box.
          */
-        private void watchPending(final int seq) {
+        void onImeDone(int seq, boolean taken) {
+            InFlight line = inFlight.remove(seq);
+            if (line == null) {
+                return;
+            }
+            if (taken) {
+                return;
+            }
+            logi("android keyboard: line " + seq + " not taken; put back in the box");
+            restoreLine(seq, line.text);
+        }
+
+        /**
+         * Puts a line that was not sent back in the box, editing the Editable in place (the keyboard's composing
+         * word survives). An empty box gets just the text. Otherwise it goes at the start followed by a space, or
+         * right after text put back for an earlier line that is still there, so restored lines keep their order.
+         * Then a short "Not sent" hint.
+         */
+        private void restoreLine(int seq, String text) {
+            if (field == null || text.isEmpty()) {
+                return;
+            }
+            android.text.Editable e = field.getText();
+            if (e == null) {
+                return;
+            }
+            int markStart = e.getSpanStart(restoredMark);
+            int markEnd = e.getSpanEnd(restoredMark);
+            if (markStart >= 0 && markEnd > markStart && seq > restoredSeq) {
+                e.insert(markEnd, " " + text);
+                e.setSpan(restoredMark, markStart, markEnd + 1 + text.length(),
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            } else {
+                e.insert(0, e.length() == 0 ? text : text + " ");
+                e.setSpan(restoredMark, 0, text.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            restoredSeq = seq;
+            notSent(text);
+        }
+
+        /** A short, non-blocking note that a line went back into the box. */
+        private void notSent(String text) {
+            String shown = text.length() > 40 ? text.substring(0, 40) + "…" : text;
+            if (notSentToast != null) {
+                notSentToast.cancel();
+            }
+            notSentToast = Toast.makeText(getContext(), "Not sent: " + shown, Toast.LENGTH_SHORT);
+            notSentToast.show();
+        }
+
+        /**
+         * Every {@link #IME_WAIT_MS} while line {@code seq} has no answer: take it back if no frame has it yet
+         * (nothing was sent: the text goes back in the box). Otherwise a frame has it and its answer is on the
+         * way: keep waiting, but after {@link #IME_GIVE_UP_MS} assume it was sent and forget it. Never re-sent.
+         */
+        private void watchInFlight(final int seq) {
             if (field == null) {
                 return;
             }
             field.postDelayed(() -> {
-                if (seq != pendingSeq) {
+                InFlight line = inFlight.get(seq);
+                if (line == null) {
                     return;
                 }
                 if (nativeImeCancel(seq)) {
-                    logi("android keyboard: line not answered in time; taken back, kept in the box");
-                    pendingSeq = 0;
-                    pendingText = "";
-                } else {
-                    watchPending(seq);
+                    inFlight.remove(seq);
+                    logi("android keyboard: line " + seq + " not answered in time; taken back, put back in the box");
+                    restoreLine(seq, line.text);
+                    return;
                 }
+                long waited = android.os.SystemClock.uptimeMillis() - line.sentAt;
+                if (waited >= IME_GIVE_UP_MS) {
+                    inFlight.remove(seq);
+                    logi("android keyboard: line " + seq + " still unanswered after " + waited
+                            + " ms though a frame had it; assumed sent");
+                    return;
+                }
+                logi("android keyboard: line " + seq + " unanswered after " + waited + " ms; a frame has it, waiting");
+                watchInFlight(seq);
             }, IME_WAIT_MS);
         }
 
@@ -1615,9 +1673,10 @@ public final class ThorScreen {
         }
 
         /**
-         * The box's text goes to the chat line, then Enter. The box empties only when Rust answers that it took
-         * the line ({@link #onImeDone}): a handwriting word still pending, a bad tell name, or no game world keeps
-         * the text. The keyboard stays up for the next line.
+         * The box's text goes to the chat line, then Enter. Optimistic: the box is cleared at once (in place, the
+         * IME connection stays) and the line is kept in {@link #inFlight} until Rust answers ({@link #onImeDone}).
+         * A refused line (a handwriting word still pending, a bad tell name, no game world by then) goes back into
+         * the box. More lines may be sent meanwhile. The keyboard stays up for the next line.
          */
         private void sendField(boolean enter) {
             if (field == null || !field.isEnabled()) {
@@ -1625,12 +1684,8 @@ public final class ThorScreen {
             }
             long now = android.os.SystemClock.uptimeMillis();
             fieldUsedAt = now;
-            // One line at a time: Enter waits until the last one is answered or taken back. Typing goes on.
-            if (pendingSeq != 0) {
-                logi("android keyboard: last line not answered yet; Enter ignored");
-                return;
-            }
-            String text = field.getText() == null ? "" : field.getText().toString();
+            android.text.Editable e = field.getText();
+            String text = e == null ? "" : e.toString();
             if (text.isEmpty() && !enter) {
                 return;
             }
@@ -1638,13 +1693,19 @@ public final class ThorScreen {
             if (nextSeq <= 0) {
                 nextSeq = 1;
             }
-            if (!nativeImeText(seq, text, enter)) {
-                logi("android keyboard: line refused (no chat line here); kept in the box");
+            if (text.isEmpty()) {
+                // A bare Enter: nothing to clear or put back. Its answer is ignored.
+                nativeImeText(seq, text, enter);
                 return;
             }
-            pendingSeq = seq;
-            pendingText = text;
-            watchPending(seq);
+            e.clear();
+            if (!nativeImeText(seq, text, enter)) {
+                logi("android keyboard: line refused (no chat line here); put back in the box");
+                restoreLine(seq, text);
+                return;
+            }
+            inFlight.put(seq, new InFlight(text, now));
+            watchInFlight(seq);
         }
 
         private void ensureWeb() {
