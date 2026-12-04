@@ -988,11 +988,21 @@ pub fn ime_page(layout: &ScreenLayout, area: [f32; 4]) -> ImePage {
     let bottom = area[1] + area[3];
     let nat: Vec<f32> = CHANNEL_LABELS.iter().copied().map(channel_natural).collect();
     let row_need = nat.iter().sum::<f32>() + g.max(4.0) * 5.0;
+    let one_row = row_need <= area[2] + 0.4;
+    let rows = if one_row { 1.0 } else { 2.0 };
+    // The box comes first when Android's keyboard squeezes the page: it keeps 1.2 targets, then the channel
+    // rows, and the preview line takes what is left (at most one target; dropped under half a target, the
+    // lit channel button still shows where lines go).
+    let field_h = t * 1.2;
+    let left = area[3] - field_h - rows * (t + g) - g;
+    let preview_h = if left >= t * 0.5 { left.min(t) } else { 0.0 };
     let mut y = area[1];
-    let preview = [area[0], y, area[2], t.min(area[3])];
-    y += preview[3] + g;
+    let preview = [area[0], y, area[2], preview_h];
+    if preview_h > 0.0 {
+        y += preview_h + g;
+    }
     let mut channels = Vec::new();
-    if row_need <= area[2] + 0.4 {
+    if one_row {
         channels = place_channel_row(area[0], y, area[2], t, &nat, g);
         y += t + g;
     } else {
@@ -1001,7 +1011,7 @@ pub fn ime_page(layout: &ScreenLayout, area: [f32; 4]) -> ImePage {
         channels.extend(place_channel_row(area[0], y, area[2], t, &nat[3..], g));
         y += t + g;
     }
-    let field = [area[0], y, area[2], (t * 1.2).min((bottom - y).max(0.0))];
+    let field = [area[0], y, area[2], field_h.min((bottom - y).max(0.0))];
     ImePage { preview, channels, field, note_y: field[1] + field[3] + g }
 }
 

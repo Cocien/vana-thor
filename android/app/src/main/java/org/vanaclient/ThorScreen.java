@@ -1731,7 +1731,7 @@ public final class ThorScreen {
             field.setBackgroundColor(0xC0101018);
             field.setPadding(16, 0, 16, 0);
             field.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-                float px = Math.max(12f, (b - t) * 0.45f);
+                float px = Math.max(12f, (b - t) * 0.55f);
                 if (Math.abs(field.getTextSize() - px) > 0.5f) {
                     field.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, px);
                 }

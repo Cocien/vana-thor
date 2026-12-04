@@ -3913,11 +3913,13 @@ impl Model {
         area: [f32; 4],
     ) {
         let placed = thor_logic::ime_page(layout, area);
-        let preview = self.ime_preview(w);
-        gu.plain_frame(placed.preview[0], placed.preview[1], placed.preview[2], placed.preview[3]);
-        let shown = tail(gu, &preview, placed.preview[2] - 12.0);
-        let py = placed.preview[1] + (placed.preview[3] - 16.0) / 2.0;
-        gu.companion_text(&shown, placed.preview[0] + 4.0, py, 0, WHITE);
+        if placed.preview[3] > 0.0 {
+            let preview = self.ime_preview(w);
+            gu.plain_frame(placed.preview[0], placed.preview[1], placed.preview[2], placed.preview[3]);
+            let shown = tail(gu, &preview, placed.preview[2] - 12.0);
+            let py = placed.preview[1] + (placed.preview[3] - 16.0) / 2.0;
+            gu.companion_text(&shown, placed.preview[0] + 4.0, py, 0, WHITE);
+        }
         for (i, r) in placed.channels.iter().enumerate() {
             let ink = if self.channel == i as u8 { YELLOW } else { WHITE };
             self.key_face(gu, *r, CHANNELS[i], Kind::Channel(i as u8), ink);
@@ -6972,6 +6974,27 @@ mod tests {
             assert!(p.field[3] >= layout.target, "{screen:?}: the box is at least one target tall");
             assert!(inside(p.field), "{screen:?}");
         }
+    }
+
+    #[test]
+    fn android_keyboard_box_keeps_its_height_when_the_keyboard_squeezes_the_page() {
+        let layout = thor_logic::screen_layout([1240, 1080], 2.0);
+        let t = layout.target;
+        let g = layout.gap.max(0.5);
+        let b = layout.body;
+        // Owner's Thor: Gboard up, room for about the channel row and the box only.
+        for h in [t * 2.6, t * 3.0, t * 3.4, t * 4.0] {
+            let area = [b[0], b[1], b[2], h];
+            let p = thor_logic::ime_page(&layout, area);
+            assert!((p.field[3] - t * 1.2).abs() < 0.01, "h {h}: the box keeps 1.2 targets, got {}", p.field[3]);
+            assert!(p.field[1] + p.field[3] <= area[1] + h + 0.5, "h {h}: the box fits");
+            assert!(p.preview[3] == 0.0 || p.preview[3] >= t * 0.5, "h {h}: no sliver preview");
+            for r in &p.channels {
+                assert!(r[1] + r[3] <= p.field[1] + 0.01 && r[1] >= area[1] - 0.01, "h {h}");
+            }
+        }
+        let tight = thor_logic::ime_page(&layout, [b[0], b[1], b[2], t * 1.2 + t + g * 2.0 + 1.0]);
+        assert_eq!(tight.preview[3], 0.0, "the preview gives way first");
     }
 
     #[test]
