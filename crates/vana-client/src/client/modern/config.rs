@@ -164,6 +164,7 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Ours("Environment Animation"),
             Head("Effects"),
             Retail("conf12wi", 1),
+            Ours("Calm Flashes"),
             Open(SUB_EFFECTS),
         ],
     ),

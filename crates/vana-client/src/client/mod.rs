@@ -46,6 +46,7 @@ mod augment;
 mod battlefield;
 mod buffs;
 mod bump;
+mod calmflash;
 mod camera;
 mod carrier;
 mod catalogue;
@@ -8976,6 +8977,8 @@ struct World {
     loose_msgs: std::collections::VecDeque<event::Msg>,
     /// Scheduler tasks, cutscene camera and screen fades (they outlive the event), and the camera drawn last.
     screen: event::Screen,
+    /// Calm Flashes' eased level of the effects' flash.
+    calm_flash: calmflash::CalmFlash,
     last_camera: Option<Camera>,
     /// The characters' shadows' last logged state (log target "sunshadow").
     sunshadow_diag: String,
@@ -11754,6 +11757,7 @@ impl App {
                             event_pending: None,
                             loose_msgs: Default::default(),
                             screen: Default::default(),
+                            calm_flash: Default::default(),
                             last_camera: None,
                             sunshadow_diag: String::new(),
                             cam_free: true,
@@ -12900,6 +12904,7 @@ impl App {
                     // otherwise the status icons stay hidden for the whole next zone.
                     world.buffs_hidden = false;
                     world.screen = Default::default();
+                    world.calm_flash = Default::default();
                     world.self_lock = None;
                     world.rebuild_models = false;
                     world.map_open = None;
@@ -22892,7 +22897,9 @@ fn world_overlays(
     // Event crossfade, the effect flash and feedback blur, and the fades over the scene, under the 2D layer;
     // the zoning fade as a multiply too.
     let (cross, m) = (w.screen.cross_alpha(), w.screen.multiply().map(|c| c * (1.0 - w.fade)));
-    let (flash, blur) = (w.screen.flash(w.effects.flash), w.screen.blur());
+    // Calm Flashes (ours): the effects' flash capped and eased (client/calmflash.rs).
+    let add = w.calm_flash.step(w.effects.flash, wf.dt, cx.cfg.calm_flashes);
+    let (flash, blur) = (w.screen.flash(add), w.screen.blur());
     if cross.is_some() || flash.is_some() || blur.is_some() || m.iter().any(|c| (c - 1.0).abs() > 0.005) {
         let fx = cx.screen_fx_world.get_or_insert_with(|| crate::render::screenfx::ScreenFx::new(&gfx.gpu, scene_fmt));
         fx.draw_all(&gfx.gpu, &mut fg.encoder, &scene_raw, Some(&scene_tex), bg, cross, flash, blur, m);

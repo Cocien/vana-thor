@@ -504,6 +504,9 @@ pub struct Config {
     /// PS2 Accuracy (ours): draws what the PC version draws differently from the PS2 as the PS2 does (the gear shine at
     /// the PS2's strength and mapping first). Off (retail) by default. Not a retail option.
     pub ps2_accuracy: bool,
+    /// Calm Flashes (ours, accessibility): the effects' full-screen flash (thunder's lightning, some spells) capped
+    /// and eased so it cannot strobe (client/calmflash.rs). Off (retail) by default. Not a retail option.
+    pub calm_flashes: bool,
     /// Weather particles around the camera (render/weatherfx.rs): embers, dust and sand, leaves and wind streaks,
     /// snow, aurora motes and gloom ash by the zone's weather: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub weather_particles: u32,
@@ -930,6 +933,7 @@ impl Default for Config {
             depth_of_field: 0,
             wet_ground: 0,
             ps2_accuracy: false,
+            calm_flashes: false,
             weather_particles: 0,
             weather_kinds: crate::render::weatherfx::ALL,
             volumetric_fog: 0,

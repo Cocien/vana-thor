@@ -58,6 +58,7 @@ pub struct Settings {
     pub sky_cloud_amount: u32,
     pub sky_cloud_speed: u32,
     pub ps2_accuracy: bool,
+    pub calm_flashes: bool,
     pub timers_dock: u32,
     pub minimap_dock: u32,
     pub minimap_size: u32,
@@ -138,6 +139,7 @@ impl Settings {
             sky_cloud_amount: c.sky_cloud_amount,
             sky_cloud_speed: c.sky_cloud_speed,
             ps2_accuracy: c.ps2_accuracy,
+            calm_flashes: c.calm_flashes,
             timers_dock: c.timers_dock,
             minimap_dock: c.minimap_dock,
             minimap_size: c.minimap_size,
@@ -212,6 +214,7 @@ impl Settings {
         c.sky_cloud_amount = self.sky_cloud_amount;
         c.sky_cloud_speed = self.sky_cloud_speed;
         c.ps2_accuracy = self.ps2_accuracy;
+        c.calm_flashes = self.calm_flashes;
         c.timers_dock = self.timers_dock;
         c.minimap_dock = self.minimap_dock;
         c.minimap_size = self.minimap_size;
@@ -366,6 +369,8 @@ enum Val {
     SkyCloudSpeed,
     /// Enhanced Graphics' PS2 Accuracy (config `ps2_accuracy`), on the Effects page.
     Ps2Accuracy,
+    /// Calm Flashes (config `calm_flashes`), on the Effects page.
+    CalmFlashes,
     TimersDock,
     MinimapDock,
     MinimapSize,
@@ -921,6 +926,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "PS2 Accuracy",
             "Draws some things as the PlayStation 2 version did, where the PC version changed them: the shine on metal armour and weapons is as strong as on the PS2, the gleam of light on gear is broader and softer and takes the light's colour, the glow round avatars and some trusts is drawn from the full-size model, so it stays sharp and stands clear of it, Port Bastok's harbour keeps its colour up close instead of going black, and some bosses' change of form breaks their body into tumbling pieces with smoke (not retail).",
             Ps2Accuracy,
+            OFF_ON,
+            Now,
+        ),
+        row(
+            "Calm Flashes",
+            "Softens the flashes that light up the whole screen, such as lightning in thunderstorms and some spells: they are dimmer and fade in and out instead of flickering. For players sensitive to flashing light. Not retail.",
+            CalmFlashes,
             OFF_ON,
             Now,
         ),
@@ -1848,6 +1860,7 @@ impl SettingsUi {
             Val::NightShadows => self.s.night_shadows,
             Val::Ssao => self.s.ssao as u32,
             Val::Ps2Accuracy => self.s.ps2_accuracy as u32,
+            Val::CalmFlashes => self.s.calm_flashes as u32,
             Val::IndirectLight => self.s.indirect_light as u32,
             Val::Grass => self.s.grass,
             Val::GrassHeight => self.s.grass_height,
@@ -1967,6 +1980,7 @@ impl SettingsUi {
             Val::NightShadows => self.s.night_shadows = x,
             Val::Ssao => self.s.ssao = x != 0,
             Val::Ps2Accuracy => self.s.ps2_accuracy = x != 0,
+            Val::CalmFlashes => self.s.calm_flashes = x != 0,
             Val::IndirectLight => self.s.indirect_light = x != 0,
             Val::Grass => self.s.grass = x,
             Val::GrassHeight => self.s.grass_height = x,
