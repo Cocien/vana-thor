@@ -131,6 +131,8 @@ pub struct FocusIn {
     pub search: bool,
     pub write: bool,
     pub ink: bool,
+    /// Config Keyboard -> Android: the Keyboard tab shows the Android page (channels and Java's box), not keys.
+    pub android: bool,
     pub sym: bool,
     pub external: bool,
     pub bags: usize,
@@ -167,6 +169,7 @@ impl Default for FocusIn {
             search: false,
             write: false,
             ink: false,
+            android: false,
             sym: false,
             external: false,
             bags: 6,
@@ -954,6 +957,14 @@ fn key_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         }
         return;
     }
+    if page.android {
+        // The Android page: its channel buttons only. The box is Java's `EditText`; the companion keys and
+        // chips are not drawn, so neither the pad nor a tap may reach them.
+        for (i, r) in thor_logic::ime_page(layout, area).channels.iter().enumerate() {
+            push(out, Wid::Channel(i as u8), *r);
+        }
+        return;
+    }
     let placed = thor_logic::keys_layout(layout, area, false, page.sym, page.chips);
     let scroll = page.key_scroll;
     for (i, r) in placed.visible_channels(scroll) {
@@ -1107,6 +1118,16 @@ mod tests {
                         let ws = widgets(&layout, &page);
                         assert!(connected(&ws), "write graph {px:?} d={density}");
                         assert_moves_forward(&ws, &format!("write {px:?} d={density}"));
+                        // Config Keyboard -> Android: Keys / Write and the Android page's channels only.
+                        for ink in [true, false] {
+                            let android = FocusIn { tab, ink, android: true, ..FocusIn::default() };
+                            let ws = widgets(&layout, &android);
+                            assert!(!ws.iter().any(|w| matches!(w.id, Wid::Key(_) | Wid::Chip(_) | Wid::Swipe(_))));
+                            assert_eq!(ws.iter().filter(|w| matches!(w.id, Wid::Channel(_))).count(), 6);
+                            assert_eq!(ws.iter().any(|w| w.id == Wid::Mode(0)), ink);
+                            assert!(connected(&ws), "android graph {px:?} d={density} ink={ink}");
+                            assert_moves_forward(&ws, &format!("android {px:?} d={density} ink={ink}"));
+                        }
                     }
                     if tab == thor_logic::CHAT_TAB {
                         page.chat_reply = true;

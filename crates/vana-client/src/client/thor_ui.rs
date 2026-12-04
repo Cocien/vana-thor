@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Android's touch slop, in dp. Device pixels are this times the screen density.
 const SLIDE_DP: f32 = 8.0;
 /// A held chip whose finger has travelled this far is sliding: a second finger down is not a rollover.
-/// Keys use the density slop ([`SLIDE_DP`]); this is the chip rule's fixed 12 px.
+/// Keys use the density slop ([`SLIDE_DP`]); this is the chip rule's floor, for panels where 8 dp is less.
 const CHIP_ROLL_PX: f32 = 12.0;
 /// Shown when Pin is tapped and the row already holds 16 commands. A pin is not dropped to make room.
 const PIN_FULL: &str = "16 pins: unpin one first";
@@ -779,11 +779,13 @@ impl Model {
             id,
             Contact { pos, origin: pos, tool, moved: false, pair_from: pos, pair_moved: false, dragged_at_pair: false },
         );
-        // A chip stays a tap until it leaves the 8 dp slop, so `moved` can stay false past 12 px.
-        // Rollover still uses 12 px for a chip: that travel is a slide, and a second finger must not cancel the hold.
+        // A chip stays a tap until it leaves the 8 dp slop. Its rollover follows the same slop (12 px at least):
+        // travel inside it is still the chip's tap, so a second finger there rolls over (its key is typed, the
+        // chip is not sent) instead of being dropped on a dense panel. Past it, the travel is a slide.
         let chip = self.held_chip().is_some();
+        let chip_roll = self.chip_slop().max(CHIP_ROLL_PX);
         let primary_moved = self.primary.is_some_and(|pid| {
-            self.contacts.get(&pid).is_some_and(|c| c.moved || (chip && dist2(c.pos, c.origin) > CHIP_ROLL_PX))
+            self.contacts.get(&pid).is_some_and(|c| c.moved || (chip && dist2(c.pos, c.origin) > chip_roll))
         });
         // A leftover finger stays where it is. It is not the click. This down is, once nothing else owns it.
         // A primary left over from a pinch (down_at cleared) owns no click: this down takes over.
@@ -3077,6 +3079,11 @@ impl Model {
         ImeCmd { show, enabled: in_world, hint, rect: thor_logic::to_px(self.ime_rect, screen, layout) }
     }
 
+    /// The Keyboard tab is showing the Android page (not Write, not a Help card over it).
+    fn ime_page_up(&self) -> bool {
+        self.tab == 4 && self.android_kb && !(self.write && self.ink_on()) && self.help.is_none()
+    }
+
     /// Android keyboard on the Tell channel with no name yet: the next line's first word is the name.
     fn ime_asks_name(&self) -> bool {
         self.channel == 5 && (self.tell.is_some() || self.ime_tell_to.is_none())
@@ -3094,13 +3101,10 @@ impl Model {
     /// False: the line was not taken and stays in the box (no chat line, a bad name, or a handwriting word
     /// still being recognised). Nothing has changed then.
     pub(super) fn ime_input(&mut self, w: Option<&mut super::World>, text: &str, enter: bool) -> bool {
-        if self.typing_search() {
-            self.clear_swipe_offer();
-            self.push_text(None, text);
-            if enter {
-                self.enter(None);
-            }
-            return true;
+        // Touches in this batch may have left the Android page (Chat's Find, the wiki search, Help): the line
+        // would land in that page's text. Refused, Java keeps it in the box.
+        if !self.ime_page_up() {
+            return false;
         }
         let Some(world) = w else { return false };
         // A tell buffer only belongs to Tell asking for a name. Left over from another channel, it would
@@ -3186,8 +3190,24 @@ impl Model {
             }
             return;
         }
-        let Some(prefix) = thor_logic::ime_line_prefix(self.channel, self.ime_tell_to.as_deref()) else { return };
-        super::chat_prefix(world, &prefix);
+        let input = if world.typing { world.chat_input.as_str() } else { "" };
+        let Some(line) = self.ime_prefixed(input) else { return };
+        world.chat_input = line;
+        (world.chat_caret, world.chat_anchor) = (None, None);
+        world.typing = true;
+    }
+
+    /// The chat line with the selected channel in front (as `chat_prefix` makes it), or None to leave `input`
+    /// as it is. Shout also carries a Chat reply to a yell: a line already on `/yell` keeps it, or the prefix
+    /// would stack (`/shout /yell hi`), since `/yell` is not a command `strip_channel` replaces.
+    fn ime_prefixed(&self, input: &str) -> Option<String> {
+        let prefix = thor_logic::ime_line_prefix(self.channel, self.ime_tell_to.as_deref())?;
+        let line = input.trim_start();
+        let head = line.split(' ').next().unwrap_or("");
+        if self.channel == 4 && head.eq_ignore_ascii_case("/yell") {
+            return None;
+        }
+        Some(format!("{prefix}{}", super::strip_channel(line)))
     }
 
     pub fn take_wiki(&mut self, screen: [u32; 2], layout: [u32; 2], menu: bool) -> WikiCmd {
@@ -3273,6 +3293,7 @@ impl Model {
             search: self.search_on,
             write: self.write,
             ink: self.ink_on(),
+            android: self.android_kb,
             sym: self.sym,
             external: self.wiki_external,
             bags: self.bag_n.max(1),
@@ -6654,15 +6675,147 @@ mod tests {
     }
 
     #[test]
-    fn android_keyboard_line_types_and_enter_sends() {
+    fn android_keyboard_line_off_the_android_page_is_refused() {
+        // A touch earlier in the batch opened the wiki search: the line is Java's to keep, not the search's.
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 5;
+        m.search_on = true;
+        assert!(!m.ime_input(None, "cure", true));
+        assert_eq!(m.search, "");
+        assert_eq!(m.wiki_url, None);
+        assert!(m.search_on);
+    }
+
+    #[test]
+    fn android_keyboard_line_is_not_swallowed_by_chat_find() {
+        let mut span = 1.0;
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        assert!(m.ime_page_up());
+        // The same batch's touches moved to Chat and opened Find before the line is applied.
+        m.act(Kind::Tab(thor_logic::CHAT_TAB), None, &mut span);
+        m.chat.find = true;
+        assert!(m.finding());
+        assert!(!m.ime_page_up());
+        assert!(!m.ime_input(None, "hello there", true), "refused: Java puts the line back in its box");
+        assert_eq!(m.chat.query, "", "the line is not the find query");
+        // Keys mode and the Write page are not the Android page either.
+        m.chat.find = false;
+        m.tab = 4;
+        m.android_kb = false;
+        assert!(!m.ime_input(None, "hi", true));
+        assert!(m.chat.query.is_empty());
+    }
+
+    #[test]
+    fn android_keyboard_reply_to_a_yell_stays_a_yell() {
+        use crate::client::thor_chat::{Reply, keyboard_prefix};
+        let mut span = 1.0;
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        m.do_reply(None, &mut span, Reply::Yell);
+        assert_eq!(m.channel, 4);
+        // `do_reply` puts this on the chat line; the typed line then gets the channel in front.
+        let input = keyboard_prefix(&Reply::Yell);
+        let line = m.ime_prefixed(&input).unwrap_or(input) + "hi";
+        assert_eq!(line, "/yell hi");
+        // A plain Shout line still gets /shout, and a shout reply is not doubled.
+        assert_eq!(m.ime_prefixed("").as_deref(), Some("/shout "));
+        assert_eq!(m.ime_prefixed("/shout ").as_deref(), Some("/shout "));
+        // Tell follows the name the line brought, over one left on the chat line.
+        m.channel = 5;
+        m.ime_tell_to = Some("Ann".into());
+        assert_eq!(m.ime_prefixed("/tell Bob ").as_deref(), Some("/tell Ann "));
+        m.channel = 1;
+        assert_eq!(m.ime_prefixed("/party ").as_deref(), Some("/party "));
+    }
+
+    #[test]
+    fn android_page_stale_taps_reach_only_its_own_controls() {
+        let screen = [1240u32, 1080];
+        let density = 2.0;
+        let sl = thor_logic::screen_layout(screen, density);
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 4;
+        m.pins = vec!["/pcmd leave".into()];
+        m.recent = vec!["/sit".into()];
+        // What the keys page would show: keys and chips are under the Android page.
+        let keys_page = thor_focus::widgets(&sl, &m.focus_in());
+        assert!(keys_page.iter().any(|w| matches!(w.id, Wid::Chip(_))));
+        m.android_kb = true;
+        m.hits_stale = true;
+        let page = m.focus_in();
+        let ws = thor_focus::widgets(&sl, &page);
+        assert!(!ws.iter().any(|w| matches!(w.id, Wid::Key(_) | Wid::Chip(_) | Wid::Swipe(_))), "{ws:?}");
+        let placed = thor_logic::ime_page(&sl, sl.body);
+        let chans: Vec<_> = ws.iter().filter(|w| matches!(w.id, Wid::Channel(_))).map(|w| w.rect).collect();
+        assert_eq!(chans, placed.channels, "the pad steps over the Android page's channel buttons");
+        // Layout coordinates, as `begin_primary` resolves a down.
+        let centre = |r: [f32; 4]| [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+        // No hidden key or chip answers a stale tap.
+        for w in keys_page.iter().filter(|w| matches!(w.id, Wid::Key(_) | Wid::Chip(_))) {
+            let k = m.fresh_hit(centre(w.rect), screen, None);
+            assert!(
+                matches!(k, None | Some(Kind::Channel(_)) | Some(Kind::Tab(_)) | Some(Kind::Menu)),
+                "{:?} reached a hidden control",
+                w.id
+            );
+        }
+        // The channel buttons, and the box is a no-op.
+        assert!(matches!(m.fresh_hit(centre(placed.channels[1]), screen, None), Some(Kind::Channel(1))));
+        assert!(matches!(m.fresh_hit(centre(placed.field), screen, None), None));
+        // With the Write toggle, Keys / Write are there too.
+        m.handwriting = true;
+        m.ink_state = 5;
+        let ws = thor_focus::widgets(&sl, &m.focus_in());
+        assert!(ws.iter().any(|w| w.id == Wid::Mode(0)) && ws.iter().any(|w| w.id == Wid::Mode(1)));
+        assert!(!ws.iter().any(|w| matches!(w.id, Wid::Key(_) | Wid::Chip(_))));
+        let (keys, _, rest) = thor_logic::key_mode_row(&sl);
+        assert!(matches!(m.fresh_hit(centre(keys), screen, None), Some(Kind::Mode(0))));
+        let placed = thor_logic::ime_page(&sl, rest);
+        assert!(matches!(m.fresh_hit(centre(placed.channels[4]), screen, None), Some(Kind::Channel(4))));
+    }
+
+    #[test]
+    fn a_second_finger_rolls_over_a_chip_inside_the_dense_slop() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [400u32, 400];
+        let t0 = std::time::Instant::now();
         let mut m = Model::new();
         m.tab = 5;
         m.search_on = true;
-        assert!(m.ime_input(None, "cure", false));
-        assert_eq!(m.search, "cure");
-        assert!(m.ime_input(None, " iv", true));
-        assert_eq!(m.wiki_url.as_deref(), Some(thor_logic::search_url("cure iv").as_str()));
-        assert!(!m.search_on);
+        m.pins = vec!["/sit".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Pin(0)));
+        m.hits.push(([200.0, 200.0, 40.0, 40.0], Kind::Char('e')));
+        // 8 dp at density 3 is 24 px. 18 px is past the old fixed 12 px and still the chip's tap.
+        m.note_density(3.0);
+        m.apply_at(None, &mut cfg, &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 }], box_, box_, &mut span, t0);
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Move { id: 1, pos: [28.0, 10.0] }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(100),
+        );
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 2, pos: [210.0, 210.0], tool: 1 }, Touch::Up { id: 2, pos: [210.0, 210.0] }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(150),
+        );
+        assert_eq!(m.search, "e", "the second finger's key is typed, not dropped");
+        assert!(m.chip_action.is_none(), "the chip is not held under the rollover");
+        assert_eq!(m.chip_did, 0, "nor sent");
     }
 
     #[test]
@@ -8355,7 +8508,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_finger_does_not_cancel_a_chip_inside_the_dp_slop() {
+    fn a_second_finger_inside_the_dp_slop_rolls_over_the_chip() {
         let mut cfg = crate::config::Config::default();
         let mut span = 1.0;
         let box_ = [400u32, 400];
@@ -8364,7 +8517,7 @@ mod tests {
         m.tab = 4;
         m.pins = vec!["/sit".into()];
         m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Pin(0)));
-        // 8 dp at density 2.5 is 20 px. 16 px is past the 12 px key drag and still inside the hold.
+        // 8 dp at density 2.5 is 20 px. 16 px is past the old fixed 12 px and still inside the chip's tap.
         m.set_density(2.5);
         m.apply_at(
             None,
@@ -8394,10 +8547,11 @@ mod tests {
             t0 + std::time::Duration::from_millis(300),
         );
         m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(500));
-        assert!(
-            m.chip_action.as_ref().is_some_and(|a| a.cmd == "/sit"),
-            "a second finger does not cancel a hold that is still inside 8 dp"
-        );
+        // The rollover rule follows the same 8 dp slop: the second finger is the next press (its key is not
+        // dropped), and the chip under it is neither held nor sent.
+        assert!(m.chip_action.is_none(), "a second finger inside 8 dp rolls the chip over");
+        assert_eq!(m.chip_did, 0);
+        assert_eq!(m.primary, Some(2));
     }
 
     #[test]
