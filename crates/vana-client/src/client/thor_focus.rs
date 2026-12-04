@@ -46,6 +46,8 @@ pub enum Wid {
     Status,
     Bag(u8),
     Sort,
+    /// The game's sort of the open bag (c2s 0x03A).
+    Pack,
     Item(u16),
     List,
     Party(u8),
@@ -909,6 +911,7 @@ fn party_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
 fn item_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     let items = thor_logic::items_layout(layout, page.bags.max(1));
     push(out, Wid::Sort, items.sort);
+    push(out, Wid::Pack, items.pack);
     for (i, r) in items.visible_bags(page.bag_scroll) {
         push(out, Wid::Bag(i as u8), r);
     }
@@ -917,16 +920,21 @@ fn item_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         push(out, Wid::List, items.list);
         return;
     }
-    let mut y = items.list[1];
-    let mut n = 0.0;
-    let rows = (items.list[3] / row_h).floor().max(1.0);
-    for i in page.list_scroll.floor() as usize..page.items {
-        if y + row_h > items.list[1] + items.list[3] + 0.4 || n >= rows {
+    // The list scrolls in pixels: a row cut by the top or bottom edge is still there, clipped to the list.
+    let scroll = page.list_scroll.max(0.0);
+    let mut y = items.list[1] - scroll.fract() * row_h;
+    let bottom = items.list[1] + items.list[3];
+    for i in scroll.floor() as usize..page.items {
+        if y >= bottom {
             break;
         }
-        push(out, Wid::Item(i as u16), [items.list[0], y, items.list[2], (row_h - 1.0).max(1.0)]);
+        let top = y.max(items.list[1]);
+        let h = (y + row_h - 1.0).min(bottom) - top;
+        // As thor_ui's item_list: a row with 1 px or less on screen is not a hit, so not a focus stop either.
+        if h > 1.0 {
+            push(out, Wid::Item(i as u16), [items.list[0], top, items.list[2], h]);
+        }
         y += row_h;
-        n += 1.0;
     }
 }
 
@@ -1096,6 +1104,49 @@ mod tests {
 
     fn sizes() -> [[u32; 2]; 6] {
         [[1240, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]]
+    }
+
+    #[test]
+    fn item_focus_skips_rows_scrolled_off_like_the_touch_hits() {
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in sizes() {
+                let layout = thor_logic::screen_layout(px, density);
+                let list = thor_logic::items_layout(&layout, 1).list;
+                let row_h = layout.target;
+                if list[3] < row_h * 0.5 {
+                    continue;
+                }
+                let bottom = list[1] + list[3];
+                for scroll in [0.0_f32, 0.5, 3.0, 3.5, 3.97, 3.99, 3.999, 4.0, 10.25] {
+                    let page = FocusIn { tab: 3, items: 40, list_scroll: scroll, ..FocusIn::default() };
+                    let items: Vec<_> = widgets(&layout, &page)
+                        .into_iter()
+                        .filter_map(|w| if let Wid::Item(i) = w.id { Some((i, w.rect)) } else { None })
+                        .collect();
+                    // thor_ui::item_list's hits, the same rows.
+                    let mut hits = Vec::new();
+                    let mut y = list[1] - scroll.fract() * row_h;
+                    for i in scroll.floor() as usize..40 {
+                        if y >= bottom {
+                            break;
+                        }
+                        let top = y.max(list[1]);
+                        if (y + row_h - 1.0).min(bottom) - top > 1.0 {
+                            hits.push(i as u16);
+                        }
+                        y += row_h;
+                    }
+                    let ids: Vec<u16> = items.iter().map(|(i, _)| *i).collect();
+                    assert_eq!(ids, hits, "scroll {scroll} {px:?} d={density}");
+                    for (i, r) in &items {
+                        assert!(r[3] > 1.0 && r[1] >= list[1] && r[1] + r[3] <= bottom + 1e-3, "row {i} {r:?}");
+                    }
+                    if row_h < 100.0 && (scroll - 3.99).abs() < 1e-6 {
+                        assert!(!ids.contains(&3), "the row cut to {}px is not a stop", 0.01 * row_h - 1.0);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

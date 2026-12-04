@@ -44,6 +44,11 @@ pub struct Scan {
     pub origin: (f32, f32),
     /// When c2s 0x0F5 went, until the server confirms (it answers nothing when it refuses: out of range).
     pub asked: Option<std::time::Instant>,
+    /// Ours (the companion's age-out): when `entries` last changed, set with `generation`.
+    pub changed: Option<std::time::Instant>,
+    /// Ours (the companion's map): the listed monsters' server ids seen in the entity list since this scan began
+    /// (live, dead or hidden). Their scan spots are not drawn again until a new scan; cleared by `start`.
+    pub seen: std::collections::HashSet<u32>,
 }
 
 fn next_generation() -> u64 {
@@ -60,7 +65,9 @@ impl Scan {
             return 0x0F6;
         }
         (self.entries, self.track, self.list_state) = (BTreeMap::new(), Track::default(), 0);
+        self.seen.clear();
         self.generation = next_generation();
+        self.changed = Some(std::time::Instant::now());
         0x0F4
     }
 
@@ -86,6 +93,7 @@ impl Scan {
         if e.index < 0x900 {
             self.entries.insert(e.index, e);
             self.generation = next_generation();
+            self.changed = Some(std::time::Instant::now());
         }
     }
 

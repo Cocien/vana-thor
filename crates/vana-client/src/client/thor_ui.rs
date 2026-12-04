@@ -48,6 +48,8 @@ pub struct Dot {
     pub kind: Mark,
     pub target: bool,
     pub nm: Option<&'static str>,
+    /// Placed from Wide Scan only (position as of the scan): drawn hollow and dimmer. Live entities are solid.
+    pub scan: bool,
 }
 
 pub struct MapIn<'a> {
@@ -114,6 +116,8 @@ enum Kind {
     Close,
     Bag(u8),
     Sort,
+    /// The game's sort of the open bag (`items::auto_sort_c`, c2s 0x03A).
+    Pack,
     Item(u8, u8),
     List,
     Channel(u8),
@@ -263,6 +267,13 @@ pub struct Model {
     party_max: f32,
     /// List row height from the last layout (at least a 7 mm target). Drag uses it.
     row_h: f32,
+    /// Momentum after a list drag lifts, and what it moves: 0 nothing, 1 the item list, 2 the chat log.
+    fling: thor_logic::Fling,
+    fling_on: u8,
+    /// When the event being applied arrived (the platform sample's stamp), else the frame clock.
+    ev_at: Option<std::time::Instant>,
+    /// Why the last Sort tap did nothing, until then.
+    pack_note: Option<(&'static str, std::time::Instant)>,
     menu_open: bool,
     key_scroll: f32,
     key_max: f32,
@@ -483,6 +494,10 @@ impl Model {
             party_scroll: 0.0,
             party_max: 0.0,
             row_h: 16.0,
+            fling: thor_logic::Fling::new(),
+            fling_on: 0,
+            ev_at: None,
+            pack_note: None,
             menu_open: false,
             key_scroll: 0.0,
             key_max: 0.0,
@@ -574,8 +589,9 @@ impl Model {
     pub fn stamp(&self) -> u64 {
         let mut h = self.tab as u64;
         h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(self.bag as u64);
-        h ^= (self.scroll as u32) as u64;
+        h ^= ((self.scroll * 64.0) as u32 as u64) << 30;
         h ^= (self.party_scroll as u32) as u64;
+        h ^= (self.pack_note.is_some() as u64) << 29;
         h ^= self.gear.unwrap_or(99) as u64;
         h ^= (self.help.map(|h| h.0).unwrap_or(0) as u64) << 16;
         h ^= self.help_page as u64;
@@ -661,6 +677,7 @@ impl Model {
         }
     }
 
+    #[cfg(test)]
     pub fn apply(
         &mut self,
         w: Option<&mut super::World>,
@@ -673,12 +690,50 @@ impl Model {
         self.apply_at(w, cfg, events, layout, screen, span, std::time::Instant::now())
     }
 
+    /// `apply`, with each event's arrival time (same length as `events`; a missing stamp is the frame clock).
+    /// Fling speed is measured over these, so a frame that carries several samples still reads their spacing.
+    #[cfg(any(test, target_os = "android"))]
+    pub fn apply_stamped(
+        &mut self,
+        w: Option<&mut super::World>,
+        cfg: &mut crate::config::Config,
+        events: &[Touch],
+        stamps: &[Option<std::time::Instant>],
+        layout: [u32; 2],
+        screen: [u32; 2],
+        span: &mut f32,
+    ) -> bool {
+        self.apply_inner(w, cfg, events, stamps, layout, screen, span, std::time::Instant::now())
+    }
+
+    /// The companion is animating a fling: pace it like a touch.
+    #[cfg(any(test, target_os = "android"))]
+    pub(super) fn flinging(&self) -> bool {
+        self.fling.active()
+    }
+
     /// `now` is the frame clock. A hold repeats from it; a batch of taps does not need time to pass.
+    #[cfg(test)]
     fn apply_at(
+        &mut self,
+        w: Option<&mut super::World>,
+        cfg: &mut crate::config::Config,
+        events: &[Touch],
+        layout: [u32; 2],
+        screen: [u32; 2],
+        span: &mut f32,
+        now: std::time::Instant,
+    ) -> bool {
+        self.apply_inner(w, cfg, events, &[], layout, screen, span, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_inner(
         &mut self,
         mut w: Option<&mut super::World>,
         cfg: &mut crate::config::Config,
         events: &[Touch],
+        stamps: &[Option<std::time::Instant>],
         layout: [u32; 2],
         screen: [u32; 2],
         span: &mut f32,
@@ -697,7 +752,8 @@ impl Model {
         self.ink_wifi = cfg.thor_ink_wifi;
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
-        for ev in events {
+        for (i, ev) in events.iter().enumerate() {
+            self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
             match *ev {
                 Touch::Down { id, pos, tool } => {
                     self.on_down(id, pos, tool, layout, screen, now, w.as_deref_mut(), span, cfg)
@@ -706,6 +762,11 @@ impl Model {
                 Touch::Up { id, pos } => self.on_up(id, pos, layout, screen, now, w.as_deref_mut(), span, cfg),
                 Touch::Cancel => self.on_cancel(),
             }
+        }
+        self.ev_at = None;
+        self.step_fling(now);
+        if self.pack_note.is_some_and(|(_, t)| now >= t) {
+            self.pack_note = None;
         }
         self.drop_palms();
         // Age the trail on the frame clock, including a finger that has paused.
@@ -761,6 +822,8 @@ impl Model {
         cfg: &mut crate::config::Config,
     ) {
         self.swallowed.remove(&id);
+        // Any touch stops a fling where it is.
+        self.stop_fling();
         // A stylus is already drawing. A finger, or an unknown contact, is a palm.
         if !is_stylus(tool) && self.stylus_held() {
             self.swallowed.insert(id);
@@ -847,6 +910,7 @@ impl Model {
         self.note_pinch(span);
         if is_primary && click && self.pinch.is_none() && moved {
             self.scroll_by(delta, layout, screen);
+            self.track_fling(delta, layout, screen, now);
         }
     }
 
@@ -907,6 +971,13 @@ impl Model {
             if delta[0].abs() > 0.01 || delta[1].abs() > 0.01 {
                 self.scroll_by(delta, layout, screen);
             }
+            self.track_fling(delta, layout, screen, now);
+            if self.fling_on != 0 {
+                let t = self.ev_at.unwrap_or(now);
+                if !self.fling.release(t) {
+                    self.fling_on = 0;
+                }
+            }
         }
         if was_primary {
             if click && self.pinch.is_none() {
@@ -924,6 +995,7 @@ impl Model {
     }
 
     fn on_cancel(&mut self) {
+        self.stop_fling();
         if self.inking {
             self.close_live_stroke();
         }
@@ -1589,8 +1661,7 @@ impl Model {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
             } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) && self.tab != super::thor_logic::CHAT_TAB
             {
-                let max = (self.list_len as f32 - self.list_rows).max(0.0);
-                self.scroll = (self.scroll - dy / self.row_h.max(1.0)).clamp(0.0, max);
+                self.drag_items(dy);
             } else if self.tab == 0 && self.press.is_none() {
                 self.map_pan[0] = (self.map_pan[0] - dx).clamp(-400.0, 400.0);
                 self.map_pan[1] = (self.map_pan[1] - dy).clamp(-400.0, 400.0);
@@ -1623,6 +1694,69 @@ impl Model {
             Some(Kind::ChatTab(_)) => self.chat.scroll_rail(dx, dy),
             Some(Kind::ChatLine(_) | Kind::List) if self.tab == super::thor_logic::CHAT_TAB => self.chat.drag(dy),
             _ => {}
+        }
+    }
+
+    /// A finger drag of `dy` layout px on the item list, sub-row. False when an end stopped it.
+    fn drag_items(&mut self, dy: f32) -> bool {
+        let max = (self.list_len as f32 - self.list_rows).max(0.0);
+        let want = self.scroll - dy / self.row_h.max(1.0);
+        self.scroll = want.clamp(0.0, max);
+        (self.scroll - want).abs() < 1e-4
+    }
+
+    /// What a drag of the current press would fling: 1 the item list, 2 the chat log, 0 nothing.
+    fn fling_target(&self) -> u8 {
+        if self.help.is_some() {
+            return 0;
+        }
+        match self.press {
+            Some(Kind::List | Kind::Item(_, _)) if self.tab == 3 => 1,
+            Some(Kind::ChatLine(_) | Kind::List) if self.tab == super::thor_logic::CHAT_TAB => 2,
+            _ => 0,
+        }
+    }
+
+    /// One drag sample for the fling, in layout px, stamped with the event's arrival.
+    fn track_fling(&mut self, delta: [f32; 2], layout: [u32; 2], screen: [u32; 2], now: std::time::Instant) {
+        let on = self.fling_target();
+        if on == 0 {
+            self.stop_fling();
+            return;
+        }
+        if self.fling_on != on {
+            self.fling.stop();
+        }
+        self.fling_on = on;
+        let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
+        self.fling.track(self.ev_at.unwrap_or(now), dy);
+    }
+
+    fn stop_fling(&mut self) {
+        self.fling.stop();
+        self.fling_on = 0;
+    }
+
+    /// One frame of momentum. It stops at either end of the list, on a tab change, or once slow.
+    fn step_fling(&mut self, now: std::time::Instant) {
+        if !self.fling.active() {
+            return;
+        }
+        let dy = self.fling.step(now);
+        let kept = match self.fling_on {
+            1 if self.tab == 3 && self.help.is_none() => self.drag_items(dy),
+            2 if self.tab == super::thor_logic::CHAT_TAB => {
+                if self.chat.fling_blocked(dy) {
+                    false
+                } else {
+                    self.chat.drag(dy);
+                    true
+                }
+            }
+            _ => false,
+        };
+        if !kept {
+            self.stop_fling();
         }
     }
 
@@ -1990,6 +2124,7 @@ impl Model {
                 self.discard_swipe();
                 self.close_chip_menu();
                 self.tab = t;
+                self.stop_fling();
                 self.menu_open = false;
                 self.help = None;
                 self.gear = None;
@@ -2035,11 +2170,27 @@ impl Model {
                 self.hits_stale = true;
                 self.bag = c;
                 self.scroll = 0.0;
+                self.stop_fling();
                 self.help = None;
             }
             Kind::Sort => {
                 self.hits_stale = true;
                 self.sort_name = !self.sort_name;
+            }
+            Kind::Pack => {
+                let Some(world) = w else { return };
+                let gate = pack_gate(world, self.bag);
+                if gate == thor_logic::SortGate::Ready {
+                    // The client's own sort: it keeps LSB's 0x03A spacing (items::send_sort) and is never bypassed.
+                    super::items::auto_sort_c(world, self.bag);
+                    // Show the order the server will keep, not the by-name view.
+                    self.sort_name = false;
+                    self.hits_stale = true;
+                    self.pack_note = None;
+                } else {
+                    let until = std::time::Instant::now() + std::time::Duration::from_millis(2_000);
+                    self.pack_note = Some((gate.hint(), until));
+                }
             }
             Kind::Item(c, i) => {
                 self.hits_stale = true;
@@ -3543,19 +3694,25 @@ impl Model {
             {
                 continue;
             }
-            draw_mark(gu, at, d.kind, d.target, d.nm.is_some());
+            if d.scan {
+                draw_scan_mark(gu, at);
+            } else {
+                draw_mark(gu, at, d.kind, d.target, d.nm.is_some());
+            }
             if let Some(name) = d.nm {
+                // Wide Scan's distance: flat (x / z), whole yalms, from where we stand now.
                 let dist = (d.x - map.pos.0).hypot(d.z - map.pos.1);
-                labels.push((at[0], at[1], dist, gu.text_width(name), name));
+                let text = thor_logic::nm_label(name, dist);
+                labels.push((at[0], at[1], dist, gu.text_width(&text), text, d.scan));
             }
         }
         let label_at = thor_logic::place_labels(
-            &labels.iter().map(|(x, y, dist, w, _)| (*x, *y, *dist, *w)).collect::<Vec<_>>(),
+            &labels.iter().map(|(x, y, dist, w, _, _)| (*x, *y, *dist, *w)).collect::<Vec<_>>(),
             13.0,
         );
-        for (i, (_, _, _, _, name)) in labels.iter().enumerate() {
+        for (i, (_, _, _, _, text, scan)) in labels.iter().enumerate() {
             if let Some((x, y)) = label_at.get(i).copied().flatten() {
-                gu.companion_text(name, x, y, 0, YELLOW);
+                gu.companion_text(text, x, y, 0, nm_ink(*scan));
             }
         }
         {
@@ -3832,12 +3989,34 @@ impl Model {
         gu.companion_text(&gil, placed.gil[0] + placed.gil[2] - gu.text_width(&gil) - 4.0, mid(placed.gil), 0, YELLOW);
         let sort = if self.sort_name { "By name" } else { "As stored" };
         self.button(gu, placed.sort, sort, Kind::Sort);
+        let gate = pack_gate(world, self.bag);
+        let ready = gate == thor_logic::SortGate::Ready;
+        self.key_face(gu, placed.pack, "Sort", Kind::Pack, if ready { WHITE } else { GREY });
+        // The hint stays while Sort is off. A tap on it also shows it on a short page with no room beside it.
+        let hint = if ready { self.pack_note.map(|n| n.0) } else { Some(gate.hint()) };
+        let mut foot = None;
+        if let Some(hint) = hint.filter(|h| !h.is_empty()) {
+            let x = placed.pack[0] + placed.pack[2] + 6.0;
+            let room = layout.body[0] + layout.body[2] - x - 4.0;
+            let shown = (room >= 24.0).then(|| fit_label(gu, hint, room)).filter(|t| !t.is_empty());
+            if let Some(text) = shown {
+                gu.companion_text(&text, x, mid(placed.pack), 0, GREY);
+            } else if self.pack_note.is_some() {
+                foot = Some(hint);
+            }
+        }
         for (i, r) in placed.visible_bags(self.bag_scroll) {
             let Some(b) = bags.get(i) else { continue };
             let ink = if b.container == self.bag { YELLOW } else { WHITE };
             self.key_face(gu, r, b.name, Kind::Bag(b.container), ink);
         }
         self.item_list(gu, world, &bags, placed.list);
+        // No room beside the button: over the list's foot, after the rows and on its own backing, so it stays legible.
+        if let Some(hint) = foot {
+            let r = thor_logic::pack_hint_foot(placed.list);
+            gu.rect(r[0], r[1], r[2].max(1.0), r[3].max(1.0), [0.10, 0.12, 0.18, 0.94]);
+            gu.companion_text(&fit_label(gu, hint, r[2] - 8.0), r[0] + 4.0, r[1] + (r[3] - 16.0) / 2.0, 0, GREY);
+        }
     }
 
     fn item_list(&mut self, gu: &mut GameUi, w: &super::World, bags: &[Bag], area: [f32; 4]) {
@@ -3848,8 +4027,9 @@ impl Model {
         if self.sort_name {
             rows.sort_by(|a, b| item_name(w, a.id).cmp(&item_name(w, b.id)));
         }
-        // Whole rows: item_list draws only those, so a fraction here left the last item out of reach.
-        self.list_rows = (area[3] / self.row_h.max(1.0)).floor().max(1.0);
+        // Pixel scroll: `scroll` is in rows with a fraction, and the rows cut by the edges are clipped. The end
+        // stops with the last row's bottom on the list's bottom.
+        self.list_rows = (area[3] / self.row_h.max(1.0)).max(1.0);
         self.list_len = rows.len();
         let max = (self.list_len as f32 - self.list_rows).max(0.0);
         self.scroll = self.scroll.clamp(0.0, max);
@@ -3859,9 +4039,11 @@ impl Model {
             gu.companion_text("Empty", area[0], area[1], 0, GREY);
             return;
         }
-        let mut y = area[1];
+        let bottom = area[1] + area[3];
+        let mut y = area[1] - self.scroll.fract() * self.row_h;
+        gu.clip(Some(area));
         for slot in rows.iter().skip(start) {
-            if y + self.row_h > area[1] + area[3] {
+            if y >= bottom {
                 break;
             }
             let r = [area[0], y, area[2], self.row_h - 1.0];
@@ -3879,9 +4061,15 @@ impl Model {
                 let c = slot.count.to_string();
                 gu.companion_text(&c, r[0] + r[2] - gu.text_width(&c) - 4.0, r[1] + 2.0, 0, WHITE);
             }
-            self.hits.push((r, Kind::Item(self.bag, slot.index)));
+            // Only the part on screen is a hit: the header above the list keeps its own taps.
+            let top = r[1].max(area[1]);
+            let hit = [r[0], top, r[2], (r[1] + r[3]).min(bottom) - top];
+            if hit[3] > 1.0 {
+                self.hits.push((hit, Kind::Item(self.bag, slot.index)));
+            }
             y += self.row_h;
         }
+        gu.clip(None);
         let _ = bags;
     }
 
@@ -4458,6 +4646,28 @@ fn draw_mark(gu: &mut GameUi, at: [f32; 2], kind: Mark, target: bool, nm: bool) 
     }
 }
 
+/// A Wide Scan NM away from the live entity range: a hollow gold ring at the scan's spot, dimmer than a live one.
+fn draw_scan_mark(gu: &mut GameUi, at: [f32; 2]) {
+    let [x, y] = at;
+    let (s, b) = (6.2 * 1.45, 1.6);
+    let gold = [0.95, 0.78, 0.2, 0.6];
+    let dark = [0.05, 0.04, 0.02, 0.6];
+    // Dark outline first so the ring reads on a bright map.
+    gu.rect(x - s - 0.8, y - s - 0.8, (s + 0.8) * 2.0, b + 1.6, dark);
+    gu.rect(x - s - 0.8, y + s - b - 0.8, (s + 0.8) * 2.0, b + 1.6, dark);
+    gu.rect(x - s - 0.8, y - s - 0.8, b + 1.6, (s + 0.8) * 2.0, dark);
+    gu.rect(x + s - b - 0.8, y - s - 0.8, b + 1.6, (s + 0.8) * 2.0, dark);
+    gu.rect(x - s, y - s, s * 2.0, b, gold);
+    gu.rect(x - s, y + s - b, s * 2.0, b, gold);
+    gu.rect(x - s, y - s, b, s * 2.0, gold);
+    gu.rect(x + s - b, y - s, b, s * 2.0, gold);
+}
+
+/// NM label ink: yellow for a live NM, a dimmer gold for a Wide Scan position.
+fn nm_ink(scan: bool) -> [u8; 4] {
+    if scan { [0x24, 0x58, 0x60, 0x60] } else { YELLOW }
+}
+
 fn square(gu: &mut GameUi, x: f32, y: f32, s: f32, rgba: [f32; 4], edge: [f32; 4]) {
     gu.rect(x - s - 0.8, y - s - 0.8, (s + 0.8) * 2.0, (s + 0.8) * 2.0, edge);
     gu.rect(x - s, y - s, s * 2.0, s * 2.0, rgba);
@@ -4516,6 +4726,20 @@ fn caret_on() -> bool {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| (d.as_millis() / 500) % 2 == 0)
         .unwrap_or(true)
+}
+
+/// The Items tab Sort for container `c`, from the game's state: an event runs, the moogle-only bags away from the
+/// storage view at the moogle, a sort of this bag still inside the 0x03A spacing (from its real release) or waiting on
+/// it, any 0x03A still held by the net gate, an empty bag.
+pub(super) fn pack_gate(w: &super::World, c: u8) -> thor_logic::SortGate {
+    let in_event = super::event::active(w);
+    let at_moogle = matches!(&w.win, Some(super::items::Win::Items { store: Some(b), .. }) if b.at_moogle);
+    // sort_sent is when each 0x03A was queued; the net gate may hold it a while (one a second over all containers).
+    let ages: Vec<Option<f32>> = w.sort_sent.iter().map(|t| t.map(|t| t.elapsed().as_secs_f32())).collect();
+    // Any sort still waiting (sort_due, any container) or held counts: it takes the gate's next second.
+    let pending = c < 32
+        && (w.sort_due.0 != 0 || thor_logic::sort_pending(c, &ages, super::items::SORT_SPACING.as_secs_f32()));
+    thor_logic::sort_gate(c, used_of(&w.inv, c), in_event, pending, at_moogle)
 }
 
 fn dot_shown(kind: Mark, nm: bool, filters: u8) -> bool {
@@ -4579,6 +4803,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Status => 6 << 16,
         Wid::Bag(i) => 7 << 16 | i as u64,
         Wid::Sort => 8 << 16,
+        Wid::Pack => 31 << 16,
         Wid::Item(i) => 9 << 16 | i as u64,
         Wid::List => 10 << 16,
         Wid::Party(i) => 11 << 16 | i as u64,
@@ -4613,6 +4838,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Filter(i) => Kind::Filter(i),
         Wid::Gear(s) => Kind::Gear(s),
         Wid::Sort => Kind::Sort,
+        Wid::Pack => Kind::Pack,
         Wid::Channel(c) => Kind::Channel(c),
         Wid::Chip(i) => {
             if (i as usize) < pins {
@@ -4795,7 +5021,7 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::thor_logic;
-    use super::{Decide, ImeLine, InkCommit, Kind, Mark, Model, Touch, dot_shown, filter_ink};
+    use super::{Decide, ImeLine, InkCommit, Kind, Mark, Model, Touch, YELLOW, dot_shown, filter_ink, nm_ink};
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
 
@@ -5890,7 +6116,10 @@ mod tests {
             let x = i as f32 * 24.0 + 10.0;
             let y = 10.0;
             let ev = gesture_from_batch(
-                vec![TouchEv { action: 0, id: 0, x, y, tool: 1 }, TouchEv { action: 1, id: 0, x, y, tool: 1 }],
+                vec![
+                    TouchEv { action: 0, id: 0, x, y, tool: 1, at: None },
+                    TouchEv { action: 1, id: 0, x, y, tool: 1, at: None },
+                ],
                 false,
             );
             m.apply(None, &mut cfg, &ev, box_, box_, &mut span);
@@ -5971,15 +6200,15 @@ mod tests {
         cfg.thor_swipe = true;
         let mut span = 1.0;
         let box_ = [100u32, 100];
-        let down = gesture_from_batch(vec![TouchEv { action: 0, id: 0, x: 10.0, y: 10.0, tool: 1 }], false);
+        let down = gesture_from_batch(vec![TouchEv { action: 0, id: 0, x: 10.0, y: 10.0, tool: 1, at: None }], false);
         m.apply(None, &mut cfg, &down, box_, box_, &mut span);
         assert!(matches!(m.press, Some(Kind::Char('a'))));
         // A's lift and B's whole tap arrive together. B must still be typed, and A must not be lost.
         let g = gesture_from_batch(
             vec![
-                TouchEv { action: 1, id: 0, x: 10.0, y: 10.0, tool: 1 },
-                TouchEv { action: 0, id: 0, x: 50.0, y: 10.0, tool: 1 },
-                TouchEv { action: 1, id: 0, x: 50.0, y: 10.0, tool: 1 },
+                TouchEv { action: 1, id: 0, x: 10.0, y: 10.0, tool: 1, at: None },
+                TouchEv { action: 0, id: 0, x: 50.0, y: 10.0, tool: 1, at: None },
+                TouchEv { action: 1, id: 0, x: 50.0, y: 10.0, tool: 1, at: None },
             ],
             false,
         );
@@ -6189,14 +6418,14 @@ mod tests {
         let mut cfg = crate::config::Config::default();
         let mut span = 1.0;
         let box_ = [100u32, 100];
-        let down = gesture_from_batch(vec![TouchEv { action: 0, id: 0, x: 10.0, y: 10.0, tool: 1 }], false);
+        let down = gesture_from_batch(vec![TouchEv { action: 0, id: 0, x: 10.0, y: 10.0, tool: 1, at: None }], false);
         m.apply(None, &mut cfg, &down, box_, box_, &mut span);
         assert!(matches!(m.press, Some(Kind::Back)));
         let g = gesture_from_batch(
             vec![
-                TouchEv { action: 1, id: 0, x: 10.0, y: 10.0, tool: 1 },
-                TouchEv { action: 0, id: 0, x: 50.0, y: 10.0, tool: 1 },
-                TouchEv { action: 2, id: 0, x: 80.0, y: 40.0, tool: 1 },
+                TouchEv { action: 1, id: 0, x: 10.0, y: 10.0, tool: 1, at: None },
+                TouchEv { action: 0, id: 0, x: 50.0, y: 10.0, tool: 1, at: None },
+                TouchEv { action: 2, id: 0, x: 80.0, y: 40.0, tool: 1, at: None },
             ],
             false,
         );
@@ -7615,11 +7844,11 @@ mod tests {
             [124.0, 110.0],
         ];
         let mut q = Vec::new();
-        note_touch(&mut q, TouchEv { action: 0, id: 2, x: 10.0, y: 10.0, tool: 2 });
+        note_touch(&mut q, TouchEv { action: 0, id: 2, x: 10.0, y: 10.0, tool: 2, at: None });
         for p in curve {
-            note_touch(&mut q, TouchEv { action: 2, id: 2, x: p[0], y: p[1], tool: 2 });
+            note_touch(&mut q, TouchEv { action: 2, id: 2, x: p[0], y: p[1], tool: 2, at: None });
         }
-        note_touch(&mut q, TouchEv { action: 1, id: 2, x: 130.0, y: 120.0, tool: 2 });
+        note_touch(&mut q, TouchEv { action: 1, id: 2, x: 130.0, y: 120.0, tool: 2, at: None });
         let moves: Vec<_> = q.iter().filter(|e| e.action == 2).collect();
         assert_eq!(moves.len(), curve.len(), "the queue keeps every stylus sample");
         for (ev, p) in moves.iter().zip(curve) {
@@ -7628,7 +7857,7 @@ mod tests {
         // A finger's swipe is the same path. Ten moves stay ten moves.
         let mut finger = Vec::new();
         for p in curve {
-            note_touch(&mut finger, TouchEv { action: 2, id: 1, x: p[0], y: p[1], tool: 1 });
+            note_touch(&mut finger, TouchEv { action: 2, id: 1, x: p[0], y: p[1], tool: 1, at: None });
         }
         assert_eq!(finger.len(), curve.len());
 
@@ -8761,5 +8990,92 @@ mod tests {
         assert_eq!(super::ellipsize("/sea all", 20.0, width), "/sea all");
         assert_eq!(super::ellipsize("/pcmd breakup", 8.0, width), "/pcmd...");
         assert_eq!(super::ellipsize("/sea all", 2.0, width), "/s");
+    }
+
+    /// An items page with `len` rows, four on screen, and a drag of `px` per 16 ms sample, then a lift.
+    fn flung(len: usize, px: f32) -> (Model, std::time::Instant, thor_logic::ScreenLayout) {
+        let screen = [1240u32, 1080];
+        let sl = thor_logic::screen_layout(screen, 1.0);
+        let mut m = Model::new();
+        m.note_density(1.0);
+        m.tab = 3;
+        m.list_len = len;
+        m.list_rows = 4.0;
+        m.row_h = sl.target;
+        m.hits.push(([0.0, 0.0, sl.size[0] as f32, sl.size[1] as f32], Kind::List));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let t0 = std::time::Instant::now();
+        let ms = |n: u64| t0 + std::time::Duration::from_millis(n);
+        let k = screen[1] as f32 / sl.size[1] as f32;
+        let mut y = 700.0;
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 1, pos: [300.0, y], tool: 1 }],
+            sl.size,
+            screen,
+            &mut span,
+            ms(0),
+        );
+        for i in 1..=6u64 {
+            y -= px * k;
+            let ev = [Touch::Move { id: 1, pos: [300.0, y] }];
+            m.apply_at(None, &mut cfg, &ev, sl.size, screen, &mut span, ms(i * 16));
+        }
+        m.apply_at(None, &mut cfg, &[Touch::Up { id: 1, pos: [300.0, y] }], sl.size, screen, &mut span, ms(6 * 16));
+        (m, ms(6 * 16), sl)
+    }
+
+    #[test]
+    fn an_item_drag_flings_in_pixels_and_a_touch_stops_it() {
+        let (mut m, t, sl) = flung(200, 30.0);
+        assert!(m.flinging(), "a fast lift flings");
+        let lifted = m.scroll;
+        assert!(lifted.fract() != 0.0, "the list scrolls in pixels, not rows: {lifted}");
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let one = std::time::Duration::from_millis(16);
+        m.apply_at(None, &mut cfg, &[], sl.size, [1240, 1080], &mut span, t + one);
+        let after = m.scroll;
+        assert!(after > lifted, "momentum keeps the drag's direction: {lifted} -> {after}");
+        // A finger down stops it where it is.
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 2, pos: [300.0, 500.0], tool: 1 }],
+            sl.size,
+            [1240, 1080],
+            &mut span,
+            t + one * 2,
+        );
+        assert!(!m.flinging());
+        let held = m.scroll;
+        m.apply_at(None, &mut cfg, &[], sl.size, [1240, 1080], &mut span, t + one * 3);
+        assert_eq!(m.scroll, held);
+    }
+
+    #[test]
+    fn an_item_fling_stops_at_the_end() {
+        let (mut m, t, sl) = flung(9, 30.0);
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let one = std::time::Duration::from_millis(16);
+        let max = m.list_len as f32 - m.list_rows;
+        let mut frames = 0;
+        while m.flinging() && frames < 400 {
+            frames += 1;
+            m.apply_at(None, &mut cfg, &[], sl.size, [1240, 1080], &mut span, t + one * frames);
+        }
+        assert!(!m.flinging(), "the end stops the fling");
+        assert!(frames < 60, "a hard stop, not a long coast past the end: {frames} frames");
+        assert!((m.scroll - max).abs() < 1e-4, "stopped on the last row: {} vs {max}", m.scroll);
+    }
+
+    #[test]
+    fn nm_label_ink_is_dimmer_for_scan_dots() {
+        assert_eq!(nm_ink(false), YELLOW);
+        let dim = nm_ink(true);
+        assert!(dim.iter().zip(YELLOW.iter()).all(|(a, b)| a <= b) && dim != YELLOW);
     }
 }
