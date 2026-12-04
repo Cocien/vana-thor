@@ -4,7 +4,7 @@
 const TEXT_MM: f32 = 2.6;
 /// Smallest control, in millimetres. 7 mm is about 48 dp.
 const MIN_MM: f32 = 7.0;
-pub const TAB_COUNT: u32 = 7;
+pub const TAB_COUNT: u32 = 8;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
@@ -14,9 +14,9 @@ pub fn mm_to_px(mm: f32, density: f32) -> f32 {
     mm / 25.4 * (d * 160.0)
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Wiki, GM.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Wiki, GM, Camps.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
-pub const BOTTOM_TABS: [u8; 3] = [4, 5, 6];
+pub const BOTTOM_TABS: [u8; 4] = [4, 5, 6, 7];
 
 /// One key on the companion keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,7 +60,7 @@ pub struct ScreenLayout {
     pub portrait: bool,
     /// A side rail fits: landscape, not the menu fallback, and wide enough for a rail plus content.
     pub rails: bool,
-    /// One Menu button. The seven tabs are columns inside `body` (scrolled if they still will not fit).
+    /// One Menu button. The tabs are columns inside `body` (scrolled if they still will not fit).
     pub menu: bool,
 }
 
@@ -154,7 +154,7 @@ pub fn bars(layout: &ScreenLayout) -> Bars {
     let t = layout.target;
     let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
     if !layout.menu {
-        let mut tabs = Vec::with_capacity(7);
+        let mut tabs = Vec::with_capacity(TAB_COUNT as usize);
         let top_w = lw / TOP_TABS.len() as f32;
         for (i, id) in TOP_TABS.iter().enumerate() {
             tabs.push((*id, [i as f32 * top_w, 0.0, top_w, t]));
@@ -174,7 +174,7 @@ pub fn bars(layout: &ScreenLayout) -> Bars {
         cols += 1;
     }
     let cell_w = body[2] / cols as f32;
-    let mut menu = Vec::with_capacity(7);
+    let mut menu = Vec::with_capacity(TAB_COUNT as usize);
     for i in 0..TAB_COUNT {
         let col = i % cols;
         let row = i / cols;

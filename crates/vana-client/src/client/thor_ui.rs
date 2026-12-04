@@ -12,7 +12,7 @@ const SLIDE_PX: f32 = 12.0;
 const WHITE: [u8; 4] = [0x80, 0x80, 0x80, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
-const TABS: [&str; 7] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM"];
+const TABS: [&str; 8] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Camps"];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -130,6 +130,14 @@ enum Kind {
     Cand(u8),
     /// One of the three swipe suggestions.
     Swipe(u8),
+    /// A GM page button.
+    Gm(u8),
+    /// A camps header button.
+    Camp(u8),
+    /// One camp spot's button: the row, then 0 on/off, 1 radius −, 2 radius +, 3 remove.
+    Spot(u8, u8),
+    /// A recent name on the GM page.
+    Pick(u8),
 }
 
 pub struct WikiCmd {
@@ -273,6 +281,24 @@ pub struct Model {
     map_tex: String,
     /// Companion item icons, oldest first, capped so a long session does not keep every icon.
     icons: Vec<String>,
+    camp: super::thor_page::CampView,
+    camp_lo: i32,
+    camp_hi: i32,
+    /// Set once from the character's level. Later stepper taps are the player's.
+    camp_band: bool,
+    camp_name: String,
+    gm_lines: Vec<String>,
+    gm_names: Vec<String>,
+    /// A recent name or the last one sent, ahead of the current target.
+    picked: String,
+    speed: i32,
+    weather: i32,
+    pending: Option<super::thor_page::Pending>,
+    ask: Option<super::thor_page::Ask>,
+    ask_text: String,
+    page_max: f32,
+    /// `/say` lines waiting on the one-second chat gate. A refresh stays last.
+    queued: Vec<String>,
 }
 
 /// What a commit of the pending word did.
@@ -440,6 +466,21 @@ impl Model {
             prev_pad: Vec::new(),
             map_tex: String::new(),
             icons: Vec::new(),
+            camp: super::thor_page::CampView::new(),
+            camp_lo: 1,
+            camp_hi: 3,
+            camp_band: false,
+            camp_name: String::new(),
+            gm_lines: Vec::new(),
+            gm_names: Vec::new(),
+            picked: String::new(),
+            speed: 50,
+            weather: 0,
+            pending: None,
+            ask: None,
+            ask_text: String::new(),
+            page_max: 0.0,
+            queued: Vec::new(),
         }
     }
 
@@ -477,6 +518,19 @@ impl Model {
             h ^= phase as u64;
         }
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
+        h ^= self.camp.spots.len() as u64 ^ (self.camp.status.len() as u64) << 8;
+        h ^= self.gm_lines.len() as u64 ^ (self.gm_names.len() as u64) << 4 ^ self.picked.len() as u64;
+        h ^= self.speed as u64 ^ (self.weather as u64) << 12;
+        h ^= self.ask_text.len() as u64 ^ self.camp_name.len() as u64;
+        h ^= self.camp_lo as u64 ^ (self.camp_hi as u64) << 8;
+        h ^= (self.pending.is_some() as u64) ^ (self.ask.is_some() as u64) << 1;
+        for (i, s) in self.camp.spots.iter().enumerate().take(12) {
+            h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add((s.on as u64) ^ (s.zone as u64) << 1 ^ i as u64);
+            h ^= s.r.to_bits() as u64 ^ s.dist.to_bits() as u64;
+        }
+        if let Some(last) = self.gm_lines.last() {
+            h ^= last.len() as u64;
+        }
         if let Some(id) = self.focus {
             h ^= wid_bits(id);
         }
@@ -1046,14 +1100,9 @@ impl Model {
                 super::thor_focus::Cmd::Activate => self.activate(w.as_deref_mut(), span, layout, &ws),
                 super::thor_focus::Cmd::Back => release = self.pad_back(),
                 super::thor_focus::Cmd::Tab(d) => {
+                    let last = thor_logic::TAB_COUNT as i16 - 1;
                     let n = self.tab as i16 + d as i16;
-                    let n = if n < 0 {
-                        6
-                    } else if n > 6 {
-                        0
-                    } else {
-                        n as u8
-                    };
+                    let n = if n < 0 { last as u8 } else if n > last { 0 } else { n as u8 };
                     self.act(Kind::Tab(n), w.as_deref_mut(), span);
                 }
                 super::thor_focus::Cmd::Zoom(n) if self.tab == 0 => {
@@ -1175,6 +1224,9 @@ impl Model {
         if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
+            } else if matches!(self.tab, 6 | 7) && matches!(self.press, None | Some(Kind::List)) {
+                // GM and Camps scroll in pixels. The item list below counts rows.
+                self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
             } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) {
                 let max = (self.list_len as f32 - self.list_rows).max(0.0);
                 self.scroll = (self.scroll - dy / self.row_h.max(1.0)).clamp(0.0, max);
@@ -1238,6 +1290,7 @@ impl Model {
             }
             4 => self.key_scroll = (self.key_scroll + dy).clamp(0.0, self.key_max),
             5 if self.search_on => self.key_scroll = (self.key_scroll + dy).clamp(0.0, self.key_max),
+            6 | 7 => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
             5 => {
                 let px = (rx * 360.0 * dt) as i32;
                 let py = (-ry * 360.0 * dt) as i32;
@@ -1284,6 +1337,10 @@ impl Model {
         match kind {
             Kind::Menu => self.menu_open = !self.menu_open,
             Kind::Tab(t) => {
+                let open_camps = t == 7 && self.tab != 7;
+                if self.tab == 4 && t != 4 {
+                    self.keep_ask();
+                }
                 self.discard_swipe();
                 self.tab = t;
                 self.menu_open = false;
@@ -1305,6 +1362,9 @@ impl Model {
                 }
                 if t != 5 {
                     self.wiki_url = None;
+                }
+                if open_camps {
+                    self.refresh_camps(w);
                 }
             }
             Kind::Zoom(n) if self.tab == 0 => *span = super::thor::zoom_span(*span, n as f32),
@@ -1336,6 +1396,8 @@ impl Model {
                 self.gear = None;
             }
             Kind::Channel(c) => {
+                self.ask = None;
+                self.ask_text.clear();
                 self.discard_swipe();
                 self.channel = c;
                 self.sym = false;
@@ -1423,6 +1485,10 @@ impl Model {
             Kind::Undo => self.undo_stroke(),
             Kind::Clear => self.clear_ink(),
             Kind::Swipe(i) => self.replace_swipe(w, i),
+            Kind::Gm(id) => self.press_gm(w, id),
+            Kind::Camp(id) => self.press_camp(w, id),
+            Kind::Spot(i, action) => self.press_spot(w, i, action),
+            Kind::Pick(i) => self.pick_name(i),
             Kind::Cand(i) => {
                 if let Some(t) = self.cands.get(i as usize).cloned() {
                     self.ink_text.truncate(self.live_from);
@@ -1525,6 +1591,10 @@ impl Model {
     }
 
     fn insert_swipe(&mut self, mut w: Option<&mut super::World>, words: Vec<String>) {
+        if self.ask.is_some() {
+            self.discard_swipe();
+            return;
+        }
         if words.is_empty() {
             return;
         }
@@ -1779,6 +1849,12 @@ impl Model {
     /// A key or a space. The pending word goes into the line first. A word that is not ready is left,
     /// and this key is not applied.
     fn type_user_char(&mut self, mut w: Option<&mut super::World>, ch: char) {
+        if self.ask.is_some() {
+            self.push_ask(ch);
+            // One-shot Shift. Leaving it down would capitalise the rest of the name.
+            self.shift = false;
+            return;
+        }
         if !self.prepare_line_key(w.as_deref_mut()) {
             return;
         }
@@ -1787,6 +1863,10 @@ impl Model {
 
     fn type_char(&mut self, w: Option<&mut super::World>, ch: char) {
         self.clear_swipe_offer();
+        if self.ask.is_some() {
+            self.push_ask(ch);
+            return;
+        }
         if self.typing_search() {
             if self.search.chars().count() < 48 {
                 self.search.push(ch);
@@ -1810,6 +1890,11 @@ impl Model {
     }
 
     fn backspace(&mut self, mut w: Option<&mut super::World>) {
+        if self.ask.is_some() {
+            self.ask_text.pop();
+            self.clear_swipe_offer();
+            return;
+        }
         if self.typing_search() {
             self.search.pop();
             self.clear_swipe_offer();
@@ -2112,6 +2197,25 @@ impl Model {
     }
 
     fn enter(&mut self, mut w: Option<&mut super::World>) {
+        if let Some(ask) = self.ask.take() {
+            let text = std::mem::take(&mut self.ask_text);
+            let done = super::thor_page::finish_ask(ask, &text);
+            if let Some(name) = done.camp_name {
+                self.camp_name = name;
+            }
+            if let Some(super::thor_page::Pending::Bring(ref n)) = done.pending {
+                super::thor_page::remember_name(&mut self.gm_names, n);
+                self.picked = n.clone();
+            }
+            if let Some(line) = done.line.clone() {
+                self.note_sent_name(&line);
+                self.send_lines(w.as_deref_mut(), &[line], done.listen);
+            }
+            self.pending = done.pending;
+            self.tab = done.tab;
+            self.discard_swipe();
+            return;
+        }
         if self.typing_search() {
             let q = self.search.trim().to_string();
             if !q.is_empty() {
@@ -2216,6 +2320,8 @@ impl Model {
             3 => self.items_page(gu, w, layout),
             4 => self.keyboard_page(gu, w, layout),
             5 => self.wiki_page(gu, w, layout, external),
+            6 => self.gm_page(gu, w, layout),
+            7 => self.camps_page(gu, w, layout),
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -2249,6 +2355,8 @@ impl Model {
             party: self.party_n,
             items: self.list_len,
             chips: self.pins.len() + self.recent.len(),
+            names: self.gm_names.len().min(6),
+            spots: self.camp.spots.len().min(255),
             quests: self.links.len(),
             cands: self.cands.len().min(4),
             swipes: if self.swipe && !self.sym { self.swipe_alts.len().min(3) } else { 0 },
@@ -2459,6 +2567,10 @@ impl Model {
         // `modern_image` is the sharpest source the overlay has (an HD pack replaces the DAT). Nearest
         // sampling keeps a 512 map from smearing when the panel shows it larger than a texel.
         gu.image_rect_sharp(map.name, origin_x, origin_y, 512.0 * z, 512.0 * z, [1.0; 4]);
+        // Camp circles sit under the dots and the NM names, so a label is never covered by a radius.
+        if let Some(world) = w {
+            self.draw_camp_circles(gu, world.pos_zone, map.pos, &map.region, area, span);
+        }
         // The arrow is under the dots. Standing on a mob used to paint the arrow over her mark and the
         // start of her name, so a fight on top of an NM looked like she was not on the map.
         let (fx, fz) = (map.facing.cos(), -map.facing.sin());
@@ -2980,6 +3092,9 @@ impl Model {
     }
 
     fn preview_line(&self, w: Option<&super::World>, search: bool) -> String {
+        if let Some(ask) = self.ask {
+            return format!("{}{}", super::thor_page::ask_label(ask), self.ask_text);
+        }
         if let Some(name) = self.tell.as_deref() {
             return format!("Tell: {name}");
         }
@@ -3152,6 +3267,526 @@ impl Model {
         }
         Some(name)
     }
+
+    /// The mark steppers open on the character's level, two below and two above.
+    pub(super) fn ensure_band(&mut self, w: Option<&super::World>) {
+        if self.camp_band {
+            return;
+        }
+        let Some(world) = w else { return };
+        // Wait until a level actually arrives. Locking in 1 before the stats packet would stick.
+        let level = world
+            .stats
+            .as_ref()
+            .map(|s| s.main.1)
+            .filter(|l| *l > 0)
+            .or_else(|| world.party.party().find(|m| m.id == world.my_id).map(|m| m.jobs[1]))
+            .filter(|l| *l > 0);
+        let Some(level) = level else { return };
+        (self.camp_lo, self.camp_hi) = super::thor_page::band_for(level);
+        self.camp_band = true;
+    }
+
+    /// Camp JSON and GM system lines that arrived since the last frame. True when the page changed.
+    pub(super) fn pull_inbox(&mut self) -> bool {
+        let (camp, gm) = super::thor_page::take_mail();
+        let mut changed = false;
+        for line in camp {
+            if super::thor_page::apply_camp(&mut self.camp, &line) {
+                changed = true;
+            }
+        }
+        if !gm.is_empty() {
+            self.gm_lines.extend(gm);
+            let extra = self.gm_lines.len().saturating_sub(6);
+            if extra > 0 {
+                self.gm_lines.drain(..extra);
+            }
+            changed = true;
+        }
+        changed
+    }
+
+    fn name_for(&self, w: Option<&super::World>) -> String {
+        if !self.picked.is_empty() {
+            return self.picked.clone();
+        }
+        w.and_then(target_name).unwrap_or_default()
+    }
+
+    fn open_ask(&mut self, ask: super::thor_page::Ask, prefill: String) {
+        self.ask = Some(ask);
+        self.ask_text = prefill;
+        self.write = false;
+        self.search_on = false;
+        self.tell = None;
+        self.discard_swipe();
+        self.tab = 4;
+    }
+
+    fn keep_ask(&mut self) {
+        let Some(ask) = self.ask.take() else { return };
+        let text = std::mem::take(&mut self.ask_text);
+        if ask == super::thor_page::Ask::CampName {
+            self.camp_name = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        }
+    }
+
+    fn push_ask(&mut self, ch: char) {
+        let Some(ask) = self.ask else { return };
+        if super::thor_page::id_ask(ask) {
+            if ch.is_ascii_digit() && self.ask_text.len() < 10 {
+                self.ask_text.push(ch);
+            }
+            return;
+        }
+        if ch.is_control() || self.ask_text.chars().count() >= 32 {
+            return;
+        }
+        self.ask_text.push(ch);
+    }
+
+    fn note_sent_name(&mut self, line: &str) {
+        let rest = line.strip_prefix("!goto ").or_else(|| line.strip_prefix("!bring "));
+        if let Some(name) = rest {
+            let name = name.trim();
+            super::thor_page::remember_name(&mut self.gm_names, name);
+            self.picked = name.to_string();
+        }
+    }
+
+    fn send_lines(&mut self, w: Option<&mut super::World>, lines: &[String], listen: bool) {
+        let Some(world) = w else {
+            self.camp.status = "Commands send once you are in game.".into();
+            if listen {
+                self.gm_lines.clear();
+                self.gm_lines.push("Commands send once you are in game.".into());
+            }
+            return;
+        };
+        if listen {
+            super::thor_page::arm_gm_listen();
+            self.gm_lines.clear();
+        }
+        self.enqueue(lines);
+        self.pump(world, std::time::Instant::now());
+    }
+
+    /// Puts commands ahead of a refresh that is already waiting, and does not queue that refresh twice.
+    fn enqueue(&mut self, lines: &[String]) {
+        let refresh = super::thor_page::REFRESH;
+        let mut cmds = Vec::new();
+        let mut want_refresh = false;
+        for line in lines {
+            if line == refresh {
+                want_refresh = true;
+            } else {
+                cmds.push(super::thor_page::say_line(line));
+            }
+        }
+        if self.queued.last().is_some_and(|l| l.contains(refresh)) {
+            let at = self.queued.len() - 1;
+            for (i, line) in cmds.into_iter().enumerate() {
+                self.queued.insert(at + i, line);
+            }
+        } else {
+            self.queued.extend(cmds);
+            if want_refresh {
+                self.queued.push(super::thor_page::say_line(refresh));
+            }
+        }
+    }
+
+    /// One say packet when the chat gate will take it. A refused line stays queued.
+    fn pump(&mut self, world: &mut super::World, now: std::time::Instant) -> bool {
+        if self.queued.is_empty() || !chat_ready(world, now) {
+            return false;
+        }
+        let line = self.queued.remove(0);
+        if line.contains(super::thor_page::REFRESH) {
+            self.camp.fresh = true;
+        }
+        super::textcmd::run(world, &line, super::textcmd::Mode::Typed);
+        true
+    }
+
+    /// Sends the next queued line once the chat gate will take it. Called every frame, including idle ones.
+    pub(super) fn flush_camp(&mut self, w: Option<&mut super::World>, now: std::time::Instant) -> bool {
+        let Some(world) = w else { return false };
+        self.pump(world, now)
+    }
+
+    fn refresh_camps(&mut self, w: Option<&mut super::World>) {
+        self.send_lines(w, &[super::thor_page::REFRESH.to_string()], false);
+    }
+
+    fn press_gm(&mut self, w: Option<&mut super::World>, id: u8) {
+        let out = super::thor_page::press_gm(id, self.pending.clone(), self.speed, self.weather);
+        self.pending = out.pending;
+        self.speed = out.speed;
+        self.weather = out.weather;
+        if let Some(ask) = out.ask {
+            let prefill = match ask {
+                super::thor_page::Ask::CampName => self.camp_name.clone(),
+                super::thor_page::Ask::Goto | super::thor_page::Ask::Bring => self.name_for(w.as_deref()),
+                _ => String::new(),
+            };
+            self.open_ask(ask, prefill);
+            return;
+        }
+        if let Some(line) = out.line {
+            self.note_sent_name(&line);
+            self.send_lines(w, &[line], out.listen);
+        }
+    }
+
+    fn press_camp(&mut self, w: Option<&mut super::World>, id: u8) {
+        let out =
+            super::thor_page::press_camp(id, self.pending.clone(), self.camp_lo, self.camp_hi, &self.camp_name);
+        self.camp_lo = out.lo;
+        self.camp_hi = out.hi;
+        self.pending = out.pending;
+        if out.ask {
+            self.open_ask(super::thor_page::Ask::CampName, self.camp_name.clone());
+            return;
+        }
+        if !out.lines.is_empty() {
+            self.send_lines(w, &out.lines, false);
+        }
+    }
+
+    fn press_spot(&mut self, w: Option<&mut super::World>, index: u8, action: u8) {
+        let Some(spot) = self.camp.spots.get(index as usize).cloned() else { return };
+        let out = super::thor_page::press_spot(action, &spot, self.pending.clone());
+        self.pending = out.pending;
+        if !out.lines.is_empty() {
+            self.send_lines(w, &out.lines, false);
+        }
+    }
+
+    fn pick_name(&mut self, i: u8) {
+        let Some(name) = self.gm_names.get(i as usize).cloned() else { return };
+        self.picked = name.clone();
+        if matches!(self.pending, Some(super::thor_page::Pending::Bring(_))) {
+            self.pending = Some(super::thor_page::Pending::Bring(name));
+        }
+    }
+
+    fn gm_label(&self, id: u8, plain: &str) -> String {
+        let hot = match (id, &self.pending) {
+            (5, Some(super::thor_page::Pending::Bring(_))) => true,
+            (7, Some(super::thor_page::Pending::Spawn(_))) => true,
+            (8, Some(super::thor_page::Pending::Zone(_))) => true,
+            (9, Some(super::thor_page::Pending::Maps)) => true,
+            (14, Some(super::thor_page::Pending::Weather(n))) if *n == self.weather => true,
+            _ => false,
+        };
+        if hot { format!("Confirm {plain}") } else { plain.to_string() }
+    }
+
+    fn gm_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let body = layout.body;
+        let t = layout.target;
+        let gap = layout.gap;
+        let box_h = (t * 2.4).min(body[3] * 0.4).max(t.min(body[3]));
+        let view_h = (body[3] - box_h - gap).max(1.0);
+        let view = [body[0], body[1], body[2], view_h];
+        let status = [body[0], body[1] + view_h + gap, body[2], (body[3] - view_h - gap).max(1.0)];
+        self.hits.push((view, Kind::List));
+        gu.parts().0.set_clip(Some(view));
+        let scroll = self.scroll;
+        let mut cy = 0.0_f32;
+        let target = w.and_then(target_name);
+        let using = if self.picked.is_empty() { target.clone().unwrap_or_default() } else { self.picked.clone() };
+        let head = if using.is_empty() {
+            "No name picked".to_string()
+        } else if target.as_deref() == Some(using.as_str()) {
+            format!("Target  {using}")
+        } else {
+            format!("Name  {using}")
+        };
+        if row_in(view, cy, t, scroll) {
+            let y = view[1] + cy - scroll + (t - 16.0).max(0.0) / 2.0;
+            let ink = if using.is_empty() { GREY } else { YELLOW };
+            gu.companion_text(&fit_label(gu, &head, view[2] - 8.0), view[0] + 4.0, y, 0, ink);
+        }
+        cy += t;
+        if !self.gm_names.is_empty() {
+            let names = self.gm_names.clone();
+            let n = names.len().min(6);
+            let bw = ((view[2] - gap * (n.saturating_sub(1) as f32)) / n as f32).max(1.0);
+            for i in 0..n {
+                if row_in(view, cy, t, scroll) {
+                    let r = [view[0] + i as f32 * (bw + gap), view[1] + cy - scroll, bw.min(view[2]), t];
+                    let label = fit_label(gu, &names[i], r[2] - 6.0);
+                    self.key_face(gu, r, &label, Kind::Pick(i as u8), WHITE);
+                }
+            }
+            cy += t + gap;
+        }
+        let specs = [(0u8, "Pos"), (1, "Time"), (2, "Hide"), (3, "God mode"), (4, "Goto"), (5, "Bring"), (6, "Goto id"), (7, "Spawn"), (8, "Zone"), (9, "All maps"), (14, "Weather")];
+        let labels: Vec<(u8, String)> = specs.iter().map(|(id, plain)| (*id, self.gm_label(*id, plain))).collect();
+        cy = self.flow_gm(gu, view, cy, scroll, t, gap, &labels);
+        cy = self.step_row(gu, view, cy, scroll, t, gap, "Speed", self.speed, 10, 11);
+        cy = self.step_row(gu, view, cy, scroll, t, gap, "Sky", self.weather, 12, 13);
+        self.page_max = (cy - view[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+        gu.parts().0.set_clip(None);
+        gu.plain_frame(status[0], status[1], status[2], status[3]);
+        let shown = self.gm_lines.iter().rev().take(2).cloned().collect::<Vec<_>>();
+        if shown.is_empty() {
+            gu.companion_text("Server replies show here.", status[0] + 4.0, status[1] + 4.0, 0, GREY);
+        } else {
+            for (i, line) in shown.iter().rev().enumerate() {
+                let yy = status[1] + 4.0 + i as f32 * 16.0;
+                if yy + 14.0 <= status[1] + status[3] {
+                    gu.companion_text(&fit_label(gu, line, status[2] - 8.0), status[0] + 4.0, yy, 0, WHITE);
+                }
+            }
+        }
+    }
+
+    fn flow_gm(
+        &mut self,
+        gu: &mut GameUi,
+        view: [f32; 4],
+        mut cy: f32,
+        scroll: f32,
+        t: f32,
+        gap: f32,
+        labels: &[(u8, String)],
+    ) -> f32 {
+        let bw = (t * 2.6).min(view[2]).max(t.min(view[2]));
+        let mut x = view[0];
+        for (id, label) in labels {
+            if x > view[0] + 0.4 && x + bw > view[0] + view[2] + 0.4 {
+                x = view[0];
+                cy += t + gap;
+            }
+            if row_in(view, cy, t, scroll) {
+                let r = [x, view[1] + cy - scroll, bw, t];
+                self.button(gu, r, label, Kind::Gm(*id));
+            }
+            x += bw + gap;
+        }
+        cy + t + gap
+    }
+
+    fn step_row(
+        &mut self,
+        gu: &mut GameUi,
+        view: [f32; 4],
+        cy: f32,
+        scroll: f32,
+        t: f32,
+        gap: f32,
+        title: &str,
+        value: i32,
+        down: u8,
+        up: u8,
+    ) -> f32 {
+        let bw = t.min(view[2]);
+        if row_in(view, cy, t, scroll) {
+            let y = view[1] + cy - scroll;
+            self.button(gu, [view[0], y, bw, t], "−", Kind::Gm(down));
+            let label = format!("{title} {value}");
+            gu.companion_text(&label, view[0] + bw + gap, y + (t - 16.0).max(0.0) / 2.0, 0, WHITE);
+            let x = (view[0] + view[2] - bw).max(view[0]);
+            self.button(gu, [x, y, bw, t], "+", Kind::Gm(up));
+        }
+        cy + t + gap
+    }
+
+    fn camps_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        self.ensure_band(w);
+        let body = layout.body;
+        let t = layout.target;
+        let gap = layout.gap;
+        let status_h = t.min(body[3]);
+        let view_h = (body[3] - status_h - gap).max(1.0);
+        let view = [body[0], body[1], body[2], view_h];
+        let status = [body[0], body[1] + view_h + gap, body[2], (body[3] - view_h - gap).max(1.0)];
+        self.hits.push((view, Kind::List));
+        gu.parts().0.set_clip(Some(view));
+        let scroll = self.scroll;
+        let mut cy = 0.0_f32;
+        let band = format!("Levels {}–{}", self.camp_lo, self.camp_hi);
+        if row_in(view, cy, t, scroll) {
+            let y = view[1] + cy - scroll + (t - 16.0).max(0.0) / 2.0;
+            gu.companion_text(&fit_label(gu, &band, view[2] - 8.0), view[0] + 4.0, y, 0, YELLOW);
+        }
+        cy += t;
+        let name = if self.camp_name.is_empty() { "Name".to_string() } else { self.camp_name.clone() };
+        let header = [
+            (0u8, "Refresh".to_string()),
+            (1, "Mark here".to_string()),
+            (2, "Lo −".to_string()),
+            (3, "Lo +".to_string()),
+            (4, "Hi −".to_string()),
+            (5, "Hi +".to_string()),
+            (6, name),
+        ];
+        cy = self.flow_camp(gu, view, cy, scroll, t, gap, &header);
+        let spots = self.camp.spots.clone();
+        let wide = view[2] >= t * 4.0 + gap * 3.0;
+        for (i, spot) in spots.iter().enumerate().take(255) {
+            let dist = if spot.dist < 0.0 { "other zone".to_string() } else { format!("{:.0}y", spot.dist) };
+            let line = format!(
+                "{}  {}-{}  r{:.0}  {dist}  {}  {} bots  {}",
+                spot.name,
+                spot.lo,
+                spot.hi,
+                spot.r,
+                super::thor_page::place(spot),
+                spot.bots,
+                if spot.on { "on" } else { "off" },
+            );
+            if row_in(view, cy, t, scroll) {
+                let y = view[1] + cy - scroll + (t - 16.0).max(0.0) / 2.0;
+                gu.companion_text(&fit_label(gu, &line, view[2] - 8.0), view[0] + 4.0, y, 0, WHITE);
+            }
+            cy += t;
+            let toggle = if spot.on { "Off" } else { "On" };
+            let remove = if matches!(&self.pending, Some(super::thor_page::Pending::Remove(id)) if id == &spot.id) {
+                "Confirm"
+            } else {
+                "Remove"
+            };
+            let actions = [(0u8, toggle), (1, "R−"), (2, "R+"), (3, remove)];
+            let i = i as u8;
+            if wide {
+                let bw = ((view[2] - gap * 3.0) / 4.0).max(1.0);
+                if row_in(view, cy, t, scroll) {
+                    let y = view[1] + cy - scroll;
+                    for (n, (action, label)) in actions.iter().enumerate() {
+                        let r = [view[0] + n as f32 * (bw + gap), y, bw, t];
+                        self.button(gu, r, label, Kind::Spot(i, *action));
+                    }
+                }
+                cy += t + gap;
+            } else {
+                let bw = ((view[2] - gap) / 2.0).max(1.0);
+                for pair in actions.chunks(2) {
+                    if row_in(view, cy, t, scroll) {
+                        let y = view[1] + cy - scroll;
+                        for (n, (action, label)) in pair.iter().enumerate() {
+                            let r = [view[0] + n as f32 * (bw + gap), y, bw, t];
+                            self.button(gu, r, label, Kind::Spot(i, *action));
+                        }
+                    }
+                    cy += t + gap;
+                }
+            }
+        }
+        if spots.is_empty() && row_in(view, cy, t, scroll) {
+            let y = view[1] + cy - scroll + (t - 16.0).max(0.0) / 2.0;
+            let empty = if w.is_none() { "Camps are here once you are in game." } else { "No spots yet." };
+            gu.companion_text(empty, view[0] + 4.0, y, 0, GREY);
+            cy += t;
+        }
+        self.page_max = (cy - view[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+        gu.parts().0.set_clip(None);
+        let note = if self.camp.status.is_empty() { " " } else { self.camp.status.as_str() };
+        gu.companion_text(&fit_label(gu, note, status[2] - 8.0), status[0] + 4.0, status[1] + (status[3] - 16.0).max(0.0) / 2.0, 0, WHITE);
+    }
+
+    fn flow_camp(
+        &mut self,
+        gu: &mut GameUi,
+        view: [f32; 4],
+        mut cy: f32,
+        scroll: f32,
+        t: f32,
+        gap: f32,
+        labels: &[(u8, String)],
+    ) -> f32 {
+        let bw = (t * 2.6).min(view[2]).max(t.min(view[2]));
+        let mut x = view[0];
+        for (id, label) in labels {
+            if x > view[0] + 0.4 && x + bw > view[0] + view[2] + 0.4 {
+                x = view[0];
+                cy += t + gap;
+            }
+            if row_in(view, cy, t, scroll) {
+                self.button(gu, [x, view[1] + cy - scroll, bw, t], label, Kind::Camp(*id));
+            }
+            x += bw + gap;
+        }
+        cy + t + gap
+    }
+
+    fn draw_camp_circles(
+        &self,
+        gu: &mut GameUi,
+        zone: u16,
+        pos: (f32, f32),
+        region: &super::map::Region,
+        area: [f32; 4],
+        span: f32,
+    ) {
+        let s = super::minimap::px_per_unit(region);
+        let circles =
+            super::thor_page::map_circles(&self.camp.spots, zone, [pos.0, pos.1], s, area, span, self.map_pan);
+        for (c, on) in circles {
+            let fill = if on { [0.86, 0.68, 0.22, 0.16] } else { [0.55, 0.55, 0.55, 0.14] };
+            let edge = if on { [0.92, 0.76, 0.30, 0.55] } else { [0.62, 0.62, 0.62, 0.45] };
+            disc(gu, [c[0], c[1]], c[2], fill);
+            ring(gu, [c[0], c[1]], c[2], 2.0, edge);
+        }
+    }
+}
+
+/// True when a say packet will pass the chat gate. Matches `net::gate_open` (more than 1000 ms) and
+/// the queue room that gate asks for (20 waiting still fits; 21 or more is refused).
+fn chat_ready(w: &super::World, now: std::time::Instant) -> bool {
+    let time_ok = w
+        .call_gate
+        .get(&super::net::C2S_CHAT)
+        .is_none_or(|t| now.saturating_duration_since(*t).as_millis() > 1000);
+    let waiting = w.net.stats.waiting.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    time_ok && waiting < 21
+}
+
+fn row_in(view: [f32; 4], cy: f32, h: f32, scroll: f32) -> bool {
+    let y = view[1] + cy - scroll;
+    y >= view[1] - 0.4 && y + h <= view[1] + view[3] + 0.4
+}
+
+fn target_name(w: &super::World) -> Option<String> {
+    let name = w.entities.get(&w.target?)?.name.trim();
+    if name.is_empty() { None } else { Some(name.to_string()) }
+}
+
+fn disc(gu: &mut GameUi, c: [f32; 2], rad: f32, rgba: [f32; 4]) {
+    if rad < 1.0 {
+        return;
+    }
+    let n = 24;
+    for i in 0..n {
+        let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
+        let a1 = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
+        let p0 = [c[0] + a0.cos() * rad, c[1] + a0.sin() * rad];
+        let p1 = [c[0] + a1.cos() * rad, c[1] + a1.sin() * rad];
+        gu.quad([c, p0, p1, p1], [rgba; 4]);
+    }
+}
+
+fn ring(gu: &mut GameUi, c: [f32; 2], rad: f32, width: f32, rgba: [f32; 4]) {
+    if rad < 1.0 {
+        return;
+    }
+    let n = 24;
+    let inner = (rad - width).max(0.0);
+    for i in 0..n {
+        let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
+        let a1 = (i + 1) as f32 / n as f32 * std::f32::consts::TAU;
+        let o0 = [c[0] + a0.cos() * rad, c[1] + a0.sin() * rad];
+        let o1 = [c[0] + a1.cos() * rad, c[1] + a1.sin() * rad];
+        let i0 = [c[0] + a0.cos() * inner, c[1] + a0.sin() * inner];
+        let i1 = [c[0] + a1.cos() * inner, c[1] + a1.sin() * inner];
+        gu.quad([o0, o1, i1, i0], [rgba; 4]);
+    }
 }
 
 fn draw_mark(gu: &mut GameUi, at: [f32; 2], kind: Mark, target: bool, nm: bool) {
@@ -3304,6 +3939,10 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Close => 24 << 8,
         Wid::Page(i) => 25 << 8 | i as u64,
         Wid::Swipe(i) => 26 << 8 | i as u64,
+        Wid::Gm(i) => 27 << 8 | i as u64,
+        Wid::Camp(i) => 28 << 8 | i as u64,
+        Wid::Spot(i, a) => 29 << 16 | (i as u64) << 8 | a as u64,
+        Wid::Pick(i) => 30 << 8 | i as u64,
     }
 }
 
@@ -3335,6 +3974,10 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Clear => Kind::Clear,
         Wid::Cand(i) => Kind::Cand(i),
         Wid::Swipe(i) => Kind::Swipe(i),
+        Wid::Gm(i) => Kind::Gm(i),
+        Wid::Camp(i) => Kind::Camp(i),
+        Wid::Spot(i, a) => Kind::Spot(i, a),
+        Wid::Pick(i) => Kind::Pick(i),
         Wid::Close => Kind::Close,
         Wid::Page(i) => Kind::Page(if i == 0 { -1 } else { 1 }),
         _ => return None,

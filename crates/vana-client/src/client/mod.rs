@@ -183,6 +183,7 @@ mod swipe;
 mod thor;
 mod thor_focus;
 mod thor_logic;
+mod thor_page;
 mod thor_ui;
 mod tilt;
 mod timers;
@@ -2013,6 +2014,13 @@ fn expand_phrases(world: &World, line: &str) -> String {
 
 /// A chat line in its mode, `gm` from s2c 0x017's Attr bit 0, `who` its record's name.
 fn push_chat_line(world: &mut World, line: String, mode: u8, kind: u8, gm: bool, who: Option<(String, u8)>) {
+    // Camp replies are a machine line on the system channel. The camps tab reads them; the log and the
+    // Chat tab (both windows read this log) do not.
+    if thor_page::hide_from_log(&line) {
+        thor_page::stash_hidden(&line);
+        return;
+    }
+    thor_page::note_gm_reply(kind, &line);
     let tell_sound = world.game.get(0x47) != 0;
     if let Some((n, flags)) = world.battle.as_ref().and_then(|bt| call_sound(bt, &line, mode, tell_sound)) {
         // 0x10127c8a: the pad rumbles with a <call>, with an <ncall> from someone near, never with an <scall> or

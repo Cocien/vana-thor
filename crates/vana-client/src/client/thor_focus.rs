@@ -65,6 +65,14 @@ pub enum Wid {
     Page(u8),
     /// A swipe suggestion on the preview line.
     Swipe(u8),
+    /// One GM command button. The id matches `thor_page::press_gm`.
+    Gm(u8),
+    /// One Camps header button.
+    Camp(u8),
+    /// One spot action. `sub` is on/off, radius down, radius up, or remove.
+    Spot(u8, u8),
+    /// A recent name on the GM page.
+    Pick(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -129,6 +137,10 @@ pub struct FocusIn {
     pub party: usize,
     pub items: usize,
     pub chips: usize,
+    /// Recent names drawn on the GM page, at most 6.
+    pub names: usize,
+    /// Camp spots drawn, at most 255.
+    pub spots: usize,
     pub quests: usize,
     pub cands: usize,
     /// Swipe suggestions drawn on the preview line.
@@ -158,6 +170,8 @@ impl Default for FocusIn {
             party: 6,
             items: 8,
             chips: 4,
+            names: 0,
+            spots: 0,
             quests: 3,
             cands: 0,
             swipes: 0,
@@ -757,6 +771,15 @@ fn better(dir: Dir, src: [f32; 4], a: [f32; 4], b: [f32; 4]) -> bool {
     if beam_beats(dir, src, b, a) {
         return false;
     }
+    // Both in the beam: the nearer edge wins. A short full-width strip between two aligned
+    // rows (the wiki page on a short panel, under four bottom tabs) was scored by its centre
+    // and skipped, so the stick could not land on it.
+    if beams(dir, src, a) && beams(dir, src, b) {
+        let (am, bm) = (major(dir, src, a), major(dir, src, b));
+        if (am - bm).abs() > 0.5 {
+            return am < bm;
+        }
+    }
     weighted(dir, src, a) < weighted(dir, src, b)
 }
 
@@ -837,9 +860,31 @@ pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
         3 => item_widgets(&mut out, layout, page),
         4 => key_widgets(&mut out, layout, page),
         5 => wiki_widgets(&mut out, layout, page),
+        6 => gm_widgets(&mut out, layout, page),
+        7 => camp_widgets(&mut out, layout, page),
         _ => {}
     }
     out
+}
+
+fn gm_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    let (picks, buttons) = super::thor_page::gm_buttons(layout.body, layout.target, layout.gap, page.list_scroll, page.names);
+    for b in picks {
+        push(out, Wid::Pick(b.id), b.rect);
+    }
+    for b in buttons {
+        push(out, Wid::Gm(b.id), b.rect);
+    }
+}
+
+fn camp_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
+    let (header, actions) = super::thor_page::camp_buttons(layout.body, layout.target, layout.gap, page.list_scroll, page.spots);
+    for b in header {
+        push(out, Wid::Camp(b.id), b.rect);
+    }
+    for b in actions {
+        push(out, Wid::Spot(b.id, b.sub), b.rect);
+    }
 }
 
 fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
@@ -1009,7 +1054,7 @@ mod tests {
         for density in [2.0_f32, 2.5, 3.0] {
             for px in sizes() {
                 let layout = thor_logic::screen_layout(px, density);
-                for tab in 0..7 {
+                for tab in 0..thor_logic::TAB_COUNT as u8 {
                     let mut page = FocusIn { tab, ink: true, ..FocusIn::default() };
                     if tab == 4 {
                         page.write = false;

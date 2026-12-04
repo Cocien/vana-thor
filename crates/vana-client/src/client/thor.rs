@@ -280,6 +280,16 @@ pub(super) fn after_frame(
         }
         g.hot_until = Some(now + Duration::from_millis(400));
     }
+    if let Phase::World(w) = phase {
+        g.model.ensure_band(Some(&*w));
+        if g.model.flush_camp(Some(w), now) {
+            g.hot_until = Some(now + Duration::from_millis(400));
+        }
+    }
+    // A camp or GM reply has to wake an idle panel. The hash below includes it, so this is the only redraw.
+    if g.model.pull_inbox() {
+        g.hot_until = Some(now + Duration::from_millis(400));
+    }
     let pending = touch_pending();
     let hot = g.hot_until.is_some_and(|t| now < t);
     // A finger still down (held Backspace) is touched, even after the 400 ms hot window.
@@ -566,12 +576,23 @@ fn state_hash(
         3 => hash_items(h, w, model.bag),
         4 => hash_keys(h, w),
         // Wiki: its quick links are the quest and mission titles in the log.
-        _ => {
+        5 => {
             use std::hash::{Hash, Hasher};
             let mut s = std::collections::hash_map::DefaultHasher::new();
             super::thor_ui::quest_titles(Some(w)).hash(&mut s);
             mix(h, s.finish())
         }
+        // The GM page shows the target's name as the prefill.
+        6 => {
+            let mut h = h;
+            if let Some(name) = w.target.and_then(|id| w.entities.get(&id)).map(|e| e.name.as_str()) {
+                for b in name.bytes().take(32) {
+                    h = mix(h, b as u64);
+                }
+            }
+            h
+        }
+        _ => h,
     }
 }
 
