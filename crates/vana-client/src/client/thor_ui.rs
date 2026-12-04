@@ -2451,12 +2451,12 @@ impl Model {
             }
             return true;
         }
+        let Some(world) = w else { return false };
         // A tell buffer only belongs to Tell asking for a name. Left over from another channel, it would
         // swallow this line.
         if !self.ime_asks_name() {
             self.tell = None;
         }
-        let Some(world) = w else { return false };
         let (name, msg) = match self.ime_line(text) {
             // A blank line while the name is asked for: nothing to send, nothing lost.
             ImeLine::Blank => return true,
@@ -5846,11 +5846,13 @@ mod tests {
         m.act(Kind::Channel(1), None, &mut span);
         assert_eq!(m.tell, None, "later lines must not vanish into the name");
         assert!(!m.ime_asks_name());
-        // A buffer left from elsewhere is dropped by the next line when Tell is not asking.
+        // A buffer left from elsewhere: a refused line (no World) changes nothing; the next line in the world
+        // drops it (see `ime_input`).
         m.tell = Some("Bo".into());
         assert!(!m.ime_asks_name());
         assert!(!m.ime_input(None, "hello", true), "no World: refused");
-        assert_eq!(m.tell, None);
+        assert_eq!(m.tell.as_deref(), Some("Bo"), "a refused line changes nothing");
+        m.tell = None;
         assert_eq!(m.ime_line("hello"), ImeLine::Send { name: None, msg: "hello".into() });
     }
 
