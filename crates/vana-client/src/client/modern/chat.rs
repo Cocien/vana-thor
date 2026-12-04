@@ -75,6 +75,10 @@ fn default_room(ctx: &egui::Context) -> Vec2 {
 const FONT_SIZES: std::ops::RangeInclusive<f32> = 10.0..=32.0;
 /// The tab row's height and the gap under it.
 const TAB_H: f32 = 26.0;
+/// How far the chat line's box reaches over its row, above and below.
+const LINE_PAD: f32 = 5.0;
+/// How far the chat line's channel tab stands over the box's top edge.
+const TAB_RISE: f32 = TAB_H - 3.0;
 const GAP: f32 = 4.0;
 
 /// An FFXI colour (b, g, r, a at 0x80 = 1.0).
@@ -523,7 +527,7 @@ fn input(ui: &mut Ui, m: &Modern, v: &InputView, t: f32, size: f32, r: Rect) {
     // The channel as a tab on the line's top edge (it takes no click); the line keeps what was typed.
     let tf = FontId::proportional(m.theme.small);
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(v.channel.to_string(), tf.clone(), Color32::WHITE).size().x);
-    let tab = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y - TAB_H + 3.0), vec2(tw + 28.0, TAB_H));
+    let tab = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y - TAB_RISE), vec2(tw + 28.0, TAB_H));
     if let Some(s) = m.art.sprite("controls/tab_active") {
         ui.painter().add(paint::nine_slice(&s, tab, tab.height() / s.size.y, Color32::WHITE));
     }
@@ -1143,8 +1147,8 @@ fn pin_frame(m: &Modern, r: Rect) -> Shape {
 }
 
 /// The chat window for the rule's frame `s`: the tabs, the rows from the displayed one up, the chat line in the bottom
-/// row with an empty row above it as retail leaves (`lift`), the Enter key cap after the newest line while a message
-/// waits (retail's arrow). Once other lines come in under the waiting page it stays at the bottom in a raised frame
+/// row with an empty row above it as retail leaves (`lift`; the channel tab's height where a row is less), the Enter
+/// key cap after the newest line while a message waits (retail's arrow). Once other lines come in under the waiting page it stays at the bottom in a raised frame
 /// with the key cap, and the newer lines run above it. The frame is the modern chat's own, not retail's rem4line:
 /// that shows the page (4 rows of it at most) only once a log at its max lines has drawn down to a row that is
 /// still the page's, at the log's top (MODLOG "rem4line / rem4li2 and spoolmsg / splmsg2"). Ours is at the bottom
@@ -1157,14 +1161,21 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
     let size = *p.chat_font;
     let font = FontId::proportional(size);
     let row = p.ctx.fonts_mut(|f| f.row_height(&font));
+    // The space between the chat line's row and the lines over it: the row the log's rule leaves while the line is
+    // open (logwin.rs, LogAnim::step's typing shift). The channel tab is the modern chat's own, not retail's, and as
+    // tall at any font size, so where a row is under `LINE_PAD + TAB_RISE` it stood over the newest line (upstream
+    // issue 408). The space is the tab's then, and the window that much taller (`over`) so no line is cut at its top.
+    let space = if v.input.is_some() { row.max(LINE_PAD + TAB_RISE) } else { row };
+    let over = if lift { space - row } else { 0.0 };
+    let lift = if lift { row + space } else { 0.0 };
     // The rows the rule holds open from before the screen shrank (the pointer over it keeps them) are cut to the
     // screen's as well, so the bottom edge and resize corner stay on it.
     // Only the screen's limit: the room's is already in the rule's max (panel), and rows handed past it (a screenshot's
     // sample) still show.
-    let cap = ((p.ctx.content_rect().height() - chrome()) / row.max(1.0)).floor().max(1.0);
+    let cap = ((p.ctx.content_rect().height() - chrome() - over) / row.max(1.0)).floor().max(1.0);
     let s = Shown { rows: s.rows.min(cap), full: s.full.min(cap), ..s };
-    let total = chrome() + s.rows * row;
-    let full = chrome() + s.full * row;
+    let total = chrome() + s.rows * row + over;
+    let full = chrome() + s.full * row + over;
     if total < 0.5 {
         // Gone: what sits on it sits on its bottom.
         let at = p.resolve("chat", &p.place("chat"), 0.0);
@@ -1176,7 +1187,7 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
     }
     // Whole pixels: an eased height in fractions moved the bottom edge a pixel back and forth as it changed.
     let ppp = p.ctx.pixels_per_point();
-    let height = ((chrome() + (s.rows * row).max(0.0)) * ppp).round() / ppp;
+    let height = ((chrome() + (s.rows * row).max(0.0) + over) * ppp).round() / ppp;
     // Rounded down, a height with almost no rows can fall a fraction under the chrome.
     let lines_h = (height - chrome()).max(0.0);
     // The lines stand on the window's bottom edge, which stays put while it resizes, on a whole pixel: the layout
@@ -1206,11 +1217,10 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             ui.add_space(GAP);
             let (area, resp) = ui.allocate_exact_size(vec2(ui.available_width(), lines_h), Sense::click_and_drag());
             let wrap = wrap_width(room);
-            let input_r = v
-                .input
-                .as_ref()
-                .map(|_| Rect::from_min_max(pos2(area.min.x, floor - row - 5.0), pos2(area.max.x, floor + 5.0)));
-            let base = floor - if lift { 2.0 * row } else { 0.0 } + s.slide as f32 * row / 16.0;
+            let input_r = v.input.as_ref().map(|_| {
+                Rect::from_min_max(pos2(area.min.x, floor - row - LINE_PAD), pos2(area.max.x, floor + LINE_PAD))
+            });
+            let base = floor - lift + s.slide as f32 * row / 16.0;
             let top = area.min.y.max(base - s.draw_n as f32 * row);
             // Room left of the lines for the mention mark.
             let clip = Rect::from_min_max(
@@ -1225,7 +1235,7 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             let shown = || v.lines.iter().rev().filter(|l| shows(tab, l.3, battle_in_all));
             let mut pin = Vec::new();
             let mut callout = None;
-            let bottom = floor - if lift { 2.0 * row } else { 0.0 };
+            let bottom = floor - lift;
             if pinned(shown().map(|l| l.5), held) {
                 let band = ui.painter().layout_no_wrap("Hg".into(), font.clone(), Color32::WHITE).mesh_bounds;
                 let (mut y, mut reach) = (bottom, (f32::INFINITY, f32::NEG_INFINITY));

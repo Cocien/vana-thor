@@ -1766,6 +1766,21 @@ impl Effects {
     /// FUN_10072290 / FUN_100724c0: scheduler `name` inside the folder named `folder` (a door id) of the zone or the
     /// sub-area, run with actor1 = actor2 = the door; false when there is none.
     pub fn door_scheduler(&mut self, actor: u32, folder: u32, name: u32) -> bool {
+        let Some(r) = self.door_scheduler_ref(folder, name) else { return false };
+        let who = sched::Who::Actor(actor);
+        self.spawn_task(r, who, who, None, 1.0, None);
+        true
+    }
+
+    /// The scheduler's header length in ticks (resource +0x7c, data u32 @0x1c), which FUN_100ad1e0 copies to the
+    /// door's +0x87c countdown.
+    pub fn door_scheduler_len(&self, folder: u32, name: u32) -> Option<u32> {
+        let (l, n) = self.door_scheduler_ref(folder, name)?;
+        let d = self.reg.libs[l].data(n);
+        d.get(0x1c..0x20).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn door_scheduler_ref(&self, folder: u32, name: u32) -> Option<Ref> {
         let (folder, name) = (folder.to_le_bytes(), name.to_le_bytes());
         for l in [self.zone_lib, self.sub_lib].into_iter().flatten() {
             let tree = &self.reg.libs[l].tree;
@@ -1783,12 +1798,10 @@ impl Effects {
                 .enumerate()
                 .position(|(i, n)| n.kind == kind::SCHEDULER && n.name == name && inside(i))
             {
-                let who = sched::Who::Actor(actor);
-                self.spawn_task((l, s), who, who, None, 1.0, None);
-                return true;
+                return Some((l, s));
             }
         }
-        false
+        None
     }
 
     /// FUN_10084c30 (model vtable +0x298, which a door's XiDoorActor keeps): the first scheduler named `name` in the

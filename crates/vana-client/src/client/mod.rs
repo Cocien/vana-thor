@@ -2846,9 +2846,8 @@ fn anchor_point(world: &World, id: u32, which: usize) -> Option<Vec3> {
     if let Some(p) = world.actors.get(&id).and_then(|a| a.anchor_at[which]) {
         return Some(p);
     }
-    // A door's screen point (XiDoorActor vtable +0x27c, FUN_100ac390) is its position (+0x1bc), unlifted; the
-    // Mog House door is one too (FUN_101d2ff0, at its `_720` box centre).
-    if let Some(e) = world.entities.get(&id).filter(|e| e.door != 0 || id == myroom::DOOR_ID) {
+    // A door's screen point (XiDoorActor vtable +0x27c, FUN_100ac390) is its position (+0x1bc), unlifted.
+    if let Some(e) = world.entities.get(&id).filter(|e| e.door != 0) {
         return Some(e.pos);
     }
     let (pos, status) = if id == world.my_id {
@@ -6332,12 +6331,18 @@ fn mogdoor_pick(w: &mut World) {
     }
 }
 
-/// FUN_1008aec0: c2s 0x05E 'zmrq' with the exit bit and mode; LSB re-zones us *(inf: the door's opening swing before
-/// it is not played yet)*.
+/// FUN_101d6540 / FUN_101d5f90: the door opens (FUN_100ad1e0) and its end (+0x880, LAB_101d6190 / LAB_101d5f70) sends
+/// c2s 0x05E 'zmrq' with the exit bit and mode (FUN_1008aec0); LSB re-zones us.
 fn leave_room(w: &mut World, mode: u8) {
     let Some(r) = w.myroom else { return };
     w.leaving_room = true;
-    let _ = w.net.commands.send(NetCommand::MyRoomExit { bit: myroom::exit_bit(&r), mode });
+    // DAT_10482f18 = 1 at the choice: no walking (or 0x015) through the swing.
+    w.control_lock = Some((Instant::now(), myroom::DOOR_ID));
+    let bit = myroom::exit_bit(&r);
+    let send: doors::Then = Box::new(move |w: &mut World| {
+        let _ = w.net.commands.send(NetCommand::MyRoomExit { bit, mode });
+    });
+    doors::open(w, myroom::DOOR_ID, false, Some(send));
 }
 
 /// FUN_101d2cc0 / FUN_101d2ff0: the client's door actor, at the room's RID record `_720`.
@@ -6420,7 +6425,8 @@ fn place_mogdoor(w: &mut World) {
             no_near_fade: false,
             half_fade: false,
             no_snap: false,
-            door: 0,
+            // FUN_101d2ff0: FUN_100acba0(_720) makes it a door as server doors are.
+            door: myroom::DOOR,
             lift: None,
             ship: None,
             ship_rebuild: false,
@@ -6822,7 +6828,16 @@ fn anim_skip(config: u32, frame: u32, a: &mut Actor) -> bool {
 impl Actor {
     /// A model taken on: the motion and pose state start over, attach points from the rest pose until it poses. A
     /// model taken on by an actor without one (loaded, or shared at once) seeds its weapon effects (wepfx); a look
-    /// swapped in for a drawn one does not, as the actor's `init` does not run again on a look change *(inf)*.
+    /// swapped in for a drawn one does not.
+    ///
+    /// *(Ours, on purpose not retail's.)* Retail has no swap: every look change frees the model and what rides
+    /// with it (FUN_10095dd0 -> FUN_10092900) and FUN_1008f740 makes them again with +0x128 bits 29 / 31 clear, so
+    /// the new model's `init` and weapon glows run again. The player sees that as the gear-swap blink: the character
+    /// gone until its files are in, faded in from 0, dropped as a target, what ran on it ended. A look the server
+    /// sends (a gear change) keeps the swap here, to have no blink: the old model stays drawn and targetable until
+    /// the new one is on the GPU, its hides and `init` state stay, and fx/tasks.rs imitates the rest. A look an event
+    /// sets (op 0xb6) does go retail's way (event.rs `remake_look`): there the new model's `init` is what the
+    /// scene depends on.
     fn adopt(&mut self, m: &Arc<crate::dat::character::Character>, seed: bool) {
         if seed {
             wepfx::seed(self, m);
@@ -12882,8 +12897,7 @@ impl App {
                     }
                     world.my_index = index;
                     world.party.refresh_self(char_id, index, &name, zone);
-                    world.event = None;
-                    world.event_pending = None;
+                    event::drop_on_zone(world);
                     // The event's target-window mode (op 0xb4 sub 2) goes with the event.
                     world.target_event = None;
                     // A zone-in drops the event without its tail (FUN_100ae960), so undo op 0x46 sub 1 here too:
@@ -14236,7 +14250,7 @@ impl App {
         event::update(world, dt);
         event::rebuild_models(world);
         if world.in_scene() {
-            doors::update(world);
+            doors::update(world, dt);
             carrier::update(world);
             lifts::update(world);
             let jobs = ships::update(world);
@@ -16684,15 +16698,10 @@ impl App {
         // Doors (FUN_100ad320, set up by FUN_100acba0): with a '_' RID record of their id (+0x870) the rect of its 8
         // world corners; without one a 0.5-tall box at the door (+0x874 = 1), unless the door is named "StreetLamp"
         // (then not pickable at all). Always a hit inside the rect (no fine test).
-        for (id, e) in world
-            .entities
-            .iter()
-            .filter(|(id, e)| (e.door != 0 || **id == myroom::DOOR_ID) && target::mouse_candidate(world, &hidden, **id))
+        for (id, e) in
+            world.entities.iter().filter(|(id, e)| e.door != 0 && target::mouse_candidate(world, &hidden, **id))
         {
-            let rid = (e.door != 0)
-                .then(|| world.sub.regions.iter().find(|r| r.name.starts_with('_') && r.tag() == e.door))
-                .flatten();
-            if let Some(r) = rid {
+            if let Some(r) = world.sub.regions.iter().find(|r| r.name.starts_with('_') && r.tag() == e.door) {
                 let corners = r.box_corners().map(Vec3::from);
                 if let Some((lo, hi, far)) = rect(&corners, vp)
                     && inside(lo, hi)
@@ -21135,7 +21144,7 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         }
         let t =
             if *id == w.my_id { w.target? } else { by_index(w.entities.get(id).map(|e| e.face).filter(|f| *f != 0)?)? };
-        if t == *id || t == myroom::DOOR_ID || w.entities.get(&t).is_some_and(|e| e.door != 0) {
+        if t == *id || w.entities.get(&t).is_some_and(|e| e.door != 0) {
             return None;
         }
         look_targets.entry(t).or_default().push(3);
@@ -21453,7 +21462,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     if w.entities.contains_key(&myroom::DOOR_ID) {
         visible.insert(myroom::DOOR_ID);
     }
-    for (id, e) in w.entities.iter().filter(|(_, e)| e.door != 0) {
+    for (id, e) in w.entities.iter().filter(|(id, e)| e.door != 0 && **id != myroom::DOOR_ID) {
         if let Some((rect, z)) = box_on_screen(cview, cproj, glam::Mat4::from_translation(e.pos), &cube) {
             visible.insert(*id);
             r.occl.query(*id, rect, z);

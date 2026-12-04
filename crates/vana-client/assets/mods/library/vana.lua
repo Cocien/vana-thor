@@ -41,6 +41,8 @@
 ---| "synth_amount" # The synthesis window's count step (client option synth_amount) was answered: the first synthesis has gone out; recipe = {crystal, items (one material id per unit)} for actions.synth.
 ---| "synth_result" # Our synthesis was answered (s2c 0x06F): result 0 and 12 made, 1 failed (materials lost); others refused or cut short (the reason's line printed); item, count, grade (0 normal, 1..3 high quality) of what was made.
 ---| "zone_text" # A zone dialogue line came (s2c 0x036 / 0x02A / 0x027): its id in the install (res.zone_text), its actor, whether MesNum's bit 15 marks it plain, the packet.
+---| "event_start" # An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
+---| "event_end" # The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
 ---| "damage" # A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
 ---| "ipc_message" # Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 ---| "item_change" # A bag slot's count changed.
@@ -1892,6 +1894,8 @@ function settings.get(key) end
 --   synth_amount(count: integer, recipe: table): The synthesis window's count step (client option synth_amount) was answered: the first synthesis has gone out; recipe = {crystal, items (one material id per unit)} for actions.synth.
 --   synth_result(result: integer, item: integer, count: integer, grade: integer): Our synthesis was answered (s2c 0x06F): result 0 and 12 made, 1 failed (materials lost); others refused or cut short (the reason's line printed); item, count, grade (0 normal, 1..3 high quality) of what was made.
 --   zone_text(id: integer, actor: integer, plain: boolean, packet: integer): A zone dialogue line came (s2c 0x036 / 0x02A / 0x027): its id in the install (res.zone_text), its actor, whether MesNum's bit 15 marks it plain, the packet.
+--   event_start(id: integer, zone: integer, actor: integer): An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
+--   event_end(id: integer, zone: integer, cancelled: boolean): The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
 --   damage(actor: integer, target: integer, value: integer, message: integer): A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
 --   ipc_message(text: string, from: string): Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 --   item_change(bag: integer, slot: integer, id: integer, count: integer, previous: integer): A bag slot's count changed.

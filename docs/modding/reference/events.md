@@ -118,7 +118,7 @@ Some things hold for all of them:
 | [Chat](#chat) | [`chat_message`](#chat_message), [`emote`](#emote), [`examined`](#examined) |
 | [Crafting](#crafting) | [`synth_amount`](#synth_amount), [`synth_result`](#synth_result) |
 | [Items](#items) | [`item_add`](#item_add), [`item_remove`](#item_remove), [`item_change`](#item_change) |
-| [World](#world) | [`zone_change`](#zone_change), [`zone_text`](#zone_text), [`time_change`](#time_change), [`day_change`](#day_change), [`moon_change`](#moon_change), [`weather_change`](#weather_change) |
+| [World](#world) | [`zone_change`](#zone_change), [`zone_text`](#zone_text), [`event_start`](#event_start), [`event_end`](#event_end), [`time_change`](#time_change), [`day_change`](#day_change), [`moon_change`](#moon_change), [`weather_change`](#weather_change) |
 | [Input and UI](#input-and-ui) | [`focus_change`](#focus_change), [`settings_changed`](#settings_changed) |
 | [Network](#network) | [`ipc_message`](#ipc_message), [events from other mods](#events-from-other-mods) |
 
@@ -717,6 +717,55 @@ log. The id is the entry's in the installed game files (the server's id mapped t
 ```lua
 events.on("zone_text", function(id, actor, plain)
   log.info(("zone text %d about %d"):format(id, actor))
+end)
+```
+
+## `event_start`
+
+An event (a cutscene or an NPC conversation) has loaded and its script begins. From now until
+[`event_end`](#event_end), [`game.event()`](game.md#gameevent) returns a table.
+
+It does not fire when the server's packet arrives but a little later, once the event's file and the actors it uses
+are ready. An event the client never begins (it has no script in the zone's files, or a zone change comes while it
+still loads) raises neither `event_start` nor `event_end`.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `id` | `integer` | The event's id (the number a private server's `!cs` takes). |
+| `zone` | `integer` | The zone id the server started it with. This is usually the zone we are in. |
+| `actor` | `integer` | The server id of the entity the event is about: the NPC talked to, or our own id for an event the server starts on us (a zone-in cutscene, for one). |
+
+```lua
+events.on("event_start", function(id, zone, actor)
+  local e = game.entity(actor)
+  log.info(("event %d in zone %d on %s"):format(id, zone, e and e.name or actor))
+end)
+```
+
+## `event_end`
+
+The event that [`event_start`](#event_start) announced is over, and [`game.event()`](game.md#gameevent) is nil
+again. Each `event_start` is followed by exactly one `event_end`.
+
+The reverse does not hold for a mod that is enabled or reloaded while an event runs: it missed that event's
+`event_start` and still gets its `event_end`. A mod that needs to know at load whether an event is running reads
+[`game.event()`](game.md#gameevent) then.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `id` | `integer` | The event's id, as `event_start` gave it. |
+| `zone` | `integer` | Its zone id, as `event_start` gave it. |
+| `cancelled` | `boolean` | False when the event's script ran to its own end. True when it was cut short: the server cancelled it, the player cancelled it (Escape on a menu or message that allows it), the client gave up on a script that stopped without ending, or a zone change or logout came while it ran. |
+
+When a zone change ends the event, `event_end` comes before [`zone_change`](#zone_change). At logout it comes just
+before `logout`.
+
+```lua
+local playing
+events.on("event_start", function(id) playing = id end)
+events.on("event_end", function(id, zone, cancelled)
+  playing = nil
+  if cancelled then log.info("event " .. id .. " was cut short") end
 end)
 ```
 

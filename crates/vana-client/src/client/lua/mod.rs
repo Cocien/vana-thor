@@ -694,6 +694,19 @@ impl Host {
         }
     }
 
+    /// The mods' `event_start` (a Lua API of ours; retail has no such thing): an event (cutscene, NPC talk) is loaded
+    /// and its script begins, so game.event() is non-nil from now. `id`, `zone` and `actor` are the start packet's
+    /// EventPara, EventNum and UniqueNo (s2c 0x032 / 0x033 / 0x034, or the 0x00A's for a zone-in event).
+    pub fn event_start(&mut self, id: u16, zone: u16, actor: u32) {
+        self.raise("event_start", vec![id.into(), zone.into(), actor.into()]);
+    }
+
+    /// The mods' `event_end` (ours, as `event_start`): the event that started is over. `cancelled`: it did not reach
+    /// its own end (cancelled by the server or the player, or dropped by a zone change or logout).
+    pub fn event_end(&mut self, id: u16, zone: u16, cancelled: bool) {
+        self.raise("event_end", vec![id.into(), zone.into(), cancelled.into()]);
+    }
+
     /// The running mods' text commands by name, each with its mod's name and its `[commands]` usage and help (none
     /// declared: one bare form), then //mods and /lua; a name two mods register is the first loaded's.
     pub fn command_list(&self) -> Vec<CmdInfo> {
@@ -1068,8 +1081,16 @@ impl Host {
     /// Logout: `logout` to every mod, `unload` to all but the lobby mods, storage saved; the lobby mods keep
     /// running without the character's storage.
     pub fn stop(&mut self, w: &World) {
+        // An event whose script still runs ends for the mods first (the queue below is dropped undelivered): each
+        // event_start has its event_end.
+        let running = super::event::running(w);
         for vm in &self.vms {
-            lend(vm, w, |vm| vm.emit("logout", ()));
+            lend(vm, w, |vm| {
+                if let Some((id, zone)) = running {
+                    vm.emit("event_end", (id, zone, true));
+                }
+                vm.emit("logout", ());
+            });
         }
         while let Some(k) = self.vms.iter().position(|v| !v.manifest.lobby) {
             self.unload(Some(w), k);
@@ -3115,6 +3136,54 @@ mod tests {
         let events = std::mem::take(&mut host.mod_events);
         emit_mod_events(&host.vms[0], &events);
         assert_eq!(host.vms[0].lua.globals().get::<String>("RAN").unwrap(), "opacity=0.55");
+    }
+
+    /// event_start / event_end: dropped until the world's mods have started, then queued in order with the start
+    /// packet's ids, and a handler gets them as (id, zone, actor) and (id, zone, cancelled).
+    #[test]
+    fn event_start_and_end_reach_the_mods() {
+        let mut host = Host::default();
+        host.event_start(0x5dc, 257, 0x0110_108e);
+        host.event_end(0x5dc, 257, false);
+        assert!(host.events.is_empty());
+        host.started = true;
+        host.event_start(0x5dc, 257, 0x0110_108e);
+        host.event_end(0x5dc, 257, true);
+        assert_eq!(
+            host.events,
+            vec![
+                ("event_start", vec![serde_json::json!(0x5dc), serde_json::json!(257), serde_json::json!(0x0110_108e)]),
+                ("event_end", vec![serde_json::json!(0x5dc), serde_json::json!(257), serde_json::json!(true)]),
+            ]
+        );
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(
+                r#"
+                SEEN = {}
+                events.on("event_start", function(id, zone, actor)
+                  SEEN[#SEEN + 1] = ("start %d %d %d"):format(id, zone, actor)
+                end)
+                events.on("event_end", function(id, zone, cancelled)
+                  SEEN[#SEEN + 1] = ("end %d %d %s"):format(id, zone, tostring(cancelled))
+                end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        // The mod phase's delivery (`frame`).
+        for (name, args) in std::mem::take(&mut host.events) {
+            let vals: Vec<mlua::Value> = args.iter().map(|a| api::to_lua(&vm.lua, a).unwrap()).collect();
+            vm.emit(name, mlua::MultiValue::from_iter(vals));
+        }
+        let seen: Vec<String> = vm.lua.globals().get("SEEN").unwrap();
+        assert_eq!(seen, vec!["start 1500 257 17830030", "end 1500 257 true"]);
     }
 
     /// hud.portrait: its actor is wanted once however many show it, a later entity moves it, none is an error.
