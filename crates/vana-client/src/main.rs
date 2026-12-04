@@ -2148,6 +2148,10 @@ fn main() -> Result<()> {
                             moon_phase: moon,
                             weekday: 0,
                         };
+                        // FFXI_SKY_CLOUDS: the sky's clouds (render/clouds.rs) in place of the weather's own layers.
+                        if std::env::var("FFXI_SKY_CLOUDS").is_ok_and(|v| v != "0") {
+                            fx.set_sky_keep(0.0);
+                        }
                         for k in 0..ticks {
                             if let (Some(t0), Some(t1)) = (voyage_from, voyage_t)
                                 && let Some(v) = voyage_at(t0 + (t1 - t0) * (k + 1) as f32 / ticks as f32)
@@ -2163,6 +2167,14 @@ fn main() -> Result<()> {
                             eg.after_submit(gpu, &mut fx);
                         }
                         println!("effects: {} live elements after {ticks} ticks", fx.live_count());
+                        let layers: Vec<String> = fx
+                            .insts
+                            .iter()
+                            .flatten()
+                            .filter(|x| x.sky_layer)
+                            .map(|x| String::from_utf8_lossy(&x.name).into_owned())
+                            .collect();
+                        println!("sky layers: {layers:?}");
                         // FFXI_FX_DESCRIBE: every live element, as F12's list.
                         if std::env::var_os("FFXI_FX_DESCRIBE").is_some() {
                             for l in fx.describe() {

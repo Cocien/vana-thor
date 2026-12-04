@@ -512,6 +512,13 @@ pub struct Config {
     /// Volumetric fog (render/volfog.rs): halos in the air round lamps, and a low drifting mist, thicker in fog and
     /// rain: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
     pub volumetric_fog: u32,
+    /// Sky clouds (render/clouds.rs): a layer of clouds over retail's sky dome, shaped by the zone's weather and lit
+    /// by its sun or moon, retail's own cloud layers faded out under it: 0 Retail (the default), 1 Subtle, 2 Strong
+    /// (self-shaded). Not a retail option.
+    pub sky_clouds: u32,
+    /// Sky clouds' amount and wind speed in percent of the weather's own (100): 0..200 and 0..400.
+    pub sky_cloud_amount: u32,
+    pub sky_cloud_speed: u32,
     /// Enhanced Graphics' Shadows (ours, crate::enhanced): 0 Retail (retail's blob / silhouette shadows), 1 Low,
     /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces the
     /// older `actor_shadows`, `shadow_map` and `world_shadows` (migrate_enhanced). The renderer reads it through
@@ -926,6 +933,9 @@ impl Default for Config {
             weather_particles: 0,
             weather_kinds: crate::render::weatherfx::ALL,
             volumetric_fog: 0,
+            sky_clouds: 0,
+            sky_cloud_amount: 100,
+            sky_cloud_speed: 100,
             shadows: 0,
             lighting: 0,
             enhanced_migrated: true,

@@ -507,6 +507,9 @@ pub struct Instance {
     pub target_depth: f32,
     pub mslot: u32,
     pub weather: f32,
+    /// One of the weather's cloud layers over the sky (Registry::sky_layer): faded by Effects::sky_keep while the
+    /// Sky setting's clouds (render/clouds.rs, ours) are drawn in its place.
+    pub sky_layer: bool,
     /// Oldest first (the first is the one `model_hide` and `ramp_light` take); deaths are mostly at the front.
     pub live: std::collections::VecDeque<u32>,
     pub finished: bool,
@@ -802,6 +805,30 @@ pub struct Audit {
 }
 
 impl Registry {
+    /// Whether generator `g` of library `l` is one of the weather's cloud layers over the sky (ours, for the Sky
+    /// setting, render/clouds.rs): a model (draw kind 0x0b) kept round the camera (op 1 flag 4, or attach mode 0x15)
+    /// whose MMB is a wide dome wholly over the eye (at least 60 across, its lowest point no lower than the eye; y is
+    /// down), faded by the weather blend (element op 0x50), and not the stars' or the sun's glow by name. Every zone's
+    /// `cld1`..`cld9`, `clod`, `cls*` / `clh*` and `~4cl` layers are; the stars (`star`, `sta1`), suns, moons and
+    /// lightning are not (census of zones 0..299 and 600..999, 2026-12-04).
+    fn sky_layer(&mut self, l: usize, g: &crate::dat::generator::Generator) -> bool {
+        let Some(op1) = g.template() else { return false };
+        let camera = op1.u32(1) & 4 != 0 || g.attach_mode() == 0x15;
+        let faded = g.streams[crate::dat::generator::stream::ELEMENT].iter().any(|o| o.code == 0x50);
+        let name = &g.name[..];
+        let named_other = [&b"sta"[..], b"str", b"sun", b"moo", b"lig", b"thd"].iter().any(|p| name.starts_with(p));
+        if op1.byte(0x21) != 0x0b || !camera || !faded || named_other {
+            return false;
+        }
+        let Some(keys) = self.zone_keys.clone() else { return false };
+        let lib = &mut self.libs[l];
+        let Some(node) = lib.find(g.node, kind::MMB, op1.u32(3)) else { return false };
+        lib.mesh(node, &keys).is_some_and(|m| {
+            let [lo, hi] = m.bbox;
+            (hi[0] - lo[0]).max(hi[2] - lo[2]) >= 60.0 && hi[1] <= 1.0
+        })
+    }
+
     fn new() -> Self {
         Self {
             libs: Vec::new(),
@@ -1119,6 +1146,9 @@ pub struct Effects {
     weather_serial: u32,
     /// The zone object's weather tag table (+0x1d8): 0 = `fine` ..., 1 = `fin1` ... (scheduler op 0xae).
     weather_table: u8,
+    /// How much of the weather's cloud layers over the sky still shows (Instance::sky_layer): 1 but while the Sky
+    /// setting's clouds are drawn (render/clouds.rs, ours).
+    sky_keep: f32,
     tasks: Vec<Option<sched::Task>>,
     /// The tasks being run, outermost first (their slots are empty meanwhile; a task an op creates runs inside its
     /// creator's step).
@@ -1416,6 +1446,7 @@ impl Effects {
             weathers: Vec::new(),
             weather_serial: 0,
             weather_table: 0,
+            sky_keep: 1.0,
             tasks: Vec::new(),
             stepping: Vec::new(),
             list: Default::default(),
@@ -1890,6 +1921,12 @@ impl Effects {
         self.change_weather(crate::dat::generator::fourcc(tag), seconds, None);
     }
 
+    /// How much of the weather's cloud layers over the sky shows (0..1, Instance::sky_layer): the Sky setting's clouds
+    /// (render/clouds.rs, ours) fade them out as they come in.
+    pub fn set_sky_keep(&mut self, keep: f32) {
+        self.sky_keep = keep.clamp(0.0, 1.0);
+    }
+
     /// FUN_1018d0e0: the tag of weather `number` in the zone object's table (+0x1d8).
     pub fn weather_tag(&self, number: u16) -> &'static str {
         crate::dat::weather::table_tag(self.weather_table, number)
@@ -2217,9 +2254,11 @@ impl Effects {
             de = (g.name[1].wrapping_sub(b'0') & 0xfb) | 0x80;
         }
         let weat = crate::dat::generator::fourcc("weat");
-        if self.reg.libs[src.0].tree.path(src.1).contains(&weat) {
+        let in_weat = self.reg.libs[src.0].tree.path(src.1).contains(&weat);
+        if in_weat {
             de |= 0x83;
         }
+        let sky_layer = in_weat && self.reg.sky_layer(src.0, &g);
         let mslot = self.alloc_slot();
         self.serial = self.serial.wrapping_add(1);
         let inst = Instance {
@@ -2253,6 +2292,7 @@ impl Effects {
             target_depth: 1.0,
             mslot,
             weather: 1.0,
+            sky_layer,
             live: Default::default(),
             finished: false,
             clone: false,
@@ -2571,8 +2611,9 @@ impl Effects {
             // 0x1004b604 -> FUN_100496f0); a generator's own task runs before the elements (buckets 8 / 9).
             let in_elem = inst.driven.is_some();
             (self.emit_rank, self.emit_late) = (inst.rank, inst.past_elems);
+            let keep = if inst.sky_layer { self.sky_keep } else { 1.0 };
             let (m, a, b, wgt, ss, ms) =
-                (inst.matrix, inst.scale_a, inst.scale_b, inst.weather, inst.size_scaled, inst.mslot);
+                (inst.matrix, inst.scale_a, inst.scale_b, inst.weather * keep, inst.size_scaled, inst.mslot);
             self.put_slot(ms, m, a, b, wgt, ss);
             for (place, run) in runs {
                 if let Some((m, a)) = place
@@ -2580,7 +2621,8 @@ impl Effects {
                 {
                     x.matrix = Some(m);
                     x.scale_a = a;
-                    let (b, wgt, ss, ms) = (x.scale_b, x.weather, x.size_scaled, x.mslot);
+                    let keep = if x.sky_layer { self.sky_keep } else { 1.0 };
+                    let (b, wgt, ss, ms) = (x.scale_b, x.weather * keep, x.size_scaled, x.mslot);
                     self.put_slot(ms, Some(m), a, b, wgt, ss);
                 }
                 if run {
@@ -3093,8 +3135,9 @@ impl Effects {
                         // Its slot now, before it runs: a clone it emits at once reads this frame through it
                         // (FUN_100473f0 reads the generator's +0xa4 directly in retail).
                         if let Some(x) = self.insts[ci].as_ref() {
+                            let keep = if x.sky_layer { self.sky_keep } else { 1.0 };
                             let (m, a, b, wgt, ss, ms) =
-                                (x.matrix, x.scale_a, x.scale_b, x.weather, x.size_scaled, x.mslot);
+                                (x.matrix, x.scale_a, x.scale_b, x.weather * keep, x.size_scaled, x.mslot);
                             self.put_slot(ms, m, a, b, wgt, ss);
                         }
                         self.update_instance(ci, f, acts);
