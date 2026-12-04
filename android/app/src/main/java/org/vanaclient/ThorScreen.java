@@ -297,6 +297,16 @@ public final class ThorScreen {
         });
     }
 
+    /** The Keyboard tab's text box (Config Keyboard → Android), in surface pixels. */
+    public static void setImeField(Activity a, boolean show, int x, int y, int w, int h) {
+        a.runOnUiThread(() -> {
+            Screen screen = presentation;
+            if (screen != null) {
+                screen.applyField(show, x, y, w, h);
+            }
+        });
+    }
+
     /** D-pad or Enter into the wiki page while that page has the hand cursor. */
     public static void wikiKey(Activity a, int keyCode) {
         a.runOnUiThread(() -> {
@@ -583,6 +593,12 @@ public final class ThorScreen {
     private static native void nativeTouch(int action, int pointerId, float x, float y, int tool);
 
     private static native void nativeWikiExternal(byte external);
+
+    /** A line from Android's keyboard for the chat line; `enter` sends it. */
+    private static native void nativeImeText(String text, boolean enter);
+
+    /** The "keyboard opened on the top screen" note is shown once per process. */
+    private static boolean notedImeTop;
 
     private static native void nativeInkState(int state);
 
@@ -1038,6 +1054,11 @@ public final class ThorScreen {
     private static final class Screen extends Presentation implements SurfaceHolder.Callback {
         private FrameLayout root;
         private WikiView web;
+        /** The Keyboard tab's box for Android's keyboard. Null until Config Keyboard → Android first shows it. */
+        private android.widget.EditText field;
+        private boolean fieldShown;
+        /** The view the IME is for while {@link #ime}: the wiki page or {@link #field}. */
+        private View imeTarget;
         private boolean wikiShown;
         /** A text field on the wiki page wants the keyboard. Otherwise keys stay on the game. */
         private boolean ime;
@@ -1103,7 +1124,7 @@ public final class ThorScreen {
             if (android.os.SystemClock.uptimeMillis() - imeShownAt < 400) {
                 return;
             }
-            setIme(false);
+            setIme(false, imeTarget);
         }
 
         void noteImeVisible(boolean visible) {
@@ -1127,7 +1148,7 @@ public final class ThorScreen {
                 return;
             }
             imeSeen = false;
-            setIme(false);
+            setIme(false, imeTarget);
         }
 
         boolean imeLikelyOpen() {
@@ -1177,7 +1198,7 @@ public final class ThorScreen {
             }
             // Back leaves the field and returns the keys to the game. The keyboard hiding on its own does not.
             if (ime && event.getKeyCode() == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                setIme(false);
+                setIme(false, imeTarget);
                 return true;
             }
             // Gamepad and keys stay with the game. A wiki text field is the exception, and even then a pad
@@ -1222,7 +1243,8 @@ public final class ThorScreen {
                     web.setVisibility(View.GONE);
                     pauseWeb();
                 }
-                if (window != null) {
+                // The Keyboard tab's box may hold the keyboard: leave the window focusable for it.
+                if (window != null && !ime) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
                 }
                 return;
@@ -1255,38 +1277,158 @@ public final class ThorScreen {
          * Showing the keyboard always asks again: the first request is often before the window is focused.
          */
         void setIme(boolean on) {
+            setIme(on, web);
+        }
+
+        /** {@link #setIme(boolean)} for a given view: the wiki page, or the Keyboard tab's {@link #field}. */
+        void setIme(boolean on, View target) {
             Window window = getWindow();
-            if (window == null || web == null) {
+            if (on && target == null) {
+                return;
+            }
+            // Turning off is for the view that has the keyboard: a wiki page load does not close the box's.
+            if (window == null || (!on && (imeTarget == null || target != imeTarget))) {
                 return;
             }
             InputMethodManager imm = (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
             if (on) {
                 ime = true;
+                imeTarget = target;
                 imeShownAt = android.os.SystemClock.uptimeMillis();
-                imeWatch++;
+                final int watch = ++imeWatch;
                 window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
-                web.requestFocus();
-                web.post(() -> {
-                    if (!ime || web == null) {
+                target.requestFocus();
+                target.post(() -> {
+                    if (!ime || imeTarget != target) {
                         return;
                     }
                     InputMethodManager later =
                             (InputMethodManager) getContext().getSystemService(Context.INPUT_METHOD_SERVICE);
                     if (later != null) {
-                        later.showSoftInput(web, InputMethodManager.SHOW_IMPLICIT);
+                        later.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
                     }
                 });
                 if (imm != null) {
-                    imm.showSoftInput(web, InputMethodManager.SHOW_IMPLICIT);
+                    imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
+                }
+                if (target == field) {
+                    // Display 4's IME policy is FALLBACK unless set once from the shell: the keyboard then opens
+                    // on the top screen. It still types here. Say so once.
+                    target.postDelayed(() -> {
+                        if (watch != imeWatch || !ime || imeTarget != field || imeSeen || imeLikelyOpen()) {
+                            return;
+                        }
+                        logi("android keyboard: not on this display (IME policy fallback?)");
+                        if (!notedImeTop) {
+                            notedImeTop = true;
+                            Toast.makeText(getContext(),
+                                    "Android's keyboard opened on the top screen. A one-time adb setup on the Thor "
+                                            + "moves it to this screen.",
+                                    Toast.LENGTH_LONG).show();
+                        }
+                    }, 800);
                 }
             } else if (ime) {
+                View was = imeTarget;
                 ime = false;
                 imeSeen = false;
-                if (imm != null) {
-                    imm.hideSoftInputFromWindow(web.getWindowToken(), 0);
+                imeTarget = null;
+                if (imm != null && was != null) {
+                    imm.hideSoftInputFromWindow(was.getWindowToken(), 0);
+                }
+                if (was != null) {
+                    was.clearFocus();
                 }
                 window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
             }
+        }
+
+        /** Shows, places or hides the Keyboard tab's box. Rust sends the rect in surface pixels. */
+        void applyField(boolean show, int x, int y, int w, int h) {
+            fieldShown = show;
+            if (!show) {
+                if (field != null) {
+                    setIme(false, field);
+                }
+                if (field != null) {
+                    field.setVisibility(View.GONE);
+                }
+                return;
+            }
+            ensureField();
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(Math.max(w, 1), Math.max(h, 1));
+            lp.leftMargin = Math.max(x, 0);
+            lp.topMargin = Math.max(y, 0);
+            field.setLayoutParams(lp);
+            field.setVisibility(View.VISIBLE);
+        }
+
+        private void ensureField() {
+            if (field != null) {
+                return;
+            }
+            field = new android.widget.EditText(getContext());
+            field.setSingleLine(true);
+            field.setInputType(android.text.InputType.TYPE_CLASS_TEXT);
+            field.setImeOptions(EditorInfo.IME_ACTION_SEND
+                    | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                    | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+            field.setTextColor(0xFFF0E6C8);
+            field.setHintTextColor(0xFF8C8270);
+            field.setHint("Type here");
+            field.setBackgroundColor(0xC0101018);
+            field.setPadding(16, 0, 16, 0);
+            field.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+                float px = Math.max(12f, (b - t) * 0.45f);
+                if (Math.abs(field.getTextSize() - px) > 0.5f) {
+                    field.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, px);
+                }
+            });
+            // The window is not focusable until the box is tapped: the tap itself asks for the keyboard.
+            field.setOnTouchListener((v, event) -> {
+                if (event.getActionMasked() == MotionEvent.ACTION_UP && !(ime && imeTarget == field)) {
+                    setIme(true, field);
+                }
+                return false;
+            });
+            field.setOnEditorActionListener((v, actionId, event) -> {
+                boolean key = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
+                if (key && event.getAction() != KeyEvent.ACTION_DOWN) {
+                    return true;
+                }
+                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE
+                        || actionId == EditorInfo.IME_ACTION_GO || key) {
+                    sendField(true);
+                    return true;
+                }
+                return false;
+            });
+            field.setOnFocusChangeListener((v, has) -> {
+                if (!has && imeTarget == field) {
+                    onImeHidden();
+                }
+            });
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                field.setOnApplyWindowInsetsListener((v, insets) -> {
+                    noteImeVisible(insets.isVisible(WindowInsets.Type.ime()));
+                    return v.onApplyWindowInsets(insets);
+                });
+            }
+            field.setVisibility(View.GONE);
+            root.addView(field, new FrameLayout.LayoutParams(1, 1));
+        }
+
+        /** The box's text goes to the chat line, then Enter. The keyboard stays up for the next line. */
+        private void sendField(boolean enter) {
+            if (field == null) {
+                return;
+            }
+            String text = field.getText() == null ? "" : field.getText().toString();
+            if (text.isEmpty() && !enter) {
+                return;
+            }
+            field.setText("");
+            nativeImeText(text, enter);
         }
 
         private void ensureWeb() {

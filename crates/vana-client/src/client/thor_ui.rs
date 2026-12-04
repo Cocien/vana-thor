@@ -231,6 +231,10 @@ pub struct Model {
     pub(super) handwriting: bool,
     /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
     swipe: bool,
+    /// Config `thor_android_keyboard`. The Keyboard tab shows Android's text box instead of the keys.
+    android_kb: bool,
+    /// Where the Android text box goes, in layout units. Zero when this paint did not place one.
+    ime_rect: [f32; 4],
     trail: Vec<[f32; 2]>,
     swiping: bool,
     /// Pointer id that owns `trail`. A different pointer cancels the swipe.
@@ -416,6 +420,8 @@ impl Model {
             write: false,
             handwriting: false,
             swipe: true,
+            android_kb: false,
+            ime_rect: [0.0; 4],
             trail: Vec::new(),
             swiping: false,
             swipe_ptr: 0,
@@ -475,6 +481,7 @@ impl Model {
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
         h ^= (self.write as u64) << 21 ^ (self.web_focus as u64) << 22 ^ self.ink_state as u64;
         h ^= (self.ink_wifi as u64) << 24;
+        h ^= (self.android_kb as u64) << 25;
         h ^= (self.handwriting as u64) << 23 ^ self.ink_note.len() as u64;
         h ^= self.ink_text.len() as u64
             ^ (self.cands.len() as u64) << 8
@@ -558,6 +565,7 @@ impl Model {
         self.note_handwriting(cfg.thor_handwriting);
         self.ink_wifi = cfg.thor_ink_wifi;
         self.note_swipe(cfg.thor_swipe);
+        self.android_kb = cfg.thor_android_keyboard;
         for ev in events {
             match *ev {
                 Touch::Down { id, pos, tool } => {
@@ -2368,6 +2376,28 @@ impl Model {
         world.swkbd_out.extend([ev(true), ev(false)]);
     }
 
+    /// The Android text box on the Keyboard tab: shown, and its rect in surface pixels.
+    pub fn take_ime(&self, screen: [u32; 2], layout: [u32; 2], menu: bool) -> (bool, [i32; 4]) {
+        let show = self.tab == 4
+            && self.android_kb
+            && !(self.menu_open && menu)
+            && self.help.is_none()
+            && self.ime_rect[3] >= 1.0;
+        (show, if show { thor_logic::to_px(self.ime_rect, screen, layout) } else { [0; 4] })
+    }
+
+    /// A line from Android's keyboard. The text goes in as the companion keys type it; `enter` then sends
+    /// it through the companion's Enter (channel, tell and handwriting rules included).
+    pub(super) fn ime_input(&mut self, mut w: Option<&mut super::World>, text: &str, enter: bool) {
+        if !text.is_empty() && self.prepare_line_key(w.as_deref_mut()) {
+            self.clear_swipe_offer();
+            self.push_text(w.as_deref_mut(), text);
+        }
+        if enter {
+            self.enter(w);
+        }
+    }
+
     pub fn take_wiki(&mut self, screen: [u32; 2], layout: [u32; 2], menu: bool) -> WikiCmd {
         // The menu is only drawn in the menu fallback. A size change that drops the Menu button
         // must not leave the WebView hidden.
@@ -3031,6 +3061,7 @@ impl Model {
     }
 
     fn keyboard_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        self.ime_rect = [0.0; 4];
         let mut area = layout.body;
         if self.ink_on() {
             let (keys, write, rest) = thor_logic::key_mode_row(layout);
@@ -3040,8 +3071,36 @@ impl Model {
         }
         if self.write && self.ink_on() {
             self.write_page(gu, w, layout, area);
+        } else if self.android_kb {
+            self.android_page(gu, w, layout, area);
         } else {
             self.keys_page(gu, w, layout, area, false);
+        }
+    }
+
+    /// Config Keyboard → Android: the preview line, then a box that Java covers with an `EditText`.
+    fn android_page(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        layout: &thor_logic::ScreenLayout,
+        area: [f32; 4],
+    ) {
+        let placed = thor_logic::keys_layout(layout, area, false, false, 0);
+        let preview = self.preview_line(w, false);
+        gu.plain_frame(placed.preview[0], placed.preview[1], placed.preview[2], placed.preview[3]);
+        let shown = tail(gu, &preview, placed.preview[2] - 12.0);
+        let py = placed.preview[1] + (placed.preview[3] - 16.0) / 2.0;
+        gu.companion_text(&shown, placed.preview[0] + 4.0, py, 0, WHITE);
+        let top = placed.preview[1] + placed.preview[3] + layout.gap;
+        let bottom = area[1] + area[3];
+        let h = (layout.target * 1.2).min((bottom - top).max(0.0));
+        self.ime_rect = [area[0], top, area[2], h];
+        gu.plain_frame(area[0], top, area[2], h);
+        let note_y = top + h + layout.gap;
+        if note_y + 36.0 <= bottom {
+            gu.companion_text("Tap the box for Android's keyboard. Enter sends.", area[0] + 4.0, note_y, 0, GREY);
+            gu.companion_text("Config → Keyboard switches back.", area[0] + 4.0, note_y + 18.0, 0, GREY);
         }
     }
 
@@ -5477,6 +5536,39 @@ mod tests {
             &[Touch::Down { id: 0, pos: [50.0, 10.0], tool: 1 }, Touch::Up { id: 0, pos: [50.0, 10.0] }],
         );
         assert_eq!(m.search, "abcs");
+    }
+
+    #[test]
+    fn android_keyboard_box_only_on_the_keyboard_tab() {
+        let screen = [1240u32, 1080];
+        let layout = thor_logic::screen_layout(screen, 2.0).size;
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        m.ime_rect = [10.0, 20.0, 300.0, 40.0];
+        let (show, r) = m.take_ime(screen, layout, false);
+        assert!(show);
+        assert!(r[2] > 0 && r[3] > 0);
+        m.tab = 5;
+        assert!(!m.take_ime(screen, layout, false).0);
+        m.tab = 4;
+        m.android_kb = false;
+        assert!(!m.take_ime(screen, layout, false).0);
+        m.android_kb = true;
+        m.ime_rect = [0.0; 4];
+        assert!(!m.take_ime(screen, layout, false).0, "a paint that placed no box hides it");
+    }
+
+    #[test]
+    fn android_keyboard_line_types_and_enter_sends() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.ime_input(None, "cure", false);
+        assert_eq!(m.search, "cure");
+        m.ime_input(None, " iv", true);
+        assert_eq!(m.wiki_url.as_deref(), Some(thor_logic::search_url("cure iv").as_str()));
+        assert!(!m.search_on);
     }
 
     #[test]

@@ -236,6 +236,7 @@ pub(super) fn after_frame(
             home: false,
             rect: [0; 4],
         });
+        push_ime((false, [0; 4]));
         return None;
     }
     let mut g = shared();
@@ -283,7 +284,7 @@ pub(super) fn after_frame(
         }
         g.hot_until = Some(now + Duration::from_millis(400));
     }
-    let pending = touch_pending();
+    let pending = touch_pending() || ime_pending();
     let hot = g.hot_until.is_some_and(|t| now < t);
     // A finger still down (held Backspace) is touched, even after the 400 ms hot window.
     let finger = g.model.finger_down();
@@ -334,14 +335,21 @@ pub(super) fn after_frame(
     let noted = drain_noted();
     g.model.absorb(noted, cfg);
     {
-        let world = match phase {
+        let mut world = match phase {
             Phase::World(w) => Some(w.as_mut()),
             _ => None,
         };
         // A long press that did something is remembered on the model, so the lift is not also a tap.
         let density = g.density;
         g.model.note_density(density);
-        let _ = g.model.apply(world, cfg, &events, layout.size, [width, height], &mut span);
+        let _ = g.model.apply(world.as_deref_mut(), cfg, &events, layout.size, [width, height], &mut span);
+        let typed = take_ime_input();
+        if !typed.is_empty() {
+            g.hot_until = Some(now + Duration::from_millis(400));
+        }
+        for (text, enter) in typed {
+            g.model.ime_input(world.as_deref_mut(), &text, enter);
+        }
     }
     // Stylus ink is recognised even when the gamepad is on the game. The call only posts to the UI thread.
     let ink = take_ink_job(&mut g.model, [width, height], layout.size);
@@ -373,6 +381,7 @@ pub(super) fn after_frame(
     let tab_now = g.model.tab;
     let pad_zoom = g.pad_zoom;
     let wiki = g.model.take_wiki([width, height], layout.size, layout.menu);
+    let ime = g.model.take_ime([width, height], layout.size, layout.menu);
     let region = g.view.as_ref().and_then(|v| v.map_region);
     let hashed = state_hash(phase, &g.model, span, region, screen, g.density) ^ view_key(g.view.as_ref());
     let held = g.model.finger_down();
@@ -402,6 +411,7 @@ pub(super) fn after_frame(
     drop(g);
     // JNI after the companion mutex is released. setSecondScreen and setWiki both hop to the UI thread.
     push_wiki(&wiki);
+    push_ime(ime);
     let next = if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 || held { ACTIVE } else { IDLE };
     Some(Instant::now() + next)
 }
@@ -954,6 +964,7 @@ static WIKI_SENT: Mutex<Option<(bool, String, [i32; 4])>> = Mutex::new(None);
 #[cfg(target_os = "android")]
 fn reset_wiki() {
     *WIKI_SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *IME_SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     WIKI_EXTERNAL.store(false, Ordering::Relaxed);
 }
 
@@ -1526,6 +1537,65 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeInkText(
         };
         let lines: Vec<String> = raw.lines().map(|s| s.to_string()).collect();
         *INK_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(lines);
+        super::android::wake_loop();
+    });
+}
+
+/// Lines from Android's keyboard (Config Keyboard → Android), with whether Enter ended each one.
+#[cfg(target_os = "android")]
+static IME_IN: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+/// The text box state last sent to Java, so an unchanged frame makes no JNI call.
+#[cfg(target_os = "android")]
+static IME_SENT: Mutex<Option<(bool, [i32; 4])>> = Mutex::new(None);
+
+#[cfg(target_os = "android")]
+fn ime_pending() -> bool {
+    !IME_IN.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+#[cfg(target_os = "android")]
+fn take_ime_input() -> Vec<(String, bool)> {
+    std::mem::take(&mut *IME_IN.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(target_os = "android")]
+fn push_ime(cmd: (bool, [i32; 4])) {
+    let mut sent = IME_SENT.lock().unwrap_or_else(|e| e.into_inner());
+    if *sent == Some(cmd) {
+        return;
+    }
+    let (show, r) = cmd;
+    let args = [
+        jni::objects::JValue::from(show),
+        jni::objects::JValue::from(r[0]),
+        jni::objects::JValue::from(r[1]),
+        jni::objects::JValue::from(r[2]),
+        jni::objects::JValue::from(r[3]),
+    ];
+    if call_activity("setImeField", "(ZIIII)V", &args).is_ok() {
+        *sent = Some(cmd);
+    }
+}
+
+#[cfg(target_os = "android")]
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeImeText(
+    mut env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    text: jni::objects::JString<'_>,
+    enter: jni::sys::jboolean,
+) {
+    let owned = env.get_string(&text).ok().map(|raw| raw.to_string_lossy().into_owned());
+    jni_guard(|| {
+        // One line: a pasted newline must not send part of it.
+        let line = owned.unwrap_or_default().replace(['\r', '\n'], " ");
+        let mut q = IME_IN.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 32 {
+            q.push((line, enter != 0));
+        }
+        drop(q);
         super::android::wake_loop();
     });
 }

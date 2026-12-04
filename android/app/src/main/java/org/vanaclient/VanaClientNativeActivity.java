@@ -151,6 +151,11 @@ public class VanaClientNativeActivity extends NativeActivity {
         ThorScreen.setWiki(this, show, url, back, forward, home, x, y, w, h);
     }
 
+    /** The Keyboard tab's text box for Android's keyboard (Config Keyboard → Android). Safe from the game thread. */
+    public void setImeField(boolean show, int x, int y, int w, int h) {
+        ThorScreen.setImeField(this, show, x, y, w, h);
+    }
+
     /** D-pad or Enter for the wiki page. Safe from the game thread. */
     public void wikiKey(int keyCode) {
         ThorScreen.wikiKey(this, keyCode);

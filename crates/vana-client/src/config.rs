@@ -550,6 +550,10 @@ pub struct Config {
     /// Default on, including configs saved before this field existed.
     #[serde(default = "default_on")]
     pub thor_swipe: bool,
+    /// The companion's Keyboard tab: off draws the companion's keys, on shows a text box for Android's own
+    /// keyboard (Gboard etc.). Default off (Companion), including configs saved before this field existed.
+    #[serde(default)]
+    pub thor_android_keyboard: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -927,6 +931,7 @@ impl Default for Config {
             thor_handwriting: false,
             thor_ink_wifi: true,
             thor_swipe: true,
+            thor_android_keyboard: false,
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,
