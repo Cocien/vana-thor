@@ -355,8 +355,12 @@ pub(super) fn after_frame(
         if !typed.is_empty() {
             g.hot_until = Some(now + Duration::from_millis(400));
         }
+        // Once a line is refused, the rest of this batch is refused too (not judged): Java puts them back
+        // in order behind it, so a later line can't be read against the state the refused one was meant to set.
+        let mut refused = false;
         for (seq, text, enter) in typed {
-            let taken = g.model.ime_input(world.as_deref_mut(), &text, enter);
+            let taken = !refused && g.model.ime_input(world.as_deref_mut(), &text, enter);
+            refused |= !taken;
             // A refused Tell line is not joined with other text when Java puts it back.
             let tell = !taken && g.model.ime_tell_line(&text);
             ime_answers.push((seq, taken, tell));
