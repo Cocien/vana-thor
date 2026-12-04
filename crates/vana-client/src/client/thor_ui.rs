@@ -844,6 +844,8 @@ impl Model {
         self.down_at = Some(now);
         self.long_armed = false;
         self.long_sent = false;
+        // A new press starts its own drag: no leftover part-row from the last one.
+        self.chat.reset_drag();
         let p = thor_logic::to_layout(pos, screen, layout);
         // Inventory is here, so an item row is the slot and not an empty press.
         let resolved = self.resolve(p, screen, w);
@@ -1719,14 +1721,23 @@ impl Model {
                     self.tell = None;
                 }
             }
-            Kind::ChatTab(t) => self.chat.set_tab(t),
-            Kind::ChatLine(i) => self.chat_pick(i, w, span),
+            Kind::ChatTab(t) => {
+                self.chat.set_tab(t);
+                self.hits_stale = true;
+            }
+            Kind::ChatLine(i) => {
+                self.chat_pick(i, w, span);
+                self.hits_stale = true;
+            }
             Kind::ChatReply => {
                 if let Some(reply) = self.chat.selected().and_then(|r| r.reply.clone()) {
                     self.do_reply(w, span, reply);
                 }
             }
-            Kind::ChatJump => self.chat.jump(),
+            Kind::ChatJump => {
+                self.chat.jump();
+                self.hits_stale = true;
+            }
             Kind::Filter(i) => self.filters ^= 1 << i,
             Kind::Mode(1) => {
                 self.hits_stale = true;
@@ -2188,6 +2199,8 @@ impl Model {
             if self.chat.query.chars().count() < 48 {
                 self.chat.query.push(ch);
             }
+            // Same as search and tell: Shift is for one letter.
+            self.shift = false;
             return;
         }
         if self.tell.is_some() {
@@ -2517,6 +2530,8 @@ impl Model {
         if self.finding() {
             self.chat.find = false;
             self.clear_swipe_offer();
+            // The keyboard leaves the page: later taps in this batch must not hit its old keys.
+            self.hits_stale = true;
             return;
         }
         if self.typing_search() {

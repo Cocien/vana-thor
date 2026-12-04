@@ -491,6 +491,11 @@ impl Board {
         self.offer = false;
     }
 
+    /// A new press starts from no leftover part-row.
+    pub fn reset_drag(&mut self) {
+        self.drag = 0.0;
+    }
+
     /// Finger drag. Positive `dy` (finger moved down) reveals older rows.
     pub fn drag(&mut self, dy: f32) {
         if !dy.is_finite() {
