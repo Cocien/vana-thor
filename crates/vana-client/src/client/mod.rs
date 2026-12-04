@@ -12901,6 +12901,7 @@ impl App {
                     // otherwise the status icons stay hidden for the whole next zone.
                     world.buffs_hidden = false;
                     world.screen = Default::default();
+                    world.calm_flash = Default::default();
                     world.self_lock = None;
                     world.rebuild_models = false;
                     world.map_open = None;
