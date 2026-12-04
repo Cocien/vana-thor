@@ -1,5 +1,6 @@
 -- Exit Markers: Outline draws the footprint and posts only; Curtain draws a still sheet along the box's long middle,
--- set on the floor once per zone line (it stays put as we move), clear at the ground line, the top and both ends.
+-- set on the floor under the box's middle once per zone line (it stays put as we move), clear at the ground line, the
+-- top and both ends, its rows rising for every height; a zone line shown stays shown 10 yalms past the range.
 
 E, tick, lines, quads, floors = {}, nil, {}, {}, 0
 S = { on = true, style = "Outline", height = 3, range = 60 }
@@ -21,7 +22,14 @@ game = {
       corners = { { x = 4, y = 2, z = -1 }, { x = 16, y = 2, z = -1 }, { x = 16, y = 2, z = 1 }, { x = 4, y = 2, z = 1 } },
     } }
   end,
-  floor = function(x, z, y) floors = floors + 1; return 0.25 * x / 16 end,
+  -- Inside the walls past x 14 the nearest surface is a wall's top: above where we ask from a yalm over the box's
+  -- middle (not a floor), and below the box's top (taken only when no column has a floor from the middle).
+  floor = function(x, z, y)
+    floors = floors + 1
+    assert(y == -2, "the floor asked from " .. y .. ", not a yalm above the box's middle")
+    if x > 14 then return -3 end
+    return 0.25 * x / 16
+  end,
 }
 load(TEST.source("init.lua"), "@init.lua")()
 
@@ -47,7 +55,11 @@ for _, q in pairs(quads) do
     -- Clear at both ends and at the top (3 up from a floor near 0) and under the floor.
     if math.abs(p.x - 4) < 1e-6 or math.abs(p.x - 16) < 1e-6 then assert(a == 0, "an end not clear") end
     if p.y < -2.9 then assert(a == 0, "the top not clear") end
-    if p.y > 0.25 + 0.1 then assert(a == 0, "under the floor not clear") end
+    -- The ground line: the bottom row, on the floor under each column (the last floor before the wall past x 14).
+    local fy = 0.25 * math.min(p.x, 13) / 16
+    assert(p.y >= -3.01, "a corner above the curtain's height: a wall top taken for the floor")
+    assert(not (p.x > 14 and p.y > -2.9 and p.y < -2.5 and a > 0), "a wall top taken for the floor")
+    if p.y >= fy - 1e-6 and p.y <= 0.25 then assert(a == 0, "the ground line not clear") end
   end
 end
 assert(peak > 0 and peak <= 110, "peak alpha " .. peak)
@@ -61,7 +73,33 @@ tick()
 assert(floors == sampled, "the floor was asked again as we moved")
 for id, q in pairs(quads) do assert(before[id] == q.corners[1].y, "the curtain moved as we moved") end
 
--- A new zone asks again; out of range or off draws nothing.
+-- Every Curtain Height keeps its rows rising (no fold drawn twice over itself).
+for _, h in ipairs({ 1, 1.5, 3, 8 }) do
+  S.height = h
+  E.settings_changed()
+  for id, q in pairs(quads) do
+    -- corners 1, 2 bottom of the quad, 3, 4 top: the top higher (smaller y).
+    assert(q.corners[4].y < q.corners[1].y, ("height %s: quad %s folds"):format(h, id))
+  end
+end
+S.height = 3
+
+-- Out of range: drawn while within 10 yalms past it once shown, gone beyond; not shown again until within range.
+S.range = 20
+me.x, me.z = 10, 25
+tick()
+assert(count(quads) > 0, "shown at 25 yalms with range 20 after being shown")
+me.z = 31
+tick()
+assert(count(quads) == 0, "still drawn 31 yalms away")
+me.z = 25
+tick()
+assert(count(quads) == 0, "drawn again at 25 yalms before coming within range")
+me.z = 0
+S.range = 60
+tick()
+
+-- A new zone asks again; off draws nothing.
 E.zone_change()
 assert(floors == 2 * sampled, "a new zone kept the old floors")
 S.on = false

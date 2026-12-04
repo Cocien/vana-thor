@@ -25534,21 +25534,30 @@ are skipped (test help_zone_only_for_a_zone).
 
 - Exit Markers 1.1.0 adds Marker Style (Outline, the old look and still the default; Curtain; Both) and Curtain Height
   (1..8 yalms, 3). A curtain is one sheet standing along each zone line box's long middle: columns at most 2 yalms
-  apart, each set on `game.floor` under it once per zone line and zone (so it never moves as we walk), rows from 0.2
-  under the floor (clear) to 0.6 up (brightest, half the colour's alpha) to the height (clear), and 3 yalms of fade at
-  both ends. No texture and no animation. The idea is VanaCore's zonelines=fill; nothing of its code was used.
+  apart, each set on the floor under it once per zone line and zone (so it never moves as we walk), rows from the
+  floor (clear) to 0.6 up (brightest, half the colour's alpha; lower for heights under 3) to the height (clear), and
+  3 yalms of fade at both ends. No texture and no animation. The idea is VanaCore's zonelines=fill; nothing of its
+  code was used.
+- The floor: `game.floor` from a yalm above the box's middle (from its top when no column finds one there). It falls
+  back to the nearest surface, which for a column inside a gate's wall is the wall's top above us (South Gustaberg's
+  Bastok Markets gate: -5.14 against the road's 0.77); a floor above where we asked is dropped and the column takes its
+  neighbour's, so the sheet's ends run into the walls instead of climbing them.
+- A zone line once drawn stays drawn until 10 yalms past Marker Range, so one at the edge never blinks on and off
+  (both styles).
 - New host call `draw.quad` (client/lua/draw.rs): four corners with a colour each, two triangles in the mods'
   world-shape triangle pipeline (tested against the scene's depth per pixel, no writes, alpha blended, both sides).
   `draw.image` was not used: it draws with the HUD at one depth per 8 x 8 piece, so pieces where a sheet meets the
   ground would pop on and off as the camera moves.
 - Off (the mod disabled, as standard mods are until turned on) draws nothing: output unchanged. Every adapter draws it
   the same way (the mods' world shapes), and only when the player turns it on.
-- Checked live (throwaway LSB stack, South Gustaberg's Bastok Markets gate, photo camera on a frame-locked path, hour
-  12, 60 fps recordings): WCAG general-flash counts per pixel (swings of 0.10 relative luminance) and one-frame blips
-  for the whole view match two curtain-off runs within run-to-run noise (orbit: pixels over 2 swings a second 28.22 %
-  vs 28.15 / 28.25 %; walking through it 31.26 % vs 31.88 / 31.94 %; still camera inside the curtain's footprint 130
-  vs 172 pixels, the character's idle motion behind it). GPU: the world-shape pass 0.12 ms a frame (RTX 3060,
+- Checked live (throwaway LSB stack, the Bastok Markets gate, photo camera on a frame-locked path, hour 12, 60 fps
+  recordings): WCAG general-flash counts per pixel (swings of 0.10 relative luminance) and one-frame blips for the
+  whole view match two curtain-off runs within run-to-run noise (orbit: pixels over 2 swings a second 28.22 % vs
+  28.15 / 28.25 %; walking through it 31.32 % vs 31.88 / 31.94 %; still camera inside the curtain's footprint 93 vs
+  172 pixels, the character's idle motion behind it). GPU: the world-shape pass at most 0.12 ms a frame (RTX 3060,
   1280 x 800, the sheet over 7 % of the view); frame totals within noise.
-- Test: exit-markers/tests/curtain.lua (Outline draws only the outline; the curtain along the middle, clear at the
-  ends, the top and under the floor, peak alpha at most half the colour's; the floor asked once, not again as we move;
-  asked again in a new zone; nothing drawn when off).
+- Tests: exit-markers/tests/curtain.lua (Outline draws only the outline; the curtain along the middle, clear at the
+  ends, the top and the ground line; a wall's top not taken for the floor; rows rising at every height; peak alpha at
+  most half the colour's; the floor asked once, not again as we move; the range kept 10 yalms past once shown; asked
+  again in a new zone; nothing drawn when off), lua::draw::tests::quad (corners, per-corner colours, the two
+  triangles, the errors).

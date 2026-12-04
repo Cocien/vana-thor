@@ -1,16 +1,19 @@
 -- Zone lines marked in the world (ZoneLines): each box that zones us when touched, for the ones within range.
 -- Outline: its footprint at our feet' height (its floor when we stand above or below it) and a short post at each
 -- corner. Curtain: a soft sheet of light standing along its long middle on the ground, clear at the ground line,
--- brightest near the bottom and gone at the top and toward both ends; still (no animation), so nothing flickers.
+-- brightest a little above it and gone at the top and toward both ends; still (no animation), so nothing flickers.
 
 local POST = 2.0
 local FADE = 3.0 -- yalms over which a curtain fades out toward its ends
 local STEP = 2.0 -- the most yalms between the curtain's columns (each set on the floor under it)
-local SINK = 0.2 -- the curtain's bottom row this far under the floor, so bumps between columns cut it where it is clear
 local PEAK = 0.5 -- the curtain's brightest alpha as a share of the colour's
+local KEEP = 10 -- yalms past Marker Range a shown zone line stays drawn (so one at the edge never blinks on and off)
 local drawn = {}
--- The floor under each curtain column, worked out once per zone line and zone (so the curtain never moves as we walk).
+-- The floor under each curtain column, worked out once per zone line and zone from the box itself (so the curtain
+-- never moves as we walk).
 local floors = {}
+-- The zone lines drawn at the last refresh, by index.
+local shown = {}
 
 local function colour()
   local c = settings.get("colour") or {}
@@ -40,8 +43,9 @@ local function outline(i, z, y, col, now)
   end
 end
 
--- The columns along the box's long middle: {at (on the floor), fade (0..1 toward the ends)}.
-local function columns(i, z, y)
+-- The columns along the box's long middle: {at (on the floor), fade (0..1 toward the ends)}, or nil while the
+-- floor under it is not known (the zone's collision not loaded yet).
+local function columns(i, z)
   local c = z.corners
   local a, b
   if len(c[1], c[2]) >= len(c[2], c[3]) then
@@ -70,10 +74,28 @@ local function columns(i, z, y)
   local fl = floors[key]
   if not fl then
     fl = {}
-    for k, t in ipairs(ts) do
-      local p = lerp(a, b, l > 0 and t / l or 0)
-      -- From a yalm above our height within the box: the first floor below it.
-      fl[k] = game.floor(p.x, p.z, y - 1) or y
+    local any
+    -- The first floor below a yalm above the box's middle, or, when no column has one there, below the box's top.
+    -- game.floor falls back to the nearest surface, which inside a wall at a gate's sides is above where we ask
+    -- (the wall's top): such a column takes its neighbour's floor.
+    for _, from in ipairs({ z.centre.y - 1, z.centre.y - z.size.y / 2 }) do
+      for k, t in ipairs(ts) do
+        local p = lerp(a, b, l > 0 and t / l or 0)
+        local v = game.floor(p.x, p.z, from)
+        fl[k] = v and v >= from and v or nil
+        any = any or fl[k]
+      end
+      if any then break end
+    end
+    if not any then return nil end
+    -- A column with no floor found takes its nearest neighbour's.
+    for k = 1, #ts do
+      if not fl[k] then
+        for d = 1, #ts do
+          local v = fl[k - d] or fl[k + d]
+          if v then fl[k] = v; break end
+        end
+      end
     end
     floors[key] = fl
   end
@@ -86,11 +108,13 @@ local function columns(i, z, y)
   return out
 end
 
-local function curtain(i, z, y, col, now)
+local function curtain(i, z, col, now)
   local h = settings.get("height") or 3
-  -- Rows up from the floor (y down): height above it and alpha share.
-  local rows = { { -SINK, 0 }, { 0.6, 1 }, { 0.45 * h, 0.4 }, { h, 0 } }
-  local cs = columns(i, z, y)
+  -- Rows up from the floor (y down): height above it and alpha share, rising in height for every Curtain Height.
+  local peak = math.min(0.6, 0.2 * h)
+  local rows = { { 0, 0 }, { peak, 1 }, { math.max(peak + 0.1, 0.45 * h), 0.4 }, { h, 0 } }
+  local cs = columns(i, z)
+  if not cs then return end
   local function vert(c, r)
     local a = math.floor(col[4] * PEAK * r[2] * c.fade + 0.5)
     return { x = c.x, y = c.y - r[1], z = c.z }, { col[1], col[2], col[3], a }
@@ -113,16 +137,22 @@ local function refresh()
   local p = game.player()
   if settings.get("on") and p and p.pos then
     local range, col, style = settings.get("range"), colour(), settings.get("style") or "Outline"
+    local was = shown
+    shown = {}
     for i, z in ipairs(game.zone_lines()) do
       local dx, dz = z.centre.x - p.pos.x, z.centre.z - p.pos.z
-      if dx * dx + dz * dz <= range * range then
+      local r = was[i] and range + KEEP or range
+      if dx * dx + dz * dz <= r * r then
+        shown[i] = true
         -- The box reaches below the ground: our feet' height while that is within it (y down).
         local top, bottom = z.centre.y - z.size.y / 2, z.centre.y + z.size.y / 2
         local y = math.max(top, math.min(bottom, p.pos.y))
         if style ~= "Curtain" then outline(i, z, y, col, now) end
-        if style ~= "Outline" then curtain(i, z, y, col, now) end
+        if style ~= "Outline" then curtain(i, z, col, now) end
       end
     end
+  else
+    shown = {}
   end
   for id in pairs(drawn) do
     if not now[id] then draw.remove(id) end
@@ -132,7 +162,7 @@ end
 
 timer.every(1, refresh)
 events.on("zone_change", function()
-  floors = {}
+  floors, shown = {}, {}
   refresh()
 end)
 events.on("settings_changed", refresh)
