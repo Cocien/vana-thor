@@ -10,7 +10,7 @@ struct CloudU {
     sky_stops: array<vec4<f32>, 2>,
     // x: cover, y: edge softness, z: shape scale, w: overcast deck.
     shape: vec4<f32>,
-    // x: darkness, y: storm cores, z: (unused), w: how much shows (setting, outdoors).
+    // x: darkness, y: storm cores, z: cover (none at 0), w: how much shows (setting, outdoors).
     tone: vec4<f32>,
     // xy: the wind's offset (texture units, wrapped), z: the slow change of shape, w: 1 on Strong (self-shading).
     wind: vec4<f32>,
@@ -124,7 +124,7 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4<f32> {
     // Toward the horizon the clouds go into the dome's own haze.
     let behind = dome(ray);
     col = mix(col, behind, pow(1.0 - upc, 6.0) * 0.75);
-    let alpha = dens * smoothstep(0.02, 0.16, up) * c.tone.w;
+    let alpha = dens * smoothstep(0.02, 0.16, up) * c.tone.w * smoothstep(0.0, 0.05, c.tone.z + c.shape.w);
     let out = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(select(pow(out, vec3<f32>(2.2)), out, c.eye.w > 0.5), alpha);
 }

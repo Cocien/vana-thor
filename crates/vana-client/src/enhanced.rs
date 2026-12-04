@@ -324,6 +324,8 @@ pub struct Preset {
     pub draw_distance: u32,
     pub model_detail: u32,
     pub weather_particles: u32,
+    /// Sky (sky clouds): every preset leaves it at Retail (it is experimental); picking one turns it off.
+    pub sky_clouds: u32,
 }
 
 /// The intensity rows (Bloom, Light Shafts, Wet Ground, Weather Particles, Volumetric Fog) are never Strong: where a
@@ -348,6 +350,7 @@ pub const PRESETS: [Preset; 4] = [
         draw_distance: 100,
         model_detail: 0,
         weather_particles: 0,
+        sky_clouds: 0,
     },
     // Balanced: the cheap ones, Low shadows and grass, water reflections only.
     Preset {
@@ -369,6 +372,7 @@ pub const PRESETS: [Preset; 4] = [
         draw_distance: 150,
         model_detail: 1,
         weather_particles: 1,
+        sky_clouds: 0,
     },
     // High: Medium shadows and grass, ambient occlusion, floor reflections, both fogs.
     Preset {
@@ -390,6 +394,7 @@ pub const PRESETS: [Preset; 4] = [
         draw_distance: 200,
         model_detail: 2,
         weather_particles: 1,
+        sky_clouds: 0,
     },
     // Ultra: the most of each, short of Unlimited draw distance.
     Preset {
@@ -411,6 +416,7 @@ pub const PRESETS: [Preset; 4] = [
         draw_distance: 300,
         model_detail: 3,
         weather_particles: 1,
+        sky_clouds: 0,
     },
 ];
 
@@ -502,6 +508,7 @@ mod tests {
                 draw_distance: r.draw_distance,
                 model_detail: r.model_detail,
                 weather_particles: r.weather_particles,
+                sky_clouds: r.sky_clouds,
             }
         );
     }

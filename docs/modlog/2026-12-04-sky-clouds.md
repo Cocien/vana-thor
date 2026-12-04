@@ -4,7 +4,7 @@
   `sky_cloud_amount`, percent of the weather's own: None 0, Less 50, Weather's 100, More 150, Most 200) and Cloud
   Speed (`sky_cloud_speed`: Still 0, Slow 50, Weather's 100, Fast 200, Fastest 400). Classic: the new Enhanced Sky
   page; modern: Enhanced Graphics > Weather > Sky. Weak adapters (GL / GLES, software) stay retail as for every
-  Enhanced Graphics row. Not in the presets.
+  Enhanced Graphics row. Every Graphics Quality preset sets it to Retail (it is experimental).
 - One cloud layer on a curved shell over the camera (radius 12 layer heights, so the clouds flatten toward the
   horizon), drawn in the zone pass after the opaque and cut-out scenery as a full-screen triangle at the far plane
   with a less-equal test: only the pixels where retail's dome shows run it. Retail's dome stays under it and its

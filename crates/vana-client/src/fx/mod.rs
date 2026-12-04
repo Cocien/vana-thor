@@ -3135,8 +3135,9 @@ impl Effects {
                         // Its slot now, before it runs: a clone it emits at once reads this frame through it
                         // (FUN_100473f0 reads the generator's +0xa4 directly in retail).
                         if let Some(x) = self.insts[ci].as_ref() {
+                            let keep = if x.sky_layer { self.sky_keep } else { 1.0 };
                             let (m, a, b, wgt, ss, ms) =
-                                (x.matrix, x.scale_a, x.scale_b, x.weather, x.size_scaled, x.mslot);
+                                (x.matrix, x.scale_a, x.scale_b, x.weather * keep, x.size_scaled, x.mslot);
                             self.put_slot(ms, m, a, b, wgt, ss);
                         }
                         self.update_instance(ci, f, acts);

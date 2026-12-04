@@ -273,6 +273,7 @@ preset_rows!(
     draw_distance,
     model_detail,
     weather_particles,
+    sky_clouds,
 );
 
 impl Settings {

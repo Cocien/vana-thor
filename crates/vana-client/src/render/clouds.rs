@@ -296,7 +296,7 @@ pub fn uniform(frame: &CloudFrame, sky: &Sky) -> Option<CloudU> {
     }
     let (level, spread) = threshold(l.cover);
     u.shape = [level, l.soft * spread * 2.0, l.scale, l.deck];
-    u.tone = [l.dark, l.core, 0.0, sky.show * sky.outdoors];
+    u.tone = [l.dark, l.core, l.cover, sky.show * sky.outdoors];
     u.wind = [sky.wind.x as f32, sky.wind.y as f32, sky.morph as f32, (sky.strength >= 2) as u32 as f32];
     let to = -frame.light_dir.normalize_or(Vec3::NEG_Y);
     u.sun = [to.x, to.y, to.z, frame.moon as u32 as f32];
