@@ -381,7 +381,14 @@ impl CloudFrame {
     }
 }
 
-/// The pass's uniform (clouds.wgsl CloudU).
+/// What the water reads the clouds through (Clouds::prepare_water): this frame's uniform and the noise.
+#[derive(Clone, Debug)]
+pub struct WaterClouds {
+    pub uniform: wgpu::Buffer,
+    pub noise: wgpu::TextureView,
+}
+
+/// The pass's uniform (clouds_lib.wgsl CloudU).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CloudU {
@@ -561,11 +568,21 @@ fn mips(level0: Vec<u8>, side: usize) -> Vec<(usize, Vec<u8>)> {
     out
 }
 
+/// The clouds' pass: their shapes and colour (clouds_lib.wgsl, also the water's: reflect.wgsl) and the pass's own.
+const WGSL: &str = concat!(include_str!("clouds_lib.wgsl"), include_str!("clouds.wgsl"));
+
 /// The clouds' pipeline, noise and uniform, made at the first frame that shows them.
 pub struct Clouds {
     pipeline: wgpu::RenderPipeline,
     uniform: wgpu::Buffer,
     group: wgpu::BindGroup,
+    /// The water's reflections of the sky (prepare_water): their uniform (the mirrored camera's when Water's High
+    /// mirrors the scene) and its group, and the noise as the water reads it.
+    water_uniform: wgpu::Buffer,
+    water_group: wgpu::BindGroup,
+    /// The mirrored scene's sky: the dome with the clouds over it, opaque (fs_clouds_sky).
+    water_pipe: wgpu::RenderPipeline,
+    noise: wgpu::TextureView,
     /// The sky veil (fs_veil): its pipeline and layout, and the scene kept before retail's sky elements (snap) with
     /// its bind group.
     veil_pipe: wgpu::RenderPipeline,
@@ -612,7 +629,7 @@ impl Clouds {
         });
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("sky clouds"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("clouds.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("sky clouds"),
@@ -671,6 +688,38 @@ impl Clouds {
             fragment: Some(wgpu::FragmentState {
                 module: &module,
                 entry_point: Some("fs_clouds"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: scene,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        // The mirrored scene's sky: the same, the dome under the clouds drawn too.
+        let water_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("sky clouds water"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs_clouds"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: super::DEPTH_FORMAT,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs_clouds_sky"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: scene,
@@ -741,25 +790,40 @@ impl Clouds {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("sky clouds"),
-            size: std::mem::size_of::<CloudU>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("sky clouds"),
-            layout: &layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&tex.create_view(&Default::default())),
-                },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
-            ],
-        });
-        Self { pipeline, uniform, group, veil_pipe, veil_layout, before: None, snapped: false }
+        let noise = tex.create_view(&Default::default());
+        let made = |label| {
+            let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: std::mem::size_of::<CloudU>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(label),
+                layout: &layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&noise) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            });
+            (uniform, group)
+        };
+        let (uniform, group) = made("sky clouds");
+        let (water_uniform, water_group) = made("sky clouds water");
+        Self {
+            pipeline,
+            uniform,
+            group,
+            water_uniform,
+            water_group,
+            water_pipe,
+            noise,
+            veil_pipe,
+            veil_layout,
+            before: None,
+            snapped: false,
+        }
     }
 
     /// Keeps the scene in `tex` as it is before retail's sky elements are drawn (veil puts them under the clouds),
@@ -843,6 +907,24 @@ impl Clouds {
     pub fn draw(&self, pass: &mut wgpu::RenderPass) {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Writes the water's uniform for `frame` (the camera the mirrored scene is drawn from, or the frame's own: the
+    /// water's rays use only its sky and clouds); None when nothing shows, else what reflect.wgsl reads them through
+    /// (render/reflect.rs Reflections::set_clouds).
+    pub fn prepare_water(&self, gpu: &Gpu, frame: Option<&CloudFrame>, sky: &Sky) -> Option<WaterClouds> {
+        let u = frame.and_then(|f| uniform(f, sky))?;
+        gpu.queue.put(&self.water_uniform, 0, bytemuck::bytes_of(&u));
+        Some(WaterClouds { uniform: self.water_uniform.clone(), noise: self.noise.clone() })
+    }
+
+    /// The sky with the clouds into the mirrored scene's `pass` (Water's High) where its scenery left the sky, with
+    /// the water's uniform (prepare_water: from the mirrored camera); the dome under them drawn again (fs_clouds_sky).
+    /// Bind group 0 is theirs afterwards.
+    pub fn draw_water(&self, pass: &mut wgpu::RenderPass) {
+        pass.set_pipeline(&self.water_pipe);
+        pass.set_bind_group(0, &self.water_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }

@@ -5094,9 +5094,21 @@ impl ZoneRenderer {
         }
     }
 
+    /// How much of the sun and of the moon the clouds hide (clouds::Sky::veil): zone-shot's still frames
+    /// (clouds::Sky::veil_now), which don't step it.
+    pub fn set_cloud_veil(&mut self, veil: [f32; 2]) {
+        self.cloud_sky.veil = veil;
+    }
+
     /// The clouds' state this frame.
     pub fn cloud_sky(&self) -> &clouds::Sky {
         &self.cloud_sky
+    }
+
+    /// The clouds' frame seen through `vp` from `eye` (clouds::CloudFrame::of), None indoors or over no cleared sky.
+    fn cloud_frame(&self, vp: Mat4, eye: Vec3) -> Option<clouds::CloudFrame> {
+        let l = self.lighting.as_ref()?;
+        clouds::CloudFrame::of(vp, eye, self.encode_gamma, l).filter(|_| self.clear_color)
     }
 
     pub fn set_sway(&mut self, ticks: f32, steps: u32, tag: Option<usize>) {
@@ -5312,10 +5324,7 @@ impl ZoneRenderer {
             });
         }
         // The sky's clouds (render/clouds.rs), over the dome where it shows once the opaque scenery is drawn.
-        let cloud_frame = self
-            .lighting
-            .as_ref()
-            .and_then(|l| clouds::CloudFrame::of(vp, camera.eye, self.encode_gamma, l).filter(|_| self.clear_color));
+        let cloud_frame = self.cloud_frame(vp, camera.eye);
         let clouds = self.clouds.as_ref().filter(|c| c.prepare(gpu, cloud_frame.as_ref(), &self.cloud_sky));
         let [r, g, b] = clear;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -6390,8 +6399,19 @@ impl ZoneRenderer {
         let Some(mut r) = self.reflections.take() else { return };
         // Water's High: the scenery mirrored in the nearest water level, into the first layer, faded in and out.
         let (scene, fade) = r.scene_plane(camera.eye, self.now / 60.0);
+        // The sky clouds in the water (render/clouds.rs): from the mirrored camera when the scene is mirrored (its
+        // layer draws them), else the frame's own (the water's rays use only the sky). The mirrored camera without
+        // reflect::scene_mirror's oblique near plane: that changes only the depth, and tilts the far plane the clouds
+        // find each pixel's ray through behind the eye for part of the view.
+        let (cvp, ceye) = scene.map_or((camera.view_proj(aspect), camera.eye), |h| {
+            (camera.proj(aspect) * camera.view() * reflect::mirror(h), reflect::mirror(h).transform_point3(camera.eye))
+        });
+        let frame = self.cloud_frame(cvp, ceye);
+        let water_clouds = self.clouds.as_ref().and_then(|c| c.prepare_water(gpu, frame.as_ref(), &self.cloud_sky));
+        let sky_clouds = water_clouds.is_some();
+        r.set_clouds(water_clouds);
         let mirrored = if r.reflect || scene.is_some() {
-            self.mirror_actors(gpu, encoder, &mut r, color_tex, camera, aspect, actors, scene)
+            self.mirror_actors(gpu, encoder, &mut r, color_tex, camera, aspect, actors, scene, sky_clouds)
         } else {
             None
         };
@@ -6427,13 +6447,17 @@ impl ZoneRenderer {
 
     /// The light on Water's surface (render/reflect.rs Params): the way to the sun or moon with how strongly it
     /// glints (none below the horizon, in a room's fixed light, or at the 6:00 / 18:00 change, worldshadow::twilight),
-    /// the light's colour, and the ambient light's (foam is lit by both).
+    /// the light's colour, and the ambient light's (foam is lit by both). The sky clouds over the sun or moon
+    /// (clouds::Sky::veil: eased, slow) dim its glint as they dim it.
     fn water_light(&self) -> ([f32; 4], [f32; 4], [f32; 4]) {
         let Some(l) = self.lighting.as_ref() else { return ([0.0, -1.0, 0.0, 0.0], [0.0; 4], [1.0; 4]) };
         let glint = match l.dir.try_normalize() {
             Some(d) if !l.fixed && d.y > 0.0 => {
                 let lum = l.diffuse.dot(Vec3::new(0.299, 0.587, 0.114));
-                (lum / 0.3).clamp(0.0, 1.0) * self.shadow_level.clamp(0.0, 1.0)
+                // The moon's while the sun is under the horizon (clouds::CloudFrame::of).
+                // Only where the clouds are drawn (a cleared sky: render's cloud_frame).
+                let veil = if self.clear_color { self.cloud_sky.veil[(l.two[0].y <= 0.0) as usize] } else { 0.0 };
+                (lum / 0.3).clamp(0.0, 1.0) * self.shadow_level.clamp(0.0, 1.0) * (1.0 - veil)
             }
             _ => 0.0,
         };
@@ -6463,7 +6487,8 @@ impl ZoneRenderer {
     ///
     /// `scene` (Water's High, reflect::scene_plane): the first layer is that level's, and holds the whole scene
     /// mirrored in it (`mirror_scene`) with its characters over it; without Reflections (`r.reflect`) the other
-    /// planes' characters are left out.
+    /// planes' characters are left out. `sky_clouds`: the sky clouds go over its sky (clouds::Clouds::draw_water,
+    /// prepared from the mirrored camera).
     #[allow(clippy::too_many_arguments)]
     fn mirror_actors(
         &mut self,
@@ -6475,6 +6500,7 @@ impl ZoneRenderer {
         aspect: f32,
         actors: &[&ActorGpu],
         scene: Option<f32>,
+        sky_clouds: bool,
     ) -> Option<[f32; 4]> {
         let t = color_tex?;
         let done = gpu.mips_done();
@@ -6584,6 +6610,11 @@ impl ZoneRenderer {
             pass.set_bind_group(0, &self.mirror_globals[k].1, &[]);
             if let Some(c) = &culled {
                 self.draw_mirror_scene(&mut pass, c);
+                // The sky clouds over its sky where the scenery left it (a far-plane depth test).
+                if let Some(cl) = self.clouds.as_ref().filter(|_| sky_clouds && self.lighting.is_some()) {
+                    cl.draw_water(&mut pass);
+                    pass.set_bind_group(0, &self.mirror_globals[k].1, &[]);
+                }
             }
             let Some((_, pose_group, _)) = &self.pose_gpu else { continue };
             pass.set_pipeline(&self.skin_pipeline);
@@ -7281,6 +7312,13 @@ pub fn render_pngs_post(
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let n = n.min(2048);
+        // FFXI_REFLECTIONS=1 / FFXI_EG_WATER: the water in the bench's frames too, as zone-shot draws it.
+        let refl = std::env::var("FFXI_REFLECTIONS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) > 0;
+        let caps = crate::enhanced::Caps::detect(&gpu.adapter.get_info());
+        let water = crate::enhanced::Enhanced::from_env().map_or(0, |e| e.gated(caps).water);
+        if refl || water > 0 {
+            renderer.prepare_reflections(&gpu, refl, water);
+        }
         let qs = ts.then(|| {
             gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("bench"),
@@ -7311,6 +7349,18 @@ pub fn render_pngs_post(
                     });
                 }
                 renderer.render(&gpu, &mut encoder, &view, &depth, &cam, aspect, &actor_refs);
+                if refl || water > 0 {
+                    renderer.render_reflections(
+                        &gpu,
+                        &mut encoder,
+                        &view,
+                        Some(&scene_target),
+                        &depth,
+                        &cam,
+                        aspect,
+                        &actor_refs,
+                    );
+                }
                 if let Some((scene, s)) = renderer.snaps.as_ref().filter(|_| fsr3.is_some()) {
                     upscale::snap(&mut encoder, scene, &s[2]);
                 }

@@ -636,7 +636,8 @@ pub fn water_color(tex: [u8; 4], corners: [[u8; 4]; 3]) -> [u8; 4] {
     })
 }
 
-const WGSL: &str = include_str!("reflect.wgsl");
+/// The water, with the sky clouds' shapes and colour (clouds_lib.wgsl) for the sky it reflects.
+const WGSL: &str = concat!(include_str!("clouds_lib.wgsl"), include_str!("reflect.wgsl"));
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -809,6 +810,11 @@ pub struct Reflections {
     /// The camera at the last frame (eye, view direction, clock) and its motion lately (units and radians a second).
     last_view: Option<(Vec3, Vec3, f32)>,
     motion: [f32; 2],
+    /// The sky clouds this frame (render/clouds.rs Clouds::prepare_water; `set_clouds`), and the stand-ins read
+    /// without them (a zeroed uniform: none show), with the noise's sampler.
+    clouds: Option<super::clouds::WaterClouds>,
+    no_clouds: super::clouds::WaterClouds,
+    cloud_samp: wgpu::Sampler,
 }
 
 /// The camera's motion as the water's ripples see it (reflect.wgsl `calm`): a jump in speed or turning counts at
@@ -919,6 +925,24 @@ impl Reflections {
             },
             tex(6, wgpu::TextureSampleType::Float { filterable: true }),
             tex(7, wgpu::TextureSampleType::Float { filterable: false }),
+            // The sky clouds (render/clouds.rs): their uniform, noise and its sampler.
+            wgpu::BindGroupLayoutEntry {
+                binding: 8,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            tex(9, wgpu::TextureSampleType::Float { filterable: true }),
+            wgpu::BindGroupLayoutEntry {
+                binding: 10,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
         ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("reflections"),
@@ -1022,6 +1046,35 @@ impl Reflections {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        let no_clouds = super::clouds::WaterClouds {
+            uniform: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("reflections no clouds"),
+                size: std::mem::size_of::<super::clouds::CloudU>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM,
+                mapped_at_creation: false,
+            }),
+            noise: device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("reflections no clouds"),
+                    size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default()),
+        };
+        let cloud_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("reflections clouds"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
         Self {
             layout,
             fx_layout,
@@ -1054,7 +1107,16 @@ impl Reflections {
             linear,
             last_view: None,
             motion: [0.0; 2],
+            clouds: None,
+            no_clouds,
+            cloud_samp,
         }
+    }
+
+    /// The sky clouds the water reflects this frame (render/clouds.rs Clouds::prepare_water), None for none: the
+    /// sky as retail's dome alone.
+    pub fn set_clouds(&mut self, clouds: Option<super::clouds::WaterClouds>) {
+        self.clouds = clouds;
     }
 
     /// Starts the zone's shore field when Water is first drawn, and uploads it once built (nothing more to do then).
@@ -1147,6 +1209,7 @@ impl Reflections {
             (Some(_), Some((_, v))) if self.before_copied => v,
             _ => depth,
         };
+        let clouds = self.clouds.as_ref().unwrap_or(&self.no_clouds);
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: self.uniform.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(depth) },
@@ -1155,6 +1218,9 @@ impl Reflections {
             wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&self.linear) },
             wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&self.shore_view) },
             wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(before) },
+            wgpu::BindGroupEntry { binding: 8, resource: clouds.uniform.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&clouds.noise) },
+            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(&self.cloud_samp) },
         ];
         if let Some(o) = outs {
             entries.push(wgpu::BindGroupEntry { binding: 5, resource: o.as_entire_binding() });
@@ -2565,6 +2631,236 @@ mod tests {
         let wide = crate::render::depth_view(&gpu.device, 16, 8);
         assert_eq!(draw(&mut r, &wide, true).map(|s| s.width), Some(16), "a new size");
         assert!(r.fx_water(&gpu, eg.tex_layout(), eg.outs(), &depth).is_some());
+    }
+
+    /// The sky clouds in the water (render/clouds.rs) flash nowhere (photosensitive epilepsy): the GPU's own frames of
+    /// a pond under the camera, 75 a second for 6 seconds, its ripples moving, in fair weather, clouds, thunder and
+    /// rain (Water's surface on, its rings falling) at the most amount and the fastest wind, by day and by night, the camera standing or turning (1.6 and 3 radians a
+    /// second). Both ways the water shows the sky: the screen-space reflections' sky (every ray misses: no frame copy)
+    /// and Water's High mirrored scene (its layer the clouds' sky alone). Counted as clouds.rs `no_pixel_flashes`
+    /// does (WCAG 2.3.1's general flash: at most one a second on average and three in any second; turning, on blocks
+    /// of about 10 degrees of view). The clouds must show: the frames differ from the same with none.
+    #[test]
+    fn gpu_sky_clouds_in_the_water_never_flash() {
+        use super::super::clouds::{CloudFrame, Clouds, Sky, Want};
+        use super::super::scenefx::test_util::{changes, luminance};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let n = 64u32;
+        let pond = [Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 0.0, -500.0), Vec3::new(0.0, 0.0, 500.0)];
+        let water = std::sync::Arc::new(WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]));
+        let clouds = Clouds::new(&gpu, format);
+        let (fps, secs) = (75usize, 6usize);
+        let frames = fps * secs;
+        let row = (n * 4).div_ceil(256) * 256;
+        let frame_bytes = u64::from(row * n);
+        let stops = [0.0, 0.1, 0.2, 0.3, 0.5, 0.7, 0.85, 1.0];
+        let day = (Vec3::new(0.55, 0.6, 0.85), Vec3::new(1.0, 0.95, 0.8));
+        let night = (Vec3::new(0.08, 0.08, 0.16), Vec3::new(0.5, 0.55, 0.7));
+        let want = Want { strength: 2, amount: 200, speed: 400 };
+        let mut failed = Vec::new();
+        let mut shown = [0u32; 2];
+        for mirror in [false, true] {
+            for tag in ["suny", "clod", "thdr", "rain"] {
+                for (sky_c, light) in [day, night] {
+                    for turn in [0.0f32, 1.6, 3.0] {
+                        let mut r =
+                            Reflections::new(&gpu, format, water.clone(), Default::default(), Default::default());
+                        r.surface = tag == "rain";
+                        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                            label: None,
+                            size: frame_bytes * 2 * frames as u64,
+                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                            mapped_at_creation: false,
+                        });
+                        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                            label: None,
+                            size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                        });
+                        let view = target.create_view(&Default::default());
+                        let depth = crate::render::depth_view(&gpu.device, n, n);
+                        let mut s = Sky::default();
+                        for _ in 0..fps * 4 {
+                            s.step(tag, Some(102), want, 1.0 / fps as f32, true);
+                        }
+                        for f in 0..frames {
+                            let t = f as f32 / fps as f32;
+                            s.step(tag, Some(102), want, 1.0 / fps as f32, true);
+                            let a = turn * t;
+                            let cam = crate::render::Camera {
+                                jitter: glam::Vec2::ZERO,
+                                eye: Vec3::new(0.0, -12.0, 0.0),
+                                target: Vec3::new(0.0, -12.0, 0.0) + Vec3::new(a.sin(), 0.45, a.cos()),
+                                up: Vec3::NEG_Y,
+                                fov_y: 0.8,
+                            };
+                            s.turn_step(cam.target - cam.eye);
+                            let mut p = params(&cam, [0.0, 0.0, 0.0, 1.0]);
+                            p.info = [1.0, 1.0, t, 0.0];
+                            // In rain, Water's surface with its rings (they tilt the reflection too).
+                            if tag == "rain" {
+                                p.water = [1.0, 1.0, 1.0, t];
+                            }
+                            for k in 0..8 {
+                                p.sky_colors[k] = sky_c.extend(1.0).to_array();
+                                p.sky_stops[k / 4][k % 4] = stops[k];
+                            }
+                            let m = super::mirror(0.0);
+                            let (vp, eye) = if mirror {
+                                (cam.proj(1.0) * cam.view() * m, m.transform_point3(cam.eye))
+                            } else {
+                                (cam.view_proj(1.0), cam.eye)
+                            };
+                            let frame = CloudFrame {
+                                view_proj: vp,
+                                eye,
+                                gamma: true,
+                                sky: ([sky_c; 8], stops),
+                                light_dir: Vec3::new(0.3, 1.0, 0.2).normalize(),
+                                light,
+                                moon: false,
+                            };
+                            for (k, on) in [true, false].into_iter().enumerate() {
+                                let wc = if on { clouds.prepare_water(&gpu, Some(&frame), &s) } else { None };
+                                assert_eq!(wc.is_some(), on);
+                                let sky_on = wc.is_some();
+                                r.set_clouds(wc);
+                                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                                let mut p = p;
+                                let mut heights = None;
+                                if mirror {
+                                    // The mirrored scene's layer: its dome (the clear colour here: the dome's one
+                                    // colour), then the clouds' sky over it as ZoneRenderer::mirror_actors draws it.
+                                    let (layers, ldepth) = r.layer(&gpu, [n, n], format);
+                                    let (lv, ld) = (layers[0].clone(), ldepth.clone());
+                                    let c = sky_c.as_dvec3();
+                                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: None,
+                                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                            view: &lv,
+                                            depth_slice: None,
+                                            resolve_target: None,
+                                            ops: wgpu::Operations {
+                                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                                    r: c.x,
+                                                    g: c.y,
+                                                    b: c.z,
+                                                    a: 1.0,
+                                                }),
+                                                store: wgpu::StoreOp::Store,
+                                            },
+                                        })],
+                                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                            view: &ld,
+                                            depth_ops: Some(wgpu::Operations {
+                                                load: wgpu::LoadOp::Clear(1.0),
+                                                store: wgpu::StoreOp::Discard,
+                                            }),
+                                            stencil_ops: None,
+                                        }),
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                        multiview_mask: None,
+                                    });
+                                    if sky_on {
+                                        clouds.draw_water(&mut pass);
+                                    }
+                                    drop(pass);
+                                    p.scene = [1.0, 1.0, 0.0, 0.0];
+                                    heights = Some([0.0, NO_PLANE, NO_PLANE, NO_PLANE]);
+                                }
+                                enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: None,
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: &view,
+                                        depth_slice: None,
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                                        view: &depth,
+                                        depth_ops: Some(wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(1.0),
+                                            store: wgpu::StoreOp::Store,
+                                        }),
+                                        stencil_ops: None,
+                                    }),
+                                    timestamp_writes: None,
+                                    occlusion_query_set: None,
+                                    multiview_mask: None,
+                                });
+                                r.draw(&gpu, &mut enc, &view, None, &depth, p, true, heights);
+                                enc.copy_texture_to_buffer(
+                                    target.as_image_copy(),
+                                    wgpu::TexelCopyBufferInfo {
+                                        buffer: &buf,
+                                        layout: wgpu::TexelCopyBufferLayout {
+                                            offset: frame_bytes * (2 * f + k) as u64,
+                                            bytes_per_row: Some(row),
+                                            rows_per_image: Some(n),
+                                        },
+                                    },
+                                    wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                                );
+                                gpu.queue.submit([enc.finish()]);
+                            }
+                        }
+                        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+                        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+                        let data = buf.slice(..).get_mapped_range().unwrap();
+                        let at = |f: usize, k: usize, p: usize| -> [f32; 3] {
+                            let (x, y) = (p % n as usize, p / n as usize);
+                            let o = frame_bytes as usize * (2 * f + k) + y * row as usize + x * 4;
+                            [0, 1, 2].map(|c| f32::from(data[o + c]) / 255.0)
+                        };
+                        // Standing, each pixel; turning, blocks of 14 x 14 pixels (about 10 degrees of view).
+                        let b = if turn == 0.0 { 1usize } else { 14 };
+                        let nb = n as usize / b;
+                        let mut lum = vec![vec![0.0f32; frames]; nb * nb];
+                        for p in 0..(n * n) as usize {
+                            let (x, y) = (p % n as usize, p / n as usize);
+                            if x / b >= nb || y / b >= nb {
+                                continue;
+                            }
+                            for f in 0..frames {
+                                let (with, without) = (at(f, 0, p), at(f, 1, p));
+                                if (0..3).any(|c| (with[c] - without[c]).abs() > 3.0 / 255.0) {
+                                    shown[mirror as usize] += 1;
+                                }
+                                lum[(y / b) * nb + x / b][f] += luminance(with) / (b * b) as f32;
+                            }
+                        }
+                        let mut worst = (0.0f32, 0u32);
+                        for l in &lum {
+                            let rate = changes(l) as f32 / 2.0 / secs as f32;
+                            let most = (0..secs)
+                                .map(|s| changes(&l[s * fps..((s + 1) * fps + 1).min(frames)]))
+                                .max()
+                                .unwrap_or(0);
+                            worst = (worst.0.max(rate), worst.1.max(most));
+                        }
+                        let case = format!("mirror {mirror} {tag} sky {sky_c} turning {turn}");
+                        if std::env::var_os("FFXI_FLASH_REPORT").is_some() {
+                            eprintln!("{case}: {} a second, {} changes in one second", worst.0, worst.1);
+                        }
+                        if worst.0 > 1.0 || worst.1 > 6 {
+                            failed.push(format!("{case}: {} a second, {} in one second", worst.0, worst.1));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(shown.iter().all(|&k| k > 1000), "the clouds show in the water: {shown:?}");
+        assert!(failed.is_empty(), "{failed:#?}");
     }
 
     #[test]

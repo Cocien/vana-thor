@@ -2163,6 +2163,7 @@ fn main() -> Result<()> {
                                 let [s, m] = fx.sky_dirs();
                                 let v = zr.cloud_sky().veil_now(s.unwrap_or(-l.two[0]), m.unwrap_or(-l.two[2]));
                                 fx.set_sky_veil(v);
+                                zr.set_cloud_veil(v);
                             }
                             fx.tick(&f, &fx::NoActors);
                             let mut e = gpu.device.create_command_encoder(&Default::default());
