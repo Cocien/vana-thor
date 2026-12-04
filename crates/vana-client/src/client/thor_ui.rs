@@ -2184,6 +2184,10 @@ impl Model {
 
     /// A complete chip is sent (Enter). Anything that is not a short command is left in the line.
     fn use_chip(&mut self, cmd: &str, want_send: bool, mut w: Option<&mut super::World>) {
+        if self.ask.is_some() {
+            // A GM/Camps prompt owns the keys: a chip would go to the chat line behind it.
+            return;
+        }
         let send = want_send && thor_logic::command_chip(cmd).as_deref() == Some(cmd);
         self.chip_did = if send { 1 } else { 2 };
         self.discard_swipe();
@@ -3334,6 +3338,8 @@ impl Model {
             }
             self.pending = done.pending;
             self.tab = done.tab;
+            // A chip menu opened over the prompt must not leave hidden buttons on the GM/Camps page.
+            self.close_chip_menu();
             // The page changes: later taps in this batch must not hit the keyboard's old keys.
             self.hits_stale = true;
             self.restore_chat_word();
@@ -4884,6 +4890,7 @@ impl Model {
     fn open_ask(&mut self, w: Option<&mut super::World>, ask: super::thor_page::Ask, prefill: String) {
         // A finished word belongs to the chat line. Commit it before the prompt can take the pad.
         self.keep_chat_word(w);
+        self.close_chip_menu();
         self.ask = Some(ask);
         self.ask_text = prefill;
         self.write = false;
@@ -5029,8 +5036,11 @@ impl Model {
         if self.say_hold.is_some_and(|t| now < t) {
             return false;
         }
-        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world), world.typing);
-        if !self.queued.is_empty() && world.typing && self.camp.status != WAIT_TYPING {
+        // Only a line with words in it holds the queue (the player's Enter could lose the gate slot). An open
+        // line that is just a channel prefix ('/party ') is put back around the say, chat mode included.
+        let holding = world.typing && !preview_body(&world.chat_input).trim().is_empty();
+        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world), holding);
+        if !self.queued.is_empty() && holding && self.camp.status != WAIT_TYPING {
             // Say why nothing goes out yet; the queue resumes when the line is sent or closed.
             self.camp.status = WAIT_TYPING.to_string();
         }
@@ -5517,6 +5527,8 @@ fn park_word(parked: &mut String, word: &str) {
 fn say_through_textcmd(world: &mut super::World, line: &str) -> super::thor_page::Said {
     let line = line.trim();
     let open_line = world.typing.then(|| (world.chat_input.clone(), world.chat_caret, world.chat_anchor));
+    // textcmd's /say sets the chat mode (set_chat_mode, a one-shot prefix): the player's channel is put back.
+    let mode = (world.chat_prefix.clone(), world.chat_mode, world.chat_prev.clone(), world.tell_name.clone());
     let taken = line.starts_with('/') && world.lua.takes(line);
     let said = if taken {
         world.lua.type_line(line);
@@ -5533,6 +5545,7 @@ fn say_through_textcmd(world: &mut super::World, line: &str) -> super::thor_page
         (world.chat_input, world.chat_caret, world.chat_anchor) = (input, caret, anchor);
         world.typing = true;
     }
+    (world.chat_prefix, world.chat_mode, world.chat_prev, world.tell_name) = mode;
     said
 }
 
@@ -5795,10 +5808,10 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::ChatLine(i) => 28 << 16 | i as u64,
         Wid::ChatReply => 29 << 16,
         Wid::ChatJump => 30 << 16,
-        Wid::Gm(i) => 32 << 16 | i as u64,
-        Wid::Camp(i) => 33 << 16 | i as u64,
-        Wid::Spot(i, a) => 34 << 16 | (i as u64) << 8 | a as u64,
-        Wid::Pick(i) => 35 << 16 | i as u64,
+        Wid::Gm(i) => 36 << 16 | i as u64,
+        Wid::Camp(i) => 37 << 16 | i as u64,
+        Wid::Spot(i, a) => 38 << 16 | (i as u64) << 8 | a as u64,
+        Wid::Pick(i) => 39 << 16 | i as u64,
     }
 }
 
