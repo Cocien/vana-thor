@@ -55,6 +55,9 @@ pub struct Settings {
     pub wet_ground: u32,
     pub weather_particles: u32,
     pub weather_kinds: u32,
+    pub sky_clouds: u32,
+    pub sky_cloud_amount: u32,
+    pub sky_cloud_speed: u32,
     pub ps2_accuracy: bool,
     pub timers_dock: u32,
     pub minimap_dock: u32,
@@ -133,6 +136,9 @@ impl Settings {
             wet_ground: c.wet_ground,
             weather_particles: c.weather_particles,
             weather_kinds: c.weather_kinds,
+            sky_clouds: c.sky_clouds,
+            sky_cloud_amount: c.sky_cloud_amount,
+            sky_cloud_speed: c.sky_cloud_speed,
             ps2_accuracy: c.ps2_accuracy,
             timers_dock: c.timers_dock,
             minimap_dock: c.minimap_dock,
@@ -205,6 +211,9 @@ impl Settings {
         c.wet_ground = self.wet_ground;
         c.weather_particles = self.weather_particles;
         c.weather_kinds = self.weather_kinds;
+        c.sky_clouds = self.sky_clouds;
+        c.sky_cloud_amount = self.sky_cloud_amount;
+        c.sky_cloud_speed = self.sky_cloud_speed;
         c.ps2_accuracy = self.ps2_accuracy;
         c.timers_dock = self.timers_dock;
         c.minimap_dock = self.minimap_dock;
@@ -355,6 +364,11 @@ enum Val {
     WeatherParticles,
     /// One kind of them (config `weather_kinds`, bit n render::weatherfx::LOOKS[n]).
     WeatherKind(usize),
+    /// Enhanced Graphics' Sky (config `sky_clouds`), Cloud Amount and Cloud Speed (`sky_cloud_amount`,
+    /// `sky_cloud_speed`, percent).
+    SkyClouds,
+    SkyCloudAmount,
+    SkyCloudSpeed,
     /// Enhanced Graphics' PS2 Accuracy (config `ps2_accuracy`), on the Effects page.
     Ps2Accuracy,
     TimersDock,
@@ -760,7 +774,7 @@ fn enhanced_row(v: &Val) -> bool {
     )
 }
 
-const TABS: [&str; 19] = [
+const TABS: [&str; 20] = [
     "General",
     "Screen",
     "Textures",
@@ -776,16 +790,17 @@ const TABS: [&str; 19] = [
     "Grass Library 2",
     "Grass Library 3",
     "Enhanced Weather",
+    "Enhanced Sky",
     "Enhanced Distance",
     "Upscaling",
     "DAT Packs",
     "Mods",
 ];
 /// Enhanced Graphics' pages (crate::enhanced): left out on an adapter that can't run it.
-const ENHANCED: [usize; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+const ENHANCED: [usize; 9] = [8, 9, 10, 11, 12, 13, 14, 15, 16];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
-const PACKS: usize = 17;
-const MODS: usize = 18;
+const PACKS: usize = 18;
+const MODS: usize = 19;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
@@ -1236,6 +1251,30 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         }
         out
     };
+    // The sky's clouds (render/clouds.rs): the setting, how many and how fast.
+    const SKY: &[SRow] = &[
+        row(
+            "Sky",
+            "Clouds drift across the sky outdoors, shaped by the weather: a few small ones in fair weather, bigger ones when cloudy, a grey cover in rain and snow, dark towers in thunder. They are lit by the sun or moon in the sky's own colours at every hour, and the game's own cloud layers fade out under them. Strong shades each cloud by the sun. Experimental (not retail).",
+            SkyClouds,
+            &[(0, "Retail"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ),
+        row(
+            "Cloud Amount",
+            "How much of the sky the clouds of the Sky setting cover, against what the weather gives (not retail).",
+            SkyCloudAmount,
+            &[(0, "None"), (50, "Less"), (100, "Weather's"), (150, "More"), (200, "Most")],
+            Now,
+        ),
+        row(
+            "Cloud Speed",
+            "How fast the wind carries the clouds of the Sky setting, against the weather's own (not retail).",
+            SkyCloudSpeed,
+            &[(0, "Still"), (50, "Slow"), (100, "Weather's"), (200, "Fast"), (400, "Fastest")],
+            Now,
+        ),
+    ];
     // Enhanced Graphics' effects over the 3D world (render/scenefx.rs, the screen pass).
     const ENHANCED_EFFECTS: &[SRow] = &[
         row(
@@ -1438,9 +1477,10 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             GRASS_2,
             GRASS_3,
             WEATHER,
+            SKY,
             ENHANCED_DISTANCE,
             UPSCALING,
-        ][tab.min(16)],
+        ][tab.min(17)],
     }
 }
 
@@ -1829,6 +1869,9 @@ impl SettingsUi {
             Val::WetGround => self.s.wet_ground,
             Val::WeatherParticles => self.s.weather_particles,
             Val::WeatherKind(i) => self.s.weather_kinds >> i & 1,
+            Val::SkyClouds => self.s.sky_clouds,
+            Val::SkyCloudAmount => self.s.sky_cloud_amount,
+            Val::SkyCloudSpeed => self.s.sky_cloud_speed,
             Val::TimersDock => self.s.timers_dock,
             Val::MinimapDock => self.s.minimap_dock,
             Val::MinimapSize => self.s.minimap_size,
@@ -1953,6 +1996,9 @@ impl SettingsUi {
             Val::WetGround => self.s.wet_ground = x,
             Val::WeatherParticles => self.s.weather_particles = x,
             Val::WeatherKind(i) => self.s.weather_kinds = self.s.weather_kinds & !(1 << i) | u32::from(x != 0) << i,
+            Val::SkyClouds => self.s.sky_clouds = x,
+            Val::SkyCloudAmount => self.s.sky_cloud_amount = x,
+            Val::SkyCloudSpeed => self.s.sky_cloud_speed = x,
             Val::TimersDock => self.s.timers_dock = x,
             Val::MinimapDock => self.s.minimap_dock = x,
             Val::MinimapSize => self.s.minimap_size = x,

@@ -8853,6 +8853,8 @@ struct World {
     wetness: crate::render::rain::Wetness,
     /// The weather particles (render/weatherfx.rs), followed whether they are on or not.
     air: crate::render::weatherfx::Air,
+    /// The sky's clouds (render/clouds.rs), followed every frame as `air` is.
+    clouds: crate::render::clouds::Sky,
     /// The volumetric fog's mist and lamp halos (render/volfog.rs), followed while it is on or fading out.
     vol: crate::render::volfog::Volume,
     /// Scheduler op 0x7e's env (fx::EnvOp::Static), retail's static env DAT_1065dc10: what the scene is lit by with
@@ -11630,6 +11632,7 @@ impl App {
                             weather_off: false,
                             wetness: Default::default(),
                             air: Default::default(),
+                            clouds: Default::default(),
                             vol: Default::default(),
                             static_env: None,
                             zone_weather: None,
@@ -22509,6 +22512,14 @@ fn draw_scene(
         steps,
         crate::dat::zone::SWAY_TAGS.iter().position(|t| *t == crate::dat::weather::weather_tag(photo::weather(w))),
     );
+    // The sky's clouds (render/clouds.rs) ease with the weather (the tag table in force names it), the settings and
+    // the sky; retail's own cloud layers fade out as ours come in, and back as they go.
+    let sky_want = crate::render::clouds::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    let outdoors = r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
+        && !w.zone.is_some_and(crate::render::clouds::retail_sky_zone);
+    w.clouds.step(w.effects.weather_tag(photo::weather(w)), w.zone, sky_want, dt, outdoors);
+    w.effects.set_sky_keep(1.0 - w.clouds.cover_share());
+    r.set_clouds(&gfx.gpu, w.clouds);
     // FUN_1001d240's helper target for faded actors (drawn opaque, then blended as one quad), composited after the
     // effects (draw_effects' end) as retail's sorted transparent list puts them over what is behind them.
     r.prepare_faded(&gfx.gpu, &scene_tex);

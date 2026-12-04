@@ -82,6 +82,11 @@ pub struct Enhanced {
     pub weather_kinds: u32,
     /// 0 Off, 1 Subtle, 2 Strong.
     pub volumetric_fog: u32,
+    /// Sky: 0 Retail, 1 Subtle, 2 Strong (render/clouds.rs); Cloud amount and Cloud speed in percent (100 the
+    /// weather's own).
+    pub sky_clouds: u32,
+    pub sky_cloud_amount: u32,
+    pub sky_cloud_speed: u32,
     pub grading: u32,
     /// 0 Off, 1 Neutral, 2 Filmic.
     pub tone_mapping: u32,
@@ -126,6 +131,9 @@ impl Enhanced {
         weather_particles: 0,
         weather_kinds: crate::render::weatherfx::ALL,
         volumetric_fog: 0,
+        sky_clouds: 0,
+        sky_cloud_amount: 100,
+        sky_cloud_speed: 100,
         grading: 0,
         tone_mapping: 0,
         tone_exposure: 100,
@@ -164,6 +172,9 @@ impl Enhanced {
             weather_particles: c.weather_particles,
             weather_kinds: c.weather_kinds,
             volumetric_fog: c.volumetric_fog,
+            sky_clouds: c.sky_clouds,
+            sky_cloud_amount: c.sky_cloud_amount.min(200),
+            sky_cloud_speed: c.sky_cloud_speed.min(400),
             grading: c.grading,
             tone_mapping: c.tone_mapping,
             tone_exposure: c.tone_exposure.clamp(50, 200),
@@ -244,6 +255,10 @@ impl Enhanced {
         num("WEATHER_PARTICLES", &mut e.weather_particles)?;
         num("WEATHER_KINDS", &mut e.weather_kinds)?;
         num("VOLUMETRIC_FOG", &mut e.volumetric_fog)?;
+        num("SKY_CLOUDS", &mut e.sky_clouds)?;
+        num("SKY_CLOUD_AMOUNT", &mut e.sky_cloud_amount)?;
+        num("SKY_CLOUD_SPEED", &mut e.sky_cloud_speed)?;
+        (e.sky_cloud_amount, e.sky_cloud_speed) = (e.sky_cloud_amount.min(200), e.sky_cloud_speed.min(400));
         num("GRADING", &mut e.grading)?;
         num("TONE_MAPPING", &mut e.tone_mapping)?;
         num("TONE_EXPOSURE", &mut e.tone_exposure)?;

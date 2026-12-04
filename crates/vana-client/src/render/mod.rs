@@ -5,6 +5,7 @@ pub mod bloom;
 pub mod blurfx;
 pub mod character;
 pub mod cloth;
+pub mod clouds;
 pub mod cull;
 pub mod dancer;
 pub mod disint;
@@ -849,6 +850,9 @@ pub struct ZoneRenderer {
     tex_bytes: (u64, u64, usize),
     /// The target is not sRGB, so the shader applies gamma itself.
     encode_gamma: bool,
+    /// The sky's clouds (render/clouds.rs): made at the first frame they show, and their state this frame.
+    clouds: Option<clouds::Clouds>,
+    cloud_sky: clouds::Sky,
     pub fog_color: [f32; 3],
     /// Clear the colour target to the fog colour first (off to draw over something, e.g. the lobby art).
     pub clear_color: bool,
@@ -3689,6 +3693,8 @@ impl ZoneRenderer {
             mips_seq: 0,
             tex_bytes: (TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed), 0, 0),
             encode_gamma: !color_format.is_srgb(),
+            clouds: None,
+            cloud_sky: Default::default(),
             fog_color: [0.55, 0.65, 0.8],
             clear_color: true,
             lighting: None,
@@ -5089,6 +5095,15 @@ impl ZoneRenderer {
 
     /// This frame's environment animation (config 0011): 60 Hz ticks, steps 1 / 16 / 32, the weather tag's index
     /// in dat::zone::SWAY_TAGS (None: the "suny" curves).
+    /// The sky's clouds this frame (render/clouds.rs, client World::clouds); their pass is made the first time they
+    /// show and kept.
+    pub fn set_clouds(&mut self, gpu: &Gpu, sky: clouds::Sky) {
+        self.cloud_sky = sky;
+        if sky.shows() && self.clouds.is_none() {
+            self.clouds = Some(clouds::Clouds::new(gpu, self.color_format));
+        }
+    }
+
     pub fn set_sway(&mut self, ticks: f32, steps: u32, tag: Option<usize>) {
         if let Some(s) = &mut self.sway {
             s.next = (ticks, steps, tag.unwrap_or(1) as u32);
@@ -5301,6 +5316,12 @@ impl ZoneRenderer {
                 self.draw_actor_depth(pass, actors, group, done, Depth::Lamp(k));
             });
         }
+        // The sky's clouds (render/clouds.rs), over the dome where it shows once the opaque scenery is drawn.
+        let cloud_frame = self
+            .lighting
+            .as_ref()
+            .and_then(|l| clouds::CloudFrame::of(vp, camera.eye, self.encode_gamma, l).filter(|_| self.clear_color));
+        let clouds = self.clouds.as_ref().filter(|c| c.prepare(gpu, cloud_frame.as_ref(), &self.cloud_sky));
         let [r, g, b] = clear;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("zone"),
@@ -5401,6 +5422,10 @@ impl ZoneRenderer {
             }
             if mode == 4 {
                 break;
+            }
+            if let Some(c) = clouds.filter(|_| mode == 2) {
+                c.draw(&mut pass);
+                pass.set_bind_group(0, &self.globals, &[]);
             }
             let mut bound = usize::MAX;
             let mut pipe = usize::MAX;
@@ -7241,6 +7266,18 @@ pub fn render_pngs_post(
                 vol_clock,
             ));
         }
+    }
+    // FFXI_SKY_CLOUDS=1|2: the sky's clouds (render/clouds.rs) in FFXI_WEATHER's weather (the number or the tag) in
+    // full, the wind at FFXI_SKY_CLOCK seconds (60 by default: the same picture each run). FFXI_SKY_AMOUNT and
+    // FFXI_SKY_ZONE (the wind's direction) as the client has them.
+    if let Some(strength) =
+        std::env::var("FFXI_SKY_CLOUDS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n != 0)
+    {
+        let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
+        let mut sky =
+            clouds::Sky::full(&vol_tag, num("FFXI_SKY_ZONE", 100.0) as u16, strength, num("FFXI_SKY_CLOCK", 60.0));
+        sky.amount(num("FFXI_SKY_AMOUNT", 100.0) as u32);
+        renderer.set_clouds(&gpu, sky);
     }
     // FFXI_BENCH=N: the first view N more times after a warm-up, its time a frame printed (GPU-bound offscreen).
     if let (Some(n), Some((camera, _, lighting))) =
