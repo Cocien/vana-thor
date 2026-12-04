@@ -1246,7 +1246,83 @@ pub fn open_bags(sizes: &[u8], locker_leased: bool, mh_floors: bool) -> Vec<Bag>
         .collect()
 }
 
-/// A sent line worth a shortcut chip: a `/` command that is not only a chat channel.
+/// How long a chip has to be held before it is edited instead of sent, and before a pin.
+/// A lift before the edit time sends. Still down at the pin time pins or unpins.
+pub const CHIP_EDIT_MS: u64 = 280;
+pub const CHIP_PIN_MS: u64 = 700;
+
+/// What lifting a chip does, from how long the finger was down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipGesture {
+    /// Shorter than [`CHIP_EDIT_MS`]: send the command.
+    Send,
+    /// Held, but lifted before the pin: put the command in the line.
+    Edit,
+    /// Still down at [`CHIP_PIN_MS`]: pin a recent, or unpin a pin.
+    Pin,
+}
+
+pub fn chip_gesture(held_ms: u64) -> ChipGesture {
+    if held_ms >= CHIP_PIN_MS {
+        ChipGesture::Pin
+    } else if held_ms >= CHIP_EDIT_MS {
+        ChipGesture::Edit
+    } else {
+        ChipGesture::Send
+    }
+}
+
+/// Built-in quick commands, shown as pins until the owner unpins one. Each line is a complete
+/// retail command a tap can send. `/shutdown` is retail and is left off on purpose. `/jobchange`
+/// is not a retail command. Loot pass is `/pass`, not a `/pcmd` subcommand.
+pub const QUICK_DEFAULTS: &[&str] = &[
+    "/sea all",
+    "/pcmd leave",
+    "/pcmd breakup",
+    "/pass",
+    "/sit",
+    "/heal",
+    "/lockon",
+    "/follow",
+    "/assist",
+    "/check",
+    "/blockaid",
+    "/anon",
+    "/logout",
+];
+
+/// First launch (nothing pinned, and the owner has not edited the row) takes [`QUICK_DEFAULTS`].
+/// After that, an empty row stays empty. At most 16, matching the pin cap.
+pub fn seed_pins(saved: &[String], ready: bool) -> (Vec<String>, bool) {
+    let saved: Vec<String> = saved.iter().take(16).cloned().collect();
+    if ready {
+        (saved, true)
+    } else if saved.is_empty() {
+        (QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect(), true)
+    } else {
+        (saved, true)
+    }
+}
+
+/// Saved recents that are not a short command are dropped. Order is kept, duplicates go, at most 8.
+pub fn load_recents(saved: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in saved {
+        let Some(c) = command_chip(line) else { continue };
+        if out.iter().any(|r| r == &c) {
+            continue;
+        }
+        out.push(c);
+        if out.len() == 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// A sent line worth a shortcut chip: `/command`, plus at most one short argument, plus an optional
+/// macro target (`<t>`, `<me>`, `<st>`). Chat, tells, `/echo` with text, and anything over 24
+/// characters are not chips.
 pub fn command_chip(line: &str) -> Option<String> {
     const CHANNELS: &[&str] = &[
         "/s",
@@ -1269,14 +1345,46 @@ pub fn command_chip(line: &str) -> Option<String> {
         "/ae",
         "/assiste",
     ];
+    const MAX_CHARS: usize = 24;
+    const MAX_ARG: usize = 16;
     let t = line.trim();
-    let cmd = t.split_whitespace().next().unwrap_or("");
-    let low = cmd.to_ascii_lowercase();
-    if !low.starts_with('/') || low.len() < 2 || CHANNELS.contains(&low.as_str()) {
+    if t.chars().count() > MAX_CHARS {
         return None;
     }
-    let shown: String = t.chars().take(48).collect();
-    (!shown.is_empty()).then_some(shown)
+    let parts: Vec<&str> = t.split_whitespace().collect();
+    let cmd = parts.first().copied().unwrap_or("");
+    if cmd.len() < 2 || !cmd.starts_with('/') || !cmd.chars().skip(1).all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let low = cmd.to_ascii_lowercase();
+    if CHANNELS.contains(&low.as_str()) {
+        return None;
+    }
+    // `/echo` alone is a command. `/echo` with text is a chat line.
+    if low == "/echo" && parts.len() > 1 {
+        return None;
+    }
+    let arg = |w: &str| {
+        !w.is_empty()
+            && !is_macro_target(w)
+            && !w.starts_with('/')
+            && !w.contains(['<', '>'])
+            && w.chars().count() <= MAX_ARG
+            && w.chars().all(|c| !c.is_control())
+    };
+    let ok = match parts.as_slice() {
+        [_] => true,
+        [_, a] => is_macro_target(a) || arg(a),
+        [_, a, b] => arg(a) && is_macro_target(b),
+        _ => false,
+    };
+    ok.then(|| t.to_string())
+}
+
+/// `<t>`, `<me>`, `<stpc>`, `<p0>`, `<a10>`: a single macro target token.
+fn is_macro_target(tok: &str) -> bool {
+    let Some(inner) = tok.strip_prefix('<').and_then(|s| s.strip_suffix('>')) else { return false };
+    (1..=12).contains(&inner.len()) && inner.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// BG-Wiki page for a quest or mission title. A title that is only letters, digits and a little
@@ -1776,6 +1884,60 @@ mod tests {
         assert!(command_chip("/say hello").is_none());
         assert!(command_chip("/tell Maat hi").is_none());
         assert!(command_chip("hello").is_none());
+        // A command, one short word, and one target token. Chat, tells, and /echo text are not.
+        assert_eq!(command_chip("/sea all").as_deref(), Some("/sea all"));
+        assert_eq!(command_chip("/pcmd leave").as_deref(), Some("/pcmd leave"));
+        assert_eq!(command_chip("/ma Cure <t>").as_deref(), Some("/ma Cure <t>"));
+        assert!(command_chip("/t Bob hello there").is_none());
+        assert!(command_chip("/echo some long text").is_none());
+        assert!(command_chip("hello there").is_none());
+        assert!(command_chip("/ma Cure II <t>").is_none(), "two argument words");
+        assert!(command_chip(&format!("/check {}", "x".repeat(30))).is_none(), "over 24 characters");
+        for c in QUICK_DEFAULTS {
+            assert_eq!(command_chip(c).as_deref(), Some(*c), "{c}");
+        }
+        assert!(!QUICK_DEFAULTS.contains(&"/shutdown"));
+        assert!(QUICK_DEFAULTS.iter().all(|c| !c.contains("jobchange") && !c.contains("lootpass")));
+    }
+
+    #[test]
+    fn a_chip_lift_sends_holds_or_pins_by_time() {
+        assert_eq!(chip_gesture(0), ChipGesture::Send);
+        assert_eq!(chip_gesture(CHIP_EDIT_MS - 1), ChipGesture::Send);
+        assert_eq!(chip_gesture(CHIP_EDIT_MS), ChipGesture::Edit);
+        assert_eq!(chip_gesture(CHIP_PIN_MS - 1), ChipGesture::Edit);
+        assert_eq!(chip_gesture(CHIP_PIN_MS), ChipGesture::Pin);
+    }
+
+    #[test]
+    fn saved_recents_that_are_not_commands_are_dropped() {
+        let saved = [
+            "/sea all",
+            "/t Bob hello there",
+            "hello",
+            "/echo some long text",
+            "/pcmd leave",
+            "/ma Cure <t>",
+            "/sea all",
+        ]
+        .map(str::to_string);
+        assert_eq!(
+            load_recents(&saved),
+            vec!["/sea all".to_string(), "/pcmd leave".to_string(), "/ma Cure <t>".to_string()]
+        );
+    }
+
+    #[test]
+    fn default_pins_seed_once() {
+        let (pins, ready) = seed_pins(&[], false);
+        assert!(ready);
+        assert_eq!(pins, QUICK_DEFAULTS.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        let (again, ready) = seed_pins(&[], true);
+        assert!(ready && again.is_empty(), "unpinning the last one does not bring the defaults back");
+        let custom = vec!["/wave".to_string()];
+        let (kept, ready) = seed_pins(&custom, false);
+        assert!(ready);
+        assert_eq!(kept, custom);
     }
 
     /// THOR4R2: the search keyboard, gear stats, the external-site line, and party rows.

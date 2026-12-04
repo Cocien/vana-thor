@@ -157,10 +157,16 @@ pub struct Model {
     swallowed: BTreeSet<i32>,
     /// When the current click went down. Empty during a pinch, so a resting pair is not a held key.
     down_at: Option<std::time::Instant>,
-    /// The hold already crossed 450 ms, so it is not offered again until the finger lifts.
+    /// The hold already crossed the pin time, so it is not offered again until the finger lifts.
     long_armed: bool,
     /// The long press ran a command. The release is not also a tap.
     long_sent: bool,
+    /// A chip hold already put the command in the line. The lift does not also send it.
+    chip_edited: bool,
+    /// Last chip gesture: 0 none, 1 sent, 2 edited, 3 pinned. Not drawn.
+    chip_did: u8,
+    /// The line a chip tap just queued behind Enter. That Enter sends it without handwriting.
+    bare_line: Option<String>,
     gear: Option<u8>,
     help: Option<(u16, u8, u8, bool)>,
     help_page: usize,
@@ -221,7 +227,13 @@ pub struct Model {
     /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
     swipe: bool,
     trail: Vec<[f32; 2]>,
+    /// When each drawn trail point was sampled. Same length as `trail`. Points older than 600 ms go.
+    trail_at: Vec<std::time::Instant>,
+    /// The whole swipe, including points that have faded off the drawn line. Recognition uses this.
+    swipe_path: Vec<[f32; 2]>,
     swiping: bool,
+    /// The key under the finger during a swipe. Cleared when the finger lifts.
+    under: Option<Kind>,
     /// Pointer id that owns `trail`. A different pointer cancels the swipe.
     swipe_ptr: i32,
     /// Swipes kept while a handwriting word is still pending, in the order they were drawn.
@@ -352,6 +364,9 @@ impl Model {
             down_at: None,
             long_armed: false,
             long_sent: false,
+            chip_edited: false,
+            chip_did: 0,
+            bare_line: None,
             gear: None,
             help: None,
             help_page: 0,
@@ -404,7 +419,10 @@ impl Model {
             handwriting: false,
             swipe: true,
             trail: Vec::new(),
+            swipe_path: Vec::new(),
+            trail_at: Vec::new(),
             swiping: false,
+            under: None,
             swipe_ptr: 0,
             swipe_hold: Vec::new(),
             swipe_word: String::new(),
@@ -494,15 +512,30 @@ impl Model {
     /// Pulls pinned and recent commands out of config once, then folds in newly sent ones.
     pub fn absorb(&mut self, cmds: Vec<String>, cfg: &mut crate::config::Config) {
         if !self.loaded {
-            self.recent = cfg.thor_recent.clone();
-            self.pins = cfg.thor_pins.clone();
-            self.recent.truncate(8);
-            self.pins.truncate(16);
+            let (pins, ready) = thor_logic::seed_pins(&cfg.thor_pins, cfg.thor_pins_ready);
+            let mut recent = thor_logic::load_recents(&cfg.thor_recent);
+            // A command that is already pinned is not also a recent chip.
+            recent.retain(|r| !pins.iter().any(|p| p == r));
+            let dirty = pins != cfg.thor_pins || ready != cfg.thor_pins_ready || recent != cfg.thor_recent;
+            self.pins = pins;
+            self.recent = recent;
             self.loaded = true;
+            if dirty {
+                cfg.thor_pins = self.pins.clone();
+                cfg.thor_pins_ready = ready;
+                cfg.thor_recent = self.recent.clone();
+                if let Err(e) = cfg.save() {
+                    log::warn!("thor: saving quick commands: {e:#}");
+                }
+            }
         }
         let mut changed = false;
         // `note_command` stores newest first. Inserting that order at index 0 would leave the oldest on top.
         for c in cmds.into_iter().rev() {
+            let Some(c) = thor_logic::command_chip(&c) else { continue };
+            if self.pins.iter().any(|p| p == &c) {
+                continue;
+            }
             if self.recent.first().is_some_and(|r| r == &c) {
                 continue;
             }
@@ -548,14 +581,18 @@ impl Model {
         for ev in events {
             match *ev {
                 Touch::Down { id, pos, tool } => {
-                    self.on_down(id, pos, tool, layout, screen, now, w.as_deref_mut(), span)
+                    self.on_down(id, pos, tool, layout, screen, now, w.as_deref_mut(), span, cfg)
                 }
-                Touch::Move { id, pos } => self.on_move(id, pos, layout, screen, span),
-                Touch::Up { id, pos } => self.on_up(id, pos, layout, screen, now, w.as_deref_mut(), span),
+                Touch::Move { id, pos } => self.on_move(id, pos, layout, screen, span, now),
+                Touch::Up { id, pos } => self.on_up(id, pos, layout, screen, now, w.as_deref_mut(), span, cfg),
                 Touch::Cancel => self.on_cancel(),
             }
         }
         self.drop_palms();
+        // Age the trail on the frame clock, including a finger that has paused.
+        if self.swiping {
+            self.retain_trail(now);
+        }
         self.tick_hold(now, w.as_deref_mut(), cfg)
     }
 
@@ -585,6 +622,7 @@ impl Model {
         now: std::time::Instant,
         w: Option<&mut super::World>,
         span: &mut f32,
+        cfg: &mut crate::config::Config,
     ) {
         self.swallowed.remove(&id);
         // A stylus is already drawing. A finger, or an unknown contact, is a palm.
@@ -609,14 +647,22 @@ impl Model {
         } else if self.primary.is_some() && !primary_moved && self.pinch.is_none() && self.down_at.is_some() {
             // The first finger has not slid, and nothing is pinching: type it now.
             // The finger that just landed becomes the one a key follows.
-            self.commit_rollover(now, w, span, layout, screen);
+            self.commit_rollover(now, w, span, layout, screen, cfg);
             self.begin_primary(id, pos, tool, layout, screen, now);
         }
         // The second finger down is the pinch partner, even before it slides. A later finger does not replace it.
         self.ensure_pinch_pair();
     }
 
-    fn on_move(&mut self, id: i32, pos: [f32; 2], layout: [u32; 2], screen: [u32; 2], span: &mut f32) {
+    fn on_move(
+        &mut self,
+        id: i32,
+        pos: [f32; 2],
+        layout: [u32; 2],
+        screen: [u32; 2],
+        span: &mut f32,
+        now: std::time::Instant,
+    ) {
         if self.swallowed.contains(&id) {
             return;
         }
@@ -637,7 +683,8 @@ impl Model {
                 self.push_live(p);
             }
             if self.swiping {
-                self.push_trail_point(p);
+                self.push_trail_point(p, now);
+                self.under = self.hit(p);
             }
             if moved {
                 self.scroll_by(delta, layout, screen);
@@ -655,6 +702,7 @@ impl Model {
         now: std::time::Instant,
         w: Option<&mut super::World>,
         span: &mut f32,
+        cfg: &mut crate::config::Config,
     ) {
         if self.swallowed.remove(&id) {
             return;
@@ -682,7 +730,7 @@ impl Model {
         }
         if was_primary {
             if click && self.pinch.is_none() {
-                self.release_primary(pos, moved, now, w, span, layout, screen);
+                self.release_primary(pos, moved, now, w, span, layout, screen, cfg);
             }
             self.primary = None;
             self.down_at = None;
@@ -701,7 +749,7 @@ impl Model {
         self.inking = false;
         self.press = None;
         self.swiping = false;
-        self.trail.clear();
+        self.clear_trail();
         self.contacts.clear();
         self.swallowed.clear();
         self.primary = None;
@@ -710,6 +758,7 @@ impl Model {
         self.down_at = None;
         self.long_armed = false;
         self.long_sent = false;
+        self.chip_edited = false;
         self.back_at = None;
     }
 
@@ -719,13 +768,14 @@ impl Model {
         self.inking = false;
         self.press = None;
         self.swiping = false;
-        self.trail.clear();
+        self.clear_trail();
         self.primary = None;
         self.down_at = None;
         self.pinch = None;
         self.pinch_ids = None;
         self.long_armed = false;
         self.long_sent = false;
+        self.chip_edited = false;
         let fingers: Vec<i32> = self.contacts.iter().filter(|(_, c)| !is_stylus(c.tool)).map(|(id, _)| *id).collect();
         for id in fingers {
             self.contacts.remove(&id);
@@ -747,7 +797,7 @@ impl Model {
                 self.primary = None;
                 self.down_at = None;
                 self.swiping = false;
-                self.trail.clear();
+                self.clear_trail();
             }
             self.contacts.remove(&id);
             self.swallowed.insert(id);
@@ -767,6 +817,7 @@ impl Model {
         self.down_at = Some(now);
         self.long_armed = false;
         self.long_sent = false;
+        self.chip_edited = false;
         let p = thor_logic::to_layout(pos, screen, layout);
         let on_pad = self.handwriting && self.write && self.tab == 4 && in_rect(p, self.pad_rect);
         let palm = on_pad && self.stylus_held() && !is_stylus(tool);
@@ -779,7 +830,7 @@ impl Model {
         } else {
             self.press = self.hit(p);
             self.swipe_ptr = id;
-            self.arm_swipe(p);
+            self.arm_swipe(p, now);
         }
     }
 
@@ -791,17 +842,23 @@ impl Model {
         span: &mut f32,
         layout: [u32; 2],
         screen: [u32; 2],
+        cfg: &mut crate::config::Config,
     ) {
         if self.inking {
             self.close_live_stroke();
             self.inking = false;
             self.press = None;
+        } else if self.chip_text(self.press).is_some() {
+            // A second finger is not this chip's lift. Sending here would run the command under a palm.
+            self.swiping = false;
+            self.clear_trail();
+            self.press = None;
         } else {
             // Armed on the down, but the finger never slid, so this is the key and not a word.
             self.swiping = false;
-            self.trail.clear();
+            self.clear_trail();
             let pos = self.primary.and_then(|id| self.contacts.get(&id)).map(|c| c.pos).unwrap_or([0.0; 2]);
-            self.type_unmoved(pos, now, w, span, layout, screen);
+            self.type_unmoved(pos, now, w, span, layout, screen, cfg);
         }
         self.primary = None;
         self.down_at = None;
@@ -820,6 +877,7 @@ impl Model {
         span: &mut f32,
         layout: [u32; 2],
         screen: [u32; 2],
+        cfg: &mut crate::config::Config,
     ) {
         let p = thor_logic::to_layout(pos, screen, layout);
         if self.inking {
@@ -830,14 +888,14 @@ impl Model {
             return;
         }
         if self.swiping {
-            self.push_trail_point(p);
+            self.push_trail_point(p, now);
             if self.finish_swipe(true, moved, w.as_deref_mut()) {
                 self.press = None;
                 return;
             }
         }
         if !moved && !self.long_sent {
-            self.type_unmoved(pos, now, w, span, layout, screen);
+            self.type_unmoved(pos, now, w, span, layout, screen, cfg);
         } else {
             // A drag release is not a tap. The key must not stay highlighted.
             self.press = None;
@@ -845,6 +903,7 @@ impl Model {
     }
 
     /// A tap, or a rollover. Back deletes once here; the hold-repeat path is the frame tick.
+    /// A chip lift sends, edits, or pins from how long the finger was down.
     fn type_unmoved(
         &mut self,
         pos: [f32; 2],
@@ -853,8 +912,53 @@ impl Model {
         span: &mut f32,
         layout: [u32; 2],
         screen: [u32; 2],
+        cfg: &mut crate::config::Config,
     ) {
         if self.long_sent {
+            self.press = None;
+            return;
+        }
+        let held_ms = self.down_at.map(|t| now.saturating_duration_since(t).as_millis() as u64).unwrap_or(0);
+        if self.chip_text(self.press).is_some() {
+            if held_ms >= thor_logic::CHIP_PIN_MS {
+                if !self.chip_edited {
+                    if let Some(cmd) = self.chip_text(self.press) {
+                        self.chip_edited = true;
+                        self.use_chip(&cmd, false, w.as_deref_mut());
+                    }
+                }
+                let took = match self.press {
+                    Some(Kind::Recent(i)) => {
+                        self.pin(i, cfg);
+                        true
+                    }
+                    Some(Kind::Pin(i)) => {
+                        self.unpin(i, cfg);
+                        true
+                    }
+                    _ => false,
+                };
+                self.press = None;
+                if took {
+                    self.long_sent = true;
+                    self.long_armed = true;
+                    self.chip_did = 3;
+                }
+                return;
+            }
+            if self.chip_edited || held_ms >= thor_logic::CHIP_EDIT_MS {
+                if !self.chip_edited {
+                    if let Some(cmd) = self.chip_text(self.press) {
+                        self.chip_edited = true;
+                        self.use_chip(&cmd, false, w);
+                    }
+                }
+                self.press = None;
+                return;
+            }
+            if let Some(cmd) = self.chip_text(self.press) {
+                self.use_chip(&cmd, true, w);
+            }
             self.press = None;
             return;
         }
@@ -942,7 +1046,7 @@ impl Model {
             self.inking = false;
         }
         self.swiping = false;
-        self.trail.clear();
+        self.clear_trail();
         self.press = None;
         self.down_at = None;
         self.long_armed = false;
@@ -961,7 +1065,7 @@ impl Model {
     fn tick_hold(
         &mut self,
         now: std::time::Instant,
-        w: Option<&mut super::World>,
+        mut w: Option<&mut super::World>,
         cfg: &mut crate::config::Config,
     ) -> bool {
         let Some(start) = self.down_at else { return false };
@@ -970,7 +1074,15 @@ impl Model {
             return false;
         }
         let held = now.saturating_duration_since(start);
-        if !self.long_armed && held >= std::time::Duration::from_millis(450) {
+        let held_ms = held.as_millis() as u64;
+        // A hold fills the line while the finger is still down, so the lift is not a send.
+        if !self.chip_edited && held_ms >= thor_logic::CHIP_EDIT_MS {
+            if let Some(cmd) = self.chip_text(self.press) {
+                self.chip_edited = true;
+                self.use_chip(&cmd, false, w.as_deref_mut());
+            }
+        }
+        if !self.long_armed && held_ms >= thor_logic::CHIP_PIN_MS {
             self.long_armed = true;
             let took = match self.press {
                 Some(Kind::Recent(i)) => {
@@ -986,6 +1098,7 @@ impl Model {
             if took {
                 self.press = None;
                 self.long_sent = true;
+                self.chip_did = 3;
                 return true;
             }
         }
@@ -1257,12 +1370,15 @@ impl Model {
 
     fn pin(&mut self, i: u8, cfg: &mut crate::config::Config) {
         let Some(cmd) = self.recent.get(i as usize).cloned() else { return };
-        if self.pins.iter().any(|p| p == &cmd) {
-            return;
+        if !self.pins.iter().any(|p| p == &cmd) {
+            self.pins.insert(0, cmd.clone());
+            self.pins.truncate(16);
         }
-        self.pins.insert(0, cmd);
-        self.pins.truncate(16);
+        // It is a pin now, so it is not also a recent chip.
+        self.recent.retain(|r| r != &cmd);
         cfg.thor_pins = self.pins.clone();
+        cfg.thor_pins_ready = true;
+        cfg.thor_recent = self.recent.clone();
         if let Err(e) = cfg.save() {
             log::warn!("thor: saving pinned commands: {e:#}");
         }
@@ -1275,8 +1391,48 @@ impl Model {
         }
         self.pins.remove(i);
         cfg.thor_pins = self.pins.clone();
+        cfg.thor_pins_ready = true;
         if let Err(e) = cfg.save() {
             log::warn!("thor: saving pinned commands: {e:#}");
+        }
+    }
+
+    fn chip_text(&self, kind: Option<Kind>) -> Option<String> {
+        match kind {
+            Some(Kind::Recent(i)) => self.recent.get(i as usize).cloned(),
+            Some(Kind::Pin(i)) => self.pins.get(i as usize).cloned(),
+            _ => None,
+        }
+    }
+
+    /// A complete chip is sent (Enter). Anything that is not a short command is left in the line.
+    fn use_chip(&mut self, cmd: &str, want_send: bool, mut w: Option<&mut super::World>) {
+        let send = want_send && thor_logic::command_chip(cmd).as_deref() == Some(cmd);
+        self.chip_did = if send { 1 } else { 2 };
+        self.discard_swipe();
+        let Some(world) = w.as_deref_mut() else { return };
+        self.drop_ink();
+        self.tell = None;
+        // The command replaces the line. An open auto-translate list would eat Enter, and keys
+        // already queued would land on the command before it is sent.
+        world.fep = None;
+        world.swkbd_out.clear();
+        world.chat_input = cmd.to_string();
+        world.chat_caret = None;
+        world.chat_anchor = None;
+        world.typing = true;
+        if send {
+            // Enter on Android folds in a pending handwriting word. This line is the command alone.
+            self.bare_line = Some(cmd.to_string());
+            self.key(Some(world), egui::Key::Enter);
+        }
+    }
+
+    /// True when this Enter is the chip tap's send, and the line is still that command.
+    pub(super) fn bare_chip_send(&mut self, line: &str) -> bool {
+        match self.bare_line.take() {
+            Some(cmd) => cmd == line,
+            None => false,
         }
     }
 
@@ -1358,31 +1514,10 @@ impl Model {
             }
             Kind::Caps => self.caps = !self.caps,
             Kind::Sym => self.sym = !self.sym,
-            Kind::Recent(i) => {
-                if let Some(cmd) = self.recent.get(i as usize).cloned() {
-                    // The chip replaces the line. Chips from the old line must not survive the tap.
-                    self.discard_swipe();
-                    if let Some(world) = w {
-                        self.drop_ink();
-                        world.chat_input = cmd;
-                        world.chat_caret = None;
-                        world.chat_anchor = None;
-                        world.typing = true;
-                        self.tell = None;
-                    }
-                }
-            }
-            Kind::Pin(i) => {
-                if let Some(cmd) = self.pins.get(i as usize).cloned() {
-                    self.discard_swipe();
-                    if let Some(world) = w {
-                        self.drop_ink();
-                        world.chat_input = cmd;
-                        world.chat_caret = None;
-                        world.chat_anchor = None;
-                        world.typing = true;
-                        self.tell = None;
-                    }
+            Kind::Recent(_) | Kind::Pin(_) => {
+                if let Some(cmd) = self.chip_text(Some(kind)) {
+                    // A tap sends. The pad's confirm is that tap. A finger hold edits before this runs.
+                    self.use_chip(&cmd, true, w);
                 }
             }
             Kind::WikiBack => self.wiki_back = true,
@@ -1455,16 +1590,16 @@ impl Model {
         self.swipe = on;
         if !on {
             self.swiping = false;
-            self.trail.clear();
+            self.clear_trail();
             self.swipe_alts.clear();
             self.swipe_word.clear();
             self.swipe_hold.clear();
         }
     }
 
-    fn arm_swipe(&mut self, p: [f32; 2]) {
+    fn arm_swipe(&mut self, p: [f32; 2], now: std::time::Instant) {
         self.swiping = false;
-        self.trail.clear();
+        self.clear_trail();
         // A keyboard that scrolls keeps the drag for scrolling: no swipe there.
         if !self.swipe || self.sym || self.keys_overflow || (self.write && self.ink_on()) {
             return;
@@ -1475,6 +1610,9 @@ impl Model {
         }
         self.swiping = true;
         self.trail = vec![p];
+        self.trail_at = vec![now];
+        self.swipe_path = vec![p];
+        self.under = self.press;
     }
 
     fn clear_swipe_offer(&mut self) {
@@ -1509,7 +1647,16 @@ impl Model {
             return false;
         }
         self.swiping = false;
-        let path = std::mem::take(&mut self.trail);
+        self.under = None;
+        // The drawn line is only the last 600 ms. The word is the whole stroke.
+        let drawn = std::mem::take(&mut self.trail);
+        self.trail_at.clear();
+        let path = if self.swipe_path.len() >= 2 {
+            std::mem::take(&mut self.swipe_path)
+        } else {
+            self.swipe_path.clear();
+            drawn
+        };
         let long = moved && path.len() >= 2 && path_len(&path) >= self.swipe_key.max(8.0) * 0.40;
         if !long {
             return false;
@@ -1587,10 +1734,44 @@ impl Model {
         }
     }
 
-    fn push_trail_point(&mut self, p: [f32; 2]) {
-        if self.trail.last().is_none_or(|q| (q[0] - p[0]).abs() > 0.2 || (q[1] - p[1]).abs() > 0.2) {
-            self.trail.push(p);
+    fn clear_trail(&mut self) {
+        self.trail.clear();
+        self.trail_at.clear();
+        self.swipe_path.clear();
+        self.under = None;
+    }
+
+    /// Drops points older than 600 ms. The line on screen is only the recent part of the swipe.
+    fn retain_trail(&mut self, now: std::time::Instant) {
+        const KEEP: std::time::Duration = std::time::Duration::from_millis(600);
+        if self.trail_at.len() != self.trail.len() {
+            self.trail_at = vec![now; self.trail.len()];
         }
+        let mut i = 0;
+        while i < self.trail.len() {
+            if now.saturating_duration_since(self.trail_at[i]) > KEEP {
+                self.trail.remove(i);
+                self.trail_at.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn push_trail_point(&mut self, p: [f32; 2], now: std::time::Instant) {
+        self.retain_trail(now);
+        let last = self.swipe_path.last().copied().or_else(|| self.trail.last().copied());
+        let far = last.is_none_or(|q| (q[0] - p[0]).abs() > 0.2 || (q[1] - p[1]).abs() > 0.2);
+        if !far {
+            return;
+        }
+        // Keep the start of the stroke. A very long swipe thins the middle, not the first point.
+        if self.swipe_path.len() >= 1024 {
+            self.swipe_path.remove(self.swipe_path.len() / 2);
+        }
+        self.swipe_path.push(p);
+        self.trail.push(p);
+        self.trail_at.push(now);
     }
 
     fn place_swipe(&mut self, w: Option<&mut super::World>, words: Vec<String>) {
@@ -2895,8 +3076,36 @@ impl Model {
     }
 
     fn draw_trail(&self, gu: &mut GameUi) {
-        for p in &self.trail {
-            gu.rect(p[0] - 1.2, p[1] - 1.2, 2.4, 2.4, [0.95, 0.90, 0.75, 1.0]);
+        // Retail gold: the command-hint pick, font bytes (B, G, R) = (0x40, 0x70, 0x80) at 0x80 = 1.
+        const GOLD: [f32; 3] = [1.0, 0.875, 0.5];
+        const WIDE: f32 = 4.0;
+        let at = std::time::Instant::now();
+        let color = |age: std::time::Duration| {
+            let a = (1.0 - age.as_secs_f32() / 0.600).clamp(0.0, 1.0);
+            [GOLD[0], GOLD[1], GOLD[2], a]
+        };
+        let age_of = |i: usize| self.trail_at.get(i).map(|t| at.saturating_duration_since(*t)).unwrap_or_default();
+        if self.trail.len() == 1 {
+            let c = color(age_of(0));
+            if c[3] > 0.04 {
+                let p = self.trail[0];
+                gu.rect(p[0] - WIDE / 2.0, p[1] - WIDE / 2.0, WIDE, WIDE, c);
+            }
+            return;
+        }
+        for i in 0..self.trail.len().saturating_sub(1) {
+            let ca = color(age_of(i));
+            let cb = color(age_of(i + 1));
+            if ca[3] <= 0.04 && cb[3] <= 0.04 {
+                continue;
+            }
+            trail_segment(gu, self.trail[i], self.trail[i + 1], ca, cb, WIDE);
+        }
+        if let Some(p) = self.trail.last() {
+            let c = color(age_of(self.trail.len() - 1));
+            if c[3] > 0.04 {
+                gu.rect(p[0] - WIDE / 2.0, p[1] - WIDE / 2.0, WIDE, WIDE, c);
+            }
         }
     }
 
@@ -2936,9 +3145,6 @@ impl Model {
             let label = self.swipe_alts.get(i).map(|s| fit_label(gu, s, r[2] - 6.0)).unwrap_or_default();
             self.key_face(gu, *r, &label, Kind::Swipe(i as u8), YELLOW);
         }
-        if self.swiping {
-            self.draw_trail(gu);
-        }
         if caret_on() {
             let right = suggestions.first().map(|r| r[0] - 4.0).unwrap_or(placed.preview[0] + placed.preview[2] - 6.0);
             let cx = (placed.preview[0] + 4.0 + gu.text_width(&shown)).min(right);
@@ -2966,16 +3172,23 @@ impl Model {
         let pins = self.pins.clone();
         let recent = self.recent.clone();
         for (i, r) in placed.visible_chips(scroll) {
+            let room = (r[2] - 8.0).max(1.0);
             if i < pins.len() {
-                let label = fit_label(gu, &pins[i], r[2] - 8.0);
+                let label = ellipsize(&pins[i], room, |t| gu.text_width(t));
                 self.key_face(gu, r, &label, Kind::Pin(i as u8), YELLOW);
             } else {
                 let j = i - pins.len();
                 if j < recent.len() {
-                    let label = fit_label(gu, &recent[j], r[2] - 8.0);
+                    let label = ellipsize(&recent[j], room, |t| gu.text_width(t));
                     self.key_face(gu, r, &label, Kind::Recent(j as u8), WHITE);
                 }
             }
+        }
+        // On top of the keys. Only while the finger is down: the lift clears the points, and the
+        // companion already repaints then (a finger down holds the active pace). The fade does not
+        // keep the panel hot after the finger lifts.
+        if self.swiping {
+            self.draw_trail(gu);
         }
     }
 
@@ -3111,7 +3324,9 @@ impl Model {
         gu.rect(r[0], r[1] + r[3] - b, r[2].max(1.0), b, edge);
         gu.rect(r[0], r[1], b, r[3].max(1.0), edge);
         gu.rect(r[0] + r[2] - b, r[1], b, r[3].max(1.0), edge);
-        if self.press == Some(kind) {
+        // While swiping, the key under the finger. Otherwise the key that is held.
+        let hot = if self.swiping { self.under == Some(kind) } else { self.press == Some(kind) };
+        if hot {
             gu.rect(r[0] + 2.0, r[1] + 2.0, (r[2] - 4.0).max(1.0), (r[3] - 4.0).max(1.0), [1.0, 0.92, 0.55, 0.28]);
         }
         let y = r[1] + (r[3] - 16.0) / 2.0;
@@ -3379,6 +3594,49 @@ fn preview_body(input: &str) -> &str {
         "/t" | "/tell" => rest.split_once(' ').map(|(_, m)| m).unwrap_or(""),
         _ => s,
     }
+}
+
+/// A thick segment. Corners match `GameUi::rect`: start edge, then the end edge.
+fn trail_segment(gu: &mut GameUi, a: [f32; 2], b: [f32; 2], ca: [f32; 4], cb: [f32; 4], wide: f32) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = dx.hypot(dy);
+    if len < 0.4 {
+        gu.rect(a[0] - wide / 2.0, a[1] - wide / 2.0, wide, wide, ca);
+        return;
+    }
+    let nx = -dy / len * (wide / 2.0);
+    let ny = dx / len * (wide / 2.0);
+    let side = |p: [f32; 2], s: f32| [p[0] + s * nx, p[1] + s * ny];
+    gu.quad([side(a, 1.0), side(a, -1.0), side(b, 1.0), side(b, -1.0)], [ca, ca, cb, cb]);
+}
+
+/// The command, cut with "..." once it is wider than the chip. The full string is returned when it fits.
+fn ellipsize(s: &str, max_w: f32, width: impl Fn(&str) -> f32) -> String {
+    if width(s) <= max_w {
+        return s.to_string();
+    }
+    const DOTS: &str = "...";
+    let mut kept = String::new();
+    for ch in s.chars() {
+        let next = format!("{kept}{ch}");
+        if width(&format!("{next}{DOTS}")) > max_w {
+            break;
+        }
+        kept = next;
+    }
+    if kept.is_empty() {
+        let mut cut = String::new();
+        for ch in s.chars() {
+            let next = format!("{cut}{ch}");
+            if width(&next) > max_w {
+                break;
+            }
+            cut = next;
+        }
+        return cut;
+    }
+    format!("{kept}{DOTS}")
 }
 
 fn fit_label(gu: &GameUi, s: &str, max_w: f32) -> String {
@@ -4284,10 +4542,10 @@ mod tests {
         m.swipe = true;
         m.press = Some(Kind::Char('e'));
         m.keys_overflow = true;
-        m.arm_swipe([10.0, 10.0]);
+        m.arm_swipe([10.0, 10.0], std::time::Instant::now());
         assert!(!m.swiping, "a scrolling keyboard keeps the drag for scrolling");
         m.keys_overflow = false;
-        m.arm_swipe([10.0, 10.0]);
+        m.arm_swipe([10.0, 10.0], std::time::Instant::now());
         assert!(m.swiping, "a keyboard that fits still swipes");
     }
 
@@ -5144,5 +5402,128 @@ mod tests {
         assert!((span - 160.0).abs() < 0.01, "that first sample does not zoom");
         m.apply(None, &mut cfg, &[Touch::Move { id: 2, pos: [220.0, 0.0] }], box_, box_, &mut span);
         assert!(span < 160.0, "the locked pair zooms on the next sample: {span}");
+    }
+
+    #[test]
+    fn a_chip_tap_sends_and_a_hold_edits() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let t0 = std::time::Instant::now();
+        let down = Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 };
+        let up = Touch::Up { id: 1, pos: [10.0, 10.0] };
+        let mut m = Model::new();
+        m.tab = 4;
+        m.recent = vec!["/sea all".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Recent(0)));
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        m.apply_at(None, &mut cfg, &[up], box_, box_, &mut span, t0 + std::time::Duration::from_millis(40));
+        assert_eq!(m.chip_did, 1, "a short lift sends");
+        assert!(!m.chip_edited);
+
+        let mut m = Model::new();
+        m.tab = 4;
+        m.recent = vec!["/sea all".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Recent(0)));
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(400));
+        assert_eq!(m.chip_did, 2, "holding the chip puts it in the line");
+        assert!(m.chip_edited);
+        m.apply_at(None, &mut cfg, &[up], box_, box_, &mut span, t0 + std::time::Duration::from_millis(420));
+        assert_eq!(m.chip_did, 2, "the lift after a hold does not send");
+
+        // A second finger is not a lift. The chip must not send.
+        let mut m = Model::new();
+        m.tab = 4;
+        m.recent = vec!["/logout".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Recent(0)));
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        m.apply_at(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 2, pos: [90.0, 10.0], tool: 1 }],
+            box_,
+            box_,
+            &mut span,
+            t0 + std::time::Duration::from_millis(40),
+        );
+        assert_eq!(m.chip_did, 0, "a second finger does not send the chip");
+
+        // A chip that is not a complete command is left in the line even on a tap.
+        let mut m = Model::new();
+        m.tab = 4;
+        m.pins = vec!["/echo hi".into()];
+        m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Pin(0)));
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        m.apply_at(None, &mut cfg, &[up], box_, box_, &mut span, t0 + std::time::Duration::from_millis(40));
+        assert_eq!(m.chip_did, 2);
+    }
+
+    #[test]
+    fn a_swipe_trail_keeps_the_last_600ms() {
+        let mut m = Model::new();
+        let t0 = std::time::Instant::now();
+        let ms = |n| std::time::Duration::from_millis(n);
+        m.trail = vec![[0.0, 0.0], [6.0, 0.0], [12.0, 0.0]];
+        m.trail_at = vec![t0, t0 + ms(200), t0 + ms(500)];
+        m.retain_trail(t0 + ms(600));
+        assert_eq!(m.trail.len(), 3, "a point 600 ms old is still on the line");
+        m.retain_trail(t0 + ms(601));
+        assert_eq!(m.trail, vec![[6.0, 0.0], [12.0, 0.0]]);
+        m.retain_trail(t0 + ms(200 + 601));
+        assert_eq!(m.trail, vec![[12.0, 0.0]]);
+        m.retain_trail(t0 + ms(500 + 600));
+        assert_eq!(m.trail, vec![[12.0, 0.0]], "a point exactly 600 ms old stays");
+        m.retain_trail(t0 + ms(500 + 601));
+        assert!(m.trail.is_empty() && m.trail_at.is_empty());
+    }
+
+    #[test]
+    fn a_faded_trail_still_decodes_the_whole_swipe() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swiping = true;
+        m.swipe_q = [0.0, 0.0];
+        m.swipe_p = [9.0, 0.0];
+        m.swipe_a = [0.5, 1.0];
+        m.swipe_key = 1.0;
+        let path = crate::client::swipe::trace("cure");
+        m.swipe_path = path.clone();
+        m.trail = vec![*path.last().unwrap()];
+        m.trail_at = vec![std::time::Instant::now()];
+        assert!(m.finish_swipe(true, true, None));
+        assert_eq!(m.search, "cure ");
+        assert!(m.trail.is_empty() && m.swipe_path.is_empty());
+    }
+
+    #[test]
+    fn a_swipe_highlights_the_key_under_the_finger_and_clears_on_lift() {
+        let mut m = Model::new();
+        m.tab = 4;
+        m.swipe = true;
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Char('q')));
+        m.hits.push(([30.0, 0.0, 20.0, 20.0], Kind::Char('w')));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        m.apply(None, &mut cfg, &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 }], box_, box_, &mut span);
+        assert!(m.under == Some(Kind::Char('q')));
+        assert!(m.swiping);
+        m.apply(None, &mut cfg, &[Touch::Move { id: 1, pos: [35.0, 10.0] }], box_, box_, &mut span);
+        assert!(m.under == Some(Kind::Char('w')));
+        assert!(m.trail.len() >= 2);
+        m.apply(None, &mut cfg, &[Touch::Up { id: 1, pos: [35.0, 10.0] }], box_, box_, &mut span);
+        assert!(m.under.is_none());
+        assert!(m.trail.is_empty(), "the line is cleared when the finger lifts");
+        assert!(!m.swiping);
+    }
+
+    #[test]
+    fn a_chip_label_is_the_command_cut_with_dots() {
+        let width = |s: &str| s.chars().count() as f32;
+        assert_eq!(super::ellipsize("/sea all", 20.0, width), "/sea all");
+        assert_eq!(super::ellipsize("/pcmd breakup", 8.0, width), "/pcmd...");
+        assert_eq!(super::ellipsize("/sea all", 2.0, width), "/s");
     }
 }

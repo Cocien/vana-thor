@@ -527,9 +527,13 @@ pub struct Config {
     #[serde(default)]
     pub thor_fps_migrated: bool,
     /// Companion keyboard: `/` commands pinned with a long press, newest first. A long press on a pin removes it.
+    /// The built-in set is written once, when this is still empty and [`thor_pins_ready`] is false.
     #[serde(default)]
     pub thor_pins: Vec<String>,
-    /// Companion keyboard: the last slash commands sent, newest first, at most 8.
+    /// The pin row has been seeded or the owner has edited it. Empty pins then stay empty.
+    #[serde(default)]
+    pub thor_pins_ready: bool,
+    /// Companion keyboard: the last short slash commands sent, newest first, at most 8.
     #[serde(default)]
     pub thor_recent: Vec<String>,
     /// How the gamepad moves focus onto the companion. 0 is Select+R3. Select is held back for about
@@ -922,6 +926,7 @@ impl Default for Config {
             second_screen_user: false,
             thor_fps_migrated: true,
             thor_pins: Vec::new(),
+            thor_pins_ready: false,
             thor_recent: Vec::new(),
             thor_focus_combo: 0,
             thor_handwriting: false,

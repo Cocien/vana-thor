@@ -921,8 +921,8 @@ pub(crate) fn gesture_from_batch(batch: Vec<TouchEv>, reset: bool) -> Vec<super:
 #[cfg(target_os = "android")]
 static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// A sent line whose first token is a `/` command, other than a chat channel. Hardware and companion
-/// Enter both come through here.
+/// A sent line that is a short `/` command (one argument word, or a macro target). Hardware and
+/// companion Enter both come through here.
 #[cfg(target_os = "android")]
 pub(super) fn note_command(line: &str) {
     let Some(cmd) = super::thor_logic::command_chip(line) else { return };
@@ -1363,6 +1363,12 @@ fn park_ink(model: &mut super::thor_ui::Model) {
 #[cfg(target_os = "android")]
 pub(super) fn append_pending_ink(world: &mut super::World) -> bool {
     let mut g = shared();
+    // A chip tap already replaced the line and queued this Enter. Handwriting is not part of it.
+    if g.model.bare_chip_send(&world.chat_input) {
+        let _ = take_ink();
+        g.model.drop_swipe_for_game_enter();
+        return true;
+    }
     if !g.model.handwriting {
         // A late result must not sit until the beta is turned on.
         let _ = take_ink();
