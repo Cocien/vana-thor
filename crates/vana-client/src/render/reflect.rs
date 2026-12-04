@@ -43,7 +43,7 @@ const FLAT: f32 = 0.95;
 const FACE_UP: f32 = 0.9;
 
 /// Whether a placed triangle faces up: every corner's normal, through the placement's matrix, points up.
-pub fn faces_up(m: &Mat4, normals: [[f32; 3]; 3]) -> bool {
+fn faces_up(m: &Mat4, normals: [[f32; 3]; 3]) -> bool {
     normals.iter().all(|n| m.transform_vector3(Vec3::from(*n)).normalize_or_zero().y < -FACE_UP)
 }
 

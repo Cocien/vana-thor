@@ -10,5 +10,5 @@
   mirrored in it (view_proj x mirror(h), its own uniform buffer, as the portraits' are) into a half-size layer with
   its own depth, cleared transparent. No plane: nothing drawn, the pass binds a transparent texel.
 - reflect.wgsl samples the layer (linear) at the pixel: water blends it over its colour with the ripples bending it
-  slightly and a weight of at least lift + 0.25.
+  slightly, at least CHARACTER (0.3) strong.
 - Tests: render::reflect::tests::planes_under_feet_and_the_mirror.
