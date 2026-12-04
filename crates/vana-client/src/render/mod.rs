@@ -5083,7 +5083,7 @@ impl ZoneRenderer {
     pub fn snap_sky(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> bool {
         let on = self.sky_veil_on();
         let format = self.color_format;
-        self.clouds.as_mut().is_some_and(|c| on && c.snap(gpu, encoder, tex, format))
+        self.clouds.as_mut().is_some_and(|c| c.snap(gpu, encoder, on.then_some(tex), format))
     }
 
     /// Retail's sky elements drawn since snap_sky put under the clouds, pixel by pixel (clouds::Clouds::veil), into

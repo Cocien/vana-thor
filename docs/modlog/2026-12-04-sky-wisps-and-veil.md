@@ -2,16 +2,17 @@
 
 - High wisps (Strong only; Look::wisp per weather, scaled by Cloud Amount, none at None): a thin second layer on a
   shell four times as high, streaks stretched along their own wind (veered 0.5 rad from the low one, drifting slower),
-  in patches, catching the sun's or moon's colour; drawn under the clouds in the same pass (alpha over alpha). Most in
+  in patches, in the sun's or moon's colour (no extra glow toward the sun: at sunset lit streaks read as beams); drawn under the clouds in the same pass (alpha over alpha). Most in
   wind, gales, hot spells and fair weather; few in rain, snow and storms (the deck hides them); none in fog.
 - The clouds stay in the zone pass (under the blended scenery, as before). Retail's sky elements are effects drawn
   later, so they are put under the clouds afterwards by a veil pass: before the effects draw the scene is copied
   (render::clouds::Clouds::snap), the sky's elements are drawn first (render::effects::sky_first), and at the effects
   draw's first break (SKY_BREAK) a full-screen pass blends the copy back over the scene by the clouds' own alpha
   (clouds.wgsl fs_veil): what the sky drew shows only where the clouds let it through, and where it drew nothing the
-  two are the same, so no depth test is needed and nothing else changes. With the clouds off nothing moves and no
-  copy is made.
-- The sky's elements: retail's sort keys of 10000 and more (census of La Theine, Ronfaure, Gustaberg, Sarutabaruta and
+  two are the same, so no depth test is needed and nothing else changes. The copy and the veil run only on frames
+  with a sky element drawn (render::effects::has_sky); with the clouds off nothing moves, no copy is made and the
+  copy's texture is freed. Everything else is keyed under the break whatever its key (water_first's infinite keys).
+- The sky's elements: weather-owned, with retail's sort keys of 10000 and more (census of La Theine, Ronfaure, Gustaberg, Sarutabaruta and
   Qufim: stars `star` / `sta1` 50000, cloud layers `cld1` / `cld2` 30000 and 40000, the moon `kasa` / `moon` and the
   sun `sun0` / `sun1` 20000) and the weather's `star` folder (its pole star `pole` is keyed by its view depth). The
   draw table clamps keys to 512, so they already come first, mixed only with effects farther than that.

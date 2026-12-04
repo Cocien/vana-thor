@@ -3120,12 +3120,26 @@ pub const SKY_BREAK: f32 = f32::MAX / 2.0;
 /// by its view depth). Retail's table already puts them in its first bucket (clamped to 512), mixed only with effects
 /// farther than that, which then come after the break.
 fn sky_first(fx: &Effects, items: Vec<(f32, u32)>) -> Vec<(f32, u32)> {
-    sky_first_by(items, |e| {
-        e & crate::fx::TRAIL_ITEM == 0
-            && fx.elems.get(e as usize).and_then(|c| c.as_ref()).is_some_and(|c| {
-                fx.insts.get(c.inst).and_then(|x| x.as_ref()).is_some_and(|x| x.star || c.key >= SKY_KEY && x.veil != 3)
-            })
+    sky_first_by(items, |e| e & crate::fx::TRAIL_ITEM == 0 && is_sky(fx, e as usize))
+}
+
+/// Whether element `e` is one of the sky's (sky_first): a weather's, keyed SKY_KEY or more but the sun's glow, or in
+/// its `star` folder.
+fn is_sky(fx: &Effects, e: usize) -> bool {
+    fx.elems.get(e).and_then(|c| c.as_ref()).is_some_and(|c| {
+        fx.insts.get(c.inst).and_then(|x| x.as_ref()).is_some_and(|x| {
+            matches!(x.owner, crate::fx::Owner::Weather(_)) && (x.star || c.key >= SKY_KEY && x.veil != 3)
+        })
     })
+}
+
+/// Whether any of the sky's elements (sky_first) is drawn this frame: only then is the scene kept for the Sky
+/// setting's veil (render/clouds.rs).
+pub fn has_sky(fx: &Effects) -> bool {
+    fx.elems
+        .iter()
+        .enumerate()
+        .any(|(e, c)| c.as_ref().is_some_and(|c| c.draw != Draw::None && !c.hidden) && is_sky(fx, e))
 }
 
 fn sky_first_by(items: Vec<(f32, u32)>, sky: impl Fn(u32) -> bool) -> Vec<(f32, u32)> {
@@ -3133,7 +3147,8 @@ fn sky_first_by(items: Vec<(f32, u32)>, sky: impl Fn(u32) -> bool) -> Vec<(f32, 
     for f in &mut first {
         f.0 = f32::MAX;
     }
-    first.extend(rest);
+    // The rest under the break whatever their key (water_first keys its sheets infinite).
+    first.extend(rest.into_iter().map(|(k, e)| (k.min(f32::MAX / 4.0), e)));
     first
 }
 
@@ -3151,9 +3166,10 @@ mod tests {
     fn clouds_break_after_the_sky() {
         use super::{SKY_BREAK, break_before, sky_first_by};
         // Retail's order: the sky (2, 4) clamped to 512 among a far effect (3), then nearer ones and a flare (7).
-        let items = vec![(512.0, 2), (512.0, 3), (512.0, 4), (80.0, 5), (10.0, 6), (0.0, 7)];
+        // A water sheet (1) water_first keyed infinite.
+        let items = vec![(f32::INFINITY, 1), (512.0, 2), (512.0, 3), (512.0, 4), (80.0, 5), (10.0, 6), (0.0, 7)];
         let out = sky_first_by(items, |e| e == 2 || e == 4);
-        assert_eq!(out.iter().map(|i| i.1).collect::<Vec<_>>(), [2, 4, 3, 5, 6, 7]);
+        assert_eq!(out.iter().map(|i| i.1).collect::<Vec<_>>(), [2, 4, 1, 3, 5, 6, 7]);
         // The clouds (break 0) then a faded actor at 50 (break 1).
         let breaks = [SKY_BREAK, 50.0];
         let mut next = 0;
@@ -3165,7 +3181,7 @@ mod tests {
             }
             drawn.push(e.to_string());
         }
-        assert_eq!(drawn, ["2", "4", "b0", "3", "5", "b1", "6", "7"]);
+        assert_eq!(drawn, ["2", "4", "b0", "1", "3", "5", "b1", "6", "7"]);
     }
 
     /// The reflection's view test: a sheet ahead, or one off to the side that still reaches the view's edge, may show;

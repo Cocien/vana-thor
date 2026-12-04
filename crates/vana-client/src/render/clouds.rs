@@ -719,15 +719,19 @@ impl Clouds {
     }
 
     /// Keeps the scene in `tex` as it is before retail's sky elements are drawn (veil puts them under the clouds),
-    /// read through a view of `format` (the format the clouds draw in). False, and nothing kept, when `tex` can't be
-    /// copied or `format` isn't one of its own.
+    /// read through a view of `format` (the format the clouds draw in). False, and nothing kept (the copy freed when
+    /// `tex` is None: the clouds don't show), when `tex` can't be copied or `format` isn't one of its own.
     pub fn snap(
         &mut self,
         gpu: &Gpu,
         encoder: &mut wgpu::CommandEncoder,
-        tex: &wgpu::Texture,
+        tex: Option<&wgpu::Texture>,
         format: wgpu::TextureFormat,
     ) -> bool {
+        let Some(tex) = tex else {
+            (self.snapped, self.before) = (false, None);
+            return false;
+        };
         let same = format == tex.format() || format.remove_srgb_suffix() == tex.format().remove_srgb_suffix();
         self.snapped = tex.usage().contains(wgpu::TextureUsages::COPY_SRC) && same;
         if !self.snapped {
@@ -1013,7 +1017,7 @@ mod tests {
             assert!(clouds.prepare(&gpu, Some(&fr), &s));
             let (tex, view) = filled(&gpu, size, |_, _| [100, 120, 140, 255]);
             let mut enc = gpu.device.create_command_encoder(&Default::default());
-            assert!(clouds.snap(&gpu, &mut enc, &tex, wgpu::TextureFormat::Rgba8Unorm));
+            assert!(clouds.snap(&gpu, &mut enc, Some(&tex), wgpu::TextureFormat::Rgba8Unorm));
             gpu.queue.submit([enc.finish()]);
             // A white star over the four centre pixels, after the snap.
             for (x, y) in [(31u32, 31u32), (32, 31), (31, 32), (32, 32)] {

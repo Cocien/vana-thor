@@ -2330,7 +2330,7 @@ fn main() -> Result<()> {
                             l.map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
                         eg.ps2_accuracy = enhanced::Enhanced::from_env().is_ok_and(|e| e.gated(caps).ps2_accuracy);
                         // Retail's sky elements under the Sky setting's clouds, as the client draws them.
-                        let veil = zr.snap_sky(gpu, enc, color_tex);
+                        let veil = render::effects::has_sky(&fx) && zr.snap_sky(gpu, enc, color_tex);
                         eg.sky_first = veil;
                         let ran = eg.draw_with_breaks(
                             gpu,

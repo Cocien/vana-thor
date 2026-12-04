@@ -85,7 +85,7 @@ fn wisps(ray: vec3<f32>, upc: f32) -> f32 {
     let s = c.shape.z * 0.4;
     let streak = textureSample(noise, nsamp, vec2<f32>(q.x * s * 0.3, q.y * s * 2.2) + c.high.xy).g;
     let patches = textureSample(noise, nsamp, p * s * 0.7 + c.high.yx * 0.5).r;
-    return smoothstep(0.45, 0.9, streak) * smoothstep(0.5, 0.78, patches);
+    return smoothstep(0.45, 0.9, streak) * smoothstep(0.42, 0.72, patches);
 }
 
 @fragment
@@ -169,8 +169,7 @@ fn clouds_at(ndc: vec2<f32>) -> vec4<f32> {
     // clouds where both show.
     if (c.high.z > 0.0) {
         let wa = wisps(ray, upc) * c.high.z * 0.22 * horizon;
-        let glow = pow(max(dot(ray, to_sun), 0.0), 6.0) * 0.25;
-        let wcol = mix(min(lit_col * (1.1 + glow), vec3<f32>(1.0)), behind, haze);
+        let wcol = mix(lit_col, behind, haze);
         let a = alpha + wa * (1.0 - alpha);
         col = (col * alpha + wcol * wa * (1.0 - alpha)) / max(a, 1e-4);
         alpha = a;

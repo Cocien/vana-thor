@@ -22519,10 +22519,10 @@ fn draw_scene(
     w.effects.set_sky_keep(1.0 - w.clouds.cover_share());
     // The sun's glow and the sun's and moon's lens flares (drawn over the clouds) dim by the cloud toward each: toward
     // where the effects put them (a voyage turns them), else the zone's light.
-    if let Some(l) = r.lighting.as_ref() {
-        let [sun, moon] = w.effects.sky_dirs();
-        w.clouds.veil_step(sun.unwrap_or(-l.two[0]), moon.unwrap_or(-l.two[2]), dt);
-    }
+    // With no light (no sky) the veils ease off (toward below the horizon: no cloud there).
+    let [sun, moon] = w.effects.sky_dirs();
+    let two = r.lighting.as_ref().map_or([glam::Vec3::NEG_Y; 4], |l| l.two);
+    w.clouds.veil_step(sun.unwrap_or(-two[0]), moon.unwrap_or(-two[2]), dt);
     w.effects.set_sky_veil(w.clouds.veil);
     r.set_clouds(&gfx.gpu, w.clouds);
     // FUN_1001d240's helper target for faded actors (drawn opaque, then blended as one quad), composited after the
@@ -22798,7 +22798,7 @@ fn draw_effects(
         // The Sky setting's clouds (render/clouds.rs, ours): retail's sky elements (the stars, the moon) drawn first
         // and put under the clouds pixel by pixel at the first break, keyed SKY_BREAK (effects::sky_first), from the
         // scene kept before them.
-        let veil = r.snap_sky(&gfx.gpu, &mut fg.encoder, &scene_tex);
+        let veil = crate::render::effects::has_sky(&w.effects) && r.snap_sky(&gfx.gpu, &mut fg.encoder, &scene_tex);
         let sky = usize::from(veil);
         let keys: Vec<f32> =
             veil.then_some(crate::render::effects::SKY_BREAK).into_iter().chain(late.iter().map(|p| p.0)).collect();
