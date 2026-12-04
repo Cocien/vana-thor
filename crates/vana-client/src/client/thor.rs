@@ -500,10 +500,14 @@ fn auto_scan_tick(at: &mut Option<Instant>, w: &mut super::World, secs: u16, map
 /// For the auto scan only: a track asked for or running. An ask the server has not confirmed within 2 s is gone
 /// (it refuses silently; the same 2 s rule as the modern panel), so it no longer holds auto scans until zoning.
 #[cfg(any(test, target_os = "android"))]
+/// How long an unconfirmed track ask keeps auto scans off.
+const TRACK_ASK_HOLD_SECS: f32 = 10.0;
+
 fn track_held(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
     scan.track.index != 0
         && (scan.tracking().is_some()
-            || scan.asked.is_none_or(|t| now.saturating_duration_since(t).as_secs_f32() < 2.0))
+            // 10 s, not extras.rs's 2 s: an auto scan resets the track, so a slow link's late confirm must still land.
+            || scan.asked.is_none_or(|t| now.saturating_duration_since(t).as_secs_f32() < TRACK_ASK_HOLD_SECS))
 }
 
 /// The silent auto scan's c2s 0x0F4, through the client's own `start` (a fresh list), marked silent. The last list
@@ -2318,10 +2322,10 @@ mod tests {
         scan.track(0x45);
         let asked = scan.asked.expect("asked");
         let at = |s: f32| asked + std::time::Duration::from_secs_f32(s);
-        assert!(track_held(&scan, at(1.9)), "still waiting for the server");
-        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), at(1.9)), None);
-        assert!(!track_held(&scan, at(2.0)), "no confirmation in 2 s: gone");
-        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), at(2.0)).map(|p| p.0), Some(0x0F4));
+        assert!(track_held(&scan, at(9.9)), "still waiting for the server (a slow link confirms late)");
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), at(9.9)), None);
+        assert!(!track_held(&scan, at(10.0)), "no confirmation in 10 s: gone");
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0), at(10.0)).map(|p| p.0), Some(0x0F4));
         // Confirmed later than that: held again.
         let mut scan = Scan::default();
         scan.track(0x45);
