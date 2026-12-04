@@ -510,6 +510,12 @@ pub struct Instance {
     /// One of the weather's cloud layers over the sky (Registry::sky_layer): faded by Effects::sky_keep while the
     /// Sky setting's clouds (render/clouds.rs, ours) are drawn in its place.
     pub sky_layer: bool,
+    /// The sun's (1) or the moon's (2) lens flare among the weather's effects (sky_flare), dimmed by
+    /// Effects::sky_veil while the Sky setting's clouds cover them; 0 for anything else.
+    pub veil: u8,
+    /// In a weather's `star` folder (the stars, and the pole star whose key is its view depth): drawn under the Sky
+    /// setting's clouds with the sky's elements (render::effects::sky_first; ours).
+    pub star: bool,
     /// Oldest first (the first is the one `model_hide` and `ramp_light` take); deaths are mostly at the front.
     pub live: std::collections::VecDeque<u32>,
     pub finished: bool,
@@ -802,6 +808,32 @@ pub struct Audit {
     /// Attachments started: (mode, caster point, target point), and modes that placed nothing.
     pub attach: std::collections::BTreeMap<(u8, u16, u16), u32>,
     pub no_attach: std::collections::BTreeMap<u8, u32>,
+}
+
+/// How much of instance `x` shows under the Sky setting's clouds (ours): its weather weight (`keep` for retail's own
+/// cloud layers, else 1) and its lens flare's share (1 less the sun's or the moon's veil for theirs, else 1; slot
+/// VEIL).
+fn sky_keep_of(x: &Instance, keep: f32, veil: [f32; 2]) -> (f32, f32) {
+    let w = if x.sky_layer { keep } else { 1.0 };
+    let v = match x.veil {
+        1 => 1.0 - veil[0],
+        2 => 1.0 - veil[1],
+        _ => 1.0,
+    };
+    (w, v)
+}
+
+/// Whether weather generator `g` is the sun's (1) or the moon's (2) lens flare: a flare (draw kind 0x39) held at the
+/// sun (attach mode 0x0e: `lf01`, `lf02`) or the moon (0x0f: `kas1`), else 0. The sun's and moon's discs and the
+/// stars (sort keys 20000 and 50000) are drawn under the clouds instead (render::effects::sky_first); the flares
+/// (-10000) draw last, over everything (census of La Theine, Ronfaure, Gustaberg, Sarutabaruta and Qufim, 2026-12-04).
+fn sky_flare(g: &crate::dat::generator::Generator) -> u8 {
+    let flare = g.template().is_some_and(|op1| op1.byte(0x21) == 0x39);
+    match g.attach_mode() {
+        0x0e if flare => 1,
+        0x0f if flare => 2,
+        _ => 0,
+    }
 }
 
 impl Registry {
@@ -1149,6 +1181,8 @@ pub struct Effects {
     /// How much of the weather's cloud layers over the sky still shows (Instance::sky_layer): 1 but while the Sky
     /// setting's clouds are drawn (render/clouds.rs, ours).
     sky_keep: f32,
+    /// How much of the sun's and of the moon's lens flares the Sky setting's clouds hide (Instance::veil; ours).
+    sky_veil: [f32; 2],
     tasks: Vec<Option<sched::Task>>,
     /// The tasks being run, outermost first (their slots are empty meanwhile; a task an op creates runs inside its
     /// creator's step).
@@ -1447,6 +1481,7 @@ impl Effects {
             weather_serial: 0,
             weather_table: 0,
             sky_keep: 1.0,
+            sky_veil: [0.0; 2],
             tasks: Vec::new(),
             stepping: Vec::new(),
             list: Default::default(),
@@ -1927,6 +1962,12 @@ impl Effects {
         self.sky_keep = keep.clamp(0.0, 1.0);
     }
 
+    /// How much of the sun's and the moon's lens flares the Sky setting's clouds hide (0..1 each, Instance::veil;
+    /// render/clouds.rs Sky::veil, ours): the flares draw last, over everything, so the clouds can't cover them.
+    pub fn set_sky_veil(&mut self, veil: [f32; 2]) {
+        self.sky_veil = veil.map(|v| v.clamp(0.0, 1.0));
+    }
+
     /// FUN_1018d0e0: the tag of weather `number` in the zone object's table (+0x1d8).
     pub fn weather_tag(&self, number: u16) -> &'static str {
         crate::dat::weather::table_tag(self.weather_table, number)
@@ -2259,6 +2300,8 @@ impl Effects {
             de |= 0x83;
         }
         let sky_layer = in_weat && self.reg.sky_layer(src.0, &g);
+        let veil = if in_weat { sky_flare(&g) } else { 0 };
+        let star = in_weat && self.reg.libs[src.0].tree.path(src.1).contains(&crate::dat::generator::fourcc("star"));
         let mslot = self.alloc_slot();
         self.serial = self.serial.wrapping_add(1);
         let inst = Instance {
@@ -2293,6 +2336,8 @@ impl Effects {
             mslot,
             weather: 1.0,
             sky_layer,
+            veil,
+            star,
             live: Default::default(),
             finished: false,
             clone: false,
@@ -2382,6 +2427,7 @@ impl Effects {
             s[slot::SCALE_B + k] = 1f32.to_bits();
         }
         s[slot::WEATHER] = 1f32.to_bits();
+        s[slot::VEIL] = 1f32.to_bits();
         if let Some(i) = self.slot_free.pop() {
             self.slots[i as usize] = s;
             i
@@ -2391,7 +2437,8 @@ impl Effects {
         }
     }
 
-    fn put_slot(&mut self, i: u32, m: Option<Mat4>, a: Vec3, b: Vec3, weather: f32, size_scaled: bool) {
+    /// `weather`: the weather weight (slot WEATHER) and the sky flare's share (slot VEIL, ours).
+    fn put_slot(&mut self, i: u32, m: Option<Mat4>, a: Vec3, b: Vec3, (weather, veil): (f32, f32), size_scaled: bool) {
         let s = &mut self.slots[i as usize];
         let arr = m.unwrap_or(Mat4::IDENTITY).to_cols_array();
         for k in 0..16 {
@@ -2402,6 +2449,7 @@ impl Effects {
             s[slot::SCALE_B + k] = b[k].to_bits();
         }
         s[slot::WEATHER] = weather.to_bits();
+        s[slot::VEIL] = veil.to_bits();
         s[slot::SIZE_SCALED] = size_scaled as u32;
         s[slot::HAS_MATRIX] = m.is_some() as u32;
     }
@@ -2611,19 +2659,19 @@ impl Effects {
             // 0x1004b604 -> FUN_100496f0); a generator's own task runs before the elements (buckets 8 / 9).
             let in_elem = inst.driven.is_some();
             (self.emit_rank, self.emit_late) = (inst.rank, inst.past_elems);
-            let keep = if inst.sky_layer { self.sky_keep } else { 1.0 };
+            let (keep, veil) = sky_keep_of(inst, self.sky_keep, self.sky_veil);
             let (m, a, b, wgt, ss, ms) =
                 (inst.matrix, inst.scale_a, inst.scale_b, inst.weather * keep, inst.size_scaled, inst.mslot);
-            self.put_slot(ms, m, a, b, wgt, ss);
+            self.put_slot(ms, m, a, b, (wgt, veil), ss);
             for (place, run) in runs {
                 if let Some((m, a)) = place
                     && let Some(x) = self.insts[i].as_mut()
                 {
                     x.matrix = Some(m);
                     x.scale_a = a;
-                    let keep = if x.sky_layer { self.sky_keep } else { 1.0 };
+                    let (keep, veil) = sky_keep_of(x, self.sky_keep, self.sky_veil);
                     let (b, wgt, ss, ms) = (x.scale_b, x.weather * keep, x.size_scaled, x.mslot);
-                    self.put_slot(ms, Some(m), a, b, wgt, ss);
+                    self.put_slot(ms, Some(m), a, b, (wgt, veil), ss);
                 }
                 if run {
                     self.in_elem = in_elem;
@@ -3040,7 +3088,7 @@ impl Effects {
             let ms = self.alloc_slot();
             let ss = self.insts[inst].as_ref().is_some_and(|x| x.size_scaled);
             let (a, b) = cpu.snap_scale;
-            self.put_slot(ms, Some(m), a, b, 1.0, ss);
+            self.put_slot(ms, Some(m), a, b, (1.0, 1.0), ss);
             cpu.mslot = ms;
             cpu.frame = ms;
             elem.0[w::PARENT] = ms;
@@ -3135,10 +3183,10 @@ impl Effects {
                         // Its slot now, before it runs: a clone it emits at once reads this frame through it
                         // (FUN_100473f0 reads the generator's +0xa4 directly in retail).
                         if let Some(x) = self.insts[ci].as_ref() {
-                            let keep = if x.sky_layer { self.sky_keep } else { 1.0 };
+                            let (keep, veil) = sky_keep_of(x, self.sky_keep, self.sky_veil);
                             let (m, a, b, wgt, ss, ms) =
                                 (x.matrix, x.scale_a, x.scale_b, x.weather * keep, x.size_scaled, x.mslot);
-                            self.put_slot(ms, m, a, b, wgt, ss);
+                            self.put_slot(ms, m, a, b, (wgt, veil), ss);
                         }
                         self.update_instance(ci, f, acts);
                     }
@@ -3986,6 +4034,32 @@ fn sky_point(sun: bool, minute: f32, tilt: i16, eye: Vec3, voyage: Mat4) -> Vec3
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sun's and the moon's lens flares are found among La Theine's weather generators (lf01, lf02; kas1), and
+    /// nothing else there is: not the discs, the moon's halo, the stars or the cloud layers.
+    #[test]
+    fn sky_flares_are_the_sun_and_moon_flares() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let file = crate::dat::zone::file_id(102);
+        let Ok(lib) = index.read(file).and_then(|d| lib::Library::load(file, d)) else { return };
+        let weat = crate::dat::generator::fourcc("weat");
+        let mut found: std::collections::BTreeMap<String, u8> = Default::default();
+        for (n, node) in lib.tree.nodes.iter().enumerate() {
+            if node.kind != crate::dat::generator::kind::GENERATOR || !lib.tree.path(n).contains(&weat) {
+                continue;
+            }
+            let Some(g) = lib.generator(n) else { continue };
+            let v = sky_flare(g);
+            let name = node.name().trim_end_matches(['\0', ' ']).to_string();
+            let was = *found.entry(name.clone()).or_insert(v);
+            assert_eq!(was, v, "{name}");
+        }
+        for (name, want) in [("lf01", 1), ("lf02", 1), ("kas1", 2), ("sun0", 0), ("kasa", 0), ("moon", 0), ("star", 0)]
+        {
+            assert_eq!(found.get(name), Some(&want), "{name}: {found:?}");
+        }
+        assert_eq!(found.values().filter(|v| **v != 0).count(), 3, "{found:?}");
+    }
 
     /// Retail's element walk (task bucket 0xb, each new element at its front): newest first. Within one tick the
     /// elements were made where the walk reached what made them, so the later rank comes first; one generator's in

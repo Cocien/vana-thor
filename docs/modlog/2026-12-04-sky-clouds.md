@@ -37,5 +37,5 @@
   GPU 0.135 ms a frame Retail, 0.236 ms Subtle and Strong. Indoors and at Retail nothing is drawn.
 - zone-shot: `FFXI_SKY_CLOUDS=1|2` in FFXI_WEATHER's weather, the wind at FFXI_SKY_CLOCK seconds, the zone's wind
   from FFXI_SKY_ZONE and the amount from FFXI_SKY_AMOUNT; it prints the retail sky layers it fades.
-- Known limits (next PRs): no high wisps yet, the sun, moon and stars are not dimmed behind cloud, and water
-  reflections and the SSR sky fallback still show the cloudless dome.
+- Known limits (next PR): water reflections and the SSR sky fallback still show the cloudless dome. The high wisps
+  and the sun, moon and stars behind the clouds: docs/modlog/2026-12-04-sky-wisps-and-veil.md.

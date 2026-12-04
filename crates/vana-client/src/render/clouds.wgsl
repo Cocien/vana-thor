@@ -18,6 +18,9 @@ struct CloudU {
     sun: vec4<f32>,
     // rgb: the sun's or moon's colour (gamma).
     light: vec4<f32>,
+    // The high wisps (Strong): xy their offset (texture units, wrapped), z how many (0: none), w the way their wind
+    // blows (radians in x, z), which their streaks run along.
+    high: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> c: CloudU;
@@ -68,6 +71,23 @@ fn field(uv: vec2<f32>) -> f32 {
     return base * 0.6 + detail * 0.22 + morph * 0.18;
 }
 
+// The high wisps' layer, in layer heights above the eye (the clouds are at 1).
+const HIGH_H: f32 = 4.0;
+
+// The high wisps toward `ray` (up: its height over the horizon, clamped): thin streaks along their wind, in patches.
+fn wisps(ray: vec3<f32>, upc: f32) -> f32 {
+    let h = HIGH_H;
+    let t = sqrt(SHELL_R * SHELL_R * upc * upc + 2.0 * SHELL_R * h + h * h) - SHELL_R * upc;
+    let p = ray.xz * t / h;
+    let a = c.high.w;
+    // Along the wind (x) stretched, across it (y) tight.
+    let q = vec2<f32>(p.x * cos(a) + p.y * sin(a), -p.x * sin(a) + p.y * cos(a));
+    let s = c.shape.z * 0.4;
+    let streak = textureSample(noise, nsamp, vec2<f32>(q.x * s * 0.12, q.y * s * 0.9) + c.high.xy).g;
+    let patches = textureSample(noise, nsamp, p * s * 0.18 + c.high.yx * 0.5).b;
+    return smoothstep(0.45, 0.9, streak) * smoothstep(0.38, 0.72, patches);
+}
+
 @fragment
 fn fs_clouds(in: CloudOut) -> @location(0) vec4<f32> {
     let far = c.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
@@ -93,6 +113,7 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4<f32> {
     dens = max(dens, c.shape.w * (0.78 + 0.22 * n));
     // How thick the cloud is above its edge: thick parts are dark beneath, thin ones let the light through.
     let thick = smoothstep(thr, thr + w * 2.5, n);
+    // Storm towers: the thickest parts, darker the deeper they go.
     let core = smoothstep(thr + w, thr + w * 3.0, n) * c.tone.y;
 
     // Light: on Strong the side toward the sun (where the field falls away toward it) is lit and the far side shaded.
@@ -120,11 +141,24 @@ fn fs_clouds(in: CloudOut) -> @location(0) vec4<f32> {
     let shade_col = (zen * 0.5 + hor * 0.25) * (1.0 - 0.6 * dark) * (1.0 - 0.45 * core);
     // The silver lining: thin edges toward the sun.
     let edge = (1.0 - dens) * pow(max(dot(ray, to_sun), 0.0), 10.0) * 0.5 * (1.0 - dark);
-    var col = mix(shade_col, lit_col, clamp(lit, 0.0, 1.0)) + lit_col * edge;
+    // The towers' tops keep less of the light too (lit only at their rims).
+    var col = mix(shade_col, lit_col * (1.0 - 0.2 * core), clamp(lit, 0.0, 1.0)) + lit_col * edge;
     // Toward the horizon the clouds go into the dome's own haze.
     let behind = dome(ray);
-    col = mix(col, behind, pow(1.0 - upc, 6.0) * 0.75);
-    let alpha = dens * smoothstep(0.02, 0.16, up) * c.tone.w * smoothstep(0.0, 0.05, c.tone.z + c.shape.w);
+    let haze = pow(1.0 - upc, 6.0) * 0.75;
+    col = mix(col, behind, haze);
+    let horizon = smoothstep(0.02, 0.16, up) * c.tone.w;
+    var alpha = dens * horizon * smoothstep(0.0, 0.05, c.tone.z + c.shape.w);
+    // The high wisps behind them (Strong; a uniform branch): thin, catching the sun's or moon's colour, under the
+    // clouds where both show.
+    if (c.high.z > 0.0) {
+        let wa = wisps(ray, upc) * c.high.z * 0.22 * horizon;
+        let glow = pow(max(dot(ray, to_sun), 0.0), 6.0) * 0.25;
+        let wcol = mix(min(lit_col * (1.1 + glow), vec3<f32>(1.0)), behind, haze);
+        let a = alpha + wa * (1.0 - alpha);
+        col = (col * alpha + wcol * wa * (1.0 - alpha)) / max(a, 1e-4);
+        alpha = a;
+    }
     let out = clamp(col, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(select(pow(out, vec3<f32>(2.2)), out, c.eye.w > 0.5), alpha);
 }

@@ -852,6 +852,9 @@ pub struct ZoneRenderer {
     /// The sky's clouds (render/clouds.rs): made at the first frame they show, and their state this frame.
     clouds: Option<clouds::Clouds>,
     cloud_sky: clouds::Sky,
+    /// The clouds are drawn by the effects draw (draw_clouds, at its sky break: over retail's sun, moon and stars,
+    /// under every other effect) and not in the zone pass.
+    pub clouds_after_sky: bool,
     pub fog_color: [f32; 3],
     /// Clear the colour target to the fog colour first (off to draw over something, e.g. the lobby art).
     pub clear_color: bool,
@@ -3659,6 +3662,7 @@ impl ZoneRenderer {
             encode_gamma: !color_format.is_srgb(),
             clouds: None,
             cloud_sky: Default::default(),
+            clouds_after_sky: false,
             fog_color: [0.55, 0.65, 0.8],
             clear_color: true,
             lighting: None,
@@ -5061,6 +5065,45 @@ impl ZoneRenderer {
     /// in dat::zone::SWAY_TAGS (None: the "suny" curves).
     /// The sky's clouds this frame (render/clouds.rs, client World::clouds); their pass is made the first time they
     /// show and kept.
+    /// The clouds over the scene in `color` (depth tested against `depth`, the scene's), when clouds_after_sky: the
+    /// effects draw calls it at its sky break (render::effects::SKY_BREAK). Nothing when none show this frame.
+    pub fn draw_clouds(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) {
+        let Some(c) = self.clouds.as_ref().filter(|_| self.clouds_late()) else { return };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("sky clouds"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: color,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        c.draw(&mut pass);
+    }
+
+    /// Whether this frame's clouds are drawn by the effects draw (draw_clouds) and show: render wrote their uniform
+    /// (clouds::uniform, with CloudFrame::of's dome and no fixed light, over a cleared target).
+    pub fn clouds_late(&self) -> bool {
+        self.clouds_after_sky
+            && self.clouds.is_some()
+            && self.clear_color
+            && self.cloud_sky.shows()
+            && self.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
+    }
+
     pub fn set_clouds(&mut self, gpu: &Gpu, sky: clouds::Sky) {
         self.cloud_sky = sky;
         if sky.shows() && self.clouds.is_none() {
@@ -5286,6 +5329,7 @@ impl ZoneRenderer {
             .as_ref()
             .and_then(|l| clouds::CloudFrame::of(vp, camera.eye, self.encode_gamma, l).filter(|_| self.clear_color));
         let clouds = self.clouds.as_ref().filter(|c| c.prepare(gpu, cloud_frame.as_ref(), &self.cloud_sky));
+        let clouds = clouds.filter(|_| !self.clouds_after_sky);
         let [r, g, b] = clear;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("zone"),

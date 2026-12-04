@@ -22517,6 +22517,12 @@ fn draw_scene(
         && !w.zone.is_some_and(crate::render::clouds::retail_sky_zone);
     w.clouds.step(w.effects.weather_tag(photo::weather(w)), w.zone, sky_want, dt, outdoors);
     w.effects.set_sky_keep(1.0 - w.clouds.cover_share());
+    // The sun's and the moon's lens flares (drawn last, over the clouds) dim by the cloud toward each.
+    if let Some(l) = r.lighting.as_ref() {
+        w.clouds.veil_step(-l.two[0], -l.two[2], dt);
+    }
+    w.effects.set_sky_veil(w.clouds.veil);
+    r.clouds_after_sky = true;
     r.set_clouds(&gfx.gpu, w.clouds);
     // FUN_1001d240's helper target for faded actors (drawn opaque, then blended as one quad), composited after the
     // effects (draw_effects' end) as retail's sorted transparent list puts them over what is behind them.
@@ -22606,7 +22612,10 @@ fn draw_effects(
     // Effect generators: CPU emission, the GPU update pass, then the elements over the scene.
     // Its pipelines are made while the zone still goes up (behind the loading indicator), not on the
     // first shown frame.
-    let Some(eg) = crate::render::effects::kept(cx.effects_gpu, &gfx.gpu, scene_fmt) else { return };
+    let Some(eg) = crate::render::effects::kept(cx.effects_gpu, &gfx.gpu, scene_fmt) else {
+        r.draw_clouds(&mut fg.encoder, &scene_raw, &scene_depth);
+        return;
+    };
     if let Some(l) = &new_lamps {
         eg.set_lamps(&gfx.gpu, &l.iter().map(|l| (l.pos, l.slot, l.template, l.colour)).collect::<Vec<_>>());
     }
@@ -22644,6 +22653,10 @@ fn draw_effects(
         }
     };
     let mut late_done = 0;
+    // The sky's clouds (render/clouds.rs, ours) go over retail's sky elements (the stars, the sun's and the moon's
+    // discs) and under every other effect: the first break, keyed SKY_BREAK, after the sky's (effects::sky_first).
+    let clouds_late = r.clouds_late();
+    let mut clouds_done = !clouds_late;
     if r.ready(&gfx.gpu) {
         let view = camera.view();
         let mut view_rot = view;
@@ -22788,11 +22801,17 @@ fn draw_effects(
         fg.mark("fx update");
         let (fog_color, fog) =
             r.lighting.as_ref().map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
-        let keys: Vec<f32> = late.iter().map(|p| p.0).collect();
+        let sky = usize::from(clouds_late);
+        let keys: Vec<f32> = clouds_late
+            .then_some(crate::render::effects::SKY_BREAK)
+            .into_iter()
+            .chain(late.iter().map(|p| p.0))
+            .collect();
+        eg.sky_first = clouds_late;
         // Water reflections (ours, render/reflect.rs) on the zone's effect water, drawn by the effects draw.
         eg.water = r.fx_water(&gfx.gpu, eg, &scene_depth);
         eg.ps2_accuracy = r.ps2_accuracy;
-        late_done = eg.draw_with_breaks(
+        let ran = eg.draw_with_breaks(
             &gfx.gpu,
             &mut fg.encoder,
             (&scene_raw, &scene_depth, bg),
@@ -22803,12 +22822,24 @@ fn draw_effects(
             fog_color,
             fog,
             &keys,
-            &mut |enc, i| late_one(&mut *r, enc, &late[i].1),
+            &mut |enc, i| {
+                if i < sky {
+                    r.draw_clouds(enc, &scene_raw, &scene_depth);
+                } else {
+                    late_one(&mut *r, enc, &late[i - sky].1)
+                }
+            },
         );
+        clouds_done |= ran > 0;
+        late_done = ran.saturating_sub(sky);
         eg.water = None;
+        eg.sky_first = false;
         fg.mark("fx draw");
     }
-    // Those nearer than every effect (or all of them, with no effects drawn).
+    // Those nearer than every effect (or all of them, with no effects drawn): the clouds first when no break drew them.
+    if !clouds_done {
+        r.draw_clouds(&mut fg.encoder, &scene_raw, &scene_depth);
+    }
     for (_, l) in late.iter().skip(late_done) {
         late_one(&mut *r, &mut fg.encoder, l);
     }

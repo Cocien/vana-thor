@@ -203,6 +203,9 @@ pub mod slot {
     /// Generator +0x37 low nibble != 0: the local matrix takes the size scale (FUN_10043f00).
     pub const SIZE_SCALED: usize = 25;
     pub const HAS_MATRIX: usize = 26;
+    /// Ours: how much of a sky lens flare shows under the Sky setting's clouds (1 but for the sun's and the moon's
+    /// flares while clouds cover them; render/flare.wgsl scales its visible count by it).
+    pub const VEIL: usize = 27;
 }
 
 /// One element's words.
@@ -360,6 +363,7 @@ pub fn wgsl_consts() -> String {
         ("S_WEATHER", slot::WEATHER),
         ("S_SIZE_SCALED", slot::SIZE_SCALED),
         ("S_HAS_MATRIX", slot::HAS_MATRIX),
+        ("S_VEIL", slot::VEIL),
     ] {
         c(n, v);
     }

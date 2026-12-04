@@ -2323,7 +2323,10 @@ fn main() -> Result<()> {
                         let (fog_color, fog) =
                             l.map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
                         eg.ps2_accuracy = enhanced::Enhanced::from_env().is_ok_and(|e| e.gated(caps).ps2_accuracy);
-                        eg.draw(
+                        // The sky's clouds over retail's sky elements and under the rest, as the client draws them.
+                        let late = zr.clouds_late();
+                        eg.sky_first = late;
+                        let ran = eg.draw_with_breaks(
                             gpu,
                             enc,
                             (color, depth, [color_tex.width(), color_tex.height()]),
@@ -2333,17 +2336,28 @@ fn main() -> Result<()> {
                             [crate::render::NEAR, crate::render::FAR],
                             fog_color,
                             fog,
+                            if late { &[render::effects::SKY_BREAK] } else { &[] },
+                            &mut |enc, _| zr.draw_clouds(enc, color, depth),
                         );
+                        if late && ran == 0 {
+                            zr.draw_clouds(enc, color, depth);
+                        }
                         eg.water = None;
+                        eg.sky_first = false;
                         Ok(())
                     };
                     // Twice: the effects write the point lights the scenery reads on the next frame.
+                    // The clouds go in the effects draw (its sky break), as the client draws them.
+                    let setup_fx = |g: &render::Gpu, r: &mut render::ZoneRenderer| {
+                        r.clouds_after_sky = true;
+                        setup(g, r)
+                    };
                     render::render_pngs_post(
                         &scene,
                         &[(&camera, out.as_path(), lighting), (&camera, out.as_path(), lighting)],
                         1600,
                         900,
-                        &setup,
+                        &setup_fx,
                         &mut post,
                     )?
                 }
