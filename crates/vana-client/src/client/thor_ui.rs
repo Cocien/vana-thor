@@ -810,6 +810,7 @@ impl Model {
             axes,
             &mut self.hold,
             self.tab,
+            self.chat.tab,
             self.write,
             self.web_focus,
             dt_ms,
@@ -930,7 +931,16 @@ impl Model {
             if let Wid::ChatTab(t) = ws[n].id {
                 self.chat.set_tab(t);
             } else if let Wid::ChatLine(i) = ws[n].id {
-                self.chat.cursor = Some(i as usize);
+                let idx = i as usize;
+                if self.chat.cursor != Some(idx) {
+                    self.chat.offer = false;
+                    // `step_line` already stops following a row that is not the newest. This
+                    // path has to as well, or the next sync puts the cursor back on the tail.
+                    if idx + 1 < self.chat.len() {
+                        self.chat.follow.follow = false;
+                    }
+                }
+                self.chat.cursor = Some(idx);
             }
         }
     }
@@ -1707,10 +1717,9 @@ impl Model {
             return;
         }
         self.chat.cursor = Some(idx);
+        // Leave follow alone. The picked row stays the reply target through `sync`, and the
+        // log keeps tracking the bottom until that row would leave the window.
         self.chat.offer = reply.is_some();
-        if self.chat.offer {
-            self.chat.follow.follow = false;
-        }
         self.focus = Some(super::thor_focus::Wid::ChatLine(i));
     }
 
@@ -5170,6 +5179,138 @@ mod tests {
         m.apply_pad(&[11], [0.0; 6], false, 0.016, None, &layout, &mut span);
         assert_eq!(m.tab, thor_logic::CHAT_TAB, "R1 on Chat changes channel");
         assert_eq!(m.chat.tab, 1);
+    }
+
+    #[test]
+    fn shoulders_leave_chat_from_the_end_channels() {
+        let layout = thor_logic::screen_layout([1280, 800], 2.0);
+        let mut span = 48.0;
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.set_tab(0);
+        m.apply_pad(&[8], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, 4, "L1 on the first channel leaves Chat for Keyboard");
+
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.set_tab(crate::client::thor_chat::BATTLE);
+        m.apply_pad(&[11], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, 5, "R1 on the last channel leaves Chat for Wiki");
+
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.set_tab(crate::client::thor_chat::SAY);
+        m.apply_pad(&[11], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, thor_logic::CHAT_TAB);
+        assert_eq!(m.chat.tab, crate::client::thor_chat::SHOUT);
+        m.apply_pad(&[], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        m.apply_pad(&[8], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, thor_logic::CHAT_TAB);
+        assert_eq!(m.chat.tab, crate::client::thor_chat::SAY);
+    }
+
+    #[test]
+    fn picking_a_reply_at_the_bottom_does_not_count_lines_still_on_screen() {
+        use crate::client::thor_chat::Reply;
+        let mut log = crate::client::combat::ChatLog::default();
+        log.push_mode("Raven>> hi".into(), [0x80; 4], false, 12, false, Some(("Raven".into(), 0)));
+        log.push_mode("A : after".into(), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        let tell = (0..m.chat.len())
+            .find(|i| matches!(m.chat.row(*i).and_then(|r| r.reply.clone()), Some(Reply::Tell(_))))
+            .unwrap();
+        let mut span = 48.0;
+        m.chat_pick(tell as u16, None, &mut span);
+        assert!(m.chat.offer);
+        assert!(m.chat.follow.follow, "a tap at the bottom keeps following");
+        assert_eq!(m.chat.follow.back, 0);
+        log.push_mode("(A) go".into(), [0x80; 4], false, 13, false, Some(("A".into(), 0)));
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert_eq!(m.chat.follow.fresh, 0, "the new party line is still on screen");
+        assert!(m.chat.follow.follow);
+        assert_eq!(m.chat.selected().and_then(|r| r.reply.clone()), Some(Reply::Tell("Raven".into())));
+        assert!(!m.pad_back(), "Back closes the offer");
+        assert!(!m.chat.offer);
+        assert!(m.chat.follow.follow, "Back left the log stuck off the bottom");
+        log.push_mode("A : later".into(), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert_eq!(m.chat.follow.fresh, 0);
+        assert!(m.chat.follow.follow);
+
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        let tell = (0..m.chat.len())
+            .find(|i| matches!(m.chat.row(*i).and_then(|r| r.reply.clone()), Some(Reply::Tell(_))))
+            .unwrap();
+        m.chat_pick(tell as u16, None, &mut span);
+        m.do_reply(None, &mut span, Reply::Tell("Raven".into()));
+        assert!(!m.chat.offer);
+        assert!(m.chat.follow.follow, "Reply left the log stuck off the bottom");
+    }
+
+    #[test]
+    fn moving_from_reply_onto_another_line_drops_the_offer() {
+        use crate::client::thor_chat::Reply;
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        let mut log = crate::client::combat::ChatLog::default();
+        log.push_mode("Raven>> hi".into(), [0x80; 4], false, 12, false, Some(("Raven".into(), 0)));
+        log.push_mode("(A) go".into(), [0x80; 4], false, 13, false, Some(("A".into(), 0)));
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        let tell = (0..m.chat.len())
+            .find(|i| matches!(m.chat.row(*i).and_then(|r| r.reply.clone()), Some(Reply::Tell(_))))
+            .unwrap();
+        let mut span = 48.0;
+        m.chat_pick(tell as u16, None, &mut span);
+        assert!(m.chat.offer);
+        m.focus = Some(Wid::ChatReply);
+        let layout = thor_logic::screen_layout([1920, 1080], 2.0);
+        let ws = thor_focus::widgets(&layout, &m.focus_in());
+        assert!(ws.iter().any(|w| w.id == Wid::ChatReply));
+        m.chat_move(thor_focus::Dir::Up, &ws);
+        assert!(
+            matches!(m.focus, Some(Wid::ChatLine(_))),
+            "Up from Reply should land on a log line, focus {:?}",
+            m.focus
+        );
+        assert!(!m.chat.offer, "the reply followed the line the d-pad landed on");
+        assert_ne!(m.chat.cursor, Some(tell));
+        assert!(m.chat.follow.follow, "the bottom line is the newest, so the log still follows");
+    }
+
+    #[test]
+    fn moving_onto_an_older_line_stops_following() {
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        let layout = thor_logic::screen_layout([1920, 1080], 2.0);
+        let chrome = crate::client::thor_chat::chat_layout(&layout, layout.body, false, false);
+        let vis = crate::client::thor_chat::visible_rows(chrome.log[3]);
+        assert!(vis >= 4, "vis {vis}");
+        let mut log = crate::client::combat::ChatLog::default();
+        for i in 0..(vis + 8) {
+            log.push_mode(format!("line {i}"), [0x80; 4], false, 1, false, None);
+        }
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        m.chat.sync(&log, (0, false), chrome.log[2], vis, &mut measure);
+        assert!(m.chat.follow.follow);
+        let newest = m.chat.cursor.expect("a row");
+        m.focus = Some(Wid::Search);
+        let ws = thor_focus::widgets(&layout, &m.focus_in());
+        m.chat_move(thor_focus::Dir::Down, &ws);
+        let landed = m.chat.cursor.expect("a line");
+        assert!(matches!(m.focus, Some(Wid::ChatLine(_))), "focus {:?}", m.focus);
+        assert!(landed < newest, "down from Find landed on {landed}, newest {newest}");
+        assert!(!m.chat.follow.follow);
+        let (first, _) = m.chat.window();
+        log.push_mode("later".into(), [0x80; 4], false, 1, false, None);
+        m.chat.sync(&log, (0, false), chrome.log[2], vis, &mut measure);
+        assert_eq!(m.chat.cursor, Some(landed), "the next line put the cursor back on the tail");
+        assert_eq!(m.chat.window().0, first, "the reading place chased the new line");
     }
 
     #[test]

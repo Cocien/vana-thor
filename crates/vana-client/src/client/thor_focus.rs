@@ -101,7 +101,7 @@ pub enum Cmd {
     Web(Dir),
     WebOpen,
     Scroll(f32, f32),
-    /// L1 / R1 on the chat tab: the previous or next channel.
+    /// L1 / R1 on a chat channel. All's L1 and Battle's R1 are `Tab`, so the shoulders can leave Chat.
     Channel(i8),
 }
 
@@ -541,6 +541,7 @@ pub fn commands(
     axes: [f32; 6],
     hold: &mut Hold,
     tab: u8,
+    channel: u8,
     write: bool,
     web: bool,
     dt_ms: u32,
@@ -589,11 +590,14 @@ pub fn commands(
         return out;
     }
     let chat = tab == thor_logic::CHAT_TAB;
+    let last = super::thor_chat::N as u8 - 1;
     if edge(8) {
-        out.push(if chat { Cmd::Channel(-1) } else { Cmd::Tab(-1) });
+        // L1 on the first channel leaves Chat. Any later channel steps backward.
+        out.push(if chat && channel > 0 { Cmd::Channel(-1) } else { Cmd::Tab(-1) });
     }
     if edge(11) {
-        out.push(if chat { Cmd::Channel(1) } else { Cmd::Tab(1) });
+        // R1 on the last channel leaves Chat. Any earlier channel steps forward.
+        out.push(if chat && channel < last { Cmd::Channel(1) } else { Cmd::Tab(1) });
     }
     if edge(0) {
         out.push(Cmd::Back);
@@ -1138,6 +1142,58 @@ mod tests {
                 assert!(ok, "{label} {d:?} {:?} -> {:?}", ws[i].id, ws[n].id);
             }
         }
+    }
+
+    #[test]
+    fn chat_shoulders_leave_from_the_end_channels() {
+        let axes = [0.0; 6];
+        let mut hold = Hold::fresh();
+        let l1 = commands(&[8], &[], axes, &mut hold, thor_logic::CHAT_TAB, 0, false, false, 16);
+        assert!(l1.contains(&Cmd::Tab(-1)), "{l1:?}");
+        assert!(!l1.iter().any(|c| matches!(c, Cmd::Channel(_))));
+        let mut hold = Hold::fresh();
+        let r1 = commands(
+            &[11],
+            &[],
+            axes,
+            &mut hold,
+            thor_logic::CHAT_TAB,
+            crate::client::thor_chat::BATTLE,
+            false,
+            false,
+            16,
+        );
+        assert!(r1.contains(&Cmd::Tab(1)), "{r1:?}");
+        assert!(!r1.iter().any(|c| matches!(c, Cmd::Channel(_))));
+        let mut hold = Hold::fresh();
+        let mid = commands(
+            &[11],
+            &[],
+            axes,
+            &mut hold,
+            thor_logic::CHAT_TAB,
+            crate::client::thor_chat::SAY,
+            false,
+            false,
+            16,
+        );
+        assert!(mid.contains(&Cmd::Channel(1)), "{mid:?}");
+        let mut hold = Hold::fresh();
+        let back = commands(
+            &[8],
+            &[],
+            axes,
+            &mut hold,
+            thor_logic::CHAT_TAB,
+            crate::client::thor_chat::SAY,
+            false,
+            false,
+            16,
+        );
+        assert!(back.contains(&Cmd::Channel(-1)), "{back:?}");
+        let mut hold = Hold::fresh();
+        let other = commands(&[11], &[], axes, &mut hold, 4, 0, false, false, 16);
+        assert!(other.contains(&Cmd::Tab(1)), "{other:?}");
     }
 
     #[test]

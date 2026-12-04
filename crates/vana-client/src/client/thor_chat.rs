@@ -160,11 +160,18 @@ impl Board {
     }
 
     pub fn set_visible(&mut self, visible: usize) {
+        let before = self.rows_below();
+        let was_follow = self.follow.follow;
         self.visible = visible.max(1);
         // The page after sync can shrink (the Reply or "N new" row). Keep the picked line,
         // and scroll it into the new window instead of aiming Reply at whatever is left.
         if self.offer && self.cursor.is_some_and(|c| c < self.rows.len()) {
             self.reveal_row(self.cursor.unwrap());
+            // `fresh` was the hidden tail. A shorter log hides more of that tail, and a pin
+            // that has just left the bottom has to count the rows now sitting under it.
+            if !self.follow.follow && (was_follow || self.follow.fresh as usize == before) {
+                self.follow.fresh = u32::try_from(self.rows_below()).unwrap_or(u32::MAX);
+            }
             return;
         }
         self.clamp_cursor();
@@ -258,13 +265,19 @@ impl Board {
             self.rewrap_edited(chat, ks, stamps, width, measure);
             self.edits = edits;
         }
+        let at_append = self.rows.len();
         for k in self.covered_end..len {
             self.push_k(chat, k, stamps, width, measure);
         }
         self.covered_end = len;
         let total = self.rows.len();
+        // A quiet paint and an in-place rewrap already know how many rows were appended.
+        // Walking every wrapped row is the rebuild, where old indexes were thrown away.
+        let appended = total.saturating_sub(at_append);
         self.visible = visible.max(1);
-        let arrived = self.rows.iter().filter(|r| r.k >= end_before).count();
+        let arrived = arrived_count(rebuild, &self.rows, end_before, appended);
+        let placed = self.cursor;
+        let was_follow = self.follow.follow;
         if self.switched || query_changed {
             self.follow = Follow::bottom();
             self.cursor = total.checked_sub(1);
@@ -272,6 +285,7 @@ impl Board {
             self.switched = false;
         } else if !rebuild {
             note_append(&mut self.follow, arrived);
+            clamp_follow(&mut self.follow, total, self.visible);
             if self.follow.follow {
                 self.cursor = total.checked_sub(1);
             } else {
@@ -282,12 +296,18 @@ impl Board {
             self.cursor = total.checked_sub(1);
         } else {
             note_append(&mut self.follow, arrived);
-            let max_back = total.saturating_sub(self.visible);
-            self.follow.back = self.follow.back.min(max_back);
+            clamp_follow(&mut self.follow, total, self.visible);
             self.clamp_cursor();
         }
         if let Some((k, sub)) = keep {
-            if let Some(first) = self.rows.iter().position(|r| r.k == k) {
+            // The index still names that log line unless the rows were rebuilt.
+            let same = !rebuild && placed.is_some_and(|i| self.rows.get(i).is_some_and(|r| r.k == k));
+            if same {
+                self.cursor = placed;
+                if let Some(c) = self.cursor {
+                    self.reveal_row(c);
+                }
+            } else if let Some(first) = self.rows.iter().position(|r| r.k == k) {
                 let n = self.rows[first..].iter().take_while(|r| r.k == k).count();
                 if n == 0 {
                     self.offer = false;
@@ -300,6 +320,11 @@ impl Board {
             } else {
                 self.offer = false;
             }
+        }
+        // Following stays on until the pinned row would leave. Lines that then sit below the
+        // window are what "N new" counts, including when the shorter page did it with no new line.
+        if was_follow && !self.follow.follow {
+            self.follow.fresh = u32::try_from(self.rows_below()).unwrap_or(u32::MAX);
         }
         self.mark(len);
     }
@@ -550,6 +575,15 @@ impl Board {
         }
     }
 
+    fn rows_below(&self) -> usize {
+        let total = self.rows.len();
+        if total == 0 {
+            return 0;
+        }
+        let (first, n) = self.window();
+        total.saturating_sub(first + n)
+    }
+
     fn clamp_cursor(&mut self) {
         let total = self.rows.len();
         if total == 0 {
@@ -789,6 +823,16 @@ pub fn visible_rows(log_h: f32) -> usize {
     (log_h / LINE).floor().max(1.0) as usize
 }
 
+/// Rows that arrived on this paint. A rebuild has to look at log line numbers, because every
+/// wrapped row was just created. Anything else only appended past the old end.
+fn arrived_count(rebuild: bool, rows: &[Row], end_before: usize, appended: usize) -> usize {
+    if rebuild {
+        rows.iter().filter(|r| r.k >= end_before).count()
+    } else {
+        appended
+    }
+}
+
 fn note_append(s: &mut Follow, added: usize) {
     if added == 0 {
         return;
@@ -797,7 +841,20 @@ fn note_append(s: &mut Follow, added: usize) {
         s.back = 0;
         s.fresh = 0;
     } else {
+        // `back` counts rows up from the bottom. New rows have to join it, or the window slides.
         s.fresh = s.fresh.saturating_add(u32::try_from(added).unwrap_or(u32::MAX));
+        s.back = s.back.saturating_add(added);
+    }
+}
+
+fn clamp_follow(s: &mut Follow, total: usize, visible: usize) {
+    let max_back = total.saturating_sub(visible.max(1));
+    if s.back > max_back {
+        s.back = max_back;
+        if s.back == 0 {
+            s.follow = true;
+            s.fresh = 0;
+        }
     }
 }
 
@@ -1033,8 +1090,8 @@ mod tests {
         assert!(!f.follow && f.back == 3 && f.fresh == 0);
         note_append(&mut f, 2);
         assert_eq!(f.fresh, 2);
-        assert_eq!(f.back, 3, "scrolled view does not chase the new rows");
-        assert_eq!(first_row(&f, 22, 5), 22 - 5 - 3);
+        assert_eq!(f.back, 5, "the rows on screen stay put");
+        assert_eq!(first_row(&f, 22, 5), 12);
         scroll_rows(&mut f, 100, 22, 5);
         assert!(f.follow && f.fresh == 0 && f.back == 0);
         let mut board = Board::new();
@@ -1122,10 +1179,14 @@ mod tests {
         board.drag(LINE * 2.0 + 1.0);
         assert!(board.follow.back >= at + 2);
         assert!(!board.follow.follow);
+        let (first, _) = board.window();
+        let top = board.row(first).map(|r| r.text.clone());
         let back = board.follow.back;
         log.push_mode("newer".into(), [0x80; 4], false, 1, false, None);
         board.sync(&log, (0, false), 400.0, 3, &mut measure);
-        assert_eq!(board.follow.back, back);
+        assert_eq!(board.window().0, first, "the dragged place slid onto the new line");
+        assert_eq!(board.row(first).map(|r| r.text.clone()), top);
+        assert!(board.follow.back > back, "back {}", board.follow.back);
         assert!(board.follow.fresh >= 1);
         board.query = "newer".into();
         board.sync(&log, (0, false), 400.0, 3, &mut measure);
@@ -1307,6 +1368,185 @@ mod tests {
         assert!(dragged > 1.0, "the rail drag did not move, scroll {dragged}");
         board.reveal_tab(&rail);
         assert!((board.tab_scroll - dragged).abs() < 0.01, "the new clip must keep a later drag");
+    }
+
+    #[test]
+    fn a_scrolled_log_keeps_its_rows_when_lines_arrive() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..20 {
+            log.push_mode(format!("hist {i}"), [0x80; 4], false, 9, false, None);
+        }
+        board.sync(&log, (0, false), 400.0, 5, &mut measure);
+        board.drag(LINE * 6.0);
+        assert!(!board.follow.follow);
+        let (first, _) = board.window();
+        let top = board.row(first).unwrap().text.clone();
+        let back = board.follow.back;
+        for i in 0..10 {
+            log.push_mode(format!("new {i}"), [0x80; 4], false, 9, false, None);
+        }
+        board.sync(&log, (0, false), 400.0, 5, &mut measure);
+        assert_eq!(board.window().0, first, "the reading place slid toward the new rows");
+        assert_eq!(board.row(first).unwrap().text, top);
+        assert_eq!(board.follow.back, back + 10);
+        assert_eq!(board.follow.fresh, 10);
+    }
+
+    #[test]
+    fn a_pinned_row_counts_only_the_lines_that_fall_below() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..8 {
+            log.push_mode(format!("A : {i}"), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        }
+        board.sync(&log, (0, false), 400.0, 4, &mut measure);
+        assert!(board.follow.follow);
+        let (first, _) = board.window();
+        assert_eq!(first, 4);
+        board.cursor = Some(first);
+        board.offer = true;
+        for i in 0..3 {
+            log.push_mode(format!("B : {i}"), [0x80; 4], false, 9, false, Some(("B".into(), 0)));
+        }
+        board.sync(&log, (0, false), 400.0, 4, &mut measure);
+        assert!(board.row(board.cursor.unwrap()).is_some_and(|r| r.text.contains("A : 4")));
+        assert!(board.offer);
+        let (now, n) = board.window();
+        let c = board.cursor.unwrap();
+        assert!(c >= now && c < now + n, "pinned row {c} left the window {now}+{n}");
+        assert_eq!(board.follow.fresh, 3, "three lines fell below the pinned row");
+        assert!(!board.follow.follow);
+    }
+
+    #[test]
+    fn lines_still_in_the_window_are_not_counted_new() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..10 {
+            log.push_mode(format!("A : {i}"), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        }
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert_eq!(board.window().0, 4);
+        board.cursor = Some(6);
+        board.offer = true;
+        for i in 0..3 {
+            log.push_mode(format!("B : {i}"), [0x80; 4], false, 9, false, Some(("B".into(), 0)));
+        }
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert!(board.row(board.cursor.unwrap()).is_some_and(|r| r.text.contains("A : 6")));
+        let (now, n) = board.window();
+        assert!(board.row(now + n - 1).is_some_and(|r| r.text.contains("B : 1")));
+        assert_eq!(board.follow.fresh, 1, "two of the three new lines are still on screen");
+    }
+
+    #[test]
+    fn a_shorter_page_counts_lines_the_pin_pushes_below() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..12 {
+            log.push_mode(format!("A : {i}"), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        }
+        board.sync(&log, (0, false), 400.0, 8, &mut measure);
+        assert!(board.follow.follow);
+        let top = board.window().0;
+        board.cursor = Some(top);
+        board.offer = true;
+        board.set_visible(5);
+        assert!(!board.follow.follow, "the shorter page left the pin on the tail");
+        assert!(board.row(board.cursor.unwrap()).is_some_and(|r| r.text.contains(&format!("A : {top}"))));
+        let (now, n) = board.window();
+        let c = board.cursor.unwrap();
+        assert!(c >= now && c < now + n, "pin {c} left {now}+{n}");
+        let below = board.len() - (now + n);
+        assert!(below > 0);
+        assert_eq!(board.follow.fresh, below as u32, "fresh {}", board.follow.fresh);
+
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        for i in 0..10 {
+            log.push_mode(format!("A : {i}"), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        }
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        board.cursor = Some(board.window().0);
+        board.offer = true;
+        for i in 0..4 {
+            log.push_mode(format!("B : {i}"), [0x80; 4], false, 9, false, Some(("B".into(), 0)));
+        }
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert_eq!(board.follow.fresh, 4, "fresh {}", board.follow.fresh);
+        board.set_visible(4);
+        let (now, n) = board.window();
+        assert_eq!(board.follow.fresh, (board.len() - (now + n)) as u32, "the jump row hid more lines");
+        assert!(board.cursor.is_some_and(|c| c >= now && c < now + n));
+    }
+
+    #[test]
+    fn a_repaint_counts_only_rows_added_past_the_old_end() {
+        let rows: Vec<Row> = (0..40)
+            .map(|k| Row { k, text: format!("{k}"), colour: [0; 4], reply: None })
+            .collect();
+        // The old count kept every wrapped row with k >= end_before. On a no-rebuild paint
+        // that is the whole log when end_before is still 0, not the one row just appended.
+        let end_before = 0;
+        assert_eq!(rows.iter().filter(|r| r.k >= end_before).count(), rows.len());
+        assert_eq!(arrived_count(false, &rows, end_before, 1), 1);
+        assert_eq!(arrived_count(true, &rows, 38, 40), 2);
+    }
+
+    #[test]
+    fn an_old_line_growing_a_wrap_is_not_a_new_row() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..12 {
+            log.push_mode(format!("say {i}"), [0x80; 4], false, 9, false, None);
+        }
+        board.sync(&log, (0, false), 80.0, 4, &mut measure);
+        board.drag(LINE * 4.0);
+        assert!(!board.follow.follow);
+        assert_eq!(board.follow.fresh, 0);
+        let before = board.len();
+        let top = board.row(board.window().0).unwrap().text.clone();
+        log.set_text(0, "say 0 now wraps onto a second row because the panel is narrow".into());
+        board.sync(&log, (0, false), 80.0, 4, &mut measure);
+        assert!(board.len() > before, "the edit did not wrap, len {}", board.len());
+        assert_eq!(board.follow.fresh, 0, "a rewrap of an old line counted as new");
+        assert_eq!(board.row(board.window().0).unwrap().text, top);
+        let mid = board.window().0;
+        log.push_mode("say later".into(), [0x80; 4], false, 9, false, None);
+        board.sync(&log, (0, false), 80.0, 4, &mut measure);
+        assert_eq!(board.follow.fresh, 1, "fresh {}", board.follow.fresh);
+        assert_eq!(board.window().0, mid);
+        assert_eq!(board.row(mid).unwrap().text, top);
+    }
+
+    #[test]
+    fn a_quiet_sync_keeps_a_pinned_reply_without_counting_the_log() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..30 {
+            log.push_mode(format!("A : {i}"), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        }
+        log.push_mode("Raven>> hi".into(), [0x80; 4], false, 12, false, Some(("Raven".into(), 0)));
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        let tell = board.len() - 1;
+        board.cursor = Some(tell);
+        board.offer = true;
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert!(board.follow.follow);
+        assert_eq!(board.follow.fresh, 0);
+        assert_eq!(board.cursor, Some(tell));
+        assert_eq!(board.selected().and_then(|r| r.reply.clone()), Some(Reply::Tell("Raven".into())));
+        log.push_mode("(A) go".into(), [0x80; 4], false, 13, false, Some(("A".into(), 0)));
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert_eq!(board.follow.fresh, 0, "the new line is still on screen");
+        assert_eq!(board.selected().and_then(|r| r.reply.clone()), Some(Reply::Tell("Raven".into())));
     }
 
     fn tabs_along(rail: bool, span: f32) -> Chrome {
