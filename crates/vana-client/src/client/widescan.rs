@@ -63,6 +63,8 @@ impl Scan {
     /// FUN_100f9360: the packet to send. While the server's last list is still open, c2s 0x0F6 (tracking end);
     /// otherwise the store is cleared (results, tracking, list state) and c2s 0x0F4 asks for a new list.
     pub fn start(&mut self) -> u16 {
+        // Any start not marked silent afterwards is the player's: their list end must reach the map.
+        self.silent = false;
         if self.list_state == 1 {
             self.stop();
             return 0x0F6;
