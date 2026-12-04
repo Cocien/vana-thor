@@ -610,6 +610,17 @@ public final class ThorScreen {
      */
     private static native boolean nativeImeText(int seq, String text, boolean enter);
 
+    /**
+     * Gives up on line {@code seq}. True: it was still queued and is dropped, so it will never be taken and the
+     * text may be sent again. False: a frame already has it and {@link #imeDone} is on the way.
+     */
+    private static native boolean nativeImeCancel(int seq);
+
+    /** No answer for a line this long: try to take it back ({@link #nativeImeCancel}). */
+    private static final long IME_WAIT_MS = 3000;
+    /** Still no answer although a frame had the line: stop waiting (the box opens again; the same text is not sent). */
+    private static final long IME_GIVE_UP_MS = 15000;
+
     /** No Android keyboard activity for this long while it is not seen on either screen: give keys back. */
     private static final long IME_IDLE_MS = 20000;
 
@@ -1108,11 +1119,15 @@ public final class ThorScreen {
         private long textAt;
         /** The IME was seen on the top screen (display 0) during this show. Its hiding there then closes ours. */
         private boolean topImeSeen;
-        /** The box's line waiting for Rust's answer (0 none), its text, and when it was sent. */
+        /** The box's line waiting for Rust's answer (0 none), its text, and when it was sent. The box is read-only meanwhile. */
         private int pendingSeq;
         private String pendingText = "";
         private long pendingAt;
-        private int nextSeq = 1;
+        /** A line given up on after a frame had it: its answer may still come, and the same text is not sent again. */
+        private int lateSeq;
+        private String lateText = "";
+        /** Shared by every Screen, so an answer for an old Screen's line never matches a new one's. UI thread only. */
+        private static int nextSeq = 1;
         /** Last typing, Enter or tap in the box: the idle release counts from here. */
         private long fieldUsedAt;
         /** Set while a key is being handed to the activity, so that path cannot call back in here. */
@@ -1484,12 +1499,21 @@ public final class ThorScreen {
                     && c.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO;
         }
 
-        /** Rust's answer for line {@code seq}. Taken: that text leaves the box (anything typed since stays). */
+        /**
+         * Rust's answer for line {@code seq}. Taken: that text leaves the box (anything typed since stays). An
+         * answer for a line given up on still counts while the box starts with its text.
+         */
         void onImeDone(int seq, boolean taken) {
-            if (seq != pendingSeq) {
+            String text;
+            if (seq != 0 && seq == pendingSeq) {
+                text = pendingText;
+                pendingSeq = 0;
+            } else if (seq != 0 && seq == lateSeq) {
+                text = lateText;
+                lateSeq = 0;
+            } else {
                 return;
             }
-            pendingSeq = 0;
             if (field == null) {
                 return;
             }
@@ -1498,12 +1522,51 @@ public final class ThorScreen {
                 return;
             }
             String cur = field.getText() == null ? "" : field.getText().toString();
-            if (cur.equals(pendingText)) {
+            if (cur.equals(text)) {
                 field.setText("");
-            } else if (cur.startsWith(pendingText)) {
-                field.setText(cur.substring(pendingText.length()));
+            } else if (cur.startsWith(text)) {
+                field.setText(cur.substring(text.length()));
                 field.setSelection(field.length());
             }
+        }
+
+        /**
+         * A line without an answer for {@link #IME_WAIT_MS}: take it back if no frame has it yet (then the box
+         * opens and Enter sends it again). If a frame has it, its answer is on the way; after
+         * {@link #IME_GIVE_UP_MS} stop waiting, but remember it so its text is not sent twice.
+         */
+        private void expirePending() {
+            if (pendingSeq == 0) {
+                return;
+            }
+            long age = android.os.SystemClock.uptimeMillis() - pendingAt;
+            if (age < IME_WAIT_MS) {
+                return;
+            }
+            if (nativeImeCancel(pendingSeq)) {
+                logi("android keyboard: line not answered in time; taken back, kept in the box");
+                pendingSeq = 0;
+            } else if (age >= IME_GIVE_UP_MS) {
+                logw("android keyboard: no answer for a line a frame had; box open again");
+                lateSeq = pendingSeq;
+                lateText = pendingText;
+                pendingSeq = 0;
+            }
+        }
+
+        private void watchPending(final int seq, long delay) {
+            if (field == null) {
+                return;
+            }
+            field.postDelayed(() -> {
+                if (seq != pendingSeq) {
+                    return;
+                }
+                expirePending();
+                if (seq == pendingSeq) {
+                    watchPending(seq, IME_GIVE_UP_MS - IME_WAIT_MS);
+                }
+            }, delay);
         }
 
         private void ensureField() {
@@ -1521,6 +1584,9 @@ public final class ThorScreen {
             field.setHint("Type here");
             field.setBackgroundColor(0xC0101018);
             field.setPadding(16, 0, 16, 0);
+            // Read-only while a line waits for Rust's answer, so the text taken out is exactly what was sent.
+            field.setFilters(new android.text.InputFilter[] {(src, start, end, dest, dstart, dend) ->
+                    pendingSeq != 0 ? dest.subSequence(dstart, dend) : null});
             field.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
                 float px = Math.max(12f, (b - t) * 0.45f);
                 if (Math.abs(field.getTextSize() - px) > 0.5f) {
@@ -1589,19 +1655,24 @@ public final class ThorScreen {
             }
             long now = android.os.SystemClock.uptimeMillis();
             fieldUsedAt = now;
-            // One line at a time. An answer normally comes within a frame; after 3 s give up waiting for it.
-            if (pendingSeq != 0 && now - pendingAt < 3000) {
+            // One line at a time, and never one Rust could still take: a new seq only once the last is answered
+            // or taken back.
+            expirePending();
+            if (pendingSeq != 0) {
                 return;
             }
             String text = field.getText() == null ? "" : field.getText().toString();
             if (text.isEmpty() && !enter) {
                 return;
             }
+            if (lateSeq != 0 && text.equals(lateText)) {
+                logi("android keyboard: that line may still be sent; not sending it twice");
+                return;
+            }
             int seq = nextSeq++;
             if (nextSeq <= 0) {
                 nextSeq = 1;
             }
-            pendingSeq = 0;
             if (!nativeImeText(seq, text, enter)) {
                 logi("android keyboard: line refused (no chat line here); kept in the box");
                 return;
@@ -1609,6 +1680,7 @@ public final class ThorScreen {
             pendingSeq = seq;
             pendingText = text;
             pendingAt = now;
+            watchPending(seq, IME_WAIT_MS + 100);
         }
 
         private void ensureWeb() {

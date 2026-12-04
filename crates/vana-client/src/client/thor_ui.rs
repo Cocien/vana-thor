@@ -138,6 +138,17 @@ enum Kind {
     Swipe(u8),
 }
 
+/// A line from Android's keyboard, sorted before anything changes (`Model::ime_line`).
+#[derive(Debug, PartialEq)]
+enum ImeLine {
+    /// Nothing but blanks while Tell asks for a name.
+    Blank,
+    /// The first word is not a name (letters only, up to 15).
+    BadName,
+    /// Goes to the chat line. `name`: a tell name that came with it; `msg` may then be empty.
+    Send { name: Option<String>, msg: String },
+}
+
 /// The Keyboard tab's Android text box, as sent to Java (`setImeField`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImeCmd {
@@ -1555,11 +1566,14 @@ impl Model {
                     // Android keyboard: Tell asks for the name again.
                     self.ime_tell_to = None;
                     self.ime_note = "";
-                } else if let Some(world) = w {
+                } else {
+                    // Also with no World yet: a tell name left asked for would swallow the next lines.
                     self.tell = None;
-                    let prefix = [" /say ", "/party ", "/linkshell ", "/linkshell2 ", "/shout "][c as usize];
-                    super::chat_prefix(world, prefix.trim_start());
-                    world.typing = true;
+                    if let Some(world) = w {
+                        let prefix = [" /say ", "/party ", "/linkshell ", "/linkshell2 ", "/shout "][c as usize];
+                        super::chat_prefix(world, prefix.trim_start());
+                        world.typing = true;
+                    }
                 }
             }
             Kind::Char(ch) => self.type_user_char(w, self.cased(ch)),
@@ -2437,44 +2451,46 @@ impl Model {
             }
             return true;
         }
-        let Some(world) = w else { return false };
-        let command = text.trim_start().starts_with('/');
-        let (name, msg) = if self.ime_asks_name() && !command {
-            let typed = self.tell.as_deref().map(str::trim).filter(|n| !n.is_empty());
-            // A blank line while the name is asked for: nothing to send, nothing lost.
-            let Some((n, m)) = thor_logic::ime_tell_split(typed, text) else { return true };
-            (Some(n), m)
-        } else {
-            (None, text.to_string())
-        };
-        if let Some(n) = name.as_deref()
-            && !thor_logic::tell_name_ok(n)
-        {
-            self.ime_note = "Name first: letters only, up to 15.";
-            return false;
-        }
-        // Check before changing anything: a held handwriting word refuses the whole line.
-        let saved = self.tell.take();
-        let waits = !msg.is_empty() && self.line_key_waits(Some(&mut *world));
-        self.tell = saved;
-        if waits {
-            self.ink_note = self.hold_note();
-            return false;
-        }
-        self.ime_note = "";
-        if let Some(n) = name {
+        // A tell buffer only belongs to Tell asking for a name. Left over from another channel, it would
+        // swallow this line.
+        if !self.ime_asks_name() {
             self.tell = None;
-            self.ime_tell_to = Some(n);
-            if msg.trim().is_empty() {
-                // Just the name: the next line is the message.
-                self.clear_swipe_offer();
-                return true;
-            }
         }
-        if !msg.is_empty() {
-            if !self.prepare_line_key(Some(&mut *world)) {
+        let Some(world) = w else { return false };
+        let (name, msg) = match self.ime_line(text) {
+            // A blank line while the name is asked for: nothing to send, nothing lost.
+            ImeLine::Blank => return true,
+            ImeLine::BadName => {
+                self.ime_note = "Name first: letters only, up to 15.";
                 return false;
             }
+            ImeLine::Send { name, msg } => (name, msg),
+        };
+        let just_name = name.is_some() && msg.trim().is_empty();
+        // Check before changing anything: a held handwriting word refuses the whole line. The tell buffer is
+        // out of the way for the check, and put back if the line is refused.
+        let saved = self.tell.take();
+        if !just_name && !msg.is_empty() {
+            if self.line_key_waits(Some(&mut *world)) {
+                self.tell = saved;
+                self.ink_note = self.hold_note();
+                return false;
+            }
+            if !self.prepare_line_key(Some(&mut *world)) {
+                self.tell = saved;
+                return false;
+            }
+        }
+        // Taken. The buffer stays cleared: this line brought the name, or it is a command, which goes to the
+        // chat line and not into the name (the name is still asked for after it).
+        self.ime_note = "";
+        self.ime_take_line(name);
+        if just_name {
+            // Just the name: the next line is the message.
+            self.clear_swipe_offer();
+            return true;
+        }
+        if !msg.is_empty() {
             self.clear_swipe_offer();
             self.ime_channel(world, msg.trim_start().starts_with('/'));
             self.push_text(Some(&mut *world), &msg);
@@ -2483,6 +2499,30 @@ impl Model {
             self.enter(Some(world));
         }
         true
+    }
+
+    /// What a line from Android's keyboard is, before anything changes. A line starting with `/` is a command
+    /// even while Tell asks for a name.
+    fn ime_line(&self, text: &str) -> ImeLine {
+        let command = text.trim_start().starts_with('/');
+        if command || !self.ime_asks_name() {
+            return ImeLine::Send { name: None, msg: text.to_string() };
+        }
+        let typed = self.tell.as_deref().map(str::trim).filter(|n| !n.is_empty());
+        match thor_logic::ime_tell_split(typed, text) {
+            None => ImeLine::Blank,
+            Some((n, _)) if !thor_logic::tell_name_ok(&n) => ImeLine::BadName,
+            Some((n, m)) => ImeLine::Send { name: Some(n), msg: m },
+        }
+    }
+
+    /// A line was taken: the tell buffer is done with, and a name that came with the line is kept for the
+    /// following ones.
+    fn ime_take_line(&mut self, name: Option<String>) {
+        self.tell = None;
+        if let Some(n) = name {
+            self.ime_tell_to = Some(n);
+        }
     }
 
     /// Puts the selected channel in front of the line, as the companion's channel buttons do. A command line
@@ -3837,7 +3877,7 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::thor_logic;
-    use super::{Decide, InkCommit, Kind, Mark, Model, Touch, dot_shown, filter_ink};
+    use super::{Decide, ImeLine, InkCommit, Kind, Mark, Model, Touch, dot_shown, filter_ink};
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
 
@@ -5751,6 +5791,67 @@ mod tests {
         m.act(Kind::Channel(1), None, &mut span);
         assert!(!m.ime_asks_name());
         assert!(m.ime_preview(None).starts_with("Party: "));
+    }
+
+    #[test]
+    fn android_keyboard_command_while_tell_asks_for_a_name_is_a_command() {
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        let mut span = 1.0;
+        m.act(Kind::Channel(5), None, &mut span);
+        assert_eq!(m.ime_line("/wave"), ImeLine::Send { name: None, msg: "/wave".into() });
+        assert_eq!(m.ime_line("  /sit"), ImeLine::Send { name: None, msg: "  /sit".into() });
+        // Half a name typed on the companion's keys: still a command.
+        m.tell = Some("Bo".into());
+        assert_eq!(m.ime_line("/wave"), ImeLine::Send { name: None, msg: "/wave".into() });
+        // Taken: the buffer is cleared, so the command's text goes to the chat line, not into the name.
+        m.ime_take_line(None);
+        assert_eq!(m.tell, None);
+        m.push_text(None, "/wave");
+        assert_eq!(m.tell, None);
+        assert!(m.ime_asks_name(), "the name is still asked for after the command");
+        assert_eq!(m.ime_tell_to, None);
+    }
+
+    #[test]
+    fn android_keyboard_tell_lines_sort_before_any_change() {
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        let mut span = 1.0;
+        m.act(Kind::Channel(5), None, &mut span);
+        assert_eq!(m.ime_line("Bob hi there"), ImeLine::Send { name: Some("Bob".into()), msg: "hi there".into() });
+        assert_eq!(m.ime_line("Ann"), ImeLine::Send { name: Some("Ann".into()), msg: String::new() });
+        assert_eq!(m.ime_line("hello, there"), ImeLine::BadName);
+        assert_eq!(m.ime_line("   "), ImeLine::Blank);
+        // Sorting changes nothing; only a taken line commits the name.
+        assert_eq!(m.tell.as_deref(), Some(""));
+        assert_eq!(m.ime_tell_to, None);
+        m.ime_take_line(Some("Bob".into()));
+        assert_eq!((m.tell.as_deref(), m.ime_tell_to.as_deref()), (None, Some("Bob")));
+        assert!(!m.ime_asks_name());
+        assert_eq!(m.ime_line("Ann hi"), ImeLine::Send { name: None, msg: "Ann hi".into() });
+    }
+
+    #[test]
+    fn android_keyboard_other_channel_before_the_world_drops_the_tell_buffer() {
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        let mut span = 1.0;
+        m.act(Kind::Channel(5), None, &mut span);
+        assert_eq!(m.tell.as_deref(), Some(""));
+        // No World yet (title / character select): the tap still leaves Tell.
+        m.act(Kind::Channel(1), None, &mut span);
+        assert_eq!(m.tell, None, "later lines must not vanish into the name");
+        assert!(!m.ime_asks_name());
+        // A buffer left from elsewhere is dropped by the next line when Tell is not asking.
+        m.tell = Some("Bo".into());
+        assert!(!m.ime_asks_name());
+        assert!(!m.ime_input(None, "hello", true), "no World: refused");
+        assert_eq!(m.tell, None);
+        assert_eq!(m.ime_line("hello"), ImeLine::Send { name: None, msg: "hello".into() });
     }
 
     #[test]
