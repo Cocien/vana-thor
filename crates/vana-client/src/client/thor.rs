@@ -573,7 +573,14 @@ fn state_hash(
         2 => hash_party(h, w),
         3 => hash_items(h, w, model.bag),
         4 => hash_keys(h, w),
-        // Wiki: its quick links are the quest and mission titles in the log.
+        // Chat: the filtered log. Other tabs must not wake on battle text.
+        super::thor_logic::CHAT_TAB => {
+            h = mix(h, w.chat.len() as u64);
+            h = mix(h, w.chat.edits());
+            h = mix(h, w.chat.start() as u64);
+            mix(h, model.chat.bits())
+        }
+        // Wiki and GM: the quick links are the quest and mission titles in the log.
         _ => {
             use std::hash::{Hash, Hasher};
             let mut s = std::collections::hash_map::DefaultHasher::new();

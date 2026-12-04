@@ -12,7 +12,7 @@ const SLIDE_DP: f32 = 8.0;
 const WHITE: [u8; 4] = [0x80, 0x80, 0x80, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
-const TABS: [&str; 7] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM"];
+const TABS: [&str; 8] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat"];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -136,6 +136,10 @@ enum Kind {
     Cand(u8),
     /// One of the three swipe suggestions.
     Swipe(u8),
+    ChatTab(u8),
+    ChatLine(u16),
+    ChatReply,
+    ChatJump,
 }
 
 pub struct WikiCmd {
@@ -284,6 +288,7 @@ pub struct Model {
     map_tex: String,
     /// Companion item icons, oldest first, capped so a long session does not keep every icon.
     icons: Vec<String>,
+    pub(super) chat: super::thor_chat::Board,
 }
 
 /// What a commit of the pending word did.
@@ -453,6 +458,7 @@ impl Model {
             prev_pad: Vec::new(),
             map_tex: String::new(),
             icons: Vec::new(),
+            chat: super::thor_chat::Board::new(),
         }
     }
 
@@ -490,11 +496,12 @@ impl Model {
             h ^= phase as u64;
         }
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
+        h ^= self.chat.bits();
         if let Some(id) = self.focus {
             h ^= wid_bits(id);
         }
-        // The caret blinks on the keyboard only. The map tab stays idle while nothing else changes.
-        if self.tab == 4 || self.search_on {
+        // The caret blinks on the keyboard, and on Find. The map tab stays idle while nothing else changes.
+        if self.tab == 4 || self.search_on || self.finding() {
             let phase = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() / 500)
@@ -1141,6 +1148,7 @@ impl Model {
             axes,
             &mut self.hold,
             self.tab,
+            self.chat.tab,
             self.write,
             self.web_focus,
             dt_ms,
@@ -1148,8 +1156,12 @@ impl Model {
         self.prev_pad = buttons.to_vec();
         let ws = super::thor_focus::widgets(layout, &self.focus_in());
         let mut release = false;
+        let mut stick = false;
         for c in cmds {
             match c {
+                super::thor_focus::Cmd::Move(d) if self.tab == super::thor_logic::CHAT_TAB => {
+                    self.chat_move(d, &ws);
+                }
                 super::thor_focus::Cmd::Move(d) => {
                     let i = self.focus.and_then(|id| ws.iter().position(|w| w.id == id)).unwrap_or(0);
                     if let Some(n) = super::thor_focus::step(&ws, i, d) {
@@ -1158,19 +1170,17 @@ impl Model {
                 }
                 super::thor_focus::Cmd::Activate => self.activate(w.as_deref_mut(), span, layout, &ws),
                 super::thor_focus::Cmd::Back => release = self.pad_back(),
-                super::thor_focus::Cmd::Tab(d) => {
-                    let n = self.tab as i16 + d as i16;
-                    let n = if n < 0 {
-                        6
-                    } else if n > 6 {
-                        0
-                    } else {
-                        n as u8
-                    };
-                    self.act(Kind::Tab(n), w.as_deref_mut(), span);
+                super::thor_focus::Cmd::Tab(d) => self.shift_tab(d, w.as_deref_mut(), span),
+                super::thor_focus::Cmd::Channel(d) if self.tab == super::thor_logic::CHAT_TAB => {
+                    self.chat.cycle(d as i32);
+                    self.focus = Some(super::thor_focus::Wid::ChatTab(self.chat.tab));
                 }
+                super::thor_focus::Cmd::Channel(_) => {}
                 super::thor_focus::Cmd::Zoom(n) if self.tab == 0 => {
                     *span = super::thor::zoom_span(*span, n as f32);
+                }
+                super::thor_focus::Cmd::Zoom(n) if self.tab == super::thor_logic::CHAT_TAB => {
+                    self.chat.page(n as i32);
                 }
                 super::thor_focus::Cmd::Zoom(_) => {}
                 super::thor_focus::Cmd::Backspace => self.backspace(w.as_deref_mut()),
@@ -1185,10 +1195,25 @@ impl Model {
                     });
                 }
                 super::thor_focus::Cmd::WebOpen => self.wiki_key = Some(66),
-                super::thor_focus::Cmd::Scroll(rx, ry) => self.pad_scroll(rx, ry, dt),
+                super::thor_focus::Cmd::Scroll(rx, ry) => {
+                    if self.tab == super::thor_logic::CHAT_TAB {
+                        stick = true;
+                    }
+                    self.pad_scroll(rx, ry, dt);
+                }
             }
         }
+        // A released stick sends no Scroll (`|ry|` under 0.2). The page timer still has to start over,
+        // or the next flick waits out whatever the last hold left behind.
+        if !stick {
+            self.chat.page_ms = 0;
+        }
         release
+    }
+
+    fn shift_tab(&mut self, d: i8, w: Option<&mut super::World>, span: &mut f32) {
+        let n = super::thor_logic::step_frame(self.tab, d);
+        self.act(Kind::Tab(n), w, span);
     }
 
     fn pad_back(&mut self) -> bool {
@@ -1213,7 +1238,59 @@ impl Model {
             self.menu_open = false;
             return false;
         }
+        if self.tab == super::thor_logic::CHAT_TAB && self.chat.offer {
+            self.chat.offer = false;
+            return false;
+        }
+        if self.finding() {
+            self.chat.find = false;
+            return false;
+        }
         true
+    }
+
+    fn chat_move(&mut self, d: super::thor_focus::Dir, ws: &[super::thor_focus::Widget]) {
+        use super::thor_focus::{Dir, Wid};
+        self.follow_chat_focus();
+        let on_line = matches!(self.focus, None | Some(Wid::ChatLine(_)) | Some(Wid::List));
+        let vertical = matches!(d, Dir::Up | Dir::Down);
+        if vertical && on_line {
+            let delta = if matches!(d, Dir::Up) { -1 } else { 1 };
+            if self.chat.step_line(delta) {
+                if let Some(c) = self.chat.cursor.and_then(|i| u16::try_from(i).ok()) {
+                    self.focus = Some(Wid::ChatLine(c));
+                }
+                return;
+            }
+        }
+        let i = self.focus.and_then(|id| ws.iter().position(|w| w.id == id)).unwrap_or(0);
+        if let Some(n) = super::thor_focus::step(ws, i, d) {
+            self.focus = Some(ws[n].id);
+            if let Wid::ChatTab(t) = ws[n].id {
+                self.chat.set_tab(t);
+            } else if let Wid::ChatLine(i) = ws[n].id {
+                let idx = i as usize;
+                if self.chat.cursor != Some(idx) {
+                    self.chat.offer = false;
+                    // `step_line` already stops following a row that is not the newest. This
+                    // path has to as well, or the next sync puts the cursor back on the tail.
+                    if idx + 1 < self.chat.len() {
+                        self.chat.follow.follow = false;
+                    }
+                }
+                self.chat.cursor = Some(idx);
+            }
+        }
+    }
+
+    /// While the log is following, sync moves the cursor onto the newest row. The focus ring follows it.
+    fn follow_chat_focus(&mut self) {
+        if !matches!(self.focus, Some(super::thor_focus::Wid::ChatLine(_))) {
+            return;
+        }
+        if let Some(c) = self.chat.cursor.and_then(|i| u16::try_from(i).ok()) {
+            self.focus = Some(super::thor_focus::Wid::ChatLine(c));
+        }
     }
 
     fn activate(
@@ -1245,6 +1322,10 @@ impl Model {
                     self.act(k, w, span);
                 }
             }
+            Wid::ChatLine(i) => self.act(Kind::ChatLine(i), w, span),
+            Wid::ChatTab(t) => self.act(Kind::ChatTab(t), w, span),
+            Wid::ChatReply => self.act(Kind::ChatReply, w, span),
+            Wid::ChatJump => self.act(Kind::ChatJump, w, span),
             other => {
                 if let Some(k) = kind_of(other, self.pins.len()) {
                     self.act(k, w, span);
@@ -1254,7 +1335,9 @@ impl Model {
     }
 
     fn key_kind_at(&self, layout: &thor_logic::ScreenLayout, index: u16) -> Option<Kind> {
-        let (area, search) = if self.tab == 5 && self.search_on {
+        let (area, search) = if self.finding() {
+            (super::thor_chat::find_keys(layout.body, layout.target), true)
+        } else if self.tab == 5 && self.search_on {
             let wiki = thor_logic::wiki_layout(layout, self.links.len(), true, false);
             (wiki.keys.unwrap_or(layout.body), true)
         } else if self.ink_on() {
@@ -1282,7 +1365,8 @@ impl Model {
         if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
-            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) {
+            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) && self.tab != super::thor_logic::CHAT_TAB
+            {
                 let max = (self.list_len as f32 - self.list_rows).max(0.0);
                 self.scroll = (self.scroll - dy / self.row_h.max(1.0)).clamp(0.0, max);
             } else if self.tab == 0 && self.press.is_none() {
@@ -1314,6 +1398,8 @@ impl Model {
             Some(Kind::Tab(_)) if self.menu_open => {
                 self.menu_scroll = (self.menu_scroll - dy).clamp(0.0, self.menu_max);
             }
+            Some(Kind::ChatTab(_)) => self.chat.scroll_rail(dx, dy),
+            Some(Kind::ChatLine(_) | Kind::List) if self.tab == super::thor_logic::CHAT_TAB => self.chat.drag(dy),
             _ => {}
         }
     }
@@ -1350,7 +1436,28 @@ impl Model {
                 let py = (-ry * 360.0 * dt) as i32;
                 self.wiki_scroll = [px, py];
             }
+            super::thor_logic::CHAT_TAB => self.chat_stick_page(ry, dt),
             _ => {}
+        }
+    }
+
+    /// Right stick pages the log. Stick up (positive Y) moves toward older lines, then repeats.
+    fn chat_stick_page(&mut self, ry: f32, dt: f32) {
+        if ry.abs() < 0.45 {
+            self.chat.page_ms = 0;
+            return;
+        }
+        let dir = if ry > 0.0 { -1 } else { 1 };
+        let dt_ms = (dt.max(0.0) * 1000.0).min(250.0) as u32;
+        if self.chat.page_ms == 0 {
+            self.chat.page(dir);
+            self.chat.page_ms = 1;
+            return;
+        }
+        self.chat.page_ms = self.chat.page_ms.saturating_add(dt_ms);
+        if self.chat.page_ms >= 280 {
+            self.chat.page(dir);
+            self.chat.page_ms = 140;
         }
     }
 
@@ -1475,6 +1582,7 @@ impl Model {
                 self.menu_scroll = 0.0;
                 self.search_on = false;
                 self.tell = None;
+                self.chat.find = false;
                 self.web_focus = false;
                 self.map_pan = [0.0; 2];
                 if t != 4 {
@@ -1603,9 +1711,22 @@ impl Model {
             Kind::Search => {
                 self.hits_stale = true;
                 self.discard_swipe();
-                self.search_on = true;
-                self.tell = None;
+                if self.tab == super::thor_logic::CHAT_TAB {
+                    self.chat.find = true;
+                    self.tell = None;
+                } else {
+                    self.search_on = true;
+                    self.tell = None;
+                }
             }
+            Kind::ChatTab(t) => self.chat.set_tab(t),
+            Kind::ChatLine(i) => self.chat_pick(i, w, span),
+            Kind::ChatReply => {
+                if let Some(reply) = self.chat.selected().and_then(|r| r.reply.clone()) {
+                    self.do_reply(w, span, reply);
+                }
+            }
+            Kind::ChatJump => self.chat.jump(),
             Kind::Filter(i) => self.filters ^= 1 << i,
             Kind::Mode(1) => {
                 self.hits_stale = true;
@@ -1744,7 +1865,7 @@ impl Model {
 
     /// Handwriting is on a chat line and the word cannot be committed yet.
     fn swipe_waits_for_ink(&self) -> bool {
-        if !self.handwriting || self.typing_search() || self.tell.is_some() {
+        if !self.handwriting || self.typing_search() || self.finding() || self.tell.is_some() {
             return false;
         }
         matches!(self.decide(true), Decide::Hold)
@@ -1815,7 +1936,7 @@ impl Model {
 
     fn replace_swipe(&mut self, mut w: Option<&mut super::World>, i: u8) {
         // A chip is a key. Search, tell, and handwriting off do not take the pending word.
-        if self.typing_search() || self.tell.is_some() || !self.handwriting {
+        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
             self.apply_swipe_alt(w, i);
             return;
         }
@@ -1856,6 +1977,13 @@ impl Model {
         if self.typing_search() {
             if let Some(head) = self.search.strip_suffix(old) {
                 self.search = format!("{head}{replacement}");
+                return true;
+            }
+            return false;
+        }
+        if self.finding() {
+            if let Some(head) = self.chat.query.strip_suffix(old) {
+                self.chat.query = format!("{head}{replacement}");
                 return true;
             }
             return false;
@@ -1935,6 +2063,15 @@ impl Model {
             }
             return;
         }
+        if self.finding() {
+            for ch in text.chars() {
+                if self.chat.query.chars().count() >= 48 {
+                    break;
+                }
+                self.chat.query.push(ch);
+            }
+            return;
+        }
         if self.tell.is_some() {
             if let Some(t) = self.tell.as_mut() {
                 for ch in text.chars() {
@@ -1975,6 +2112,60 @@ impl Model {
         self.tab == 5 && self.search_on
     }
 
+    fn finding(&self) -> bool {
+        self.tab == super::thor_logic::CHAT_TAB && self.chat.find
+    }
+
+    fn chat_pick(&mut self, i: u16, w: Option<&mut super::World>, span: &mut f32) {
+        let idx = i as usize;
+        let reply = self.chat.row(idx).and_then(|r| r.reply.clone());
+        if self.chat.cursor == Some(idx) && self.chat.offer {
+            if let Some(reply) = reply {
+                self.do_reply(w, span, reply);
+            }
+            return;
+        }
+        self.chat.cursor = Some(idx);
+        // Leave follow alone. The picked row stays the reply target through `sync`, and the
+        // log keeps tracking the bottom until that row would leave the window.
+        self.chat.offer = reply.is_some();
+        self.focus = Some(super::thor_focus::Wid::ChatLine(i));
+    }
+
+    /// `/tell Name` plus the line being typed. Text left in the box after the line was closed is not part of it.
+    fn tell_line(name: &str, typing: bool, input: &str) -> String {
+        let body = if typing { super::strip_channel(input) } else { "" };
+        if body.is_empty() { format!("/tell {name} ") } else { format!("/tell {name} {body}") }
+    }
+
+    fn do_reply(&mut self, mut w: Option<&mut super::World>, span: &mut f32, reply: super::thor_chat::Reply) {
+        self.chat.offer = false;
+        self.chat.find = false;
+        self.act(Kind::Tab(4), w.as_deref_mut(), span);
+        self.channel = super::thor_chat::keyboard_channel(&reply);
+        self.sym = false;
+        match reply {
+            super::thor_chat::Reply::Tell(name) if name.is_empty() => {
+                self.tell = Some(String::new());
+            }
+            super::thor_chat::Reply::Tell(name) => {
+                self.tell = None;
+                if let Some(world) = w.as_deref_mut() {
+                    world.chat_input = Self::tell_line(&name, world.typing, &world.chat_input);
+                    world.chat_caret = None;
+                    world.chat_anchor = None;
+                    world.typing = true;
+                }
+            }
+            other => {
+                self.tell = None;
+                if let Some(world) = w.as_deref_mut() {
+                    super::chat_prefix(world, &super::thor_chat::keyboard_prefix(&other));
+                }
+            }
+        }
+    }
+
     /// A key or a space. The pending word goes into the line first. A word that is not ready is left,
     /// and this key is not applied.
     fn type_user_char(&mut self, mut w: Option<&mut super::World>, ch: char) {
@@ -1990,6 +2181,12 @@ impl Model {
             if self.search.chars().count() < 48 {
                 self.search.push(ch);
                 self.shift = false;
+            }
+            return;
+        }
+        if self.finding() {
+            if self.chat.query.chars().count() < 48 {
+                self.chat.query.push(ch);
             }
             return;
         }
@@ -2015,6 +2212,11 @@ impl Model {
             self.clear_swipe_offer();
             return;
         }
+        if self.finding() {
+            self.chat.query.pop();
+            self.clear_swipe_offer();
+            return;
+        }
         if self.tell.is_some() {
             if let Some(t) = self.tell.as_mut() {
                 t.pop();
@@ -2032,7 +2234,7 @@ impl Model {
     /// True when `prepare_line_key` would hold: the word is still being recognised, or it does not fit.
     /// This does not commit. A chip uses it so the swipe word can be rewritten before the insert.
     fn line_key_waits(&self, w: Option<&mut super::World>) -> bool {
-        if self.typing_search() || self.tell.is_some() || !self.handwriting {
+        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
             return false;
         }
         let Some(world) = w else { return false };
@@ -2048,7 +2250,7 @@ impl Model {
 
     /// Commits a pending word before a key, space or backspace. False: the key is not applied.
     fn prepare_line_key(&mut self, w: Option<&mut super::World>) -> bool {
-        if self.typing_search() || self.tell.is_some() || !self.handwriting {
+        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
             return true;
         }
         match self.commit_ink(w, true) {
@@ -2107,7 +2309,7 @@ impl Model {
         }
         // Search, tell, no world, and a companion that is off never take the word. Recognition
         // still running is not a reason to hold the send in those states: the word is not part of the line.
-        if !has_world || !self.companion_up || self.typing_search() || self.tell.is_some() {
+        if !has_world || !self.companion_up || self.typing_search() || self.finding() || self.tell.is_some() {
             return if self.ink_text.is_empty() && !self.ink_wait && !self.inking && self.strokes.is_empty() {
                 Decide::Done
             } else {
@@ -2312,6 +2514,11 @@ impl Model {
     }
 
     fn enter(&mut self, mut w: Option<&mut super::World>) {
+        if self.finding() {
+            self.chat.find = false;
+            self.clear_swipe_offer();
+            return;
+        }
         if self.typing_search() {
             let q = self.search.trim().to_string();
             if !q.is_empty() {
@@ -2327,9 +2534,7 @@ impl Model {
             if let Some(world) = w
                 && !name.is_empty()
             {
-                let body = super::strip_channel(&world.chat_input);
-                world.chat_input =
-                    if body.is_empty() { format!("/tell {name} ") } else { format!("/tell {name} {body}") };
+                world.chat_input = Self::tell_line(&name, world.typing, &world.chat_input);
                 world.chat_caret = None;
                 world.chat_anchor = None;
                 world.typing = true;
@@ -2418,6 +2623,7 @@ impl Model {
             3 => self.items_page(gu, w, layout),
             4 => self.keyboard_page(gu, w, layout),
             5 => self.wiki_page(gu, w, layout, external),
+            super::thor_logic::CHAT_TAB => self.chat_page(gu, w, layout),
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -2460,6 +2666,12 @@ impl Model {
             key_scroll: self.key_scroll,
             party_scroll: self.party_scroll,
             list_scroll: self.scroll,
+            chat_lines: self.chat.window().1 as u16,
+            chat_line0: self.chat.window().0.min(u16::MAX as usize) as u16,
+            chat_reply: self.chat.offer && self.chat.selected().is_some_and(|r| r.reply.is_some()),
+            chat_jump: self.chat.follow.fresh > 0,
+            chat_find: self.chat.find,
+            chat_tab_scroll: self.chat.tab_scroll,
         }
     }
 
@@ -3110,6 +3322,115 @@ impl Model {
         }
     }
 
+    fn chat_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let full = layout.body;
+        let body = if self.chat.find {
+            let band = super::thor_chat::find_keys(full, layout.target);
+            [full[0], full[1], full[2], (band[1] - full[1]).max(1.0)]
+        } else {
+            full
+        };
+        let mut chrome = self.chat_chrome(layout, body);
+        self.chat.reveal_tab(&chrome);
+        self.chat.note_rail(chrome.rail, chrome.tab_max);
+        let Some(world) = w else {
+            self.paint_chat_chrome(gu, &chrome, &[0; super::thor_chat::N]);
+            gu.companion_text(
+                "Chat is here once you are in game.",
+                chrome.log[0] + 4.0,
+                chrome.log[1] + 4.0,
+                0,
+                WHITE,
+            );
+            if self.chat.find {
+                self.keys_page(gu, None, layout, super::thor_chat::find_keys(full, layout.target), true);
+            }
+            return;
+        };
+        let width = (chrome.log[2] - 8.0).max(8.0);
+        {
+            let rows = super::thor_chat::visible_rows(chrome.log[3]);
+            let stamps = (world.game.get(0xb5), world.stamp_all_lines);
+            let mut measure = |s: &str| gu.text_width(s);
+            self.chat.sync(&world.chat, stamps, width, rows, &mut measure);
+            self.follow_chat_focus();
+        }
+        chrome = self.chat_chrome(layout, body);
+        self.chat.reveal_tab(&chrome);
+        self.chat.note_rail(chrome.rail, chrome.tab_max);
+        self.chat.set_visible(super::thor_chat::visible_rows(chrome.log[3]));
+        let badges = self.chat.badges(world.chat.modes(), world.chat.start(), world.chat.len());
+        self.paint_chat_chrome(gu, &chrome, &badges);
+        self.paint_chat_rows(gu, &chrome);
+        if self.chat.find {
+            self.keys_page(gu, Some(world), layout, super::thor_chat::find_keys(full, layout.target), true);
+        }
+    }
+
+    fn chat_chrome(&self, layout: &thor_logic::ScreenLayout, body: [f32; 4]) -> super::thor_chat::Chrome {
+        let offer = self.chat.offer && self.chat.selected().is_some_and(|r| r.reply.is_some());
+        let jump = self.chat.follow.fresh > 0;
+        super::thor_chat::chat_layout(layout, body, offer, jump)
+    }
+
+    fn paint_chat_chrome(&mut self, gu: &mut GameUi, chrome: &super::thor_chat::Chrome, badges: &[u32; super::thor_chat::N]) {
+        for (id, r) in super::thor_chat::visible_tabs(chrome, self.chat.tab_scroll) {
+            let ink = if self.chat.tab == id { YELLOW } else { WHITE };
+            let label = self.chat.label(id as usize, badges);
+            self.key_face(gu, r, &label, Kind::ChatTab(id), ink);
+        }
+        let find = if self.chat.query.is_empty() {
+            "Find".to_string()
+        } else {
+            format!("Find: {}", self.chat.query)
+        };
+        let ink = if self.chat.find { YELLOW } else { WHITE };
+        self.key_face(gu, chrome.find, &find, Kind::Search, ink);
+        if chrome.jump[3] > 1.0 {
+            let label = if self.chat.follow.fresh > 99 {
+                "99+ new".to_string()
+            } else {
+                format!("{} new", self.chat.follow.fresh)
+            };
+            self.key_face(gu, chrome.jump, &label, Kind::ChatJump, YELLOW);
+        }
+        if chrome.reply[3] > 1.0 {
+            self.key_face(gu, chrome.reply, "Reply", Kind::ChatReply, YELLOW);
+        }
+    }
+
+    fn paint_chat_rows(&mut self, gu: &mut GameUi, chrome: &super::thor_chat::Chrome) {
+        let (first, n) = self.chat.window();
+        gu.parts().0.set_clip(Some(chrome.log));
+        self.hits.push((chrome.log, Kind::List));
+        if n == 0 {
+            gu.companion_text("No lines", chrome.log[0] + 4.0, chrome.log[1] + 4.0, 0, GREY);
+            gu.parts().0.set_clip(None);
+            return;
+        }
+        let mut y = chrome.log[1] + chrome.log[3] - n as f32 * super::thor_chat::LINE;
+        if y < chrome.log[1] {
+            y = chrome.log[1];
+        }
+        for i in 0..n {
+            let idx = first + i;
+            let Some((text, colour)) = self.chat.row(idx).map(|row| (row.text.clone(), row.colour)) else {
+                break;
+            };
+            let h = (super::thor_chat::LINE - 1.0).max(1.0);
+            let rect = [chrome.log[0], y, chrome.log[2], h];
+            if self.chat.cursor == Some(idx) {
+                gu.rect(rect[0], rect[1], rect[2], rect[3], [1.0, 0.92, 0.55, 0.22]);
+            }
+            gu.companion_text(&text, rect[0] + 4.0, rect[1], 0, colour);
+            if let Ok(id) = u16::try_from(idx) {
+                self.hits.push((rect, Kind::ChatLine(id)));
+            }
+            y += super::thor_chat::LINE;
+        }
+        gu.parts().0.set_clip(None);
+    }
+
     fn keys_page(
         &mut self,
         gu: &mut GameUi,
@@ -3186,6 +3507,9 @@ impl Model {
             return format!("Tell: {name}");
         }
         if search {
+            if self.finding() {
+                return format!("Find: {}", self.chat.query);
+            }
             return format!("Search: {}", self.search);
         }
         let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
@@ -3480,32 +3804,36 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
     use super::thor_focus::Wid;
     match id {
         Wid::Tab(t) => t as u64,
-        Wid::Menu => 1 << 8,
-        Wid::Zoom(i) => 2 << 8 | i as u64,
-        Wid::Filter(i) => 3 << 8 | i as u64,
-        Wid::Map => 4 << 8,
-        Wid::Gear(s) => 5 << 8 | s as u64,
-        Wid::Status => 6 << 8,
-        Wid::Bag(i) => 7 << 8 | i as u64,
-        Wid::Sort => 8 << 8,
-        Wid::Item(i) => 9 << 8 | i as u64,
-        Wid::List => 10 << 8,
-        Wid::Party(i) => 11 << 8 | i as u64,
-        Wid::Channel(i) => 12 << 8 | i as u64,
-        Wid::Key(i) => 13 << 8 | i as u64,
-        Wid::Chip(i) => 14 << 8 | i as u64,
-        Wid::Search => 15 << 8,
-        Wid::Wiki(i) => 16 << 8 | i as u64,
-        Wid::Quest(i) => 17 << 8 | i as u64,
-        Wid::Web => 18 << 8,
-        Wid::Mode(i) => 19 << 8 | i as u64,
-        Wid::Pad => 20 << 8,
-        Wid::Undo => 21 << 8,
-        Wid::Clear => 22 << 8,
-        Wid::Cand(i) => 23 << 8 | i as u64,
-        Wid::Close => 24 << 8,
-        Wid::Page(i) => 25 << 8 | i as u64,
-        Wid::Swipe(i) => 26 << 8 | i as u64,
+        Wid::Menu => 1 << 16,
+        Wid::Zoom(i) => 2 << 16 | i as u64,
+        Wid::Filter(i) => 3 << 16 | i as u64,
+        Wid::Map => 4 << 16,
+        Wid::Gear(s) => 5 << 16 | s as u64,
+        Wid::Status => 6 << 16,
+        Wid::Bag(i) => 7 << 16 | i as u64,
+        Wid::Sort => 8 << 16,
+        Wid::Item(i) => 9 << 16 | i as u64,
+        Wid::List => 10 << 16,
+        Wid::Party(i) => 11 << 16 | i as u64,
+        Wid::Channel(i) => 12 << 16 | i as u64,
+        Wid::Key(i) => 13 << 16 | i as u64,
+        Wid::Chip(i) => 14 << 16 | i as u64,
+        Wid::Search => 15 << 16,
+        Wid::Wiki(i) => 16 << 16 | i as u64,
+        Wid::Quest(i) => 17 << 16 | i as u64,
+        Wid::Web => 18 << 16,
+        Wid::Mode(i) => 19 << 16 | i as u64,
+        Wid::Pad => 20 << 16,
+        Wid::Undo => 21 << 16,
+        Wid::Clear => 22 << 16,
+        Wid::Cand(i) => 23 << 16 | i as u64,
+        Wid::Close => 24 << 16,
+        Wid::Page(i) => 25 << 16 | i as u64,
+        Wid::Swipe(i) => 26 << 16 | i as u64,
+        Wid::ChatTab(i) => 27 << 16 | i as u64,
+        Wid::ChatLine(i) => 28 << 16 | i as u64,
+        Wid::ChatReply => 29 << 16,
+        Wid::ChatJump => 30 << 16,
     }
 }
 
@@ -3543,6 +3871,10 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Swipe(i) => Kind::Swipe(i),
         Wid::Close => Kind::Close,
         Wid::Page(i) => Kind::Page(if i == 0 { -1 } else { 1 }),
+        Wid::ChatTab(t) => Kind::ChatTab(t),
+        Wid::ChatLine(i) => Kind::ChatLine(i),
+        Wid::ChatReply => Kind::ChatReply,
+        Wid::ChatJump => Kind::ChatJump,
         _ => return None,
     })
 }
@@ -6132,5 +6464,255 @@ mod tests {
             "the up is on the stroke: {:?}",
             m.strokes[0]
         );
+    }
+
+    fn chat_log(n: usize) -> (crate::client::combat::ChatLog, usize) {
+        let mut log = crate::client::combat::ChatLog::default();
+        for i in 0..n {
+            log.push_mode(format!("line {i} sits on its own row"), [0x80; 4], false, 1, false, None);
+        }
+        (log, n.saturating_sub(1))
+    }
+
+    #[test]
+    fn a_downward_drag_scrolls_the_log_toward_older_rows() {
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        let (log, _) = chat_log(12);
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        m.chat.sync(&log, (0, false), 400.0, 3, &mut measure);
+        assert!(m.chat.follow.follow);
+        m.press = Some(Kind::ChatLine(0));
+        m.scroll_by([0.0, 48.0], [200, 200], [200, 200]);
+        assert!(!m.chat.follow.follow, "finger down should leave the bottom");
+        assert!(m.chat.follow.back >= 2, "back {}", m.chat.follow.back);
+    }
+
+    #[test]
+    fn a_released_stick_pages_again_on_the_next_flick() {
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        let (log, _) = chat_log(20);
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        m.chat.sync(&log, (0, false), 400.0, 3, &mut measure);
+        let layout = thor_logic::screen_layout([1280, 800], 2.0);
+        let mut span = 48.0;
+        let up = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let before = m.chat.cursor;
+        m.apply_pad(&[], up, false, 0.016, None, &layout, &mut span);
+        assert_ne!(m.chat.cursor, before);
+        assert_eq!(m.chat.page_ms, 1);
+        m.apply_pad(&[], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.chat.page_ms, 0, "a neutral stick has to clear the page timer");
+        let mid = m.chat.cursor;
+        m.apply_pad(&[], up, false, 0.016, None, &layout, &mut span);
+        assert_ne!(m.chat.cursor, mid, "the next flick should page at once");
+    }
+
+    #[test]
+    fn focus_follows_the_chat_cursor() {
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        let layout = thor_logic::screen_layout([1920, 1080], 2.0);
+        let chrome = crate::client::thor_chat::chat_layout(&layout, layout.body, false, false);
+        let vis = crate::client::thor_chat::visible_rows(chrome.log[3]);
+        let (mut log, _) = chat_log(vis + 10);
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        m.chat.sync(&log, (0, false), chrome.log[2], vis, &mut measure);
+        for i in 0..8 {
+            log.push_mode(format!("newer {i}"), [0x80; 4], false, 1, false, None);
+        }
+        m.chat.sync(&log, (0, false), chrome.log[2], vis, &mut measure);
+        let cursor = m.chat.cursor.expect("a row");
+        m.focus = Some(Wid::ChatLine(0));
+        let ws = thor_focus::widgets(&layout, &m.focus_in());
+        assert!(ws.iter().any(|w| w.id == Wid::ChatLine(cursor as u16)));
+        assert!(!ws.iter().any(|w| w.id == Wid::ChatLine(0)));
+        m.chat_move(thor_focus::Dir::Right, &ws);
+        assert_eq!(m.focus, Some(Wid::ChatLine(cursor as u16)));
+    }
+
+    fn shoulder(tab: u8, button: u8) -> u8 {
+        let mut m = Model::new();
+        m.tab = tab;
+        let layout = thor_logic::screen_layout([1280, 800], 2.0);
+        let mut span = 48.0;
+        m.apply_pad(&[button], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        m.tab
+    }
+
+    #[test]
+    fn shoulders_follow_the_bars_and_can_leave_chat() {
+        assert_eq!(shoulder(4, 11), thor_logic::CHAT_TAB, "Keyboard R1 is Chat");
+        assert_eq!(shoulder(6, 11), 0, "GM R1 wraps to Map");
+        assert_eq!(shoulder(0, 8), 6, "Map L1 is GM");
+        assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, 1), 5);
+        assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, -1), 4);
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        let mut span = 48.0;
+        m.shift_tab(1, None, &mut span);
+        assert_eq!(m.tab, 5, "leaving Chat goes to Wiki");
+        m.tab = thor_logic::CHAT_TAB;
+        m.shift_tab(-1, None, &mut span);
+        assert_eq!(m.tab, 4, "leaving Chat goes to Keyboard");
+        let layout = thor_logic::screen_layout([1280, 800], 2.0);
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.set_tab(0);
+        m.apply_pad(&[11], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, thor_logic::CHAT_TAB, "R1 on Chat changes channel");
+        assert_eq!(m.chat.tab, 1);
+    }
+
+    #[test]
+    fn shoulders_leave_chat_from_the_end_channels() {
+        let layout = thor_logic::screen_layout([1280, 800], 2.0);
+        let mut span = 48.0;
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.set_tab(0);
+        m.apply_pad(&[8], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, 4, "L1 on the first channel leaves Chat for Keyboard");
+
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.set_tab(crate::client::thor_chat::BATTLE);
+        m.apply_pad(&[11], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, 5, "R1 on the last channel leaves Chat for Wiki");
+
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.set_tab(crate::client::thor_chat::SAY);
+        m.apply_pad(&[11], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, thor_logic::CHAT_TAB);
+        assert_eq!(m.chat.tab, crate::client::thor_chat::SHOUT);
+        m.apply_pad(&[], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        m.apply_pad(&[8], [0.0; 6], false, 0.016, None, &layout, &mut span);
+        assert_eq!(m.tab, thor_logic::CHAT_TAB);
+        assert_eq!(m.chat.tab, crate::client::thor_chat::SAY);
+    }
+
+    #[test]
+    fn picking_a_reply_at_the_bottom_does_not_count_lines_still_on_screen() {
+        use crate::client::thor_chat::Reply;
+        let mut log = crate::client::combat::ChatLog::default();
+        log.push_mode("Raven>> hi".into(), [0x80; 4], false, 12, false, Some(("Raven".into(), 0)));
+        log.push_mode("A : after".into(), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        let tell = (0..m.chat.len())
+            .find(|i| matches!(m.chat.row(*i).and_then(|r| r.reply.clone()), Some(Reply::Tell(_))))
+            .unwrap();
+        let mut span = 48.0;
+        m.chat_pick(tell as u16, None, &mut span);
+        assert!(m.chat.offer);
+        assert!(m.chat.follow.follow, "a tap at the bottom keeps following");
+        assert_eq!(m.chat.follow.back, 0);
+        log.push_mode("(A) go".into(), [0x80; 4], false, 13, false, Some(("A".into(), 0)));
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert_eq!(m.chat.follow.fresh, 0, "the new party line is still on screen");
+        assert!(m.chat.follow.follow);
+        assert_eq!(m.chat.selected().and_then(|r| r.reply.clone()), Some(Reply::Tell("Raven".into())));
+        assert!(!m.pad_back(), "Back closes the offer");
+        assert!(!m.chat.offer);
+        assert!(m.chat.follow.follow, "Back left the log stuck off the bottom");
+        log.push_mode("A : later".into(), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert_eq!(m.chat.follow.fresh, 0);
+        assert!(m.chat.follow.follow);
+
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        let tell = (0..m.chat.len())
+            .find(|i| matches!(m.chat.row(*i).and_then(|r| r.reply.clone()), Some(Reply::Tell(_))))
+            .unwrap();
+        m.chat_pick(tell as u16, None, &mut span);
+        m.do_reply(None, &mut span, Reply::Tell("Raven".into()));
+        assert!(!m.chat.offer);
+        assert!(m.chat.follow.follow, "Reply left the log stuck off the bottom");
+    }
+
+    #[test]
+    fn moving_from_reply_onto_another_line_drops_the_offer() {
+        use crate::client::thor_chat::Reply;
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        let mut log = crate::client::combat::ChatLog::default();
+        log.push_mode("Raven>> hi".into(), [0x80; 4], false, 12, false, Some(("Raven".into(), 0)));
+        log.push_mode("(A) go".into(), [0x80; 4], false, 13, false, Some(("A".into(), 0)));
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        m.chat.sync(&log, (0, false), 400.0, 6, &mut measure);
+        let tell = (0..m.chat.len())
+            .find(|i| matches!(m.chat.row(*i).and_then(|r| r.reply.clone()), Some(Reply::Tell(_))))
+            .unwrap();
+        let mut span = 48.0;
+        m.chat_pick(tell as u16, None, &mut span);
+        assert!(m.chat.offer);
+        m.focus = Some(Wid::ChatReply);
+        let layout = thor_logic::screen_layout([1920, 1080], 2.0);
+        let ws = thor_focus::widgets(&layout, &m.focus_in());
+        assert!(ws.iter().any(|w| w.id == Wid::ChatReply));
+        m.chat_move(thor_focus::Dir::Up, &ws);
+        assert!(
+            matches!(m.focus, Some(Wid::ChatLine(_))),
+            "Up from Reply should land on a log line, focus {:?}",
+            m.focus
+        );
+        assert!(!m.chat.offer, "the reply followed the line the d-pad landed on");
+        assert_ne!(m.chat.cursor, Some(tell));
+        assert!(m.chat.follow.follow, "the bottom line is the newest, so the log still follows");
+    }
+
+    #[test]
+    fn moving_onto_an_older_line_stops_following() {
+        let mut m = Model::new();
+        m.tab = thor_logic::CHAT_TAB;
+        let layout = thor_logic::screen_layout([1920, 1080], 2.0);
+        let chrome = crate::client::thor_chat::chat_layout(&layout, layout.body, false, false);
+        let vis = crate::client::thor_chat::visible_rows(chrome.log[3]);
+        assert!(vis >= 4, "vis {vis}");
+        let mut log = crate::client::combat::ChatLog::default();
+        for i in 0..(vis + 8) {
+            log.push_mode(format!("line {i}"), [0x80; 4], false, 1, false, None);
+        }
+        let mut measure = |s: &str| s.chars().count() as f32 * 8.0;
+        m.chat.sync(&log, (0, false), chrome.log[2], vis, &mut measure);
+        assert!(m.chat.follow.follow);
+        let newest = m.chat.cursor.expect("a row");
+        m.focus = Some(Wid::Search);
+        let ws = thor_focus::widgets(&layout, &m.focus_in());
+        m.chat_move(thor_focus::Dir::Down, &ws);
+        let landed = m.chat.cursor.expect("a line");
+        assert!(matches!(m.focus, Some(Wid::ChatLine(_))), "focus {:?}", m.focus);
+        assert!(landed < newest, "down from Find landed on {landed}, newest {newest}");
+        assert!(!m.chat.follow.follow);
+        let (first, _) = m.chat.window();
+        log.push_mode("later".into(), [0x80; 4], false, 1, false, None);
+        m.chat.sync(&log, (0, false), chrome.log[2], vis, &mut measure);
+        assert_eq!(m.chat.cursor, Some(landed), "the next line put the cursor back on the tail");
+        assert_eq!(m.chat.window().0, first, "the reading place chased the new line");
+    }
+
+    #[test]
+    fn focus_hash_keeps_a_chat_line_apart_from_reply() {
+        assert_ne!(super::wid_bits(Wid::ChatLine(256)), super::wid_bits(Wid::ChatReply));
+        assert_eq!(super::wid_bits(Wid::ChatLine(256)) >> 16, 28);
+        assert_ne!(super::wid_bits(Wid::ChatLine(512)), super::wid_bits(Wid::ChatJump));
+        let mut m = Model::new();
+        m.focus = Some(Wid::ChatLine(256));
+        let line = m.stamp();
+        m.focus = Some(Wid::ChatReply);
+        assert_ne!(line, m.stamp());
+    }
+
+    #[test]
+    fn reply_does_not_keep_text_left_after_typing() {
+        assert_eq!(Model::tell_line("Raven", false, "left behind"), "/tell Raven ");
+        assert_eq!(Model::tell_line("Raven", false, "/say hello"), "/tell Raven ");
+        assert_eq!(Model::tell_line("Raven", true, "/say hello"), "/tell Raven hello");
+        assert_eq!(Model::tell_line("Raven", true, ""), "/tell Raven ");
     }
 }
