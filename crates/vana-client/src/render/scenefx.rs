@@ -392,7 +392,7 @@ pub(super) fn pass(
 }
 
 #[cfg(test)]
-pub(super) mod test_util {
+pub(crate) mod test_util {
     use super::Gpu;
 
     /// An Rgba8Unorm scene target filled with `rgba`, and its view.
