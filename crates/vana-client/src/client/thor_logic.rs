@@ -462,7 +462,7 @@ pub fn wiki_layout(layout: &ScreenLayout, links: usize, search_on: bool, externa
     let g = layout.gap;
     let body = layout.body;
     let rail_w = t * 2.0;
-    let rail = layout.rails && body[2] >= rail_w + t * 4.0 && body[3] >= t * 5.0;
+    let rail = layout.rails && body[2] >= rail_w * 3.0 + t * 4.0 && body[3] >= t * 5.0;
     // The search keyboard needs the preview line and one key row. Drop the link row, then the
     // nav row, then the search field, until that band fits. The WebView keeps whatever is left.
     let min_kb = (t * 2.0).min(body[3].max(1.0));
@@ -473,7 +473,7 @@ pub fn wiki_layout(layout: &ScreenLayout, links: usize, search_on: bool, externa
         let used = |nav: bool, search_row: bool, link_row: bool| -> f32 {
             let links_h = if link_row { t } else { 0.0 };
             if rail {
-                (if search_row { t } else { 0.0 }) + links_h
+                (if search_row || nav { t } else { 0.0 }) + links_h
             } else {
                 (if search_row { t } else { 0.0 }) + (if nav { t } else { 0.0 }) + links_h
             }
@@ -489,17 +489,19 @@ pub fn wiki_layout(layout: &ScreenLayout, links: usize, search_on: bool, externa
         }
     }
     let (back, forward, home, go, search, content) = if rail {
-        let x = body[0];
-        let step = t + g;
-        let btn = |i: f32| {
-            if show_nav { [x, body[1] + i * step, rail_w, t] } else { [x, body[1], 0.0, 0.0] }
-        };
-        let (back, forward, home, go) = (btn(0.0), btn(1.0), btn(2.0), btn(3.0));
-        let used_rail = if show_nav { rail_w } else { 0.0 };
-        let column = [body[0] + used_rail, body[1], (body[2] - used_rail).max(1.0), body[3]];
-        let search_h = if show_search { t } else { 0.0 };
-        let search = [column[0], column[1], column[2], search_h];
-        let content = [column[0], column[1] + search_h, column[2], (column[3] - search_h).max(0.0)];
+        // Wide panel: one top row, the four buttons then the search field, so the page keeps the full width
+        // (owner: the navigation belongs on top, not in a side column).
+        let _ = g;
+        let row_h = if show_nav || show_search { t } else { 0.0 };
+        let bw = if show_nav { rail_w * 0.75 } else { 0.0 };
+        let y = body[1];
+        let back = [body[0], y, bw, row_h];
+        let forward = [body[0] + bw, y, bw, row_h];
+        let home = [body[0] + bw * 2.0, y, bw, row_h];
+        let go = [body[0] + bw * 3.0, y, bw, row_h];
+        let sx = body[0] + bw * 4.0;
+        let search = [sx, y, (body[0] + body[2] - sx).max(1.0), if show_search { t } else { 0.0 }];
+        let content = [body[0], body[1] + row_h, body[2], (body[3] - row_h).max(0.0)];
         (back, forward, home, go, search, content)
     } else {
         // Search on its own row, then four thumb-sized buttons. Narrow panels cannot share one row.
