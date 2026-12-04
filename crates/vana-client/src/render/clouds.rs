@@ -176,9 +176,11 @@ pub struct Sky {
 }
 
 /// The camera's turning as the high wisps see it: a jump counts at once and settles back over about this long
-/// (seconds). A turn faster than TURN_MAX (radians a second) is a cut.
+/// (seconds), counted at most TURN_MAX (radians a second). A turn of more than CUT (radians) in one frame is a camera
+/// cut (a zone-in, a warp, a cutscene), not a sweep: it starts the count afresh.
 const TURN_SETTLE: f32 = 0.4;
 const TURN_MAX: f32 = 6.0;
+const CUT: f32 = 1.5;
 /// The high wisps fade out as the camera turns faster than HUSH_FROM (radians a second) and are gone by HUSH_TO: swept
 /// across the view that fast their streaks would pass a spot more often than a flash may (no_pixel_flashes).
 const HUSH_FROM: f32 = 1.2;
@@ -204,6 +206,10 @@ impl Sky {
         target.wisp *= amount.min(1.0);
         let target = target.to_array();
         let new_zone = zone != self.zone || self.look == [0.0; Look::FIELDS];
+        if new_zone {
+            // The camera's turning starts afresh in a new zone (its first view is a cut).
+            (self.last_view, self.turn) = (None, 0.0);
+        }
         self.zone = zone;
         if target != self.goal {
             self.goal = target;
@@ -251,13 +257,14 @@ impl Sky {
     }
 
     /// The camera's view `forward` this frame (after Sky::step): how fast it turns, and the high wisps' hush with it.
-    /// A frame at the same clock keeps the last; across a long gap (a pause, a zone change) the turn only settles.
+    /// A frame at the same clock keeps the last; across a long gap (over half a second) the turn only settles.
     pub fn turn_step(&mut self, forward: Vec3) {
         let forward = forward.normalize_or(Vec3::Z);
         if let Some((f0, c0)) = self.last_view {
             let dt = (self.clock - c0) as f32;
             if dt.abs() > 1e-4 {
-                let now = if dt > 0.0 && dt < 0.5 { f0.angle_between(forward) / dt } else { 0.0 };
+                let angle = f0.angle_between(forward);
+                let now = if dt > 0.0 && dt < 0.5 && angle <= CUT { angle / dt } else { 0.0 };
                 let now = if now.is_finite() { now.min(TURN_MAX) } else { 0.0 };
                 let dt = dt.abs().min(0.5);
                 self.turn = now.max(self.turn * (-dt / TURN_SETTLE).exp());
@@ -898,8 +905,6 @@ mod tests {
         assert!((0.0..1.0).contains(&s.wind.x) && (0.0..1.0).contains(&s.wind.y), "{:?}", s.wind);
     }
 
-    /// The sun's and the moon's veils follow the clouds toward each, never faster than VEIL_RATE a second, and are
-    /// nothing with the setting off or Cloud Amount None.
     /// The high wisps hush while the camera turns fast, never all at once, and come back once it slows.
     #[test]
     fn wisps_hush_while_turning() {
@@ -924,8 +929,15 @@ mod tests {
             a += 0.3 / fps;
         }
         assert!(s.hush < 0.01, "back turning slowly: {}", s.hush);
+        // A cut (half a turn in one frame) is not a sweep.
+        for k in 0..60 {
+            step(&mut s, a + if k >= 30 { std::f32::consts::PI } else { 0.0 });
+        }
+        assert!(s.hush < 0.01, "a cut leaves them: {}", s.hush);
     }
 
+    /// The sun's and the moon's veils follow the clouds toward each, never faster than VEIL_RATE a second, and are
+    /// nothing with the setting off or Cloud Amount None.
     #[test]
     fn veil_follows_the_clouds_slowly() {
         let sun = Vec3::new(0.3, -0.8, 0.2);

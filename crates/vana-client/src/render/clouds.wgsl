@@ -85,8 +85,9 @@ fn wisps(ray: vec3<f32>, upc: f32) -> f32 {
     let s = c.shape.z * 0.4;
     // Parallel streaks seen along their own way converge on the horizon like beams: looking along the wind, low
     // down, they give way to patches (as long as wide).
-    let along = abs(dot(normalize(ray.xz + vec2<f32>(1e-5, 0.0)), vec2<f32>(cos(a), sin(a))));
-    let round = along * along * (1.0 - smoothstep(0.55, 0.95, upc));
+    let d = dot(ray.xz, vec2<f32>(cos(a), sin(a)));
+    let along2 = d * d / max(dot(ray.xz, ray.xz), 1e-8);
+    let round = along2 * (1.0 - smoothstep(0.55, 0.95, upc));
     let long = textureSample(noise, nsamp, vec2<f32>(q.x * s * 0.6, q.y * s * 1.5) + c.high.xy).g;
     let wide = textureSample(noise, nsamp, q * s + c.high.xy).g;
     let streak = mix(long, wide, round);
