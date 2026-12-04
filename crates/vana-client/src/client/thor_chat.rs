@@ -91,6 +91,13 @@ pub struct Board {
     pub offer: bool,
     pub tab_scroll: f32,
     switched: bool,
+    /// Scroll the open channel into its clip on the next paint. A rail drag does not set this.
+    snap_tab: bool,
+    /// Clip the open channel was last painted in. A drag keeps its offset until this changes.
+    seen_clip: bool,
+    clip_key: u64,
+    /// Timestamp mode baked into the wrapped rows. Turning stamps on or off rebuilds them.
+    stamp_key: u64,
     rows: Vec<Row>,
     covered_start: usize,
     covered_end: usize,
@@ -117,6 +124,10 @@ impl Board {
             offer: false,
             tab_scroll: 0.0,
             switched: false,
+            snap_tab: false,
+            seen_clip: false,
+            clip_key: 0,
+            stamp_key: 0,
             rows: Vec::new(),
             covered_start: 0,
             covered_end: 0,
@@ -138,6 +149,7 @@ impl Board {
         }
         self.tab = tab;
         self.switched = true;
+        self.snap_tab = true;
         self.offer = false;
     }
 
@@ -149,6 +161,12 @@ impl Board {
 
     pub fn set_visible(&mut self, visible: usize) {
         self.visible = visible.max(1);
+        // The page after sync can shrink (the Reply or "N new" row). Keep the picked line,
+        // and scroll it into the new window instead of aiming Reply at whatever is left.
+        if self.offer && self.cursor.is_some_and(|c| c < self.rows.len()) {
+            self.reveal_row(self.cursor.unwrap());
+            return;
+        }
         self.clamp_cursor();
     }
 
@@ -192,14 +210,40 @@ impl Board {
         let qk = query_key(&self.query);
         let bits = width.to_bits();
         let query_changed = self.primed && self.query_key != qk;
+        // Reply stays on the log line that was picked. A later append or rebuild must not retarget it.
+        let keep = if self.offer && !self.switched && !query_changed {
+            self.cursor.and_then(|i| {
+                let k = self.rows.get(i)?.k;
+                let sub = self.rows[..i].iter().rev().take_while(|r| r.k == k).count();
+                Some((k, sub))
+            })
+        } else {
+            None
+        };
+        let sk = stamp_key(stamps);
+        let stamps_changed = self.stamp_key != sk;
+        let edit_list = if self.edits != edits
+            && !self.switched
+            && !query_changed
+            && !stamps_changed
+            && self.covered_start == start
+            && self.width_bits == bits
+            && self.query_key == qk
+            && len >= self.covered_end
+        {
+            chat.edited_since(self.edits)
+        } else {
+            None
+        };
         let rebuild = self.switched
             || query_changed
+            || stamps_changed
             || self.covered_start != start
-            || self.edits != edits
             || self.width_bits != bits
             || self.query_key != qk
-            || len < self.covered_end;
-        let prev_rows = self.rows.len();
+            || len < self.covered_end
+            || (self.edits != edits && edit_list.is_none());
+        let end_before = self.covered_end;
         if rebuild {
             self.rows.clear();
             self.covered_end = start;
@@ -207,6 +251,12 @@ impl Board {
             self.edits = edits;
             self.width_bits = bits;
             self.query_key = qk;
+            self.stamp_key = sk;
+        } else if self.edits != edits
+            && let Some(ks) = &edit_list
+        {
+            self.rewrap_edited(chat, ks, stamps, width, measure);
+            self.edits = edits;
         }
         for k in self.covered_end..len {
             self.push_k(chat, k, stamps, width, measure);
@@ -214,14 +264,14 @@ impl Board {
         self.covered_end = len;
         let total = self.rows.len();
         self.visible = visible.max(1);
+        let arrived = self.rows.iter().filter(|r| r.k >= end_before).count();
         if self.switched || query_changed {
             self.follow = Follow::bottom();
             self.cursor = total.checked_sub(1);
             self.offer = false;
             self.switched = false;
         } else if !rebuild {
-            let added = total.saturating_sub(prev_rows);
-            note_append(&mut self.follow, added);
+            note_append(&mut self.follow, arrived);
             if self.follow.follow {
                 self.cursor = total.checked_sub(1);
             } else {
@@ -231,9 +281,25 @@ impl Board {
             self.follow = Follow::bottom();
             self.cursor = total.checked_sub(1);
         } else {
+            note_append(&mut self.follow, arrived);
             let max_back = total.saturating_sub(self.visible);
             self.follow.back = self.follow.back.min(max_back);
             self.clamp_cursor();
+        }
+        if let Some((k, sub)) = keep {
+            if let Some(first) = self.rows.iter().position(|r| r.k == k) {
+                let n = self.rows[first..].iter().take_while(|r| r.k == k).count();
+                if n == 0 {
+                    self.offer = false;
+                } else {
+                    self.cursor = Some(first + sub.min(n - 1));
+                    if let Some(c) = self.cursor {
+                        self.reveal_row(c);
+                    }
+                }
+            } else {
+                self.offer = false;
+            }
         }
         self.mark(len);
     }
@@ -246,21 +312,78 @@ impl Board {
         width: f32,
         measure: &mut dyn FnMut(&str) -> f32,
     ) {
-        let Some(((text, colour), (time, is_chat, _))) = chat.timed(k) else { return };
+        self.rows.extend(self.rows_for(chat, k, stamps, width, measure));
+    }
+
+    /// Replace wrapped rows whose log line was edited in place. Lines not on this tab are skipped,
+    /// so a condensed battle line does not remeasure the open channel.
+    fn rewrap_edited(
+        &mut self,
+        chat: &ChatLog,
+        ks: &[usize],
+        stamps: (u32, bool),
+        width: f32,
+        measure: &mut dyn FnMut(&str) -> f32,
+    ) {
+        let mut done = Vec::new();
+        for &k in ks {
+            if k < self.covered_start || k >= self.covered_end || done.contains(&k) {
+                continue;
+            }
+            done.push(k);
+            let built = self.rows_for(chat, k, stamps, width, measure);
+            if let Some(start) = self.rows.iter().position(|r| r.k == k) {
+                let end = start + self.rows[start..].iter().take_while(|r| r.k == k).count();
+                self.splice_rows(start, end, built);
+            } else if !built.is_empty() {
+                let at = self.rows.iter().position(|r| r.k > k).unwrap_or(self.rows.len());
+                self.splice_rows(at, at, built);
+            }
+        }
+    }
+
+    fn splice_rows(&mut self, start: usize, end: usize, fresh: Vec<Row>) {
+        let old_n = end - start;
+        let new_n = fresh.len();
+        self.rows.splice(start..end, fresh);
+        let Some(c) = self.cursor else { return };
+        if c >= end {
+            let delta = new_n as i32 - old_n as i32;
+            self.cursor = Some(((c as i32) + delta).max(0) as usize);
+        } else if c >= start {
+            if new_n == 0 {
+                self.cursor = if start > 0 { Some(start - 1) } else { None };
+            } else {
+                self.cursor = Some(start + (c - start).min(new_n - 1));
+            }
+        }
+    }
+
+    fn rows_for(
+        &self,
+        chat: &ChatLog,
+        k: usize,
+        stamps: (u32, bool),
+        width: f32,
+        measure: &mut dyn FnMut(&str) -> f32,
+    ) -> Vec<Row> {
+        let Some(((text, colour), (time, is_chat, _))) = chat.timed(k) else { return Vec::new() };
+        let colour = *colour;
         let mode = chat.mode(k).unwrap_or(combat::NO_MODE);
         if !shows(self.tab, mode, BATTLE_IN_ALL) {
-            return;
+            return Vec::new();
         }
         let who = chat.who(k).map(|(n, _)| n);
         let stamp = stamp_prefix(stamps.0, stamps.1, time, is_chat);
         let shown = if stamp.is_empty() { text.clone() } else { format!("{stamp}{text}") };
         if !self.query.is_empty() && !contains_ignore(&shown, &self.query) {
-            return;
+            return Vec::new();
         }
         let reply = reply_of(mode, who, text);
-        for piece in wrap_text(&shown, width, measure) {
-            self.rows.push(Row { k, text: piece, colour: *colour, reply: reply.clone() });
-        }
+        wrap_text(&shown, width, measure)
+            .into_iter()
+            .map(|piece| Row { k, text: piece, colour, reply: reply.clone() })
+            .collect()
     }
 
     fn mark(&mut self, len: usize) {
@@ -377,9 +500,20 @@ impl Board {
         self.scroll_tabs(delta, self.tab_max);
     }
 
-    /// Keep the open channel tab inside its clip.
+    /// Keep the open channel tab inside its clip after the tab changes, or after the rail's clip
+    /// changes (Find, or a rotation). A drag on the same clip stays where the finger left it.
     pub fn reveal_tab(&mut self, chrome: &Chrome) {
+        let key = clip_key(chrome, self.tab);
+        let clip_changed = self.seen_clip && self.clip_key != key;
+        if !self.snap_tab && !clip_changed {
+            self.clip_key = key;
+            self.seen_clip = true;
+            return;
+        }
         let Some((_, r)) = chrome.tabs.iter().find(|(id, _)| *id == self.tab) else { return };
+        self.snap_tab = false;
+        self.clip_key = key;
+        self.seen_clip = true;
         let clip = chrome.tab_clip;
         if chrome.rail {
             let y = r[1] - self.tab_scroll;
@@ -443,6 +577,24 @@ impl Board {
         }
         h
     }
+}
+
+fn stamp_key(stamps: (u32, bool)) -> u64 {
+    (stamps.0 as u64) << 1 | u64::from(stamps.1)
+}
+
+fn clip_key(chrome: &Chrome, tab: u8) -> u64 {
+    let mut h = u64::from(chrome.rail);
+    for x in chrome.tab_clip {
+        h = h.wrapping_mul(0x9E37_79B9).wrapping_add(x.to_bits() as u64);
+    }
+    h = h.wrapping_mul(0x9E37_79B9).wrapping_add(chrome.tab_max.to_bits() as u64);
+    if let Some((_, r)) = chrome.tabs.iter().find(|(id, _)| *id == tab) {
+        for x in *r {
+            h = h.wrapping_mul(0x9E37_79B9).wrapping_add(x.to_bits() as u64);
+        }
+    }
+    h
 }
 
 fn query_key(q: &str) -> u64 {
@@ -979,5 +1131,195 @@ mod tests {
         board.sync(&log, (0, false), 400.0, 3, &mut measure);
         assert!(board.follow.follow);
         assert_eq!(board.len(), 1);
+    }
+
+    #[test]
+    fn a_drag_of_the_tab_rail_is_kept_until_the_tab_changes() {
+        let layout = thor_logic::screen_layout([1080, 1920], 3.0);
+        let chrome = chat_layout(&layout, layout.body, false, false);
+        assert!(!chrome.rail, "portrait is a row");
+        assert!(chrome.tab_max > 1.0, "tabs overflow {}", chrome.tab_max);
+        let mut board = Board::new();
+        board.note_rail(chrome.rail, chrome.tab_max);
+        board.scroll_rail(-100.0, 0.0);
+        let kept = board.tab_scroll;
+        assert!(kept > 1.0, "scrolled {kept}");
+        board.reveal_tab(&chrome);
+        assert!(
+            (board.tab_scroll - kept).abs() < 0.01,
+            "a paint put the rail back at {}",
+            board.tab_scroll
+        );
+        board.scroll_rail(10_000.0, 0.0);
+        let at_start: Vec<u8> = visible_tabs(&chrome, board.tab_scroll).into_iter().map(|(id, _)| id).collect();
+        assert!(!at_start.contains(&BATTLE), "battle starts off screen {at_start:?}");
+        board.set_tab(BATTLE);
+        board.reveal_tab(&chrome);
+        let shown: Vec<u8> = visible_tabs(&chrome, board.tab_scroll).into_iter().map(|(id, _)| id).collect();
+        assert!(shown.contains(&BATTLE), "opening battle scrolls it in {shown:?}");
+    }
+
+    #[test]
+    fn an_edit_rewraps_only_the_changed_line() {
+        let mut board = Board::new();
+        board.set_tab(SAY);
+        let mut log = ChatLog::default();
+        log.set_fold(true);
+        for i in 0..24 {
+            log.push_mode(format!("say {i}"), [0x80; 4], false, 9, false, None);
+        }
+        log.push_battle("The goblin hits you.".into(), [0x80; 4], 50);
+        let sync_calls = |board: &mut Board, log: &ChatLog| {
+            let calls = std::cell::Cell::new(0u32);
+            let mut measure = |s: &str| {
+                calls.set(calls.get() + 1);
+                s.chars().count() as f32 * 8.0
+            };
+            board.sync(log, (0, false), 400.0, 6, &mut measure);
+            calls.get()
+        };
+        let full = sync_calls(&mut board, &log);
+        assert!(full > 24, "baseline {full}");
+        assert_eq!(board.len(), 24, "battle stays off Say");
+        log.push_battle("The goblin hits you.".into(), [0x80; 4], 50);
+        let folded = sync_calls(&mut board, &log);
+        assert_eq!(folded, 0, "a folded battle line remeasured the say tab");
+        log.set_text(0, "edited".into());
+        let edited = sync_calls(&mut board, &log);
+        assert!(edited > 0 && edited * 3 < full, "edited line measured {edited}, full rebuild was {full}");
+        assert_eq!(board.len(), 24);
+        assert!(board.row(0).is_some_and(|r| r.text.contains("edited")));
+    }
+
+    #[test]
+    fn fresh_counts_lines_that_arrive_during_a_rebuild() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..10 {
+            log.push_mode(format!("say {i}"), [0x80; 4], false, 9, false, None);
+        }
+        board.sync(&log, (0, false), 200.0, 3, &mut measure);
+        board.drag(LINE * 4.0);
+        assert!(!board.follow.follow);
+        assert_eq!(board.follow.fresh, 0);
+        log.push_mode("Raven>> hi".into(), [0x80; 4], false, 12, false, Some(("Raven".into(), 0)));
+        log.set_text(0, "say 0 edited".into());
+        board.sync(&log, (0, false), 200.0, 3, &mut measure);
+        assert!(board.follow.fresh >= 1, "an edit hid the new tell, fresh {}", board.follow.fresh);
+        assert!((0..board.len()).any(|i| board.row(i).is_some_and(|r| r.text.contains("edited"))));
+        let fresh = board.follow.fresh;
+        log.push_mode("Raven>> again".into(), [0x80; 4], false, 12, false, Some(("Raven".into(), 0)));
+        board.sync(&log, (0, false), 280.0, 3, &mut measure);
+        assert!(board.follow.fresh > fresh, "a width change hid the new tell, fresh {}", board.follow.fresh);
+        assert!(!board.follow.follow);
+    }
+
+    #[test]
+    fn a_picked_line_stays_the_reply_target() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        log.push_mode("A : one".into(), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        log.push_mode("Raven>> hi".into(), [0x80; 4], false, 12, false, Some(("Raven".into(), 0)));
+        log.push_mode("A : two".into(), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        let tell = (0..board.len())
+            .find(|i| matches!(board.row(*i).and_then(|r| r.reply.clone()), Some(Reply::Tell(_))))
+            .unwrap();
+        board.cursor = Some(tell);
+        board.offer = true;
+        log.push_mode("(A) go".into(), [0x80; 4], false, 13, false, Some(("A".into(), 0)));
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert_eq!(board.selected().and_then(|r| r.reply.clone()), Some(Reply::Tell("Raven".into())));
+        assert!(board.offer);
+        board.sync(&log, (0, false), 80.0, 4, &mut measure);
+        assert_eq!(board.selected().and_then(|r| r.reply.clone()), Some(Reply::Tell("Raven".into())));
+        assert!(board.offer);
+    }
+
+    #[test]
+    fn a_pinned_line_stays_put_when_the_window_shrinks() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        for i in 0..5 {
+            log.push_mode(format!("A : {i}"), [0x80; 4], false, 9, false, Some(("A".into(), 0)));
+        }
+        board.sync(&log, (0, false), 400.0, 3, &mut measure);
+        board.cursor = Some(2);
+        board.offer = true;
+        board.follow.follow = false;
+        log.push_mode("B : new".into(), [0x80; 4], false, 9, false, Some(("B".into(), 0)));
+        log.push_mode("B : newer".into(), [0x80; 4], false, 9, false, Some(("B".into(), 0)));
+        board.sync(&log, (0, false), 400.0, 3, &mut measure);
+        board.set_visible(3);
+        assert!(board.row(board.cursor.unwrap()).is_some_and(|r| r.text.contains("A : 2")));
+        assert!(board.offer);
+        let (first, n) = board.window();
+        let c = board.cursor.unwrap();
+        assert!(c >= first && c < first + n, "pinned row {c} left the window {first}+{n}");
+    }
+
+    #[test]
+    fn a_stamp_change_rewrites_every_row() {
+        let mut board = Board::new();
+        let mut log = ChatLog::default();
+        let mut measure = measure_chars;
+        log.push_mode("one".into(), [0x80; 4], false, 9, false, None);
+        log.push_mode("two".into(), [0x80; 4], false, 9, false, None);
+        board.sync(&log, (0, false), 400.0, 6, &mut measure);
+        assert!(board.row(0).is_some_and(|r| !r.text.starts_with('[')));
+        assert!(board.row(1).is_some_and(|r| r.text.contains("two") && !r.text.starts_with('[')));
+        board.sync(&log, (1, false), 400.0, 6, &mut measure);
+        assert!(board.row(0).is_some_and(|r| r.text.starts_with('[') && r.text.contains("one")));
+        assert!(board.row(1).is_some_and(|r| r.text.starts_with('[') && r.text.contains("two")));
+        log.set_text(0, "edited".into());
+        board.sync(&log, (1, false), 400.0, 6, &mut measure);
+        assert!(board.row(0).is_some_and(|r| r.text.contains("edited") && r.text.starts_with('[')));
+        assert!(board.row(1).is_some_and(|r| r.text.starts_with('[') && r.text.contains("two")));
+    }
+
+    #[test]
+    fn a_clip_change_brings_the_open_tab_back() {
+        let row = tabs_along(false, 640.0);
+        assert!(row.tab_max > 1.0, "row overflows {}", row.tab_max);
+        let mut board = Board::new();
+        board.note_rail(row.rail, row.tab_max);
+        board.reveal_tab(&row);
+        board.scroll_rail(-10_000.0, 0.0);
+        let kept = board.tab_scroll;
+        assert!(kept > 1.0, "scrolled {kept}");
+        board.reveal_tab(&row);
+        assert!((board.tab_scroll - kept).abs() < 0.01, "same clip snapped back to {}", board.tab_scroll);
+        let hidden: Vec<u8> = visible_tabs(&row, board.tab_scroll).into_iter().map(|(id, _)| id).collect();
+        assert!(!hidden.contains(&ALL), "a drag should leave All outside {hidden:?}");
+        let rail = tabs_along(true, 120.0);
+        assert!(rail.tab_max > kept, "rail must still hide All at the old scroll, max {}", rail.tab_max);
+        let before: Vec<u8> = visible_tabs(&rail, board.tab_scroll).into_iter().map(|(id, _)| id).collect();
+        assert!(!before.contains(&ALL), "old scroll still hides All on the rail {before:?}");
+        board.reveal_tab(&rail);
+        let shown: Vec<u8> = visible_tabs(&rail, board.tab_scroll).into_iter().map(|(id, _)| id).collect();
+        assert!(shown.contains(&ALL), "a rotation left All outside {shown:?}");
+        board.note_rail(rail.rail, rail.tab_max);
+        board.scroll_rail(0.0, -40.0);
+        let dragged = board.tab_scroll;
+        assert!(dragged > 1.0, "the rail drag did not move, scroll {dragged}");
+        board.reveal_tab(&rail);
+        assert!((board.tab_scroll - dragged).abs() < 0.01, "the new clip must keep a later drag");
+    }
+
+    fn tabs_along(rail: bool, span: f32) -> Chrome {
+        let g = 8.0;
+        let mut at = 0.0;
+        let mut tabs = Vec::new();
+        for i in 0..N {
+            let rect = if rail { [0.0, at, 80.0, 36.0] } else { [at, 0.0, 72.0, 36.0] };
+            tabs.push((i as u8, rect));
+            at += if rail { 36.0 + g } else { 72.0 + g };
+        }
+        let tab_clip = if rail { [0.0, 0.0, 80.0, span] } else { [0.0, 0.0, span, 36.0] };
+        let tab_max = (at - g - span).max(0.0);
+        Chrome { rail, tabs, tab_clip, tab_max, find: [0.0; 4], log: [0.0; 4], reply: [0.0; 4], jump: [0.0; 4] }
     }
 }

@@ -20,6 +20,19 @@ pub fn mm_to_px(mm: f32, density: f32) -> f32 {
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
 pub const BOTTOM_TABS: [u8; 4] = [4, 7, 5, 6];
 
+/// L1/R1 steps along the bars: top row left to right, then the bottom row.
+pub fn step_frame(tab: u8, delta: i8) -> u8 {
+    let mut order = [0u8; TOP_TABS.len() + BOTTOM_TABS.len()];
+    order[..TOP_TABS.len()].copy_from_slice(&TOP_TABS);
+    order[TOP_TABS.len()..].copy_from_slice(&BOTTOM_TABS);
+    let Some(i) = order.iter().position(|&t| t == tab) else {
+        return order[0];
+    };
+    let n = order.len() as i32;
+    let j = (i as i32 + delta as i32).rem_euclid(n) as usize;
+    order[j]
+}
+
 /// One key on the companion keyboard.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KeyId {
