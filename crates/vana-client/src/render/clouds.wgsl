@@ -168,7 +168,8 @@ fn clouds_at(ndc: vec2<f32>) -> vec4<f32> {
     // The high wisps behind them (Strong; a uniform branch): thin, catching the sun's or moon's colour, under the
     // clouds where both show.
     if (c.high.z > 0.0) {
-        let wa = wisps(ray, upc) * c.high.z * 0.22 * horizon;
+        // Low down their parallel streaks converge on the horizon like beams (toward a low sun): they fade out there.
+        let wa = wisps(ray, upc) * c.high.z * 0.32 * horizon * smoothstep(0.18, 0.5, up);
         let wcol = mix(lit_col, behind, haze);
         let a = alpha + wa * (1.0 - alpha);
         col = (col * alpha + wcol * wa * (1.0 - alpha)) / max(a, 1e-4);

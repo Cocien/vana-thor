@@ -2,7 +2,8 @@
 
 - High wisps (Strong only; Look::wisp per weather, scaled by Cloud Amount, none at None): a thin second layer on a
   shell four times as high, streaks stretched along their own wind (veered 0.5 rad from the low one, drifting slower),
-  in patches, in the sun's or moon's colour (no extra glow toward the sun: at sunset lit streaks read as beams); drawn under the clouds in the same pass (alpha over alpha). Most in
+  in patches, in the sun's or moon's colour, fading out below about 20 degrees (low down the parallel streaks
+  converge on the horizon like beams toward a low sun); drawn under the clouds in the same pass (alpha over alpha). Most in
   wind, gales, hot spells and fair weather; few in rain, snow and storms (the deck hides them); none in fog.
 - The clouds stay in the zone pass (under the blended scenery, as before). Retail's sky elements are effects drawn
   later, so they are put under the clouds afterwards by a veil pass: before the effects draw the scene is copied

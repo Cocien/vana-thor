@@ -2181,6 +2181,10 @@ fn main() -> Result<()> {
                             .map(|x| String::from_utf8_lossy(&x.name).into_owned())
                             .collect();
                         println!("sky layers: {layers:?}");
+                        // The Sky setting's veil on the sun's and moon's glow and flares (fx sky_veil_kind).
+                        if std::env::var("FFXI_SKY_CLOUDS").is_ok_and(|v| v != "0") {
+                            println!("sky veil {:?}: {:?}", fx.sky_veil(), fx.veil_report());
+                        }
                         // FFXI_FX_DESCRIBE: every live element, as F12's list.
                         if std::env::var_os("FFXI_FX_DESCRIBE").is_some() {
                             for l in fx.describe() {

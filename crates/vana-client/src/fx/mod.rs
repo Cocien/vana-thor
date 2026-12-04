@@ -1970,6 +1970,14 @@ impl Effects {
     /// render/clouds.rs Sky::veil, ours): the flares draw last, over everything, so the clouds can't cover them.
     pub fn set_sky_veil(&mut self, veil: [f32; 2]) {
         self.sky_veil = veil.map(|v| v.clamp(0.0, 1.0));
+        // Elements with the emitter frame at spawn (flag 0x800000) hold their own slot: theirs follow too.
+        for c in self.elems.iter().flatten().filter(|c| c.snapshot.is_some() && c.mslot != NONE) {
+            let Some(x) = self.insts.get(c.inst).and_then(|x| x.as_ref()).filter(|x| x.veil != 0) else { continue };
+            let v = sky_keep_of(x, self.sky_keep, self.sky_veil).1;
+            if let Some(slot) = self.slots.get_mut(c.mslot as usize) {
+                slot[slot::VEIL] = v.to_bits();
+            }
+        }
     }
 
     /// The way from the eye to the sun and to the moon as the weather's effects place them (instances held at the sun,
@@ -1986,6 +1994,24 @@ impl Effects {
             })
         };
         [at(0x0e), at(0x0f)]
+    }
+
+    /// The sun's and the moon's veils as set (set_sky_veil).
+    pub fn sky_veil(&self) -> [f32; 2] {
+        self.sky_veil
+    }
+
+    /// Each live element of a veiled instance (Instance::veil): its generator, kind and its parent slot's VEIL (zone-shot).
+    pub fn veil_report(&self) -> Vec<String> {
+        self.elems
+            .iter()
+            .flatten()
+            .filter_map(|c| {
+                let x = self.insts.get(c.inst)?.as_ref().filter(|x| x.veil != 0)?;
+                let v = f32::from_bits(self.slots.get(c.frame as usize)?[slot::VEIL]);
+                Some(format!("{} kind {} veil {v:.2}", String::from_utf8_lossy(&x.name), x.veil))
+            })
+            .collect()
     }
 
     /// FUN_1018d0e0: the tag of weather `number` in the zone object's table (+0x1d8).
@@ -3107,8 +3133,9 @@ impl Effects {
         if let Some(m) = cpu.snapshot {
             let ms = self.alloc_slot();
             let ss = self.insts[inst].as_ref().is_some_and(|x| x.size_scaled);
+            let veil = self.insts[inst].as_ref().map_or(1.0, |x| sky_keep_of(x, self.sky_keep, self.sky_veil).1);
             let (a, b) = cpu.snap_scale;
-            self.put_slot(ms, Some(m), a, b, (1.0, 1.0), ss);
+            self.put_slot(ms, Some(m), a, b, (1.0, veil), ss);
             cpu.mslot = ms;
             cpu.frame = ms;
             elem.0[w::PARENT] = ms;
