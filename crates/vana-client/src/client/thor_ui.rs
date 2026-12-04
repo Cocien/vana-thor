@@ -375,6 +375,9 @@ fn line_fits(world: &mut super::World, text: &str) -> bool {
     ok
 }
 
+/// Camps/GM status while a queued say waits for the player to finish their chat line.
+const WAIT_TYPING: &str = "Waiting: chat line open";
+
 impl Model {
     pub const fn new() -> Self {
         Self {
@@ -3505,17 +3508,24 @@ impl Model {
         super::thor_page::enqueue_says(&mut self.queued, lines, listen);
     }
 
-    /// One say when the chat gate is free and no sub-target prompt is up. An open chat line does not
-    /// hold it: the say runs through textcmd with that line saved and put back.
+    /// One say when the chat gate is free, no sub-target prompt is up and the player isn't typing
+    /// (an open chat line holds the queue and the page says so).
     /// What happened comes from textcmd itself (`Said`): sent leaves the queue, a full gate retries
     /// at most three times, a blocked line is dropped at once, a handled one is never sent again.
     fn pump(&mut self, world: &mut super::World, now: std::time::Instant) -> bool {
         if self.say_hold.is_some_and(|t| now < t) {
             return false;
         }
-        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world));
+        let open = super::thor_page::pump_open(chat_ready(world, now), super::target::sub_up(world), world.typing);
+        if !self.queued.is_empty() && world.typing && self.camp.status != WAIT_TYPING {
+            // Say why nothing goes out yet; the queue resumes when the line is sent or closed.
+            self.camp.status = WAIT_TYPING.to_string();
+        }
         if self.queued.is_empty() || !open {
             return false;
+        }
+        if self.camp.status == WAIT_TYPING {
+            self.camp.status.clear();
         }
         let line = self.queued[0].line.clone();
         let listen = self.queued[0].listen;

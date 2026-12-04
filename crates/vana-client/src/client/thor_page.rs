@@ -744,10 +744,11 @@ pub fn reply_op(line: &str) -> Option<String> {
     }
 }
 
-/// The chat gate is open and a sub-target prompt is not eating typed lines. An open chat line does
-/// not hold the queue: the say goes through textcmd, which leaves that line alone.
-pub fn pump_open(chat_ready: bool, sub_up: bool) -> bool {
-    chat_ready && !sub_up
+/// The chat gate is open, no sub-target prompt is eating typed lines, and the player is not typing.
+/// An open chat line holds the queue: a say sent then would change the player's chat mode (set_chat_mode,
+/// a one-shot prefix) and could take the gate slot just before the player's own Enter.
+pub fn pump_open(chat_ready: bool, sub_up: bool, typing: bool) -> bool {
+    chat_ready && !sub_up && !typing
 }
 
 /// Newest first, six names, no duplicates.
@@ -1588,9 +1589,10 @@ mod tests {
         let handled_list = on_say(&q[1].line, false, 0, Said::Handled);
         assert!(!handled_list.fresh, "a list a mod took never reached the server");
         assert_eq!(say_body("/say !pos"), "!pos");
-        assert!(!pump_open(true, true), "a sub-target prompt refuses the say");
-        assert!(pump_open(true, false), "an open chat line does not hold the queue");
-        assert!(!pump_open(false, false));
+        assert!(!pump_open(true, true, false), "a sub-target prompt refuses the say");
+        assert!(pump_open(true, false, false));
+        assert!(!pump_open(true, false, true), "an open chat line holds the queue");
+        assert!(!pump_open(false, false, false));
         // A second command waits in front of a refresh that is still queued.
         enqueue_says(&mut q, &["!hide".into()], true);
         assert_eq!(q.len(), 3);
