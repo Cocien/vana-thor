@@ -46,15 +46,16 @@ impl CalmFlash {
                 (self.held[k], self.age[k]) = (want[k], 0.0);
             }
         }
+        // A channel's share of the rate: rising, by its peak against the brightest peak; falling, by its level against
+        // the brightest level, so the channels arrive and fade out together.
         let peak = self.held.iter().copied().fold(0.0f32, f32::max).max(1e-3);
+        let top_level = self.level.iter().copied().fold(0.0f32, f32::max).max(1e-3);
         for k in 0..3 {
             let (l, t) = (&mut self.level[k], self.held[k]);
-            // A channel's share of the rate: by its own peak against the brightest's, or by how far it has to fall.
-            let share = (t.max(*l) / peak.max(*l)).clamp(0.05, 1.0);
             *l = if t > *l {
-                (*l + dt * share * CAP / RISE_SECS).min(t)
+                (*l + dt * (t / peak).clamp(0.05, 1.0) * CAP / RISE_SECS).min(t)
             } else {
-                (*l - dt * share * CAP / FALL_SECS).max(t)
+                (*l - dt * (*l / top_level).clamp(0.05, 1.0) * CAP / FALL_SECS).max(t)
             };
         }
         self.level.map(|l| (l * 255.0).round() as u8)
@@ -88,6 +89,14 @@ mod tests {
         let r = red.step([20, 60, 255], 1.0 / 60.0, true);
         assert_eq!(r[2], cap);
         assert!(r[0] < r[1] && r[1] < r[2] / 3, "{r:?}");
+        // It fades out in its colour.
+        let mut fade = red;
+        for f in 0..((HOLD_SECS + FALL_SECS) * 60.0) as usize {
+            let c = fade.step([0; 3], 1.0 / 60.0, true);
+            if c[2] > 20 {
+                assert!(c[1] > 0 && c[1] < c[2] / 3, "frame {f}: {c:?}");
+            }
+        }
         // A faint red flash over a held white glow does not turn it red; blue and red frames alternating do not strobe.
         let mut w = CalmFlash::default();
         for _ in 0..60 {
