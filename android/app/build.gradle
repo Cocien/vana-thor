@@ -22,7 +22,11 @@ android {
         applicationId "org.vanaclient.thor"
         minSdk 26
         targetSdk 35
-        versionCode 2
+        // vana-thor: versionCode from the thor-x.y.z name (x*10000 + y*100 + z) so Android refuses a downgrade.
+        versionCode({ ->
+            def m = ((project.findProperty("vanaVersionName") ?: "") =~ /thor-(\d+)\.(\d+)\.(\d+)/)
+            m.find() ? (m.group(1).toInteger() * 10000 + m.group(2).toInteger() * 100 + m.group(3).toInteger()) : 2
+        }())
         // release/build-android-apk.sh sets -PvanaVersionName from the android-v* tag (1.0.14-rc4).
         versionName project.findProperty("vanaVersionName") ?: "1.0.15"
         ndk {
