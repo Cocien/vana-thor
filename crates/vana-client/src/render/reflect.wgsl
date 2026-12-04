@@ -1,4 +1,5 @@
-// Water reflections (render/reflect.rs, ours). World y grows downward: "up" is -y.
+// Water reflections (render/reflect.rs, ours). World y grows downward: "up" is -y. The sky clouds' shapes and colour
+// (clouds_lib.wgsl) come first: reflect.rs puts them there.
 
 struct Params {
     view_proj: mat4x4<f32>,
@@ -58,6 +59,11 @@ struct Params {
 @group(0) @binding(6) var shore_tex: texture_2d<f32>;
 // The scene's depth with no effect in it yet (the frame copy's moment); `depth` itself for the scenery's pass.
 @group(0) @binding(7) var before: texture_2d<f32>;
+// The sky clouds (render/clouds.rs Clouds::prepare_water): their uniform (zeroed when none show: tone.w 0), noise and
+// its sampler (repeat, mip-mapped).
+@group(0) @binding(8) var<uniform> cl: CloudU;
+@group(0) @binding(9) var cloud_noise: texture_2d<f32>;
+@group(0) @binding(10) var cloud_samp: sampler;
 @group(1) @binding(0) var fx_tex: texture_2d<f32>;
 @group(1) @binding(1) var fx_samp: sampler;
 
@@ -239,6 +245,41 @@ fn sky(dir: vec3<f32>) -> vec3<f32> {
         }
     }
     return c;
+}
+
+// The mip level the clouds' base shapes are read at (sky_clouds).
+var<private> cloud_lod: f32;
+
+// The clouds' noise for clouds_lib.wgsl: at a mip level of our own (the reflected rays bend with the ripples, so the
+// hardware's derivatives would be noise), `f` times as fine as the base shapes.
+fn tap(uv: vec2<f32>, f: f32) -> vec4<f32> {
+    return textureSampleLevel(cloud_noise, cloud_samp, uv, cloud_lod + log2(f));
+}
+
+// The ripples tilt the surface at most this much (radians: ripple_normal's four slopes of 0.012), and the reflected ray
+// twice as much: the clouds in the water are read no finer than that bend, so as the ripples sway the reflection
+// drifts over soft shapes and never steps across an edge.
+const RIPPLE_TILT: f32 = 0.048;
+
+// The sky toward `dir` with the sky clouds over it (render/clouds.rs), in the target's colour, their detail no finer
+// than `spread` radians across; retail's dome alone when none show. Composited as the clouds' pass does over the dome.
+fn sky_clouds(dir: vec3<f32>, spread: f32) -> vec3<f32> {
+    let dome_c = to_target(sky(dir));
+    if (cl.tone.w <= 0.0) {
+        return dome_c;
+    }
+    // The texture's footprint over `spread`: up the sky and across it, where the ray meets the shell.
+    let upc = max(-dir.y, 0.02);
+    let flat = length(dir.xz);
+    let side = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(-dir.z, 0.0, dir.x) / max(flat, 1e-6), flat > 1e-4);
+    let d_up = normalize(dir - vec3<f32>(0.0, spread, 0.0));
+    let d_side = normalize(dir + side * spread);
+    let uv = shell_uv(dir, upc);
+    let du = length(shell_uv(d_up, max(-d_up.y, 0.02)) - uv);
+    let ds = length(shell_uv(d_side, max(-d_side.y, 0.02)) - uv);
+    cloud_lod = log2(max(max(du, ds) * f32(textureDimensions(cloud_noise).x), 1e-6));
+    let k = cloud_toward(dir);
+    return mix(dome_c, to_target(k.rgb), k.a);
 }
 
 // How much of a ripple (wavenumber `k`, angular speed `om`) may show at a pixel `foot` wide on the water, where the
@@ -647,7 +688,6 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         r.y = min(r.y, -0.02);
         r = normalize(r);
 
-        var colour = to_target(sky(r));
         // The mirrored layer, bent by the ripples: the whole scene, or a mirrored character.
         let ch = mirrored(i.pos.xy, size, n.xz * 0.04, i.world.y);
         // Faded in and out (reflect.rs scene_fade): over the screen-space reflection with Reflections, else over none.
@@ -655,6 +695,13 @@ fn water(i: VOut, own: vec4<f32>, still: vec4<f32>, mean_a: f32, d: f32, size: v
         // or a sheet bobbing across it changes smoothly, not at a hard line.
         let off = abs(i.world.y - u.mirror_heights.x);
         let fade = select(0.0, u.scene.y * (1.0 - smoothstep(0.5 * PLANE_MATCH, PLANE_MATCH, off)), whole);
+        // The sky, with the sky clouds no finer than a pixel or the ripples' bend here (they fade with distance);
+        // where the mirrored scene covers it wholly, the dome alone (it doesn't show).
+        var colour = to_target(sky(r));
+        if (fade < 1.0) {
+            let spread = 2.0 / (u.proj[1][1] * size.y) + 2.0 * RIPPLE_TILT * clamp(1.0 - dist / 60.0, 0.0, 1.0);
+            colour = sky_clouds(r, spread);
+        }
         if (u.water.y > 0.5 && u.info.w > 0.5 && fade < 1.0) {
             let b = march(i.world, r, size, jitter(i.pos.xy));
             if (b > 0.0) {
