@@ -137,6 +137,8 @@ enum Kind {
     Quest(u8),
     Search,
     Filter(u8),
+    /// The Map tab's Auto Wide Scan button (Off / 15 s / 30 s).
+    AutoScan,
     Status,
     Pad,
     Mode(u8),
@@ -289,6 +291,10 @@ pub struct Model {
     menu_max: f32,
     /// Map dot filters, bits PC, NPC, Mob, NM. All on until the player turns one off.
     filters: u8,
+    /// Config `thor_auto_scan` (seconds, 0 Off), as the Map tab's button shows it.
+    auto_scan: u16,
+    /// The button was tapped: the next pass writes `auto_scan` to the config and saves it.
+    auto_scan_tapped: bool,
     /// When the last backspace landed, so a held key can repeat.
     back_at: Option<std::time::Instant>,
     /// Visible rows, and how many rows the list has. Drag clamps to `list_len - list_rows`.
@@ -512,6 +518,8 @@ impl Model {
             menu_scroll: 0.0,
             menu_max: 0.0,
             filters: 0x0f,
+            auto_scan: 15,
+            auto_scan_tapped: false,
             back_at: None,
             list_rows: 1.0,
             list_len: 0,
@@ -604,7 +612,7 @@ impl Model {
             ^ (self.chip_edited as u64) << 28
             ^ self.chip_status.len() as u64;
         h ^= (self.menu_open as u64) << 20;
-        h ^= self.filters as u64;
+        h ^= self.filters as u64 ^ (self.auto_scan as u64) << 32;
         h ^= (self.gear_scroll as u32) as u64 ^ ((self.bag_scroll as u32) as u64) << 8;
         h ^= (self.status_scroll as u32) as u64;
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
@@ -752,6 +760,9 @@ impl Model {
         self.ink_wifi = cfg.thor_ink_wifi;
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
+        if !self.auto_scan_tapped {
+            self.auto_scan = cfg.thor_auto_scan;
+        }
         for (i, ev) in events.iter().enumerate() {
             self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
             match *ev {
@@ -773,7 +784,22 @@ impl Model {
         if self.swiping {
             self.retain_trail(now);
         }
+        self.persist_auto_scan(cfg);
         self.tick_hold(now, w.as_deref_mut(), cfg)
+    }
+
+    /// Writes a tapped Auto Wide Scan setting. Tests skip the file so they cannot replace the player's config.
+    fn persist_auto_scan(&mut self, cfg: &mut crate::config::Config) {
+        if !std::mem::take(&mut self.auto_scan_tapped) {
+            return;
+        }
+        cfg.thor_auto_scan = self.auto_scan;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving the auto Wide Scan setting: {e:#}");
+        }
     }
 
     /// A click is in progress. A pinch clears this, the same way a second moving finger used to.
@@ -2293,6 +2319,10 @@ impl Model {
                 self.hits_stale = true;
             }
             Kind::Filter(i) => self.filters ^= 1 << i,
+            Kind::AutoScan => {
+                self.auto_scan = thor_logic::auto_scan_next(self.auto_scan);
+                self.auto_scan_tapped = true;
+            }
             Kind::Mode(1) => {
                 self.hits_stale = true;
                 // No model probe and no download until Write is opened, and only while the beta is on.
@@ -3733,6 +3763,9 @@ impl Model {
             let on = self.filters & (1 << i) != 0;
             self.key_face(gu, *r, FILTERS[i], Kind::Filter(i as u8), if on { YELLOW } else { GREY });
         }
+        let on = thor_logic::auto_scan_every(self.auto_scan).is_some();
+        let label = thor_logic::auto_scan_label(self.auto_scan);
+        self.key_face(gu, placed.scan, &label, Kind::AutoScan, if on { YELLOW } else { GREY });
     }
 
     fn watch_map(&mut self, gu: &mut GameUi, name: &str) {
@@ -4796,6 +4829,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Menu => 1 << 16,
         Wid::Zoom(i) => 2 << 16 | i as u64,
         Wid::Filter(i) => 3 << 16 | i as u64,
+        Wid::AutoScan => 32 << 16,
         Wid::Map => 4 << 16,
         Wid::Gear(s) => 5 << 16 | s as u64,
         Wid::Status => 6 << 16,
@@ -4834,6 +4868,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Menu => Kind::Menu,
         Wid::Zoom(i) => Kind::Zoom(if i == 0 { -1 } else { 1 }),
         Wid::Filter(i) => Kind::Filter(i),
+        Wid::AutoScan => Kind::AutoScan,
         Wid::Gear(s) => Kind::Gear(s),
         Wid::Sort => Kind::Sort,
         Wid::Pack => Kind::Pack,
@@ -5855,6 +5890,46 @@ mod tests {
         assert_eq!(page.swipes, 3);
         let ws = thor_focus::widgets(&layout, &page);
         assert!(ws.iter().any(|w| matches!(w.id, Wid::Swipe(_))));
+    }
+
+    #[test]
+    fn the_auto_scan_button_cycles_and_is_saved_with_the_thor_settings() {
+        let mut cfg = crate::config::Config::default();
+        assert_eq!(cfg.thor_auto_scan, 15, "default 15 s");
+        let mut m = Model::new();
+        m.tab = 0;
+        let mut span = 160.0;
+        let mut tap = |m: &mut Model, cfg: &mut crate::config::Config| {
+            m.hits.clear();
+            m.hits.push(([0.0, 0.0, 60.0, 30.0], Kind::AutoScan));
+            let down = Touch::Down { id: 0, pos: [10.0, 10.0], tool: 1 };
+            m.apply(None, cfg, &[down], [200, 200], [200, 200], &mut span);
+            m.apply(None, cfg, &[Touch::Up { id: 0, pos: [10.0, 10.0] }], [200, 200], [200, 200], &mut span);
+        };
+        tap(&mut m, &mut cfg);
+        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (30, 30));
+        tap(&mut m, &mut cfg);
+        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (0, 0));
+        let h0 = m.stamp();
+        tap(&mut m, &mut cfg);
+        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (15, 15));
+        assert_ne!(m.stamp(), h0, "the button redraws");
+        // A config changed elsewhere shows on the next pass.
+        cfg.thor_auto_scan = 30;
+        m.apply(None, &mut cfg, &[], [200, 200], [200, 200], &mut span);
+        assert_eq!(m.auto_scan, 30);
+
+        // Saved and read back; an older config without the field gets 15 s.
+        let dir = std::env::temp_dir().join(format!("vana-thor-autoscan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 15);
+        cfg.thor_auto_scan = 0;
+        cfg.save_to(&path).unwrap();
+        assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

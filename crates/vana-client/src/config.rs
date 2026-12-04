@@ -376,6 +376,11 @@ fn default_on() -> bool {
     true
 }
 
+/// serde default for `thor_auto_scan`: 15 s.
+fn default_auto_scan() -> u16 {
+    15
+}
+
 /// True when a saved config already had a pin row the owner filled or marked ready.
 /// An empty `thor_pins` with ready still false is not a row yet: the defaults still belong there.
 /// A bare `thor_recent` key does not count. Those keys have been written empty since the row existed.
@@ -573,6 +578,10 @@ pub struct Config {
     /// keyboard (Gboard etc.). Default off (Companion), including configs saved before this field existed.
     #[serde(default)]
     pub thor_android_keyboard: bool,
+    /// The companion's Map tab runs Wide Scan by itself every this many seconds while it shows (0 Off, 15, 30).
+    /// Default 15 s, including configs saved before this field existed.
+    #[serde(default = "default_auto_scan")]
+    pub thor_auto_scan: u16,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -953,6 +962,7 @@ impl Default for Config {
             thor_ink_wifi: true,
             thor_swipe: true,
             thor_android_keyboard: false,
+            thor_auto_scan: 15,
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,

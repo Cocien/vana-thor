@@ -141,6 +141,8 @@ struct Shared {
     span_hold: Option<f32>,
     /// L2 or R2 is held, so the zoom is not written until it lifts.
     pad_zoom: bool,
+    /// When the Map tab's auto Wide Scan last sent c2s 0x0F4.
+    auto_scan_at: Option<Instant>,
 }
 
 #[cfg(target_os = "android")]
@@ -156,6 +158,7 @@ impl Shared {
             model: super::thor_ui::Model::new(),
             span_hold: None,
             pad_zoom: false,
+            auto_scan_at: None,
         }
     }
 }
@@ -222,6 +225,7 @@ pub(super) fn after_frame(
     cfg: &mut crate::config::Config,
     gfx: &mut Gfx,
     gu: Option<&mut super::game_ui::GameUi>,
+    foreground: bool,
 ) -> Option<Instant> {
     sync_enabled(cfg.second_screen, cfg.second_screen_user);
     // Every game frame, whatever tab is up: a scanned NM seen in the entity list stays off the scan dots.
@@ -259,6 +263,11 @@ pub(super) fn after_frame(
         return None;
     }
     g.model.note_screen(true);
+    // Before the pacing wait: the scan is due on the clock, not on a companion frame.
+    if let Phase::World(w) = phase {
+        let map_tab = g.model.tab == 0;
+        auto_scan_tick(&mut g.auto_scan_at, w, cfg.thor_auto_scan, map_tab, foreground, Instant::now());
+    }
     if g.view.as_ref().is_none_or(|v| v.window != g.window) {
         g.view = None;
         match View::open(gfx, g.window, g.width, g.height) {
@@ -449,6 +458,45 @@ pub(super) fn after_frame(
     let next =
         if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 || held || flinging { ACTIVE } else { IDLE };
     Some(Instant::now() + next)
+}
+
+/// THOR-AUTOSCAN: while the companion's Map tab shows, Wide Scan runs by itself every `secs` (config
+/// `thor_auto_scan`), silently: no window, no busy strip, the map's scanlist untouched. No scan while tracking.
+#[cfg(target_os = "android")]
+fn auto_scan_tick(at: &mut Option<Instant>, w: &mut super::World, secs: u16, map_tab: bool, foreground: bool, now: Instant) {
+    let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t).as_secs_f32());
+    let i = super::thor_logic::AutoScanIn {
+        map_tab,
+        foreground,
+        in_world: w.in_scene(),
+        event: super::event::active(w),
+        zoning: w.zoning_since.is_some(),
+        top_map: w.map.is_some(),
+        list_open: w.scan.list_state == 1,
+        tracking: w.scan.track.index != 0,
+        since_scan: since(w.scan.changed),
+        since_auto: since(*at),
+    };
+    if !super::thor_logic::auto_scan_due(secs, &i) {
+        return;
+    }
+    if let Some((id, body)) = auto_scan_packet(&mut w.scan, (w.pos.x, w.pos.z)) {
+        let _ = w.net.commands.send(super::NetCommand::Packet { id, body });
+        *at = Some(now);
+    }
+}
+
+/// The silent auto scan's c2s 0x0F4, through the client's own `start` (a fresh list), marked silent, its origin
+/// where we stand. Never 0x0F6 (the last list still open) and never over a track: None then, nothing changed.
+#[cfg(any(test, target_os = "android"))]
+fn auto_scan_packet(scan: &mut super::widescan::Scan, origin: (f32, f32)) -> Option<(u16, Vec<u8>)> {
+    if scan.list_state == 1 || scan.track.index != 0 {
+        return None;
+    }
+    let id = scan.start();
+    debug_assert_eq!(id, 0x0F4);
+    (scan.silent, scan.origin) = (true, origin);
+    Some((id, 1u32.to_le_bytes().to_vec()))
 }
 
 #[cfg(target_os = "android")]
@@ -2134,6 +2182,53 @@ mod tests {
 
     fn scan_entry(index: u16, kind: u8, dx: i16, dz: i16) -> crate::client::widescan::Entry {
         crate::client::widescan::Entry { index, level: 30, kind, dx, dz, name: String::new() }
+    }
+
+    #[test]
+    fn thor_auto_scan_is_a_silent_fresh_list() {
+        use crate::client::widescan::Scan;
+        let mut scan = Scan::default();
+        scan.start();
+        scan.on_state(1);
+        scan.on_entry(scan_entry(0x17C, 2, 120, -50));
+        scan.on_state(2);
+        scan.seen.insert(0x0100_017C);
+        let generation = scan.generation;
+        let (id, body) = auto_scan_packet(&mut scan, (10.0, -20.0)).expect("sent");
+        // The client's own request: c2s 0x0F4 with 1, as the window's scan sends it.
+        assert_eq!((id, body), (0x0F4, vec![1, 0, 0, 0]));
+        assert!(scan.silent, "the list end leaves the map's scanlist alone");
+        assert!(!scan.busy, "no busy strip on the top screen");
+        assert_eq!(scan.origin, (10.0, -20.0));
+        // The new list replaces the old one, with the R2 dot rules starting over.
+        assert!(scan.entries.is_empty() && scan.seen.is_empty() && scan.generation != generation);
+        // Any other scan (the player's window) is not silent.
+        scan.on_state(2);
+        assert_eq!(scan.start(), 0x0F4);
+        assert!(!scan.silent);
+    }
+
+    #[test]
+    fn thor_auto_scan_never_touches_a_track() {
+        use crate::client::widescan::Scan;
+        let mut scan = Scan::default();
+        scan.start();
+        scan.on_state(1);
+        scan.on_entry(scan_entry(0x45, 2, 5, 5));
+        // A list still open: start would send 0x0F6 and end tracking. Nothing goes.
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0)), None);
+        assert_eq!(scan.list_state, 1);
+        scan.on_state(2);
+        // Asked for, then confirmed: neither is cleared.
+        scan.track(0x45);
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0)), None);
+        scan.on_pos(0x45, 30, [1.0, 2.0, 3.0], 1);
+        assert_eq!(auto_scan_packet(&mut scan, (0.0, 0.0)), None);
+        assert_eq!(scan.tracking().map(|t| t.index), Some(0x45));
+        assert_eq!(scan.entries.len(), 1, "the list the track came from stays");
+        // Tracking ends: auto scans resume.
+        scan.on_pos(0x45, 30, [0.0; 3], 2);
+        assert!(auto_scan_packet(&mut scan, (0.0, 0.0)).is_some());
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub struct Scan {
     /// Ours (the companion's map): the listed monsters' server ids seen in the entity list since this scan began
     /// (live, dead or hidden). Their scan spots are not drawn again until a new scan; cleared by `start`.
     pub seen: std::collections::HashSet<u32>,
+    /// Ours: the companion's auto scan asked for this list (no window, no busy strip); its end does not reach the
+    /// map's scanlist. Cleared by `start`, so any other scan is not silent.
+    pub silent: bool,
 }
 
 fn next_generation() -> u64 {
@@ -66,6 +69,7 @@ impl Scan {
         }
         (self.entries, self.track, self.list_state) = (BTreeMap::new(), Track::default(), 0);
         self.seen.clear();
+        self.silent = false;
         self.generation = next_generation();
         self.changed = Some(std::time::Instant::now());
         0x0F4

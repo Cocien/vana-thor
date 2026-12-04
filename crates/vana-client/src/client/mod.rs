@@ -13413,7 +13413,10 @@ impl App {
                     // LAB_101fb790: the list's end clears the busy strip and keeps the results.
                     if world.scan.on_state(s) {
                         world.scan.busy = false;
-                        if let Some(m) = world.map.as_mut() {
+                        // Ours: the companion's silent auto scan leaves the map's scanlist alone.
+                        if !world.scan.silent
+                            && let Some(m) = world.map.as_mut()
+                        {
                             m.scan_done();
                         }
                     }
@@ -20332,7 +20335,7 @@ impl App {
         let due = {
             let App { phase, cfg, gfx, game_ui, .. } = self;
             let Some(gfx) = gfx.as_mut() else { return };
-            thor::after_frame(phase, cfg, gfx, game_ui.as_mut())
+            thor::after_frame(phase, cfg, gfx, game_ui.as_mut(), main_up)
         };
         if !main_up && let Some(due) = due {
             self.next_frame = Some(due);
