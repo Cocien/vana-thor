@@ -962,7 +962,7 @@ fn wiki_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     }
     push(out, Wid::Web, w.web);
     if let Some(band) = w.keys {
-        let placed = thor_logic::keys_layout(layout, band, true, false, 0);
+        let placed = thor_logic::keys_layout(layout, band, true, page.sym, 0);
         for (i, (_, home)) in placed.keys.iter().enumerate() {
             let rect = [home[0], home[1] - page.key_scroll, home[2], home[3]];
             if inside(rect, placed.clip) {

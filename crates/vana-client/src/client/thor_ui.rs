@@ -7,8 +7,8 @@ use super::thor_logic::{self, Bag};
 use crate::inventory::{self, ItemInfo};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A finger has to travel this far before a press is a drag, a swipe, or a pinch instead of a tap.
-const SLIDE_PX: f32 = 12.0;
+/// Android's touch slop, in dp. Device pixels are this times the screen density.
+const SLIDE_DP: f32 = 8.0;
 const WHITE: [u8; 4] = [0x80, 0x80, 0x80, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
@@ -75,13 +75,19 @@ pub enum Touch {
     Cancel,
 }
 
-/// A contact that is still on the screen. `moved` is travel from `origin` past [`SLIDE_PX`].
+/// A contact that is still on the screen. `moved` is travel from `origin` past 8 dp.
 #[derive(Clone, Copy)]
 struct Contact {
     pos: [f32; 2],
     origin: [f32; 2],
     tool: u8,
     moved: bool,
+    /// Where this finger was when the pinch pair locked.
+    pair_from: [f32; 2],
+    /// Slid after the pair locked. A drag from before the partner landed does not count.
+    pair_moved: bool,
+    /// Already dragging when the partner landed. That drag is not the start of a pinch.
+    dragged_at_pair: bool,
 }
 
 /// Stylus or the eraser end. A finger beside either one is a palm.
@@ -144,12 +150,17 @@ pub struct WikiCmd {
 pub struct Model {
     pub tab: u8,
     hits: Vec<([f32; 4], Kind)>,
+    /// The last paint's hits. A tab, symbol layer, shift, or search in this batch has moved on.
+    hits_stale: bool,
     press: Option<Kind>,
     /// Fingers and styli still touching. A swallowed palm is not in here.
     contacts: BTreeMap<i32, Contact>,
+    /// `dpi / 160`. Touch slop is [`SLIDE_DP`] times this.
+    density: f32,
     /// The contact a key, a swipe, or a stroke follows. The first down, until it lifts or a rollover.
     primary: Option<i32>,
-    /// Distance of the pinch, once the locked pair has both slid. The first sample does not zoom.
+    /// Distance of the pinch once it has started. On the map either finger sliding starts it.
+    /// The first sample does not zoom.
     pinch: Option<f32>,
     /// The second finger down, with the primary. A later finger does not take its place.
     pinch_ids: Option<(i32, i32)>,
@@ -343,8 +354,10 @@ impl Model {
         Self {
             tab: 0,
             hits: Vec::new(),
+            hits_stale: false,
             press: None,
             contacts: BTreeMap::new(),
+            density: 1.0,
             primary: None,
             pinch: None,
             pinch_ids: None,
@@ -565,10 +578,27 @@ impl Model {
         self.down_at.is_some()
     }
 
-    /// Two contacts have both slid. Map zoom uses the pair that started it.
+    /// The pinch pair has started. One finger may still be anchored. Map zoom uses that pair.
     #[cfg(any(test, target_os = "android"))]
     pub(super) fn pinching(&self) -> bool {
         self.pinch.is_some()
+    }
+
+    /// The surface was dropped or the touch queue was cleared. A finger still down is not a hold.
+    pub(super) fn cancel(&mut self) {
+        self.on_cancel();
+    }
+
+    /// Companion density (`dpi / 160`). Slop and a fresh key layout both read it.
+    pub(super) fn note_density(&mut self, density: f32) {
+        if density.is_finite() && density >= 0.5 {
+            self.density = density;
+        }
+    }
+
+    fn slide_px(&self) -> f32 {
+        let d = if self.density.is_finite() && self.density >= 0.5 { self.density } else { 1.0 };
+        SLIDE_DP * d
     }
 
     fn stylus_held(&self) -> bool {
@@ -583,7 +613,7 @@ impl Model {
         layout: [u32; 2],
         screen: [u32; 2],
         now: std::time::Instant,
-        w: Option<&mut super::World>,
+        mut w: Option<&mut super::World>,
         span: &mut f32,
     ) {
         self.swallowed.remove(&id);
@@ -601,16 +631,19 @@ impl Model {
         if self.contacts.contains_key(&id) {
             return;
         }
-        self.contacts.insert(id, Contact { pos, origin: pos, tool, moved: false });
+        self.contacts.insert(
+            id,
+            Contact { pos, origin: pos, tool, moved: false, pair_from: pos, pair_moved: false, dragged_at_pair: false },
+        );
         let primary_moved = self.primary.is_some_and(|pid| self.contacts.get(&pid).is_some_and(|c| c.moved));
-        let only = self.contacts.len() == 1;
-        if self.primary.is_none() && self.pinch.is_none() && only {
-            self.begin_primary(id, pos, tool, layout, screen, now);
+        // A leftover finger stays where it is. It is not the click. This down is, once nothing else owns it.
+        if self.primary.is_none() && self.pinch.is_none() {
+            self.begin_primary(id, pos, tool, layout, screen, now, w.as_deref());
         } else if self.primary.is_some() && !primary_moved && self.pinch.is_none() && self.down_at.is_some() {
             // The first finger has not slid, and nothing is pinching: type it now.
             // The finger that just landed becomes the one a key follows.
-            self.commit_rollover(now, w, span, layout, screen);
-            self.begin_primary(id, pos, tool, layout, screen, now);
+            self.commit_rollover(now, w.as_deref_mut(), span, layout, screen);
+            self.begin_primary(id, pos, tool, layout, screen, now, w.as_deref());
         }
         // The second finger down is the pinch partner, even before it slides. A later finger does not replace it.
         self.ensure_pinch_pair();
@@ -622,15 +655,20 @@ impl Model {
         }
         let is_primary = self.primary == Some(id);
         let click = self.down_at.is_some();
+        let slop = self.slide_px();
         let (delta, moved) = {
             let Some(c) = self.contacts.get_mut(&id) else { return };
             let delta = [pos[0] - c.pos[0], pos[1] - c.pos[1]];
             c.pos = pos;
-            if dist2(pos, c.origin) > SLIDE_PX {
+            if dist2(pos, c.origin) > slop {
                 c.moved = true;
+            }
+            if dist2(pos, c.pair_from) > slop {
+                c.pair_moved = true;
             }
             (delta, c.moved)
         };
+        // Ink and the swipe trail see the sample. A pinch that starts on it is not also a drag.
         if is_primary && click && self.pinch.is_none() {
             let p = thor_logic::to_layout(pos, screen, layout);
             if self.inking {
@@ -639,11 +677,11 @@ impl Model {
             if self.swiping {
                 self.push_trail_point(p);
             }
-            if moved {
-                self.scroll_by(delta, layout, screen);
-            }
         }
         self.note_pinch(span);
+        if is_primary && click && self.pinch.is_none() && moved {
+            self.scroll_by(delta, layout, screen);
+        }
     }
 
     fn on_up(
@@ -659,7 +697,22 @@ impl Model {
         if self.swallowed.remove(&id) {
             return;
         }
-        let Some(contact) = self.contacts.remove(&id) else {
+        let slop = self.slide_px();
+        // Keep the contact until the pinch has seen this lift. A spread with no Move is still a pinch.
+        let prev = if let Some(c) = self.contacts.get_mut(&id) {
+            let prev = c.pos;
+            c.pos = pos;
+            if dist2(pos, c.origin) > slop {
+                c.moved = true;
+            }
+            if dist2(pos, c.pair_from) > slop {
+                c.pair_moved = true;
+            }
+            Some(prev)
+        } else {
+            None
+        };
+        let Some(prev) = prev else {
             // A stroke left open with no contact (the finger was already gone) still closes.
             if self.inking && self.primary.is_none() {
                 self.push_live(thor_logic::to_layout(pos, screen, layout));
@@ -672,10 +725,14 @@ impl Model {
         };
         let was_primary = self.primary == Some(id);
         let click = self.down_at.is_some();
-        // A batch can be down then up, with no move in between. The lift is still a flick.
-        let moved = contact.moved || dist2(pos, contact.origin) > SLIDE_PX;
+        self.note_pinch(span);
+        let Some(contact) = self.contacts.remove(&id) else {
+            self.end_pinch_if_broken();
+            return;
+        };
+        let moved = contact.moved;
         if was_primary && click && self.pinch.is_none() && moved {
-            let delta = [pos[0] - contact.pos[0], pos[1] - contact.pos[1]];
+            let delta = [pos[0] - prev[0], pos[1] - prev[1]];
             if delta[0].abs() > 0.01 || delta[1].abs() > 0.01 {
                 self.scroll_by(delta, layout, screen);
             }
@@ -699,6 +756,17 @@ impl Model {
             self.close_live_stroke();
         }
         self.inking = false;
+        self.clear_pointer();
+    }
+
+    /// The surface is dropped and rebuilt, and the finger is still down. Drop the partial stroke.
+    pub(super) fn abandon(&mut self) {
+        self.live.clear();
+        self.inking = false;
+        self.clear_pointer();
+    }
+
+    fn clear_pointer(&mut self) {
         self.press = None;
         self.swiping = false;
         self.trail.clear();
@@ -762,13 +830,21 @@ impl Model {
         layout: [u32; 2],
         screen: [u32; 2],
         now: std::time::Instant,
+        w: Option<&super::World>,
     ) {
         self.primary = Some(id);
         self.down_at = Some(now);
         self.long_armed = false;
         self.long_sent = false;
         let p = thor_logic::to_layout(pos, screen, layout);
-        let on_pad = self.handwriting && self.write && self.tab == 4 && in_rect(p, self.pad_rect);
+        // Inventory is here, so an item row is the slot and not an empty press.
+        let resolved = self.resolve(p, screen, w);
+        // After a tab or Write in this batch, the pad rectangle from the last paint is the old page.
+        let on_pad = if self.hits_stale {
+            resolved == Some(Kind::Pad)
+        } else {
+            self.handwriting && self.write && self.tab == 4 && in_rect(p, self.pad_rect)
+        };
         let palm = on_pad && self.stylus_held() && !is_stylus(tool);
         if on_pad && !palm {
             self.press = Some(Kind::Pad);
@@ -777,7 +853,7 @@ impl Model {
         } else if palm {
             self.press = Some(Kind::Pad);
         } else {
-            self.press = self.hit(p);
+            self.press = resolved;
             self.swipe_ptr = id;
             self.arm_swipe(p);
         }
@@ -792,16 +868,22 @@ impl Model {
         layout: [u32; 2],
         screen: [u32; 2],
     ) {
+        let key = self.press.is_some_and(keyboard_key);
         if self.inking {
             self.close_live_stroke();
             self.inking = false;
             self.press = None;
-        } else {
+        } else if key {
             // Armed on the down, but the finger never slid, so this is the key and not a word.
             self.swiping = false;
             self.trail.clear();
             let pos = self.primary.and_then(|id| self.contacts.get(&id)).map(|c| c.pos).unwrap_or([0.0; 2]);
             self.type_unmoved(pos, now, w, span, layout, screen);
+        } else {
+            // Items, gear, the map, and the tab bar are not keys. A second finger used to cancel the click.
+            self.swiping = false;
+            self.trail.clear();
+            self.press = None;
         }
         self.primary = None;
         self.down_at = None;
@@ -867,7 +949,9 @@ impl Model {
             return;
         }
         let p = thor_logic::to_layout(pos, screen, layout);
-        if let Some(kind) = self.press.take().or_else(|| self.hit(p)) {
+        // The down already chose the control. A roll inside the slop must not switch to the key under the lift.
+        let kind = self.press.take().or_else(|| self.resolve(p, screen, w.as_deref()));
+        if let Some(kind) = kind {
             self.act(kind, w, span);
         }
     }
@@ -897,9 +981,24 @@ impl Model {
         let first = self.primary.filter(|id| self.contacts.contains_key(id)).unwrap_or(ids[0]);
         let Some(second) = ids.into_iter().find(|id| *id != first) else { return };
         self.pinch_ids = Some((first, second));
+        // Travel from before the partner landed is a drag, not the pinch.
+        for id in [first, second] {
+            if let Some(c) = self.contacts.get_mut(&id) {
+                c.pair_from = c.pos;
+                c.pair_moved = false;
+                c.dragged_at_pair = c.moved;
+            }
+        }
     }
 
-    /// The locked pair zooms once both have slid. The sample that starts it does not zoom.
+    /// The map picture is up. A menu, a help card, or a gear card covers it.
+    fn map_pinch(&self) -> bool {
+        self.tab == 0 && !self.menu_open && self.help.is_none() && self.gear.is_none()
+    }
+
+    /// On the map picture, a finger that was still when its partner landed can start the pinch by sliding.
+    /// A drag that was already going stays a drag. A menu or a list waits until both fingers slide.
+    /// The sample that starts the pair does not zoom, and that click stops dragging.
     fn note_pinch(&mut self, span: &mut f32) {
         if self.pinch_ids.is_some_and(|(a, b)| !self.contacts.contains_key(&a) || !self.contacts.contains_key(&b)) {
             self.pinch = None;
@@ -907,11 +1006,20 @@ impl Model {
         }
         self.ensure_pinch_pair();
         let Some((a, b)) = self.pinch_ids else { return };
-        let (pa, pb, both) = {
+        let map = self.map_pinch();
+        let (pa, pb, slid) = {
             let (Some(ca), Some(cb)) = (self.contacts.get(&a), self.contacts.get(&b)) else { return };
-            (ca.pos, cb.pos, ca.moved && cb.moved)
+            let fresh = |c: &Contact| c.pair_moved && !c.dragged_at_pair;
+            // Both already dragging: the pair that remains after a lift starts again. One drag and a
+            // resting finger stays a drag. A finger that was still starts the pinch by sliding.
+            let slid = if map {
+                fresh(ca) || fresh(cb) || (ca.dragged_at_pair && cb.dragged_at_pair)
+            } else {
+                ca.moved && cb.moved
+            };
+            (ca.pos, cb.pos, slid)
         };
-        if !both {
+        if !slid {
             return;
         }
         if self.pinch.is_none() {
@@ -1117,15 +1225,9 @@ impl Model {
             Wid::Web => self.web_focus = true,
             Wid::Item(row) => {
                 let Some(world) = w else { return };
-                let mut rows = world.inv.viewed(self.bag);
-                if self.bag == 0 {
-                    rows.retain(|s| s.index != 0);
-                }
-                if self.sort_name {
-                    rows.sort_by(|a, b| item_name(world, a.id).cmp(&item_name(world, b.id)));
-                }
-                if let Some(slot) = rows.get(row as usize) {
-                    self.act(Kind::Item(self.bag, slot.index), Some(world), span);
+                let index = self.viewed_rows(world).get(row as usize).map(|slot| slot.index);
+                if let Some(index) = index {
+                    self.act(Kind::Item(self.bag, index), Some(world), span);
                 }
             }
             Wid::Bag(i) => {
@@ -1255,6 +1357,72 @@ impl Model {
             .map(|(_, k)| *k)
     }
 
+    /// Painted hits, or the layout this batch has already changed.
+    fn resolve(&self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
+        if self.hits_stale { self.fresh_hit(p, screen, w) } else { self.hit(p) }
+    }
+
+    /// Keys and controls from the current tab, shift, and symbol layer. Not the last paint.
+    fn fresh_hit(&self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
+        let layout = thor_logic::screen_layout(screen, self.density);
+        let mut page = self.focus_in();
+        // Item rows are counted at paint. A tab in this batch has not painted, so read the inventory.
+        if self.tab == 3
+            && let Some(world) = w
+        {
+            // Painted bag ids and the row count stay paired. Before the first paint, both come from the inventory.
+            if self.bag_ids.is_empty() {
+                let bags = thor_logic::open_bags(&world.inv.sizes, world.inv.sizes2[4] != 0, world.mh_floors);
+                page.bags = bags.len().max(1);
+            }
+            page.items = self.viewed_rows(world).len();
+        }
+        let ws = super::thor_focus::widgets(&layout, &page);
+        let id = ws.iter().rev().find(|w| in_rect(p, w.rect)).map(|w| w.id)?;
+        use super::thor_focus::Wid;
+        match id {
+            Wid::Key(i) => self.key_kind_at(&layout, i),
+            Wid::Bag(i) => self.bag_kind(i, w),
+            Wid::Item(row) => self.item_kind(row, w).or(Some(Kind::List)),
+            other => kind_of(other, self.pins.len()),
+        }
+    }
+
+    /// The same rows `item_list` draws, in the same order.
+    fn viewed_rows(&self, world: &super::World) -> Vec<crate::inventory::Slot> {
+        let mut rows = world.inv.viewed(self.bag);
+        if self.bag == 0 {
+            rows.retain(|s| s.index != 0);
+        }
+        if self.sort_name {
+            rows.sort_by(|a, b| item_name(world, a.id).cmp(&item_name(world, b.id)));
+        }
+        rows
+    }
+
+    fn item_kind(&self, row: u16, w: Option<&super::World>) -> Option<Kind> {
+        let world = w?;
+        let index = self.viewed_rows(world).get(row as usize).map(|slot| slot.index)?;
+        Some(Kind::Item(self.bag, index))
+    }
+
+    fn bag_kind(&self, i: u8, w: Option<&super::World>) -> Option<Kind> {
+        if let Some(c) = self.bag_ids.get(i as usize).copied() {
+            return Some(Kind::Bag(c));
+        }
+        let world = w?;
+        let bags = thor_logic::open_bags(&world.inv.sizes, world.inv.sizes2[4] != 0, world.mh_floors);
+        bags.get(i as usize).map(|b| Kind::Bag(b.container))
+    }
+
+    /// Letters follow the shift and caps that are on now, not the case painted last frame.
+    fn cased(&self, ch: char) -> char {
+        if !ch.is_ascii_alphabetic() {
+            return ch;
+        }
+        if self.shift || self.caps { ch.to_ascii_uppercase() } else { ch.to_ascii_lowercase() }
+    }
+
     fn pin(&mut self, i: u8, cfg: &mut crate::config::Config) {
         let Some(cmd) = self.recent.get(i as usize).cloned() else { return };
         if self.pins.iter().any(|p| p == &cmd) {
@@ -1282,8 +1450,12 @@ impl Model {
 
     fn act(&mut self, kind: Kind, w: Option<&mut super::World>, span: &mut f32) {
         match kind {
-            Kind::Menu => self.menu_open = !self.menu_open,
+            Kind::Menu => {
+                self.hits_stale = true;
+                self.menu_open = !self.menu_open;
+            }
             Kind::Tab(t) => {
+                self.hits_stale = true;
                 self.discard_swipe();
                 self.tab = t;
                 self.menu_open = false;
@@ -1309,6 +1481,7 @@ impl Model {
             }
             Kind::Zoom(n) if self.tab == 0 => *span = super::thor::zoom_span(*span, n as f32),
             Kind::Gear(slot) => {
+                self.hits_stale = true;
                 self.gear = Some(slot);
                 self.help_page = 0;
                 self.help = None;
@@ -1321,21 +1494,28 @@ impl Model {
                 }
             }
             Kind::Close => {
+                self.hits_stale = true;
                 self.help = None;
                 self.gear = None;
             }
             Kind::Bag(c) => {
+                self.hits_stale = true;
                 self.bag = c;
                 self.scroll = 0.0;
                 self.help = None;
             }
-            Kind::Sort => self.sort_name = !self.sort_name,
+            Kind::Sort => {
+                self.hits_stale = true;
+                self.sort_name = !self.sort_name;
+            }
             Kind::Item(c, i) => {
+                self.hits_stale = true;
                 self.help = Some((0, c, i, false));
                 self.help_page = 0;
                 self.gear = None;
             }
             Kind::Channel(c) => {
+                self.hits_stale = true;
                 self.discard_swipe();
                 self.channel = c;
                 self.sym = false;
@@ -1348,16 +1528,23 @@ impl Model {
                     world.typing = true;
                 }
             }
-            Kind::Char(ch) => self.type_user_char(w, ch),
+            Kind::Char(ch) => self.type_user_char(w, self.cased(ch)),
             Kind::Space => self.type_user_char(w, ' '),
             Kind::Back => self.backspace(w),
             Kind::Enter => self.enter(w),
             Kind::Shift => {
+                self.hits_stale = true;
                 self.shift = !self.shift;
                 self.sym = false;
             }
-            Kind::Caps => self.caps = !self.caps,
-            Kind::Sym => self.sym = !self.sym,
+            Kind::Caps => {
+                self.hits_stale = true;
+                self.caps = !self.caps;
+            }
+            Kind::Sym => {
+                self.hits_stale = true;
+                self.sym = !self.sym;
+            }
             Kind::Recent(i) => {
                 if let Some(cmd) = self.recent.get(i as usize).cloned() {
                     // The chip replaces the line. Chips from the old line must not survive the tap.
@@ -1397,29 +1584,36 @@ impl Model {
                     self.wiki_url = Some(thor_logic::search_url(&q));
                 }
                 self.search_on = false;
+                self.hits_stale = true;
                 self.discard_swipe();
             }
             Kind::Quest(i) => {
                 if let Some(title) = self.links.get(i as usize).cloned() {
                     self.wiki_url = Some(thor_logic::wiki_url(&title));
                     self.search_on = false;
+                    self.hits_stale = true;
                     self.discard_swipe();
                 }
             }
             Kind::Search => {
+                self.hits_stale = true;
                 self.discard_swipe();
                 self.search_on = true;
                 self.tell = None;
             }
             Kind::Filter(i) => self.filters ^= 1 << i,
             Kind::Mode(1) => {
+                self.hits_stale = true;
                 // No model probe and no download until Write is opened, and only while the beta is on.
                 self.write = self.handwriting && self.ink_state != 1;
                 if self.write && self.ink_state != 5 {
                     self.ink_want = true;
                 }
             }
-            Kind::Mode(0) => self.write = false,
+            Kind::Mode(0) => {
+                self.hits_stale = true;
+                self.write = false;
+            }
             Kind::Undo => self.undo_stroke(),
             Kind::Clear => self.clear_ink(),
             Kind::Swipe(i) => self.replace_swipe(w, i),
@@ -1790,23 +1984,24 @@ impl Model {
         if self.typing_search() {
             if self.search.chars().count() < 48 {
                 self.search.push(ch);
+                self.shift = false;
             }
             return;
         }
         if self.tell.is_some() {
-            if let Some(t) = self.tell.as_mut()
-                && t.chars().count() < 20
-            {
+            let room = self.tell.as_ref().is_some_and(|t| t.chars().count() < 20);
+            if room && let Some(t) = self.tell.as_mut() {
                 t.push(ch);
+            }
+            if room {
+                self.shift = false;
             }
             return;
         }
         let Some(world) = w else { return };
         world.typing = true;
         world.swkbd_out.push(egui::Event::Text(ch.to_string()));
-        if self.shift {
-            self.shift = false;
-        }
+        self.shift = false;
     }
 
     fn backspace(&mut self, mut w: Option<&mut super::World>) {
@@ -2118,6 +2313,7 @@ impl Model {
                 self.wiki_url = Some(thor_logic::search_url(&q));
             }
             self.search_on = false;
+            self.hits_stale = true;
             self.clear_swipe_offer();
             return;
         }
@@ -2203,6 +2399,7 @@ impl Model {
     ) {
         self.wiki_external = external;
         self.hits.clear();
+        self.hits_stale = false;
         self.keys_overflow = false;
         self.row_h = layout.target;
         let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
@@ -3330,6 +3527,10 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Wiki(2) => Kind::WikiHome,
         Wid::Wiki(_) => Kind::WikiGo,
         Wid::Quest(i) => Kind::Quest(i),
+        Wid::Status => Kind::Status,
+        Wid::List => Kind::List,
+        Wid::Party(_) => Kind::List,
+        Wid::Pad => Kind::Pad,
         Wid::Mode(m) => Kind::Mode(m),
         Wid::Undo => Kind::Undo,
         Wid::Clear => Kind::Clear,
@@ -3339,6 +3540,23 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Page(i) => Kind::Page(if i == 0 { -1 } else { 1 }),
         _ => return None,
     })
+}
+
+/// A key on the keyboard page. A second finger types these. It does not open an item, a slot, or a tab.
+fn keyboard_key(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Char(_)
+            | Kind::Space
+            | Kind::Back
+            | Kind::Enter
+            | Kind::Shift
+            | Kind::Caps
+            | Kind::Sym
+            | Kind::Channel(_)
+            | Kind::Recent(_)
+            | Kind::Pin(_)
+    )
 }
 
 fn key_kind(id: thor_logic::KeyId, upper: bool) -> Kind {
@@ -4670,15 +4888,14 @@ mod tests {
         cfg.thor_swipe = true;
         let mut span = 1.0;
         let box_ = [100u32, 100];
-        // 10px of jitter is under the 12px slide threshold, so the lift is a tap. Two points that
-        // far apart are still long enough for a swipe if the lift is treated as a drag.
+        // 6px of jitter is inside the 8 dp slop, so the lift is a tap.
         m.apply(
             None,
             &mut cfg,
             &[
                 Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 },
-                Touch::Move { id: 1, pos: [20.0, 10.0] },
-                Touch::Up { id: 1, pos: [20.0, 10.0] },
+                Touch::Move { id: 1, pos: [16.0, 10.0] },
+                Touch::Up { id: 1, pos: [16.0, 10.0] },
                 Touch::Down { id: 2, pos: [50.0, 10.0], tool: 1 },
             ],
             box_,
@@ -5104,7 +5321,7 @@ mod tests {
         assert!(m.press.is_none());
         assert!(m.swipe_word.is_empty(), "the flick did not decode: {}", m.swipe_word);
 
-        // The same shape under 12px is still the key.
+        // 8 px is the 8 dp slop at density 1, so this is still the key.
         m.apply(
             None,
             &mut cfg,
@@ -5137,12 +5354,762 @@ mod tests {
             box_,
             &mut span,
         );
-        assert!(!m.pinching(), "the second finger has not slid, so the third is not the pair");
+        assert!(
+            !m.pinching(),
+            "a drag from before the partner landed is not a pinch, and the third finger is not in it"
+        );
         assert!((span - 160.0).abs() < 0.01, "the third finger does not zoom");
         m.apply(None, &mut cfg, &[Touch::Move { id: 2, pos: [160.0, 0.0] }], box_, box_, &mut span);
-        assert!(m.pinching(), "the finger that landed second starts the pinch when it slides");
-        assert!((span - 160.0).abs() < 0.01, "that first sample does not zoom");
-        m.apply(None, &mut cfg, &[Touch::Move { id: 2, pos: [220.0, 0.0] }], box_, box_, &mut span);
-        assert!(span < 160.0, "the locked pair zooms on the next sample: {span}");
+        assert!(m.pinching(), "the finger that landed second starts the pinch");
+        assert!((span - 160.0).abs() < 0.01, "the sample that starts the pinch does not zoom");
+        m.apply(None, &mut cfg, &[Touch::Move { id: 2, pos: [240.0, 0.0] }], box_, box_, &mut span);
+        assert!(m.pinching(), "the finger that landed second is still the pair");
+        assert!(span < 160.0, "that finger zooms; the third did not take its place: {span}");
+    }
+
+    #[test]
+    fn two_thumb_his_types_while_h_rests() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = true;
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Char('h')));
+        m.hits.push(([40.0, 0.0, 20.0, 20.0], Kind::Char('i')));
+        m.hits.push(([80.0, 0.0, 20.0, 20.0], Kind::Char('s')));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [200u32, 100];
+        // H stays down. I rolls over and lifts. S lands while H is still resting.
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 },
+                Touch::Down { id: 2, pos: [50.0, 10.0], tool: 1 },
+                Touch::Up { id: 2, pos: [50.0, 10.0] },
+                Touch::Down { id: 0, pos: [90.0, 10.0], tool: 1 },
+                Touch::Up { id: 0, pos: [90.0, 10.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.search, "his");
+        assert!(m.contacts.contains_key(&1), "H is still down");
+        assert!(!m.finger_down());
+
+        // A stylus beside that leftover finger still becomes the pen.
+        let (mut pen, mut cfg) = ink_ready();
+        pen.apply(None, &mut cfg, &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 }], box_, box_, &mut span);
+        pen.apply(None, &mut cfg, &[Touch::Down { id: 2, pos: [30.0, 30.0], tool: 1 }], box_, box_, &mut span);
+        pen.apply(None, &mut cfg, &[Touch::Up { id: 2, pos: [30.0, 30.0] }], box_, box_, &mut span);
+        assert!(pen.contacts.contains_key(&1));
+        assert!(pen.primary.is_none());
+        pen.apply(None, &mut cfg, &[Touch::Down { id: 3, pos: [12.0, 12.0], tool: 2 }], box_, box_, &mut span);
+        assert!(pen.inking, "the stylus is the pen, not a palm dropped beside the leftover finger");
+        assert_eq!(pen.primary, Some(3));
+    }
+
+    #[test]
+    fn abandon_drops_the_partial_stroke_and_the_finger() {
+        let mut m = Model::new();
+        m.inking = true;
+        m.live = vec![[1.0, 1.0], [2.0, 2.0]];
+        m.primary = Some(0);
+        m.down_at = Some(std::time::Instant::now());
+        m.contacts.insert(
+            0,
+            super::Contact {
+                pos: [1.0, 1.0],
+                origin: [1.0, 1.0],
+                tool: 2,
+                moved: false,
+                pair_from: [1.0, 1.0],
+                pair_moved: false,
+                dragged_at_pair: false,
+            },
+        );
+        m.abandon();
+        assert!(m.strokes.is_empty(), "a paint failure does not recognise a half stroke");
+        assert!(m.live.is_empty());
+        assert!(!m.recognize);
+        assert!(m.contacts.is_empty());
+        assert!(!m.finger_down());
+    }
+
+    #[test]
+    fn surface_dropped_mid_hold_stops_deleting_and_the_next_tap_works() {
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.search = "abcd".into();
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Back));
+        m.hits.push(([40.0, 0.0, 20.0, 20.0], Kind::Char('s')));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let t0 = std::time::Instant::now();
+        let ms = |n| std::time::Duration::from_millis(n);
+        let mut at = |m: &mut Model, t, ev: &[Touch]| {
+            m.apply_at(None, &mut cfg, ev, box_, box_, &mut span, t0 + t);
+        };
+        at(&mut m, ms(0), &[Touch::Down { id: 0, pos: [10.0, 10.0], tool: 1 }]);
+        at(&mut m, ms(500), &[]);
+        assert_eq!(m.search, "abc", "the hold has started deleting");
+        assert!(m.finger_down());
+        // The companion surface is recreated. The UP never arrives.
+        m.cancel();
+        assert!(!m.finger_down());
+        assert!(m.press.is_none());
+        assert!(m.contacts.is_empty());
+        at(&mut m, ms(600), &[]);
+        at(&mut m, ms(900), &[]);
+        assert_eq!(m.search, "abc", "deleting stops when the surface drops");
+        // Android reuses pointer id 0. That tap is a new press.
+        at(
+            &mut m,
+            ms(1000),
+            &[Touch::Down { id: 0, pos: [50.0, 10.0], tool: 1 }, Touch::Up { id: 0, pos: [50.0, 10.0] }],
+        );
+        assert_eq!(m.search, "abcs");
+    }
+
+    #[test]
+    fn one_batch_shift_h_e_types_he() {
+        let screen = [1240u32, 1080];
+        let density = 2.0;
+        let sl = thor_logic::screen_layout(screen, density);
+        let wiki = thor_logic::wiki_layout(&sl, 0, true, false);
+        let area = wiki.keys.expect("search keyboard");
+        let letters = thor_logic::keys_layout(&sl, area, true, false, 0);
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = false;
+        for (id, r) in &letters.keys {
+            m.hits.push((*r, super::key_kind(*id, false)));
+        }
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_swipe = false;
+        let mut span = 1.0;
+        let at = |r: [f32; 4]| {
+            let c = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+            [c[0] * screen[0] as f32 / sl.size[0] as f32, c[1] * screen[1] as f32 / sl.size[1] as f32]
+        };
+        let rect = |ch: char| {
+            letters
+                .keys
+                .iter()
+                .find(|(id, _)| *id == thor_logic::KeyId::Char(ch))
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("no {ch}"))
+        };
+        let shift = letters.keys.iter().find(|(id, _)| *id == thor_logic::KeyId::Shift).map(|(_, r)| *r).unwrap();
+        let mut batch = Vec::new();
+        for (i, r) in [shift, rect('h'), rect('e')].into_iter().enumerate() {
+            let p = at(r);
+            batch.push(Touch::Down { id: i as i32, pos: p, tool: 1 });
+            batch.push(Touch::Up { id: i as i32, pos: p });
+        }
+        m.apply(None, &mut cfg, &batch, sl.size, screen, &mut span);
+        assert_eq!(m.search, "He");
+        assert!(!m.shift, "shift is spent on H");
+
+        // Painted with shift already on, the hits are still uppercase. The second letter follows the shift now.
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.shift = true;
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Char('H')));
+        m.hits.push(([40.0, 0.0, 20.0, 20.0], Kind::Char('E')));
+        let box_ = [100u32, 100];
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 0, pos: [10.0, 10.0], tool: 1 },
+                Touch::Up { id: 0, pos: [10.0, 10.0] },
+                Touch::Down { id: 0, pos: [50.0, 10.0], tool: 1 },
+                Touch::Up { id: 0, pos: [50.0, 10.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.search, "He");
+    }
+
+    #[test]
+    fn one_batch_sym_then_a_symbol_and_a_tab_then_its_control() {
+        let screen = [1240u32, 1080];
+        let density = 2.0;
+        let sl = thor_logic::screen_layout(screen, density);
+        let wiki = thor_logic::wiki_layout(&sl, 0, true, false);
+        let area = wiki.keys.expect("search keyboard");
+        let letters = thor_logic::keys_layout(&sl, area, true, false, 0);
+        let symbols = thor_logic::keys_layout(&sl, area, true, true, 0);
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = false;
+        for (id, r) in &letters.keys {
+            m.hits.push((*r, super::key_kind(*id, false)));
+        }
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_swipe = false;
+        let mut span = 1.0;
+        let at = |r: [f32; 4]| {
+            let c = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+            [c[0] * screen[0] as f32 / sl.size[0] as f32, c[1] * screen[1] as f32 / sl.size[1] as f32]
+        };
+        let sym = letters.keys.iter().find(|(id, _)| *id == thor_logic::KeyId::Sym).map(|(_, r)| *r).unwrap();
+        // A symbol whose center sits on a different letter-grid index. The old search keyboard
+        // built symbol hits with the letter layer, then read the symbol at that letter's index.
+        let page = thor_focus::FocusIn { tab: 5, search: true, sym: true, ..Default::default() };
+        let ws = thor_focus::widgets(&sl, &page);
+        let (symbol, srect, wrong) = ws
+            .iter()
+            .find_map(|w| {
+                let Wid::Key(i) = w.id else { return None };
+                let (id, _) = symbols.keys.get(i as usize)?;
+                let thor_logic::KeyId::Char(ch) = *id else { return None };
+                let c = [w.rect[0] + w.rect[2] * 0.5, w.rect[1] + w.rect[3] * 0.5];
+                let letter_i = letters.keys.iter().position(|(_, r)| super::in_rect(c, *r))?;
+                if letter_i == i as usize {
+                    return None;
+                }
+                let thor_logic::KeyId::Char(other) = symbols.keys[letter_i].0 else { return None };
+                (other != ch).then_some((ch, w.rect, other))
+            })
+            .expect("a symbol that is not the letter key under the same point");
+        let sym_at = at(sym);
+        let symbol_at = at(srect);
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 0, pos: sym_at, tool: 1 },
+                Touch::Up { id: 0, pos: sym_at },
+                Touch::Down { id: 0, pos: symbol_at, tool: 1 },
+                Touch::Up { id: 0, pos: symbol_at },
+            ],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert_eq!(m.search, symbol.to_string(), "the symbol under the finger, not {wrong}");
+
+        // Gear's first slot, tapped in the same batch as the Gear tab. A zoom painted on the map must not run.
+        assert!(!sl.menu, "this panel has a tab bar");
+        let frame = thor_logic::bars(&sl);
+        let gear_tab = frame.tabs.iter().find(|(id, _)| *id == 1).map(|(_, r)| *r).unwrap();
+        let gear = thor_logic::gear_layout(&sl);
+        let (slot, slot_r) = gear.visible(0.0).into_iter().next().expect("a gear slot");
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 0;
+        for (id, r) in &frame.tabs {
+            m.hits.push((*r, Kind::Tab(*id)));
+        }
+        m.hits.push((slot_r, Kind::Zoom(1)));
+        let mut span = 160.0;
+        let tab_at = at(gear_tab);
+        let slot_at = at(slot_r);
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 0, pos: tab_at, tool: 1 },
+                Touch::Up { id: 0, pos: tab_at },
+                Touch::Down { id: 0, pos: slot_at, tool: 1 },
+                Touch::Up { id: 0, pos: slot_at },
+            ],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert_eq!(m.tab, 1);
+        assert_eq!(m.gear, Some(slot as u8));
+        assert!((span - 160.0).abs() < 0.01, "the map's zoom hit is not the gear slot: {span}");
+    }
+
+    #[test]
+    fn a_second_finger_does_not_activate_the_first_controls() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 160.0;
+        let box_ = [200u32, 200];
+        let second = |m: &mut Model, cfg: &mut crate::config::Config, span: &mut f32| {
+            m.apply(
+                None,
+                cfg,
+                &[
+                    Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 },
+                    Touch::Down { id: 2, pos: [80.0, 80.0], tool: 1 },
+                    Touch::Up { id: 2, pos: [80.0, 80.0] },
+                    Touch::Up { id: 1, pos: [10.0, 10.0] },
+                ],
+                box_,
+                box_,
+                span,
+            );
+        };
+
+        let mut m = Model::new();
+        m.tab = 3;
+        m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Item(0, 4)));
+        second(&mut m, &mut cfg, &mut span);
+        assert!(m.help.is_none(), "an item does not open under a second finger");
+
+        let mut m = Model::new();
+        m.tab = 1;
+        m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Gear(5)));
+        second(&mut m, &mut cfg, &mut span);
+        assert!(m.gear.is_none(), "a gear slot does not open under a second finger");
+
+        let mut m = Model::new();
+        m.tab = 0;
+        m.filters = 0x0f;
+        m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Filter(0)));
+        second(&mut m, &mut cfg, &mut span);
+        assert_eq!(m.filters, 0x0f, "a map filter does not toggle under a second finger");
+
+        let mut m = Model::new();
+        m.tab = 0;
+        m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Zoom(1)));
+        second(&mut m, &mut cfg, &mut span);
+        assert!((span - 160.0).abs() < 0.01, "zoom does not run under a second finger: {span}");
+
+        let mut m = Model::new();
+        m.tab = 0;
+        m.hits.push(([0.0, 0.0, 30.0, 30.0], Kind::Tab(3)));
+        second(&mut m, &mut cfg, &mut span);
+        assert_eq!(m.tab, 0, "the tab bar does not switch under a second finger");
+    }
+
+    #[test]
+    fn one_anchored_finger_pinch_zooms_the_map() {
+        let mut m = Model::new();
+        m.tab = 0;
+        m.filters = 0x0f;
+        m.hits.push(([80.0, 80.0, 40.0, 40.0], Kind::Filter(3)));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 160.0;
+        let box_ = [800u32, 400];
+        // The thumb rests on a filter. The index finger spreads. The thumb never moves.
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 1, pos: [100.0, 100.0], tool: 1 },
+                Touch::Down { id: 2, pos: [300.0, 100.0], tool: 1 },
+                Touch::Move { id: 2, pos: [450.0, 100.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.filters, 0x0f, "the resting thumb is not a tap");
+        assert!(m.pinching(), "one finger has slid, so the pair is a pinch");
+        assert!((span - 160.0).abs() < 0.01, "the sample that starts the pinch does not zoom");
+        assert!(m.map_pan[0].abs() < 0.5 && m.map_pan[1].abs() < 0.5, "the spread does not pan: {:?}", m.map_pan);
+        m.apply(None, &mut cfg, &[Touch::Move { id: 2, pos: [600.0, 100.0] }], box_, box_, &mut span);
+        assert!(span < 160.0, "the anchored pinch zooms: {span}");
+        assert!(
+            m.map_pan[0].abs() < 0.5 && m.map_pan[1].abs() < 0.5,
+            "later samples still do not pan: {:?}",
+            m.map_pan
+        );
+    }
+
+    #[test]
+    fn a_pan_keeps_going_when_a_second_finger_rests() {
+        let mut m = Model::new();
+        m.tab = 0;
+        let mut cfg = crate::config::Config::default();
+        let mut span = 160.0;
+        let box_ = [400u32, 400];
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 1, pos: [40.0, 40.0], tool: 1 }, Touch::Move { id: 1, pos: [40.0, 100.0] }],
+            box_,
+            box_,
+            &mut span,
+        );
+        let panned = m.map_pan[1];
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 2, pos: [200.0, 40.0], tool: 1 }, Touch::Move { id: 1, pos: [40.0, 160.0] }],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert!(!m.pinching(), "a resting second finger does not turn the pan into a pinch");
+        assert!((m.map_pan[1] - panned).abs() > 20.0, "the pan continues: {:?}", m.map_pan);
+        assert!((span - 160.0).abs() < 0.01, "the map does not zoom: {span}");
+    }
+
+    #[test]
+    fn a_menu_drag_beside_a_resting_finger_scrolls() {
+        let mut m = Model::new();
+        m.tab = 0;
+        m.menu_open = true;
+        m.menu_max = 200.0;
+        m.hits.push(([0.0, 80.0, 120.0, 80.0], Kind::Tab(1)));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 160.0;
+        let box_ = [400u32, 400];
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 1, pos: [20.0, 20.0], tool: 1 },
+                Touch::Down { id: 2, pos: [40.0, 100.0], tool: 1 },
+                Touch::Move { id: 2, pos: [40.0, 20.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert!(!m.pinching(), "the menu is not a map pinch");
+        assert!(m.menu_scroll > 20.0, "the menu row still scrolls: {}", m.menu_scroll);
+        assert!((span - 160.0).abs() < 0.01, "the map under the menu does not zoom: {span}");
+    }
+
+    #[test]
+    fn a_stale_item_drag_still_scrolls() {
+        let screen = [1240u32, 1080];
+        let density = 1.0;
+        let sl = thor_logic::screen_layout(screen, density);
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 3;
+        m.list_len = 20;
+        m.list_rows = 4.0;
+        m.row_h = sl.target;
+        m.hits_stale = true;
+        let page = m.focus_in();
+        let row = thor_focus::widgets(&sl, &page)
+            .into_iter()
+            .find(|w| matches!(w.id, Wid::Item(0)))
+            .map(|w| w.rect)
+            .expect("an item row");
+        let c = [row[0] + row[2] * 0.5, row[1] + 4.0];
+        let at = [c[0] * screen[0] as f32 / sl.size[0] as f32, c[1] * screen[1] as f32 / sl.size[1] as f32];
+        let up = [at[0], (at[1] - sl.target * screen[1] as f32 / sl.size[1] as f32).max(0.0)];
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 1, pos: at, tool: 1 }, Touch::Move { id: 1, pos: up }],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(m.scroll > 0.5, "the item row still scrolls after the page changed: {}", m.scroll);
+    }
+
+    #[test]
+    fn a_resting_finger_does_not_cancel_the_other_drag() {
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [400u32, 400];
+        let mut m = Model::new();
+        m.tab = 5;
+        m.search_on = true;
+        m.hits.push(([0.0, 0.0, 40.0, 40.0], Kind::Char('h')));
+        m.hits.push(([100.0, 0.0, 40.0, 40.0], Kind::Char('e')));
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 },
+                Touch::Down { id: 2, pos: [110.0, 10.0], tool: 1 },
+                Touch::Move { id: 2, pos: [110.0, 50.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.search, "h", "the resting finger's key was the rollover");
+        assert!(matches!(m.press, Some(Kind::Char('e'))), "the slide is still that key");
+        assert!(!m.pinching(), "a keyboard slide beside a resting finger is not a pinch");
+
+        let mut m = Model::new();
+        m.tab = 3;
+        m.list_len = 20;
+        m.list_rows = 4.0;
+        m.row_h = 16.0;
+        m.hits.push(([0.0, 0.0, 200.0, 200.0], Kind::List));
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 1, pos: [20.0, 20.0], tool: 1 },
+                Touch::Down { id: 2, pos: [80.0, 40.0], tool: 1 },
+                Touch::Move { id: 2, pos: [80.0, -40.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert!(!m.pinching(), "a list drag beside a resting finger is not a pinch");
+        assert!(m.scroll > 1.0, "the drag still scrolls: {}", m.scroll);
+    }
+
+    #[test]
+    fn an_up_only_spread_does_not_pan_the_map() {
+        let mut m = Model::new();
+        m.tab = 0;
+        m.filters = 0x0f;
+        m.hits.push(([80.0, 80.0, 40.0, 40.0], Kind::Filter(3)));
+        let mut cfg = crate::config::Config::default();
+        let mut span = 160.0;
+        let box_ = [800u32, 400];
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 1, pos: [100.0, 100.0], tool: 1 },
+                Touch::Down { id: 2, pos: [300.0, 100.0], tool: 1 },
+                Touch::Up { id: 2, pos: [450.0, 100.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.filters, 0x0f, "the resting thumb is not a tap");
+        assert!((span - 160.0).abs() < 0.01, "the lift that starts the pinch does not zoom: {span}");
+        assert!(m.map_pan[0].abs() < 0.5 && m.map_pan[1].abs() < 0.5, "the spread does not pan: {:?}", m.map_pan);
+    }
+
+    #[test]
+    fn a_stale_bag_tap_uses_the_bag_under_the_finger() {
+        let screen = [1240u32, 1080];
+        let density = 2.0;
+        let sl = thor_logic::screen_layout(screen, density);
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 3;
+        m.bag_n = 2;
+        m.bag_ids = vec![0, 8];
+        m.bag = 0;
+        m.hits_stale = true;
+        let page = m.focus_in();
+        let ws = thor_focus::widgets(&sl, &page);
+        let bag = ws.iter().find(|w| matches!(w.id, Wid::Bag(1))).expect("a second bag");
+        m.hits.push((bag.rect, Kind::Char('x')));
+        let c = [bag.rect[0] + bag.rect[2] * 0.5, bag.rect[1] + bag.rect[3] * 0.5];
+        let at = [c[0] * screen[0] as f32 / sl.size[0] as f32, c[1] * screen[1] as f32 / sl.size[1] as f32];
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 0, pos: at, tool: 1 }, Touch::Up { id: 0, pos: at }],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert_eq!(m.bag, 8, "the bag button, not the letter painted on it");
+    }
+
+    #[test]
+    fn opening_the_menu_then_a_tab_uses_the_menu() {
+        let screen = [160u32, 800];
+        let density = 1.0;
+        let sl = thor_logic::screen_layout(screen, density);
+        assert!(sl.menu, "this panel is the menu, not a tab bar");
+        let frame = thor_logic::bars(&sl);
+        let button = frame.menu_button.expect("menu button");
+        let open = thor_focus::FocusIn { tab: 4, menu_open: true, ..Default::default() };
+        let gear = thor_focus::widgets(&sl, &open)
+            .into_iter()
+            .find(|w| matches!(w.id, Wid::Tab(1)))
+            .map(|w| w.rect)
+            .expect("gear row");
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 4;
+        m.search_on = true;
+        m.search = String::new();
+        m.hits.push((button, Kind::Menu));
+        m.hits.push((gear, Kind::Char('z')));
+        let at = |r: [f32; 4]| {
+            let c = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+            [c[0] * screen[0] as f32 / sl.size[0] as f32, c[1] * screen[1] as f32 / sl.size[1] as f32]
+        };
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let button_at = at(button);
+        let gear_at = at(gear);
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 0, pos: button_at, tool: 1 },
+                Touch::Up { id: 0, pos: button_at },
+                Touch::Down { id: 0, pos: gear_at, tool: 1 },
+                Touch::Up { id: 0, pos: gear_at },
+            ],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(m.menu_open || m.tab == 1, "the menu opened");
+        assert_eq!(m.tab, 1, "the menu row is the gear tab, not the letter under it");
+        assert!(m.search.is_empty(), "the painted letter was not typed: {}", m.search);
+    }
+
+    #[test]
+    fn write_then_the_pad_does_not_type_the_old_letter() {
+        let screen = [1240u32, 1080];
+        let density = 2.0;
+        let sl = thor_logic::screen_layout(screen, density);
+        assert!(!sl.menu, "the keyboard page has a tab bar");
+        let page = thor_focus::FocusIn { tab: 4, write: true, ink: true, ..Default::default() };
+        let ws = thor_focus::widgets(&sl, &page);
+        let write = ws.iter().find(|w| matches!(w.id, Wid::Mode(1))).expect("Write").rect;
+        let pad = ws.iter().find(|w| matches!(w.id, Wid::Pad)).expect("pad").rect;
+        let mut m = Model::new();
+        m.note_density(density);
+        m.tab = 4;
+        m.handwriting = true;
+        m.ink_state = 5;
+        m.hits.push((write, Kind::Mode(1)));
+        m.hits.push((pad, Kind::Char('a')));
+        let at = |r: [f32; 4]| {
+            let c = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
+            [c[0] * screen[0] as f32 / sl.size[0] as f32, c[1] * screen[1] as f32 / sl.size[1] as f32]
+        };
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_handwriting = true;
+        let mut span = 1.0;
+        let write_at = at(write);
+        let pad_at = at(pad);
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 0, pos: write_at, tool: 1 },
+                Touch::Up { id: 0, pos: write_at },
+                Touch::Down { id: 0, pos: pad_at, tool: 1 },
+                Touch::Up { id: 0, pos: pad_at },
+            ],
+            sl.size,
+            screen,
+            &mut span,
+        );
+        assert!(m.write, "Write is on");
+        assert_eq!(m.strokes.len(), 1, "the pad took the stroke, not the letter painted there");
+    }
+
+    #[test]
+    fn a_rolling_tap_at_density_3_types_its_key() {
+        let mut m = Model::new();
+        m.note_density(3.0);
+        m.tab = 5;
+        m.search_on = true;
+        m.swipe = true;
+        m.hits.push(([0.0, 0.0, 80.0, 80.0], Kind::Char('a')));
+        let mut cfg = crate::config::Config::default();
+        cfg.thor_swipe = true;
+        let mut span = 1.0;
+        let box_ = [200u32, 200];
+        // 20 px is inside 8 dp at density 3 (24 px), on the move and on an up with no move.
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 },
+                Touch::Move { id: 1, pos: [30.0, 10.0] },
+                Touch::Up { id: 1, pos: [30.0, 10.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.search, "a", "a 20 px roll on the move still types");
+        m.search.clear();
+        m.apply(
+            None,
+            &mut cfg,
+            &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 }, Touch::Up { id: 1, pos: [30.0, 10.0] }],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert_eq!(m.search, "a", "a 20 px roll on the up still types");
+        m.search.clear();
+        m.apply(
+            None,
+            &mut cfg,
+            &[
+                Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 },
+                Touch::Move { id: 1, pos: [36.0, 10.0] },
+                Touch::Up { id: 1, pos: [36.0, 10.0] },
+            ],
+            box_,
+            box_,
+            &mut span,
+        );
+        assert!(m.search.is_empty(), "past 8 dp the roll is a drag, not a key");
+    }
+
+    #[test]
+    fn a_stylus_curve_keeps_all_its_samples() {
+        use super::super::thor::{TouchEv, gesture_from_batch, note_touch};
+        let curve = [
+            [12.0, 18.0],
+            [20.0, 30.0],
+            [28.0, 44.0],
+            [40.0, 52.0],
+            [55.0, 60.0],
+            [70.0, 72.0],
+            [84.0, 80.0],
+            [96.0, 90.0],
+            [110.0, 96.0],
+            [124.0, 110.0],
+        ];
+        let mut q = Vec::new();
+        note_touch(&mut q, TouchEv { action: 0, id: 2, x: 10.0, y: 10.0, tool: 2 });
+        for p in curve {
+            note_touch(&mut q, TouchEv { action: 2, id: 2, x: p[0], y: p[1], tool: 2 });
+        }
+        note_touch(&mut q, TouchEv { action: 1, id: 2, x: 130.0, y: 120.0, tool: 2 });
+        let moves: Vec<_> = q.iter().filter(|e| e.action == 2).collect();
+        assert_eq!(moves.len(), curve.len(), "the queue keeps every stylus sample");
+        for (ev, p) in moves.iter().zip(curve) {
+            assert_eq!([ev.x, ev.y], p);
+        }
+        // A finger's swipe is the same path. Ten moves stay ten moves.
+        let mut finger = Vec::new();
+        for p in curve {
+            note_touch(&mut finger, TouchEv { action: 2, id: 1, x: p[0], y: p[1], tool: 1 });
+        }
+        assert_eq!(finger.len(), curve.len());
+
+        let (mut m, mut cfg) = ink_ready();
+        m.pad_rect = [0.0, 0.0, 400.0, 400.0];
+        let mut span = 1.0;
+        let ev = gesture_from_batch(q, false);
+        m.apply(None, &mut cfg, &ev, [400, 400], [400, 400], &mut span);
+        assert_eq!(m.strokes.len(), 1);
+        for p in curve {
+            assert!(
+                m.strokes[0].iter().any(|s| (s[0] - p[0]).abs() < 0.5 && (s[1] - p[1]).abs() < 0.5),
+                "sample {p:?} is on the stroke: {:?}",
+                m.strokes[0]
+            );
+        }
+        assert!(
+            m.strokes[0].iter().any(|s| (s[0] - 130.0).abs() < 0.5 && (s[1] - 120.0).abs() < 0.5),
+            "the up is on the stroke: {:?}",
+            m.strokes[0]
+        );
     }
 }

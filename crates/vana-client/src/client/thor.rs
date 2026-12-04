@@ -204,6 +204,7 @@ fn release_window(window: usize) {
 /// on the game thread finishes before the window goes away.
 #[cfg(target_os = "android")]
 fn drop_surface(g: &mut Shared) {
+    g.model.cancel();
     g.view = None;
     release_window(g.window);
     g.window = 0;
@@ -253,6 +254,8 @@ pub(super) fn after_frame(
             Err(e) => {
                 log::warn!("thor: creating the companion surface: {e}");
                 // Queued touches would make about_to_wait wake at once instead of waiting for this retry.
+                // The UP in that queue is discarded, so the finger is not still held.
+                g.model.cancel();
                 drop(g);
                 clear_touches();
                 return Some(Instant::now() + Duration::from_millis(500));
@@ -336,6 +339,8 @@ pub(super) fn after_frame(
             _ => None,
         };
         // A long press that did something is remembered on the model, so the lift is not also a tap.
+        let density = g.density;
+        g.model.note_density(density);
         let _ = g.model.apply(world, cfg, &events, layout.size, [width, height], &mut span);
     }
     // Stylus ink is recognised even when the gamepad is on the game. The call only posts to the UI thread.
@@ -358,7 +363,10 @@ pub(super) fn after_frame(
         Err(e) => {
             log::warn!("thor: companion frame: {e}");
             // The window stays. The surface is dropped and rebuilt on a later frame.
+            // Pointer state used to live on the view, so dropping it ended the hold.
+            g.model.abandon();
             g.view = None;
+            clear_touches();
             return Some(Instant::now() + Duration::from_millis(500));
         }
     }
@@ -1111,7 +1119,7 @@ impl View {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(test, target_os = "android"))]
 const TOUCH_CAP: usize = 64;
 
 #[cfg(target_os = "android")]
@@ -1121,19 +1129,12 @@ fn clear_touches() {
     q.reset = false;
 }
 
-/// Consecutive MOVEs for one pointer collapse. Past the cap, MOVE events are dropped so a DOWN or an UP
-/// stays. If the queue is still over the cap, it is cleared and the caller resets pointer state: a run of
-/// only DOWN and UP would otherwise grow without a bound, and dropping those without a reset sticks a finger.
-#[cfg(target_os = "android")]
-fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) -> bool {
-    if ev.action == 2
-        && let Some(last) = q.last_mut()
-        && last.action == 2
-        && last.id == ev.id
-    {
-        *last = ev;
-        return false;
-    }
+/// Every sample is kept, including a stylus curve and a swipe in one batch. Past the cap, MOVE events are
+/// dropped from the front so a DOWN or an UP stays. If the queue is still over the cap, it is cleared and
+/// the caller resets pointer state: a run of only DOWN and UP would otherwise grow without a bound, and
+/// dropping those without a reset sticks a finger.
+#[cfg(any(test, target_os = "android"))]
+pub(super) fn note_touch(q: &mut Vec<TouchEv>, ev: TouchEv) -> bool {
     q.push(ev);
     let mut i = 0;
     while q.len() > TOUCH_CAP && i < q.len() {
@@ -1173,7 +1174,9 @@ fn on_surface(env: &jni::JNIEnv<'_>, surface: &jni::objects::JObject<'_>, width:
     }
     let mut g = shared();
     // One surface per window: drop the previous wgpu surface before releasing its window.
-    // The queue belongs to that view; a DOWN left in it would land on the new one.
+    // The queue belongs to that view; a DOWN left in it would land on the new one. The UP does too,
+    // so a finger that was held is not still down on the new surface.
+    g.model.cancel();
     g.view = None;
     clear_touches();
     reset_wiki();
@@ -1584,9 +1587,10 @@ mod tests {
         for i in 0..70 {
             note_touch(&mut q, move_ev(i as f32));
         }
-        // Consecutive moves for one pointer collapse, so the cap is not what holds this queue down.
-        assert_eq!(q.len(), 1);
-        assert_eq!(q[0].x, 69.0);
+        // Moves are kept until the cap. The oldest ones are dropped, and the latest sample stays.
+        assert_eq!(q.len(), TOUCH_CAP);
+        assert_eq!(q[0].x, (70 - TOUCH_CAP) as f32);
+        assert_eq!(q.last().unwrap().x, 69.0);
         q.clear();
         for i in 0..70 {
             note_touch(&mut q, TouchEv { action: 2, id: i, x: 0.0, y: 0.0, tool: 1 });
