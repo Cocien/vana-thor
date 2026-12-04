@@ -22516,6 +22516,8 @@ fn draw_scene(
     let outdoors = r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
         && !w.zone.is_some_and(crate::render::clouds::retail_sky_zone);
     w.clouds.step(w.effects.weather_tag(photo::weather(w)), w.zone, sky_want, dt, outdoors);
+    // The high wisps hush while the camera turns fast (their streaks would sweep past too often).
+    w.clouds.turn_step(camera.target - camera.eye);
     w.effects.set_sky_keep(1.0 - w.clouds.cover_share());
     // The sun's glow and the sun's and moon's lens flares (drawn over the clouds) dim by the cloud toward each: toward
     // where the effects put them (a voyage turns them), else the zone's light.

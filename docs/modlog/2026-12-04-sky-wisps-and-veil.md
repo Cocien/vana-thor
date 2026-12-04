@@ -2,8 +2,10 @@
 
 - High wisps (Strong only; Look::wisp per weather, scaled by Cloud Amount, none at None): a thin second layer on a
   shell four times as high, streaks stretched along their own wind (veered 0.5 rad from the low one, drifting slower),
-  in patches, in the sun's or moon's colour, fading out below about 20 degrees (low down the parallel streaks
-  converge on the horizon like beams toward a low sun); drawn under the clouds in the same pass (alpha over alpha). Most in
+  in patches, in the sun's or moon's colour, fading out below about 20 degrees; looking along their wind, low down,
+  the streaks give way to round patches (parallel streaks seen end-on converge on the horizon like beams). They fade
+  out while the camera turns faster than 1.2 rad/s (gone by 2.4, eased at most 1.5 a second; Sky::turn_step), since
+  swept that fast they would pass a spot more often than a flash may; drawn under the clouds in the same pass (alpha over alpha). Most in
   wind, gales, hot spells and fair weather; few in rain, snow and storms (the deck hides them); none in fog.
 - The clouds stay in the zone pass (under the blended scenery, as before). Retail's sky elements are effects drawn
   later, so they are put under the clouds afterwards by a veil pass: before the effects draw the scene is copied
@@ -28,7 +30,8 @@
   over a second or more.
 - Thunder and lightning storms: a darker, fuller deck (dark 0.78 and 0.86, deck 0.85 and 0.88).
 - Checks: `render::clouds::tests::no_pixel_flashes` (wisps included, at Strong): standing worst 0.5 WCAG 2.3.1
-  flashes a second per pixel, turning 3 rad/s worst 1.0 a second and 4 changes in one second, as before.
+  flashes a second per pixel, turning 3 rad/s worst 1.0 a second and 4 changes in one second, as with no wisps.
+  `wisps_hush_while_turning`: hushed turning 3 rad/s, back turning slowly, eased both ways.
   `alpha_toward_matches_the_pass`: the CPU's alpha within 0.05 of the GPU's (27 views, worst seen 0.013).
   `veil_hides_what_the_sky_drew`: a star after the snap shows by 1 less the alpha, every other pixel unchanged to the
   byte. `veil_follows_the_clouds_slowly`: never faster than VEIL_RATE, none at None or Retail.

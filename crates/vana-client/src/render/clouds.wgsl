@@ -83,9 +83,15 @@ fn wisps(ray: vec3<f32>, upc: f32) -> f32 {
     // Along the wind (x) stretched, across it (y) tight.
     let q = vec2<f32>(p.x * cos(a) + p.y * sin(a), -p.x * sin(a) + p.y * cos(a));
     let s = c.shape.z * 0.4;
-    let streak = textureSample(noise, nsamp, vec2<f32>(q.x * s * 0.3, q.y * s * 2.2) + c.high.xy).g;
-    let patches = textureSample(noise, nsamp, p * s * 0.7 + c.high.yx * 0.5).r;
-    return smoothstep(0.45, 0.9, streak) * smoothstep(0.42, 0.72, patches);
+    // Parallel streaks seen along their own way converge on the horizon like beams: looking along the wind, low
+    // down, they give way to patches (as long as wide).
+    let along = abs(dot(normalize(ray.xz + vec2<f32>(1e-5, 0.0)), vec2<f32>(cos(a), sin(a))));
+    let round = along * along * (1.0 - smoothstep(0.55, 0.95, upc));
+    let long = textureSample(noise, nsamp, vec2<f32>(q.x * s * 0.6, q.y * s * 1.5) + c.high.xy).g;
+    let wide = textureSample(noise, nsamp, q * s + c.high.xy).g;
+    let streak = mix(long, wide, round);
+    let patches = textureSample(noise, nsamp, p * c.shape.z * 0.8 + c.high.yx * 0.5).r;
+    return smoothstep(0.42, 0.85, streak) * smoothstep(0.35, 0.7, patches);
 }
 
 @fragment
@@ -169,8 +175,8 @@ fn clouds_at(ndc: vec2<f32>) -> vec4<f32> {
     // clouds where both show.
     if (c.high.z > 0.0) {
         // Low down their parallel streaks converge on the horizon like beams (toward a low sun): they fade out there.
-        let wa = wisps(ray, upc) * c.high.z * 0.32 * horizon * smoothstep(0.18, 0.5, up);
-        let wcol = mix(lit_col, behind, haze);
+        let wa = wisps(ray, upc) * c.high.z * 0.45 * horizon * smoothstep(0.18, 0.5, up);
+        let wcol = mix(min(lit_col * 1.25 + vec3<f32>(0.05), vec3<f32>(1.0)), behind, haze);
         let a = alpha + wa * (1.0 - alpha);
         col = (col * alpha + wcol * wa * (1.0 - alpha)) / max(a, 1e-4);
         alpha = a;

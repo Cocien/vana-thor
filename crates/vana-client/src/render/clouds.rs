@@ -168,7 +168,23 @@ pub struct Sky {
     /// How much of the sun and of the moon the clouds hide now (0..1, Sky::veil_step: eased, at most VEIL_RATE a
     /// second).
     pub veil: [f32; 2],
+    /// The camera's view and clock at the last frame, and how fast it turns lately (radians a second, Sky::turn_step).
+    last_view: Option<(Vec3, f64)>,
+    turn: f32,
+    /// How far the high wisps are hushed for the camera's turning (0..1, eased at most HUSH_RATE a second).
+    hush: f32,
 }
+
+/// The camera's turning as the high wisps see it: a jump counts at once and settles back over about this long
+/// (seconds). A turn faster than TURN_MAX (radians a second) is a cut.
+const TURN_SETTLE: f32 = 0.4;
+const TURN_MAX: f32 = 6.0;
+/// The high wisps fade out as the camera turns faster than HUSH_FROM (radians a second) and are gone by HUSH_TO: swept
+/// across the view that fast their streaks would pass a spot more often than a flash may (no_pixel_flashes).
+const HUSH_FROM: f32 = 1.2;
+const HUSH_TO: f32 = 2.4;
+/// The most the wisps' hush changes in a second (they fade, never blink).
+const HUSH_RATE: f32 = 1.5;
 
 /// The most the sun's or the moon's veil changes in a second: a cloud's edge crossing the sun dims it over a second
 /// or more, never as a flash.
@@ -232,6 +248,27 @@ impl Sky {
     /// The way the wind blows up where the wisps are: veered from the low wind, and along their streaks.
     fn high_dir(&self) -> DVec2 {
         DVec2::from_angle(HIGH_VEER).rotate(self.wind_dir())
+    }
+
+    /// The camera's view `forward` this frame (after Sky::step): how fast it turns, and the high wisps' hush with it.
+    /// A frame at the same clock keeps the last; across a long gap (a pause, a zone change) the turn only settles.
+    pub fn turn_step(&mut self, forward: Vec3) {
+        let forward = forward.normalize_or(Vec3::Z);
+        if let Some((f0, c0)) = self.last_view {
+            let dt = (self.clock - c0) as f32;
+            if dt.abs() > 1e-4 {
+                let now = if dt > 0.0 && dt < 0.5 { f0.angle_between(forward) / dt } else { 0.0 };
+                let now = if now.is_finite() { now.min(TURN_MAX) } else { 0.0 };
+                let dt = dt.abs().min(0.5);
+                self.turn = now.max(self.turn * (-dt / TURN_SETTLE).exp());
+                let goal = smoothstep(HUSH_FROM, HUSH_TO, self.turn);
+                let step = HUSH_RATE * dt;
+                self.hush += (goal - self.hush).clamp(-step, step);
+            }
+        }
+        if self.last_view.is_none_or(|l| l.1 != self.clock) {
+            self.last_view = Some((forward, self.clock));
+        }
     }
 
     /// The look as it is now.
@@ -375,7 +412,7 @@ pub fn uniform(frame: &CloudFrame, sky: &Sky) -> Option<CloudU> {
     u.sun = [to.x, to.y, to.z, frame.moon as u32 as f32];
     u.light = [frame.light.x, frame.light.y, frame.light.z, 0.0];
     let hd = sky.high_dir();
-    let wisp = if sky.strength >= 2 { l.wisp } else { 0.0 };
+    let wisp = if sky.strength >= 2 { l.wisp * (1.0 - sky.hush) } else { 0.0 };
     u.high = [sky.high.x as f32, sky.high.y as f32, wisp, hd.y.atan2(hd.x) as f32];
     Some(u)
 }
@@ -863,6 +900,32 @@ mod tests {
 
     /// The sun's and the moon's veils follow the clouds toward each, never faster than VEIL_RATE a second, and are
     /// nothing with the setting off or Cloud Amount None.
+    /// The high wisps hush while the camera turns fast, never all at once, and come back once it slows.
+    #[test]
+    fn wisps_hush_while_turning() {
+        let mut s = Sky::full("suny", 102, 2, 95.0);
+        let fps = 60.0;
+        let step = |s: &mut Sky, a: f32| {
+            s.step("suny", Some(102), Want { strength: 2, ..Default::default() }, 1.0 / fps, true);
+            s.turn_step(Vec3::new(a.sin(), -0.5, a.cos()));
+        };
+        let (mut a, mut last) = (0.0f32, 0.0f32);
+        for _ in 0..120 {
+            step(&mut s, a);
+            assert!(s.hush - last <= HUSH_RATE / fps + 1e-5, "eased");
+            last = s.hush;
+            a += 3.0 / fps;
+        }
+        assert!(s.hush > 0.99, "hushed turning 3 radians a second: {}", s.hush);
+        for _ in 0..120 {
+            step(&mut s, a);
+            assert!(last - s.hush <= HUSH_RATE / fps + 1e-5, "eased");
+            last = s.hush;
+            a += 0.3 / fps;
+        }
+        assert!(s.hush < 0.01, "back turning slowly: {}", s.hush);
+    }
+
     #[test]
     fn veil_follows_the_clouds_slowly() {
         let sun = Vec3::new(0.3, -0.8, 0.2);
@@ -1164,7 +1227,9 @@ mod tests {
                         let t = f as f32 / fps as f32;
                         s.step(tag, Some(102), want(2), 1.0 / fps as f32, true);
                         let a = turn * t;
-                        let fr = frame(Vec3::new(a.sin(), -0.5, a.cos()), sky, light);
+                        let look = Vec3::new(a.sin(), -0.5, a.cos());
+                        s.turn_step(look);
+                        let fr = frame(look, sky, light);
                         assert!(clouds.prepare(&gpu, Some(&fr), &s));
                         for (k, (tex, view)) in [(&black, &black_view), (&white, &white_view)].into_iter().enumerate() {
                             let val = if k == 0 { 0u8 } else { 255 };
