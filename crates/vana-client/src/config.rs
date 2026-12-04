@@ -376,6 +376,16 @@ fn default_on() -> bool {
     true
 }
 
+/// True when a saved config already had a pin row the owner filled or marked ready.
+/// An empty `thor_pins` with ready still false is not a row yet: the defaults still belong there.
+/// A bare `thor_recent` key does not count. Those keys have been written empty since the row existed.
+fn json_has_quick_row(bytes: &[u8]) -> bool {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else { return false };
+    let ready = v.get("thor_pins_ready").and_then(|b| b.as_bool()) == Some(true);
+    let pins = v.get("thor_pins").and_then(|p| p.as_array()).is_some_and(|a| !a.is_empty());
+    ready || pins
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -526,10 +536,19 @@ pub struct Config {
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
-    /// Companion keyboard: `/` commands pinned with a long press, newest first. A long press on a pin removes it.
+    /// Companion keyboard: `/` commands the owner pinned, newest first.
+    /// An empty row that is not marked ready is filled with the built-in set once.
+    /// Saved pins stay in front; missing defaults are appended after them.
     #[serde(default)]
     pub thor_pins: Vec<String>,
-    /// Companion keyboard: the last slash commands sent, newest first, at most 8.
+    /// The pin row has been seeded or the owner has edited it. Empty pins then stay empty.
+    #[serde(default)]
+    pub thor_pins_ready: bool,
+    /// The loaded file had a non-empty pin row, or the owner had marked it ready. Not saved.
+    /// An empty row with ready still false is seeded with the defaults.
+    #[serde(skip)]
+    pub thor_quick_prior: bool,
+    /// Companion keyboard: the last short slash commands sent, newest first, at most 8.
     #[serde(default)]
     pub thor_recent: Vec<String>,
     /// How the gamepad moves focus onto the companion. 0 is Select+R3. Select is held back for about
@@ -922,6 +941,8 @@ impl Default for Config {
             second_screen_user: false,
             thor_fps_migrated: true,
             thor_pins: Vec::new(),
+            thor_pins_ready: false,
+            thor_quick_prior: false,
             thor_recent: Vec::new(),
             thor_focus_combo: 0,
             thor_handwriting: false,
@@ -1100,20 +1121,24 @@ impl Config {
     /// `load`, from `path` (tests). A bad file is copied aside and the defaults are used.
     pub fn load_from(path: &std::path::Path) -> Self {
         let mut c: Self = match std::fs::read(path) {
-            Ok(b) => serde_json::from_slice(&b).map_or_else(
-                |e| {
-                    // Copied aside first, so the save that follows can't lose it.
-                    let aside = path.with_extension("json.bad");
-                    log::error!("{}: {e}; copied to {} and the defaults used", path.display(), aside.display());
-                    let _ = std::fs::copy(&path, &aside);
-                    Self { loaded_ok: true, ..Self::default() }
-                },
-                |mut parsed: Self| {
-                    // `loaded_ok` is not stored. A successful read may be saved.
-                    parsed.loaded_ok = true;
-                    parsed
-                },
-            ),
+            Ok(b) => {
+                let prior = json_has_quick_row(&b);
+                serde_json::from_slice(&b).map_or_else(
+                    |e| {
+                        // Copied aside first, so the save that follows can't lose it.
+                        let aside = path.with_extension("json.bad");
+                        log::error!("{}: {e}; copied to {} and the defaults used", path.display(), aside.display());
+                        let _ = std::fs::copy(&path, &aside);
+                        Self { loaded_ok: true, ..Self::default() }
+                    },
+                    |mut parsed: Self| {
+                        // `loaded_ok` is not stored. A successful read may be saved.
+                        parsed.loaded_ok = true;
+                        parsed.thor_quick_prior = prior;
+                        parsed
+                    },
+                )
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 Self { first_start: true, loaded_ok: true, ..Self::default() }
             }
@@ -1508,6 +1533,30 @@ mod tests {
         let blocked = Config::load_from(&dir);
         assert!(!blocked.loaded_ok && !blocked.first_start);
         assert!(!blocked.save_on_suspend());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty pin row that was never marked ready is still a first seed. A filled row, or one
+    /// the owner marked ready, is not.
+    #[test]
+    fn an_older_pin_row_is_not_a_first_launch() {
+        let dir = std::env::temp_dir().join(format!("vana-thor-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(!Config::load_from(&path).thor_quick_prior);
+        std::fs::write(&path, br#"{"thor_pins":[],"thor_pins_ready":false}"#).unwrap();
+        let empty = Config::load_from(&path);
+        assert!(!empty.thor_quick_prior && empty.thor_pins.is_empty() && !empty.thor_pins_ready);
+        std::fs::write(&path, br#"{"thor_pins":[],"thor_pins_ready":true}"#).unwrap();
+        let ready = Config::load_from(&path);
+        assert!(ready.thor_quick_prior && ready.thor_pins_ready && ready.thor_pins.is_empty());
+        std::fs::write(&path, br#"{"thor_pins":["/wave"]}"#).unwrap();
+        let one = Config::load_from(&path);
+        assert!(one.thor_quick_prior && one.thor_pins == vec!["/wave".to_string()]);
+        std::fs::write(&path, br#"{"thor_recent":[]}"#).unwrap();
+        assert!(!Config::load_from(&path).thor_quick_prior, "an empty recent list is not a pin row");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
