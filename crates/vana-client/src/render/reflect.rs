@@ -2279,6 +2279,99 @@ mod tests {
         assert_eq!(got[1], [0, 0, 0], "no copy: nothing, not the sky");
     }
 
+    /// A pond with a wall of scenery standing across the view far off (constant depth), seen low over the water on a
+    /// large screen, where the march's steps are long: every water pixel near the wall's foot reflects the wall (the
+    /// copy is red), none takes the sky (blue). Judged at the step, the steps landing far behind the wall missed it, and
+    /// its reflection was rows of dots with the sky between.
+    #[test]
+    fn gpu_far_wall_reflects_whole_not_in_dots() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let n = 256u32;
+        let cam = crate::render::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(0.0, -2.0, -40.0),
+            target: Vec3::new(0.0, -1.0, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 0.8,
+        };
+        let pond = [Vec3::new(-500.0, 0.0, -500.0), Vec3::new(500.0, 0.0, -500.0), Vec3::new(0.0, 0.0, 500.0)];
+        let water = WaterSurface::from_faces(vec![face(pond, SEE_THROUGH)]);
+        let mut r = Reflections::new(
+            &gpu,
+            format,
+            std::sync::Arc::new(water),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        );
+        let vp = cam.view_proj(1.0);
+        // The wall: everything 30 units in front of the eye.
+        let wall = vp.project_point3(cam.eye + (cam.target - cam.eye).normalize() * 30.0).z;
+        let params = params(&cam, [0.0, 0.0, 1.0, 1.0]);
+        let tex = |clear: wgpu::Color, enc: &mut wgpu::CommandEncoder| {
+            let t = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: n, height: n, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let v = t.create_view(&Default::default());
+            enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &v,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            (t, v)
+        };
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        let (target, view) = tex(wgpu::Color::BLACK, &mut enc);
+        let (red, _) = tex(wgpu::Color::RED, &mut enc);
+        let depth = crate::render::depth_view(&gpu.device, n, n);
+        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(wall), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        r.draw(&gpu, &mut enc, &view, Some(&red), &depth, params, true, None);
+        gpu.queue.submit([enc.finish()]);
+        let px = read(&gpu, &target, n, n);
+        // The water's top rows on screen (from the wall's foot), whose reflected rays meet the wall on screen; not near
+        // the screen's sides, where a reflection fades to the sky by design.
+        let top = (0..n).find(|&y| px[((y * n + n / 2) * 4) as usize..][..3] != [0, 0, 0]).expect("water drawn");
+        let (mut wall_px, mut sky_px) = (0, 0);
+        for y in top..top + 24 {
+            for x in n / 8..n - n / 8 {
+                let at = ((y * n + x) * 4) as usize;
+                if px[at] > px[at + 2] {
+                    wall_px += 1;
+                } else if px[at + 2] > 0 {
+                    sky_px += 1;
+                }
+            }
+        }
+        assert!(wall_px > 0 && sky_px == 0, "the wall's reflection: {wall_px} pixels, the sky between: {sky_px}");
+    }
+
     /// An effect water sheet in front of a wall: its reflection marches the depth from before the effects drew, not the
     /// depth as it is when the sheet's turn comes. Only the first holds the wall here (the copy is green, the sky blue).
     #[test]
