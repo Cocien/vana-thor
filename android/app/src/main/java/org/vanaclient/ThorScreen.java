@@ -298,11 +298,21 @@ public final class ThorScreen {
     }
 
     /** The Keyboard tab's text box (Config Keyboard → Android), in surface pixels. */
-    public static void setImeField(Activity a, boolean show, int x, int y, int w, int h) {
+    public static void setImeField(Activity a, boolean show, boolean enabled, String hint, int x, int y, int w, int h) {
         a.runOnUiThread(() -> {
             Screen screen = presentation;
             if (screen != null) {
-                screen.applyField(show, x, y, w, h);
+                screen.applyField(show, enabled, hint, x, y, w, h);
+            }
+        });
+    }
+
+    /** Rust's answer for the box's line {@code seq}: taken (empty the box) or not (keep the text). */
+    public static void imeDone(Activity a, int seq, boolean taken) {
+        a.runOnUiThread(() -> {
+            Screen screen = presentation;
+            if (screen != null) {
+                screen.onImeDone(seq, taken);
             }
         });
     }
@@ -594,8 +604,34 @@ public final class ThorScreen {
 
     private static native void nativeWikiExternal(byte external);
 
-    /** A line from Android's keyboard for the chat line; `enter` sends it. */
-    private static native void nativeImeText(String text, boolean enter);
+    /**
+     * A line from Android's keyboard for the chat line; `enter` sends it. False: refused now (the box is not up
+     * in the game world); the text stays. True: queued, and Rust answers with {@link #imeDone}.
+     */
+    private static native boolean nativeImeText(int seq, String text, boolean enter);
+
+    /** No Android keyboard activity for this long while it is not seen on either screen: give keys back. */
+    private static final long IME_IDLE_MS = 20000;
+
+    /** The top screen (the activity's window) shows the IME. False when that can't be read. */
+    private static boolean imeOnTop() {
+        Activity a = activity;
+        if (a == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return false;
+        }
+        Window w = a.getWindow();
+        View decor = w == null ? null : w.peekDecorView();
+        WindowInsets insets = decor == null ? null : decor.getRootWindowInsets();
+        return insets != null && insets.isVisible(WindowInsets.Type.ime());
+    }
+
+    private static int topDisplayId() {
+        Activity a = activity;
+        Window w = a == null ? null : a.getWindow();
+        View decor = w == null ? null : w.peekDecorView();
+        Display d = decor == null ? null : decor.getDisplay();
+        return d == null ? -1 : d.getDisplayId();
+    }
 
     /** The "keyboard opened on the top screen" note is shown once per process. */
     private static boolean notedImeTop;
@@ -1070,6 +1106,15 @@ public final class ThorScreen {
         private int imeWatch;
         /** When a text field last created an input connection. */
         private long textAt;
+        /** The IME was seen on the top screen (display 0) during this show. Its hiding there then closes ours. */
+        private boolean topImeSeen;
+        /** The box's line waiting for Rust's answer (0 none), its text, and when it was sent. */
+        private int pendingSeq;
+        private String pendingText = "";
+        private long pendingAt;
+        private int nextSeq = 1;
+        /** Last typing, Enter or tap in the box: the idle release counts from here. */
+        private long fieldUsedAt;
         /** Set while a key is being handed to the activity, so that path cannot call back in here. */
         private boolean routing;
 
@@ -1129,6 +1174,11 @@ public final class ThorScreen {
 
         void noteImeVisible(boolean visible) {
             if (visible) {
+                if (!imeSeen && ime) {
+                    Display d = getDisplay();
+                    logi("android keyboard: shown on display " + (d == null ? -1 : d.getDisplayId())
+                            + " (bottom screen, the companion's)");
+                }
                 imeSeen = true;
                 return;
             }
@@ -1200,6 +1250,13 @@ public final class ThorScreen {
             if (ime && event.getKeyCode() == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
                 setIme(false, imeTarget);
                 return true;
+            }
+            // The box's keyboard is not on this screen (top screen, or not seen at all): a pad press means the
+            // player is back in the game, so the window stops taking keys.
+            if (ime && imeTarget == field && field != null && !imeSeen && gamepad(event)
+                    && event.getAction() == KeyEvent.ACTION_DOWN) {
+                logi("android keyboard: pad key while the keyboard is off this screen; keys back to the game");
+                setIme(false, field);
             }
             // Gamepad and keys stay with the game. A wiki text field is the exception, and even then a pad
             // press still fights rather than typing into the page.
@@ -1311,27 +1368,38 @@ public final class ThorScreen {
                 if (imm != null) {
                     imm.showSoftInput(target, InputMethodManager.SHOW_IMPLICIT);
                 }
+                topImeSeen = false;
+                fieldUsedAt = imeShownAt;
+                watchIme(watch);
                 if (target == field) {
-                    // Display 4's IME policy is FALLBACK unless set once from the shell: the keyboard then opens
-                    // on the top screen. It still types here. Say so once.
+                    // Display 4's IME policy is FALLBACK unless set (AYN's ime_show_on_second, or once from the
+                    // shell): the keyboard then opens on the top screen. It still types here. Say so once, after
+                    // a slow keyboard has had time to show here, and not when a hardware keyboard types instead.
                     target.postDelayed(() -> {
                         if (watch != imeWatch || !ime || imeTarget != field || imeSeen || imeLikelyOpen()) {
                             return;
                         }
-                        logi("android keyboard: not on this display (IME policy fallback?)");
+                        if (hardKeyboard()) {
+                            logi("android keyboard: hardware keyboard attached; no top-screen note");
+                            return;
+                        }
+                        logi("android keyboard: not on this display after 2.5 s (top screen seen: " + topImeSeen
+                                + "; IME policy fallback?)");
                         if (!notedImeTop) {
                             notedImeTop = true;
                             Toast.makeText(getContext(),
-                                    "Android's keyboard opened on the top screen. A one-time adb setup on the Thor "
+                                    "Android's keyboard opened on the top screen. A one-time setup on the Thor "
                                             + "moves it to this screen.",
                                     Toast.LENGTH_LONG).show();
                         }
-                    }, 800);
+                    }, 2500);
                 }
             } else if (ime) {
                 View was = imeTarget;
                 ime = false;
                 imeSeen = false;
+                topImeSeen = false;
+                imeWatch++;
                 imeTarget = null;
                 if (imm != null && was != null) {
                     imm.hideSoftInputFromWindow(was.getWindowToken(), 0);
@@ -1344,7 +1412,7 @@ public final class ThorScreen {
         }
 
         /** Shows, places or hides the Keyboard tab's box. Rust sends the rect in surface pixels. */
-        void applyField(boolean show, int x, int y, int w, int h) {
+        void applyField(boolean show, boolean enabled, String hint, int x, int y, int w, int h) {
             fieldShown = show;
             if (!show) {
                 if (field != null) {
@@ -1361,6 +1429,81 @@ public final class ThorScreen {
             lp.topMargin = Math.max(y, 0);
             field.setLayoutParams(lp);
             field.setVisibility(View.VISIBLE);
+            if (field.isEnabled() != enabled) {
+                // Outside the game world there is no chat line: greyed out, no keyboard, typed text kept.
+                if (!enabled) {
+                    setIme(false, field);
+                }
+                field.setEnabled(enabled);
+                field.setAlpha(enabled ? 1f : 0.5f);
+            }
+            String h2 = hint == null ? "" : hint;
+            CharSequence was = field.getHint();
+            if (was == null || !h2.contentEquals(was)) {
+                field.setHint(h2);
+            }
+        }
+
+        /**
+         * While the keyboard is up: the top screen's IME insets (logged, and their hiding closes ours), and an
+         * idle release for the box when the keyboard can't be seen on either screen. Without this the window keeps
+         * focus after Gboard closes on the top screen, and keys go to the hidden box.
+         */
+        private void watchIme(final int watch) {
+            if (root == null) {
+                return;
+            }
+            root.postDelayed(() -> {
+                if (watch != imeWatch || !ime) {
+                    return;
+                }
+                boolean top = imeOnTop();
+                if (top && !topImeSeen) {
+                    topImeSeen = true;
+                    logi("android keyboard: shown on display " + topDisplayId() + " (top screen)");
+                }
+                if (topImeSeen && !top && !imeLikelyOpen()) {
+                    logi("android keyboard: closed on the top screen; keys back to the game");
+                    setIme(false, imeTarget);
+                    return;
+                }
+                long idle = android.os.SystemClock.uptimeMillis() - fieldUsedAt;
+                if (imeTarget == field && !imeSeen && !topImeSeen && !hardKeyboard() && idle > IME_IDLE_MS) {
+                    logi("android keyboard: not seen on either screen and idle " + idle + " ms; keys back to the game");
+                    setIme(false, field);
+                    return;
+                }
+                watchIme(watch);
+            }, 500);
+        }
+
+        private boolean hardKeyboard() {
+            android.content.res.Configuration c = getContext().getResources().getConfiguration();
+            return c.keyboard != android.content.res.Configuration.KEYBOARD_NOKEYS
+                    && c.keyboard != android.content.res.Configuration.KEYBOARD_UNDEFINED
+                    && c.hardKeyboardHidden == android.content.res.Configuration.HARDKEYBOARDHIDDEN_NO;
+        }
+
+        /** Rust's answer for line {@code seq}. Taken: that text leaves the box (anything typed since stays). */
+        void onImeDone(int seq, boolean taken) {
+            if (seq != pendingSeq) {
+                return;
+            }
+            pendingSeq = 0;
+            if (field == null) {
+                return;
+            }
+            if (!taken) {
+                logi("android keyboard: line not taken; kept in the box");
+                return;
+            }
+            String cur = field.getText() == null ? "" : field.getText().toString();
+            if (cur.equals(pendingText)) {
+                field.setText("");
+            } else if (cur.startsWith(pendingText)) {
+                field.setText(cur.substring(pendingText.length()));
+                field.setSelection(field.length());
+            }
         }
 
         private void ensureField() {
@@ -1386,13 +1529,30 @@ public final class ThorScreen {
             });
             // The window is not focusable until the box is tapped: the tap itself asks for the keyboard.
             field.setOnTouchListener((v, event) -> {
+                if (!field.isEnabled()) {
+                    return false;
+                }
+                fieldUsedAt = android.os.SystemClock.uptimeMillis();
                 if (event.getActionMasked() == MotionEvent.ACTION_UP && !(ime && imeTarget == field)) {
                     setIme(true, field);
                 }
                 return false;
             });
+            field.addTextChangedListener(new android.text.TextWatcher() {
+                @Override
+                public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
+
+                @Override
+                public void onTextChanged(CharSequence t, int start, int before, int count) {
+                    fieldUsedAt = android.os.SystemClock.uptimeMillis();
+                }
+
+                @Override
+                public void afterTextChanged(android.text.Editable e) {}
+            });
             field.setOnEditorActionListener((v, actionId, event) -> {
-                boolean key = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER;
+                boolean key = event != null && (event.getKeyCode() == KeyEvent.KEYCODE_ENTER
+                        || event.getKeyCode() == KeyEvent.KEYCODE_NUMPAD_ENTER);
                 if (key && event.getAction() != KeyEvent.ACTION_DOWN) {
                     return true;
                 }
@@ -1418,17 +1578,37 @@ public final class ThorScreen {
             root.addView(field, new FrameLayout.LayoutParams(1, 1));
         }
 
-        /** The box's text goes to the chat line, then Enter. The keyboard stays up for the next line. */
+        /**
+         * The box's text goes to the chat line, then Enter. The box empties only when Rust answers that it took
+         * the line ({@link #onImeDone}): a handwriting word still pending, a bad tell name, or no game world keeps
+         * the text. The keyboard stays up for the next line.
+         */
         private void sendField(boolean enter) {
-            if (field == null) {
+            if (field == null || !field.isEnabled()) {
+                return;
+            }
+            long now = android.os.SystemClock.uptimeMillis();
+            fieldUsedAt = now;
+            // One line at a time. An answer normally comes within a frame; after 3 s give up waiting for it.
+            if (pendingSeq != 0 && now - pendingAt < 3000) {
                 return;
             }
             String text = field.getText() == null ? "" : field.getText().toString();
             if (text.isEmpty() && !enter) {
                 return;
             }
-            field.setText("");
-            nativeImeText(text, enter);
+            int seq = nextSeq++;
+            if (nextSeq <= 0) {
+                nextSeq = 1;
+            }
+            pendingSeq = 0;
+            if (!nativeImeText(seq, text, enter)) {
+                logi("android keyboard: line refused (no chat line here); kept in the box");
+                return;
+            }
+            pendingSeq = seq;
+            pendingText = text;
+            pendingAt = now;
         }
 
         private void ensureWeb() {

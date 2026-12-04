@@ -236,7 +236,9 @@ pub(super) fn after_frame(
             home: false,
             rect: [0; 4],
         });
-        push_ime((false, [0; 4]));
+        drop(g);
+        push_ime(Default::default());
+        refuse_ime_input();
         return None;
     }
     let mut g = shared();
@@ -245,6 +247,8 @@ pub(super) fn after_frame(
     if g.window == 0 || g.width == 0 || g.height == 0 {
         g.model.note_screen(false);
         park_ink(&mut g.model);
+        drop(g);
+        refuse_ime_input();
         return None;
     }
     g.model.note_screen(true);
@@ -334,6 +338,8 @@ pub(super) fn after_frame(
     let layout = super::thor_logic::screen_layout([width, height], g.density);
     let noted = drain_noted();
     g.model.absorb(noted, cfg);
+    // Which Android keyboard lines were taken. Java empties its box only for those.
+    let mut ime_answers: Vec<(i32, bool)> = Vec::new();
     {
         let mut world = match phase {
             Phase::World(w) => Some(w.as_mut()),
@@ -347,8 +353,9 @@ pub(super) fn after_frame(
         if !typed.is_empty() {
             g.hot_until = Some(now + Duration::from_millis(400));
         }
-        for (text, enter) in typed {
-            g.model.ime_input(world.as_deref_mut(), &text, enter);
+        for (seq, text, enter) in typed {
+            let taken = g.model.ime_input(world.as_deref_mut(), &text, enter);
+            ime_answers.push((seq, taken));
         }
     }
     // Stylus ink is recognised even when the gamepad is on the game. The call only posts to the UI thread.
@@ -381,7 +388,8 @@ pub(super) fn after_frame(
     let tab_now = g.model.tab;
     let pad_zoom = g.pad_zoom;
     let wiki = g.model.take_wiki([width, height], layout.size, layout.menu);
-    let ime = g.model.take_ime([width, height], layout.size, layout.menu);
+    let ime = g.model.take_ime([width, height], layout.size, layout.menu, matches!(phase, Phase::World(_)));
+    IME_READY.store(ime.show && ime.enabled, Ordering::Relaxed);
     let region = g.view.as_ref().and_then(|v| v.map_region);
     let hashed = state_hash(phase, &g.model, span, region, screen, g.density) ^ view_key(g.view.as_ref());
     let held = g.model.finger_down();
@@ -412,6 +420,7 @@ pub(super) fn after_frame(
     // JNI after the companion mutex is released. setSecondScreen and setWiki both hop to the UI thread.
     push_wiki(&wiki);
     push_ime(ime);
+    answer_ime(&ime_answers);
     let next = if dirty || tab_now != tab0 || (span - span_now).abs() > 0.01 || held { ACTIVE } else { IDLE };
     Some(Instant::now() + next)
 }
@@ -965,6 +974,7 @@ static WIKI_SENT: Mutex<Option<(bool, String, [i32; 4])>> = Mutex::new(None);
 fn reset_wiki() {
     *WIKI_SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *IME_SENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    IME_READY.store(false, Ordering::Relaxed);
     WIKI_EXTERNAL.store(false, Ordering::Relaxed);
 }
 
@@ -1541,13 +1551,19 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeInkText(
     });
 }
 
-/// Lines from Android's keyboard (Config Keyboard → Android), with whether Enter ended each one.
+/// Lines from Android's keyboard (Config Keyboard → Android): Java's sequence number, the text, and whether
+/// Enter ended it.
 #[cfg(target_os = "android")]
-static IME_IN: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+static IME_IN: Mutex<Vec<(i32, String, bool)>> = Mutex::new(Vec::new());
+
+/// The box is up and enabled (Keyboard tab, Android mode, in the game world). Read on the UI thread, so a line
+/// typed outside the world is refused at once and stays in the box.
+#[cfg(target_os = "android")]
+static IME_READY: AtomicBool = AtomicBool::new(false);
 
 /// The text box state last sent to Java, so an unchanged frame makes no JNI call.
 #[cfg(target_os = "android")]
-static IME_SENT: Mutex<Option<(bool, [i32; 4])>> = Mutex::new(None);
+static IME_SENT: Mutex<Option<super::thor_ui::ImeCmd>> = Mutex::new(None);
 
 #[cfg(target_os = "android")]
 fn ime_pending() -> bool {
@@ -1555,49 +1571,93 @@ fn ime_pending() -> bool {
 }
 
 #[cfg(target_os = "android")]
-fn take_ime_input() -> Vec<(String, bool)> {
+fn take_ime_input() -> Vec<(i32, String, bool)> {
     std::mem::take(&mut *IME_IN.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
+/// The companion is off or has no surface: queued lines are refused, so Java keeps them in the box.
 #[cfg(target_os = "android")]
-fn push_ime(cmd: (bool, [i32; 4])) {
+fn refuse_ime_input() {
+    IME_READY.store(false, Ordering::Relaxed);
+    let refused: Vec<(i32, bool)> = take_ime_input().into_iter().map(|(seq, _, _)| (seq, false)).collect();
+    answer_ime(&refused);
+}
+
+/// Tells Java which lines were taken (`imeDone(seq, taken)`). Java clears its box only after a yes.
+#[cfg(target_os = "android")]
+fn answer_ime(answers: &[(i32, bool)]) {
+    for &(seq, taken) in answers {
+        let args = [jni::objects::JValue::from(seq), jni::objects::JValue::from(taken)];
+        if let Err(e) = call_activity("imeDone", "(IZ)V", &args) {
+            log::warn!("thor: imeDone: {e}");
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn push_ime(cmd: super::thor_ui::ImeCmd) {
     let mut sent = IME_SENT.lock().unwrap_or_else(|e| e.into_inner());
-    if *sent == Some(cmd) {
+    if sent.as_ref() == Some(&cmd) {
         return;
     }
-    let (show, r) = cmd;
-    let args = [
-        jni::objects::JValue::from(show),
-        jni::objects::JValue::from(r[0]),
-        jni::objects::JValue::from(r[1]),
-        jni::objects::JValue::from(r[2]),
-        jni::objects::JValue::from(r[3]),
-    ];
-    if call_activity("setImeField", "(ZIIII)V", &args).is_ok() {
+    let r = crate::android_fs::with_activity(|env, activity| {
+        let hint = env.new_string(cmd.hint)?;
+        env.call_method(
+            activity,
+            "setImeField",
+            "(ZZLjava/lang/String;IIII)V",
+            &[
+                jni::objects::JValue::from(cmd.show),
+                jni::objects::JValue::from(cmd.enabled),
+                jni::objects::JValue::from(&hint),
+                jni::objects::JValue::from(cmd.rect[0]),
+                jni::objects::JValue::from(cmd.rect[1]),
+                jni::objects::JValue::from(cmd.rect[2]),
+                jni::objects::JValue::from(cmd.rect[3]),
+            ],
+        )?;
+        Ok(())
+    });
+    if r.is_ok() {
         *sent = Some(cmd);
     }
 }
 
+/// A line from Android's keyboard. Returns false when it cannot be taken now (no box, not in the game world,
+/// queue full): Java keeps the text. Otherwise the answer comes later through `imeDone(seq, taken)`.
 #[cfg(target_os = "android")]
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeImeText(
     mut env: jni::JNIEnv<'_>,
     _class: jni::objects::JClass<'_>,
+    seq: jni::sys::jint,
     text: jni::objects::JString<'_>,
     enter: jni::sys::jboolean,
-) {
+) -> jni::sys::jboolean {
     let owned = env.get_string(&text).ok().map(|raw| raw.to_string_lossy().into_owned());
-    jni_guard(|| {
+    let queued = std::panic::catch_unwind(|| {
+        if !IME_READY.load(Ordering::Relaxed) {
+            return false;
+        }
         // One line: a pasted newline must not send part of it.
         let line = owned.unwrap_or_default().replace(['\r', '\n'], " ");
         let mut q = IME_IN.lock().unwrap_or_else(|e| e.into_inner());
-        if q.len() < 32 {
-            q.push((line, enter != 0));
+        if q.len() >= 32 {
+            return false;
         }
+        q.push((seq, line, enter != 0));
         drop(q);
         super::android::wake_loop();
+        true
     });
+    match queued {
+        Ok(q) => q as jni::sys::jboolean,
+        Err(_) => {
+            log::error!("thor: JNI callback panicked");
+            0
+        }
+    }
 }
 
 #[cfg(test)]

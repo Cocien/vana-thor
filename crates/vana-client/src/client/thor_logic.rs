@@ -920,6 +920,69 @@ fn place_channel_row(x: f32, y: f32, w: f32, h: f32, nat: &[f32], g: f32) -> Vec
     out
 }
 
+/// A name the Android keyboard's Tell line may start with: 1 to 15 ASCII letters (FFXI character names).
+pub fn tell_name_ok(name: &str) -> bool {
+    (1..=15).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+/// Android keyboard, Tell with no name yet: the name and the message in a line. `typed` is a name already
+/// typed on the companion's keys; the whole line is then the message. Otherwise the first word is the name and
+/// the rest (maybe empty) the message. None for a blank line. The message is never cut.
+pub fn ime_tell_split(typed: Option<&str>, line: &str) -> Option<(String, String)> {
+    if let Some(n) = typed {
+        return Some((n.to_string(), line.trim().to_string()));
+    }
+    let t = line.trim();
+    let (n, m) = t.split_once(char::is_whitespace).unwrap_or((t, ""));
+    if n.is_empty() { None } else { Some((n.to_string(), m.trim_start().to_string())) }
+}
+
+/// Android keyboard: the chat command put in front of each line for the selected channel (the companion's
+/// channel buttons). None for Say, and for Tell with no name.
+pub fn ime_line_prefix(channel: u8, tell_to: Option<&str>) -> Option<String> {
+    match channel {
+        1 => Some("/party ".into()),
+        2 => Some("/linkshell ".into()),
+        3 => Some("/linkshell2 ".into()),
+        4 => Some("/shout ".into()),
+        5 => tell_to.map(|n| format!("/tell {n} ")),
+        _ => None,
+    }
+}
+
+/// The Keyboard tab with Config Keyboard → Android: the preview line, the channel buttons (one row, or two
+/// when one does not fit), then the box Java covers with an `EditText`, then a note line when there is room.
+pub struct ImePage {
+    pub preview: [f32; 4],
+    pub channels: Vec<[f32; 4]>,
+    pub field: [f32; 4],
+    /// Top of the note lines. Below the area when there is no room.
+    pub note_y: f32,
+}
+
+pub fn ime_page(layout: &ScreenLayout, area: [f32; 4]) -> ImePage {
+    let t = layout.target.max(1.0);
+    let g = layout.gap.max(0.5);
+    let bottom = area[1] + area[3];
+    let nat: Vec<f32> = CHANNEL_LABELS.iter().copied().map(channel_natural).collect();
+    let row_need = nat.iter().sum::<f32>() + g.max(4.0) * 5.0;
+    let mut y = area[1];
+    let preview = [area[0], y, area[2], t.min(area[3])];
+    y += preview[3] + g;
+    let mut channels = Vec::new();
+    if row_need <= area[2] + 0.4 {
+        channels = place_channel_row(area[0], y, area[2], t, &nat, g);
+        y += t + g;
+    } else {
+        channels.extend(place_channel_row(area[0], y, area[2], t, &nat[..3], g));
+        y += t + g;
+        channels.extend(place_channel_row(area[0], y, area[2], t, &nat[3..], g));
+        y += t + g;
+    }
+    let field = [area[0], y, area[2], (t * 1.2).min((bottom - y).max(0.0))];
+    ImePage { preview, channels, field, note_y: field[1] + field[3] + g }
+}
+
 fn place_channel_col(x: f32, y: f32, w: f32, h: f32, g: f32) -> Vec<[f32; 4]> {
     let n = CHANNEL_LABELS.len();
     let gap = g.max(2.0);

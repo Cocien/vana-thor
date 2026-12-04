@@ -138,6 +138,17 @@ enum Kind {
     Swipe(u8),
 }
 
+/// The Keyboard tab's Android text box, as sent to Java (`setImeField`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImeCmd {
+    pub show: bool,
+    /// False outside the game world: the box is greyed out and refuses lines.
+    pub enabled: bool,
+    pub hint: &'static str,
+    /// Surface pixels.
+    pub rect: [i32; 4],
+}
+
 pub struct WikiCmd {
     pub show: bool,
     pub url: String,
@@ -235,6 +246,10 @@ pub struct Model {
     android_kb: bool,
     /// Where the Android text box goes, in layout units. Zero when this paint did not place one.
     ime_rect: [f32; 4],
+    /// Android keyboard, Tell channel: who each line goes to. None asks for the name (the line's first word).
+    ime_tell_to: Option<String>,
+    /// Android keyboard: why the last line was not taken (it stays in the box).
+    ime_note: &'static str,
     trail: Vec<[f32; 2]>,
     swiping: bool,
     /// Pointer id that owns `trail`. A different pointer cancels the swipe.
@@ -422,6 +437,8 @@ impl Model {
             swipe: true,
             android_kb: false,
             ime_rect: [0.0; 4],
+            ime_tell_to: None,
+            ime_note: "",
             trail: Vec::new(),
             swiping: false,
             swipe_ptr: 0,
@@ -482,6 +499,7 @@ impl Model {
         h ^= (self.write as u64) << 21 ^ (self.web_focus as u64) << 22 ^ self.ink_state as u64;
         h ^= (self.ink_wifi as u64) << 24;
         h ^= (self.android_kb as u64) << 25;
+        h ^= (self.ime_note.len() as u64) << 26 ^ (self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64) << 34;
         h ^= (self.handwriting as u64) << 23 ^ self.ink_note.len() as u64;
         h ^= self.ink_text.len() as u64
             ^ (self.cands.len() as u64) << 8
@@ -1534,6 +1552,9 @@ impl Model {
                 self.sym = false;
                 if c == 5 {
                     self.tell = Some(String::new());
+                    // Android keyboard: Tell asks for the name again.
+                    self.ime_tell_to = None;
+                    self.ime_note = "";
                 } else if let Some(world) = w {
                     self.tell = None;
                     let prefix = [" /say ", "/party ", "/linkshell ", "/linkshell2 ", "/shout "][c as usize];
@@ -2376,26 +2397,106 @@ impl Model {
         world.swkbd_out.extend([ev(true), ev(false)]);
     }
 
-    /// The Android text box on the Keyboard tab: shown, and its rect in surface pixels.
-    pub fn take_ime(&self, screen: [u32; 2], layout: [u32; 2], menu: bool) -> (bool, [i32; 4]) {
+    /// The Android text box on the Keyboard tab. `in_world`: there is a chat line to type into. Outside the game
+    /// world the box is shown disabled and lines are refused (the text stays in it).
+    pub fn take_ime(&self, screen: [u32; 2], layout: [u32; 2], menu: bool, in_world: bool) -> ImeCmd {
         let show = self.tab == 4
             && self.android_kb
             && !(self.menu_open && menu)
             && self.help.is_none()
             && self.ime_rect[3] >= 1.0;
-        (show, if show { thor_logic::to_px(self.ime_rect, screen, layout) } else { [0; 4] })
+        if !show {
+            return ImeCmd::default();
+        }
+        let hint = if !in_world {
+            "Chat opens in the game world"
+        } else if self.ime_asks_name() {
+            "Tell: name first (or name and message)"
+        } else {
+            "Type here"
+        };
+        ImeCmd { show, enabled: in_world, hint, rect: thor_logic::to_px(self.ime_rect, screen, layout) }
     }
 
-    /// A line from Android's keyboard. The text goes in as the companion keys type it; `enter` then sends
-    /// it through the companion's Enter (channel, tell and handwriting rules included).
-    pub(super) fn ime_input(&mut self, mut w: Option<&mut super::World>, text: &str, enter: bool) {
-        if !text.is_empty() && self.prepare_line_key(w.as_deref_mut()) {
+    /// Android keyboard on the Tell channel with no name yet: the next line's first word is the name.
+    fn ime_asks_name(&self) -> bool {
+        self.channel == 5 && (self.tell.is_some() || self.ime_tell_to.is_none())
+    }
+
+    /// A line from Android's keyboard; `enter` then sends it through the companion's Enter. The selected
+    /// channel applies to each line (a line starting with `/` is a command and goes as typed). On Tell, the
+    /// line is the message; with no name yet, its first word is the name, and a line of just a name sets it.
+    /// False: the line was not taken and stays in the box (no chat line, a bad name, or a handwriting word
+    /// still being recognised). Nothing has changed then.
+    pub(super) fn ime_input(&mut self, w: Option<&mut super::World>, text: &str, enter: bool) -> bool {
+        if self.typing_search() {
             self.clear_swipe_offer();
-            self.push_text(w.as_deref_mut(), text);
+            self.push_text(None, text);
+            if enter {
+                self.enter(None);
+            }
+            return true;
+        }
+        let Some(world) = w else { return false };
+        let command = text.trim_start().starts_with('/');
+        let (name, msg) = if self.ime_asks_name() && !command {
+            let typed = self.tell.as_deref().map(str::trim).filter(|n| !n.is_empty());
+            // A blank line while the name is asked for: nothing to send, nothing lost.
+            let Some((n, m)) = thor_logic::ime_tell_split(typed, text) else { return true };
+            (Some(n), m)
+        } else {
+            (None, text.to_string())
+        };
+        if let Some(n) = name.as_deref()
+            && !thor_logic::tell_name_ok(n)
+        {
+            self.ime_note = "Name first: letters only, up to 15.";
+            return false;
+        }
+        // Check before changing anything: a held handwriting word refuses the whole line.
+        let saved = self.tell.take();
+        let waits = !msg.is_empty() && self.line_key_waits(Some(&mut *world));
+        self.tell = saved;
+        if waits {
+            self.ink_note = self.hold_note();
+            return false;
+        }
+        self.ime_note = "";
+        if let Some(n) = name {
+            self.tell = None;
+            self.ime_tell_to = Some(n);
+            if msg.trim().is_empty() {
+                // Just the name: the next line is the message.
+                self.clear_swipe_offer();
+                return true;
+            }
+        }
+        if !msg.is_empty() {
+            if !self.prepare_line_key(Some(&mut *world)) {
+                return false;
+            }
+            self.clear_swipe_offer();
+            self.ime_channel(world, msg.trim_start().starts_with('/'));
+            self.push_text(Some(&mut *world), &msg);
         }
         if enter {
-            self.enter(w);
+            self.enter(Some(world));
         }
+        true
+    }
+
+    /// Puts the selected channel in front of the line, as the companion's channel buttons do. A command line
+    /// drops a channel-only prefix instead, so `/wave` is not sent as `/party /wave`.
+    fn ime_channel(&self, world: &mut super::World, command: bool) {
+        if command {
+            if super::strip_channel(world.chat_input.trim_start()).trim().is_empty() {
+                world.chat_input.clear();
+                (world.chat_caret, world.chat_anchor) = (None, None);
+            }
+            return;
+        }
+        let Some(prefix) = thor_logic::ime_line_prefix(self.channel, self.ime_tell_to.as_deref()) else { return };
+        super::chat_prefix(world, &prefix);
     }
 
     pub fn take_wiki(&mut self, screen: [u32; 2], layout: [u32; 2], menu: bool) -> WikiCmd {
@@ -3078,7 +3179,8 @@ impl Model {
         }
     }
 
-    /// Config Keyboard → Android: the preview line, then a box that Java covers with an `EditText`.
+    /// Config Keyboard → Android: the preview line, the channel buttons, then a box that Java covers with an
+    /// `EditText`.
     fn android_page(
         &mut self,
         gu: &mut GameUi,
@@ -3086,22 +3188,45 @@ impl Model {
         layout: &thor_logic::ScreenLayout,
         area: [f32; 4],
     ) {
-        let placed = thor_logic::keys_layout(layout, area, false, false, 0);
-        let preview = self.preview_line(w, false);
+        let placed = thor_logic::ime_page(layout, area);
+        let preview = self.ime_preview(w);
         gu.plain_frame(placed.preview[0], placed.preview[1], placed.preview[2], placed.preview[3]);
         let shown = tail(gu, &preview, placed.preview[2] - 12.0);
         let py = placed.preview[1] + (placed.preview[3] - 16.0) / 2.0;
         gu.companion_text(&shown, placed.preview[0] + 4.0, py, 0, WHITE);
-        let top = placed.preview[1] + placed.preview[3] + layout.gap;
-        let bottom = area[1] + area[3];
-        let h = (layout.target * 1.2).min((bottom - top).max(0.0));
-        self.ime_rect = [area[0], top, area[2], h];
-        gu.plain_frame(area[0], top, area[2], h);
-        let note_y = top + h + layout.gap;
-        if note_y + 36.0 <= bottom {
-            gu.companion_text("Tap the box for Android's keyboard. Enter sends.", area[0] + 4.0, note_y, 0, GREY);
-            gu.companion_text("Config → Keyboard switches back.", area[0] + 4.0, note_y + 18.0, 0, GREY);
+        for (i, r) in placed.channels.iter().enumerate() {
+            let ink = if self.channel == i as u8 { YELLOW } else { WHITE };
+            self.key_face(gu, *r, CHANNELS[i], Kind::Channel(i as u8), ink);
         }
+        let f = placed.field;
+        self.ime_rect = f;
+        gu.plain_frame(f[0], f[1], f[2], f[3]);
+        let bottom = area[1] + area[3];
+        if placed.note_y + 36.0 <= bottom {
+            let first = if self.channel == 5 {
+                "Tell: the first word is the name. Tap Tell for a new name."
+            } else {
+                "Tap the box for Android's keyboard. Enter sends."
+            };
+            gu.companion_text(first, area[0] + 4.0, placed.note_y, 0, GREY);
+            gu.companion_text("Config → Keyboard switches back.", area[0] + 4.0, placed.note_y + 18.0, 0, GREY);
+        }
+    }
+
+    /// The preview line in Android mode: the channel lines will go to, and the line so far.
+    fn ime_preview(&self, w: Option<&super::World>) -> String {
+        let note = [self.ime_note, self.ink_note].into_iter().find(|n| !n.is_empty()).unwrap_or("");
+        let note = if note.is_empty() { String::new() } else { format!("  {note}") };
+        if self.ime_asks_name() {
+            return format!("Tell: who to?{note}");
+        }
+        let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
+        let ink = if self.handwriting { self.ink_text.as_str() } else { "" };
+        let channel = match (self.channel, self.ime_tell_to.as_deref()) {
+            (5, Some(n)) => format!("Tell {n}"),
+            (c, _) => CHANNELS.get(c as usize).copied().unwrap_or("Say").to_string(),
+        };
+        format!("{channel}: {body}{ink}{note}")
     }
 
     fn write_page(
@@ -5546,17 +5671,32 @@ mod tests {
         m.android_kb = true;
         m.tab = 4;
         m.ime_rect = [10.0, 20.0, 300.0, 40.0];
-        let (show, r) = m.take_ime(screen, layout, false);
-        assert!(show);
-        assert!(r[2] > 0 && r[3] > 0);
+        let cmd = m.take_ime(screen, layout, false, true);
+        assert!(cmd.show && cmd.enabled);
+        assert!(cmd.rect[2] > 0 && cmd.rect[3] > 0);
+        assert_eq!(cmd.hint, "Type here");
         m.tab = 5;
-        assert!(!m.take_ime(screen, layout, false).0);
+        assert!(!m.take_ime(screen, layout, false, true).show);
         m.tab = 4;
         m.android_kb = false;
-        assert!(!m.take_ime(screen, layout, false).0);
+        assert!(!m.take_ime(screen, layout, false, true).show);
         m.android_kb = true;
         m.ime_rect = [0.0; 4];
-        assert!(!m.take_ime(screen, layout, false).0, "a paint that placed no box hides it");
+        assert!(!m.take_ime(screen, layout, false, true).show, "a paint that placed no box hides it");
+    }
+
+    #[test]
+    fn android_keyboard_box_is_disabled_outside_the_world() {
+        let screen = [1240u32, 1080];
+        let layout = thor_logic::screen_layout(screen, 2.0).size;
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        m.ime_rect = [10.0, 20.0, 300.0, 40.0];
+        let cmd = m.take_ime(screen, layout, false, false);
+        assert!(cmd.show, "still drawn on title / character select");
+        assert!(!cmd.enabled);
+        assert_eq!(cmd.hint, "Chat opens in the game world");
     }
 
     #[test]
@@ -5564,11 +5704,104 @@ mod tests {
         let mut m = Model::new();
         m.tab = 5;
         m.search_on = true;
-        m.ime_input(None, "cure", false);
+        assert!(m.ime_input(None, "cure", false));
         assert_eq!(m.search, "cure");
-        m.ime_input(None, " iv", true);
+        assert!(m.ime_input(None, " iv", true));
         assert_eq!(m.wiki_url.as_deref(), Some(thor_logic::search_url("cure iv").as_str()));
         assert!(!m.search_on);
+    }
+
+    #[test]
+    fn android_keyboard_line_without_a_world_is_refused_and_changes_nothing() {
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        assert!(!m.ime_input(None, "hello there", true), "no chat line: Java keeps the text");
+        let mut span = 1.0;
+        m.act(Kind::Channel(5), None, &mut span);
+        assert!(!m.ime_input(None, "Bob hi there", true));
+        assert_eq!(m.tell.as_deref(), Some(""), "a refused line does not become a tell name");
+        assert_eq!(m.ime_tell_to, None);
+    }
+
+    #[test]
+    fn android_keyboard_tell_asks_for_a_name_and_tell_resets_it() {
+        let screen = [1240u32, 1080];
+        let layout = thor_logic::screen_layout(screen, 2.0).size;
+        let mut m = Model::new();
+        m.android_kb = true;
+        m.tab = 4;
+        m.ime_rect = [10.0, 20.0, 300.0, 40.0];
+        let mut span = 1.0;
+        m.act(Kind::Channel(5), None, &mut span);
+        assert!(m.ime_asks_name());
+        assert_eq!(m.take_ime(screen, layout, false, true).hint, "Tell: name first (or name and message)");
+        assert!(m.ime_preview(None).starts_with("Tell: who to?"));
+        // A name set earlier: lines are messages for it.
+        m.tell = None;
+        m.ime_tell_to = Some("Bob".into());
+        assert!(!m.ime_asks_name());
+        assert!(m.ime_preview(None).starts_with("Tell Bob: "));
+        // Tapping Tell again asks for a new name.
+        m.act(Kind::Channel(5), None, &mut span);
+        assert!(m.ime_asks_name());
+        assert_eq!(m.ime_tell_to, None);
+        // Another channel keeps the name for later, and does not ask.
+        m.ime_tell_to = Some("Bob".into());
+        m.act(Kind::Channel(1), None, &mut span);
+        assert!(!m.ime_asks_name());
+        assert!(m.ime_preview(None).starts_with("Party: "));
+    }
+
+    #[test]
+    fn android_keyboard_tell_split_never_cuts_the_message() {
+        let long = "this is a long message that is much longer than twenty characters";
+        let (n, msg) = thor_logic::ime_tell_split(None, &format!("Bob {long}")).unwrap();
+        assert_eq!(n, "Bob");
+        assert_eq!(msg, long);
+        let (n, msg) = thor_logic::ime_tell_split(None, "  Bob  ").unwrap();
+        assert_eq!((n.as_str(), msg.as_str()), ("Bob", ""), "a line of just a name sets the name");
+        let (n, msg) = thor_logic::ime_tell_split(Some("Ann"), long).unwrap();
+        assert_eq!((n.as_str(), msg.as_str()), ("Ann", long), "a typed name keeps the whole line as the message");
+        assert!(thor_logic::ime_tell_split(None, "   ").is_none());
+        assert!(thor_logic::tell_name_ok("Bob"));
+        assert!(!thor_logic::tell_name_ok("hello,"));
+        assert!(!thor_logic::tell_name_ok(&"a".repeat(16)), "a long first word is refused, not cut");
+        assert!(!thor_logic::tell_name_ok(""));
+    }
+
+    #[test]
+    fn android_keyboard_channel_prefixes() {
+        assert_eq!(thor_logic::ime_line_prefix(0, None), None);
+        assert_eq!(thor_logic::ime_line_prefix(1, None).as_deref(), Some("/party "));
+        assert_eq!(thor_logic::ime_line_prefix(2, None).as_deref(), Some("/linkshell "));
+        assert_eq!(thor_logic::ime_line_prefix(3, None).as_deref(), Some("/linkshell2 "));
+        assert_eq!(thor_logic::ime_line_prefix(4, None).as_deref(), Some("/shout "));
+        assert_eq!(thor_logic::ime_line_prefix(5, Some("Bob")).as_deref(), Some("/tell Bob "));
+        assert_eq!(thor_logic::ime_line_prefix(5, None), None);
+    }
+
+    #[test]
+    fn android_keyboard_page_has_channel_buttons_above_the_box() {
+        for (screen, density) in [([1240u32, 1080u32], 2.0f32), ([1080, 1240], 2.0), ([620, 540], 1.0)] {
+            let layout = thor_logic::screen_layout(screen, density);
+            let area = layout.body;
+            let p = thor_logic::ime_page(&layout, area);
+            assert_eq!(p.channels.len(), 6, "{screen:?}");
+            let inside = |r: [f32; 4]| {
+                r[0] >= area[0] - 0.5
+                    && r[1] >= area[1] - 0.5
+                    && r[0] + r[2] <= area[0] + area[2] + 0.5
+                    && r[1] + r[3] <= area[1] + area[3] + 0.5
+            };
+            for r in &p.channels {
+                assert!(inside(*r), "{screen:?} {r:?}");
+                assert!(r[1] >= p.preview[1] + p.preview[3], "channels below the preview");
+                assert!(r[1] + r[3] <= p.field[1], "channels above the box");
+            }
+            assert!(p.field[3] >= layout.target, "{screen:?}: the box is at least one target tall");
+            assert!(inside(p.field), "{screen:?}");
+        }
     }
 
     #[test]
