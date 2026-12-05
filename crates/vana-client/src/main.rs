@@ -544,7 +544,7 @@ enum Cmd {
     /// the client; FFXI_EG_GATED gates any adapter. Files are CASE_PLACE_HHMM_CAMERA.png (HHMMSS for the whole run
     /// when any hour lies between whole minutes, -N on hours that would share a name).
     ActorShot {
-        /// Cases, comma separated: hume-hat, galka-sword, mithra-hair, or all.
+        /// Cases, comma separated: hume-hat, galka-sword, mithra-hair, all, or model-N (an NPC / monster model id).
         #[arg(long, value_delimiter = ',', default_value = "all")]
         case: Vec<String>,
         /// markets (Bastok Markets) or mog (Bastok's Mog House).
@@ -556,7 +556,7 @@ enum Cmd {
         /// Vana'diel hours, comma separated (default: the place's: markets 9, 12, 16.5).
         #[arg(long, value_delimiter = ',')]
         hour: Vec<f32>,
-        /// Cameras, comma separated: front, side, back, close, high, or all.
+        /// Cameras, comma separated: front, side, back, close, high, wide, far, or all.
         #[arg(long, value_delimiter = ',', default_value = "all")]
         camera: Vec<String>,
         /// The feet in place of the place's (world x, y, z; settled onto the floor).
@@ -586,6 +586,9 @@ enum Cmd {
         /// --group the others stand still around the start.
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         walk: Option<Vec<f32>>,
+        /// A prop: an NPC / monster model standing still, id,x,z[,yaw degrees] (world; repeat for more).
+        #[arg(long, allow_hyphen_values = true)]
+        prop: Vec<String>,
         #[arg(long, default_value_t = 120)]
         frames: u32,
         #[arg(long, default_value_t = 60.0)]
@@ -2713,7 +2716,16 @@ fn main() -> Result<()> {
             walk,
             frames,
             fps,
+            prop,
         } => {
+            let props = prop
+                .iter()
+                .map(|p| {
+                    let v: Vec<f32> = p.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                    anyhow::ensure!(v.len() == 3 || v.len() == 4, "--prop wants id,x,z[,yaw]");
+                    Ok((v[0] as u16, [v[1], v[2]], v.get(3).copied().unwrap_or(0.0)))
+                })
+                .collect::<Result<Vec<_>>>()?;
             let walk = match walk {
                 Some(v) => Some(<[f32; 4]>::try_from(v).map_err(|_| anyhow::anyhow!("--walk wants x0,z0,x1,z1"))?),
                 None => None,
@@ -2751,6 +2763,7 @@ fn main() -> Result<()> {
                 walk,
                 frames,
                 fps,
+                props,
             })
         }
         Cmd::CombatShot { out, mob, layout, width, height } => {

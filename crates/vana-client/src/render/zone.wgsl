@@ -299,14 +299,51 @@ fn chars_lit_sheared(p: vec3<f32>, n: vec3<f32>, sheared: bool, sh: vec3<f32>) -
         return 1.0;
     }
     let uv = vec2<f32>(l.x * 0.5 + 0.5, 0.5 - l.y * 0.5);
-    let t = wsh.chars.w;
-    var s = 0.0;
-    for (var y = -1; y <= 1; y++) {
-        for (var x = -1; x <= 1; x++) {
-            s += textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(f32(x), f32(y)) * t, l.z);
-        }
+    // The taps' spread: the sun's penumbra behind the casters found around the point (a disc half a degree across, so
+    // a cut-out's texel steps and one-texel strands soften the farther the shade falls from them, as the sun's own
+    // shadows do, instead of printing each step sharp and breaking each strand into dashes), and no less than a third
+    // of the screen pixel's footprint on the map (a far receiver, one seen edge-on), so thin casters shade it by how
+    // much of it they cover instead of dotting it with whichever texels the taps hit. How far the casters stand off:
+    // four looks a few texels around, each compared at the point and 1, 3 and 6 units toward the light (the share still
+    // shaded there is the share of casters farther off; GLES can only compare a depth map, not read it). Where none of
+    // the looks finds a caster, nine taps take the footprint alone.
+    let to_eye = u.eye.xyz - p;
+    let dist = length(to_eye);
+    let seen = sqrt(max(abs(dot(n, to_eye / max(dist, 1e-4))), 0.1));
+    let foot = wsh.fill.z * dist / seen / 3.0;
+    var look = array<vec2<f32>, 4>();
+    var o = vec4<f32>(0.0);
+    for (var k = 0; k < 4; k++) {
+        look[k] = uv + (vec2<f32>(f32(k & 1), f32(k >> 1u)) - 0.5) * 6.0 * wsh.chars.w / 0.75;
+        o.x += 0.25 * (1.0 - textureSampleCompareLevel(wsh_chars, wsh_cmp, look[k], l.z));
     }
-    s = s / 9.0;
+    var s = 0.0;
+    if (o.x > 0.01) {
+        let zs = length(vec3<f32>(wsh.cvp[0].z, wsh.cvp[1].z, wsh.cvp[2].z));
+        let far = vec3<f32>(1.0, 3.0, 6.0) * zs;
+        for (var k = 0; k < 4; k++) {
+            for (var j = 0; j < 3; j++) {
+                o[j + 1] += 0.25 * (1.0 - textureSampleCompareLevel(wsh_chars, wsh_cmp, look[k], l.z - far[j]));
+            }
+        }
+        let pen = wsh.fill.w * dot(o, vec4<f32>(0.5, 1.5, 2.5, 4.5)) / o.x;
+        let t = clamp(max(foot, pen * 0.5), wsh.chars.w, wsh.chars.w * 6.0) * (2.0 / 3.0);
+        for (var y = 0; y < 4; y++) {
+            for (var x = 0; x < 4; x++) {
+                s += textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + (vec2<f32>(f32(x), f32(y)) - 1.5) * t, l.z);
+            }
+        }
+        s = s / 16.0;
+    } else {
+        // No caster found around: the point is lit but for a strand between the looks, its taps as before.
+        let t = clamp(foot, wsh.chars.w, wsh.chars.w * 8.0);
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                s += textureSampleCompareLevel(wsh_chars, wsh_cmp, uv + vec2<f32>(f32(x), f32(y)) * t, l.z);
+            }
+        }
+        s = s / 9.0;
+    }
     if (wsh.near.x > 0.0) {
         let q = wsh.nvp * vec4<f32>(p + n * wsh.near.y * (2.0 - clamp(nl, 0.0, 1.0)), 1.0);
         if (max(abs(q.x), abs(q.y)) < 1.0 && q.z > 0.0 && q.z < 1.0) {

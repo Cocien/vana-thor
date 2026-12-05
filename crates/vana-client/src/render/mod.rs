@@ -857,6 +857,9 @@ pub struct ZoneRenderer {
     pub clear_color: bool,
     /// Retail D3D8 lighting from the zone's weather keys; None keeps the placeholder shading.
     pub lighting: Option<crate::dat::weather::Lighting>,
+    /// The sun's direction the characters' map is held at (char_light): it follows the sun in steps of
+    /// worldshadow::CHAR_TURN, not every frame.
+    char_sun: std::cell::Cell<Option<Vec3>>,
     /// Posed actor points read back (footsteps).
     pub points: points::Points,
     /// The actors' occlusion test (FUN_1006c280), for the target keys.
@@ -3662,6 +3665,7 @@ impl ZoneRenderer {
             fog_color: [0.55, 0.65, 0.8],
             clear_color: true,
             lighting: None,
+            char_sun: std::cell::Cell::new(None),
             points: points::Points::new(gpu),
             occl: occlusion::Occlusion::new(gpu),
             sub: None,
@@ -5312,6 +5316,10 @@ impl ZoneRenderer {
         };
         // Dynamic shadows (render/worldshadow.rs): the stale cascades drawn again, the characters' map, the shaders'
         // strength.
+        // A screen pixel's size at one unit from the eye, for the characters' map's taps (Params::with_pixel).
+        if let Some(ws) = &self.world_shadow {
+            ws.set_pixel(2.0 * (camera.fov_y * 0.5).tan() / depth.texture().height().max(1) as f32);
+        }
         self.world_shadow_pass(gpu, encoder, camera, actors, done);
         // Lamp shadows (render/lampshadow.rs): each slot's characters into its map, when they or its view moved (the
         // globals without the maps, as the sun's).
@@ -5910,7 +5918,9 @@ impl ZoneRenderer {
 
     /// The light the characters' map is cast by this frame: the direction it travels, its strength, and whether it is
     /// a room's fixed light. Outdoors the sun or moon, the cascades' direction (worldshadow::direction) so both shadows
-    /// fall alike, at every strength: no hand-back to retail's shadows at dawn, dusk or under a dim moon, where the
+    /// fall alike, held until the sun has turned worldshadow::CHAR_TURN from it (the map's texels then stay put between
+    /// steps: a thin caster's texels, turned on and off as the sun crept across them, flickered its shade), at every
+    /// strength: no hand-back to retail's shadows at dawn, dusk or under a dim moon, where the
     /// characters' shadow fades with the light as the scenery's does (worldshadow::strength, twilight).
     /// Indoors (a fixed light, dark in every Mog House) the room's light always casts at the flat indoor strength,
     /// from where retail's silhouette falls from (step_room_light: the room's lamp), else its data direction under
@@ -5924,7 +5934,10 @@ impl ZoneRenderer {
             };
             return Some((d, worldshadow::INDOOR_STRENGTH, true));
         }
-        Some((worldshadow::direction(l.dir)?, self.shadow_strength(l.diffuse), false))
+        let d = worldshadow::direction(l.dir)?;
+        let d = worldshadow::held_sun(self.char_sun.get(), d);
+        self.char_sun.set(Some(d));
+        Some((d, self.shadow_strength(l.diffuse), false))
     }
 
     /// The Dynamic shadows' strength this frame for the zone's light of colour `diffuse`: by its colour and the clock
@@ -7995,9 +8008,10 @@ mod dynamic_shadow_tests {
             assert!(changed > 100, "level {level}: {changed} pixels changed");
             let (a, b) = (sum(&far), sum(&near));
             assert!((a - b).abs() < 0.05 * a, "level {level}: {a} then {b}");
-            // The other's shadow stays where ours was erased: all of ours in the shade.
+            // The other's shadow stays where ours was erased: all of ours in the shade (its edges soft, the other 8
+            // units off: the sun's penumbra, zone.wgsl chars_lit_sheared).
             let shaded = sum(&frame(&mut r, level, true, 1.2, true));
-            assert!(shaded < 0.95 * b, "level {level}: {b} then {shaded} under another's shadow");
+            assert!(shaded < 0.97 * b, "level {level}: {b} then {shaded} under another's shadow");
             assert!(frame(&mut r, level, true, 100.0, false) == far, "level {level}: too large a body");
         }
         assert!(frame(&mut r, 1, true, 1.2, false) == frame(&mut r, 1, false, 1.2, false), "Low has no near map");

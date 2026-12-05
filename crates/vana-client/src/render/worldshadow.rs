@@ -51,10 +51,19 @@ pub const STRENGTH: f32 = 0.85;
 pub const INDOOR_STRENGTH: f32 = 128.0 / 255.0;
 /// Each normal offset against acne, in map texels.
 const OFFSET_TEXELS: f32 = 1.5;
-/// The characters' map: half its side in world units (32 x 32 around the camera's target; characters beyond it keep
+/// The characters' map: half its side in world units (32 x 32 around the camera's target's pivot; characters beyond it keep
 /// retail's shadows, `covers`), and how far the light's eye sits back from the target and the depth range it covers.
 pub const CHAR_HALF: f32 = 16.0;
 const CHAR_BACK: f32 = 150.0;
+/// The sun's turn the characters' map follows it by (render/mod.rs char_light, radians): 0.15 degrees, about 1.4 s at
+/// the sun's pace, so a pixel its texels shade changes at most once in that time (under one flash a second), and a
+/// shadow's step stays under a texel of the map for a character's height at a high sun.
+pub const CHAR_TURN: f32 = 0.15 * std::f32::consts::PI / 180.0;
+/// The world grid the characters' map is centred on (`pivot`): it reaches at least CHAR_HALF less 0.71 of this past the target.
+const PIVOT_GRID: f32 = 4.0;
+/// The sun's disc across (tan of half a degree): the characters' shadows' penumbra widens by this much of the way from
+/// the caster to the shade (zone.wgsl chars_lit_sheared).
+const SUN_SPREAD: f32 = 0.0093;
 const CHAR_DEPTH: f32 = 300.0;
 /// The characters' map's least normal offset, in world units: a body's mesh is a few sides to a limb, so at High's
 /// 0.8 cm texels a texel-sized offset shaded its own faces in facets (steps and streaks under a Galka's shoulder plate,
@@ -136,6 +145,12 @@ pub fn direction(dir: Vec3) -> Option<Vec3> {
     Some(d)
 }
 
+/// The sun's direction for the characters' map: `held` (the one it was last drawn from) until the sun at `d` has turned
+/// CHAR_TURN from it, then `d`.
+pub fn held_sun(held: Option<Vec3>, d: Vec3) -> Vec3 {
+    held.filter(|h| h.angle_between(d) < CHAR_TURN).unwrap_or(d)
+}
+
 /// The light's view for a direction (`d` from direction()).
 fn light_view(d: Vec3) -> Mat4 {
     let up = if d.x.abs() < 1e-3 && d.z.abs() < 1e-3 { Vec3::Z } else { Vec3::Y };
@@ -146,18 +161,30 @@ fn light_view(d: Vec3) -> Mat4 {
 /// whole texels of a `half`-side map, and that centre in light space (x, y). Snapping keeps the edges from shimmering
 /// when the map is drawn again elsewhere.
 pub fn matrix(d: Vec3, target: Vec3, half: f32) -> (Mat4, Vec2) {
-    ortho(d, target, half, SIZE, BACK, DEPTH)
+    ortho(d, Vec3::ZERO, target, half, SIZE, BACK, DEPTH)
 }
 
-/// The characters' map's view-projection for light direction `d` (direction()'s, the cascades'), around `target`,
-/// snapped to whole texels of a `size` map.
+/// The characters' map's centre for a camera target: the target on a PIVOT_GRID world grid. The map is drawn every
+/// frame from the sun as it moves and its light view turns about its centre, so its texels sweep across the world as far
+/// as the centre is from it each turn. About the world's origin (hundreds of units off in a zone, as the cascades turn)
+/// a thin cut-out caster's texels (a decoration's needles and strands) went on and off every frame or two, its shade
+/// flickering many times a second where it should creep; about a point fixed near the casters the grid barely moves
+/// with the sun, and holding still while the target moves inside a cell keeps its texels from crawling as we walk.
+fn pivot(target: Vec3) -> Vec3 {
+    (target / PIVOT_GRID).round() * PIVOT_GRID
+}
+
+/// The characters' map's view-projection for light direction `d` (direction()'s, the cascades'), around `target`'s
+/// `pivot`.
 pub fn char_matrix(d: Vec3, target: Vec3, size: u32) -> Mat4 {
-    ortho(d, target, CHAR_HALF, size, CHAR_BACK, CHAR_DEPTH).0
+    let at = pivot(target);
+    ortho(d, at, at, CHAR_HALF, size, CHAR_BACK, CHAR_DEPTH).0
 }
 
-/// The near map's view-projection: as char_matrix, `half` a side around `centre`.
+/// The near map's view-projection: as char_matrix, `half` a side around `centre` itself (it holds our own character,
+/// moving with it, so its grid moving with it crawls nothing).
 pub fn near_matrix(d: Vec3, centre: Vec3, half: f32, size: u32) -> Mat4 {
-    ortho(d, centre, half, size, CHAR_BACK, CHAR_DEPTH).0
+    ortho(d, centre, centre, half, size, CHAR_BACK, CHAR_DEPTH).0
 }
 
 /// The near map's square (`near`, the same light's) in the characters' map (`size` a side, matrix `chars`) as a scissor
@@ -173,8 +200,10 @@ pub fn near_square(chars: Mat4, near: Mat4, size: u32) -> Option<[u32; 4]> {
     (x0 < x1 && y0 < y1).then(|| [x0, y0, x1 - x0, y1 - y0])
 }
 
-fn ortho(d: Vec3, target: Vec3, half: f32, size: u32, back: f32, depth: f32) -> (Mat4, Vec2) {
-    let view = light_view(d);
+/// The orthographic view-projection (see `matrix`), the light's view turning about `at` (the centre snaps to whole
+/// texels from there).
+fn ortho(d: Vec3, at: Vec3, target: Vec3, half: f32, size: u32, back: f32, depth: f32) -> (Mat4, Vec2) {
+    let view = light_view(d) * Mat4::from_translation(-at);
     let texel = 2.0 * half / size.max(1) as f32;
     let t = view.transform_point3(target);
     let c = Vec2::new((t.x / texel).round() * texel, (t.y / texel).round() * texel);
@@ -663,7 +692,9 @@ pub struct Params {
     keys: [f32; 4],
     nvp: [[f32; 4]; 4],
     near: [f32; 4],
-    /// Lamp fill (Night Shadows Moonlit at night): x 1 on, y FILL.
+    /// Lamp fill (Night Shadows Moonlit at night): x 1 on, y FILL. z: a screen pixel's size at one unit from the eye in
+    /// the characters' map's uv (with_pixel; 0 none), which widens its taps where a pixel covers more than they do; w:
+    /// the penumbra's width in that uv a unit from its caster (with_pixel; 0 none).
     fill: [f32; 4],
 }
 
@@ -702,7 +733,20 @@ impl Params {
 
     /// The lamps fill the shadows (zone.wgsl lamp_fill) when `on`.
     pub fn with_fill(mut self, on: bool) -> Self {
-        self.fill = if on { [1.0, FILL, 0.0, 0.0] } else { [0.0; 4] };
+        (self.fill[0], self.fill[1]) = if on { (1.0, FILL) } else { (0.0, 0.0) };
+        self
+    }
+
+    /// A screen pixel's size at one unit from the eye (world units; 0 unknown) for the characters' map's taps
+    /// (zone.wgsl chars_lit_sheared): where a pixel covers more of the map than its taps reach, they spread over it,
+    /// so thin cut-out casters (a decoration's needles, garlands and lace) shade it by how much of it they cover
+    /// instead of dotting it with whichever texels the taps happen to hit (speckles that crawl as anything moves).
+    pub fn with_pixel(mut self, pixel: f32) -> Self {
+        (self.fill[2], self.fill[3]) = if self.chars[0] > 0.0 {
+            (pixel.max(0.0) / (2.0 * CHAR_HALF), SUN_SPREAD / (2.0 * CHAR_HALF))
+        } else {
+            (0.0, 0.0)
+        };
         self
     }
 
@@ -890,6 +934,8 @@ struct State {
     near: Option<(Mat4, f32)>,
     /// Whether the lamps fill the shadows this frame (Night Shadows Moonlit at night).
     fill: bool,
+    /// A screen pixel's size at one unit from the eye this frame (world units), for `set`'s uniform.
+    pixel: f32,
 }
 
 impl WorldShadow {
@@ -1010,6 +1056,11 @@ impl WorldShadow {
         self.state().fill = on;
     }
 
+    /// The size of a screen pixel at one unit from the eye this frame (Params::with_pixel), for `set`'s uniform.
+    pub fn set_pixel(&self, pixel: f32) {
+        self.state().pixel = pixel;
+    }
+
     /// A keyframe map's dynamic offset into the matrices' group (cascade `k`, layer `j`).
     pub fn slot(k: usize, j: usize) -> u32 {
         256 * (2 * k + j) as u32
@@ -1053,7 +1104,11 @@ impl WorldShadow {
             &self.uniform,
             0,
             bytemuck::bytes_of(
-                &Params::new(&cascades, strength, dir, chars).keyed(&keys).with_near(near).with_fill(s.fill),
+                &Params::new(&cascades, strength, dir, chars)
+                    .keyed(&keys)
+                    .with_near(near)
+                    .with_fill(s.fill)
+                    .with_pixel(s.pixel),
             ),
         );
     }
@@ -1523,6 +1578,59 @@ mod tests {
         }
         assert!((twilight(360.0 - 22.5) - 0.5).abs() < 1e-6);
         assert!((twilight(1080.0 + 22.5) - 0.5).abs() < 1e-6);
+    }
+
+    /// The characters' map holds still while the target moves inside its pivot's cell (a moved map would crawl its
+    /// texels over still casters) and still reaches CHAR_HALF less the cell's half diagonal past the target; turning
+    /// with the sun it turns about the pivot, so a caster near it moves a hair across the map where one turned about
+    /// the world's origin, hundreds of units off, swept many texels.
+    #[test]
+    fn char_map_turns_about_a_nearby_pivot() {
+        let d = direction(Vec3::new(0.4, 1.0, -0.2)).unwrap();
+        let target = Vec3::new(-199.0, -7.5, -69.4);
+        let m = char_matrix(d, target, 4096);
+        assert_eq!(m, char_matrix(d, target + Vec3::new(0.6, 0.3, -0.5), 4096));
+        let side = light_view(d).inverse().transform_vector3(Vec3::X);
+        let reach = CHAR_HALF - PIVOT_GRID * std::f32::consts::FRAC_1_SQRT_2;
+        assert!(m.project_point3(target + side * reach).x.abs() < 1.0);
+        assert!(m.project_point3(target - side * reach).x.abs() < 1.0);
+        // The sun turns one CHAR_TURN: a decoration's top 5 units above the target sweeps under two of High's texels
+        // past the grid the map snaps to (light space about the pivot), where about the world's origin it swept dozens.
+        let turned = direction(glam::Quat::from_rotation_y(CHAR_TURN) * Vec3::new(0.4, 1.0, -0.2)).unwrap();
+        let top = target - Vec3::Y * 5.0;
+        let texel = 2.0 * CHAR_HALF / 4096.0;
+        let sweep = |at: Vec3| {
+            let (p, q) = (light_view(d).transform_point3(top - at), light_view(turned).transform_point3(top - at));
+            (p.truncate() - q.truncate()).length() / texel
+        };
+        let (ours, origin) = (sweep(pivot(target)), sweep(Vec3::ZERO));
+        assert!(ours < 2.0, "{ours}");
+        assert!(origin > 20.0 * ours, "{origin} {ours}");
+        // The near map turns about its own centre, its character.
+        let n = near_matrix(d, target, 2.5, 1024);
+        let c = n.project_point3(target);
+        assert!(c.x.abs() < 1e-4 && c.y.abs() < 1e-4, "{c}");
+    }
+
+    /// The characters' map's sun moves in CHAR_TURN steps: held between them, at the sun's own pace (0.25 degrees a
+    /// game minute, 2.4 s) no more than one step in a second.
+    #[test]
+    fn char_sun_steps_at_most_once_a_second() {
+        let sun = |s: f32| {
+            direction(glam::Quat::from_rotation_z(-(s * 0.25 / 2.4).to_radians()) * Vec3::new(0.3, 1.0, 0.1)).unwrap()
+        };
+        assert_eq!(held_sun(None, sun(0.0)), sun(0.0));
+        let (mut held, mut steps) = (sun(0.0), Vec::new());
+        for f in 1..=30 * 20 {
+            let next = held_sun(Some(held), sun(f as f32 / 30.0));
+            if next != held {
+                steps.push(f);
+            }
+            held = next;
+        }
+        assert!(steps.len() >= 10, "{steps:?}");
+        assert!(steps.windows(2).all(|w| w[1] - w[0] >= 30), "{steps:?}");
+        assert!(held.angle_between(sun(20.0)) < CHAR_TURN);
     }
 
     /// The characters' map covers an actor wholly inside its square around the target, not one past its edge (or
