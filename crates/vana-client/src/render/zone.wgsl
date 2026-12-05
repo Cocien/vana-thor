@@ -157,7 +157,7 @@ fn cloud_lit(p: vec3<f32>) -> f32 {
         return 1.0;
     }
     let lod = cloud_lod(p, u.eye.xyz, wsh.cloud.y, wsh.cloud_view.x);
-    return 1.0 - wsh.cloud.x * cloud_cover(p.xz * wsh.cloud.y + wsh.cloud.zw, wsh.cloud_shape, lod);
+    return 1.0 - wsh.cloud.x * cloud_cover(p.xz * wsh.cloud.y + wsh.cloud.zw, wsh.cloud_shape, lod, wsh.cloud_view.y);
 }
 
 // Indirect Light (ours, render/probes.rs): the grid's texel (0, 0) outer corner (x, z) and 1 / its side; on, the

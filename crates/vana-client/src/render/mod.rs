@@ -5970,7 +5970,7 @@ impl ZoneRenderer {
 
     /// The cloud shadows this frame (clouds::Sky::shadow) at the Dynamic shadows' strength `st`, seen from `eye`: by
     /// day, outdoors, where the sky clouds draw (a dome over a cleared target, as cloud_frame).
-    fn cloud_shadow(&self, st: f32, eye: Vec3) -> Option<[[f32; 4]; 2]> {
+    fn cloud_shadow(&self, st: f32, eye: Vec3) -> Option<[[f32; 4]; 3]> {
         let l = self.lighting.as_ref().filter(|l| !l.fixed && l.sky.is_some() && self.clear_color && !self.night)?;
         self.cloud_sky.shadow(-l.two[0], eye, st / worldshadow::STRENGTH)
     }
@@ -6253,7 +6253,10 @@ impl ZoneRenderer {
             return;
         };
         let pixel = camera.fov_y / if self.view_height > 0 { self.view_height as f32 } else { 540.0 };
-        ws.set_cloud(self.cloud_shadow(st, camera.eye).map(|[c, s]| [c, s, [pixel, 0.0, 0.0, 0.0]]));
+        ws.set_cloud(self.cloud_shadow(st, camera.eye).map(|[c, s, mut v]| {
+            v[0] = pixel;
+            [c, s, v]
+        }));
         let dir = self.lighting.map_or(d, |l| l.dir);
         // Not drawn while geometry, textures or mips are still going up (a map drawn from placeholders would stay):
         // before the first map the shadows wait; a sub-area uploading keeps the maps already drawn, which its

@@ -18,19 +18,22 @@
   times the Shadows strength. By day only, outdoors only (as the sun's own shadows: none in a fixed light or without a
   sky), not in the retail-sky zones. Overcast decks (rain, squalls, snow, thunder) give an even dimming over the ground,
   clear weather a few drifting patches, none without clouds.
-- Soft and slow: the field reads the noise's coarse mips (at least mip 3), and far ground reads coarser mips by the
-  size of a pixel there, so the far ground is an even blur, not a shimmer. It eases in and out over 3 s, and in a new
-  zone from the frame the zone's first sun map is drawn. While the camera turns faster than 0.8 radians a second the
-  patches' edges fade (gone by 1.6, out at 4 a second, back at 0.4 a second so a camera flicking about keeps them
-  faded); an overcast deck's even dimming has no edges and stays.
+- Soft and slow: the field reads the noise's mip 4 near the eye (16 texels a tile, an edge about a hundred units
+  wide), its cover level calibrated on that mip (render::clouds::shadow_threshold), and far ground whose pixels span
+  more than that takes the clouds' mean shade evenly (shadow_mean). It eases in and out over 3 s, and in a new zone
+  from the frame the zone's first sun map is drawn. Turning the camera changes nothing (2026-12-05: a fade while
+  turning, in the first version, lifted the whole view's brightness at every turn and settled it back over seconds).
+- Scale: true to the clouds overhead, which are a few hundred units across (the noise's main shapes are a quarter of a
+  tile, 1 / (4 x 0.4 x scale / 200) units). A view of the ground is usually wholly in or out of one: the land dims and
+  brightens slowly as one passes over, with a soft edge now and then across the far ground.
 - Flash safety (render/clouds.rs `no_cloud_shadow_flashes`, on the GPU's own frames, 160 x 90, 75 fps for 6 s, the
   shader's own cloud field over a lit ground at the mip a 1080-line screen reads, the sun's term 0.45 of the light (in
   game a full shadow leaves 0.66 to 0.74 of the brightness, the test 0.58, so it is harsher); sunshine, clouds, rain,
   squalls, storms and thunder at Most amount and Fastest speed; standing, walking 8 units a second, turning 0.8, 1.2,
   1.6 and 3 radians a second, flicking 3 radians a second for 0.3 s every 1.2 s, and the weather changing from
   sunshine to thunder and back; WCAG 2.3.1 flashes per pixel, turning counted in blocks of about 10 degrees of view):
-  worst 0.33 flashes a second standing and walking, 0.5 turning, 0.75 flicking (storms), 0.42 as the weather changes;
-  never more than 2 changes in any one second.
+  worst 0.58 flashes a second (sunshine, turning 3 radians a second), 0.33 standing or walking, 0.33 flicking and as
+  the weather changes; never more than 2 changes in any one second.
 - Cost (zone-shot FFXI_BENCH=1000, La Theine Plateau at 10:00 with Sky Strong and Shadows on, 1600 x 900, RTX 3060
   at its idle clock): GPU about 0.01 ms a frame (median of five runs 0.352 ms Off, 0.365 ms On; clouds 0.354 and
   0.364). With the row Off the zone shader skips the term on a uniform branch; renders of Retail, Shadows alone and
