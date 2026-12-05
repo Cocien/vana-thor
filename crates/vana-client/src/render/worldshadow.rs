@@ -714,7 +714,7 @@ pub struct Params {
     /// noise's offset; then the field's level, edge width, overcast deck and slow change.
     cloud: [f32; 4],
     cloud_shape: [f32; 4],
-    /// x: a pixel's angle (radians), for the far ground's blur.
+    /// x: a pixel's angle (radians), for the far ground's blur; y: the field's mean shade (clouds::shadow_mean).
     cloud_view: [f32; 4],
 }
 

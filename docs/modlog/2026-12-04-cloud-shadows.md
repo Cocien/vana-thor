@@ -19,8 +19,9 @@
   sky), not in the retail-sky zones. Overcast decks (rain, squalls, snow, thunder) give an even dimming over the ground,
   clear weather a few drifting patches, none without clouds.
 - Soft and slow: the field reads the noise's mip 4 near the eye (16 texels a tile, an edge about a hundred units
-  wide), its cover level calibrated on that mip (render::clouds::shadow_threshold), and far ground whose pixels span
-  more than that takes the clouds' mean shade evenly (shadow_mean). It eases in and out over 3 s, and in a new zone
+  wide) at the sky's own cover level (the noise's main shapes are wide, so the mip keeps about the same share above
+  it), and far ground whose pixels span more than that takes the clouds' mean shade evenly (render::clouds::
+  shadow_mean). It eases in and out over 3 s, and in a new zone
   from the frame the zone's first sun map is drawn. Turning the camera changes nothing (2026-12-05: a fade while
   turning, in the first version, lifted the whole view's brightness at every turn and settled it back over seconds).
 - Scale: true to the clouds overhead, which are a few hundred units across (the noise's main shapes are a quarter of a

@@ -10,8 +10,9 @@
 //! cost follows the sky on screen and nothing else.
 //!
 //! With the cloud shadows on, the layer is fixed to the world LAYER units over the eye: walking passes under it
-//! (Sky::pan_step; with them off the sky is as before), so the cloud shadows (config `cloud_shadows`, with Shadows on: Sky::shadow, zone.wgsl cloud_lit, cloud_shadow.wgsl) fall on the
-//! ground under the clouds seen and stay there as the camera moves; they take part of the sun's direct light by day.
+//! (Sky::pan_step; with them off the sky is as before), so the cloud shadows (config `cloud_shadows`, with Shadows on:
+//! Sky::shadow, zone.wgsl cloud_lit, cloud_shadow.wgsl) fall on the ground under the clouds seen and stay there as the
+//! camera moves; they take part of the sun's direct light by day.
 //!
 //! Photosensitivity: nothing here flashes. The clouds drift a fraction of a degree a second at the zenith (a few in
 //! gales) and change shape over minutes; every change of weather eases over EASE_SECS, the setting over SHOW_SECS,
@@ -323,14 +324,14 @@ impl Sky {
         (self.wind + self.pan).rem_euclid(DVec2::splat(PERIOD))
     }
 
-    /// The cloud shadows' uniform (zone.wgsl WorldShadowU cloud and cloud_shape) for the sun toward `to_sun` (world,
-    /// y down) seen from `eye`, at `level` of the Dynamic shadows' full strength (worldshadow::strength over its
-    /// STRENGTH: dim light and the hours round the change take it away); None when none show. A point `p` reads the
-    /// noise at p.xz * cloud.y + cloud.zw: where its ray to the sun meets the layer, so under the eye that is the cloud
-    /// seen toward the sun.
-    /// The third vec4 (cloud_view) holds the field's mean shade in y (shadow_mean: the far ground's even dimming); the
-    /// caller puts a pixel's angle in x. Turning the camera changes nothing (the shadows are on the ground like any
-    /// scenery, and soft enough to sweep past: no_cloud_shadow_flashes).
+    /// The cloud shadows' uniform (zone.wgsl WorldShadowU cloud, cloud_shape and cloud_view) for the sun toward
+    /// `to_sun` (world, y down) seen from `eye`, at `level` of the Dynamic shadows' full strength
+    /// (worldshadow::strength over its STRENGTH: dim light and the hours round the change take it away); None when none
+    /// show. A point `p` reads the noise at p.xz * cloud.y + cloud.zw: where its ray to the sun meets the layer, so
+    /// under the eye that is the cloud seen toward the sun. The third vec4 (cloud_view) holds the field's mean shade in
+    /// y (shadow_mean: the far ground's even dimming); the caller puts a pixel's angle in x. Turning the camera changes
+    /// nothing (the shadows are on the ground like any scenery, and soft enough to sweep past:
+    /// no_cloud_shadow_flashes).
     pub fn shadow(&self, to_sun: Vec3, eye: Vec3, level: f32) -> Option<[[f32; 4]; 3]> {
         let l = self.look();
         let strength = CLOUD_SHADE * level.clamp(0.0, 1.0) * self.shadow * self.show * self.outdoors;
@@ -341,9 +342,8 @@ impl Sky {
         let sun = self.shell_at(to_sun.normalize_or(Vec3::NEG_Y));
         let at = (sun + self.offset() - glam::DVec2::new(f64::from(eye.x), f64::from(eye.z)) * f64::from(k))
             .rem_euclid(DVec2::splat(PERIOD));
-        // Calibrated on the mip the shadows read (shadow_threshold), so `cover` of the ground lies under them as `cover`
-        // of the sky lies under the clouds drawn at full detail.
-        let (thr, spread) = shadow_threshold(l.cover);
+        // The sky's own level: the noise's main shapes are wide, so its coarse mip keeps about the same share above it.
+        let (thr, spread) = threshold(l.cover);
         let shape = [thr, l.soft * spread * 2.0, l.deck, self.morph as f32];
         Some([[strength, k, at.x as f32, at.y as f32], shape, [0.0, shadow_mean(shape), 0.0, 0.0]])
     }
@@ -599,19 +599,6 @@ fn shadow_noise() -> &'static [[f32; 4]] {
         }
         out
     })
-}
-
-/// The cloud field's level at the shadows' mip that leaves `cover` of the ground under it, and its spread, as `threshold` finds them at full detail: the coarse mip's field is narrower (blurred toward its mean), so
-/// the full-detail level would leave almost nothing above it in fair weather and the shadows would not show.
-pub fn shadow_threshold(cover: f32) -> (f32, f32) {
-    static SORTED: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
-    let v = SORTED.get_or_init(|| {
-        let mut v: Vec<f32> = shadow_noise().iter().map(|p| 0.6 * p[0] + 0.22 * p[1] + 0.18 * p[2]).collect();
-        v.sort_by(f32::total_cmp);
-        v
-    });
-    let q = |f: f32| v[((f.clamp(0.0, 1.0) * (v.len() - 1) as f32) as usize).min(v.len() - 1)];
-    (q(1.0 - cover), q(0.84) - q(0.16))
 }
 
 /// The mean of cloud_shadow.wgsl's cloud_cover over the whole noise at the shadows' mip for `shape` (its level, edge,
@@ -1707,6 +1694,14 @@ mod tests {
         }
     }
 
+    /// The constants the CPU shares with cloud_shadow.wgsl stay in step.
+    #[test]
+    fn shadow_constants_match_the_shader() {
+        let wgsl = include_str!("cloud_shadow.wgsl");
+        assert!(wgsl.contains(&format!("const CLOUD_LOD: f32 = {:.1};", SHADOW_MIP as f32)));
+        assert!(wgsl.contains(&format!("const CLOUD_OVERCAST: f32 = {CLOUD_OVERCAST};")));
+    }
+
     /// The setting eases in and out over SHADOW_SECS, never at once.
     #[test]
     fn cloud_shadows_ease() {
@@ -1726,12 +1721,12 @@ mod tests {
     /// amount and the fastest wind, in fair weather, clouds, rain, squalls, storms and thunder, and a change from fair
     /// to thunder and back; standing, walking (8 units a second, the pan's walk), turning at 0.8 to 3 radians a second,
     /// and flicking the camera (3 radians a second for 0.3 s every 1.2 s). Nothing fades for the turning (that lifted
-    /// the whole view's brightness at each turn): the shadows' edges are soft and wide enough to sweep past. The far ground's
-    /// mip is the one a 1080-line screen reads (finer than the test's own pixels, so harsher). The ground's colour is
-    /// 0.9 x its light (gamma), the sun 45% of it (see `shares`). Counted as WCAG 2.3.1's general flash, held to a
-    /// stricter rule: at most one flash a second on average and two changes in any one second. Standing and walking
-    /// every pixel is counted; turning, every block of about 10 degrees of view (the ground sweeps by as any scenery
-    /// does: motion, not a flash).
+    /// the whole view's brightness at each turn): the shadows' edges are soft and wide enough to sweep past. The far
+    /// ground's mip is the one a 1080-line screen reads (finer than the test's own pixels, so harsher). The ground's
+    /// colour is 0.9 x its light (gamma), the sun 45% of it (see `shares`). Counted as WCAG 2.3.1's general flash, held
+    /// to a stricter rule: at most one flash a second on average and two changes in any one second. Standing and
+    /// walking every pixel is counted; turning, every block of about 10 degrees of view (the ground sweeps by as any
+    /// scenery does: motion, not a flash).
     #[test]
     fn no_cloud_shadow_flashes() {
         use super::super::scenefx::test_util::{changes, luminance};
@@ -1755,7 +1750,8 @@ struct O { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32> };
     let ray = normalize(far.xyz / far.w - u.eye.xyz);
     if (ray.y <= 0.01) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
     let p = u.eye.xyz + ray * (-u.eye.y / ray.y);
-    let lit = 1.0 - u.cloud.x * cloud_cover(p.xz * u.cloud.y + u.cloud.zw, u.shape, cloud_lod(p, u.eye.xyz, u.cloud.y, u.eye.w), u.misc.y);
+    let lod = cloud_lod(p, u.eye.xyz, u.cloud.y, u.eye.w);
+    let lit = 1.0 - u.cloud.x * cloud_cover(p.xz * u.cloud.y + u.cloud.zw, u.shape, lod, u.misc.y);
     return vec4<f32>(vec3<f32>(0.9 * (1.0 - u.misc.x * (1.0 - lit))), 1.0);
 }
 "#,

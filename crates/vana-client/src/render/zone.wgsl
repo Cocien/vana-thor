@@ -136,7 +136,8 @@ struct WorldShadowU {
     // slow change of shape.
     cloud: vec4<f32>,
     cloud_shape: vec4<f32>,
-    // x: a pixel's angle (radians), for the far ground's blur (cloud_shadow.wgsl cloud_lod).
+    // x: a pixel's angle (radians), for the far ground's blur (cloud_shadow.wgsl cloud_lod); y: the field's mean shade
+    // the far ground takes (cloud_cover's mean).
     cloud_view: vec4<f32>,
 };
 @group(0) @binding(6) var<uniform> wsh: WorldShadowU;
