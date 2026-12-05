@@ -6,9 +6,9 @@
     "party-tools", "tell-inbox", "timestamps", "trust-lineups", "trust-speech", "typing-helpers",
 ]
 "Combat" = [
-    "cast-grid", "dps", "focus-target", "monster-alerts", "monster-notes", "pending-actions", "player-bars",
-    "range-rings", "skillchain", "steady-cast", "suggestions", "swing-timer", "target-bar", "target-debuffs",
-    "target-info", "target-lines", "target-marker", "targeting", "timers",
+    "cast-grid", "damage-numbers", "dps", "focus-target", "monster-alerts", "monster-notes", "pending-actions",
+    "player-bars", "range-rings", "skillchain", "steady-cast", "suggestions", "swing-timer", "target-bar",
+    "target-debuffs", "target-info", "target-lines", "target-marker", "targeting", "timers",
 ]
 "Items & Crafting" = [
     "auction-desk", "bag-manager", "casket-solver", "find", "inventory-hud", "item-details", "loot-rules",

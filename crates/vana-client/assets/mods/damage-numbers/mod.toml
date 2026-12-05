@@ -1,0 +1,57 @@
+name = "Damage Numbers"
+version = "1.0.0"
+description = "Larger, easy-to-read numbers over whoever takes a hit, a recovery or a miss, rising and fading out, in place of the game's own (the floating combat text add-ons)."
+permissions = []
+
+[settings.on]
+type = "bool"
+default = false
+label = "Damage Numbers"
+help = "Draws the battle numbers over whoever takes them: damage, HP / MP recovered and misses, with critical hits larger."
+
+[settings.replace]
+type = "bool"
+default = true
+label = "Hide the Game's Numbers"
+help = "Hides the game's own numbers while this mod draws them, so each number shows once. Off: both show."
+
+[settings.show]
+type = "enum"
+default = "Everyone"
+options = ["Everyone", "Me and My Party", "Only Mine"]
+label = "Whose Numbers"
+help = "Everyone: every number the game would show. Me and My Party: numbers that you, your party or a pet of yours deal or take. Only Mine: numbers that you or your pet deal or take."
+
+[settings.colours]
+type = "enum"
+default = "The Game's"
+options = ["The Game's", "By Kind"]
+label = "Colours"
+help = "The Game's: the colour the game gives the number (its log line's). By Kind: damage pale gold, recovery green, misses grey."
+
+[settings.size]
+type = "number"
+default = 1.6
+min = 1.0
+max = 3.0
+step = 0.1
+label = "Text Size"
+help = "The numbers' size, 1 being the interface's text. Critical hits are a quarter larger."
+
+[settings.time]
+type = "number"
+default = 1.5
+min = 1.0
+max = 3.0
+step = 0.25
+label = "Time on Screen"
+help = "Seconds each number stays up, fading in and out included."
+
+[settings.most]
+type = "number"
+default = 16
+min = 4
+max = 40
+step = 1
+label = "Most at Once"
+help = "How many numbers can be up at once. When a new one comes the oldest fades out early."

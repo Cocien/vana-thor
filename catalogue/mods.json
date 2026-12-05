@@ -779,6 +779,29 @@
     },
     {
       "authors": [],
+      "category": "Combat",
+      "description": "Larger, easy-to-read numbers over whoever takes a hit, a recovery or a miss, rising and fading out, in place of the game's own (the floating combat text add-ons).",
+      "files": [
+        {
+          "path": "init.lua",
+          "sha256": "858f2a5a44786b64e1f3987656b4316e4b8d45b00aa379e6d2078219c9667f40",
+          "size": 5493,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/damage-numbers/init.lua"
+        },
+        {
+          "path": "mod.toml",
+          "sha256": "d111845dd2bd287bf720b7d9fb632478dd1b3c60450ca7a093ae6266f59e2ada",
+          "size": 1734,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/damage-numbers/mod.toml"
+        }
+      ],
+      "id": "damage-numbers",
+      "kind": "lua",
+      "name": "Damage Numbers",
+      "version": "1.0.0"
+    },
+    {
+      "authors": [],
       "category": "Screen & Client",
       "description": "NPC talk in a speech bubble with the speaker's face and name, its tail pointing at them, over the speaker or at the bottom of the screen (the balloon add-ons).",
       "files": [

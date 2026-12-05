@@ -509,6 +509,12 @@ Each conversion removes the Rust it replaces, keeps the extra's look in both UIs
   boxes: centre, size, yaw, the floor's corners; dat::zone Region::corners, tested against its containment). The box
   reaches below the street, so the outline is drawn at our feet' height while that is within the box. Seen live at
   Southern San d'Oria's east gate.
+- **Damage Numbers** (assets/mods/damage-numbers; floating combat text, damage popups; off by default): each number
+  the game puts up (the new `damage_number` event: damage, recovery, misses, with crit and hit n of m) drawn over whoever
+  takes it, larger and outlined, rising and fading out; Hide the Game's Numbers sets the new client option
+  `damage_numbers` false so each shows once. Whose numbers (everyone, us and the party, ours), the game's colours or
+  by kind, size, time on screen and a cap (the oldest fades out early). Calm by rule: fades of at least 0.2 s, no
+  pulse or blink, the alpha's steps checked per frame by its test. With the switch off it has no frame handler.
 - **List Trimmer** (assets/mods/list-trimmer; trimspells, HideActions): `//trim <spell, ability or mount>` leaves it
   out of its game list (again: puts it back), list, clear; kept per character. New `ui.native.trim(list, ids)`: rows
   left out of the magic, ability and mount lists as they are shown and searched (the skillchain helper and the
