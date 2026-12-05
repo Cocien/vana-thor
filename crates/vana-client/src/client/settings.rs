@@ -2641,11 +2641,15 @@ impl SettingsUi {
 
     /// Ours, not retail: the Background row's warning while it draws more pixels than the window. The scene and every
     /// per-pixel pass after it (shadows' receive pass, ambient occlusion, sky, water, fog, bloom, ...) run at the
-    /// Background size (client frame_targets), so the cost grows with its pixel count. An upscaler leaves Background
-    /// unused (but with 3D LCD Mode, 0030, which no upscaler runs with), so it never warns then.
+    /// Background size (client frame_targets), so the cost grows with its pixel count. An upscaler or Neural Rendering
+    /// leaves Background unused (but with 3D LCD Mode, 0030, which neither runs with), so it never warns then; DLSS
+    /// refusing a window size (dlss::usable) falls back to Background unwarned.
     fn warning(&self, r: &Row) -> Option<String> {
-        let upscaled = self.tool_get("0030") == 0 && self.get(Val::Upscaler) != 0;
-        if !matches!(r.val, Val::Size(_, _, Sizes::Background)) || upscaled {
+        if !matches!(r.val, Val::Size(_, _, Sizes::Background)) {
+            return None;
+        }
+        let neural = self.enhanced && self.s.neural && crate::render::upscale::neural_status().is_ok();
+        if self.tool_get("0030") == 0 && (self.get(Val::Upscaler) != 0 || neural) {
             return None;
         }
         let px = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
@@ -2658,26 +2662,27 @@ impl SettingsUi {
         if times <= 1.0 {
             return None;
         }
-        // One decimal, none on a whole number; just over the window's reads as such, not "1 times".
-        let times = match format!("{times:.1}") {
+        // One decimal (half up), none on a whole number; just over the window's reads as such, not "1 times".
+        let times = match format!("{:.1}", (times * 10.0).round() / 10.0) {
             n if n == "1.0" => "slightly more than".to_string(),
             n => format!("{} times", n.trim_end_matches(".0")),
         };
         let mut t = format!("Performance will drop: the 3D world is drawn at {w}x{h}, {times} the window's pixels.");
         if self.effects_on() {
-            t += " Every Enhanced Graphics effect on is drawn at that size too.";
+            t += " Every Enhanced Graphics effect that is on is drawn at that size too.";
         }
+        // 4K as the most only where the window is under it (else Window is already more).
         let [mw, mh] = BACKGROUND_MOST;
-        t += &if px([w, h]) > px(BACKGROUND_MOST) {
+        t += &if px([w, h]) > px(BACKGROUND_MOST) && px(self.window) < px(BACKGROUND_MOST) {
             format!(" Use Window, or {mw}x{mh} (4K) at most.")
         } else {
-            " Window is fastest.".to_string()
+            " Use Window for speed.".to_string()
         };
         Some(t)
     }
 
-    /// Whether an Enhanced Graphics row that runs per pixel is on: Draw Distance and Model Detail add scenery, not
-    /// per-pixel passes, so they are left out.
+    /// Whether an Enhanced Graphics row whose cost grows with the pixels drawn is on: Draw Distance and Model Detail
+    /// only reach farther and add detail far off, so they are left out.
     fn effects_on(&self) -> bool {
         use crate::enhanced::{PRESETS, Preset};
         let s = &self.s;
@@ -2719,13 +2724,19 @@ impl SettingsUi {
     }
 
     fn row_help(&self, r: &Row) -> String {
-        let body = self.row_help_body(r);
-        self.warning(r).map_or_else(|| body.clone(), |w| format!("{w} {body}"))
+        self.warned(r, self.row_help_body(r))
     }
 
     fn modern_row_help(&self, r: &Row) -> String {
-        let body = plain(&self.row_help_body(r));
-        self.warning(r).map_or_else(|| body.clone(), |w| format!("{w} {body}"))
+        self.warned(r, plain(&self.row_help_body(r)))
+    }
+
+    /// `body` behind the row's warning, if it has one.
+    fn warned(&self, r: &Row, body: String) -> String {
+        match self.warning(r) {
+            Some(w) => format!("{w} {body}"),
+            None => body,
+        }
     }
 
     /// A row's help without the Background warning.
@@ -4105,7 +4116,7 @@ mod tests {
         let help = ui.view().help;
         assert_eq!(help, ui.help(), "{help}");
         // Draw Distance and Model Detail add scenery, not per-pixel passes; a per-pixel row is named.
-        let effects = "Every Enhanced Graphics effect on is drawn at that size too.";
+        let effects = "Every Enhanced Graphics effect that is on is drawn at that size too.";
         (ui.s.draw_distance, ui.s.model_detail) = (300, 3);
         assert!(!ui.help().contains(effects));
         for on in [
@@ -4126,7 +4137,7 @@ mod tests {
         }
         // Twice the window's width and height: four times the pixels, within 4K.
         set(&mut ui, [3840, 2160]);
-        assert!(ui.help().contains(" 4 times the window's pixels. Window is fastest."), "{}", ui.help());
+        assert!(ui.help().contains(" 4 times the window's pixels. Use Window for speed."), "{}", ui.help());
         // 1440p on 1080p: 1.8 times.
         set(&mut ui, [2560, 1440]);
         assert!(ui.help().contains(" 1.8 times "), "{}", ui.help());
@@ -4139,6 +4150,14 @@ mod tests {
         assert!(!warned(&ui));
         ui.s.tool.insert("0030".into(), 1);
         assert!(warned(&ui));
+        ui.s.tool.remove("0030");
+        ui.s.upscaler = 0;
+        // A window above 4K: 4K is not offered as the most.
+        let mut big = SettingsUi::open(&c, [5120, 2880]);
+        big.s.tool.insert("0003".into(), 7680);
+        big.s.tool.insert("0004".into(), 4320);
+        let help = big.row_help(&big.find("Background").unwrap());
+        assert!(help.contains(", 2.3 times the window's pixels. Use Window for speed."), "{help}");
     }
 
     /// Interface Size's steps are config::MODERN_SCALE by 5, so a first start's size (client/screen.rs) is one of them.
@@ -4666,7 +4685,12 @@ mod tests {
         let mut back = c.clone();
         off.s.store(&mut back);
         assert_eq!((back.shadows, back.bloom, back.neural), (3, 2, true));
+        // Background's warning still shows above the window's pixels, without the Enhanced Graphics sentence.
         assert!(!off.warns(&off.find("Background").unwrap()));
+        off.s.tool.insert("0003".into(), 4096);
+        off.s.tool.insert("0004".into(), 4096);
+        let help = off.row_help(&off.find("Background").unwrap());
+        assert!(help.starts_with("Performance will drop:") && !help.contains("Enhanced Graphics effect"), "{help}");
         // The DAT Packs page's material pack switch can't turn Material Maps off either; the setting stays.
         off.s.material_maps = 1;
         assert!(!off.material_on() && !off.set_material(false));
