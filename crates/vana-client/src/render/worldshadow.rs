@@ -35,8 +35,21 @@ const DEPTH: f32 = 800.0;
 const MIN_ELEVATION: f32 = 25.0;
 /// A cascade is drawn again once the target has moved this part of its half side from the map's centre.
 const RECENTRE: f32 = 0.25;
-/// The sun's turn between a cascade's two keyframes (radians; 0.2 degrees, about 2 s of game time at noon).
+/// The sun's turn between the widest cascade's two keyframes (radians; 0.2 degrees, about 1.9 s at the sun's pace). A
+/// shadow edge moves from one keyframe's place to the next's by fading across (the shaders mix the two maps), so a
+/// finer cascade takes a finer turn (`turn`), its fade as many of its texels wide as the wide one's.
 const TURN: f32 = 0.2 * std::f32::consts::PI / 180.0;
+/// The finest turn any cascade takes (0.06 degrees, about 0.58 s): each keyframe can change a pixel (a thin caster's
+/// texels drawn anew) once as the maps mix across, so this keeps that under two changes, one flash, a second.
+const MIN_TURN: f32 = 0.06 * std::f32::consts::PI / 180.0;
+/// The half side TURN is for (High's far cascade).
+const TURN_HALF: f32 = 80.0;
+
+/// The sun's turn between keyframes for a cascade of half side `half`: TURN scaled to its texels, MIN_TURN at least.
+/// High's near cascade (20) follows the sun every 0.06 degrees, Low's (40) every 0.1, High's far one (80) every 0.2.
+pub fn turn(half: f32) -> f32 {
+    (TURN * half / TURN_HALF).max(MIN_TURN)
+}
 /// The least the camera's eye may move from where a cascade was drawn before it is drawn again (an orbit about the
 /// target: the LOD bands and the camera list's reach go by the eye); a cascade allows its recentring step if larger,
 /// so following the player in a straight line redraws the far map no more often than its recentring does.
@@ -260,17 +273,17 @@ pub enum Follow {
     Again(Vec3),
 }
 
-/// How a cascade's keyframes follow the sun to light direction `d`. The sun's path is learnt from its own motion: once
-/// it has moved a sixteenth of a step from the first keyframe, the second is drawn a whole TURN on that way, and
-/// each next one a step beyond the last (the path bends too slowly for a step to stray from it).
-pub fn follow(c: &Drawn, d: Vec3) -> Follow {
+/// How a cascade's keyframes follow the sun to light direction `d`, `turn` apart (`turn()`). The sun's path is learnt
+/// from its own motion: once it has moved a sixteenth of a step from the first keyframe, the second is drawn a whole
+/// turn on that way, and each next one a step beyond the last (the path bends too slowly for a step to stray from it).
+pub fn follow(c: &Drawn, d: Vec3, turn: f32) -> Follow {
     let f = c.first().dir;
     let m = d - f;
     if c.step == Vec3::ZERO {
-        return if m.length() > TURN {
+        return if m.length() > turn {
             Follow::Again(Vec3::ZERO)
-        } else if m.length() >= TURN / 16.0 {
-            Follow::Ahead(m.normalize() * TURN)
+        } else if m.length() >= turn / 16.0 {
+            Follow::Ahead(m.normalize() * turn)
         } else {
             Follow::Keep(0.0)
         };
@@ -278,7 +291,7 @@ pub fn follow(c: &Drawn, d: Vec3) -> Follow {
     let Some(g) = c.keys[1 - c.from] else { return Follow::Ahead(c.step) };
     let e = g.dir - f;
     let t = m.dot(e) / e.length_squared().max(1e-12);
-    if (m - e * t).length() > TURN / 2.0 || t < -0.5 {
+    if (m - e * t).length() > turn / 2.0 || t < -0.5 {
         Follow::Again(Vec3::ZERO)
     } else if t >= 2.0 {
         Follow::Again(e)
@@ -328,7 +341,7 @@ pub fn plan(
             c.keys[layer] = Some(key(dir));
             out.push((k, layer));
         };
-        let again = if moved { Follow::Again(c.step) } else { follow(c, d) };
+        let again = if moved { Follow::Again(c.step) } else { follow(c, d, turn(half)) };
         match again {
             Follow::Keep(t) => c.t = t,
             Follow::Ahead(s) => {
@@ -697,6 +710,12 @@ pub struct Params {
     /// the characters' map's uv (with_pixel; 0 none), which widens its taps where a pixel covers more than they do; w:
     /// the penumbra's width in that uv a unit from its caster (with_pixel; 0 none).
     fill: [f32; 4],
+    /// Cloud shadows (render/clouds.rs Sky::shadow): x strength (0 = off), y noise units per world unit, zw the
+    /// noise's offset; then the field's level, edge width, overcast deck and slow change.
+    cloud: [f32; 4],
+    cloud_shape: [f32; 4],
+    /// x: a pixel's angle (radians), for the far ground's blur.
+    cloud_view: [f32; 4],
 }
 
 impl Params {
@@ -729,7 +748,18 @@ impl Params {
             nvp: Mat4::IDENTITY.to_cols_array_2d(),
             near: [0.0; 4],
             fill: [0.0; 4],
+            cloud: [0.0; 4],
+            cloud_shape: [0.0; 4],
+            cloud_view: [0.0; 4],
         }
+    }
+
+    /// The cloud shadows (clouds::Sky::shadow, then a pixel's angle) where the scenery's shadows are on; None = off.
+    pub fn with_cloud(mut self, cloud: Option<[[f32; 4]; 3]>) -> Self {
+        if let Some([c, shape, view]) = cloud.filter(|_| self.info[0] > 0.0) {
+            (self.cloud, self.cloud_shape, self.cloud_view) = (c, shape, view);
+        }
+        self
     }
 
     /// The lamps fill the shadows (zone.wgsl lamp_fill) when `on`.
@@ -788,6 +818,10 @@ pub struct Off {
     pub map: wgpu::TextureView,
     pub maps: wgpu::TextureView,
     pub cmp: wgpu::Sampler,
+    /// The cloud shadows' noise until the sky clouds make theirs (1 x 1, never read: their strength is 0), and the
+    /// repeating sampler they read it with.
+    pub cloud: wgpu::TextureView,
+    pub cloud_samp: wgpu::Sampler,
 }
 
 impl Off {
@@ -802,12 +836,40 @@ impl Off {
         // Mapped at creation: zeroed.
         uniform.unmap();
         let maps = keyframes(device, 1, "world shadow (off)").0;
-        Self { uniform, map: map(device, 1, "world shadow (off)"), maps, cmp: compare_sampler(device) }
+        let cloud = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("cloud shadow (off)"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let cloud_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("cloud shadow"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            uniform,
+            map: map(device, 1, "world shadow (off)"),
+            maps,
+            cmp: compare_sampler(device),
+            cloud,
+            cloud_samp,
+        }
     }
 }
 
 /// The globals layout's world shadow entries (bindings 6..9, 11 the characters' map and 14 the near one).
-pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
     let depth = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -840,6 +902,23 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
         },
         depth(11, wgpu::TextureViewDimension::D2),
         depth(14, wgpu::TextureViewDimension::D2),
+        // Cloud shadows: the sky clouds' noise (render/clouds.rs) and a repeating sampler for it.
+        wgpu::BindGroupLayoutEntry {
+            binding: 16,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 17,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
     ]
 }
 
@@ -937,6 +1016,8 @@ struct State {
     fill: bool,
     /// A screen pixel's size at one unit from the eye this frame (world units), for `set`'s uniform.
     pixel: f32,
+    /// This frame's cloud shadows (clouds::Sky::shadow), None while they are off.
+    cloud: Option<[[f32; 4]; 3]>,
 }
 
 impl WorldShadow {
@@ -1062,6 +1143,12 @@ impl WorldShadow {
         self.state().pixel = pixel;
     }
 
+    /// This frame's cloud shadows (clouds::Sky::shadow, then a pixel's angle), for `set`'s uniform; None leaves them
+    /// off.
+    pub fn set_cloud(&self, cloud: Option<[[f32; 4]; 3]>) {
+        self.state().cloud = cloud;
+    }
+
     /// A keyframe map's dynamic offset into the matrices' group (cascade `k`, layer `j`).
     pub fn slot(k: usize, j: usize) -> u32 {
         256 * (2 * k + j) as u32
@@ -1109,7 +1196,8 @@ impl WorldShadow {
                     .keyed(&keys)
                     .with_near(near)
                     .with_fill(s.fill)
-                    .with_pixel(s.pixel),
+                    .with_pixel(s.pixel)
+                    .with_cloud(s.cloud),
             ),
         );
     }
@@ -1278,12 +1366,31 @@ mod tests {
         assert_eq!(plan(t + Vec3::X * 8.0, eye0 + Vec3::new(7.0, 0.0, 21.0), false), vec![0, 1]);
     }
 
+    /// Each cascade's keyframes are a turn apart in step with its texels: an edge fades across about as many of the
+    /// cascade's texels as across the far cascade's, and at the sun's pace (0.25 degrees a game
+    /// minute, 2.4 s) no cascade draws a keyframe more often than every half second (one flash a second at most).
+    #[test]
+    fn keyframe_turns_follow_the_texels() {
+        let deg = |r: f32| r.to_degrees();
+        assert!((deg(turn(80.0)) - 0.2).abs() < 1e-4);
+        assert!((deg(turn(40.0)) - 0.1).abs() < 1e-4);
+        assert!((deg(turn(20.0)) - 0.06).abs() < 1e-4);
+        for &half in halves(1).iter().chain(halves(2)) {
+            let secs = deg(turn(half)) / (0.25 / 2.4);
+            assert!(secs >= 0.5, "{half}: a keyframe every {secs} s");
+            // The fade in texels against the far cascade's (MIN_TURN holds the near one a little wider).
+            let texels = |h: f32| turn(h) / (2.0 * h / SIZE as f32);
+            assert!(texels(half) <= texels(80.0) * 1.25, "{half}");
+        }
+    }
+
     /// Smooth sun: the second keyframe is drawn once the sun is seen moving, the shaders' progress follows it (half way
     /// at half a step), the second becomes the first as the sun reaches it with one map drawn ahead, and a jump or a
     /// turn back draws the first again from the sun.
     #[test]
     fn keyframes_follow_the_sun() {
         let h = halves(1);
+        let full = super::turn(h[0]);
         let mut drawn = vec![None; h.len()];
         // In the x / y plane, as the sun travels (weather.rs sun_moon): a turn about z is its path.
         let d0 = direction(Vec3::new(0.3, 1.0, 0.0)).unwrap();
@@ -1293,7 +1400,7 @@ mod tests {
             let out = plan(&mut drawn, h, turn(deg), t, t, false);
             (out, drawn[0].unwrap())
         };
-        let step = TURN.to_degrees();
+        let step = full.to_degrees();
         assert_eq!(at(0.0).0, vec![(0, 0)]);
         // Under a sixteenth of a step: the first alone.
         let (out, c) = at(step / 32.0);
@@ -1302,8 +1409,8 @@ mod tests {
         let (out, c) = at(step / 8.0);
         assert_eq!(out, vec![(0, 1)]);
         let g = c.keys[1].unwrap().dir;
-        assert!((g.angle_between(d0) - TURN).abs() < TURN * 0.02, "{}", g.angle_between(d0));
-        assert!((g.angle_between(turn(step)) < TURN * 0.02), "the second keyframe lies on the sun's path");
+        assert!((g.angle_between(d0) - full).abs() < full * 0.02, "{}", g.angle_between(d0));
+        assert!((g.angle_between(turn(step)) < full * 0.02), "the second keyframe lies on the sun's path");
         assert!((c.t - 0.125).abs() < 0.02, "{}", c.t);
         let (out, c) = at(step / 2.0);
         assert!(out.is_empty());
@@ -1311,7 +1418,7 @@ mod tests {
         // The sun reaches the second: it becomes the first, the next drawn into the old first's layer.
         let (out, c) = at(step * 1.25);
         assert_eq!((out, c.from), (vec![(0, 0)], 1));
-        assert!((c.keys[0].unwrap().dir.angle_between(turn(step * 2.0))) < TURN * 0.05);
+        assert!((c.keys[0].unwrap().dir.angle_between(turn(step * 2.0))) < full * 0.05);
         assert!((c.t - 0.25).abs() < 0.05, "{}", c.t);
         // Many steps on, one map a step.
         let mut maps = 0;
@@ -1330,7 +1437,7 @@ mod tests {
         assert!(at(30.0 - step / 32.0).0.is_empty());
         let (out, c) = at(30.0 - step / 4.0);
         assert_eq!(out.len(), 1);
-        assert!(c.keys[1 - c.from].unwrap().dir.angle_between(turn(30.0 - step)) < TURN * 0.05);
+        assert!(c.keys[1 - c.from].unwrap().dir.angle_between(turn(30.0 - step)) < full * 0.05);
         // Turning back past the first keyframe: drawn again from the sun.
         let (out, c) = at(30.0 + step);
         assert_eq!((out.len(), c.t, c.step), (1, 0.0, Vec3::ZERO));
@@ -1341,11 +1448,12 @@ mod tests {
     #[test]
     fn recentre_keeps_the_suns_motion() {
         let h = halves(1);
+        let full = super::turn(h[0]);
         let mut drawn = vec![None; h.len()];
         // In the x / y plane, as the sun travels (weather.rs sun_moon): a turn about z is its path.
         let d0 = direction(Vec3::new(0.3, 1.0, 0.0)).unwrap();
         let turn = |deg: f32| Mat4::from_rotation_z(deg.to_radians()).transform_vector3(d0);
-        let step = TURN.to_degrees();
+        let step = full.to_degrees();
         let t = Vec3::new(10.0, 0.0, 10.0);
         plan(&mut drawn, h, turn(0.0), t, t, false);
         plan(&mut drawn, h, turn(step / 4.0), t, t, false);
@@ -1357,7 +1465,7 @@ mod tests {
         assert_eq!((c.t, c.keys[1 - c.from], c.step), (0.0, None, s));
         assert_eq!(plan(&mut drawn, h, turn(step / 2.0), far, far, false).len(), 1);
         let c = drawn[0].unwrap();
-        assert!(c.keys[1 - c.from].unwrap().dir.angle_between(turn(step * 1.5)) < TURN * 0.05);
+        assert!(c.keys[1 - c.from].unwrap().dir.angle_between(turn(step * 1.5)) < full * 0.05);
         assert!(c.t < 0.01, "{}", c.t);
     }
 

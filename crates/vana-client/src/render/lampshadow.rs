@@ -641,7 +641,7 @@ mod tests {
     /// The zone shader parses and validates (no GPU needed).
     #[test]
     fn zone_shader_is_valid() {
-        let m = wgpu::naga::front::wgsl::parse_str(include_str!("zone.wgsl")).expect("parse");
+        let m = wgpu::naga::front::wgsl::parse_str(super::super::ZONE_WGSL).expect("parse");
         wgpu::naga::valid::Validator::new(Default::default(), wgpu::naga::valid::Capabilities::all())
             .validate(&m)
             .expect("valid");

@@ -22296,6 +22296,8 @@ fn shadow_setup(
     r.char_shadows = w.game.get(0x3a) != 1;
     // Ambient occlusion on the scenery (ours, render/ssao.rs), at the scene's size.
     r.prepare_ssao(&gfx.gpu, eg.ssao, bg);
+    // The cloud shadows' far ground is blurred by a pixel's size (render/cloud_shadow.wgsl cloud_lod).
+    r.view_height = bg[1];
     // Water reflections and Enhanced Graphics' Water (ours, render/reflect.rs); the rain on the water as the ground
     // has it (render/rain.rs, last frame's).
     r.water_rain = [w.wetness.fall, w.wetness.clock];
@@ -22512,10 +22514,13 @@ fn draw_scene(
     );
     // The sky's clouds (render/clouds.rs) ease with the weather (the tag table in force names it), the settings and
     // the sky; retail's own cloud layers fade out as ours come in, and back as they go.
-    let sky_want = crate::render::clouds::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    let mut sky_want = crate::render::clouds::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    sky_want.shadows &= r.sun_map_drawn();
     let outdoors = r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
         && !w.zone.is_some_and(crate::render::clouds::retail_sky_zone);
     w.clouds.step(w.effects.weather_tag(photo::weather(w)), w.zone, sky_want, dt, outdoors);
+    // The clouds stay over the world as the camera walks under them (their shadows stay on the ground).
+    w.clouds.pan_step(camera.eye);
     // The high wisps hush while the camera turns fast (their streaks would sweep past too often).
     w.clouds.turn_step(camera.target - camera.eye);
     w.effects.set_sky_keep(1.0 - w.clouds.cover_share());
