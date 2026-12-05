@@ -72,12 +72,16 @@ const PLACES: [Place; 2] = [
 
 /// The camera presets: the eye's offset from the feet in the character's frame (forward, right, up in units of its
 /// height) and the height looked at.
-const CAMERAS: [(&str, [f32; 3], f32); 5] = [
+const CAMERAS: [(&str, [f32; 3], f32); 7] = [
     ("front", [1.9, 0.35, 0.65], 0.55),
     ("side", [0.2, 1.9, 0.6], 0.55),
     ("back", [-1.9, -0.35, 0.7], 0.55),
     ("close", [0.75, 0.2, 0.95], 0.88),
     ("high", [2.2, 0.8, 2.4], 0.4),
+    // Wide views of the place around the character (props and their shadows): from behind it, at a player's
+    // camera distance and farther.
+    ("wide", [-4.5, -0.8, 1.6], 0.4),
+    ("far", [-8.0, -1.5, 2.6], 0.4),
 ];
 
 pub struct Args {
@@ -103,6 +107,9 @@ pub struct Args {
     /// A walk from (x, z) to (x, z) in the world, `frames` frames at `fps`, the camera following: one PNG a frame, so
     /// what changes from frame to frame (a shadow fading in or out) can be counted.
     pub walk: Option<[f32; 4]>,
+    /// Props: NPC / monster models (0x00E model id) standing still at world (x, z), settled onto the floor, facing
+    /// `yaw` degrees, cast and shaded as the client's other actors.
+    pub props: Vec<(u16, [f32; 2], f32)>,
     pub frames: u32,
     pub fps: f32,
 }
@@ -124,7 +131,18 @@ fn pick<'a, T>(list: &'a [T], name: impl Fn(&T) -> &str, want: &[String], what: 
 
 pub fn run(a: &Args) -> Result<()> {
     let place = pick(&PLACES, |p| p.name, std::slice::from_ref(&a.place), "place")?[0];
-    let cases = pick(&CASES, |c| c.name, &a.cases, "case")?;
+    // `model-N`: an NPC or monster model (0x00E model id N) in place of a test character, as the client loads one.
+    let (models, named): (Vec<String>, Vec<String>) = a.cases.iter().cloned().partition(|c| c.starts_with("model-"));
+    let mut cases: Vec<(String, Option<u16>, Option<&Case>)> = Vec::new();
+    for m in &models {
+        let id = m["model-".len()..].parse::<u16>().with_context(|| format!("case {m}: want model-<id>"))?;
+        cases.push((m.clone(), Some(id), None));
+    }
+    if models.is_empty() || !named.is_empty() {
+        for c in pick(&CASES, |c| c.name, &named, "case")? {
+            cases.push((c.name.to_string(), None, Some(c)));
+        }
+    }
     let cameras = pick(&CAMERAS, |c| c.0, &a.cameras, "camera")?;
     let hours: Vec<f32> = if a.hours.is_empty() { place.hours.to_vec() } else { a.hours.clone() };
     std::fs::create_dir_all(&a.out_dir)?;
@@ -266,28 +284,33 @@ pub fn run(a: &Args) -> Result<()> {
                 Vec3::new(at.x, y.unwrap_or(at.y), at.z)
             }
         })
+        .chain(a.props.iter().map(|&(_, [x, z], _)| {
+            let y = ground.as_ref().and_then(|g| g.settle(x, z, feet.y).or_else(|| g.nearest(x, z, feet.y, 50.0)));
+            Vec3::new(x, y.unwrap_or(feet.y), z)
+        }))
         .collect();
+    let mut prop_models = Vec::new();
+    for &(id, _, _) in &a.props {
+        prop_models.push(std::sync::Arc::new(dat::npc::load_model(&index, id).with_context(|| format!("prop {id}"))?));
+    }
 
     let bench = std::env::var("FFXI_BENCH").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n > 0);
     let mut effects = match a.effects {
         Some(_) => Some(ZoneFx::new(&gpu, &index, zone, &file)?),
         None => None,
     };
-    for case in cases {
-        let ch = std::sync::Arc::new(
-            dat::character::load_character(&index, &case.look).with_context(|| format!("loading {}", case.name))?,
-        );
+    for (name, model_id, case) in cases {
+        let loaded = match (model_id, case) {
+            (Some(id), _) => dat::npc::load_model(&index, id),
+            (None, Some(c)) => dat::character::load_character(&index, &c.look),
+            (None, None) => unreachable!("a case is a model or a test character"),
+        };
+        let ch = std::sync::Arc::new(loaded.with_context(|| format!("loading {name}"))?);
         let shiny = |kind: u32| {
             let groups = ch.parts.iter().flat_map(|p| &p.groups);
             groups.filter(|g| render::shine_code(&g.shine, ch.env.is_some()) & 3 == kind).count()
         };
-        println!(
-            "{}: gear shine groups: {} highlight, {} sphere (env image {:?})",
-            case.name,
-            shiny(1),
-            shiny(2),
-            ch.env
-        );
+        println!("{}: gear shine groups: {} highlight, {} sphere (env image {:?})", name, shiny(1), shiny(2), ch.env);
         let stand = |r: &render::ZoneRenderer, ch: &dat::character::Character, at: Vec3| {
             let mut actor = r.new_skinned(&gpu, ch);
             if let Some(g) = ground.as_ref() {
@@ -298,16 +321,23 @@ pub fn run(a: &Args) -> Result<()> {
             actor
         };
         let mut actor = stand(&r, &ch, feet);
-        // Ours, as the client's: Dynamic shadows' near map takes it.
-        actor.near_caster = true;
+        // Ours, as the client's: Dynamic shadows' near map takes it. An NPC model stands as another actor does, in the
+        // characters' map.
+        actor.near_caster = model_id.is_none();
         let boxed = ch.skeleton.boxes.first().map(|b| crate::client::box_corners(*b));
         let mut others = Vec::new();
         let mut corners = vec![world_box(&ch, model)];
-        for (c, &at) in CASES.iter().filter(|c| c.name != case.name).zip(&spots[1..]) {
+        let first_prop = if a.group { CASES.len() } else { 1 };
+        for (c, &at) in CASES.iter().filter(|c| c.name != name).zip(&spots[1..first_prop]) {
             let ch = std::sync::Arc::new(dat::character::load_character(&index, &c.look)?);
             let model = Mat4::from_translation(at) * Mat4::from_rotation_y(yaw);
             corners.push(world_box(&ch, model));
             others.push((stand(&r, &ch, at), ch, model));
+        }
+        for ((ch, &(_, _, deg)), &at) in prop_models.iter().zip(&a.props).zip(&spots[first_prop..]) {
+            let model = Mat4::from_translation(at) * Mat4::from_rotation_y(deg.to_radians());
+            corners.push(world_box(ch, model));
+            others.push((stand(&r, ch, at), ch.clone(), model));
         }
         let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
         let layers = render::anim::plain_layers(&ch, &idle);
@@ -465,13 +495,13 @@ pub fn run(a: &Args) -> Result<()> {
                             Ok(t.elapsed().as_secs_f32() * 1000.0 / k as f32)
                         };
                         run(20)?;
-                        println!("bench: {} {stamp} {cam}: {:.3} ms a frame over {n} at {w}x{h}", case.name, run(n)?);
+                        println!("bench: {} {stamp} {cam}: {:.3} ms a frame over {n} at {w}x{h}", name, run(n)?);
                     }
                     let enc = scene(&mut r, dt);
                     let at = a.zone.map_or(place.name.to_string(), |z| format!("zone{z}"));
                     let name = match a.walk {
-                        None => format!("{}_{at}_{stamp}_{cam}.png", case.name),
-                        Some(_) => format!("{}_{at}_{stamp}_{cam}_f{frame:04}.png", case.name),
+                        None => format!("{}_{at}_{stamp}_{cam}.png", name),
+                        Some(_) => format!("{}_{at}_{stamp}_{cam}_f{frame:04}.png", name),
                     };
                     write_png(&gpu, enc, &target, [w, h], &a.out_dir.join(&name))?;
                     if a.walk.is_some() {
