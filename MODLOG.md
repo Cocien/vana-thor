@@ -25564,3 +25564,15 @@ are skipped (test help_zone_only_for_a_zone).
   most half the colour's; the floor asked once, not again as we move; a curtain's range kept 10 yalms past once shown, Outline's not; asked
   again in a new zone; nothing drawn when off), lua::draw::tests::quad (corners, per-corner colours, the two
   triangles, the errors).
+
+## Exit Markers 1.1.1: curtains stay on the road at wide gates (ours, not retail; 2026-12-04)
+
+- Windurst Woods to East Sarutabaruta: the curtain's one end climbed the gate's wall as a slanted bright streak. The
+  zone line box is 10 yalms long but the road through it about 3; `game.floor` from a yalm above the box's middle
+  found the wall's slope 4 yalms above the road (-9.12 against -5.00) under the columns at that end, which is below
+  where we ask and so was taken for a floor, and the columns between took it from their neighbour.
+- Now the curtain starts from the column nearest the box's middle (the way through) that found a floor, and walks out
+  both ways keeping each column within a slope of 1 plus half a yalm of the last one kept, up to the first that is not
+  (a wall); every column past it takes the nearest kept column's floor. Ramps and the Bastok Markets gate as before.
+- Checked live on the throwaway stack: all 11 columns at -5.00 at the Windurst Woods gate (were 4 at -9.12).
+- Tests: exit-markers/tests/curtain.lua adds a box that reaches into a wall with a ledge below where we ask.

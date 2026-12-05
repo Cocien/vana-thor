@@ -2,7 +2,7 @@
 -- set on the floor under the box's middle once per zone line (it stays put as we move), clear at the ground line, the
 -- top and both ends, its rows rising for every height; a zone line shown stays shown 10 yalms past the range.
 
-E, tick, lines, quads, floors, ramp = {}, nil, {}, {}, 0, false
+E, tick, lines, quads, floors, ramp, wall = {}, nil, {}, {}, 0, false, false
 S = { on = true, style = "Outline", height = 3, range = 60 }
 settings = { get = function(k) return S[k] end }
 events = { on = function(n, f) E[n] = f end }
@@ -27,6 +27,10 @@ game = {
   floor = function(x, z, y)
     floors = floors + 1
     assert(y == -2 or y == -4, "the floor asked from " .. y .. ", not a yalm above the box's middle or its top")
+    if wall and x < 7 then
+      -- The box reaches into a wall at its low-x side: a ledge 1.9 above the road, below where we ask from.
+      return -1.9
+    end
     if ramp then
       -- Ground rising 0.5 a yalm from x 4: past x 10 it is above a yalm over the box's middle.
       local g = -0.5 * (x - 4)
@@ -136,6 +140,25 @@ for k, y in pairs(bottom) do
   end
 end
 ramp = false
+
+-- The box reaches into a wall at one side (wider than the way through): the wall's ledge is no floor, the curtain stays
+-- on the road the middle stands on.
+wall = true
+E.zone_change()
+local foot = {}
+for _, q in pairs(quads) do
+  for _, p in ipairs(q.corners) do
+    local k = ("%.3f"):format(p.x)
+    foot[k] = math.max(foot[k] or -math.huge, p.y)
+  end
+end
+for k, y in pairs(foot) do
+  local x = tonumber(k)
+  -- Road from x 7 to 14 (walls past both): the columns over the walls take the nearest road column's floor.
+  local fy = 0.25 * math.max(7, math.min(x, 14)) / 16
+  assert(math.abs(y - fy) < 1e-6, ("the curtain's foot at x %.1f is at %.2f, not on the road"):format(x, y))
+end
+wall = false
 S.on = false
 tick()
 assert(count(quads) == 0 and count(lines) == 0, "off still draws")
