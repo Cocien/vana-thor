@@ -25571,8 +25571,14 @@ are skipped (test help_zone_only_for_a_zone).
   zone line box is 10 yalms long but the road through it about 3; `game.floor` from a yalm above the box's middle
   found the wall's slope 4 yalms above the road (-9.12 against -5.00) under the columns at that end, which is below
   where we ask and so was taken for a floor, and the columns between took it from their neighbour.
-- Now the curtain starts from the column nearest the box's middle (the way through) that found a floor, and walks out
-  both ways keeping each column within a slope of 1 plus half a yalm of the last one kept, up to the first that is not
-  (a wall); every column past it takes the nearest kept column's floor. Ramps and the Bastok Markets gate as before.
+- Now the road is the longest run of neighbouring columns each within a slope of 1 plus half a yalm of the next (every
+  column tried as the start; ties go to more floors found from the middle, then the start nearest the box's middle). A
+  column without a floor ends a run, so a gap before a wall's slope does not let the slope in. Every column outside the
+  run takes the nearest kept column's floor, so a post on the road, a wall's slope or a ledge is drawn at road height.
+  Limits: a step of more than 1.5 yalms between columns (or stairs steeper than that) is flattened to one side, and a
+  flat ledge longer than the road would win over it; neither was seen at the gates checked. Ramps under that slope
+  and the Bastok Markets gate as before.
 - Checked live on the throwaway stack: all 11 columns at -5.00 at the Windurst Woods gate (were 4 at -9.12).
-- Tests: exit-markers/tests/curtain.lua adds a box that reaches into a wall with a ledge below where we ask.
+- Tests: exit-markers/tests/curtain.lua adds a box that reaches into a wall with a ledge below where we ask, a post on
+  the road at the box's middle, a road found only from the box's top beside a wall found from the middle, and a gap
+  before a wall's slope (the post and the gap fail on the first cut of this fix).

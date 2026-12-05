@@ -91,36 +91,37 @@ local function columns(i, z)
         if v and v >= top then found[k], high[k] = v, true end
       end
     end
-    -- The way through is in the box's middle; a box wider than it reaches into the walls at its sides, whose slopes
-    -- and ledges are no floor (Windurst Woods to East Sarutabaruta: 4 yalms up the wall either side of a 3 yalm road).
-    -- Start from the column nearest the middle that found a floor from the middle (else from the top), and walk out
-    -- both ways keeping each column within a slope of 1 (plus half a yalm) of the last one kept, up to the first that is not.
-    local centre, start = l / 2, nil
-    for pass = 1, 2 do
-      for k = 1, #ts do
-        if found[k] and (pass == 2 or not high[k])
-          and (not start or math.abs(ts[k] - centre) < math.abs(ts[start] - centre)) then start = k end
+    -- A box can be wider than the way through, its ends in the walls, whose slopes and ledges are no floor (Windurst
+    -- Woods to East Sarutabaruta: 4 yalms up the wall beside a 3 yalm road); a post or sign can stand on the road.
+    -- The road is the longest run of neighbouring columns each within a slope of 1 (plus half a yalm) of the next:
+    -- try every column as the start, keep the longest run (then the one with more floors found from the middle, then
+    -- the one starting nearest the middle). A column without a floor ends a run.
+    local centre = l / 2
+    local best, bn, bm, bd
+    for s = 1, #ts do
+      if found[s] then
+        local run, n, m = { [s] = found[s] }, 1, high[s] and 0 or 1
+        for dir = -1, 1, 2 do
+          local last, k = s, s + dir
+          while k >= 1 and k <= #ts and found[k]
+            and math.abs(found[k] - found[last]) <= math.abs(ts[k] - ts[last]) + 0.5 do
+            run[k], n = found[k], n + 1
+            if not high[k] then m = m + 1 end
+            last, k = k, k + dir
+          end
+        end
+        local d = math.abs(ts[s] - centre)
+        if not best or n > bn or (n == bn and (m > bm or (m == bm and d < bd))) then
+          best, bn, bm, bd = run, n, m, d
+        end
       end
-      if start then break end
     end
-    if not start then
+    if not best then
       -- No floor under it at all (over the void): never drawn as a curtain in this zone.
       floors[key] = false
       return nil
     end
-    fl[start] = found[start]
-    for dir = -1, 1, 2 do
-      local last, k = start, start + dir
-      while k >= 1 and k <= #ts do
-        local v = found[k]
-        if v then
-          -- The first one too far off is the wall: nothing past it is kept.
-          if math.abs(v - fl[last]) > math.abs(ts[k] - ts[last]) + 0.5 then break end
-          fl[k], last = v, k
-        end
-        k = k + dir
-      end
-    end
+    fl = best
     -- A column without a floor kept takes its nearest kept neighbour's.
     local kept = {}
     for k = 1, #ts do kept[k] = fl[k] end

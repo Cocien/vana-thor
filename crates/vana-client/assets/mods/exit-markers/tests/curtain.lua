@@ -1,8 +1,9 @@
 -- Exit Markers: Outline draws the footprint and posts only; Curtain draws a still sheet along the box's long middle,
--- set on the floor under the box's middle once per zone line (it stays put as we move), clear at the ground line, the
--- top and both ends, its rows rising for every height; a zone line shown stays shown 10 yalms past the range.
+-- set on the floor under each column once per zone line (it stays put as we move; the road, not a wall's ledge or a post
+-- on it), clear at the ground line, the top and both ends, its rows rising for every height; a zone line shown stays
+-- shown 10 yalms past the range.
 
-E, tick, lines, quads, floors, ramp, wall = {}, nil, {}, {}, 0, false, false
+E, tick, lines, quads, floors, ramp, wall, shape = {}, nil, {}, {}, 0, false, false, nil
 S = { on = true, style = "Outline", height = 3, range = 60 }
 settings = { get = function(k) return S[k] end }
 events = { on = function(n, f) E[n] = f end }
@@ -27,6 +28,7 @@ game = {
   floor = function(x, z, y)
     floors = floors + 1
     assert(y == -2 or y == -4, "the floor asked from " .. y .. ", not a yalm above the box's middle or its top")
+    if shape then return shape(x) end
     if wall and x < 7 then
       -- The box reaches into a wall at its low-x side: a ledge 1.9 above the road, below where we ask from.
       return -1.9
@@ -142,23 +144,48 @@ end
 ramp = false
 
 -- The box reaches into a wall at one side (wider than the way through): the wall's ledge is no floor, the curtain stays
--- on the road the middle stands on.
-wall = true
-E.zone_change()
-local foot = {}
-for _, q in pairs(quads) do
-  for _, p in ipairs(q.corners) do
-    local k = ("%.3f"):format(p.x)
-    foot[k] = math.max(foot[k] or -math.huge, p.y)
+-- on the road.
+local function feet()
+  local foot = {}
+  for _, q in pairs(quads) do
+    for _, p in ipairs(q.corners) do
+      local k = ("%.3f"):format(p.x)
+      foot[k] = math.max(foot[k] or -math.huge, p.y)
+    end
+  end
+  return foot
+end
+local function on(what, want)
+  E.zone_change()
+  for k, y in pairs(feet()) do
+    local x = tonumber(k)
+    local fy = want(x)
+    assert(math.abs(y - fy) < 1e-6, ("%s: the curtain's foot at x %.1f is at %.2f, not %.2f"):format(what, x, y, fy))
   end
 end
-for k, y in pairs(foot) do
-  local x = tonumber(k)
-  -- Road from x 7 to 14 (walls past both): the columns over the walls take the nearest road column's floor.
-  local fy = 0.25 * math.max(7, math.min(x, 14)) / 16
-  assert(math.abs(y - fy) < 1e-6, ("the curtain's foot at x %.1f is at %.2f, not on the road"):format(x, y))
-end
+
+-- Road from x 7 to 14 (walls past both): the columns over the walls take the nearest road column's floor.
+wall = true
+on("a wall's ledge", function(x) return 0.25 * math.max(7, math.min(x, 14)) / 16 end)
 wall = false
+
+-- A post on the road at the box's middle: the road either side wins, the post's column takes its neighbour's floor.
+shape = function(x) return math.abs(x - 10) < 1e-6 and -1.9 or 0 end
+on("a post", function() return 0 end)
+
+-- The road found only from the box's top (above where we ask from the middle) from x 8, a wall's slope found from the
+-- middle below x 8: the longer road wins.
+shape = function(x) return x < 8 and -1.0 or -3 end
+on("a road found from the top", function() return -3 end)
+
+-- The road to x 11, no floor from x 12 to 14, a wall's slope past it: the gap ends the road, the slope is not kept.
+shape = function(x)
+  if x <= 11 then return 0 end
+  if x < 15 then return nil end
+  return -1.6
+end
+on("a gap before a wall", function() return 0 end)
+shape = nil
 S.on = false
 tick()
 assert(count(quads) == 0 and count(lines) == 0, "off still draws")
