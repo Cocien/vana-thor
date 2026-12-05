@@ -172,6 +172,7 @@ drawn. A switch stays set while your mod is loaded: when the mod that set it las
 | `ttf_text` | `boolean` | | `false` | `true`: in the classic interface too, the game font's text (the log, the windows' text) is drawn in the interface's TrueType face; sprite numbers and captions stay as they are. |
 | `stamp_all_lines` | `boolean` | | `false` | `true`: the game's chat timestamps (its Config's) go on every log line, not only chat lines; with the game's timestamps off, every line gets hours, minutes and seconds. The bundled Timestamps mod sets it. |
 | `synth_amount` | `boolean` | | `false` | `true`: after Synthesize the synthesis window asks how many (1 to the sets held) before the first goes out, and gives the count to the [`synth_amount`](events.md#synth_amount) event. The bundled Synthesis Amount mod sets it. |
+| `damage_numbers` | `boolean` | | `true` | `false`: the game does not draw its own on-screen numbers (damage, recovery, misses). Everything else stays: the log lines, and the [`damage_number`](events.md#damage_number) event, which still fires for every number, so a mod can draw its own in their place. |
 
 Numbers outside a range are clamped to it. A colour is `{r = ..., g = ..., b = ...}` or `{r, g, b}`.
 

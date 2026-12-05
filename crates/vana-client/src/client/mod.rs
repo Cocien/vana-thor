@@ -19548,8 +19548,8 @@ impl App {
         // The lines of the records the last effects update printed (FUN_100ad660 inside FUN_1009e090): before any
         // packet or load changes the actors its tests saw.
         if let Phase::World(w) = &mut self.phase {
-            for (a, k, which, line) in std::mem::take(&mut w.effects.action_prints) {
-                combat::print_record(w, &a, k, which, line);
+            for (a, k, which, line, number) in std::mem::take(&mut w.effects.action_prints) {
+                combat::print_record(w, &a, k, which, line, number);
             }
         }
         // Material Maps: the pack follows the setting before any load starts, so the first zone's textures get maps.

@@ -3925,6 +3925,7 @@ fn fx_sweep(
                 ..Default::default()
             };
             let action = net::action::Action {
+                round: None,
                 actor: a,
                 category,
                 arg: anim,
@@ -4317,6 +4318,7 @@ fn fx_shot(
     let result =
         net::action::ActionResult { kind: 1, scale: 1, value: 10, message: 1, animation: anim, ..Default::default() };
     let action = net::action::Action {
+        round: None,
         actor: 0x0001_0001,
         category,
         arg: if category == 1 { u32::from_le_bytes(*b"atk0") } else { anim as u32 },

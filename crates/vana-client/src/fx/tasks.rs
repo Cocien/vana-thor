@@ -508,10 +508,22 @@ impl Effects {
         self.zone_lib.map(|l| self.reg.libs[l].file_id)
     }
 
+    /// Ours, the client option `damage_numbers`: hidden, the game's numbers do not start, those waiting to start
+    /// neither.
+    pub fn set_hide_numbers(&mut self, hide: bool) {
+        self.hide_numbers = hide;
+        if hide {
+            self.pending.retain(|p| !(p.file == Some(27) && p.num.is_some()));
+        }
+    }
+
     /// FUN_1009e090's on-screen number asked for outside the frame's update (the client's own melee line; a print
     /// before DAT 27 is in): DAT 27's `damv` / `curv` / `misv` (kind 1 / 2 / 3) on (a1, a2) with the value and the
     /// message colour 0xRRGGBB, started at the next update's start.
     pub fn on_damage_number(&mut self, kind: u8, a1: u32, a2: u32, value: i32, rgb: u32) {
+        if self.hide_numbers {
+            return;
+        }
         let name = match kind {
             1 => *b"damv",
             2 => *b"curv",
@@ -1043,10 +1055,10 @@ impl Effects {
             return;
         };
         let p = actors.record_print(action, k, which);
-        if let Some(n) = p.number {
+        if let Some(n) = p.number.filter(|_| !self.hide_numbers) {
             self.start_number(&n, actors);
         }
-        self.action_prints.push((action.clone(), k, which, p.line));
+        self.action_prints.push((action.clone(), k, which, p.line, p.number));
     }
 
     /// FUN_10056c70(actor1's model, actor2's model, 0, 0) on DAT 27's `damv` / `curv` / `misv`: no action and no
@@ -4596,7 +4608,7 @@ mod tests {
         let rec = |id| ActionTarget { id, results: vec![ActionResult::default()] };
         let targets = vec![rec(HUME), rec(ORC), rec(HUME)];
         let ctx = Rc::new(RefCell::new(ActionCtx {
-            action: Action { actor: HUME, category: 4, arg: 0, info: 0, targets, seq: 0 },
+            action: Action { actor: HUME, category: 4, arg: 0, info: 0, targets, seq: 0, round: None },
             cur: 0,
             swing: None,
             printed: vec![false; 3],
@@ -4826,6 +4838,7 @@ mod tests {
     /// An action of `n` records on ORC from HUME, and a task of scheduler `name` of file 1 that holds it.
     fn action_task(fx: &mut Effects, name: u32, n: usize) -> Rc<RefCell<ActionCtx>> {
         let action = Action {
+            round: None,
             actor: HUME,
             category: 4,
             arg: 1,
@@ -4903,6 +4916,38 @@ mod tests {
         let (countdowns, nums) = run(false);
         assert_eq!(countdowns, [8.0, 6.0, 4.0, 2.0, 100.0, 98.0]);
         assert!(nums.is_empty());
+    }
+
+    /// Ours, the client option `damage_numbers` off (hide_numbers): the number FUN_1009e090 asks for does not start,
+    /// but it still reaches the client with the line's answer (for the mods' `damage_number` event); a number the
+    /// client asks for itself (on_damage_number) does not wait either. On, as retail.
+    #[test]
+    fn hidden_numbers_do_not_start() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        for hide in [false, true] {
+            let ops = vec![sop(0x01, 10, 0, 0), sop(0x2b, 0, 0, 0), sop(0x01, 100, 0, 0), sop(0x00, 0, 0, 0)];
+            let mut fx = Effects::new();
+            fx.hide_numbers = hide;
+            fx.reg.add(sched_lib(1, &[(name(b"prnt"), ops)]));
+            fx.reg.add(sched_lib(
+                27,
+                &[(name(b"damv"), vec![sop(0x72, 0, 0, 0), sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)])],
+            ));
+            action_task(&mut fx, name(b"prnt"), 1);
+            let actors = Prints { number: true, asked: RefCell::new(Vec::new()) };
+            let f = ticks_frame(RETAIL_FRAME);
+            for _ in 0..6 {
+                fx.tick(&f, &actors);
+            }
+            assert_eq!(numbers(&fx).len(), !hide as usize, "hide {hide}");
+            let printed: Vec<_> = fx.action_prints.iter().map(|p| (p.3, p.4.map(|n| (n.kind, n.value)))).collect();
+            assert_eq!(printed, [(true, Some((1, 100)))], "hide {hide}");
+            fx.on_damage_number(1, HUME, ORC, 7, 0);
+            assert_eq!(fx.pending.len(), !hide as usize, "hide {hide}");
+            // Hidden while one waits: it goes.
+            fx.set_hide_numbers(true);
+            assert!(fx.pending.is_empty());
+        }
     }
 
     /// The same with the game's DAT 27: `damv` is a task after the op's walk, with no pending start, and the
@@ -6576,6 +6621,7 @@ mod tests {
         fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
         let hit = ActionResult { kind: 1, scale: 1, value: 7, message: 1, ..Default::default() };
         let a = Action {
+            round: None,
             actor: HUME,
             category: 1,
             arg: u32::from_le_bytes(*b"atk0"),
@@ -6609,6 +6655,7 @@ mod tests {
         }
         // The orc hits back: orc ati0 dada at 36, then chit on the orc plays DAT 0 hit2 at the Hume (a doll).
         let a = Action {
+            round: None,
             actor: ORC,
             category: 1,
             arg: u32::from_le_bytes(*b"atk0"),
@@ -6673,6 +6720,7 @@ mod tests {
                 .collect()
         };
         let start = Action {
+            round: None,
             actor: HUME,
             category: 8,
             arg: u32::from_le_bytes(*b"cawh"),
@@ -6694,6 +6742,7 @@ mod tests {
             fx.motions.drain(..).filter_map(|(id, m)| (id == HUME).then_some(m).flatten().map(|m| m.name)).collect();
         assert!(moved.iter().any(|n| n == "mw0"), "{moved:?}");
         let finish = Action {
+            round: None,
             actor: HUME,
             category: 4,
             arg: 1,
@@ -6788,6 +6837,7 @@ mod tests {
             weekday: 0,
         };
         let a = Action {
+            round: None,
             actor: HUME,
             category: 3,
             arg: 1,
@@ -6939,6 +6989,7 @@ mod tests {
             weekday: 0,
         };
         let a = Action {
+            round: None,
             actor: HUME,
             category: 3,
             arg: 1,
@@ -6966,6 +7017,7 @@ mod tests {
         let index = std::sync::Arc::new(index);
         let f = Frame { eye: Vec3::new(0.0, -2.0, -10.0), ..ticks_frame(RETAIL_FRAME) };
         let combo = Action {
+            round: None,
             actor: HUME,
             category: 3,
             arg: 1,
@@ -7069,6 +7121,7 @@ mod tests {
             weekday: 0,
         };
         let a = Action {
+            round: None,
             actor: HUME,
             category: 3,
             arg: 99,
@@ -7127,6 +7180,7 @@ mod tests {
                 weekday: 0,
             };
             let a = Action {
+                round: None,
                 actor: HUME,
                 category: 3,
                 arg: 99,
@@ -7277,6 +7331,7 @@ mod skillchain_tests {
                 ..Default::default()
             };
             let a = Action {
+                round: None,
                 actor: 1,
                 category: 3,
                 arg: 1,
