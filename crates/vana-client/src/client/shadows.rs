@@ -4,7 +4,7 @@
 use super::ground::Ground;
 use crate::render::shadow::MAX_CASTERS;
 use glam::Vec3;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What the actor loop gathers per drawn skinned actor: its drawn position, box corners (world), the farthest
 /// corner's view depth.
@@ -98,6 +98,17 @@ pub fn mode(c: &Ctx, id: u32, s: &Seen, eye: Vec3) -> Option<u8> {
     }
 }
 
+/// The actors whose shadow is a Dynamic one this frame (drawn into the characters' map or a lamp's), so they take no
+/// retail shadow, with each one's rider or mount added (ours, not retail: retail has no Dynamic shadows). A rider and its
+/// mount cast as one: the mount under half its alpha (fading in as the rider mounts, out as it gets off) is not drawn
+/// into the map, and the retail silhouette it then took lay under the rider's Dynamic shadow, the two stacked.
+pub fn with_pairs(mut dynamic: HashSet<u32>) -> HashSet<u32> {
+    use super::ride::ANIMAL;
+    let partners: Vec<u32> = dynamic.iter().map(|id| id ^ ANIMAL).collect();
+    dynamic.extend(partners);
+    dynamic
+}
+
 /// This frame's casters among the drawn actors `seen`: (id, mode, what was seen), ours first then nearest, the
 /// silhouettes past the layers turned to blobs.
 pub fn modes(c: &Ctx, seen: &HashMap<u32, Seen>, eye: Vec3) -> Vec<(u32, u8, Seen)> {
@@ -182,6 +193,16 @@ pub fn kage_texture(index: &crate::dat::DatIndex) -> Option<crate::dat::zone::Te
 #[cfg(test)]
 mod tests {
     use super::Slots;
+
+    #[test]
+    fn rider_and_mount_go_together() {
+        use crate::client::ride::ANIMAL;
+        let set = |ids: &[u32]| ids.iter().copied().collect::<std::collections::HashSet<u32>>();
+        // The rider in the map takes its fading mount with it, and the other way round; others stay as they are.
+        assert_eq!(super::with_pairs(set(&[7])), set(&[7, 7 | ANIMAL]));
+        assert_eq!(super::with_pairs(set(&[9 | ANIMAL, 11])), set(&[9, 9 | ANIMAL, 11, 11 | ANIMAL]));
+        assert!(super::with_pairs(set(&[])).is_empty());
+    }
 
     #[test]
     fn slots_kept_and_freed() {
