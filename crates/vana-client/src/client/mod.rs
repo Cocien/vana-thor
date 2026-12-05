@@ -22380,6 +22380,7 @@ fn shadow_setup(
         }
     }
     // Only the actors drawn into the map lose retail's: the rest (fading, refracting, latched off) keep it.
+    let mut dynamic_cast: std::collections::HashSet<u32> = std::collections::HashSet::new();
     if let Some(m) = r.shadow_cover(camera.target) {
         let done = gfx.gpu.mips_done();
         // Not those standing in an area with a light of its own (a shop in a town): the Dynamic shadows leave it.
@@ -22390,19 +22391,28 @@ fn shadow_setup(
                 .and_then(|a| a.gpu.as_ref())
                 .is_some_and(|g| g.casts_shadow(done) && !(dynamic && r.area_lit(g.area)))
         };
-        seen.retain(|id, s| {
-            !casts(id)
-                || !crate::render::worldshadow::covers(
+        dynamic_cast.extend(seen.iter().filter_map(|(id, s)| {
+            (casts(id)
+                && crate::render::worldshadow::covers(
                     m,
                     s.pos,
                     s.corners.iter().map(|c| c.distance(s.pos)).fold(0.0, f32::max),
-                )
-        });
+                ))
+            .then_some(*id)
+        }));
     }
     // Nor those whose shadow is a lamp's.
     if let Some(ls) = &r.lamp_shadow {
-        seen.retain(|id, _| !ls.atlas.covers(*id));
+        dynamic_cast.extend(seen.keys().filter(|id| ls.atlas.covers(**id)));
     }
+    // A rider and its mount go together: while the mount fades in or out (under half its alpha it is not drawn into
+    // the map) it took retail's silhouette under the rider's Dynamic shadow, the two stacked.
+    let done = gfx.gpu.mips_done();
+    let unmapped = |id: u32| {
+        seen.contains_key(&id) && w.actors.get(&id).and_then(|a| a.gpu.as_ref()).is_some_and(|g| !g.casts_shadow(done))
+    };
+    let dynamic_cast = shadows::with_pairs(dynamic_cast, unmapped);
+    seen.retain(|id, _| !dynamic_cast.contains(id));
     let has = |id: u32| w.actors.contains_key(&id);
     let flags = |id: u32| w.actors.get(&id).map_or((false, false), |a| (a.shadow_off, a.noblob));
     match w.ground.as_ref() {
