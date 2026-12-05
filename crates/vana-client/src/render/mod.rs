@@ -5944,6 +5944,12 @@ impl ZoneRenderer {
         worldshadow::strength(diffuse, self.shadow_level) * worldshadow::night_share(self.night_shadows, self.night)
     }
 
+    /// Whether the zone's sun shadow map is drawn: the cloud shadows come in only from then (clouds::Want::shadows),
+    /// easing in rather than appearing with the first map.
+    pub fn sun_map_drawn(&self) -> bool {
+        self.world_shadow.as_ref().is_some_and(worldshadow::WorldShadow::drawn)
+    }
+
     /// The cloud shadows this frame (clouds::Sky::shadow) at the Dynamic shadows' strength `st`, seen from `eye`: by
     /// day, outdoors, where the sky clouds draw (a dome over a cleared target, as cloud_frame).
     fn cloud_shadow(&self, st: f32, eye: Vec3) -> Option<[[f32; 4]; 2]> {

@@ -9,8 +9,8 @@
 //! a fixed light). Its work per pixel is fixed (a few taps of one 256^2 noise texture made once, with mips), so its
 //! cost follows the sky on screen and nothing else.
 //!
-//! The layer is fixed to the world LAYER units over the eye: walking passes under it (Sky::pan_step), so the cloud
-//! shadows (config `cloud_shadows`, with Shadows on: Sky::shadow, zone.wgsl cloud_lit, cloud_shadow.wgsl) fall on the
+//! With the cloud shadows on, the layer is fixed to the world LAYER units over the eye: walking passes under it
+//! (Sky::pan_step; with them off the sky is as before), so the cloud shadows (config `cloud_shadows`, with Shadows on: Sky::shadow, zone.wgsl cloud_lit, cloud_shadow.wgsl) fall on the
 //! ground under the clouds seen and stay there as the camera moves; they take part of the sun's direct light by day.
 //!
 //! Photosensitivity: nothing here flashes. The clouds drift a fraction of a degree a second at the zenith (a few in
@@ -114,9 +114,10 @@ const PERIOD: f64 = 10.0;
 /// The cloud layer's height over the eye in world units: what one layer height of the shell is on the ground. The
 /// clouds are fixed to the world at it (Sky::pan_step), so their shadows (Sky::shadow) fall under the clouds seen.
 pub const LAYER: f32 = 200.0;
-/// A move of the camera farther than this in one frame (world units) is a cut (a warp, a cutscene's camera): the
-/// clouds don't follow it, so they never jump across the sky.
-const PAN_CUT: f32 = 40.0;
+/// A camera moving faster than this (world units a second: a warp, a cutscene's camera, a fast dolly) is a cut: the
+/// clouds don't follow it, so they never sweep fast across the sky (100 units a second is half a radian a second
+/// overhead).
+const PAN_CUT: f32 = 100.0;
 /// Seconds for the cloud shadows to come in or go as their setting (or a setting they need) changes.
 pub const SHADOW_SECS: f32 = 3.0;
 /// The share of the sun's direct light a cloud's shadow takes (worldshadow::STRENGTH's shadows take 0.85).
@@ -185,7 +186,10 @@ pub struct Sky {
     /// How far the camera has walked under the clouds, in noise texture units at the scale of the time (Sky::pan_step),
     /// wrapped at PERIOD, and where it was at the last frame.
     pan: DVec2,
-    last_eye: Option<Vec3>,
+    last_eye: Option<(Vec3, f64)>,
+    /// Whether the clouds follow the walk this frame: with their shadows wanted (Sky::step), so with Cloud Shadows off
+    /// the sky is as it was.
+    panning: bool,
     /// How much the cloud shadows show for their setting (0..1, eased over SHADOW_SECS).
     pub shadow: f32,
     high: DVec2,
@@ -228,9 +232,10 @@ const HUSH_TO: f32 = 2.4;
 /// patches swept across the view faster would pass a spot more often than a flash may (no_cloud_shadow_flashes).
 const SHADE_HUSH_FROM: f32 = 0.8;
 const SHADE_HUSH_TO: f32 = 1.6;
-/// How fast they fade as a fast turn starts (a share a second: before the patches can sweep past), and come back.
+/// How fast they fade as a fast turn starts (a share a second: before the patches can sweep past), and come back (slowly,
+/// so the flicks of a camera looking about keep them faded rather than swing them in and out).
 const SHADE_HUSH_RATE: f32 = 4.0;
-const SHADE_BACK_RATE: f32 = 1.0;
+const SHADE_BACK_RATE: f32 = 0.4;
 /// The most the wisps' hush changes in a second (they fade, never blink).
 const HUSH_RATE: f32 = 1.5;
 
@@ -261,6 +266,8 @@ impl Sky {
             // The offsets start where the wind's first steps keep them inside 0..1 (as the wrap at 1 kept them).
             (self.wind, self.high) = (start(self.wind_dir()), start(self.high_dir()));
             (self.pan, self.morph) = (DVec2::ZERO, 0.0);
+            // The shadows come in afresh once the zone's first sun map is drawn (want.shadows waits for it).
+            self.shadow = 0.0;
         }
         if target != self.goal {
             self.goal = target;
@@ -281,6 +288,7 @@ impl Sky {
         self.show = if on { (self.show + s).min(1.0) } else { (self.show - s).max(0.0) };
         let sh = dt / SHADOW_SECS;
         self.shadow = if want.shadows && on { (self.shadow + sh).min(1.0) } else { (self.shadow - sh).max(0.0) };
+        self.panning = want.shadows && on || self.shadow > 0.0;
         let o = dt / OUTDOORS_SECS;
         self.outdoors = if new_zone {
             outdoors as u32 as f32
@@ -297,17 +305,21 @@ impl Sky {
         self.morph = (self.morph + MORPH * f64::from(dt)).rem_euclid(PERIOD);
     }
 
-    /// The camera at `eye` this frame (after Sky::step): the clouds stay where they are over the world as it moves, so
-    /// walking passes under them (and their shadows on the ground stay put). A cut (farther than PAN_CUT in a frame,
-    /// or a new zone) moves nothing.
+    /// The camera at `eye` this frame (after Sky::step): while the cloud shadows are wanted the clouds stay where they
+    /// are over the world as it moves, so walking passes under them (and their shadows on the ground stay put). A cut
+    /// (faster than PAN_CUT, a long gap, or a new zone) moves nothing; a frame at the same clock keeps the last.
     pub fn pan_step(&mut self, eye: Vec3) {
-        if let Some(e0) = self.last_eye {
+        if let Some((e0, c0)) = self.last_eye {
+            let dt = (self.clock - c0) as f32;
+            if dt.abs() <= 1e-4 {
+                return;
+            }
             let d = glam::Vec2::new(eye.x - e0.x, eye.z - e0.z);
-            if d.length() <= PAN_CUT {
+            if self.panning && dt > 0.0 && dt < 0.5 && d.length() <= PAN_CUT * dt {
                 self.pan = (self.pan + d.as_dvec2() * f64::from(self.per_unit())).rem_euclid(DVec2::splat(PERIOD));
             }
         }
-        self.last_eye = Some(eye);
+        self.last_eye = Some((eye, self.clock));
     }
 
     /// Noise texture units per world unit across the layer at this weather's scale (clouds.wgsl shell_uv at the
@@ -327,13 +339,14 @@ impl Sky {
     /// noise at p.xz * cloud.y + cloud.zw: where its ray to the sun meets the layer, so under the eye that is the cloud
     /// seen toward the sun.
     pub fn shadow(&self, to_sun: Vec3, eye: Vec3, level: f32) -> Option<[[f32; 4]; 2]> {
-        // They fade while the camera turns fast, as the high wisps do (Sky::turn_step, SHADE_HUSH_FROM).
-        let strength =
-            CLOUD_SHADE * level.clamp(0.0, 1.0) * self.shadow * self.show * self.outdoors * (1.0 - self.shade_hush);
+        // Their edges fade while the camera turns fast, as the high wisps do (Sky::turn_step, SHADE_HUSH_FROM): an
+        // overcast deck's even dimming has none to sweep, so it stays (a whole-screen fade at each flick would not).
+        let l = self.look();
+        let hush = 1.0 - self.shade_hush * (1.0 - l.deck.clamp(0.0, 1.0));
+        let strength = CLOUD_SHADE * level.clamp(0.0, 1.0) * self.shadow * self.show * self.outdoors * hush;
         if !self.shows() || strength <= 0.0 || self.strength == 0 {
             return None;
         }
-        let l = self.look();
         let k = self.per_unit();
         let sun = self.shell_at(to_sun.normalize_or(Vec3::NEG_Y));
         let at = (sun + self.offset() - glam::DVec2::new(f64::from(eye.x), f64::from(eye.z)) * f64::from(k))
@@ -1570,11 +1583,13 @@ mod tests {
             DVec2::new(f64::from(p.x * c[1] + c[2]), f64::from(p.z * c[1] + c[3]))
         };
         assert!(near(ground(&s, eye, eye), wrap(s.shell_at(to_sun) + s.offset())));
-        // Walking 4 units a frame (a fast mount) for a second, then turning in place: a point ahead stays put.
+        // Walking 2 units a frame (60 a second, a fast mount) for a second, the wind still: a point ahead stays put.
+        let still = Want { speed: 0, ..want };
         let p = eye + Vec3::new(30.0, 8.0, -12.0);
         let before = ground(&s, eye, p);
         for _ in 0..30 {
-            eye += Vec3::new(3.0, 0.2, -2.5);
+            eye += Vec3::new(1.6, 0.2, -1.2);
+            s.step("clod", Some(102), still, 1.0 / 30.0, true);
             s.pan_step(eye);
         }
         let after = ground(&s, eye, p);
@@ -1583,8 +1598,29 @@ mod tests {
         // A cut: the sky stays as it was (the ground at the new place is new ground).
         let sky = wrap(s.shell_at(to_sun) + s.offset());
         eye += Vec3::new(500.0, 0.0, 0.0);
+        s.step("clod", Some(102), still, 1.0 / 30.0, true);
         s.pan_step(eye);
         assert!(near(sky, wrap(s.shell_at(to_sun) + s.offset())));
+        // A dolly faster than PAN_CUT (150 units a second) moves nothing either.
+        for _ in 0..30 {
+            eye += Vec3::new(5.0, 0.0, 0.0);
+            s.step("clod", Some(102), still, 1.0 / 30.0, true);
+            s.pan_step(eye);
+        }
+        assert!(near(sky, wrap(s.shell_at(to_sun) + s.offset())));
+        // With the cloud shadows off (once faded out) the clouds don't follow the walk: the sky is as before.
+        let mut plain = s;
+        for _ in 0..100 {
+            plain.step("clod", Some(102), Want { shadows: false, ..still }, 1.0 / 30.0, true);
+            plain.pan_step(eye);
+        }
+        let sky = wrap(plain.shell_at(to_sun) + plain.offset());
+        for _ in 0..30 {
+            eye += Vec3::new(1.0, 0.0, 1.0);
+            plain.step("clod", Some(102), Want { shadows: false, ..still }, 1.0 / 30.0, true);
+            plain.pan_step(eye);
+        }
+        assert!(near(sky, wrap(plain.shell_at(to_sun) + plain.offset())));
         // Off: the setting, Shadows (Want::of), Sky Retail, no strength, indoors.
         let mut off = s;
         off.shadow = 0.0;
@@ -1616,14 +1652,16 @@ mod tests {
         }
     }
 
-    /// No cloud shadow flashes (photosensitive epilepsy): the shadows' own cover (cloud_shadow.wgsl, the shader the
-    /// zone draws with) on flat ground under the camera, the GPU's frames, 75 a second for 6 seconds, at the most
-    /// amount and the fastest wind, in fair weather, clouds, rain, squalls, gales and thunder, and a change from fair
-    /// to thunder; standing, walking (8 units a second, the pan's walk), and turning at 1.6 and 3 radians a second.
-    /// The ground's colour is 0.9 x its light (gamma), the whole of it the sun's (far harsher than the game, where the
-    /// sun is only part of a surface's light). Counted as WCAG 2.3.1's general flash, held to Akreao's stricter rule:
-    /// at most one flash a second, on average and in any one second. Standing and walking every pixel is counted;
-    /// turning, every block of about 10 degrees of view (the ground sweeps by as any scenery does: motion, not a flash).
+    /// No cloud shadow flashes (photosensitive epilepsy): the shadows' own cover (cloud_shadow.wgsl, as zone.wgsl
+    /// cloud_lit reads it) on flat ground under the camera, the GPU's frames, 75 a second for 6 seconds, at the most
+    /// amount and the fastest wind, in fair weather, clouds, rain, squalls, storms and thunder, and a change from fair
+    /// to thunder and back; standing, walking (8 units a second, the pan's walk), turning at 0.8 to 3 radians a second,
+    /// and flicking the camera (3 radians a second for 0.3 s every 1.2 s: the turn fade's own swings). The far ground's
+    /// mip is the one a 1080-line screen reads (finer than the test's own pixels, so harsher). The ground's colour is
+    /// 0.9 x its light (gamma), the sun 45% of it (see `shares`). Counted as WCAG 2.3.1's general flash, held to a
+    /// stricter rule: at most one flash a second on average and two changes in any one second. Standing and walking
+    /// every pixel is counted; turning, every block of about 10 degrees of view (the ground sweeps by as any scenery
+    /// does: motion, not a flash).
     #[test]
     fn no_cloud_shadow_flashes() {
         use super::super::scenefx::test_util::{changes, luminance};
@@ -1714,20 +1752,21 @@ struct O { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32> };
         let to_sun = Vec3::new(0.5, -0.6, 0.3).normalize();
         let mut failed = Vec::new();
         let mut shaded_any = false;
-        // (weather, then weather after the first second; turning radians a second; walking units a second)
+        // (weather, then weather after the first second; turning radians a second; walking units a second; flicks)
         let mut cases = Vec::new();
         for tag in ["suny", "clod", "rain", "squl", "stom", "thdr"] {
             for (turn, walk) in [(0.0f32, 0.0f32), (0.0, 8.0), (0.8, 0.0), (1.2, 0.0), (1.6, 0.0), (3.0, 0.0)] {
-                cases.push((tag, tag, turn, walk));
+                cases.push((tag, tag, turn, walk, false));
             }
+            cases.push((tag, tag, 3.0, 0.0, true));
         }
-        cases.push(("suny", "thdr", 0.0, 0.0));
-        cases.push(("thdr", "suny", 0.0, 8.0));
+        cases.push(("suny", "thdr", 0.0, 0.0, false));
+        cases.push(("thdr", "suny", 0.0, 8.0, false));
         // Held to the rule: the sun 45% of the ground's light (a full cloud's shade leaves 0.58 of its luminance; the
         // darkest the game's renders showed was 0.66). Reported only: all of it the sun's (FFXI_FLASH_REPORT).
         let shares: &[f32] = if std::env::var_os("FFXI_FLASH_REPORT").is_some() { &[0.45, 1.0] } else { &[0.45] };
         let cases: Vec<_> = shares.iter().flat_map(|&sh| cases.iter().map(move |c| (sh, *c))).collect();
-        for (share, (tag, then, turn, walk)) in cases {
+        for (share, (tag, then, turn, walk, flick)) in cases {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
                 size: frame_bytes * frames as u64,
@@ -1743,7 +1782,8 @@ struct O { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32> };
             for f in 0..frames {
                 let t = f as f32 / fps as f32;
                 s.step(if t < 1.0 { tag } else { then }, Some(102), want, 1.0 / fps as f32, true);
-                let a = turn * t;
+                // Flicks: turning for the first 0.3 s of every 1.2 s, still between.
+                let a = if flick { turn * ((t / 1.2).floor() * 0.3 + (t % 1.2).min(0.3)) } else { turn * t };
                 let look = Vec3::new(a.sin(), 0.35, a.cos());
                 eye += Vec3::new(0.0, 0.0, walk / fps as f32);
                 s.pan_step(eye);
@@ -1758,7 +1798,7 @@ struct O { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32> };
                 let [c, shape] = s.shadow(to_sun, eye, 1.0).unwrap_or([[0.0; 4]; 2]);
                 let mut u = [0.0f32; 32];
                 u[..16].copy_from_slice(&cam.view_proj(16.0 / 9.0).inverse().to_cols_array());
-                u[16..20].copy_from_slice(&[eye.x, eye.y, eye.z, 0.8 / size[1] as f32]);
+                u[16..20].copy_from_slice(&[eye.x, eye.y, eye.z, 0.8 / 1080.0]);
                 u[20..24].copy_from_slice(&c);
                 u[24..28].copy_from_slice(&shape);
                 u[28] = share;
@@ -1818,7 +1858,7 @@ struct O { @builtin(position) clip: vec4<f32>, @location(0) ndc: vec2<f32> };
                 let most = (0..secs).map(|s| changes(&l[s * fps..((s + 1) * fps + 1).min(frames)])).max().unwrap_or(0);
                 worst = (worst.0.max(rate), worst.1.max(most));
             }
-            let name = format!("sun share {share}: {tag}->{then} turning {turn} walking {walk}");
+            let name = format!("sun share {share}: {tag}->{then} turning {turn} walking {walk} flicks {flick}");
             if std::env::var_os("FFXI_FLASH_REPORT").is_some() {
                 eprintln!("{name}: {} flashes a second, {} changes in one second", worst.0, worst.1);
             }

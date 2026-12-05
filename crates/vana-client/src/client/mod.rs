@@ -22514,7 +22514,8 @@ fn draw_scene(
     );
     // The sky's clouds (render/clouds.rs) ease with the weather (the tag table in force names it), the settings and
     // the sky; retail's own cloud layers fade out as ours come in, and back as they go.
-    let sky_want = crate::render::clouds::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    let mut sky_want = crate::render::clouds::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    sky_want.shadows &= r.sun_map_drawn();
     let outdoors = r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
         && !w.zone.is_some_and(crate::render::clouds::retail_sky_zone);
     w.clouds.step(w.effects.weather_tag(photo::weather(w)), w.zone, sky_want, dt, outdoors);
