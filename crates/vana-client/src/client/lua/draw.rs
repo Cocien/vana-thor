@@ -358,8 +358,10 @@ mod tests {
     /// triangles; anything but four points is an error.
     #[test]
     fn quad() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/mods/exit-markers");
-        let vm = super::super::tests::repo_mod_vm(&dir);
+        use super::super::{api, manifest, vm::Source};
+        let dot = std::path::PathBuf::from(".");
+        let vm = super::super::Vm::new(manifest::Manifest::default(), dot.clone(), Source::Dir(dot)).unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
         vm.lua
             .load(
                 "draw.quad('q', { corners = { {x = 0, y = 0, z = 0}, {1, 0, 0}, {1, -1, 0}, {0, -1, 0} },
