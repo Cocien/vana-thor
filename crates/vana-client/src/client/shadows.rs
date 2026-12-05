@@ -99,12 +99,13 @@ pub fn mode(c: &Ctx, id: u32, s: &Seen, eye: Vec3) -> Option<u8> {
 }
 
 /// The actors whose shadow is a Dynamic one this frame (drawn into the characters' map or a lamp's), so they take no
-/// retail shadow, with each one's rider or mount added (ours, not retail: retail has no Dynamic shadows). A rider and its
-/// mount cast as one: the mount under half its alpha (fading in as the rider mounts, out as it gets off) is not drawn
-/// into the map, and the retail silhouette it then took lay under the rider's Dynamic shadow, the two stacked.
-pub fn with_pairs(mut dynamic: HashSet<u32>) -> HashSet<u32> {
+/// retail shadow, with each one's rider or mount added while that one is not drawn into the maps itself (`unmapped`:
+/// under half its alpha or its textures not yet in) (ours, not retail: retail has no Dynamic shadows). The mount fades
+/// in as the rider mounts and out as it gets off, and the retail silhouette it took then lay under the rider's Dynamic
+/// shadow, the two stacked. A partner left out for where it stands (the map's edge, a lamp, a lit area) keeps retail's.
+pub fn with_pairs(mut dynamic: HashSet<u32>, unmapped: impl Fn(u32) -> bool) -> HashSet<u32> {
     use super::ride::ANIMAL;
-    let partners: Vec<u32> = dynamic.iter().map(|id| id ^ ANIMAL).collect();
+    let partners: Vec<u32> = dynamic.iter().map(|id| id ^ ANIMAL).filter(|p| unmapped(*p)).collect();
     dynamic.extend(partners);
     dynamic
 }
@@ -198,10 +199,13 @@ mod tests {
     fn rider_and_mount_go_together() {
         use crate::client::ride::ANIMAL;
         let set = |ids: &[u32]| ids.iter().copied().collect::<std::collections::HashSet<u32>>();
-        // The rider in the map takes its fading mount with it, and the other way round; others stay as they are.
-        assert_eq!(super::with_pairs(set(&[7])), set(&[7, 7 | ANIMAL]));
-        assert_eq!(super::with_pairs(set(&[9 | ANIMAL, 11])), set(&[9, 9 | ANIMAL, 11, 11 | ANIMAL]));
-        assert!(super::with_pairs(set(&[])).is_empty());
+        let fading = |id: u32| id == 7 | ANIMAL || id == 9;
+        // The rider in the map takes its fading mount with it, and the other way round.
+        assert_eq!(super::with_pairs(set(&[7]), fading), set(&[7, 7 | ANIMAL]));
+        assert_eq!(super::with_pairs(set(&[9 | ANIMAL]), fading), set(&[9, 9 | ANIMAL]));
+        // A partner drawn in full but left out for where it stands keeps retail's shadow; others stay as they are.
+        assert_eq!(super::with_pairs(set(&[11, 13 | ANIMAL]), fading), set(&[11, 13 | ANIMAL]));
+        assert!(super::with_pairs(set(&[]), fading).is_empty());
     }
 
     #[test]

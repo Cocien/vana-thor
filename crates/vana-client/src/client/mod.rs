@@ -22405,7 +22405,11 @@ fn shadow_setup(
     }
     // A rider and its mount go together: while the mount fades in or out (under half its alpha it is not drawn into
     // the map) it took retail's silhouette under the rider's Dynamic shadow, the two stacked.
-    let dynamic_cast = shadows::with_pairs(dynamic_cast);
+    let done = gfx.gpu.mips_done();
+    let unmapped = |id: u32| {
+        seen.contains_key(&id) && w.actors.get(&id).and_then(|a| a.gpu.as_ref()).is_some_and(|g| !g.casts_shadow(done))
+    };
+    let dynamic_cast = shadows::with_pairs(dynamic_cast, unmapped);
     seen.retain(|id, _| !dynamic_cast.contains(id));
     let has = |id: u32| w.actors.contains_key(&id);
     let flags = |id: u32| w.actors.get(&id).map_or((false, false), |a| (a.shadow_off, a.noblob));
