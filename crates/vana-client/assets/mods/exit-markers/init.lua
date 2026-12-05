@@ -75,53 +75,60 @@ local function columns(i, z)
   if fl == false then return nil end
   if not fl then
     fl = {}
-    local any
     local function at(k) return lerp(a, b, l > 0 and ts[k] / l or 0) end
-    -- The first floor below a yalm above the box's middle. game.floor falls back to the nearest surface, which inside
-    -- a wall at a gate's sides is above where we ask (the wall's top): not a floor.
-    local from = z.centre.y - 1
+    -- Each column's floor: the first one below a yalm above the box's middle. game.floor falls back to the nearest
+    -- surface, which inside a wall at a gate's sides is above where we ask (the wall's top): not a floor. A column
+    -- without one asks again from the box's top (ground rising across the box, a ramp or stairs).
+    local from, top = z.centre.y - 1, z.centre.y - z.size.y / 2
+    local found, high = {}, {}
     for k = 1, #ts do
       local p = at(k)
       local v = game.floor(p.x, p.z, from)
-      fl[k] = v and v >= from and v or nil
-      any = any or fl[k]
+      if v and v >= from then
+        found[k] = v
+      else
+        v = game.floor(p.x, p.z, top)
+        if v and v >= top then found[k], high[k] = v, true end
+      end
     end
-    -- A column without one asks again from the box's top (ground rising across the box, a ramp or stairs), kept only
-    -- when it is within a slope of 1 (plus half a yalm) of the nearest column that found one: a wall's top is not.
-    local top = z.centre.y - z.size.y / 2
-    local first = {}
-    for k = 1, #ts do first[k] = fl[k] end
-    for k = 1, #ts do
-      local p = at(k)
-      if not first[k] then
-        local v = game.floor(p.x, p.z, top)
-        if v and v >= top then
-          if not any then
-            fl[k] = v
-          else
-            for d = 1, #ts do
-              local n = first[k - d] and k - d or first[k + d] and k + d
-              if n then
-                if math.abs(v - first[n]) <= math.abs(ts[k] - ts[n]) + 0.5 then fl[k] = v end
-                break
-              end
-            end
+    -- A box can be wider than the way through, its ends in the walls, whose slopes and ledges are no floor (Windurst
+    -- Woods to East Sarutabaruta: 4 yalms up the wall beside a 3 yalm road); a post or sign can stand on the road.
+    -- The road is the longest run of neighbouring columns each within a slope of 1 (plus half a yalm) of the next:
+    -- try every column as the start, keep the longest run (then the one with more floors found from the middle, then
+    -- the one starting nearest the middle). A column without a floor ends a run.
+    local centre = l / 2
+    local best, bn, bm, bd
+    for s = 1, #ts do
+      if found[s] then
+        local run, n, m = { [s] = found[s] }, 1, high[s] and 0 or 1
+        for dir = -1, 1, 2 do
+          local last, k = s, s + dir
+          while k >= 1 and k <= #ts and found[k]
+            and math.abs(found[k] - found[last]) <= math.abs(ts[k] - ts[last]) + 0.5 do
+            run[k], n = found[k], n + 1
+            if not high[k] then m = m + 1 end
+            last, k = k, k + dir
           end
+        end
+        local d = math.abs(ts[s] - centre)
+        if not best or n > bn or (n == bn and (m > bm or (m == bm and d < bd))) then
+          best, bn, bm, bd = run, n, m, d
         end
       end
     end
-    any = false
-    for k = 1, #ts do any = any or fl[k] end
-    if not any then
+    if not best then
       -- No floor under it at all (over the void): never drawn as a curtain in this zone.
       floors[key] = false
       return nil
     end
-    -- A column with no floor found takes its nearest neighbour's.
+    fl = best
+    -- A column without a floor kept takes its nearest kept neighbour's.
+    local kept = {}
+    for k = 1, #ts do kept[k] = fl[k] end
     for k = 1, #ts do
-      if not fl[k] then
+      if not kept[k] then
         for d = 1, #ts do
-          local v = fl[k - d] or fl[k + d]
+          local v = kept[k - d] or kept[k + d]
           if v then fl[k] = v; break end
         end
       end
