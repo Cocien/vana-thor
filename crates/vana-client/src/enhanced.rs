@@ -86,6 +86,8 @@ pub struct Enhanced {
     pub sky_clouds: u32,
     pub sky_cloud_amount: u32,
     pub sky_cloud_speed: u32,
+    /// Cloud Shadows: 0 Off, 1 On (with Sky and Shadows on).
+    pub cloud_shadows: u32,
     pub grading: u32,
     /// 0 Off, 1 Neutral, 2 Filmic.
     pub tone_mapping: u32,
@@ -132,6 +134,7 @@ impl Enhanced {
         sky_clouds: 0,
         sky_cloud_amount: 100,
         sky_cloud_speed: 100,
+        cloud_shadows: 0,
         grading: 0,
         tone_mapping: 0,
         tone_exposure: 100,
@@ -172,6 +175,7 @@ impl Enhanced {
             sky_clouds: c.sky_clouds,
             sky_cloud_amount: c.sky_cloud_amount.min(200),
             sky_cloud_speed: c.sky_cloud_speed.min(400),
+            cloud_shadows: c.cloud_shadows.min(1),
             grading: c.grading,
             tone_mapping: c.tone_mapping,
             tone_exposure: c.tone_exposure.clamp(50, 200),
@@ -255,6 +259,7 @@ impl Enhanced {
         num("SKY_CLOUD_AMOUNT", &mut e.sky_cloud_amount)?;
         num("SKY_CLOUD_SPEED", &mut e.sky_cloud_speed)?;
         (e.sky_cloud_amount, e.sky_cloud_speed) = (e.sky_cloud_amount.min(200), e.sky_cloud_speed.min(400));
+        num("CLOUD_SHADOWS", &mut e.cloud_shadows)?;
         num("GRADING", &mut e.grading)?;
         num("TONE_MAPPING", &mut e.tone_mapping)?;
         num("TONE_EXPOSURE", &mut e.tone_exposure)?;

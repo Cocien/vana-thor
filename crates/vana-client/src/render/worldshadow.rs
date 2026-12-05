@@ -665,6 +665,12 @@ pub struct Params {
     near: [f32; 4],
     /// Lamp fill (Night Shadows Moonlit at night): x 1 on, y FILL.
     fill: [f32; 4],
+    /// Cloud shadows (render/clouds.rs Sky::shadow): x strength (0 = off), y noise units per world unit, zw the
+    /// noise's offset; then the field's level, edge width, overcast deck and slow change.
+    cloud: [f32; 4],
+    cloud_shape: [f32; 4],
+    /// x: a pixel's angle (radians), for the far ground's blur.
+    cloud_view: [f32; 4],
 }
 
 impl Params {
@@ -697,7 +703,18 @@ impl Params {
             nvp: Mat4::IDENTITY.to_cols_array_2d(),
             near: [0.0; 4],
             fill: [0.0; 4],
+            cloud: [0.0; 4],
+            cloud_shape: [0.0; 4],
+            cloud_view: [0.0; 4],
         }
+    }
+
+    /// The cloud shadows (clouds::Sky::shadow, then a pixel's angle) where the scenery's shadows are on; None = off.
+    pub fn with_cloud(mut self, cloud: Option<[[f32; 4]; 3]>) -> Self {
+        if let Some([c, shape, view]) = cloud.filter(|_| self.info[0] > 0.0) {
+            (self.cloud, self.cloud_shape, self.cloud_view) = (c, shape, view);
+        }
+        self
     }
 
     /// The lamps fill the shadows (zone.wgsl lamp_fill) when `on`.
@@ -743,6 +760,10 @@ pub struct Off {
     pub map: wgpu::TextureView,
     pub maps: wgpu::TextureView,
     pub cmp: wgpu::Sampler,
+    /// The cloud shadows' noise until the sky clouds make theirs (1 x 1, never read: their strength is 0), and the
+    /// repeating sampler they read it with.
+    pub cloud: wgpu::TextureView,
+    pub cloud_samp: wgpu::Sampler,
 }
 
 impl Off {
@@ -757,12 +778,40 @@ impl Off {
         // Mapped at creation: zeroed.
         uniform.unmap();
         let maps = keyframes(device, 1, "world shadow (off)").0;
-        Self { uniform, map: map(device, 1, "world shadow (off)"), maps, cmp: compare_sampler(device) }
+        let cloud = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("cloud shadow (off)"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let cloud_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("cloud shadow"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        Self {
+            uniform,
+            map: map(device, 1, "world shadow (off)"),
+            maps,
+            cmp: compare_sampler(device),
+            cloud,
+            cloud_samp,
+        }
     }
 }
 
 /// The globals layout's world shadow entries (bindings 6..9, 11 the characters' map and 14 the near one).
-pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
+pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 8] {
     let depth = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
         binding,
         visibility: wgpu::ShaderStages::FRAGMENT,
@@ -795,6 +844,23 @@ pub fn layout_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
         },
         depth(11, wgpu::TextureViewDimension::D2),
         depth(14, wgpu::TextureViewDimension::D2),
+        // Cloud shadows: the sky clouds' noise (render/clouds.rs) and a repeating sampler for it.
+        wgpu::BindGroupLayoutEntry {
+            binding: 16,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 17,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
     ]
 }
 
@@ -890,6 +956,8 @@ struct State {
     near: Option<(Mat4, f32)>,
     /// Whether the lamps fill the shadows this frame (Night Shadows Moonlit at night).
     fill: bool,
+    /// This frame's cloud shadows (clouds::Sky::shadow), None while they are off.
+    cloud: Option<[[f32; 4]; 3]>,
 }
 
 impl WorldShadow {
@@ -1010,6 +1078,12 @@ impl WorldShadow {
         self.state().fill = on;
     }
 
+    /// This frame's cloud shadows (clouds::Sky::shadow, then a pixel's angle), for `set`'s uniform; None leaves them
+    /// off.
+    pub fn set_cloud(&self, cloud: Option<[[f32; 4]; 3]>) {
+        self.state().cloud = cloud;
+    }
+
     /// A keyframe map's dynamic offset into the matrices' group (cascade `k`, layer `j`).
     pub fn slot(k: usize, j: usize) -> u32 {
         256 * (2 * k + j) as u32
@@ -1053,7 +1127,11 @@ impl WorldShadow {
             &self.uniform,
             0,
             bytemuck::bytes_of(
-                &Params::new(&cascades, strength, dir, chars).keyed(&keys).with_near(near).with_fill(s.fill),
+                &Params::new(&cascades, strength, dir, chars)
+                    .keyed(&keys)
+                    .with_near(near)
+                    .with_fill(s.fill)
+                    .with_cloud(s.cloud),
             ),
         );
     }

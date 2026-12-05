@@ -522,6 +522,9 @@ pub struct Config {
     /// Sky clouds' amount and wind speed in percent of the weather's own (100): 0..200 and 0..400.
     pub sky_cloud_amount: u32,
     pub sky_cloud_speed: u32,
+    /// Cloud shadows (render/clouds.rs Sky::shadow): the sky clouds' shadows on the ground, fixed to the world under
+    /// the clouds seen, with Shadows on: 0 Off (the default), 1 On. Not a retail option.
+    pub cloud_shadows: u32,
     /// Enhanced Graphics' Shadows (ours, crate::enhanced): 0 Retail (retail's blob / silhouette shadows), 1 Low,
     /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces the
     /// older `actor_shadows`, `shadow_map` and `world_shadows` (migrate_enhanced). The renderer reads it through
@@ -940,6 +943,7 @@ impl Default for Config {
             sky_clouds: 0,
             sky_cloud_amount: 100,
             sky_cloud_speed: 100,
+            cloud_shadows: 0,
             shadows: 0,
             lighting: 0,
             enhanced_migrated: true,

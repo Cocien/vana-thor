@@ -2657,7 +2657,7 @@ mod tests {
         let stops = [0.0, 0.1, 0.2, 0.3, 0.5, 0.7, 0.85, 1.0];
         let day = (Vec3::new(0.55, 0.6, 0.85), Vec3::new(1.0, 0.95, 0.8));
         let night = (Vec3::new(0.08, 0.08, 0.16), Vec3::new(0.5, 0.55, 0.7));
-        let want = Want { strength: 2, amount: 200, speed: 400 };
+        let want = Want { strength: 2, amount: 200, speed: 400, shadows: false };
         let mut failed = Vec::new();
         let mut shown = [0u32; 2];
         for mirror in [false, true] {
