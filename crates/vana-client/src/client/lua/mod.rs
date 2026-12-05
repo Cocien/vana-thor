@@ -192,7 +192,7 @@ fn set_option(w: &mut World, name: &str, v: &serde_json::Value) -> bool {
         ("ttf_text", Some(b)) => w.opts.ttf_text = b,
         ("stamp_all_lines", Some(b)) => w.stamp_all_lines = b,
         ("synth_amount", Some(b)) => w.opts.synth_amount = b,
-        ("damage_numbers", Some(b)) => w.effects.hide_numbers = !b,
+        ("damage_numbers", Some(b)) => w.effects.set_hide_numbers(!b),
         ("log_slide", Some(b)) => (w.log.anim.instant, w.log2.anim.instant, w.modern_log.anim.instant) = (!b, !b, !b),
         ("cutscene_speed", _) => match v.as_f64() {
             Some(k) => w.opts.cutscene_speed = (k as f32).clamp(1.0, 4.0),

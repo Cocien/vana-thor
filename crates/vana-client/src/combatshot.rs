@@ -87,6 +87,7 @@ fn replay(bt: &BattleText, mob: &str) -> Vec<(String, [u8; 4])> {
     let atk0 = u32::from_le_bytes(*b"atk0");
     let res = |m: u16, v: u32| ActionResult { kind: 1, message: m, value: v, ..Default::default() };
     act(Action {
+        round: None,
         actor: ME,
         category: category::BASIC_ATTACK,
         arg: atk0,
@@ -96,6 +97,7 @@ fn replay(bt: &BattleText, mob: &str) -> Vec<(String, [u8; 4])> {
     });
     let proc = ActionResult { proc: Some(Side { kind: 1, info: 0, value: 3, message: 163 }), ..res(1, 7) };
     act(Action {
+        round: None,
         actor: MOB,
         category: category::BASIC_ATTACK,
         arg: atk0,
@@ -104,6 +106,7 @@ fn replay(bt: &BattleText, mob: &str) -> Vec<(String, [u8; 4])> {
         seq: 0,
     });
     act(Action {
+        round: None,
         actor: ME,
         category: category::BASIC_ATTACK,
         arg: atk0,

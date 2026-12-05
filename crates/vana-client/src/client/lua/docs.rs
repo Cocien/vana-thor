@@ -2487,7 +2487,7 @@ pub const EVENTS: &[Event] = &[
     },
     Event {
         name: "damage_number",
-        doc: "The game put a number on screen (a hit, a recovery or a miss over a character): when it starts, whether or not the client option damage_numbers lets the game's own number show.",
+        doc: "The game asked for a number on screen (a hit, a recovery or a miss over a character), in that frame, whether or not the client option damage_numbers lets the game's own number show.",
         args: &[("n", "vana.DamageNumber")],
     },
     Event {

@@ -44,7 +44,7 @@
 ---| "event_start" # An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
 ---| "event_end" # The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
 ---| "damage" # A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
----| "damage_number" # The game put a number on screen (a hit, a recovery or a miss over a character): when it starts, whether or not the client option damage_numbers lets the game's own number show.
+---| "damage_number" # The game asked for a number on screen (a hit, a recovery or a miss over a character), in that frame, whether or not the client option damage_numbers lets the game's own number show.
 ---| "ipc_message" # Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 ---| "item_change" # A bag slot's count changed.
 
@@ -1918,6 +1918,6 @@ function settings.get(key) end
 --   event_start(id: integer, zone: integer, actor: integer): An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
 --   event_end(id: integer, zone: integer, cancelled: boolean): The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
 --   damage(actor: integer, target: integer, value: integer, message: integer): A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
---   damage_number(n: vana.DamageNumber): The game put a number on screen (a hit, a recovery or a miss over a character): when it starts, whether or not the client option damage_numbers lets the game's own number show.
+--   damage_number(n: vana.DamageNumber): The game asked for a number on screen (a hit, a recovery or a miss over a character), in that frame, whether or not the client option damage_numbers lets the game's own number show.
 --   ipc_message(text: string, from: string): Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 --   item_change(bag: integer, slot: integer, id: integer, count: integer, previous: integer): A bag slot's count changed.

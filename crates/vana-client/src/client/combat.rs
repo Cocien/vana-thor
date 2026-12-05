@@ -416,15 +416,26 @@ struct Msg {
     /// The 0x028 action's category (the mods' battle filters); none for 0x029 / 0x02D.
     category: Option<u8>,
     /// The record's place among its target's records and their count (a melee round's hit n of m; 1 of 1 for an
-    /// action on several targets), and whether it was a critical hit (info bit 1, or message 67 / 353), for the mods'
+    /// action on several targets), and whether it was a critical hit (is_crit), for the mods'
     /// `damage_number` event; (0, 0) and false outside a 0x028 action.
     hit: (u8, u8),
     crit: bool,
 }
 
+/// A record's main message is a critical hit: the critical-hit messages (melee 67, ranged 353), or info bit 1 in a melee
+/// round, a ranged attack or a weapon skill (the categories that can land one).
+fn is_crit(a: &Action, r: &crate::net::action::ActionResult) -> bool {
+    crit_of(r.message).is_some()
+        || (r.info & 2 != 0
+            && matches!(a.category, category::BASIC_ATTACK | category::RANGED_FINISH | category::SKILL_FINISH))
+}
+
 /// Record `k`'s place among its target's records and their count (Action::records keeps every result of a single
-/// target, else one per target).
+/// target, else one per target); a split melee swing's place in its round.
 fn hit_of(a: &Action, k: usize) -> (u8, u8) {
+    if let Some(r) = a.round {
+        return r;
+    }
     match a.targets.as_slice() {
         [t] => ((k + 1).min(255) as u8, t.results.len().min(255) as u8),
         _ => (1, 1),
@@ -1135,7 +1146,7 @@ fn record_messages(a: &Action) -> Vec<Msg> {
                     multi: a.targets.len() > 1,
                     category: Some(a.category),
                     hit: hit_of(a, k),
-                    crit: which == 0 && (r.info & 2 != 0 || crit_of(r.message).is_some()),
+                    crit: which == 0 && is_crit(a, r),
                 });
             }
         }
@@ -1389,17 +1400,26 @@ pub(super) fn on_action(w: &mut World, a: &Action) {
         one_action(w, a);
         return;
     }
-    let mut subs: std::collections::VecDeque<Action> = a
-        .records()
-        .into_iter()
-        .map(|(id, r)| Action {
-            targets: vec![crate::net::action::ActionTarget { id, results: vec![r.clone()] }],
-            ..a.clone()
-        })
-        .collect();
+    let mut subs = split_round(a);
     let first = subs.pop_front().unwrap();
     one_action(w, &first);
     w.rounds.insert(a.actor, (Instant::now() + swing_left(w, a.actor), subs));
+}
+
+/// A melee round as one action per record (swing), each keeping its place in the round when the round has one target
+/// (the round's hits on it; on several targets each swing is the only one on its target).
+fn split_round(a: &Action) -> std::collections::VecDeque<Action> {
+    let recs = a.records();
+    let single = a.targets.len() == 1;
+    let n = recs.len().min(255) as u8;
+    recs.into_iter()
+        .enumerate()
+        .map(|(i, (id, r))| Action {
+            targets: vec![crate::net::action::ActionTarget { id, results: vec![r.clone()] }],
+            round: single.then_some(((i + 1).min(255) as u8, n)),
+            ..a.clone()
+        })
+        .collect()
 }
 
 /// What is left of the actor's swing one-shot (the next swing of a round starts after it).
@@ -1561,7 +1581,7 @@ pub(super) fn print_record(
                 multi: a.targets.len() > 1,
                 category: Some(a.category),
                 hit: hit_of(a, k),
-                crit: which == 0 && (r.info & 2 != 0 || crit_of(r.message).is_some()),
+                crit: which == 0 && is_crit(a, &r),
             },
             Some((line, number)),
         );
@@ -2921,8 +2941,13 @@ mod tests {
                 (163, Some(1), (3, 3), false),
             ]
         );
+        // A round played swing by swing (on_action's split): each swing keeps its place, its proc too.
+        let swings: Vec<_> =
+            split_round(&round).iter().flat_map(record_messages).map(|m| (m.id, m.which, m.hit, m.crit)).collect();
+        assert_eq!(swings, got);
         round.targets.push(ActionTarget { id: 0x400, results: vec![hit(1, 0)] });
         assert!(record_messages(&round).iter().all(|m| m.hit == (1, 1)));
+        assert!(split_round(&round).iter().flat_map(record_messages).all(|m| m.hit == (1, 1)));
         let m = &record_messages(&round)[0];
         let n = crate::fx::RecordNumber { kind: 1, a1: ME, a2: RABBIT, value: 10, rgb: 0x00_ff_80_40 };
         assert_eq!(
@@ -3247,6 +3272,7 @@ mod tests {
         };
         let miss = ActionResult { miss: 1, kind: 1, message: 15, ..Default::default() };
         let a = Action {
+            round: None,
             actor: RABBIT,
             category: category::BASIC_ATTACK,
             arg: u32::from_le_bytes(*b"atk0"),

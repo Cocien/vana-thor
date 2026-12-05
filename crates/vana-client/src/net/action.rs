@@ -70,6 +70,9 @@ pub struct Action {
     pub targets: Vec<ActionTarget>,
     /// The client's serial of the packet (combat::on_action; 0 before).
     pub seq: u32,
+    /// Ours: a melee round combat::on_action split into one action per swing, this swing's place in it and the round's
+    /// count of swings (the mods' `damage_number` event); none for an action played whole.
+    pub round: Option<(u8, u8)>,
 }
 
 impl Action {
@@ -154,7 +157,7 @@ pub fn parse(packet: &[u8]) -> Action {
         }
         targets.push(ActionTarget { id, results });
     }
-    Action { actor, category, arg, info, targets, seq: 0 }
+    Action { actor, category, arg, info, targets, seq: 0, round: None }
 }
 
 /// LSB's packer (packBitsBE + GP_SERV_COMMAND_BATTLE2::pack), for test packets and combat-shot.
@@ -230,6 +233,7 @@ mod tests {
         };
         let miss = ActionResult { miss: 1, kind: 1, message: 15, ..Default::default() };
         Action {
+            round: None,
             actor: 0x0100_1234,
             category: category::BASIC_ATTACK,
             arg: u32::from_le_bytes(*b"atk0"),
@@ -255,6 +259,7 @@ mod tests {
     fn many_targets_keep_first_results() {
         let r = |m| ActionResult { message: m, value: 10, ..Default::default() };
         let a = Action {
+            round: None,
             actor: 1,
             category: category::MAGIC_FINISH,
             arg: 144,
@@ -273,7 +278,7 @@ mod tests {
     /// Bytes as LSB builds them for a known action (bit order checked by hand against packBitsBE).
     #[test]
     fn known_bits() {
-        let a = Action { actor: 0x0001_0203, category: 1, arg: 0, info: 0, targets: vec![], seq: 0 };
+        let a = Action { actor: 0x0001_0203, category: 1, arg: 0, info: 0, targets: vec![], seq: 0, round: None };
         let p = pack(&a);
         assert_eq!(&p[5..9], &[0x03, 0x02, 0x01, 0x00]);
         // 6 bits of count (0), 4 of res_sum, then category 1 at bit 10 of byte 9.
