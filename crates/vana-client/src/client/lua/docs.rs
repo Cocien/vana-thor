@@ -2486,6 +2486,11 @@ pub const EVENTS: &[Event] = &[
         args: &[("actor", "integer"), ("target", "integer"), ("value", "integer"), ("message", "integer")],
     },
     Event {
+        name: "damage_number",
+        doc: "The game put a number on screen (a hit, a recovery or a miss over a character): when it starts, whether or not the client option damage_numbers lets the game's own number show.",
+        args: &[("n", "vana.DamageNumber")],
+    },
+    Event {
         name: "ipc_message",
         doc: "Text the same mod sent from another game window on this machine (ipc.send; needs multibox).",
         args: &[("text", "string"), ("from", "string")],
@@ -2734,6 +2739,24 @@ pub const CLASSES: &[Class] = &[
             ("extdata", "string?", "24 raw bytes"),
             ("locked", "integer", ""),
             ("price", "integer?", ""),
+        ],
+    },
+    Class {
+        name: "vana.DamageNumber",
+        doc: "An on-screen number the game put up: the `damage_number` event's argument.",
+        fields: &[
+            ("kind", "\"damage\"|\"heal\"|\"miss\"", ""),
+            ("value", "integer", ""),
+            ("actor", "integer", "who it comes from"),
+            ("target", "integer", "who it shows over"),
+            ("colour", "integer[]", "{r, g, b}, the message's log colour"),
+            ("crit", "boolean", ""),
+            ("category", "integer", "the action's"),
+            ("param", "integer", "the spell, ability or weapon skill id"),
+            ("message", "integer", ""),
+            ("which", "integer", "0 main, 1 additional effect, 2 reaction"),
+            ("hit", "integer", ""),
+            ("hits", "integer", ""),
         ],
     },
     Class {

@@ -415,6 +415,54 @@ struct Msg {
     multi: bool,
     /// The 0x028 action's category (the mods' battle filters); none for 0x029 / 0x02D.
     category: Option<u8>,
+    /// The record's place among its target's records and their count (a melee round's hit n of m; 1 of 1 for an
+    /// action on several targets), and whether it was a critical hit (info bit 1, or message 67 / 353), for the mods'
+    /// `damage_number` event; (0, 0) and false outside a 0x028 action.
+    hit: (u8, u8),
+    crit: bool,
+}
+
+/// Record `k`'s place among its target's records and their count (Action::records keeps every result of a single
+/// target, else one per target).
+fn hit_of(a: &Action, k: usize) -> (u8, u8) {
+    match a.targets.as_slice() {
+        [t] => ((k + 1).min(255) as u8, t.results.len().min(255) as u8),
+        _ => (1, 1),
+    }
+}
+
+/// The mods' `damage_number` event (ours): an on-screen number FUN_1009e090 put up for message `m` (`n` its DAT 27
+/// start, which carries its pair, value and colour). Raised whether or not the client option `damage_numbers` lets
+/// the game's own number show.
+fn raise_number(w: &mut World, m: &Msg, n: &crate::fx::RecordNumber) {
+    if let Some(v) = number_json(m, n) {
+        w.lua.raise("damage_number", vec![v]);
+    }
+}
+
+/// The `damage_number` event's table; none for a kind DAT 27 has no scheduler for.
+fn number_json(m: &Msg, n: &crate::fx::RecordNumber) -> Option<serde_json::Value> {
+    let kind = match n.kind {
+        1 => "damage",
+        2 => "heal",
+        3 => "miss",
+        _ => return None,
+    };
+    let [b, g, r, _] = n.rgb.to_le_bytes();
+    Some(serde_json::json!({
+        "kind": kind,
+        "value": n.value,
+        "actor": n.a1,
+        "target": n.a2,
+        "colour": [r, g, b],
+        "crit": m.crit,
+        "category": m.category,
+        "param": m.work[0] as u32,
+        "message": m.id,
+        "which": m.which,
+        "hit": m.hit.0,
+        "hits": m.hit.1,
+    }))
 }
 
 /// Main lines waiting for the attacker's hit ("dada" in its attack scheduler).
@@ -967,8 +1015,9 @@ fn print(w: &mut World, m: Msg) {
 }
 
 /// A message's line. `decided`: FUN_1009e090's answer for a record's message taken where it ran (an effect op, the
-/// action's end: its number has started there); a record's message printed by the client itself takes it here.
-fn print_decided(w: &mut World, m: Msg, decided: Option<bool>) {
+/// action's end: its number has started there), whether the line prints and the number; a record's message printed
+/// by the client itself takes it here.
+fn print_decided(w: &mut World, m: Msg, decided: Option<(bool, Option<crate::fx::RecordNumber>)>) {
     let Some(bt) = w.battle.clone() else {
         log::info!("battle message {} before the message tables loaded", m.id);
         return;
@@ -982,7 +1031,10 @@ fn print_decided(w: &mut World, m: Msg, decided: Option<bool>) {
         w.lua.raise("damage", vec![m.actor.into(), m.target.into(), value.into(), m.id.into()]);
     }
     match (m.which, decided) {
-        (Some(_), Some(line)) => {
+        (Some(_), Some((line, number))) => {
+            if let Some(n) = number {
+                raise_number(w, &m, &n);
+            }
             if !line {
                 return;
             }
@@ -993,6 +1045,7 @@ fn print_decided(w: &mut World, m: Msg, decided: Option<bool>) {
             let p = PrintView::of(w).message(m.actor, m.target, m.id, which as u32, m.work[1 + which.min(2) as usize]);
             if let Some(n) = p.number {
                 w.effects.on_damage_number(n.kind, n.a1, n.a2, n.value, n.rgb);
+                raise_number(w, &m, &n);
             }
             if !p.line {
                 return;
@@ -1061,7 +1114,7 @@ fn print_decided(w: &mut World, m: Msg, decided: Option<bool>) {
 /// A 0x028 action's messages in the client's record order: main, proc, react per record.
 fn record_messages(a: &Action) -> Vec<Msg> {
     let mut out = Vec::new();
-    for (target, r) in a.records() {
+    for (k, (target, r)) in a.records().into_iter().enumerate() {
         let work = [
             a.arg as i32,
             r.value as i32,
@@ -1081,6 +1134,8 @@ fn record_messages(a: &Action) -> Vec<Msg> {
                     seq: a.seq,
                     multi: a.targets.len() > 1,
                     category: Some(a.category),
+                    hit: hit_of(a, k),
+                    crit: which == 0 && (r.info & 2 != 0 || crit_of(r.message).is_some()),
                 });
             }
         }
@@ -1309,6 +1364,8 @@ pub(super) fn message_queue(w: &mut World, dt: f32) {
                 seq: 0,
                 multi: false,
                 category: None,
+                hit: (0, 0),
+                crit: false,
             },
         );
     }
@@ -1469,7 +1526,14 @@ fn one_action(w: &mut World, a: &Action) {
 
 /// FUN_1009e090's line for record `k`'s message `which` (0 main from op 0x2b / the action's end, 1 proc / 2 react from
 /// op 0x71), `line` its answer where it ran (fx/tasks.rs print_record; the number started there).
-pub(super) fn print_record(w: &mut World, a: &Action, k: usize, which: u32, line: bool) {
+pub(super) fn print_record(
+    w: &mut World,
+    a: &Action,
+    k: usize,
+    which: u32,
+    line: bool,
+    number: Option<crate::fx::RecordNumber>,
+) {
     let Some((target, r)) = a.records().get(k).map(|(id, r)| (*id, (*r).clone())) else { return };
     let work = [
         a.arg as i32,
@@ -1496,8 +1560,10 @@ pub(super) fn print_record(w: &mut World, a: &Action, k: usize, which: u32, line
                 seq: a.seq,
                 multi: a.targets.len() > 1,
                 category: Some(a.category),
+                hit: hit_of(a, k),
+                crit: which == 0 && (r.info & 2 != 0 || crit_of(r.message).is_some()),
             },
-            Some(line),
+            Some((line, number)),
         );
     }
 }
@@ -2823,6 +2889,53 @@ mod tests {
         assert_eq!(view(&entities, true, true, RABBIT, LONER), 9);
         entities.get_mut(&RABBIT).unwrap().claim = 0;
         assert_eq!(view(&entities, true, false, RABBIT, LONER), 9);
+    }
+
+    /// Ours, the mods' `damage_number` event: each record's hit n of m on its target, a critical hit by info bit 1 or
+    /// message 67 (main messages only), and the table with the number's pair, value and colour.
+    #[test]
+    fn damage_number_fields() {
+        use crate::net::action::{ActionResult, ActionTarget, Side};
+        let hit = |message: u16, info: u8| ActionResult { message, info, value: 10, ..Default::default() };
+        let mut round = Action {
+            actor: ME,
+            category: 1,
+            arg: u32::from_le_bytes(*b"atk0"),
+            targets: vec![ActionTarget {
+                id: RABBIT,
+                results: vec![
+                    hit(1, 0),
+                    hit(1, 2),
+                    ActionResult { proc: Some(Side { kind: 1, info: 2, value: 5, message: 163 }), ..hit(67, 0) },
+                ],
+            }],
+            ..Default::default()
+        };
+        let got: Vec<_> = record_messages(&round).iter().map(|m| (m.id, m.which, m.hit, m.crit)).collect();
+        assert_eq!(
+            got,
+            [
+                (1, Some(0), (1, 3), false),
+                (1, Some(0), (2, 3), true),
+                (67, Some(0), (3, 3), true),
+                (163, Some(1), (3, 3), false),
+            ]
+        );
+        round.targets.push(ActionTarget { id: 0x400, results: vec![hit(1, 0)] });
+        assert!(record_messages(&round).iter().all(|m| m.hit == (1, 1)));
+        let m = &record_messages(&round)[0];
+        let n = crate::fx::RecordNumber { kind: 1, a1: ME, a2: RABBIT, value: 10, rgb: 0x00_ff_80_40 };
+        assert_eq!(
+            number_json(m, &n),
+            Some(serde_json::json!({
+                "kind": "damage", "value": 10, "actor": ME, "target": RABBIT, "colour": [255, 128, 64],
+                "crit": false, "category": 1, "param": u32::from_le_bytes(*b"atk0"), "message": 1, "which": 0,
+                "hit": 1, "hits": 1,
+            }))
+        );
+        assert_eq!(number_json(m, &crate::fx::RecordNumber { kind: 2, ..n }).unwrap()["kind"], "heal");
+        assert_eq!(number_json(m, &crate::fx::RecordNumber { kind: 3, ..n }).unwrap()["kind"], "miss");
+        assert_eq!(number_json(m, &crate::fx::RecordNumber { kind: 0, ..n }), None);
     }
 
     /// Row 189, FUN_1009e090's tests in its order (PrintView::message).

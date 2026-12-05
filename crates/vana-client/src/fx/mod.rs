@@ -1300,8 +1300,12 @@ pub struct Effects {
     /// Op 0x99: actor1's entity scale (+0x204).
     pub entity_scales: Vec<(u32, f32)>,
     /// Messages whose line the client prints after the walk: (action, record, which: 0 main (op 0x2b, the action's
-    /// end), 1 proc / 2 react (op 0x71), whether FUN_1009e090 prints the line). Their numbers have started already.
-    pub action_prints: Vec<(crate::net::action::Action, usize, u32, bool)>,
+    /// end), 1 proc / 2 react (op 0x71), whether FUN_1009e090 prints the line, the number it put up). Their numbers
+    /// have started already.
+    pub action_prints: Vec<(crate::net::action::Action, usize, u32, bool, Option<RecordNumber>)>,
+    /// Ours (the mods' client option `damage_numbers` off): the on-screen numbers FUN_1009e090 asks for do not start
+    /// (DAT 27's `damv` / `curv` / `misv`); everything else about the record, its line too, is as retail's.
+    pub hide_numbers: bool,
     /// Records printed where no actor view was at hand (an action ended outside the frame's update): FUN_1009e090
     /// runs for them at the next update's start.
     late_prints: Vec<(crate::net::action::Action, usize, u32)>,
@@ -1549,6 +1553,7 @@ impl Effects {
             wading: HashMap::new(),
             entity_scales: Vec::new(),
             action_prints: Vec::new(),
+            hide_numbers: false,
             late_prints: Vec::new(),
             motion_files: Vec::new(),
             effect_motions: Vec::new(),

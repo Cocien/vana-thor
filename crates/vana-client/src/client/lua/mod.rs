@@ -107,7 +107,7 @@ pub(in crate::client) struct WinReq {
 }
 
 /// The behaviour switches (client.set_option) by name; false for an unknown name or value.
-pub(super) const OPTIONS: [&str; 22] = [
+pub(super) const OPTIONS: [&str; 23] = [
     "macro_palette_delay",
     "ah_result_delay",
     "equipset_delay",
@@ -130,6 +130,7 @@ pub(super) const OPTIONS: [&str; 22] = [
     "ttf_text",
     "stamp_all_lines",
     "synth_amount",
+    "damage_numbers",
 ];
 
 /// The switches that change what the server sees from us (what we send, and when): a mod may not move them on a
@@ -191,6 +192,7 @@ fn set_option(w: &mut World, name: &str, v: &serde_json::Value) -> bool {
         ("ttf_text", Some(b)) => w.opts.ttf_text = b,
         ("stamp_all_lines", Some(b)) => w.stamp_all_lines = b,
         ("synth_amount", Some(b)) => w.opts.synth_amount = b,
+        ("damage_numbers", Some(b)) => w.effects.hide_numbers = !b,
         ("log_slide", Some(b)) => (w.log.anim.instant, w.log2.anim.instant, w.modern_log.anim.instant) = (!b, !b, !b),
         ("cutscene_speed", _) => match v.as_f64() {
             Some(k) => w.opts.cutscene_speed = (k as f32).clamp(1.0, 4.0),
@@ -262,6 +264,7 @@ pub(super) fn option(w: &World, name: &str) -> Option<serde_json::Value> {
         "ttf_text" => json!(w.opts.ttf_text),
         "stamp_all_lines" => json!(w.stamp_all_lines),
         "synth_amount" => json!(w.opts.synth_amount),
+        "damage_numbers" => json!(!w.effects.hide_numbers),
         "log_slide" => json!(!w.log.anim.instant),
         "cutscene_speed" => json!(w.opts.cutscene_speed),
         "animation_rate" => json!(w.opts.anim_rate),

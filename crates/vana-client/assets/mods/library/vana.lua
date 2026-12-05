@@ -44,6 +44,7 @@
 ---| "event_start" # An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
 ---| "event_end" # The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
 ---| "damage" # A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
+---| "damage_number" # The game put a number on screen (a hit, a recovery or a miss over a character): when it starts, whether or not the client option damage_numbers lets the game's own number show.
 ---| "ipc_message" # Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 ---| "item_change" # A bag slot's count changed.
 
@@ -143,6 +144,21 @@
 ---@field extdata string? 24 raw bytes
 ---@field locked integer
 ---@field price integer?
+
+--- An on-screen number the game put up: the `damage_number` event's argument.
+---@class vana.DamageNumber
+---@field kind "damage"|"heal"|"miss"
+---@field value integer
+---@field actor integer who it comes from
+---@field target integer who it shows over
+---@field colour integer[] {r, g, b}, the message's log colour
+---@field crit boolean
+---@field category integer the action's
+---@field param integer the spell, ability or weapon skill id
+---@field message integer
+---@field which integer 0 main, 1 additional effect, 2 reaction
+---@field hit integer
+---@field hits integer
 
 --- An action packet (s2c 0x028) decoded: the `action` event's argument.
 ---@class vana.Action
@@ -1902,5 +1918,6 @@ function settings.get(key) end
 --   event_start(id: integer, zone: integer, actor: integer): An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
 --   event_end(id: integer, zone: integer, cancelled: boolean): The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
 --   damage(actor: integer, target: integer, value: integer, message: integer): A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
+--   damage_number(n: vana.DamageNumber): The game put a number on screen (a hit, a recovery or a miss over a character): when it starts, whether or not the client option damage_numbers lets the game's own number show.
 --   ipc_message(text: string, from: string): Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 --   item_change(bag: integer, slot: integer, id: integer, count: integer, previous: integer): A bag slot's count changed.
