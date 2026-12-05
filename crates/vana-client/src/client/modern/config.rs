@@ -303,6 +303,7 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Ours("Sky"),
             Ours("Cloud Amount"),
             Ours("Cloud Speed"),
+            Ours("Cloud Shadows"),
         ],
     ),
     (

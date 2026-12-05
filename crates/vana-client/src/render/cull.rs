@@ -791,6 +791,7 @@ mod tests {
             &off,
             &clamp,
             &super::super::probes::Probes::new(&gpu),
+            None,
         );
         let c = Cull::new(&gpu, Some(layout), &data, &instances).expect("a GPU culling");
         let read = device.create_buffer(&wgpu::BufferDescriptor {

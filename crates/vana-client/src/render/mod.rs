@@ -851,6 +851,9 @@ pub struct ZoneRenderer {
     encode_gamma: bool,
     /// The sky's clouds (render/clouds.rs): made at the first frame they show, and their state this frame.
     clouds: Option<clouds::Clouds>,
+    /// The scene's height in pixels (the cloud shadows' far blur: cloud_shadow.wgsl cloud_lod); 0 = unknown (taken as
+    /// 540, which only blurs larger screens more than they need).
+    pub view_height: u32,
     cloud_sky: clouds::Sky,
     pub fog_color: [f32; 3],
     /// Clear the colour target to the fog colour first (off to draw over something, e.g. the lobby art).
@@ -1666,9 +1669,9 @@ impl ZonePipes {
     fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zone"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("zone.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(ZONE_WGSL.into()),
         });
-        let [ws6, ws7, ws8, ws9, ws11, ws14] = worldshadow::layout_entries();
+        let [ws6, ws7, ws8, ws9, ws11, ws14, ws16, ws17] = worldshadow::layout_entries();
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &[
@@ -1781,6 +1784,9 @@ impl ZonePipes {
                     },
                     count: None,
                 },
+                // Cloud shadows (render/clouds.rs): the clouds' noise and its sampler.
+                ws16,
+                ws17,
             ],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -3432,6 +3438,7 @@ impl ZoneRenderer {
             &world_off,
             &clamp_sampler,
             &probes,
+            None,
         );
         let sampler = mip_sampler(device);
         // Slot 0 is plain white for models whose texture lives elsewhere; the others fill in as they go up.
@@ -3658,6 +3665,7 @@ impl ZoneRenderer {
             tex_bytes: (TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed), 0, 0),
             encode_gamma: !color_format.is_srgb(),
             clouds: None,
+            view_height: 0,
             cloud_sky: Default::default(),
             fog_color: [0.55, 0.65, 0.8],
             clear_color: true,
@@ -5065,6 +5073,8 @@ impl ZoneRenderer {
         self.cloud_sky = sky;
         if sky.shows() && self.clouds.is_none() {
             self.clouds = Some(clouds::Clouds::new(gpu, self.color_format));
+            // The cloud shadows read their noise.
+            self.bind_globals(gpu);
         }
     }
 
@@ -5693,6 +5703,7 @@ impl ZoneRenderer {
                 &self.world_off,
                 &self.clamp_sampler,
                 &self.probes_off,
+                None,
             );
             self.portrait_globals.push((buf, group));
         }
@@ -5933,6 +5944,13 @@ impl ZoneRenderer {
         worldshadow::strength(diffuse, self.shadow_level) * worldshadow::night_share(self.night_shadows, self.night)
     }
 
+    /// The cloud shadows this frame (clouds::Sky::shadow) at the Dynamic shadows' strength `st`, seen from `eye`: by
+    /// day, outdoors, where the sky clouds draw (a dome over a cleared target, as cloud_frame).
+    fn cloud_shadow(&self, st: f32, eye: Vec3) -> Option<[[f32; 4]; 2]> {
+        let l = self.lighting.as_ref().filter(|l| !l.fixed && l.sky.is_some() && self.clear_color && !self.night)?;
+        self.cloud_sky.shadow(-l.two[0], eye, st / worldshadow::STRENGTH)
+    }
+
     /// Whether the lamps fill the Dynamic shadows this frame: Night Shadows Moonlit by night, outdoors (a room's fixed
     /// light casts only the characters', at the flat indoor strength).
     fn lamp_fill(&self) -> bool {
@@ -6089,6 +6107,7 @@ impl ZoneRenderer {
             &self.world_off,
             &self.clamp_sampler,
             &self.probes,
+            self.clouds.as_ref().map(clouds::Clouds::noise),
         );
     }
 
@@ -6205,9 +6224,12 @@ impl ZoneRenderer {
         });
         // Not before the zone's geometry, textures and mips are all up: a map drawn from placeholders would stay.
         let Some((d, st)) = light else {
+            ws.set_cloud(None);
             ws.set(gpu, 0.0, room.unwrap_or(Vec3::Y));
             return;
         };
+        let pixel = camera.fov_y / if self.view_height > 0 { self.view_height as f32 } else { 540.0 };
+        ws.set_cloud(self.cloud_shadow(st, camera.eye).map(|[c, s]| [c, s, [pixel, 0.0, 0.0, 0.0]]));
         let dir = self.lighting.map_or(d, |l| l.dir);
         // Not drawn while geometry, textures or mips are still going up (a map drawn from placeholders would stay):
         // before the first map the shadows wait; a sub-area uploading keeps the maps already drawn, which its
@@ -6552,6 +6574,7 @@ impl ZoneRenderer {
                 &self.world_off,
                 &self.clamp_sampler,
                 &self.probes_off,
+                None,
             );
             self.mirror_globals.push((buf, group));
         }
@@ -7034,7 +7057,8 @@ fn pose_key(
 
 /// The zone shader's group 0 (zone.wgsl): uniforms, point lights, areas, door parts, sway deltas, lamp shadows, then
 /// the Dynamic shadows' uniform, maps and comparison and the characters' map (`world`'s, or `off`'s in their place),
-/// then the Indirect Light's probes, the Dynamic shadows' near map and the lamps' maps.
+/// then the Indirect Light's probes, the Dynamic shadows' near map and the lamps' maps, and the cloud shadows' noise
+/// (`cloud`, the sky clouds' once made, else `off`'s stand-in).
 #[allow(clippy::too_many_arguments)]
 fn globals_group(
     device: &wgpu::Device,
@@ -7045,6 +7069,7 @@ fn globals_group(
     off: &worldshadow::Off,
     clamp: &wgpu::Sampler,
     probes: &probes::Probes,
+    cloud: Option<&wgpu::TextureView>,
 ) -> wgpu::BindGroup {
     let (uniform, near, far, chars, own) = match world {
         Some(w) => (&w.uniform, &w.maps[0], w.far(), &w.chars, w.near.as_ref().map_or(&off.map, |n| &n.0)),
@@ -7069,9 +7094,14 @@ fn globals_group(
         wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&probes.view) },
         wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(own) },
         wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(lamp_maps) },
+        wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(cloud.unwrap_or(&off.cloud)) },
+        wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Sampler(&off.cloud_samp) },
     ]);
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
 }
+
+/// The zone shader (zone.wgsl) with the cloud shadows' cover (cloud_shadow.wgsl) after it.
+pub const ZONE_WGSL: &str = concat!(include_str!("zone.wgsl"), include_str!("cloud_shadow.wgsl"));
 
 pub fn depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     device
@@ -7299,6 +7329,10 @@ pub fn render_pngs_post(
         let mut sky =
             clouds::Sky::full(&vol_tag, num("FFXI_SKY_ZONE", 100.0) as u16, strength, num("FFXI_SKY_CLOCK", 60.0));
         sky.amount(num("FFXI_SKY_AMOUNT", 100.0) as u32);
+        // FFXI_CLOUD_SHADOWS=1: their shadows too (with the world shadows on).
+        if std::env::var("FFXI_CLOUD_SHADOWS").is_ok_and(|v| v != "0") {
+            sky = sky.with_shadows();
+        }
         renderer.set_clouds(&gpu, sky);
     }
     // FFXI_BENCH=N: the first view N more times after a warm-up, its time a frame printed (GPU-bound offscreen).

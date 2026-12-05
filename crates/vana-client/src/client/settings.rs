@@ -57,6 +57,7 @@ pub struct Settings {
     pub sky_clouds: u32,
     pub sky_cloud_amount: u32,
     pub sky_cloud_speed: u32,
+    pub cloud_shadows: u32,
     pub ps2_accuracy: bool,
     pub calm_flashes: bool,
     pub timers_dock: u32,
@@ -138,6 +139,7 @@ impl Settings {
             sky_clouds: c.sky_clouds,
             sky_cloud_amount: c.sky_cloud_amount,
             sky_cloud_speed: c.sky_cloud_speed,
+            cloud_shadows: c.cloud_shadows,
             ps2_accuracy: c.ps2_accuracy,
             calm_flashes: c.calm_flashes,
             timers_dock: c.timers_dock,
@@ -213,6 +215,7 @@ impl Settings {
         c.sky_clouds = self.sky_clouds;
         c.sky_cloud_amount = self.sky_cloud_amount;
         c.sky_cloud_speed = self.sky_cloud_speed;
+        c.cloud_shadows = self.cloud_shadows;
         c.ps2_accuracy = self.ps2_accuracy;
         c.calm_flashes = self.calm_flashes;
         c.timers_dock = self.timers_dock;
@@ -367,6 +370,8 @@ enum Val {
     SkyClouds,
     SkyCloudAmount,
     SkyCloudSpeed,
+    /// Enhanced Graphics' Cloud Shadows (config `cloud_shadows`).
+    CloudShadows,
     /// Enhanced Graphics' PS2 Accuracy (config `ps2_accuracy`), on the Effects page.
     Ps2Accuracy,
     /// Calm Flashes (config `calm_flashes`), on the Effects page.
@@ -1281,6 +1286,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             &[(0, "Still"), (50, "Slow"), (100, "Weather's"), (200, "Fast"), (400, "Fastest")],
             Now,
         ),
+        row(
+            "Cloud Shadows",
+            "The clouds of the Sky setting cast soft shadows on the ground by day: patches drift across the land under the clouds you see, and rain or snow dims it evenly. The clouds stay over the world as you walk. Needs Shadows on (not retail).",
+            CloudShadows,
+            OFF_ON,
+            Now,
+        ),
     ];
     // Enhanced Graphics' effects over the 3D world (render/scenefx.rs, the screen pass).
     const ENHANCED_EFFECTS: &[SRow] = &[
@@ -1880,6 +1892,7 @@ impl SettingsUi {
             Val::SkyClouds => self.s.sky_clouds,
             Val::SkyCloudAmount => self.s.sky_cloud_amount,
             Val::SkyCloudSpeed => self.s.sky_cloud_speed,
+            Val::CloudShadows => self.s.cloud_shadows,
             Val::TimersDock => self.s.timers_dock,
             Val::MinimapDock => self.s.minimap_dock,
             Val::MinimapSize => self.s.minimap_size,
@@ -2008,6 +2021,7 @@ impl SettingsUi {
             Val::SkyClouds => self.s.sky_clouds = x,
             Val::SkyCloudAmount => self.s.sky_cloud_amount = x,
             Val::SkyCloudSpeed => self.s.sky_cloud_speed = x,
+            Val::CloudShadows => self.s.cloud_shadows = x,
             Val::TimersDock => self.s.timers_dock = x,
             Val::MinimapDock => self.s.minimap_dock = x,
             Val::MinimapSize => self.s.minimap_size = x,

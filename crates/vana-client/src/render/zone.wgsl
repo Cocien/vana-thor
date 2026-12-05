@@ -131,6 +131,13 @@ struct WorldShadowU {
     // Lamp fill (Night Shadows Moonlit at night, lamp_fill): x 1 on, y the part of the shaded light (worldshadow::FILL)
     // the lamps' light must reach for the shadow to be gone.
     fill: vec4<f32>,
+    // Cloud shadows (render/clouds.rs Sky::shadow): x the share of the sun's light a cloud takes (0 = off), y noise
+    // units per world unit, zw the noise's offset; then the field's level, its edge's width, the overcast deck and the
+    // slow change of shape.
+    cloud: vec4<f32>,
+    cloud_shape: vec4<f32>,
+    // x: a pixel's angle (radians), for the far ground's blur (cloud_shadow.wgsl cloud_lod).
+    cloud_view: vec4<f32>,
 };
 @group(0) @binding(6) var<uniform> wsh: WorldShadowU;
 @group(0) @binding(7) var wsh_map0: texture_depth_2d_array;
@@ -138,6 +145,20 @@ struct WorldShadowU {
 @group(0) @binding(9) var wsh_cmp: sampler_comparison;
 @group(0) @binding(11) var wsh_chars: texture_depth_2d;
 @group(0) @binding(14) var wsh_near_char: texture_depth_2d;
+@group(0) @binding(16) var cloud_noise: texture_2d<f32>;
+@group(0) @binding(17) var cloud_samp: sampler;
+
+// Cloud shadows (ours, render/clouds.rs; Enhanced Graphics' Cloud Shadows): the sun's direct light the sky clouds
+// leave world point `p` (cloud_shadow.wgsl cloud_cover): 1 clear (or off), down to 1 - cloud.x. The noise's offset
+// holds the wind and the camera's walk (clouds::Sky::pan_step), so the shadows stay on the ground as the camera moves
+// or turns and drift with the clouds seen above.
+fn cloud_lit(p: vec3<f32>) -> f32 {
+    if (wsh.cloud.x <= 0.0) {
+        return 1.0;
+    }
+    let lod = cloud_lod(p, u.eye.xyz, wsh.cloud.y, wsh.cloud_view.x);
+    return 1.0 - wsh.cloud.x * cloud_cover(p.xz * wsh.cloud.y + wsh.cloud.zw, wsh.cloud_shape, lod);
+}
 
 // Indirect Light (ours, render/probes.rs): the grid's texel (0, 0) outer corner (x, z) and 1 / its side; on, the
 // ratio's K, its floor (the ratio 0..1 maps onto it..1) and the strength (lower at night); what a probe over open ground holds. A texel: the share of the sky seen, twice the mean seen direction.
@@ -332,7 +353,7 @@ fn sun_lit(slot: u32, p: vec3<f32>, n: vec3<f32>) -> f32 {
     if (slot != 0u && areas[slot].sun.w > 0.5) {
         return 1.0;
     }
-    return min(world_lit(p, n), chars_lit(p, n));
+    return min(world_lit(p, n), chars_lit(p, n)) * cloud_lit(p);
 }
 
 // Night Shadows Moonlit (ours, wsh.fill): the lamps fill the moon's shadows. `w` the shaded term's share left
@@ -1618,7 +1639,7 @@ fn lit_actor(in: VertexOut, t: vec4<f32>, shine: vec3<f32>) -> vec4<f32> {
     if (sun_shadowed() && !(slot != 0u && areas[slot].sun.w > 0.5)) {
         let gn = normalize(in.normal);
         let wl = world_lit(in.world, gn);
-        let w = min(wl, chars_lit(in.world, gn));
+        let w = min(wl, chars_lit(in.world, gn)) * cloud_lit(in.world);
         shade = lamp_fill(wl, color, lamp);
         let shaded = lamp_fill(w, color, lamp);
         filled = lamp_fill_rgb(color * ndl, w, color, lamp, lamp) - color * ndl * w;

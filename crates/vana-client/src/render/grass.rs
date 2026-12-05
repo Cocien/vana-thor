@@ -366,7 +366,7 @@ pub fn pipes(
 ) -> Pipes {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("grass"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("zone.wgsl").into()),
+        source: wgpu::ShaderSource::Wgsl(super::ZONE_WGSL.into()),
     });
     let (own, motion_layout) = (layout(device, 0, true), layout(device, MOTION_BINDING, false));
     let make = |name: &str, layouts: &[Option<&wgpu::BindGroupLayout>], entry: [&str; 2], format, motion: bool| {
