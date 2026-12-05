@@ -784,14 +784,14 @@
       "files": [
         {
           "path": "init.lua",
-          "sha256": "858f2a5a44786b64e1f3987656b4316e4b8d45b00aa379e6d2078219c9667f40",
-          "size": 5493,
+          "sha256": "18cf643b40ccb2c553c1a8a8e6c7e44e756e4ed98e4cfa7d9c592f3c8bb08dc6",
+          "size": 7339,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/damage-numbers/init.lua"
         },
         {
           "path": "mod.toml",
-          "sha256": "d111845dd2bd287bf720b7d9fb632478dd1b3c60450ca7a093ae6266f59e2ada",
-          "size": 1734,
+          "sha256": "0db213f8dce84aa2937b6ebe2dd5fb1f1486a18890e120ca09291daa0e0f3228",
+          "size": 1899,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/damage-numbers/mod.toml"
         }
       ],

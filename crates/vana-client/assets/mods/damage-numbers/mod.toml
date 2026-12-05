@@ -13,14 +13,14 @@ help = "Draws the battle numbers over whoever takes them: damage, HP / MP recove
 type = "bool"
 default = true
 label = "Hide the Game's Numbers"
-help = "Hides the game's own numbers while this mod draws them, so each number shows once. Off: both show."
+help = "Hides the game's own numbers while this mod draws them, so each number shows once. With Whose Numbers narrowed, the numbers left out then show nowhere. Off: both show."
 
 [settings.show]
 type = "enum"
 default = "Everyone"
 options = ["Everyone", "Me and My Party", "Only Mine"]
 label = "Whose Numbers"
-help = "Everyone: every number the game would show. Me and My Party: numbers that you, your party or a pet of yours deal or take. Only Mine: numbers that you or your pet deal or take."
+help = "Everyone: every number the game would show. Me and My Party: numbers that you, your party (trusts included) or a pet of yours deal or take. Only Mine: numbers that you or your pet deal or take."
 
 [settings.colours]
 type = "enum"
@@ -48,10 +48,9 @@ label = "Time on Screen"
 help = "Seconds each number stays up, fading in and out included."
 
 [settings.most]
-type = "number"
+type = "int"
 default = 16
 min = 4
 max = 40
-step = 1
 label = "Most at Once"
-help = "How many numbers can be up at once. When a new one comes the oldest fades out early."
+help = "How many numbers stay up at once. When one more comes the oldest fades out early, over a quarter of a second, so for that moment a few more show (never more than twice this)."
