@@ -860,6 +860,8 @@ pub struct ZoneRenderer {
     /// The sun's direction the characters' map is held at (char_light): it follows the sun in steps of
     /// worldshadow::CHAR_TURN, not every frame.
     char_sun: std::cell::Cell<Option<Vec3>>,
+    /// The point the characters' map is centred and turns about (char_shadow_light, worldshadow::pivot).
+    char_pivot: std::cell::Cell<Option<Vec3>>,
     /// Posed actor points read back (footsteps).
     pub points: points::Points,
     /// The actors' occlusion test (FUN_1006c280), for the target keys.
@@ -3666,6 +3668,7 @@ impl ZoneRenderer {
             clear_color: true,
             lighting: None,
             char_sun: std::cell::Cell::new(None),
+            char_pivot: std::cell::Cell::new(None),
             points: points::Points::new(gpu),
             occl: occlusion::Occlusion::new(gpu),
             sub: None,
@@ -5913,7 +5916,9 @@ impl ZoneRenderer {
     pub fn char_shadow_light(&self, target: Vec3) -> Option<(Mat4, f32, bool)> {
         let ws = self.world_shadow.as_ref().filter(|_| self.char_shadows && self.pose_gpu.is_some())?;
         let (d, st, room) = self.char_light()?;
-        Some((worldshadow::char_matrix(d, target, ws.char_size), st, room))
+        let centre = worldshadow::pivot(self.char_pivot.get(), target);
+        self.char_pivot.set(Some(centre));
+        Some((worldshadow::char_matrix(d, centre, ws.char_size), st, room))
     }
 
     /// The light the characters' map is cast by this frame: the direction it travels, its strength, and whether it is

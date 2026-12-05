@@ -51,7 +51,7 @@ pub const STRENGTH: f32 = 0.85;
 pub const INDOOR_STRENGTH: f32 = 128.0 / 255.0;
 /// Each normal offset against acne, in map texels.
 const OFFSET_TEXELS: f32 = 1.5;
-/// The characters' map: half its side in world units (32 x 32 around the camera's target's pivot; characters beyond it keep
+/// The characters' map: half its side in world units (32 x 32 around the camera's target's `pivot`; characters beyond it keep
 /// retail's shadows, `covers`), and how far the light's eye sits back from the target and the depth range it covers.
 pub const CHAR_HALF: f32 = 16.0;
 const CHAR_BACK: f32 = 150.0;
@@ -59,8 +59,9 @@ const CHAR_BACK: f32 = 150.0;
 /// the sun's pace, so a pixel its texels shade changes at most once in that time (under one flash a second), and a
 /// shadow's step stays under a texel of the map for a character's height at a high sun.
 pub const CHAR_TURN: f32 = 0.15 * std::f32::consts::PI / 180.0;
-/// The world grid the characters' map is centred on (`pivot`): it reaches at least CHAR_HALF less 0.71 of this past the target.
-const PIVOT_GRID: f32 = 4.0;
+/// How far the camera's target may move from the characters' map's centre before it is centred again (`pivot`): the
+/// map reaches at least CHAR_HALF less this past the target.
+const PIVOT_REACH: f32 = 2.5;
 /// The sun's disc across (tan of half a degree): the characters' shadows' penumbra widens by this much of the way from
 /// the caster to the shade (zone.wgsl chars_lit_sheared).
 const SUN_SPREAD: f32 = 0.0093;
@@ -164,21 +165,21 @@ pub fn matrix(d: Vec3, target: Vec3, half: f32) -> (Mat4, Vec2) {
     ortho(d, Vec3::ZERO, target, half, SIZE, BACK, DEPTH)
 }
 
-/// The characters' map's centre for a camera target: the target on a PIVOT_GRID world grid. The map is drawn every
-/// frame from the sun as it moves and its light view turns about its centre, so its texels sweep across the world as far
-/// as the centre is from it each turn. About the world's origin (hundreds of units off in a zone, as the cascades turn)
-/// a thin cut-out caster's texels (a decoration's needles and strands) went on and off every frame or two, its shade
-/// flickering many times a second where it should creep; about a point fixed near the casters the grid barely moves
-/// with the sun, and holding still while the target moves inside a cell keeps its texels from crawling as we walk.
-fn pivot(target: Vec3) -> Vec3 {
-    (target / PIVOT_GRID).round() * PIVOT_GRID
+/// The characters' map's centre for a camera target: `held` (the one it was last drawn about) until the target is
+/// PIVOT_REACH from it, then the target. The map is drawn every frame from the sun as it moves and its light view
+/// turns about its centre, so its texels sweep across the world as far as the centre is from it each turn. About the
+/// world's origin (hundreds of units off in a zone, as the cascades turn) a thin cut-out caster's texels (a
+/// decoration's needles and strands) went on and off every frame or two, its shade flickering many times a second
+/// where it should creep; about a point held near the casters the grid barely moves with the sun, and holding it while
+/// the target moves a little (a step, an idle sway) keeps the texels from crawling; past PIVOT_REACH it moves once.
+pub fn pivot(held: Option<Vec3>, target: Vec3) -> Vec3 {
+    held.filter(|h| h.distance(target) < PIVOT_REACH).unwrap_or(target)
 }
 
-/// The characters' map's view-projection for light direction `d` (direction()'s, the cascades'), around `target`'s
-/// `pivot`.
-pub fn char_matrix(d: Vec3, target: Vec3, size: u32) -> Mat4 {
-    let at = pivot(target);
-    ortho(d, at, at, CHAR_HALF, size, CHAR_BACK, CHAR_DEPTH).0
+/// The characters' map's view-projection for light direction `d` (direction()'s, the cascades'), centred and
+/// turning about `centre` (`pivot`'s).
+pub fn char_matrix(d: Vec3, centre: Vec3, size: u32) -> Mat4 {
+    ortho(d, centre, centre, CHAR_HALF, size, CHAR_BACK, CHAR_DEPTH).0
 }
 
 /// The near map's view-projection: as char_matrix, `half` a side around `centre` itself (it holds our own character,
@@ -1580,20 +1581,30 @@ mod tests {
         assert!((twilight(1080.0 + 22.5) - 0.5).abs() < 1e-6);
     }
 
-    /// The characters' map holds still while the target moves inside its pivot's cell (a moved map would crawl its
-    /// texels over still casters) and still reaches CHAR_HALF less the cell's half diagonal past the target; turning
-    /// with the sun it turns about the pivot, so a caster near it moves a hair across the map where one turned about
-    /// the world's origin, hundreds of units off, swept many texels.
+    /// The characters' map holds its centre while the target moves less than PIVOT_REACH from it (a moved map would
+    /// crawl its texels over still casters), then centres on the target once, so it reaches at least CHAR_HALF less
+    /// that past the target whichever way (a slope's height too); turning with the sun it turns about that centre, so
+    /// a caster near it moves a hair across the map where one turned about the world's origin swept many texels.
     #[test]
     fn char_map_turns_about_a_nearby_pivot() {
         let d = direction(Vec3::new(0.4, 1.0, -0.2)).unwrap();
         let target = Vec3::new(-199.0, -7.5, -69.4);
-        let m = char_matrix(d, target, 4096);
-        assert_eq!(m, char_matrix(d, target + Vec3::new(0.6, 0.3, -0.5), 4096));
-        let side = light_view(d).inverse().transform_vector3(Vec3::X);
-        let reach = CHAR_HALF - PIVOT_GRID * std::f32::consts::FRAC_1_SQRT_2;
-        assert!(m.project_point3(target + side * reach).x.abs() < 1.0);
-        assert!(m.project_point3(target - side * reach).x.abs() < 1.0);
+        assert_eq!(pivot(None, target), target);
+        let held = pivot(Some(target), target + Vec3::new(1.2, -1.5, 1.0));
+        assert_eq!(held, target);
+        let moved = target + Vec3::new(1.5, -1.5, 1.5);
+        assert_eq!(pivot(Some(target), moved), moved);
+        let m = char_matrix(d, held, 4096);
+        let (side, up) = {
+            let inv = light_view(d).inverse();
+            (inv.transform_vector3(Vec3::X), inv.transform_vector3(Vec3::Y))
+        };
+        let reach = CHAR_HALF - PIVOT_REACH;
+        let near = target + Vec3::new(1.4, -1.4, 1.4);
+        for p in [side, -side, up, -up] {
+            let q = m.project_point3(near + p * reach);
+            assert!(q.x.abs() < 1.0 && q.y.abs() < 1.0, "{q}");
+        }
         // The sun turns one CHAR_TURN: a decoration's top 5 units above the target sweeps under two of High's texels
         // past the grid the map snaps to (light space about the pivot), where about the world's origin it swept dozens.
         let turned = direction(glam::Quat::from_rotation_y(CHAR_TURN) * Vec3::new(0.4, 1.0, -0.2)).unwrap();
@@ -1603,7 +1614,7 @@ mod tests {
             let (p, q) = (light_view(d).transform_point3(top - at), light_view(turned).transform_point3(top - at));
             (p.truncate() - q.truncate()).length() / texel
         };
-        let (ours, origin) = (sweep(pivot(target)), sweep(Vec3::ZERO));
+        let (ours, origin) = (sweep(held), sweep(Vec3::ZERO));
         assert!(ours < 2.0, "{ours}");
         assert!(origin > 20.0 * ours, "{origin} {ours}");
         // The near map turns about its own centre, its character.

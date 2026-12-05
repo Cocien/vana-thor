@@ -327,13 +327,13 @@ pub fn run(a: &Args) -> Result<()> {
         let boxed = ch.skeleton.boxes.first().map(|b| crate::client::box_corners(*b));
         let mut others = Vec::new();
         let mut corners = vec![world_box(&ch, model)];
-        for (c, &at) in CASES.iter().filter(|c| c.name != name).zip(&spots[1..]) {
+        let first_prop = if a.group { CASES.len() } else { 1 };
+        for (c, &at) in CASES.iter().filter(|c| c.name != name).zip(&spots[1..first_prop]) {
             let ch = std::sync::Arc::new(dat::character::load_character(&index, &c.look)?);
             let model = Mat4::from_translation(at) * Mat4::from_rotation_y(yaw);
             corners.push(world_box(&ch, model));
             others.push((stand(&r, &ch, at), ch, model));
         }
-        let first_prop = if a.group { CASES.len() } else { 1 };
         for ((ch, &(_, _, deg)), &at) in prop_models.iter().zip(&a.props).zip(&spots[first_prop..]) {
             let model = Mat4::from_translation(at) * Mat4::from_rotation_y(deg.to_radians());
             corners.push(world_box(ch, model));
