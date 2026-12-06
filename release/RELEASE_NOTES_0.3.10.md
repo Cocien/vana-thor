@@ -61,7 +61,7 @@ starts the game on the top screen when a launcher on the bottom one opens it.
 1. Download `vana-thor-0.3.10.apk` below and check its SHA-256:
 
    ```
-   <SHA-256 PLACEHOLDER: fill in at release>  vana-thor-0.3.10.apk
+   7fe9b8dbdcf9c9f28e2aa29ca90e569ae86af348eda044bc895df8b272cde230  vana-thor-0.3.10.apk
    ```
 
    (`sha256sum vana-thor-0.3.10.apk` on Linux, `Get-FileHash vana-thor-0.3.10.apk` in PowerShell.)
