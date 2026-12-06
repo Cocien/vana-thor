@@ -218,7 +218,7 @@ pub fn bars(layout: &ScreenLayout) -> Bars {
 pub struct MapLayout {
     pub zoom: [[f32; 4]; 2],
     pub filters: [[f32; 4]; 4],
-    /// Auto Wide Scan (Off / 15 s / 30 s, cycling): two targets wide, after the filters.
+    /// Auto Wide Scan (Off / 15 s / 20 s, cycling): two targets wide, after the filters.
     pub scan: [f32; 4],
     pub map: [f32; 4],
 }
@@ -278,18 +278,28 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
 /// Never an auto Wide Scan more often than this (seconds), whatever the setting says.
 pub const AUTO_SCAN_FLOOR: u16 = 15;
 
-/// The Auto Wide Scan button's next setting (config `thor_auto_scan`, seconds): 15 s, 30 s, Off, 15 s...
+/// Never an auto Wide Scan less often than this (seconds): the results' life (`SCAN_TTL_SECS`), so the map is
+/// not left blank between scans.
+pub const AUTO_SCAN_CEIL: u16 = SCAN_TTL_SECS as u16;
+
+/// A stored `thor_auto_scan` as it runs: 0 Off, else within `AUTO_SCAN_FLOOR..=AUTO_SCAN_CEIL`. A config saved
+/// with the old 30 s step (or a hand-edited longer one) becomes 20 s.
+pub fn auto_scan_setting(secs: u16) -> u16 {
+    if secs == 0 { 0 } else { secs.clamp(AUTO_SCAN_FLOOR, AUTO_SCAN_CEIL) }
+}
+
+/// The Auto Wide Scan button's next setting (config `thor_auto_scan`, seconds): 15 s, 20 s, Off, 15 s...
 pub fn auto_scan_next(secs: u16) -> u16 {
-    match secs {
+    match auto_scan_setting(secs) {
         0 => 15,
-        s if s < 30 => 30,
+        s if s < AUTO_SCAN_CEIL => AUTO_SCAN_CEIL,
         _ => 0,
     }
 }
 
-/// The interval a setting runs at (seconds), None when Off. Never under `AUTO_SCAN_FLOOR`.
+/// The interval a setting runs at (seconds), None when Off. Within `AUTO_SCAN_FLOOR..=AUTO_SCAN_CEIL`.
 pub fn auto_scan_every(secs: u16) -> Option<u16> {
-    (secs != 0).then(|| secs.max(AUTO_SCAN_FLOOR))
+    (secs != 0).then(|| auto_scan_setting(secs))
 }
 
 /// The Auto Wide Scan button's face.
@@ -1888,14 +1898,20 @@ pub fn nm_label(name: &str, dist: f32) -> String {
     format!("{name} {y}y")
 }
 
-/// How long a Wide Scan position stays on the map once the list came in. Monsters roam; the client keeps the
-/// results until the next scan or the zone changes, but a minute-old spot is already a guess.
-pub const SCAN_TTL_SECS: u64 = 60;
+/// How long a Wide Scan position stays on the map once the list came in (20 s). Monsters roam; the client keeps
+/// the results until the next scan or the zone changes, but a spot older than this is already a guess. The auto
+/// scan's longest step (`AUTO_SCAN_CEIL`) is this, so the map is not blank between auto scans.
+pub const SCAN_TTL_SECS: u64 = 20;
 
 /// Wide Scan results last arrived `age` ago: are they still drawn?
 pub fn scan_fresh(age: std::time::Duration) -> bool {
-    age <= std::time::Duration::from_secs(SCAN_TTL_SECS)
+    // A 20 s auto scan fires exactly when the list turns 20 s old: a short grace covers the server's round trip so the
+    // map does not blink empty before the new list arrives.
+    age <= std::time::Duration::from_secs(SCAN_TTL_SECS + SCAN_GRACE_SECS)
 }
+
+/// Extra seconds a list stays drawn past [`SCAN_TTL_SECS`] (the next scan's round trip).
+pub const SCAN_GRACE_SECS: u64 = 3;
 
 #[cfg(test)]
 mod tests {
@@ -2764,7 +2780,7 @@ mod tests {
         for (why, f) in blocked {
             let mut i = auto_ready();
             f(&mut i);
-            assert!(!auto_scan_due(15, &i) && !auto_scan_due(30, &i), "{why}");
+            assert!(!auto_scan_due(15, &i) && !auto_scan_due(20, &i), "{why}");
         }
     }
 
@@ -2773,8 +2789,11 @@ mod tests {
         let at = |scan: f32, ours: Option<f32>| AutoScanIn { since_scan: Some(scan), since_auto: ours, ..auto_ready() };
         assert!(!auto_scan_due(15, &at(14.9, Some(14.9))));
         assert!(auto_scan_due(15, &at(15.0, Some(15.0))));
-        assert!(!auto_scan_due(30, &at(29.9, Some(29.9))));
-        assert!(auto_scan_due(30, &at(30.0, Some(30.0))));
+        assert!(!auto_scan_due(20, &at(19.9, Some(19.9))));
+        assert!(auto_scan_due(20, &at(20.0, Some(20.0))));
+        // A stored 30 (the old step) runs at 20 s, not 30.
+        assert_eq!(auto_scan_every(30), Some(20));
+        assert!(auto_scan_due(30, &at(20.0, Some(20.0))));
         // Someone else's scan (the player's, the modern panel's) counts: no extra one on top of it.
         assert!(!auto_scan_due(15, &at(3.0, Some(60.0))));
         // A zone change empties the store, but ours never goes again within 15 s.
@@ -2794,7 +2813,7 @@ mod tests {
         // The first companion frame with the tab up: at once.
         assert!(auto_scan_due(15, &AutoScanIn { map_tab: true, ..away }));
         // A list younger than the interval waits for it.
-        assert!(!auto_scan_due(30, &AutoScanIn { map_tab: true, since_scan: Some(20.0), ..away }));
+        assert!(!auto_scan_due(20, &AutoScanIn { map_tab: true, since_scan: Some(19.0), ..away }));
     }
 
     #[test]
@@ -2808,14 +2827,30 @@ mod tests {
     }
 
     #[test]
-    fn thor_auto_scan_button_cycles_15_30_off() {
-        assert_eq!(auto_scan_next(15), 30);
-        assert_eq!(auto_scan_next(30), 0);
+    fn thor_auto_scan_button_cycles_15_20_off() {
+        assert_eq!(auto_scan_next(15), 20);
+        assert_eq!(auto_scan_next(20), 0);
         assert_eq!(auto_scan_next(0), 15);
-        assert_eq!(auto_scan_next(20), 30);
+        assert_eq!(auto_scan_next(16), 20);
+        assert_eq!(auto_scan_next(5), 20, "a hand-edited 5 runs as 15, so 20 is next");
         assert_eq!(auto_scan_next(90), 0);
         assert_eq!(auto_scan_label(15), "Scan 15s");
-        assert_eq!(auto_scan_label(30), "Scan 30s");
+        assert_eq!(auto_scan_label(20), "Scan 20s");
+        // The auto scan's longest step never outlasts the results it draws.
+        assert!(AUTO_SCAN_CEIL as u64 <= SCAN_TTL_SECS);
+    }
+
+    #[test]
+    fn thor_auto_scan_stored_30_maps_to_20() {
+        assert_eq!(auto_scan_setting(30), 20);
+        assert_eq!(auto_scan_setting(90), 20);
+        assert_eq!(auto_scan_setting(0), 0);
+        assert_eq!(auto_scan_setting(15), 15);
+        assert_eq!(auto_scan_setting(20), 20);
+        assert_eq!(auto_scan_label(30), "Scan 20s");
+        assert_eq!(auto_scan_every(30), Some(20));
+        // The next tap from a stored 30 is the one after 20: Off.
+        assert_eq!(auto_scan_next(30), 0);
     }
 
     #[test]
@@ -2825,7 +2860,14 @@ mod tests {
         assert_eq!(nm_label("Amarok", 4.4), "Amarok 4y");
         assert_eq!(nm_label("Amarok", f32::NAN), "Amarok 0y");
         assert!(scan_fresh(std::time::Duration::from_secs(5)));
-        assert!(!scan_fresh(std::time::Duration::from_secs(SCAN_TTL_SECS + 1)));
+        assert!(!scan_fresh(std::time::Duration::from_secs(SCAN_TTL_SECS + SCAN_GRACE_SECS + 1)));
+        // The TTL edge: 20 s, drawn through 20.000 s and gone just after; the old 60 s is long gone.
+        assert_eq!(SCAN_TTL_SECS, 20);
+        assert!(scan_fresh(std::time::Duration::from_secs(19)));
+        assert!(scan_fresh(std::time::Duration::from_secs(20)));
+        assert!(scan_fresh(std::time::Duration::from_millis(20_001)) && !scan_fresh(std::time::Duration::from_millis(23_001)));
+        assert!(!scan_fresh(std::time::Duration::from_secs(30)));
+        assert!(!scan_fresh(std::time::Duration::from_secs(60)));
     }
 
     #[test]

@@ -137,7 +137,7 @@ enum Kind {
     Quest(u8),
     Search,
     Filter(u8),
-    /// The Map tab's Auto Wide Scan button (Off / 15 s / 30 s).
+    /// The Map tab's Auto Wide Scan button (Off / 15 s / 20 s).
     AutoScan,
     Status,
     Pad,
@@ -842,7 +842,7 @@ impl Model {
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
         if !self.auto_scan_tapped {
-            self.auto_scan = cfg.thor_auto_scan;
+            self.auto_scan = super::thor_logic::auto_scan_setting(cfg.thor_auto_scan);
         }
         for (i, ev) in events.iter().enumerate() {
             self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
@@ -6906,17 +6906,24 @@ mod tests {
             m.apply(None, cfg, &[Touch::Up { id: 0, pos: [10.0, 10.0] }], [200, 200], [200, 200], &mut span);
         };
         tap(&mut m, &mut cfg);
-        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (30, 30));
+        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (20, 20));
         tap(&mut m, &mut cfg);
         assert_eq!((m.auto_scan, cfg.thor_auto_scan), (0, 0));
         let h0 = m.stamp();
         tap(&mut m, &mut cfg);
         assert_eq!((m.auto_scan, cfg.thor_auto_scan), (15, 15));
         assert_ne!(m.stamp(), h0, "the button redraws");
-        // A config changed elsewhere shows on the next pass.
+        // An old in-memory 30 is read as 20 s, so the next tap is Off.
+        cfg.thor_auto_scan = 30;
+        tap(&mut m, &mut cfg);
+        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (0, 0));
+        // A config changed elsewhere shows on the next pass; an old 30 shows as 20.
+        cfg.thor_auto_scan = 20;
+        m.apply(None, &mut cfg, &[], [200, 200], [200, 200], &mut span);
+        assert_eq!(m.auto_scan, 20);
         cfg.thor_auto_scan = 30;
         m.apply(None, &mut cfg, &[], [200, 200], [200, 200], &mut span);
-        assert_eq!(m.auto_scan, 30);
+        assert_eq!(m.auto_scan, 20);
 
         // Saved and read back; an older config without the field gets 15 s.
         let dir = std::env::temp_dir().join(format!("vana-thor-autoscan-{}", std::process::id()));
@@ -6928,6 +6935,9 @@ mod tests {
         cfg.thor_auto_scan = 0;
         cfg.save_to(&path).unwrap();
         assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 0);
+        // A config saved by 0.3.8 with the old 30 s step loads as 20 s.
+        std::fs::write(&path, br#"{"thor_auto_scan":30}"#).unwrap();
+        assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

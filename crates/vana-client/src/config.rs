@@ -578,7 +578,7 @@ pub struct Config {
     /// keyboard (Gboard etc.). Default off (Companion), including configs saved before this field existed.
     #[serde(default)]
     pub thor_android_keyboard: bool,
-    /// The companion's Map tab runs Wide Scan by itself every this many seconds while it shows (0 Off, 15, 30).
+    /// The companion's Map tab runs Wide Scan by itself every this many seconds while it shows (0 Off, 15, 20; an old 30 loads as 20).
     /// Default 15 s, including configs saved before this field existed.
     #[serde(default = "default_auto_scan")]
     pub thor_auto_scan: u16,
@@ -1181,6 +1181,8 @@ impl Config {
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
         }
+        // vana-thor 0.3.9: the auto scan's steps are 15 s / 20 s (the 20 s scan TTL); a saved 30 runs as 20.
+        c.thor_auto_scan = crate::client::thor_logic::auto_scan_setting(c.thor_auto_scan);
         c.suspend_baseline = serde_json::to_string(&c.for_disk()).unwrap_or_default();
         c
     }

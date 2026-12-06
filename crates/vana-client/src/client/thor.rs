@@ -2356,7 +2356,7 @@ mod tests {
         scan.start();
         scan.on_entry(scan_entry(0x17C, 2, 120, -50));
         let arrived = scan.changed.expect("stamped on arrival");
-        let ttl = std::time::Duration::from_secs(crate::client::thor_logic::SCAN_TTL_SECS);
+        let ttl = std::time::Duration::from_secs(crate::client::thor_logic::SCAN_TTL_SECS + crate::client::thor_logic::SCAN_GRACE_SECS);
         assert!(scan_fresh_at(&scan, arrived + std::time::Duration::from_secs(5)));
         // Review scenario: the map is first opened 5 minutes after the scan: already aged out, and checking it
         // first then does not restart the clock.
@@ -2367,7 +2367,7 @@ mod tests {
         // A new list restarts it.
         scan.on_entry(scan_entry(0x190, 2, -30, 10));
         assert!(scan.changed.unwrap() >= arrived);
-        assert!(scan_fresh_at(&scan, scan.changed.unwrap() + std::time::Duration::from_secs(59)));
+        assert!(scan_fresh_at(&scan, scan.changed.unwrap() + ttl - std::time::Duration::from_secs(1)));
     }
 
     #[test]
