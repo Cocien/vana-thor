@@ -21,9 +21,7 @@ pub const SYSTEM: u8 = 8;
 pub const BATTLE: u8 = 9;
 
 /// Short labels that fit a thumb. Shout includes yell. LS1 / LS2 are linkshell 1 and 2.
-pub const LABELS: [&str; N] = [
-    "All", "Say", "Shout", "Party", "LS1", "LS2", "Tell", "Emote", "System", "Battle",
-];
+pub const LABELS: [&str; N] = ["All", "Say", "Shout", "Party", "LS1", "LS2", "Tell", "Emote", "System", "Battle"];
 
 /// Battle lines stay off All. The companion has no toggle for it in this job.
 pub const BATTLE_IN_ALL: bool = false;
@@ -837,11 +835,7 @@ pub fn visible_rows(log_h: f32) -> usize {
 /// Rows that arrived on this paint. A rebuild has to look at log line numbers, because every
 /// wrapped row was just created. Anything else only appended past the old end.
 fn arrived_count(rebuild: bool, rows: &[Row], end_before: usize, appended: usize) -> usize {
-    if rebuild {
-        rows.iter().filter(|r| r.k >= end_before).count()
-    } else {
-        appended
-    }
+    if rebuild { rows.iter().filter(|r| r.k >= end_before).count() } else { appended }
 }
 
 fn note_append(s: &mut Follow, added: usize) {
@@ -960,11 +954,7 @@ pub fn visible_tabs(chrome: &Chrome, scroll: f32) -> Vec<(u8, [f32; 4])> {
         .tabs
         .iter()
         .filter_map(|(id, r)| {
-            let rect = if chrome.rail {
-                [r[0], r[1] - s, r[2], r[3]]
-            } else {
-                [r[0] - s, r[1], r[2], r[3]]
-            };
+            let rect = if chrome.rail { [r[0], r[1] - s, r[2], r[3]] } else { [r[0] - s, r[1], r[2], r[3]] };
             inside(rect, chrome.tab_clip).then_some((*id, rect))
         })
         .collect()
@@ -1225,11 +1215,7 @@ mod tests {
         let kept = board.tab_scroll;
         assert!(kept > 1.0, "scrolled {kept}");
         board.reveal_tab(&chrome);
-        assert!(
-            (board.tab_scroll - kept).abs() < 0.01,
-            "a paint put the rail back at {}",
-            board.tab_scroll
-        );
+        assert!((board.tab_scroll - kept).abs() < 0.01, "a paint put the rail back at {}", board.tab_scroll);
         board.scroll_rail(10_000.0, 0.0);
         let at_start: Vec<u8> = visible_tabs(&chrome, board.tab_scroll).into_iter().map(|(id, _)| id).collect();
         assert!(!at_start.contains(&BATTLE), "battle starts off screen {at_start:?}");
@@ -1506,9 +1492,7 @@ mod tests {
 
     #[test]
     fn a_repaint_counts_only_rows_added_past_the_old_end() {
-        let rows: Vec<Row> = (0..40)
-            .map(|k| Row { k, text: format!("{k}"), colour: [0; 4], reply: None })
-            .collect();
+        let rows: Vec<Row> = (0..40).map(|k| Row { k, text: format!("{k}"), colour: [0; 4], reply: None }).collect();
         // The old count kept every wrapped row with k >= end_before. On a no-rebuild paint
         // that is the whole log when end_before is still 0, not the one row just appended.
         let end_before = 0;

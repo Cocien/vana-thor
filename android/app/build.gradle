@@ -65,7 +65,24 @@ android {
             useLegacyPackaging true
         }
     }
+
+    // vana-thor: the licence and notice files ship inside the APK, under assets/licenses/.
+    sourceSets {
+        main {
+            assets.srcDir(layout.buildDirectory.dir("generated/vana-notices").get().asFile)
+        }
+    }
 }
+
+def vanaNotices = tasks.register("vanaNotices", Copy) {
+    def repo = rootProject.file("..")
+    from(new File(repo, "LICENSE"))
+    from(new File(repo, "THIRD_PARTY_NOTICES.md"))
+    from(new File(repo, "tools/SCOWL-COPYRIGHT"))
+    from(new File(repo, "docs/THIRD_PARTY_CRATES.md"))
+    into(layout.buildDirectory.dir("generated/vana-notices/licenses"))
+}
+preBuild.dependsOn vanaNotices
 
 dependencies {
     implementation "androidx.core:core:1.13.1"

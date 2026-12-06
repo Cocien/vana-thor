@@ -1,8 +1,13 @@
 # SCOWL 2020.12.07 english-words sizes 10 and 20, plus short words from size 35.
-# Copyright 2000-2018 Kevin Atkinson. Permission to use, copy, modify,
-# distribute and sell these word lists for any purpose is granted without fee,
-# provided this copyright notice and the permission notice appear in copies.
-# Provided as is, without warranty. ASCII letters only; accents were dropped.
+# ASCII letters only; accents were dropped. Word<TAB>frequency.
+#
+# Copyright 2000-2018 by Kevin Atkinson, as well as the copyrights of the
+# word lists SCOWL draws on (Moby Words II, Brian Kelk's UK English Wordlist,
+# 12Dicts, WordNet 1.6 (Princeton University), and the others listed there).
+# Kevin Atkinson's permission notice and every source notice are reproduced
+# verbatim in tools/SCOWL-COPYRIGHT, which must accompany this file.
+# Source: SCOWL 2020.12.07, http://wordlist.aspell.net/ ; the Copyright file is
+# https://github.com/en-wl/wordlist/blob/rel-2020.12.07/scowl/Copyright
 abilities	100000
 ability	100000
 able	100000

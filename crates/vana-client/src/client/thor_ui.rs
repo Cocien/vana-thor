@@ -303,6 +303,8 @@ pub struct Model {
     auto_scan: u16,
     /// The button was tapped: the next pass writes `auto_scan` to the config and saves it.
     auto_scan_tapped: bool,
+    /// Auto Wide Scan was just turned on: `AUTO_SCAN_WARNING` shows on the map until then.
+    scan_note: Option<std::time::Instant>,
     /// When the last backspace landed, so a held key can repeat.
     back_at: Option<std::time::Instant>,
     /// Visible rows, and how many rows the list has. Drag clamps to `list_len - list_rows`.
@@ -560,8 +562,9 @@ impl Model {
             menu_scroll: 0.0,
             menu_max: 0.0,
             filters: 0x0f,
-            auto_scan: 15,
+            auto_scan: 0,
             auto_scan_tapped: false,
+            scan_note: None,
             back_at: None,
             list_rows: 1.0,
             list_len: 0,
@@ -664,6 +667,7 @@ impl Model {
         h ^= ((self.scroll * 64.0) as u32 as u64) << 30;
         h ^= (self.party_scroll as u32) as u64;
         h ^= (self.pack_note.is_some() as u64) << 29;
+        h ^= (self.scan_note.is_some() as u64) << 31;
         h ^= self.gear.unwrap_or(99) as u64;
         h ^= (self.help.map(|h| h.0).unwrap_or(0) as u64) << 16;
         h ^= self.help_page as u64;
@@ -711,7 +715,9 @@ impl Model {
             for b in s.id.bytes() {
                 idh = idh.wrapping_mul(131).wrapping_add(b as u64);
             }
-            h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add((s.on as u64) ^ ((s.zone as u64) << 1) ^ i as u64 ^ idh);
+            h = h
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add((s.on as u64) ^ ((s.zone as u64) << 1) ^ i as u64 ^ idh);
             h ^= s.r.to_bits() as u64 ^ s.dist.to_bits() as u64;
         }
         if let Some(last) = self.gm_lines.last() {
@@ -859,6 +865,9 @@ impl Model {
         self.step_fling(now);
         if self.pack_note.is_some_and(|(_, t)| now >= t) {
             self.pack_note = None;
+        }
+        if self.scan_note.is_some_and(|t| now >= t) {
+            self.scan_note = None;
         }
         self.drop_palms();
         // Age the trail on the frame clock, including a finger that has paused.
@@ -1767,10 +1776,13 @@ impl Model {
         if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
-            } else if matches!(self.tab, super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB) && matches!(self.press, None | Some(Kind::List)) {
+            } else if matches!(self.tab, super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB)
+                && matches!(self.press, None | Some(Kind::List))
+            {
                 // GM and Camps scroll in pixels. The item list below counts rows.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
-            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _))) && self.tab != super::thor_logic::CHAT_TAB
+            } else if matches!(self.press, Some(Kind::List | Kind::Item(_, _)))
+                && self.tab != super::thor_logic::CHAT_TAB
             {
                 self.drag_items(dy);
             } else if self.tab == 0 && self.press.is_none() {
@@ -2027,12 +2039,7 @@ impl Model {
     fn open_chip_menu(&mut self) {
         let Some(kind) = self.press else { return };
         let Some(cmd) = self.held_chip() else { return };
-        let anchor = self
-            .hits
-            .iter()
-            .find(|(_, k)| *k == kind)
-            .map(|(r, _)| *r)
-            .unwrap_or([0.0, 0.0, 160.0, 36.0]);
+        let anchor = self.hits.iter().find(|(_, k)| *k == kind).map(|(r, _)| *r).unwrap_or([0.0, 0.0, 160.0, 36.0]);
         self.chip_action = Some(ChipAction { cmd, from_pin: matches!(kind, Kind::Pin(_)), anchor });
         self.long_armed = true;
         self.long_sent = true;
@@ -2433,8 +2440,16 @@ impl Model {
             }
             Kind::Filter(i) => self.filters ^= 1 << i,
             Kind::AutoScan => {
+                let was_on = thor_logic::auto_scan_every(self.auto_scan).is_some();
                 self.auto_scan = thor_logic::auto_scan_next(self.auto_scan);
                 self.auto_scan_tapped = true;
+                // Turning it on shows the warning; 15 s -> 20 s keeps it as it was; Off clears it.
+                if self.auto_scan == 0 {
+                    self.scan_note = None;
+                } else if !was_on {
+                    let ms = std::time::Duration::from_millis(thor_logic::AUTO_SCAN_WARNING_MS);
+                    self.scan_note = Some(std::time::Instant::now() + ms);
+                }
             }
             Kind::Mode(1) => {
                 self.hits_stale = true;
@@ -3958,6 +3973,12 @@ impl Model {
         let on = thor_logic::auto_scan_every(self.auto_scan).is_some();
         let label = thor_logic::auto_scan_label(self.auto_scan);
         self.key_face(gu, placed.scan, &label, Kind::AutoScan, if on { YELLOW } else { GREY });
+        if self.scan_note.is_some() {
+            let text = fit_label(gu, thor_logic::AUTO_SCAN_WARNING, map[2] - 8.0);
+            let y = map[1] + map[3] - 20.0;
+            gu.rect(map[0], y - 2.0, map[2], 20.0, [0.0, 0.0, 0.0, 0.7]);
+            gu.companion_text(&text, map[0] + 4.0, y, 0, YELLOW);
+        }
     }
 
     fn watch_map(&mut self, gu: &mut GameUi, name: &str) {
@@ -4484,13 +4505,7 @@ impl Model {
         self.chat.note_rail(chrome.rail, chrome.tab_max);
         let Some(world) = w else {
             self.paint_chat_chrome(gu, &chrome, &[0; super::thor_chat::N]);
-            gu.companion_text(
-                "Chat is here once you are in game.",
-                chrome.log[0] + 4.0,
-                chrome.log[1] + 4.0,
-                0,
-                WHITE,
-            );
+            gu.companion_text("Chat is here once you are in game.", chrome.log[0] + 4.0, chrome.log[1] + 4.0, 0, WHITE);
             if self.chat.find {
                 self.keys_page(gu, None, layout, super::thor_chat::find_keys(full, layout.target), true);
             }
@@ -4522,17 +4537,18 @@ impl Model {
         super::thor_chat::chat_layout(layout, body, offer, jump)
     }
 
-    fn paint_chat_chrome(&mut self, gu: &mut GameUi, chrome: &super::thor_chat::Chrome, badges: &[u32; super::thor_chat::N]) {
+    fn paint_chat_chrome(
+        &mut self,
+        gu: &mut GameUi,
+        chrome: &super::thor_chat::Chrome,
+        badges: &[u32; super::thor_chat::N],
+    ) {
         for (id, r) in super::thor_chat::visible_tabs(chrome, self.chat.tab_scroll) {
             let ink = if self.chat.tab == id { YELLOW } else { WHITE };
             let label = self.chat.label(id as usize, badges);
             self.key_face(gu, r, &label, Kind::ChatTab(id), ink);
         }
-        let find = if self.chat.query.is_empty() {
-            "Find".to_string()
-        } else {
-            format!("Find: {}", self.chat.query)
-        };
+        let find = if self.chat.query.is_empty() { "Find".to_string() } else { format!("Find: {}", self.chat.query) };
         let ink = if self.chat.find { YELLOW } else { WHITE };
         self.key_face(gu, chrome.find, &find, Kind::Search, ink);
         if chrome.jump[3] > 1.0 {
@@ -4983,9 +4999,7 @@ impl Model {
         if !self.handwriting {
             return false;
         }
-        self.ink_wait
-            || self.inking
-            || (!self.strokes.is_empty() && self.ink_text.is_empty() && !self.ink_drop)
+        self.ink_wait || self.inking || (!self.strokes.is_empty() && self.ink_text.is_empty() && !self.ink_drop)
     }
 
     /// A recognised word joins the open prompt. It does not stay around to land in chat later.
@@ -5177,8 +5191,7 @@ impl Model {
     }
 
     fn press_camp(&mut self, w: Option<&mut super::World>, id: u8) {
-        let out =
-            super::thor_page::press_camp(id, self.pending.clone(), self.camp_lo, self.camp_hi, &self.camp_name);
+        let out = super::thor_page::press_camp(id, self.pending.clone(), self.camp_lo, self.camp_hi, &self.camp_name);
         self.camp_lo = out.lo;
         self.camp_hi = out.hi;
         self.pending = out.pending;
@@ -5338,7 +5351,19 @@ impl Model {
             }
             cy += t + gap;
         }
-        let specs = [(0u8, "Pos"), (1, "Time"), (2, "Hide"), (3, "God mode"), (4, "Goto"), (5, "Bring"), (6, "Goto id"), (7, "Spawn"), (8, "Zone"), (9, "All maps"), (14, "Weather")];
+        let specs = [
+            (0u8, "Pos"),
+            (1, "Time"),
+            (2, "Hide"),
+            (3, "God mode"),
+            (4, "Goto"),
+            (5, "Bring"),
+            (6, "Goto id"),
+            (7, "Spawn"),
+            (8, "Zone"),
+            (9, "All maps"),
+            (14, "Weather"),
+        ];
         let labels: Vec<(u8, String)> = specs.iter().map(|(id, plain)| (*id, self.gm_label(*id, plain))).collect();
         cy = self.flow_gm(gu, view, cy, scroll, t, gap, &labels);
         let speed = super::thor_page::speed_label(self.speed);
@@ -5430,6 +5455,13 @@ impl Model {
         if row_in(view, cy, t, scroll) {
             let y = view[1] + cy - scroll + (t - 16.0).max(0.0) / 2.0;
             gu.companion_text(&fit_label(gu, &band, view[2] - 8.0), view[0] + 4.0, y, 0, YELLOW);
+            // Beside the band: Camps works only on a server with the lsb-bots module.
+            let x = view[0] + 4.0 + gu.text_width(&band) + 12.0;
+            let room = view[0] + view[2] - 4.0 - x;
+            if room >= 24.0 {
+                let needs = fit_label(gu, super::thor_page::CAMPS_NEEDS, room);
+                gu.companion_text(&needs, x, y, 0, GREY);
+            }
         }
         cy += t;
         let name = if self.camp_name.is_empty() { "Name".to_string() } else { self.camp_name.clone() };
@@ -5499,7 +5531,13 @@ impl Model {
         self.scroll = self.scroll.clamp(0.0, self.page_max);
         gu.parts().0.set_clip(None);
         let note = if self.camp.status.is_empty() { " " } else { self.camp.status.as_str() };
-        gu.companion_text(&fit_label(gu, note, status[2] - 8.0), status[0] + 4.0, status[1] + (status[3] - 16.0).max(0.0) / 2.0, 0, WHITE);
+        gu.companion_text(
+            &fit_label(gu, note, status[2] - 8.0),
+            status[0] + 4.0,
+            status[1] + (status[3] - 16.0).max(0.0) / 2.0,
+            0,
+            WHITE,
+        );
     }
 
     fn flow_camp(
@@ -5592,10 +5630,8 @@ fn say_through_textcmd(world: &mut super::World, line: &str) -> super::thor_page
 /// True when a say packet will pass the chat gate. Matches `net::gate_open` (more than 1000 ms) and
 /// the queue room that gate asks for (20 waiting still fits; 21 or more is refused).
 fn chat_ready(w: &super::World, now: std::time::Instant) -> bool {
-    let time_ok = w
-        .call_gate
-        .get(&super::net::C2S_CHAT)
-        .is_none_or(|t| now.saturating_duration_since(*t).as_millis() > 1000);
+    let time_ok =
+        w.call_gate.get(&super::net::C2S_CHAT).is_none_or(|t| now.saturating_duration_since(*t).as_millis() > 1000);
     let waiting = w.net.stats.waiting.load(std::sync::atomic::Ordering::Relaxed) as usize;
     time_ok && waiting < 21
 }
@@ -5758,8 +5794,8 @@ pub(super) fn pack_gate(w: &super::World, c: u8) -> thor_logic::SortGate {
     // sort_sent is when each 0x03A was queued; the net gate may hold it a while (one a second over all containers).
     let ages: Vec<Option<f32>> = w.sort_sent.iter().map(|t| t.map(|t| t.elapsed().as_secs_f32())).collect();
     // Any sort still waiting (sort_due, any container) or held counts: it takes the gate's next second.
-    let pending = c < 32
-        && (w.sort_due.0 != 0 || thor_logic::sort_pending(c, &ages, super::items::SORT_SPACING.as_secs_f32()));
+    let pending =
+        c < 32 && (w.sort_due.0 != 0 || thor_logic::sort_pending(c, &ages, super::items::SORT_SPACING.as_secs_f32()));
     thor_logic::sort_gate(c, used_of(&w.inv, c), in_event, pending, at_moogle)
 }
 
@@ -6894,7 +6930,7 @@ mod tests {
     #[test]
     fn the_auto_scan_button_cycles_and_is_saved_with_the_thor_settings() {
         let mut cfg = crate::config::Config::default();
-        assert_eq!(cfg.thor_auto_scan, 15, "default 15 s");
+        assert_eq!(cfg.thor_auto_scan, 0, "a fresh config starts with Auto Wide Scan off");
         let mut m = Model::new();
         m.tab = 0;
         let mut span = 160.0;
@@ -6905,14 +6941,16 @@ mod tests {
             m.apply(None, cfg, &[down], [200, 200], [200, 200], &mut span);
             m.apply(None, cfg, &[Touch::Up { id: 0, pos: [10.0, 10.0] }], [200, 200], [200, 200], &mut span);
         };
-        tap(&mut m, &mut cfg);
-        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (20, 20));
-        tap(&mut m, &mut cfg);
-        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (0, 0));
         let h0 = m.stamp();
         tap(&mut m, &mut cfg);
         assert_eq!((m.auto_scan, cfg.thor_auto_scan), (15, 15));
         assert_ne!(m.stamp(), h0, "the button redraws");
+        tap(&mut m, &mut cfg);
+        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (20, 20));
+        tap(&mut m, &mut cfg);
+        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (0, 0));
+        tap(&mut m, &mut cfg);
+        assert_eq!((m.auto_scan, cfg.thor_auto_scan), (15, 15));
         // An old in-memory 30 is read as 20 s, so the next tap is Off.
         cfg.thor_auto_scan = 30;
         tap(&mut m, &mut cfg);
@@ -6925,13 +6963,13 @@ mod tests {
         m.apply(None, &mut cfg, &[], [200, 200], [200, 200], &mut span);
         assert_eq!(m.auto_scan, 20);
 
-        // Saved and read back; an older config without the field gets 15 s.
+        // Saved and read back; a config without the field (fresh or older) gets Off.
         let dir = std::env::temp_dir().join(format!("vana-thor-autoscan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
         std::fs::write(&path, b"{}").unwrap();
-        assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 15);
+        assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 0);
         cfg.thor_auto_scan = 0;
         cfg.save_to(&path).unwrap();
         assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 0);
@@ -6939,6 +6977,56 @@ mod tests {
         std::fs::write(&path, br#"{"thor_auto_scan":30}"#).unwrap();
         assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, 20);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thor_public_auto_scan_is_off_for_a_fresh_config_and_a_saved_value_is_kept() {
+        assert_eq!(crate::config::Config::default().thor_auto_scan, 0);
+        assert_eq!(Model::new().auto_scan, 0, "the button shows Off before the config is read");
+        assert_eq!(thor_logic::auto_scan_label(0), "Scan Off");
+        let dir = std::env::temp_dir().join(format!("vana-thor-public-autoscan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        // An existing player's config keeps the value it holds, including the old default.
+        for v in [15u16, 20, 0] {
+            std::fs::write(&path, format!(r#"{{"thor_auto_scan":{v}}}"#)).unwrap();
+            assert_eq!(crate::config::Config::load_from(&path).thor_auto_scan, v);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thor_public_turning_auto_scan_on_shows_the_botting_warning() {
+        assert!(thor_logic::AUTO_SCAN_WARNING.contains("botting"));
+        let mut cfg = crate::config::Config::default();
+        let mut m = Model::new();
+        m.tab = 0;
+        let mut span = 160.0;
+        let mut tap = |m: &mut Model, cfg: &mut crate::config::Config| {
+            m.hits.clear();
+            m.hits.push(([0.0, 0.0, 60.0, 30.0], Kind::AutoScan));
+            let down = Touch::Down { id: 0, pos: [10.0, 10.0], tool: 1 };
+            m.apply(None, cfg, &[down], [200, 200], [200, 200], &mut span);
+            m.apply(None, cfg, &[Touch::Up { id: 0, pos: [10.0, 10.0] }], [200, 200], [200, 200], &mut span);
+        };
+        assert!(m.scan_note.is_none());
+        let h0 = m.stamp();
+        tap(&mut m, &mut cfg);
+        assert_eq!(cfg.thor_auto_scan, 15);
+        assert!(m.scan_note.is_some(), "Off -> on warns");
+        assert_ne!(m.stamp(), h0, "the warning draws");
+        tap(&mut m, &mut cfg);
+        assert_eq!(cfg.thor_auto_scan, 20);
+        assert!(m.scan_note.is_some(), "15 s -> 20 s keeps the warning that is up");
+        tap(&mut m, &mut cfg);
+        assert_eq!(cfg.thor_auto_scan, 0);
+        assert!(m.scan_note.is_none(), "Off clears it");
+        // It times out on a later pass.
+        tap(&mut m, &mut cfg);
+        m.scan_note = Some(std::time::Instant::now());
+        m.apply(None, &mut cfg, &[], [200, 200], [200, 200], &mut span);
+        assert!(m.scan_note.is_none(), "the warning goes after its time");
     }
 
     #[test]
@@ -7196,7 +7284,7 @@ mod tests {
 
         let mut m = Model::new();
         m.spot_slots = vec!["gone".into()];
-        m.hits = vec!(([0.0; 4], Kind::Spot(0, 0)));
+        m.hits = vec![([0.0; 4], Kind::Spot(0, 0))];
         m.camp.spots = vec![camp_spot("new-1", "gm")];
         let hits = m.spot_hits();
         assert_eq!(m.spot_slots[0], "gone", "a drawn button still names the spot it was drawn for");
@@ -9829,15 +9917,7 @@ mod tests {
         assert_eq!(m.chip_did, 0);
         assert!(m.chip_action.is_none());
         assert_eq!(m.swipe_word, "keep ");
-        m.apply_at(
-            None,
-            &mut cfg,
-            &[],
-            box_,
-            box_,
-            &mut span,
-            t0 + std::time::Duration::from_millis(700),
-        );
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(700));
         assert!(m.chip_action.is_none(), "a finger that moved never opens the row");
     }
 
@@ -9865,12 +9945,7 @@ mod tests {
         m.apply_at(
             None,
             &mut cfg,
-            &[
-                down,
-                up,
-                Touch::Down { id: 2, pos: [95.0, 15.0], tool: 1 },
-                Touch::Up { id: 2, pos: [95.0, 15.0] },
-            ],
+            &[down, up, Touch::Down { id: 2, pos: [95.0, 15.0], tool: 1 }, Touch::Up { id: 2, pos: [95.0, 15.0] }],
             box_,
             box_,
             &mut span,
@@ -10134,15 +10209,7 @@ mod tests {
         m.recent = vec!["/sit".into()];
         m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Recent(0)));
         // Finger 1 rests on empty space. Finger 2 takes the chip and becomes the primary.
-        m.apply_at(
-            None,
-            &mut cfg,
-            &[Touch::Down { id: 1, pos: [200.0, 200.0], tool: 1 }],
-            box_,
-            box_,
-            &mut span,
-            t0,
-        );
+        m.apply_at(None, &mut cfg, &[Touch::Down { id: 1, pos: [200.0, 200.0], tool: 1 }], box_, box_, &mut span, t0);
         m.apply_at(
             None,
             &mut cfg,
@@ -10190,15 +10257,7 @@ mod tests {
         m.hits.push(([0.0, 0.0, 80.0, 40.0], Kind::Pin(0)));
         // 8 dp at density 2.5 is 20 px. 16 px is past the old fixed 12 px and still inside the chip's tap.
         m.set_density(2.5);
-        m.apply_at(
-            None,
-            &mut cfg,
-            &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 }],
-            box_,
-            box_,
-            &mut span,
-            t0,
-        );
+        m.apply_at(None, &mut cfg, &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 }], box_, box_, &mut span, t0);
         m.apply_at(
             None,
             &mut cfg,
@@ -10315,10 +10374,7 @@ mod tests {
             t0 + std::time::Duration::from_millis(200),
         );
         m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(500));
-        assert!(
-            m.chip_action.as_ref().is_some_and(|a| a.cmd == "/sit"),
-            "the row is for the command that was painted"
-        );
+        assert!(m.chip_action.as_ref().is_some_and(|a| a.cmd == "/sit"), "the row is for the command that was painted");
     }
 
     #[test]

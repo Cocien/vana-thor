@@ -302,6 +302,12 @@ pub fn auto_scan_every(secs: u16) -> Option<u16> {
     (secs != 0).then(|| auto_scan_setting(secs))
 }
 
+/// Shown for a few seconds when the player turns Auto Wide Scan on (it is Off for a fresh config).
+pub const AUTO_SCAN_WARNING: &str = "Auto scan sends Wide Scan by itself; some servers treat that as botting.";
+
+/// How long `AUTO_SCAN_WARNING` stays on the map after Auto Wide Scan is turned on.
+pub const AUTO_SCAN_WARNING_MS: u64 = 5_000;
+
 /// The Auto Wide Scan button's face.
 pub fn auto_scan_label(secs: u16) -> String {
     match auto_scan_every(secs) {
@@ -1466,11 +1472,7 @@ pub fn chip_gesture(held_ms: u64, drifted: bool, overflow_scrolling: bool) -> Ch
     if held_ms < CHIP_HOLD_MS {
         return ChipGesture::Send;
     }
-    if drifted || overflow_scrolling {
-        ChipGesture::Ignore
-    } else {
-        ChipGesture::Menu
-    }
+    if drifted || overflow_scrolling { ChipGesture::Ignore } else { ChipGesture::Menu }
 }
 
 /// Button rects for a chip, left to right. `n` is 3 (Edit, Pin or Unpin, Cancel) or 2 (Undo, Cancel).
@@ -2865,7 +2867,10 @@ mod tests {
         assert_eq!(SCAN_TTL_SECS, 20);
         assert!(scan_fresh(std::time::Duration::from_secs(19)));
         assert!(scan_fresh(std::time::Duration::from_secs(20)));
-        assert!(scan_fresh(std::time::Duration::from_millis(20_001)) && !scan_fresh(std::time::Duration::from_millis(26_001)));
+        assert!(
+            scan_fresh(std::time::Duration::from_millis(20_001))
+                && !scan_fresh(std::time::Duration::from_millis(26_001))
+        );
         assert!(!scan_fresh(std::time::Duration::from_secs(30)));
         assert!(!scan_fresh(std::time::Duration::from_secs(60)));
     }

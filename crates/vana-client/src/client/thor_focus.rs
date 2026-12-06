@@ -905,7 +905,8 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
 }
 
 fn gm_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
-    let (picks, buttons) = super::thor_page::gm_buttons(layout.body, layout.target, layout.gap, page.list_scroll, page.names);
+    let (picks, buttons) =
+        super::thor_page::gm_buttons(layout.body, layout.target, layout.gap, page.list_scroll, page.names);
     for b in picks {
         push(out, Wid::Pick(b.id), b.rect);
     }
@@ -915,7 +916,8 @@ fn gm_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
 }
 
 fn camp_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_page::SpotHit]) {
-    let (header, actions) = super::thor_page::camp_buttons(layout.body, layout.target, layout.gap, page.list_scroll, spots);
+    let (header, actions) =
+        super::thor_page::camp_buttons(layout.body, layout.target, layout.gap, page.list_scroll, spots);
     for b in header {
         push(out, Wid::Camp(b.id), b.rect);
     }
@@ -1302,17 +1304,8 @@ mod tests {
         );
         assert!(mid.contains(&Cmd::Channel(1)), "{mid:?}");
         let mut hold = Hold::fresh();
-        let back = commands(
-            &[8],
-            &[],
-            axes,
-            &mut hold,
-            thor_logic::CHAT_TAB,
-            crate::client::thor_chat::SAY,
-            false,
-            false,
-            16,
-        );
+        let back =
+            commands(&[8], &[], axes, &mut hold, thor_logic::CHAT_TAB, crate::client::thor_chat::SAY, false, false, 16);
         assert!(back.contains(&Cmd::Channel(-1)), "{back:?}");
         let mut hold = Hold::fresh();
         let other = commands(&[11], &[], axes, &mut hold, 4, 0, false, false, 16);

@@ -473,7 +473,14 @@ pub(super) fn after_frame(
 /// THOR-AUTOSCAN: while the companion's Map tab shows, Wide Scan runs by itself every `secs` (config
 /// `thor_auto_scan`), silently: no window, no busy strip, the map's scanlist untouched. No scan while tracking.
 #[cfg(target_os = "android")]
-fn auto_scan_tick(at: &mut Option<Instant>, w: &mut super::World, secs: u16, map_tab: bool, foreground: bool, now: Instant) {
+fn auto_scan_tick(
+    at: &mut Option<Instant>,
+    w: &mut super::World,
+    secs: u16,
+    map_tab: bool,
+    foreground: bool,
+    now: Instant,
+) {
     let since = |t: Option<Instant>| t.map(|t| now.saturating_duration_since(t).as_secs_f32());
     let i = super::thor_logic::AutoScanIn {
         map_tab,
@@ -1008,7 +1015,8 @@ fn scan_fresh_at(scan: &super::widescan::Scan, now: std::time::Instant) -> bool 
     // 0.3.9 review: while a track holds auto scans the list cannot refresh, so it stays drawn (no TTL) until the
     // track ends; otherwise TTL + grace.
     !scan.entries.is_empty()
-        && (track_held(scan, now) || scan.changed.is_some_and(|t| super::thor_logic::scan_fresh(now.saturating_duration_since(t))))
+        && (track_held(scan, now)
+            || scan.changed.is_some_and(|t| super::thor_logic::scan_fresh(now.saturating_duration_since(t))))
 }
 
 /// The zone actors (id >> 24 == 1) in the entity list, shown or not: a hidden, untargetable or dead NM still there
@@ -2359,7 +2367,9 @@ mod tests {
         scan.start();
         scan.on_entry(scan_entry(0x17C, 2, 120, -50));
         let arrived = scan.changed.expect("stamped on arrival");
-        let ttl = std::time::Duration::from_secs(crate::client::thor_logic::SCAN_TTL_SECS + crate::client::thor_logic::SCAN_GRACE_SECS);
+        let ttl = std::time::Duration::from_secs(
+            crate::client::thor_logic::SCAN_TTL_SECS + crate::client::thor_logic::SCAN_GRACE_SECS,
+        );
         assert!(scan_fresh_at(&scan, arrived + std::time::Duration::from_secs(5)));
         // Review scenario: the map is first opened 5 minutes after the scan: already aged out, and checking it
         // first then does not restart the clock.

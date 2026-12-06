@@ -2,59 +2,117 @@
 
 # vana-thor
 
-A private build of [vana-client](https://github.com/lenonk/vana-client) for the **AYN Thor**, the dual-screen
-Android handheld. The game runs on the top screen as usual. The bottom screen becomes an FFXI companion that reads
-the game's own state directly: no server add-on, no lag. The Wiki tab is the only one that uses the
-network, and only while it is open.
+A fork of [vana-client](https://github.com/lenonk/vana-client) for the **AYN Thor**, the dual-screen Android
+handheld. vana-client is a native FINAL FANTASY XI client, written in Rust, for
+[LandSandBoat](https://github.com/LandSandBoat/server) (LSB) servers. vana-thor runs the game on the top screen as
+usual and turns the bottom screen into an FFXI companion that reads the game's own state directly: no server add-on,
+no extra lag.
 
-This repo is a copy of [arusiasotto/vana-client](https://github.com/arusiasotto/vana-client) (the Android port of
-lenonk's client), branch `android`. Everything the client itself does (login, zones, menus, mods, controls) is
+vana-thor is built on [arusiasotto/vana-client](https://github.com/arusiasotto/vana-client), the Android port of
+lenonk's client (branch `android`). Everything the client itself does (login, zones, menus, mods, controls) is
 documented in the upstream README, kept here as [docs/vana-client-README.md](docs/vana-client-README.md).
 
-> **Private.** Nothing here is sent upstream: no pull requests to arusiasotto or lenonk. Upstream changes are pulled
-> in by hand (see [Keeping up with upstream](#keeping-up-with-upstream)).
+It is meant for LandSandBoat servers, not for Square Enix's retail servers.
 
-## What's on the bottom screen
+## Features
+
+The bottom screen has these tabs:
 
 | Tab | Shows |
 |---|---|
-| **Map** | The zone map from the game's DATs (including map packs installed through Settings → Mods), north up and centred on you, with your facing, party members, your target and nearby mobs and NPCs. A notable monster's name is drawn by its dot. Pinch or +/- to zoom. Same floor choice and map key-item rule as the in-game map. |
-| **Gear** | Equipped slots as icons in the retail 4×4 grid. Tap a slot for the item's description. Beside it, the status panel: jobs, HP/MP, attributes, attack, defence and elemental resistances. The matching equipment set's name stays. |
+| **Map** | The zone map from the game's files (including map packs installed through Settings → Mods), north up and centred on you, with your facing, party members, your target and nearby mobs and NPCs. Notable monsters (NMs) are labelled by name. Pinch or +/- to zoom; filters for players, NPCs, mobs and NMs. Wide Scan results are drawn too, with an optional **Auto Wide Scan** (off by default, see below). |
+| **Gear** | Equipped slots as icons in the retail 4×4 grid; tap a slot for the item's description. Beside it, the status panel: jobs, HP/MP, attributes, attack, defence and elemental resistances, and the matching equipment set's name. |
 | **Party** | Your target, and every party member's HP, MP and TP on retail gauges. Members in another zone are dimmed. |
-| **Items** | Each unlocked bag (inventory, mog safe, storage, locker, satchel, sack, case, wardrobes), with used/max, a gil total, and a read-only item list. Tap an item for its description. |
-| **Keyboard** | An on-screen keyboard that types into the chat line on the top screen. Say, party, linkshell, shout and tell, plus recent and pinned `/` commands. |
-| **Wiki** | BG-Wiki, in a page on this screen, with the quests and missions from your log as quick links. It uses the network only while this tab is open. BG-Wiki describes retail; this server can differ. |
-| **GM** | Placeholder. Coming in a later version. |
+| **Items** | Each unlocked bag (inventory, mog safe, storage, locker, satchel, sack, case, wardrobes) with used/max, a gil total and the item list; tap an item for its description. A Sort button uses the client's own sort. |
+| **Keyboard** | An on-screen keyboard that types into the chat line on the top screen: say, party, linkshell, shout and tell channels, swipe typing with word guesses, quick-command chips (`/sea all`, `/pcmd leave`, …) you can edit and pin, and recent commands. Optional handwriting input (beta, off by default). It can also show a text box for Android's own keyboard (Gboard etc.). |
+| **Chat** | The chat log with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts, a find filter and Reply. |
+| **Wiki** | [BG-Wiki](https://www.bg-wiki.com/) in a page on this screen, with the quests and missions from your log as quick links. Ads and trackers are filtered out. BG-Wiki describes retail; your server can differ. |
+| **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. |
+| **Camps** | Mark, list and switch bot camp spots. **Needs a server running the lsb-bots module**: it sends `!botcamp` commands, which standard LandSandBoat does not have. |
 
-The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen. They are
-drawn like the game's own menus. The app already has the `INTERNET` permission; only the Wiki tab uses it, and the
-page is paused when you leave the tab or switch the second screen off.
+The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen, and are drawn
+like the game's own menus. Taps on the bottom screen stay there: they never move your character or reach the game.
 
-Taps on the bottom screen stay there: they never move your character or reach the game. With no second display,
-or with the companion switched off, the app behaves exactly like vana-client.
+Also:
+
+- **Controller control of the bottom screen**: Select + R3 (by default) moves a hand cursor over the companion; the
+  game gets no pad input meanwhile.
+- **ThorLaunch**: a launcher that opens on the bottom display (Cocoon, for example) starts the game on the top one.
+- **Any second display**: the companion adapts to any second display Android exposes, not only the Thor's.
+- **Switching it off**: Config → Screen (classic) or Config → Display, under Window (modern) → **Second screen**.
+  With no second display, or with the companion off, the app behaves like vana-client.
+- **Export diagnostics** on the same page writes `Download/vana-thor-diagnostics.txt` (displays, inputs and recent
+  logs) or `Download/vana-thor-config.json` (the settings, with passwords, tokens, logins and server addresses
+  removed).
+
+### Auto Wide Scan
+
+The Map tab's **Scan** button can run Wide Scan by itself every 15 or 20 seconds while the Map tab is showing (never
+during events, zoning, tracking, or with the app in the background). That sends the Wide Scan request to the server
+without you pressing anything. **Some servers treat automatic scanning as botting**, so it is off for a new
+install; check your server's rules before you turn it on. An existing setting is kept.
 
 ## Install on the Thor
 
-1. Open this repo's **Releases** page on the Thor, signed in to GitHub (the repo is private, so the link only works
-   when signed in). Download the latest `vana-thor-*.apk`.
-2. Allow your browser to install apps if Android asks (Settings → Apps → your browser → Install unknown apps).
-3. Open the APK and install. It's a separate app, **vana-thor** (`org.vanaclient.thor`), so it sits beside an
-   existing vana-client without touching its settings or logins.
-4. First start: grant **All files access** when asked (the game files are read from shared storage), then point it
-   at your FFXI install, the same way as vana-client. Logins and config are separate from vana-client's.
+1. Download the latest `vana-thor-<version>.apk` from this repository's **Releases** page. Check its SHA-256 against
+   the release notes if you like.
+2. Allow your browser (or file manager) to install apps if Android asks (Settings → Apps → your browser → Install
+   unknown apps), then open the APK. Or over USB: `adb install -r vana-thor-<version>.apk`.
+3. It is a separate app, **vana-thor** (`org.vanaclient.thor`), so it sits beside an existing vana-client without
+   touching its settings or logins.
+4. First start: grant **All files access** when asked (the game files are read from shared storage), then point it at
+   the game files. You need FINAL FANTASY XI's files from **your own** Square Enix installation: the first-start
+   screen can open PlayOnline's download page for Square Enix's installer, unpack an installer you downloaded, or use
+   an existing install. See [android/README.md](android/README.md).
+5. Connect to a LandSandBoat server you have an account on (Server Type: Private).
 
-Or over USB: `adb install -r vana-thor-<version>.apk`.
+**Updates are manual.** The in-app updater is off in this build. Download the newer release and install it over the
+old one; settings are kept. Releases are signed with vana-thor's own key, so an update installs over an earlier
+vana-thor release, but not over a build signed with another key.
 
-**Updates:** download the newer release and install it over the old one; settings are kept. The in-app updater is
-off in this build, because it can't read a private repo and must never offer upstream APKs.
+## Privacy
 
-### Switching it off
+The companion adds two features that use the network beyond the game server (the client's own network use is
+described in the upstream README):
 
-Config → Screen (classic) or Config → Display, under Window (modern) → **Second screen**: on/off. It applies
-straight away and is saved as soon as you change it. **Export diagnostics** on the same page writes
-`Download/vana-thor-diagnostics.txt` (displays, inputs and recent logs) or `Download/vana-thor-config.json`
-(the settings, with passwords, tokens, logins and server addresses removed). If Android shows no second display,
-the game screen says so once: Config → Export diagnostics.
+- The **Wiki** tab loads BG-Wiki live (www.bg-wiki.com and the sites its pages load from), only while the tab is
+  open; the page is paused when you leave the tab or switch the second screen off.
+- **Handwriting** (beta, off by default): when it is on and you first open Write, the recognition model is downloaded
+  from Google (ML Kit), on Wi-Fi only unless you change that. Ink is recognised on the device and not uploaded;
+  Google Play services may report anonymous usage.
+
+## Building
+
+You need:
+
+- Rust (stable) with the `aarch64-linux-android` target, and `cargo-ndk` (`cargo install cargo-ndk`)
+- JDK 17
+- Gradle 8.9 or newer
+- the Android SDK with NDK 27.1.12297006
+
+Point the build at them with the standard environment variables: `ANDROID_HOME` (default `~/Android/Sdk`),
+`ANDROID_NDK_HOME` (default `$ANDROID_HOME/ndk/27.1.12297006`), `JAVA_HOME`, and `GRADLE` if `gradle` is not on your
+`PATH`. Then:
+
+```
+release/build-android-apk.sh                                   # debug-signed, for quick tests
+VANA_ANDROID_APK_VARIANT=release VANA_ANDROID_RELEASE_TAG=thor-0.3.9 \
+  release/build-android-apk.sh                                 # release build
+```
+
+The APK lands in `target/assets/vana-client-android-aarch64.apk`. `VANA_ANDROID_RELEASE_TAG` sets the version name,
+and the Android `versionCode` comes from it (`thor-x.y.z` → x·10000 + y·100 + z), so an older build can't be
+installed over a newer one.
+
+A release build is signed with the keystore named in `android/local.properties` or the `VANA_ANDROID_KEYSTORE*`
+environment variables (see [android/README.md](android/README.md) and `android/gen-signing-key.sh`); without one it
+falls back to the debug key. A build you sign yourself installs as a different app signature from the official
+releases, so uninstall the official one first (which removes its settings).
+
+Host tests for the companion: `cargo test -p vana-client --lib --no-default-features thor`.
+
+The generated data files can be rebuilt with `tools/gen_nmcat.py` and `tools/gen_swipe_words.py`; each needs
+LandSandBoat data passed on the command line (see `--help`).
 
 ## Testing on the device
 
@@ -71,11 +129,8 @@ companion display id=4
 ```
 
 On the Thor the bottom screen is display 4 (1240×1080, flagged as a presentation display). `no second display`
-means Android exposed only one display to the app and nothing is drawn below. Rust then logs
-`thor: companion surface <W>x<H> <format>` once the bottom screen is drawing.
-
-Things to check: the game still takes its own keys and touch; bottom-screen taps switch tabs and zoom without moving
-the character; switching apps and coming back keeps both screens working.
+means Android exposed only one display to the app. Rust then logs `thor: companion surface <W>x<H> <format>` once
+the bottom screen is drawing.
 
 ## How it works
 
@@ -84,71 +139,24 @@ the character; switching apps and coming back keeps both screens working.
   tab adds a `WebView` beside that surface, only while the tab is open.
 - `crates/vana-client/src/client/thor.rs` turns that surface into a second wgpu surface on the game's own GPU device
   and draws the tabs with the client's menu frames and font after each game frame: 30 fps while something changes
-  or you're touching it, 5 fps when idle. It reuses the client's map (`map.rs`, `minimap.rs`), equipment sets
-  (`equipsets.rs`), inventory and party roster.
+  or you're touching it, 5 fps when idle. It reuses the client's map, equipment sets, inventory and party roster.
+  The pages are in `thor_ui.rs`, `thor_logic.rs`, `thor_chat.rs`, `thor_focus.rs` and `thor_page.rs`.
 - The hooks into the client are small: `mod.rs` (calls after each frame), `android.rs` (wakes and surface
-  lifecycle), `config.rs` (`second_screen`), the settings rows and `updater.rs` (no upstream APKs).
+  lifecycle), `config.rs` (the companion's settings), the settings rows and `updater.rs` (no upstream APKs).
 
-## Building
+## Credits and licence
 
-Needs Rust with the `aarch64-linux-android` target and `cargo-ndk`, JDK 17, Gradle 8.9 or newer, and the Android
-SDK with NDK 27.1.12297006 (`ANDROID_HOME`, `ANDROID_NDK_HOME`). See [android/README.md](android/README.md).
-
-```
-release/build-android-apk.sh                                   # debug-signed, for quick tests
-VANA_ANDROID_APK_VARIANT=release VANA_ANDROID_RELEASE_TAG=thor-0.3.3 \
-  release/build-android-apk.sh                                 # signed release
-```
-
-The APK lands in `target/assets/vana-client-android-aarch64.apk`; rename it `vana-thor-<version>.apk` for a release.
-
-**Signing:** releases are signed with the vana-thor release key, which is **not** in this repo. It lives outside
-the tree (`android/local.properties`, gitignored, points at it) with an offline backup. Every release must use the
-same key, or Android refuses to update and the app has to be uninstalled first, which loses its settings.
-
-**GitHub Actions is off** for this repo, so releases are built locally and uploaded with
-`gh release create <tag> --prerelease <apk>`.
-
-## Keeping up with upstream
-
-```
-git fetch upstream
-git merge upstream/android     # on a branch; resolve, build, test on the Thor
-```
-
-`upstream` is arusiasotto/vana-client with pushing disabled. The Thor changes stay small and in their own files so
-these merges stay easy.
-
-## Status and roadmap
-
-**Released (test builds on the Releases page):**
-- **0.1–0.2** – bottom-screen companion: Map (mob, NM and party dots), Gear with character stats, Party, Items with
-  gil, a BG-Wiki tab, retail-style framed tabs.
-- **0.3.0** – controller control of the bottom screen (Select + R3), handwriting input (beta, off by default),
-  on-screen keyboard that types into the game's chat line.
-- **0.3.1–0.3.2** – space-bar row, swipe typing with guess chips, the map shows every zone's map without its key
-  item, closer zoom, the NM filter works on its own, NM names drawn above the player arrow.
-- **0.3.3** – touch handling rebuilt (fast and two-thumb typing, rollover, multi-touch), slow map pinch zooms.
-
-**In progress (0.3.4):**
-- Chat tab with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts and
-  Reply.
-- Quick-command chips (`/sea all`, `/pcmd leave`, …): tap sends, long-press to edit or pin; a swipe trail.
-- GM page and Camps tab (mark, list and toggle bot camp spots via the server's `!botcamp`).
-- Smoother Items scrolling with a Sort button; NMs shown out to Wide Scan range with distances.
-- Trying the phone's own keyboard (Gboard etc.) on the bottom screen.
-
-**Later:** a Fight tab (gauges, alerts, swing timer), touch hotbars, treasure pool, and an optional Modern look.
-
-Release builds number their Android `versionCode` from the tag (`thor-x.y.z` → x·10000 + y·100 + z), so an older
-build can't be installed over a newer one.
-
-## License and credits
-
-vana-client is by [lenonk](https://github.com/lenonk/vana-client), and the Android port is by
-[arusiasotto](https://github.com/arusiasotto/vana-client). Both are under the [MIT License](LICENSE), which this
-build keeps; bundled fonts and textures keep their own licenses (see the upstream README).
+- [vana-client](https://github.com/lenonk/vana-client) by lenonk, and its Android port by
+  [arusiasotto](https://github.com/arusiasotto/vana-client). Both are under the [MIT License](LICENSE), which this
+  fork keeps unchanged; vana-thor's own changes are under the same licence.
+- [LandSandBoat](https://github.com/LandSandBoat/server), the server these clients talk to. The NM names, zone ids
+  and entity ids in `nmcat_data.rs`, and the item, spell and zone names in the swipe word list, are derived from
+  LandSandBoat's data files (GPL-3.0).
+- The English swipe words come from [SCOWL](http://wordlist.aspell.net/) by Kevin Atkinson and the lists it draws
+  on; its full notice is in [tools/SCOWL-COPYRIGHT](tools/SCOWL-COPYRIGHT).
+- Fonts, Android libraries (AndroidX, Google ML Kit) and Rust crates keep their own licences: see
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Release APKs carry those notices under `assets/licenses/`.
 
 This is an unofficial fan project, not affiliated with, endorsed by or supported by Square Enix. FINAL FANTASY is a
-registered trademark of Square Enix Holdings Co., Ltd. The repository contains no game data; you need the game files
-from Square Enix's installer.
+registered trademark of Square Enix Holdings Co., Ltd. No game files are included: the app reads them from your own
+installation. The repository does contain names from the game (NM, item, spell and zone names, as above).

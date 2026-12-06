@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Turn vana-gmtools' nm_catalog.lua into crates/vana-client/src/client/nmcat_data.rs.
+"""Turn an NM catalog (nm_catalog.lua) into crates/vana-client/src/client/nmcat_data.rs.
 
-The catalog is generated from the server's mob data (zone id, name, server entity id).
-Match companions to mobs by that entity id. Regenerate after the server's zone data changes:
+The catalog lists notable monsters from a LandSandBoat server's mob data (data/zones/*/mobs.yaml):
+zone id, name and server entity id, one Lua table row per line, for example
 
-    python3 tools/gen_nmcat.py [path/to/nm_catalog.lua]
+    { zone_id = 100, zone_name = "West_Ronfaure", name = "Jaggedy-Eared Jack", id = 17187111 },
 
-Default source: ~/src/vana-gmtools/mods/gmtools/nm_catalog.lua
+Only `zone_id`, `name` and `id` are read. The companion matches mobs by entity id, so regenerate it
+from the same server data your server runs after its zone data changes. The tool that writes the
+catalog is not part of this repository; any script that emits rows in the form above works.
+
+    python3 tools/gen_nmcat.py path/to/nm_catalog.lua
+    NM_CATALOG=path/to/nm_catalog.lua python3 tools/gen_nmcat.py
+    python3 tools/gen_nmcat.py --check      # self-test of the string handling
+
+The source is required: there is no default path.
 """
 
+import argparse
+import os
 import pathlib
 import re
-import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUT = ROOT / "crates" / "vana-client" / "src" / "client" / "nmcat_data.rs"
-DEFAULT = pathlib.Path.home() / "src" / "vana-gmtools" / "mods" / "gmtools" / "nm_catalog.lua"
 # `, name =` so `zone_name` is not the mob's name. One row per line.
 ROW = re.compile(r'zone_id\s*=\s*(\d+).*?,\s*name\s*=\s*"((?:\\.|[^"])*)".*?,\s*id\s*=\s*(\d+)')
 
@@ -128,11 +136,31 @@ def _check() -> None:
     print("ok")
 
 
+def parse_args() -> argparse.Namespace:
+    ap = argparse.ArgumentParser(
+        description="Write nmcat_data.rs from an NM catalog (nm_catalog.lua) built from LandSandBoat mob data.",
+    )
+    ap.add_argument(
+        "source",
+        nargs="?",
+        default=os.environ.get("NM_CATALOG"),
+        help="path to nm_catalog.lua (or set NM_CATALOG); required, there is no default",
+    )
+    ap.add_argument("--check", action="store_true", help="run the self-test and exit")
+    args = ap.parse_args()
+    if not args.check and not args.source:
+        ap.error("give the path to nm_catalog.lua, or set NM_CATALOG")
+    return args
+
+
 def main() -> None:
-    if len(sys.argv) > 1 and sys.argv[1] == "--check":
+    args = parse_args()
+    if args.check:
         _check()
         return
-    src = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else DEFAULT
+    src = pathlib.Path(args.source).expanduser()
+    if not src.is_file():
+        raise SystemExit(f"gen_nmcat.py: {src} is not a file")
     text = src.read_text(encoding="utf-8", errors="replace")
     rows = []
     seen = set()

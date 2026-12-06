@@ -71,6 +71,9 @@ impl CampView {
 /// Current-zone camps. `near` returns only the closest spot, so the tab asks for `list`.
 pub const REFRESH: &str = "!botcamp list --json";
 
+/// The Camps tab's label: `!botcamp` is not standard LandSandBoat; it needs the lsb-bots server module.
+pub const CAMPS_NEEDS: &str = "Needs a server with the lsb-bots module (!botcamp)";
+
 const RADIUS_MIN: i32 = 15;
 const RADIUS_MAX: i32 = 120;
 
@@ -433,7 +436,8 @@ pub struct AskDone {
 }
 
 pub fn finish_ask(ask: Ask, text: &str) -> AskDone {
-    let mut done = AskDone { line: None, pending: None, camp_name: None, listen: false, tab: super::thor_logic::GM_TAB };
+    let mut done =
+        AskDone { line: None, pending: None, camp_name: None, listen: false, tab: super::thor_logic::GM_TAB };
     match ask {
         Ask::CampName => {
             done.camp_name = Some(clean_camp_name(text));
@@ -783,7 +787,6 @@ fn mail() -> std::sync::MutexGuard<'static, Mail> {
 fn system_kind(kind: u8) -> bool {
     system_channel(kind)
 }
-
 
 /// The page is waiting for the server's system lines from a GM button.
 pub fn arm_gm_listen() {
@@ -1196,6 +1199,16 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[test]
+    fn thor_public_camps_label_names_the_server_module_its_commands_need() {
+        assert!(CAMPS_NEEDS.contains("lsb-bots"));
+        assert!(CAMPS_NEEDS.contains("!botcamp"));
+        // Every command the tab sends is that module's.
+        for cmd in [REFRESH.to_string(), cmd_add(10, 15, ""), cmd_remove("gm-3")] {
+            assert!(cmd.starts_with("!botcamp "), "{cmd}");
+        }
+    }
+
     /// As `jsonOf` writes a spot (`near`, inside the radius). Integers, name last, no y.
     const SPOT: &str = concat!(
         r#"BC {"o":"near","i":"gm-3","zn":101,"x":-120,"z":88,"r":40,"#,
@@ -1271,7 +1284,8 @@ mod tests {
         assert!(apply_camp(&mut listed, &second));
         assert_eq!(listed.spots.len(), 2, "the same list op appends");
 
-        let circles = map_circles(&listed.spots, 102, [100.0, 200.0], 2.0, [10.0, 20.0, 256.0, 256.0], 256.0, [0.0, 0.0]);
+        let circles =
+            map_circles(&listed.spots, 102, [100.0, 200.0], 2.0, [10.0, 20.0, 256.0, 256.0], 256.0, [0.0, 0.0]);
         assert_eq!(circles.len(), 2);
         assert!(!circles[0].1, "off is still drawn");
         // player (100, 200), spot x 10 z -5, s = 2, span 256, area origin (10, 20)
@@ -1285,7 +1299,8 @@ mod tests {
         let here = map_circles(&listed.spots, 101, [0.0, 0.0], 1.0, [0.0, 0.0, 100.0, 100.0], 100.0, [4.0, -3.0]);
         assert!(here.is_empty(), "another zone is not drawn");
 
-        let [x, y, rad] = map_circle(110.0, 200.0, 10.0, 100.0, 200.0, 2.0, [10.0, 20.0, 256.0, 256.0], 256.0, [4.0, -3.0]);
+        let [x, y, rad] =
+            map_circle(110.0, 200.0, 10.0, 100.0, 200.0, 2.0, [10.0, 20.0, 256.0, 256.0], 256.0, [4.0, -3.0]);
         // unpanned at (158, 148), pan subtracts (4, -3)
         assert!((x - 154.0).abs() < 0.01 && (y - 151.0).abs() < 0.01 && (rad - 20.0).abs() < 0.01, "{x} {y} {rad}");
     }
@@ -1298,10 +1313,8 @@ mod tests {
         assert_eq!(view.spots.len(), 1, "a note does not drop the spot");
         assert!(view.status.contains("CAMP_SPOTS is off"));
 
-        let empty = NOTE.replace(
-            "CAMP_SPOTS is off. Bots are using the built spots only.",
-            "No camp spot in this zone.",
-        );
+        let empty =
+            NOTE.replace("CAMP_SPOTS is off. Bots are using the built spots only.", "No camp spot in this zone.");
         apply_camp(&mut view, &empty);
         assert!(view.spots.is_empty());
         assert_eq!(view.status, "No camp spot in this zone.");
@@ -1401,9 +1414,8 @@ mod tests {
         );
         assert!(parse_botcamp(cut_b).is_none());
         assert!(hide_from_log(cut_b));
-        let cut_d = concat!(
-            r#"BC {"o":"near","i":"gm-1","zn":1,"x":0,"z":0,"r":40,"lo":1,"hi":3,"k":"gm","on":true,"d":1"#
-        );
+        let cut_d =
+            concat!(r#"BC {"o":"near","i":"gm-1","zn":1,"x":0,"z":0,"r":40,"lo":1,"hi":3,"k":"gm","on":true,"d":1"#);
         assert!(parse_botcamp(cut_d).is_none(), "dist 1 cut from 12 or 120 is not a distance");
         assert!(hide_from_log(cut_d));
         // The same digits, finished, then the name: that count is real.
@@ -1476,8 +1488,8 @@ mod tests {
         let (now, later) = paced(&press_camp(1, None, 18, 22, "creek").lines);
         assert_eq!(now.as_deref(), Some("/say !botcamp add 18 22 creek --json"));
         assert!(later.is_none(), "the list is not the next packet");
-        assert_eq!(paced(&[ "!pos".into() ]).0.as_deref(), Some("/say !pos"));
-        assert!(paced(&[ "!pos".into() ]).1.is_none());
+        assert_eq!(paced(&["!pos".into()]).0.as_deref(), Some("/say !pos"));
+        assert!(paced(&["!pos".into()]).1.is_none());
     }
 
     #[test]
