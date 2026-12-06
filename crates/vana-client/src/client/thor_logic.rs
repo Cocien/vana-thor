@@ -1911,7 +1911,7 @@ pub fn scan_fresh(age: std::time::Duration) -> bool {
 }
 
 /// Extra seconds a list stays drawn past [`SCAN_TTL_SECS`] (the next scan's round trip).
-pub const SCAN_GRACE_SECS: u64 = 3;
+pub const SCAN_GRACE_SECS: u64 = 6; // 0.3.9 review: covers a slow mobile round trip plus a late IDLE frame
 
 #[cfg(test)]
 mod tests {
@@ -2865,7 +2865,7 @@ mod tests {
         assert_eq!(SCAN_TTL_SECS, 20);
         assert!(scan_fresh(std::time::Duration::from_secs(19)));
         assert!(scan_fresh(std::time::Duration::from_secs(20)));
-        assert!(scan_fresh(std::time::Duration::from_millis(20_001)) && !scan_fresh(std::time::Duration::from_millis(23_001)));
+        assert!(scan_fresh(std::time::Duration::from_millis(20_001)) && !scan_fresh(std::time::Duration::from_millis(26_001)));
         assert!(!scan_fresh(std::time::Duration::from_secs(30)));
         assert!(!scan_fresh(std::time::Duration::from_secs(60)));
     }

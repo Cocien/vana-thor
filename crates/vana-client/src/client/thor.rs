@@ -996,7 +996,8 @@ fn scan_nm_dots<'a>(
 }
 
 /// The scan list is still drawn: not empty, and it last changed (`Scan::changed`, stamped when the list arrives)
-/// within [`thor_logic::SCAN_TTL_SECS`], whether or not the map was open then.
+/// within [`thor_logic::SCAN_TTL_SECS`] + [`thor_logic::SCAN_GRACE_SECS`] (or a track holds auto scans), whether or
+/// not the map was open then.
 #[cfg(target_os = "android")]
 fn scan_fresh(w: &super::World) -> bool {
     scan_fresh_at(&w.scan, Instant::now())
@@ -1004,8 +1005,10 @@ fn scan_fresh(w: &super::World) -> bool {
 
 #[cfg(any(test, target_os = "android"))]
 fn scan_fresh_at(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
+    // 0.3.9 review: while a track holds auto scans the list cannot refresh, so it stays drawn (no TTL) until the
+    // track ends; otherwise TTL + grace.
     !scan.entries.is_empty()
-        && scan.changed.is_some_and(|t| super::thor_logic::scan_fresh(now.saturating_duration_since(t)))
+        && (track_held(scan, now) || scan.changed.is_some_and(|t| super::thor_logic::scan_fresh(now.saturating_duration_since(t))))
 }
 
 /// The zone actors (id >> 24 == 1) in the entity list, shown or not: a hidden, untargetable or dead NM still there
