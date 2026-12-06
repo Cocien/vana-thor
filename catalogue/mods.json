@@ -993,13 +993,13 @@
       "files": [
         {
           "path": "init.lua",
-          "sha256": "3b46dad97bf70515aa416abebe800854f9cddbcc0c1fb8c254afd216f36ae12e",
-          "size": 8136,
+          "sha256": "2bc5c58198750d8bc851a185f270fc91ce5c284c0a348f279df15c17d4a5668b",
+          "size": 8576,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/exit-markers/init.lua"
         },
         {
           "path": "mod.toml",
-          "sha256": "d963730e6eb5d3dcd9d4090241bc96e26d753b4bea32c77c993308601d55641d",
+          "sha256": "6b3891152f0dabc9f9a27e0e3c17cd57ea61637e94dc0deb4324882221272b2c",
           "size": 1084,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/exit-markers/mod.toml"
         }
@@ -1007,7 +1007,7 @@
       "id": "exit-markers",
       "kind": "lua",
       "name": "Exit Markers",
-      "version": "1.1.1"
+      "version": "1.1.2"
     },
     {
       "authors": [],

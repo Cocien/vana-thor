@@ -76,19 +76,21 @@ local function columns(i, z)
   if not fl then
     fl = {}
     local function at(k) return lerp(a, b, l > 0 and ts[k] / l or 0) end
-    -- Each column's floor: the first one below a yalm above the box's middle. game.floor falls back to the nearest
-    -- surface, which inside a wall at a gate's sides is above where we ask (the wall's top): not a floor. A column
-    -- without one asks again from the box's top (ground rising across the box, a ramp or stairs).
+    -- Each column's floor: the first surface below a yalm above the box's middle. game.floor(x, z, y) looks down
+    -- from 2 above y (where feet at y settle), so we pass 2 below that point: else a roof just above it comes back
+    -- ahead of the floor. game.floor falls back to the nearest surface, which inside a wall at a gate's sides is
+    -- above the point (the wall's top): not a floor. A column without one takes the first surface up from the point
+    -- within the box (ground rising across the box, a ramp or stairs), so a roof over it is not taken either.
     local from, top = z.centre.y - 1, z.centre.y - z.size.y / 2
     local found, high = {}, {}
     for k = 1, #ts do
       local p = at(k)
-      local v = game.floor(p.x, p.z, from)
+      local v = game.floor(p.x, p.z, from + 2)
       if v and v >= from then
         found[k] = v
       else
-        v = game.floor(p.x, p.z, top)
-        if v and v >= top then found[k], high[k] = v, true end
+        local hit = game.raycast({ x = p.x, y = from, z = p.z }, { x = p.x, y = top, z = p.z })
+        if hit then found[k], high[k] = hit.y, true end
       end
     end
     -- A box can be wider than the way through, its ends in the walls, whose slopes and ledges are no floor (Windurst
@@ -174,6 +176,8 @@ local function refresh()
   local p = game.player()
   if settings.get("on") and p and p.pos then
     local range, col, style = settings.get("range"), colour(), settings.get("style") or "Outline"
+    -- Clients before draw.quad (1.0.16 and older) can't draw a curtain: they show the outline.
+    if not draw.quad then style = "Outline" end
     local was = shown
     shown = {}
     for i, z in ipairs(game.zone_lines()) do

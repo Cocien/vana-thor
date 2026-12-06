@@ -1,9 +1,9 @@
 -- Exit Markers: Outline draws the footprint and posts only; Curtain draws a still sheet along the box's long middle,
--- set on the floor under each column once per zone line (it stays put as we move; the road, not a wall's ledge or a post
--- on it), clear at the ground line, the top and both ends, its rows rising for every height; a zone line shown stays
--- shown 10 yalms past the range.
+-- set on the floor under each column once per zone line (it stays put as we move; the road, not a wall's ledge, a post
+-- on it or a roof over it), clear at the ground line, the top and both ends, its rows rising for every height; a zone
+-- line shown stays shown 10 yalms past the range; without draw.quad it draws the outline.
 
-E, tick, lines, quads, floors, ramp, wall, shape = {}, nil, {}, {}, 0, false, false, nil
+E, tick, lines, quads, asks, ramp, wall, shape = {}, nil, {}, {}, 0, false, false, nil
 S = { on = true, style = "Outline", height = 3, range = 60 }
 settings = { get = function(k) return S[k] end }
 events = { on = function(n, f) E[n] = f end }
@@ -14,6 +14,21 @@ draw = {
   remove = function(id) lines[id], quads[id] = nil, nil end,
 }
 local me = { x = 0, y = -5, z = 0 }
+-- The surfaces over x (heights, y down). Inside the walls past x 14 the only one is a wall's top: above a yalm over
+-- the box's middle (not a floor) and below the box's top (taken only when no column has a floor from the middle).
+local function surfaces(x)
+  if shape then return shape(x) end
+  if wall and x < 7 then
+    -- The box reaches into a wall at its low-x side: a ledge 1.9 above the road, below a yalm over the middle.
+    return { -1.9 }
+  end
+  if ramp then
+    -- Ground rising 0.5 a yalm from x 4: past x 8 it is above a yalm over the box's middle, past x 12 above its top.
+    return { -0.5 * (x - 4) }
+  end
+  if x > 14 then return { -3 } end
+  return { 0.25 * x / 16 }
+end
 game = {
   player = function() return { pos = me } end,
   -- One box 12 long (x) by 2 deep (z), its floor at y 0 (y down: it reaches 4 up from 2 below).
@@ -23,24 +38,28 @@ game = {
       corners = { { x = 4, y = 2, z = -1 }, { x = 16, y = 2, z = -1 }, { x = 16, y = 2, z = 1 }, { x = 4, y = 2, z = 1 } },
     } }
   end,
-  -- Inside the walls past x 14 the nearest surface is a wall's top: above where we ask from a yalm over the box's
-  -- middle (not a floor), and below the box's top (taken only when no column has a floor from the middle).
+  -- As the client's (Ground::settle): the highest surface from 2 above y down; else the lowest from 2 below y up to
+  -- 13; else the nearest.
   floor = function(x, z, y)
-    floors = floors + 1
-    assert(y == -2 or y == -4, "the floor asked from " .. y .. ", not a yalm above the box's middle or its top")
-    if shape then return shape(x) end
-    if wall and x < 7 then
-      -- The box reaches into a wall at its low-x side: a ledge 1.9 above the road, below where we ask from.
-      return -1.9
+    asks = asks + 1
+    assert(y == 0, "the floor asked from " .. y .. ", not 2 below a yalm above the box's middle")
+    local down, up, near
+    for _, h in ipairs(surfaces(x)) do
+      if h >= y - 2 and h < y + 50 and (not down or h < down) then down = h end
+      if h <= y + 2 and h > y - 13 and (not up or h > up) then up = h end
+      if not near or math.abs(h - y) < math.abs(near - y) then near = h end
     end
-    if ramp then
-      -- Ground rising 0.5 a yalm from x 4: past x 10 it is above a yalm over the box's middle.
-      local g = -0.5 * (x - 4)
-      if g >= y then return g end
-      return nil
+    return down or up or near
+  end,
+  -- Straight up or down only: the surface nearest `a` strictly between `a` and `b` (as the client's).
+  raycast = function(a, b)
+    asks = asks + 1
+    assert(a.x == b.x and a.z == b.z, "not a vertical ray")
+    local lo, hi, best = math.min(a.y, b.y), math.max(a.y, b.y), nil
+    for _, h in ipairs(surfaces(a.x)) do
+      if h > lo and h < hi and (not best or math.abs(h - a.y) < math.abs(best - a.y)) then best = h end
     end
-    if x > 14 then return -3 end
-    return 0.25 * x / 16
+    if best then return { x = a.x, y = best, z = a.z, distance = math.abs(best - a.y) } end
   end,
 }
 load(TEST.source("init.lua"), "@init.lua")()
@@ -54,7 +73,7 @@ S.style = "Curtain"
 E.settings_changed()
 assert(count(lines) == 0, "Curtain left the outline")
 assert(count(quads) > 0, "Curtain drew nothing")
-local sampled = floors
+local sampled = asks
 assert(sampled > 0, "Curtain never asked for the floor")
 local top, peak = math.huge, 0
 for _, q in pairs(quads) do
@@ -82,7 +101,7 @@ local before = {}
 for id, q in pairs(quads) do before[id] = q.corners[1].y end
 me.y = -2
 tick()
-assert(floors == sampled, "the floor was asked again as we moved")
+assert(asks == sampled, "the floor was asked again as we moved")
 for id, q in pairs(quads) do assert(before[id] == q.corners[1].y, "the curtain moved as we moved") end
 
 -- Every Curtain Height keeps its rows rising (no fold drawn twice over itself).
@@ -122,10 +141,10 @@ tick()
 
 -- A new zone asks again; off draws nothing.
 E.zone_change()
-assert(floors == 2 * sampled, "a new zone kept the old floors")
+assert(asks == 2 * sampled, "a new zone kept the old floors")
 
--- Ground rising across the box: the high end's columns found from the box's top, following the slope (to x 12,
--- where it reaches the box's top).
+-- Ground rising across the box: the high end's columns found going up from a yalm over the box's middle, following
+-- the slope until it reaches the box's top at x 12.
 ramp = true
 E.zone_change()
 local bottom = {}
@@ -137,7 +156,7 @@ for _, q in pairs(quads) do
 end
 for k, y in pairs(bottom) do
   local x = tonumber(k)
-  if x <= 12 then
+  if x < 12 then
     assert(math.abs(y + 0.5 * (x - 4)) < 1e-6, ("the curtain's foot at x %.1f is at %.2f, not on the ramp"):format(x, y))
   end
 end
@@ -170,22 +189,46 @@ on("a wall's ledge", function(x) return 0.25 * math.max(7, math.min(x, 14)) / 16
 wall = false
 
 -- A post on the road at the box's middle: the road either side wins, the post's column takes its neighbour's floor.
-shape = function(x) return math.abs(x - 10) < 1e-6 and -1.9 or 0 end
+shape = function(x) return { math.abs(x - 10) < 1e-6 and -1.9 or 0 } end
 on("a post", function() return 0 end)
 
 -- The road found only from the box's top (above where we ask from the middle) from x 8, a wall's slope found from the
 -- middle below x 8: the longer road wins.
-shape = function(x) return x < 8 and -1.0 or -3 end
+shape = function(x) return { x < 8 and -1.0 or -3 } end
 on("a road found from the top", function() return -3 end)
 
 -- The road to x 11, no floor from x 12 to 14, a wall's slope past it: the gap ends the road, the slope is not kept.
 shape = function(x)
-  if x <= 11 then return 0 end
-  if x < 15 then return nil end
-  return -1.6
+  if x <= 11 then return { 0 } end
+  if x < 15 then return {} end
+  return { -1.6 }
 end
 on("a gap before a wall", function() return 0 end)
+
+-- A roof over the whole line inside the box, 0.5 under its top (1.5 above a yalm over its middle): the curtain stands
+-- on the ground, not on the roof.
+shape = function() return { -3.5, 0 } end
+on("a roof", function() return 0 end)
+
+-- Ground rising across the box under a roof inside it: the high end's columns follow the ramp up to the roof.
+shape = function(x)
+  local g = -0.5 * (x - 4)
+  if g > -3.9 then return { -3.9, g } end
+  return { -3.9 }
+end
+on("a ramp under a roof", function(x) return math.max(-3.9, -0.5 * (x - 4)) end)
 shape = nil
+
+-- A client without draw.quad (1.0.16 and older): Curtain and Both draw the outline and never call it.
+local quad = draw.quad
+draw.quad = nil
+for _, style in ipairs({ "Curtain", "Both" }) do
+  S.style = style
+  E.settings_changed()
+  assert(count(lines) == 8 and count(quads) == 0, style .. " without draw.quad did not draw the outline alone")
+end
+draw.quad, S.style = quad, "Curtain"
+
 S.on = false
 tick()
 assert(count(quads) == 0 and count(lines) == 0, "off still draws")

@@ -210,6 +210,8 @@ draw.quad("sheet", {
 
 Remember that `y` points down: a smaller `y` is higher.
 
+Older clients have no `draw.quad`; a mod listed in the catalogue checks for it (`if draw.quad then ... end`).
+
 ## `draw.text`
 
 ```lua

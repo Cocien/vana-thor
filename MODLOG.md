@@ -25535,9 +25535,9 @@ are skipped (test help_zone_only_for_a_zone).
 - Exit Markers 1.1.0 adds Marker Style (Outline, the old look and still the default; Curtain; Both) and Curtain Height
   (1..8 yalms, 3). A curtain is one sheet standing along each zone line box's long middle: columns at most 1 yalm
   apart, each set on the floor under it once per zone line and zone (so it never moves as we walk), rows from the
-  floor (clear) to 0.6 up (brightest, half the colour's alpha; 0.4 for heights under 3, so a bump between columns cuts
-  the sheet where it is still faint) to the height (clear), and
-  3 yalms of fade at both ends. No texture and no animation. The idea is VanaCore's zonelines=fill; nothing of its
+  floor (clear) to the bright row (half the colour's alpha, 0.2 x the height up, kept between 0.4 and 0.6, so a bump
+  between columns cuts the sheet where it is still faint) to 0.45 x the height (at least 0.1 over the bright row; 0.4
+  of its alpha) to the height (clear), and 3 yalms of fade at both ends. No texture and no animation. The idea is VanaCore's zonelines=fill; nothing of its
   code was used.
 - The floor: `game.floor` from a yalm above the box's middle. It falls back to the nearest surface, which for a column
   inside a gate's wall is the wall's top above us (South Gustaberg's Bastok Markets gate: -5.14 against the road's
@@ -25582,3 +25582,23 @@ are skipped (test help_zone_only_for_a_zone).
 - Tests: exit-markers/tests/curtain.lua adds a box that reaches into a wall with a ledge below where we ask, a post on
   the road at the box's middle, a road found only from the box's top beside a wall found from the middle, and a gap
   before a wall's slope (the post and the gap fail on the first cut of this fix).
+
+## Exit Markers 1.1.2: curtains under a roof, older clients (ours, not retail; 2026-12-05)
+
+From lenonk's review of the upstream copy (lenonk/vana-client#429).
+- A roof over a zone line hid the floor. `game.floor(x, z, y)` is `Ground::settle`, whose search runs down from 2
+  above y and keeps the topmost face, so asked from a yalm above the box's middle a roof up to 2 yalms above that point
+  came back ahead of the floor and was dropped as "above the point"; with every column like that, the second pass
+  from the box's top took the roof and the sheet stood on it, inside the rock. Now the first pass asks from 2 below
+  the point (the search starts at it), and a column with nothing below the point takes the first surface going up from
+  it within the box (`game.raycast`: ground rising across the box), so a roof inside the box is not taken either.
+  Limit: neither lookup knows which way a face points, so under a closed solid (a ramp built as a block, its bottom
+  face on the road) the sheet would stand on the bottom face; not seen at the gates checked.
+- Clients without `draw.quad` (released ones up to 1.0.16) draw Curtain and Both as Outline: calling it there raised
+  every refresh until the client suspended the mod, and in Both left the outline behind. docs/modding/reference/draw.md
+  says older clients have no `draw.quad`.
+- lua::draw::tests::quad builds its own VM (`Manifest::default()`, `Vm::new`, `api::install`) instead of loading the
+  exit-markers folder; lua/mod.rs's tests module is private again.
+- Tests: exit-markers/tests/curtain.lua's floor mock now follows `Ground::settle` (down from y - 2 topmost, else up,
+  else nearest) and `game.raycast` (strictly between the ends); adds a roof over the whole line (fails on 1.1.1: the
+  foot at -3.50), a ramp under a roof, and Curtain and Both without `draw.quad`.
