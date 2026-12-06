@@ -1,4 +1,4 @@
-# vana-thor 0.3.9
+# vana-thor 0.3.10
 
 vana-thor is a fork of [vana-client](https://github.com/lenonk/vana-client) (via
 [arusiasotto's Android port](https://github.com/arusiasotto/vana-client)) for the **AYN Thor** dual-screen handheld.
@@ -9,12 +9,17 @@ This is the first public release. It includes everything from the 0.1–0.3 test
 
 ## What's new in 0.3.x
 
+**0.3.10**
+- **Auto Wide Scan is off for a new install.** Turning it on shows a warning, because some servers treat automatic
+  scanning as botting. A saved setting is kept.
+- The Camps tab says it needs a server running the [lsb-bots](https://github.com/lenonk/lsb-bots) module.
+- The NM names and swipe-typing words are regenerated from public LandSandBoat data.
+- The APK carries its licence and third-party notices, with full licence texts, under `assets/licenses/`.
+
 **0.3.9**
 - Wide Scan results stay on the companion map for 20 seconds, with a short grace for the next scan's round trip, and
   stay drawn while a track is running.
-- **Auto Wide Scan** steps are now 15 s, 20 s or Off (a saved 30 s becomes 20 s). It is **off for a new install**,
-  and turning it on shows a warning, because some servers treat automatic scanning as botting. A setting you already
-  had is kept.
+- **Auto Wide Scan** steps are now 15 s, 20 s or Off (a saved 30 s becomes 20 s).
 
 **0.3.7–0.3.8**
 - **Auto Wide Scan** on the Map tab: Wide Scan runs by itself while the Map tab shows. It never runs during events,
@@ -24,7 +29,7 @@ This is the first public release. It includes everything from the 0.1–0.3 test
   Wide Scan range with their distance.
 - **GM page**: buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`,
   `!setweather`, …), with a second tap for world-changing ones. Only useful for a character with GM rights.
-- **Camps tab**: mark, list and switch bot camp spots on servers running the **lsb-bots** module (it sends
+- **Camps tab**: mark, list and switch bot camp spots on servers running the [lsb-bots](https://github.com/lenonk/lsb-bots) module (it sends
   `!botcamp`). Spots are drawn on the map.
 
 **0.3.5–0.3.6**
@@ -53,15 +58,15 @@ starts the game on the top screen when a launcher on the bottom one opens it.
 
 ## Install
 
-1. Download `vana-thor-0.3.9.apk` below and check its SHA-256:
+1. Download `vana-thor-0.3.10.apk` below and check its SHA-256:
 
    ```
-   <sha256>  vana-thor-0.3.9.apk
+   <SHA-256 PLACEHOLDER: fill in at release>  vana-thor-0.3.10.apk
    ```
 
-   (`sha256sum vana-thor-0.3.9.apk` on Linux, `Get-FileHash vana-thor-0.3.9.apk` in PowerShell.)
+   (`sha256sum vana-thor-0.3.10.apk` on Linux, `Get-FileHash vana-thor-0.3.10.apk` in PowerShell.)
 2. On the Thor, open the APK and allow your browser or file manager to install apps if Android asks. Or over USB:
-   `adb install -r vana-thor-0.3.9.apk`.
+   `adb install -r vana-thor-0.3.10.apk`.
 3. First start: grant **All files access** (the game files are read from shared storage), then point it at the game
    files. You need FINAL FANTASY XI's files from **your own** Square Enix installation; the first-start screen can
    open PlayOnline's download page for the installer, unpack an installer you downloaded, or use an existing
@@ -80,7 +85,7 @@ The APK is signed with vana-thor's own key. Its certificate's SHA-256 is:
 91d9f2cf97793e185727489af28a8c4b4f341453480cd2118c06cc53fb537721
 ```
 
-Check it with `apksigner verify --print-certs vana-thor-0.3.9.apk` (Android SDK build-tools). The certificate is
+Check it with `apksigner verify --print-certs vana-thor-0.3.10.apk` (Android SDK build-tools). The certificate is
 vana-thor's own key; its subject reads "Vana Client" for historical reasons. Later releases are signed with the
 same key, so they install over this one.
 

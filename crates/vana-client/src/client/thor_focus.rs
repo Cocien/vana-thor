@@ -170,6 +170,8 @@ pub struct FocusIn {
     pub chat_jump: bool,
     pub chat_find: bool,
     pub chat_tab_scroll: f32,
+    /// The Camps page's lsb-bots note has a row of its own (it did not fit beside the level band).
+    pub camp_note_row: bool,
 }
 
 impl Default for FocusIn {
@@ -206,6 +208,7 @@ impl Default for FocusIn {
             chat_jump: false,
             chat_find: false,
             chat_tab_scroll: 0.0,
+            camp_note_row: false,
         }
     }
 }
@@ -916,8 +919,14 @@ fn gm_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
 }
 
 fn camp_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_page::SpotHit]) {
-    let (header, actions) =
-        super::thor_page::camp_buttons(layout.body, layout.target, layout.gap, page.list_scroll, spots);
+    let (header, actions) = super::thor_page::camp_buttons(
+        layout.body,
+        layout.target,
+        layout.gap,
+        page.list_scroll,
+        spots,
+        page.camp_note_row,
+    );
     for b in header {
         push(out, Wid::Camp(b.id), b.rect);
     }

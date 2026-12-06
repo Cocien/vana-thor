@@ -65,24 +65,62 @@ android {
             useLegacyPackaging true
         }
     }
+}
 
-    // vana-thor: the licence and notice files ship inside the APK, under assets/licenses/.
-    sourceSets {
-        main {
-            assets.srcDir(layout.buildDirectory.dir("generated/vana-notices").get().asFile)
+// vana-thor: the licence and notice files ship inside the APK, under assets/licenses/. Every file is required: a
+// missing one fails the build rather than shipping an APK without its notices.
+abstract class VanaNotices extends DefaultTask {
+    /** Name in assets/licenses/ -> source file. */
+    @Input
+    abstract MapProperty<String, String> getNotices()
+
+    @InputFiles
+    @PathSensitive(PathSensitivity.NAME_ONLY)
+    abstract ConfigurableFileCollection getSources()
+
+    @OutputDirectory
+    abstract DirectoryProperty getOutputDir()
+
+    @TaskAction
+    void copyNotices() {
+        def missing = notices.get().findAll { name, path -> !new File(path).isFile() }
+        if (!missing.isEmpty()) {
+            throw new GradleException("vanaNotices: missing licence files: " + missing.values().join(", "))
         }
+        def dir = outputDir.get().dir("licenses").asFile
+        project.delete(outputDir.get().asFile)
+        dir.mkdirs()
+        notices.get().each { name, path -> new File(dir, name).bytes = new File(path).bytes }
     }
 }
 
-def vanaNotices = tasks.register("vanaNotices", Copy) {
-    def repo = rootProject.file("..")
-    from(new File(repo, "LICENSE"))
-    from(new File(repo, "THIRD_PARTY_NOTICES.md"))
-    from(new File(repo, "tools/SCOWL-COPYRIGHT"))
-    from(new File(repo, "docs/THIRD_PARTY_CRATES.md"))
-    into(layout.buildDirectory.dir("generated/vana-notices/licenses"))
+def vanaNoticeFiles = [
+    "LICENSE"                    : "LICENSE",
+    "THIRD_PARTY_NOTICES.md"     : "THIRD_PARTY_NOTICES.md",
+    "SCOWL-COPYRIGHT"            : "tools/SCOWL-COPYRIGHT",
+    "THIRD_PARTY_CRATES.md"      : "docs/THIRD_PARTY_CRATES.md",
+    "RUST-CRATES.txt"            : "licenses/RUST-CRATES.txt",
+    "Apache-2.0.txt"             : "licenses/Apache-2.0.txt",
+    "ML-KIT.txt"                 : "licenses/ML-KIT.txt",
+    "OFL-FiraSans.txt"           : "crates/vana-client/assets/fonts/OFL-FiraSans.txt",
+    "OFL-Inter.txt"              : "crates/vana-client/assets/fonts/OFL-Inter.txt",
+    "OFL-JetBrainsMono.txt"      : "crates/vana-client/assets/fonts/OFL-JetBrainsMono.txt",
+    "SMAA-LICENSE.txt"           : "crates/vana-client/src/render/smaa/LICENSE.txt",
+    "FidelityFX-LICENSE.txt"     : "crates/vana-client/vendor/fidelityfx/LICENSE.txt",
+    "UnRAR-license.txt"          : "patches/unrar_sys/vendor/unrar/license.txt",
+].collectEntries { name, rel -> [(name): new File(rootProject.file(".."), rel).absolutePath] }
+
+def vanaNotices = tasks.register("vanaNotices", VanaNotices) {
+    notices.set(vanaNoticeFiles)
+    // Only the files that exist: a missing one is reported by the task itself, not as a Gradle input error.
+    sources.from(vanaNoticeFiles.values().collect { new File(it) }.findAll { it.isFile() })
 }
-preBuild.dependsOn vanaNotices
+
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(vanaNotices, { it.outputDir })
+    }
+}
 
 dependencies {
     implementation "androidx.core:core:1.13.1"

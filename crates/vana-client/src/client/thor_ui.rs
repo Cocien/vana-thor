@@ -432,6 +432,8 @@ pub struct Model {
     refresh_wait: Option<super::thor_page::RefreshWait>,
     /// Spot ids in the order their buttons were first drawn. A hit stores the index, not the row.
     spot_slots: Vec<String>,
+    /// The Camps page drew its lsb-bots note on a row of its own (no room beside the level band).
+    camp_note_row: bool,
     /// How many times this frame's slot pass has reclaimed. Tests check it stays at one per pass.
     #[cfg(test)]
     reclaim_n: u32,
@@ -656,6 +658,7 @@ impl Model {
             say_hold: None,
             refresh_wait: None,
             spot_slots: Vec::new(),
+            camp_note_row: false,
             #[cfg(test)]
             reclaim_n: 0,
         }
@@ -3698,6 +3701,7 @@ impl Model {
             chat_jump: self.chat.follow.fresh > 0,
             chat_find: self.chat.find,
             chat_tab_scroll: self.chat.tab_scroll,
+            camp_note_row: self.camp_note_row,
         }
     }
 
@@ -5452,18 +5456,31 @@ impl Model {
         let scroll = self.scroll;
         let mut cy = 0.0_f32;
         let band = format!("Levels {}–{}", self.camp_lo, self.camp_hi);
+        // Camps works only on a server with the lsb-bots module: the note sits beside the band when it fits whole,
+        // else on its own row below it (camp_buttons is told, so the buttons' hits move with it).
+        let band = fit_label(gu, &band, view[2] - 8.0);
+        let needs = super::thor_page::CAMPS_NEEDS;
+        let note_x = view[0] + 4.0 + gu.text_width(&band) + 12.0;
+        let beside = view[0] + view[2] - 4.0 - note_x >= gu.text_width(needs);
+        if self.camp_note_row == beside {
+            self.camp_note_row = !beside;
+            self.hits_stale = true;
+        }
         if row_in(view, cy, t, scroll) {
             let y = view[1] + cy - scroll + (t - 16.0).max(0.0) / 2.0;
-            gu.companion_text(&fit_label(gu, &band, view[2] - 8.0), view[0] + 4.0, y, 0, YELLOW);
-            // Beside the band: Camps works only on a server with the lsb-bots module.
-            let x = view[0] + 4.0 + gu.text_width(&band) + 12.0;
-            let room = view[0] + view[2] - 4.0 - x;
-            if room >= 24.0 {
-                let needs = fit_label(gu, super::thor_page::CAMPS_NEEDS, room);
-                gu.companion_text(&needs, x, y, 0, GREY);
+            gu.companion_text(&band, view[0] + 4.0, y, 0, YELLOW);
+            if beside {
+                gu.companion_text(needs, note_x, y, 0, GREY);
             }
         }
         cy += t;
+        if !beside {
+            if row_in(view, cy, t, scroll) {
+                let y = view[1] + cy - scroll + (t - 16.0).max(0.0) / 2.0;
+                gu.companion_text(&fit_label(gu, needs, view[2] - 8.0), view[0] + 4.0, y, 0, GREY);
+            }
+            cy += t;
+        }
         let name = if self.camp_name.is_empty() { "Name".to_string() } else { self.camp_name.clone() };
         let header = [
             (0u8, "Refresh".to_string()),
@@ -6980,7 +6997,7 @@ mod tests {
     }
 
     #[test]
-    fn thor_public_auto_scan_is_off_for_a_fresh_config_and_a_saved_value_is_kept() {
+    fn auto_scan_is_off_for_a_fresh_config_and_a_saved_value_is_kept() {
         assert_eq!(crate::config::Config::default().thor_auto_scan, 0);
         assert_eq!(Model::new().auto_scan, 0, "the button shows Off before the config is read");
         assert_eq!(thor_logic::auto_scan_label(0), "Scan Off");
@@ -6997,7 +7014,7 @@ mod tests {
     }
 
     #[test]
-    fn thor_public_turning_auto_scan_on_shows_the_botting_warning() {
+    fn turning_auto_scan_on_shows_the_botting_warning() {
         assert!(thor_logic::AUTO_SCAN_WARNING.contains("botting"));
         let mut cfg = crate::config::Config::default();
         let mut m = Model::new();
@@ -7121,7 +7138,7 @@ mod tests {
         m.ask_text.clear();
         m.open_ask(None, thor_page::Ask::CampName, String::new());
         assert!(m.chat_word.is_empty(), "the prompt's word does not end up in chat");
-        // THOR-NITS8: and it is carried into the new prompt, not lost with the first one.
+        // And it is carried into the new prompt, not lost with the first one.
         assert_eq!(m.ask_text, "hey");
         assert!(m.ink_text.is_empty());
 
@@ -7148,7 +7165,7 @@ mod tests {
     }
 
     #[test]
-    fn thor_nits8_a_second_prompt_keeps_the_first_prompts_word() {
+    fn a_second_prompt_keeps_the_first_prompts_word() {
         let mut m = Model::new();
         m.handwriting = true;
         m.companion_up = true;
@@ -7182,7 +7199,7 @@ mod tests {
     }
 
     #[test]
-    fn thor_nits8_a_camp_name_asked_on_gm_lands_on_camps_as_a_tab_change() {
+    fn a_camp_name_asked_on_gm_lands_on_camps_as_a_tab_change() {
         // Asked on GM: Camps opens as a tab change does, at its top and refreshed.
         let mut m = Model::new();
         m.tab = thor_logic::GM_TAB;
@@ -7215,7 +7232,7 @@ mod tests {
     }
 
     #[test]
-    fn thor_nits8_a_spot_tap_in_a_stale_batch_lands() {
+    fn a_spot_tap_in_a_stale_batch_lands() {
         let screen = [1240u32, 1080];
         let density = 2.0;
         let sl = thor_logic::screen_layout(screen, density);
@@ -7240,7 +7257,7 @@ mod tests {
     }
 
     #[test]
-    fn thor_nits8_the_sort_hint_strip_is_not_the_row_beneath() {
+    fn the_sort_hint_strip_is_not_the_row_beneath() {
         let mut m = Model::new();
         let list = [0.0, 100.0, 400.0, 300.0];
         m.hits.push((list, Kind::List));

@@ -1156,11 +1156,19 @@ fn step_buttons(view: [f32; 4], cy: f32, scroll: f32, t: f32, gap: f32, down: u8
 
 /// Camp header buttons, then each spot's actions. `Btn.id` is the spot's stable slot.
 /// A built spot (`gm` false) is On/Off only.
-pub fn camp_buttons(body: [f32; 4], target: f32, gap: f32, scroll: f32, spots: &[SpotHit]) -> (Vec<Btn>, Vec<Btn>) {
+/// `note_row`: the lsb-bots note takes its own row under the level band, so the buttons start a row lower.
+pub fn camp_buttons(
+    body: [f32; 4],
+    target: f32,
+    gap: f32,
+    scroll: f32,
+    spots: &[SpotHit],
+    note_row: bool,
+) -> (Vec<Btn>, Vec<Btn>) {
     let status_h = target.min(body[3]);
     let view = content_view(body, gap, status_h);
     let t = target;
-    let cy = t;
+    let cy = if note_row { t * 2.0 } else { t };
     let (mut cy, header) = flow_ids(view, cy, scroll, t, gap, &[0, 1, 2, 3, 4, 5, 6]);
     let wide = view[2] >= t * 4.0 + gap * 3.0;
     let mut actions = Vec::new();
@@ -1200,12 +1208,26 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
-    fn thor_public_camps_label_names_the_server_module_its_commands_need() {
+    fn camps_label_names_the_server_module_its_commands_need() {
         assert!(CAMPS_NEEDS.contains("lsb-bots"));
         assert!(CAMPS_NEEDS.contains("!botcamp"));
         // Every command the tab sends is that module's.
         for cmd in [REFRESH.to_string(), cmd_add(10, 15, ""), cmd_remove("gm-3")] {
             assert!(cmd.starts_with("!botcamp "), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn camps_note_on_its_own_row_moves_every_button_down_one_row() {
+        let hits = [SpotHit { slot: 0, gm: true }];
+        let body = [0.0, 0.0, 400.0, 800.0];
+        let (h0, a0) = camp_buttons(body, 36.0, 4.0, 0.0, &hits, false);
+        let (h1, a1) = camp_buttons(body, 36.0, 4.0, 0.0, &hits, true);
+        assert_eq!((h0.len(), a0.len()), (h1.len(), a1.len()));
+        for (a, b) in h0.iter().chain(&a0).zip(h1.iter().chain(&a1)) {
+            assert_eq!((a.id, a.sub), (b.id, b.sub));
+            assert_eq!(b.rect[1] - a.rect[1], 36.0);
+            assert_eq!((a.rect[0], a.rect[2], a.rect[3]), (b.rect[0], b.rect[2], b.rect[3]));
         }
     }
 
@@ -1568,7 +1590,7 @@ mod tests {
     #[test]
     fn a_built_spot_shows_only_on_off() {
         let hits = [SpotHit { slot: 0, gm: false }, SpotHit { slot: 4, gm: true }];
-        let (_, actions) = camp_buttons([0.0, 0.0, 400.0, 800.0], 36.0, 4.0, 0.0, &hits);
+        let (_, actions) = camp_buttons([0.0, 0.0, 400.0, 800.0], 36.0, 4.0, 0.0, &hits, false);
         let built: Vec<u8> = actions.iter().filter(|b| b.id == 0).map(|b| b.sub).collect();
         let gm: Vec<u8> = actions.iter().filter(|b| b.id == 4).map(|b| b.sub).collect();
         assert_eq!(built, vec![0], "no radius and no remove on a built spot");
@@ -1636,7 +1658,7 @@ mod tests {
         assert_eq!(said(true, line, None, None), Said::Handled);
         // The unchanged say never reached the gate: textcmd refused it.
         assert_eq!(said(false, line, Some(line), None), Said::Blocked);
-        // THOR-NITS8: a rewrite into nothing, or into another say the gate never saw, sent nothing either.
+        // A rewrite into nothing, or into another say the gate never saw, sent nothing either.
         assert_eq!(said(false, line, Some(""), None), Said::Blocked);
         assert_eq!(said(false, line, Some("   "), None), Said::Blocked);
         assert_eq!(said(false, line, Some("/say !pos 1"), None), Said::Blocked);

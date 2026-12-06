@@ -470,7 +470,7 @@ pub(super) fn after_frame(
     Some(Instant::now() + next)
 }
 
-/// THOR-AUTOSCAN: while the companion's Map tab shows, Wide Scan runs by itself every `secs` (config
+/// Auto Wide Scan: while the companion's Map tab shows, Wide Scan runs by itself every `secs` (config
 /// `thor_auto_scan`), silently: no window, no busy strip, the map's scanlist untouched. No scan while tracking.
 #[cfg(target_os = "android")]
 fn auto_scan_tick(
@@ -1012,7 +1012,7 @@ fn scan_fresh(w: &super::World) -> bool {
 
 #[cfg(any(test, target_os = "android"))]
 fn scan_fresh_at(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
-    // 0.3.9 review: while a track holds auto scans the list cannot refresh, so it stays drawn (no TTL) until the
+    // While a track holds auto scans the list cannot refresh, so it stays drawn (no TTL) until the
     // track ends; otherwise TTL + grace.
     !scan.entries.is_empty()
         && (track_held(scan, now)
@@ -2252,7 +2252,7 @@ mod tests {
         assert!(scan.silent, "the list end leaves the map's scanlist alone");
         assert!(!scan.busy, "no busy strip on the top screen");
         // The server's first answer: the new list replaces the old one, placed from where it was asked, with the
-        // R2 dot rules starting over.
+        // scan-dot rules starting over.
         scan.on_state(1);
         assert_eq!(scan.origin, (10.0, -20.0));
         assert!(scan.entries.is_empty() && scan.seen.is_empty() && scan.generation != generation);

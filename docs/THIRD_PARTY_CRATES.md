@@ -1,28 +1,21 @@
 # Rust crates in the Android build
 
-The Rust crates compiled into the vana-thor APK (`libvana_client.so`), with the licence each crate declares in its
-`Cargo.toml`. Every crate ships its full licence text in its own source package; where a crate offers a choice
-(`MIT OR Apache-2.0`), vana-thor uses it under any one of them.
+The Rust crates compiled into the vana-thor APK (`libvana_client.so`), with the licence each crate declares
+in its `Cargo.toml`. Where a crate offers a choice (`MIT OR Apache-2.0`), vana-thor uses it under any one of
+them. The full licence texts are in [licenses/RUST-CRATES.txt](../licenses/RUST-CRATES.txt), which the APK
+carries under `assets/licenses/`.
 
-Generated offline from `Cargo.lock` with:
+Both files are generated offline from `Cargo.lock` by `python3 tools/gen_crate_licenses.py` (after
+`cargo fetch --target aarch64-linux-android`), which keeps the normal and build dependencies reachable from
+`vana-client` (dev-dependencies left out). Run it again after a dependency change.
 
-```
-cargo metadata --offline --locked --format-version 1 --filter-platform aarch64-linux-android
-```
+Four crates are patched copies: `winit` and `unrar_sys` are vendored under `patches/`, and `gpu-allocator`
+and `cpal` come from forks pinned in the workspace `Cargo.toml`. `unrar_sys` builds RARLAB's UnRAR source,
+which is under the UnRAR licence (`patches/unrar_sys/vendor/unrar/license.txt`): it may be used to extract
+RAR archives but not to re-create the RAR compression algorithm.
 
-keeping the normal and build dependencies reachable from `vana-client` (dev-dependencies left out). To regenerate
-this list, or to collect the full licence texts, run the same command, or use
-[`cargo about`](https://github.com/EmbarkStudios/cargo-about) (`cargo install cargo-about`, then
-`cargo about generate about.hbs`) for a single file with every licence text.
-
-Four crates are patched copies: `winit` and `unrar_sys` are vendored under `patches/` (their licence files are
-beside them), and `gpu-allocator` and `cpal` come from forks pinned in the workspace `Cargo.toml`. `unrar_sys`
-builds RARLAB's UnRAR source, which is under the UnRAR licence (`patches/unrar_sys/vendor/unrar/license.txt`):
-it may be used to extract RAR archives but not to re-create the RAR compression algorithm.
-
-`epaint_default_fonts` embeds egui's fallback fonts: Ubuntu Light (Ubuntu Font Licence 1.0), Noto Emoji (SIL OFL
-1.1), Hack (MIT plus the Bitstream Vera licence) and a subset of emoji-icon-font (MIT). Their texts are in that
-crate's `fonts/` directory.
+`epaint_default_fonts` embeds egui's fallback fonts: Ubuntu Light (Ubuntu Font Licence 1.0), Noto Emoji (SIL
+OFL 1.1), Hack (MIT plus the Bitstream Vera licence) and a subset of emoji-icon-font (MIT).
 
 309 crates.
 

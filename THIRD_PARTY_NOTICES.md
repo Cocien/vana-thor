@@ -5,8 +5,11 @@ by [arusiasotto](https://github.com/arusiasotto/vana-client). vana-client is und
 in [LICENSE](LICENSE) ("Copyright (c) 2026 Lenon Kitchens"). vana-thor's own changes are released under the same
 licence.
 
-The parts below come from other people and keep their own licences. Release APKs carry this file, `LICENSE`,
-`SCOWL-COPYRIGHT` and the Rust crate list under `assets/licenses/`.
+The parts below come from other people and keep their own licences. Release APKs carry the full texts under
+`assets/licenses/`: this file, `LICENSE`, `SCOWL-COPYRIGHT`, the three font OFL texts, the SMAA, FidelityFX and
+UnRAR licences, `Apache-2.0.txt` (AndroidX, winit), `ML-KIT.txt` (ML Kit's terms), and the Rust crates' list
+(`THIRD_PARTY_CRATES.md`) with every crate's licence text (`RUST-CRATES.txt`). The same files are in this repository
+(most under `licenses/`).
 
 FINAL FANTASY XI and its names, characters and data are the property of Square Enix. vana-thor is an unofficial fan
 project, not affiliated with, endorsed by or supported by Square Enix. No game files are included; the app reads
@@ -276,18 +279,20 @@ and Australian word list.  It is under the following copyright:
 
 ## LandSandBoat data (NM, item, spell and zone names)
 
-[LandSandBoat](https://github.com/LandSandBoat/server) is an open-source FINAL FANTASY XI server emulator, licensed
-under the GNU General Public License v3.0.
+[LandSandBoat](https://github.com/LandSandBoat/server) is an open-source FINAL FANTASY XI server emulator.
 
-Two generated files in vana-thor hold facts and names taken from LandSandBoat's data files:
+Only facts and names were extracted from LandSandBoat's data: monster, item, spell and zone names, and zone and
+monster ids. No LandSandBoat code and no creative text from it is included. The generated files are distributed
+under vana-thor's MIT licence. They are:
 
 - `crates/vana-client/src/client/nmcat_data.rs`: notable monster names, their zone ids and server entity ids, from
-  LandSandBoat's `data/zones/*/mobs.yaml` (see `tools/gen_nmcat.py`). The companion map uses it to label NMs.
+  LandSandBoat mob data (`data/zones/*/mobs.yaml`; see `tools/gen_nmcat.py`). The companion map uses it to label
+  NMs.
 - the FFXI part of `crates/vana-client/src/client/swipe_words.txt`: the words of item, spell and zone names from
-  LandSandBoat's `sql/item_basic.sql`, `sql/spell_list.sql` and `sql/zone_settings.sql` (see
+  LandSandBoat's `sql/item_basic.sql`, `data/spells.yaml` and `sql/zone_settings.sql` (see
   `tools/gen_swipe_words.py`), plus NM names from the file above.
 
-No LandSandBoat code is included. The names themselves are Square Enix's.
+The names themselves are Square Enix's.
 
 ## Fonts
 
@@ -315,7 +320,8 @@ The in-game text is drawn with the game's own font, read from your FFXI files at
   Inc. ([LICENSE.txt](crates/vana-client/vendor/fidelityfx/LICENSE.txt)).
 - **DLSSNR-RDNA3** (`engine/vendor/dlssnr-rdna3/`, desktop upscaler engine only): MIT, with the FSR1 shader licence
   beside it ([LICENSE](engine/vendor/dlssnr-rdna3/LICENSE)).
-- **winit** (`patches/winit/`, patched for Android input): Apache-2.0 ([LICENSE](patches/winit/LICENSE)).
+- **winit** (`patches/winit/`, patched for Android input): Apache-2.0 ([LICENSE](patches/winit/LICENSE), also
+  [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt)).
 - **UnRAR** (`patches/unrar_sys/vendor/unrar/`, used to unpack the game installer): the UnRAR licence
   ([license.txt](patches/unrar_sys/vendor/unrar/license.txt)). Its source here carries Android build fixes, so as
   that licence requires, its paragraph 2 is reproduced in full:
@@ -335,18 +341,21 @@ The in-game text is drawn with the game's own font, read from your FFXI files at
 ## Android libraries
 
 - **AndroidX Core** (`androidx.core:core`): Apache License 2.0, Copyright The Android Open Source Project.
-  <https://developer.android.com/jetpack/androidx>, <https://www.apache.org/licenses/LICENSE-2.0>
+  <https://developer.android.com/jetpack/androidx>; the licence text is
+  [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
 - **Google ML Kit Digital Ink Recognition** (`com.google.mlkit:digital-ink-recognition`) and the Google Play
   services libraries it brings in: used under the [ML Kit Terms of Service](https://developers.google.com/ml-kit/terms)
-  and the Google APIs Terms of Service. It powers the optional Handwriting (beta) input, which is off by default.
+  and the Google APIs Terms of Service ([licenses/ML-KIT.txt](licenses/ML-KIT.txt)). It powers the optional Handwriting (beta) input, which is off by default.
   When it is turned on and Write is first opened, the recognition model is downloaded from Google; ink is
   recognised on the device. ML Kit's start-up provider and its usage-upload backend are removed from the
   app's manifest; Google Play services may still report anonymous usage.
-- The Kotlin standard library and other transitive dependencies of these libraries are under the Apache License 2.0.
+- These libraries bring in further dependencies (the Kotlin standard library, under Apache-2.0, and Google Play
+  services libraries, under Google's terms above).
 
 ## Rust crates
 
 The native library is built from about 300 Rust crates, almost all under MIT and/or Apache-2.0 (others: BSD,
-ISC, Zlib, Unicode-3.0, MPL-2.0, CDLA-Permissive-2.0, OFL/Ubuntu font licences). The full list with each crate's
-version and declared licence, and how to regenerate it or collect the licence texts, is in
-[docs/THIRD_PARTY_CRATES.md](docs/THIRD_PARTY_CRATES.md).
+ISC, Zlib, Unicode-3.0, MPL-2.0, CDLA-Permissive-2.0, OFL/Ubuntu font licences). The list with each crate's
+version and declared licence is in [docs/THIRD_PARTY_CRATES.md](docs/THIRD_PARTY_CRATES.md), and every crate's
+licence text is in [licenses/RUST-CRATES.txt](licenses/RUST-CRATES.txt). Both are generated by
+`tools/gen_crate_licenses.py`.

@@ -7,16 +7,18 @@ The FFXI part is regenerated here, the same way tools/gen_nmcat.py regenerates N
   - NM names from crates/vana-client/src/client/nmcat_data.rs
   - zone names from the client's warp-helper place list and the LandSandBoat
     zone_settings.sql (same names the client shows)
-  - spell and item names from LandSandBoat's spell_list.sql and item_basic.sql
-    (the client reads the same names from the DATs)
+  - item names from LandSandBoat's sql/item_basic.sql, and spell names from its
+    data/spells.yaml (or sql/spell_list.sql in a checkout from before spells moved
+    to YAML); the client reads the same names from the DATs
   - job names, abbreviations, and the chat words players actually type
 
-The LandSandBoat SQL directory (the `sql/` folder of a LandSandBoat checkout,
-https://github.com/LandSandBoat/server) is required: pass it with --lsb-sql or set LSB_SQL_DIR.
-Pass --no-lsb-sql to build without item, spell and LSB zone names (a smaller list).
+A LandSandBoat checkout (https://github.com/LandSandBoat/server) is required: pass its root
+with --lsb or set LSB_DIR. Pass --no-lsb to build without item, spell and LSB zone names
+(a smaller list). --lsb-sql DIR (or LSB_SQL_DIR) still works and names the checkout's sql/
+directory; it is deprecated.
 
-    python3 tools/gen_swipe_words.py --lsb-sql path/to/server/sql
-    LSB_SQL_DIR=path/to/server/sql python3 tools/gen_swipe_words.py
+    python3 tools/gen_swipe_words.py --lsb path/to/LandSandBoat
+    LSB_DIR=path/to/LandSandBoat python3 tools/gen_swipe_words.py
 
 Writes crates/vana-client/src/client/swipe_words.txt
 """
@@ -109,7 +111,41 @@ def load_english() -> dict:
     return words
 
 
-def load_ffxi(words: dict, server: "pathlib.Path | None") -> None:
+def yaml_spell_names(text: str) -> list:
+    """Spell keys from LandSandBoat's data/spells.yaml: each `  name:` entry under `spells:` that has an `id:`.
+
+    A small line reader for that file's fixed layout (two-space keys, four-space fields), so no YAML library.
+    """
+    names = []
+    inside = False
+    current = None
+    for line in text.splitlines():
+        if line.startswith("spells:"):
+            inside = True
+            continue
+        if not inside:
+            continue
+        if re.match(r"^\S", line):
+            break
+        key = re.match(r"^  ([a-z0-9_]+):\s*$", line)
+        if key:
+            current = key.group(1)
+            continue
+        if current and re.match(r"^    id:\s+\d+", line):
+            names.append(current)
+            current = None
+    return names
+
+
+def spell_source(lsb: pathlib.Path) -> "pathlib.Path | None":
+    """data/spells.yaml, else the older sql/spell_list.sql."""
+    for path in (lsb / "data" / "spells.yaml", lsb / "sql" / "spell_list.sql"):
+        if path.is_file():
+            return path
+    return None
+
+
+def load_ffxi(words: dict, lsb: "pathlib.Path | None") -> None:
     for name, abbr in JOBS:
         add(words, name, 60000)
         add(words, abbr, 70000)
@@ -121,14 +157,16 @@ def load_ffxi(words: dict, server: "pathlib.Path | None") -> None:
     if PLACES.is_file():
         for m in QUOTED.finditer(PLACES.read_text(errors="replace")):
             add(words, m.group(1), 20000)
-    if server is None:
+    if lsb is None:
         return
-    spells = server / "spell_list.sql"
-    items = server / "item_basic.sql"
-    zones = server / "zone_settings.sql"
-    if spells.is_file():
-        for m in SPELL.finditer(spells.read_text(errors="replace")):
-            add(words, m.group(1).replace("_", " "), 25000)
+    spells = spell_source(lsb)
+    items = lsb / "sql" / "item_basic.sql"
+    zones = lsb / "sql" / "zone_settings.sql"
+    if spells is not None:
+        text = spells.read_text(errors="replace")
+        names = yaml_spell_names(text) if spells.suffix == ".yaml" else [m.group(1) for m in SPELL.finditer(text)]
+        for name in names:
+            add(words, name.replace("_", " "), 25000)
     if items.is_file():
         for m in ITEM.finditer(items.read_text(errors="replace")):
             add(words, m.group(1).replace("_", " "), 6000)
@@ -140,27 +178,39 @@ def load_ffxi(words: dict, server: "pathlib.Path | None") -> None:
 def parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Write the companion keyboard's swipe word list (swipe_words.txt).")
     ap.add_argument(
-        "--lsb-sql",
-        default=os.environ.get("LSB_SQL_DIR"),
-        help="the sql/ directory of a LandSandBoat checkout, holding spell_list.sql, item_basic.sql and "
-        "zone_settings.sql (or set LSB_SQL_DIR); required unless --no-lsb-sql",
+        "--lsb",
+        default=os.environ.get("LSB_DIR"),
+        help="the root of a LandSandBoat checkout (holding sql/ and data/), or set LSB_DIR; "
+        "required unless --no-lsb",
     )
     ap.add_argument(
+        "--lsb-sql",
+        default=os.environ.get("LSB_SQL_DIR"),
+        help="deprecated: the checkout's sql/ directory (or LSB_SQL_DIR); use --lsb",
+    )
+    ap.add_argument(
+        "--no-lsb",
         "--no-lsb-sql",
+        dest="no_lsb",
         action="store_true",
         help="build without LandSandBoat's item, spell and zone names",
     )
     args = ap.parse_args()
-    if args.no_lsb_sql:
-        args.lsb_sql = None
-    elif not args.lsb_sql:
-        ap.error("give --lsb-sql DIR (or set LSB_SQL_DIR), or pass --no-lsb-sql")
+    if args.no_lsb:
+        args.lsb = None
+        return args
+    if args.lsb:
+        lsb = pathlib.Path(args.lsb).expanduser()
+    elif args.lsb_sql:
+        lsb = pathlib.Path(args.lsb_sql).expanduser().resolve().parent
     else:
-        sql = pathlib.Path(args.lsb_sql).expanduser()
-        missing = [f for f in ("spell_list.sql", "item_basic.sql", "zone_settings.sql") if not (sql / f).is_file()]
-        if missing:
-            ap.error(f"{sql} lacks {', '.join(missing)}: is it LandSandBoat's sql/ directory?")
-        args.lsb_sql = sql
+        ap.error("give --lsb DIR (the LandSandBoat checkout, or set LSB_DIR), or pass --no-lsb")
+    missing = [f"sql/{f}" for f in ("item_basic.sql", "zone_settings.sql") if not (lsb / "sql" / f).is_file()]
+    if spell_source(lsb) is None:
+        missing.append("data/spells.yaml (or sql/spell_list.sql)")
+    if missing:
+        ap.error(f"{lsb} lacks {', '.join(missing)}: is it a LandSandBoat checkout?")
+    args.lsb = lsb
     return args
 
 
@@ -168,7 +218,7 @@ def main() -> None:
     args = parse_args()
     words = load_english()
     english = len(words)
-    load_ffxi(words, args.lsb_sql)
+    load_ffxi(words, args.lsb)
     lines = [
         "# Generated by tools/gen_swipe_words.py. Do not edit.",
         "# English: SCOWL 2020.12.07, Copyright 2000-2018 by Kevin Atkinson and the copyrights in",

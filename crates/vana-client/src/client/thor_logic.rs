@@ -7,9 +7,9 @@ const MIN_MM: f32 = 7.0;
 pub const TAB_COUNT: u32 = 9;
 /// Chat sits on the bottom edge, next to Keyboard.
 pub const CHAT_TAB: u8 = 7;
-/// GM commands (THOR6), in the bottom row's old "GM" slot.
+/// GM commands, in the bottom row's old "GM" slot.
 pub const GM_TAB: u8 = 6;
-/// Camp spots (THOR6), last on the bottom row.
+/// Camp spots, last on the bottom row.
 pub const CAMPS_TAB: u8 = 8;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
@@ -1913,7 +1913,7 @@ pub fn scan_fresh(age: std::time::Duration) -> bool {
 }
 
 /// Extra seconds a list stays drawn past [`SCAN_TTL_SECS`] (the next scan's round trip).
-pub const SCAN_GRACE_SECS: u64 = 6; // 0.3.9 review: covers a slow mobile round trip plus a late IDLE frame
+pub const SCAN_GRACE_SECS: u64 = 6; // Covers a slow mobile round trip plus a late IDLE frame
 
 #[cfg(test)]
 mod tests {
@@ -2442,9 +2442,9 @@ mod tests {
         assert!((chip_slop_px(0.0) - 8.0).abs() < 0.01, "a bad density still has a real slop");
     }
 
-    /// THOR4R2: the search keyboard, gear stats, the external-site line, and party rows.
+    /// Narrow and short panels: the search keyboard, gear stats, the external-site line, and party rows.
     #[test]
-    fn thor4r2_layouts_hold() {
+    fn small_panel_layouts_hold() {
         let sizes = [[1240u32, 1080], [1080, 1240], [1920, 1080], [1080, 1920], [800, 480], [720, 720]];
         for density in [2.0_f32, 2.5, 3.0] {
             for px in sizes {

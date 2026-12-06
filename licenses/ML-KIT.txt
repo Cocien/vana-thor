@@ -1,0 +1,14 @@
+Google ML Kit Digital Ink Recognition (com.google.mlkit:digital-ink-recognition)
+and the Google Play services libraries it uses
+
+vana-thor uses ML Kit for its optional Handwriting (beta) input, which is off by
+default. ML Kit is provided by Google under the ML Kit Terms of Service:
+
+    https://developers.google.com/ml-kit/terms
+
+and the Google APIs Terms of Service:
+
+    https://developers.google.com/terms
+
+When Handwriting is on and Write is first opened, the recognition model is
+downloaded from Google. Ink is recognised on the device.

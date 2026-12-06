@@ -28,7 +28,7 @@ The bottom screen has these tabs:
 | **Chat** | The chat log with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts, a find filter and Reply. |
 | **Wiki** | [BG-Wiki](https://www.bg-wiki.com/) in a page on this screen, with the quests and missions from your log as quick links. Ads and trackers are filtered out. BG-Wiki describes retail; your server can differ. |
 | **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. |
-| **Camps** | Mark, list and switch bot camp spots. **Needs a server running the lsb-bots module**: it sends `!botcamp` commands, which standard LandSandBoat does not have. |
+| **Camps** | Mark, list and switch bot camp spots. **Needs a server running the [lsb-bots](https://github.com/lenonk/lsb-bots) module**: it sends `!botcamp` commands, which standard LandSandBoat does not have. |
 
 The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen, and are drawn
 like the game's own menus. Taps on the bottom screen stay there: they never move your character or reach the game.
@@ -96,7 +96,7 @@ Point the build at them with the standard environment variables: `ANDROID_HOME` 
 
 ```
 release/build-android-apk.sh                                   # debug-signed, for quick tests
-VANA_ANDROID_APK_VARIANT=release VANA_ANDROID_RELEASE_TAG=thor-0.3.9 \
+VANA_ANDROID_APK_VARIANT=release VANA_ANDROID_RELEASE_TAG=thor-0.3.10 \
   release/build-android-apk.sh                                 # release build
 ```
 
@@ -111,8 +111,9 @@ releases, so uninstall the official one first (which removes its settings).
 
 Host tests for the companion: `cargo test -p vana-client --lib --no-default-features thor`.
 
-The generated data files can be rebuilt with `tools/gen_nmcat.py` and `tools/gen_swipe_words.py`; each needs
-LandSandBoat data passed on the command line (see `--help`).
+The generated data files can be rebuilt with `tools/gen_nmcat.py` and `tools/gen_swipe_words.py --lsb <checkout>`;
+each needs LandSandBoat data passed on the command line (see `--help`). After a dependency change, run
+`tools/gen_crate_licenses.py` to refresh the crate licence list and texts.
 
 ## Testing on the device
 
@@ -149,13 +150,15 @@ the bottom screen is drawing.
 - [vana-client](https://github.com/lenonk/vana-client) by lenonk, and its Android port by
   [arusiasotto](https://github.com/arusiasotto/vana-client). Both are under the [MIT License](LICENSE), which this
   fork keeps unchanged; vana-thor's own changes are under the same licence.
-- [LandSandBoat](https://github.com/LandSandBoat/server), the server these clients talk to. The NM names, zone ids
-  and entity ids in `nmcat_data.rs`, and the item, spell and zone names in the swipe word list, are derived from
-  LandSandBoat's data files (GPL-3.0).
+- [LandSandBoat](https://github.com/LandSandBoat/server), the server these clients talk to. Only facts and names
+  were extracted from its data: the monster, item, spell and zone names and the zone and monster ids in
+  `nmcat_data.rs` and the swipe word list. No LandSandBoat code or creative text is included, and these generated
+  files are distributed under vana-thor's MIT licence.
 - The English swipe words come from [SCOWL](http://wordlist.aspell.net/) by Kevin Atkinson and the lists it draws
   on; its full notice is in [tools/SCOWL-COPYRIGHT](tools/SCOWL-COPYRIGHT).
 - Fonts, Android libraries (AndroidX, Google ML Kit) and Rust crates keep their own licences: see
-  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Release APKs carry those notices under `assets/licenses/`.
+  [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Release APKs carry those notices and the full licence texts
+  under `assets/licenses/`.
 
 This is an unofficial fan project, not affiliated with, endorsed by or supported by Square Enix. FINAL FANTASY is a
 registered trademark of Square Enix Holdings Co., Ltd. No game files are included: the app reads them from your own

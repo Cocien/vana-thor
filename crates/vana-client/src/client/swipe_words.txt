@@ -140,12 +140,22 @@ absolve	3000
 absolved	3000
 absolves	3000
 absorb	80000
+absorbacc	25000
+absorbagi	25000
+absorbattri	25000
+absorbchr	25000
+absorbdex	25000
 absorbed	20000
 absorbent	6000
 absorber	6000
 absorbing	20000
 absorbingshield	6000
+absorbint	25000
+absorbmnd	25000
 absorbs	20000
+absorbstr	25000
+absorbtp	25000
+absorbvit	25000
 abstain	3000
 abstains	3000
 abstract	20000
@@ -198,6 +208,7 @@ academy	3000
 acantha	6000
 acanthashavers	6000
 acanthatorque	6000
+acc	25000
 accede	3000
 acceded	3000
 accedes	3000
@@ -420,7 +431,7 @@ acubenshelm	6000
 acuex	6000
 acuity	6000
 acuitybelt	6000
-acumen	6000
+acumen	25000
 acumenring	6000
 acute	20000
 acutely	3000
@@ -681,6 +692,7 @@ aeolus	6000
 aeolusarrow	6000
 aera	25000
 aeraii	25000
+aeraiii	25000
 aerial	20000
 aerials	3000
 aern	12000
@@ -804,6 +816,7 @@ aggressive	20000
 aggressor	12000
 aggressorantlion	12000
 aghast	3000
+agi	25000
 agile	6000
 agilegorget	6000
 agilemantle	6000
@@ -966,6 +979,8 @@ ajar	3000
 ajari	6000
 ajase	6000
 ajax	6000
+ajido	25000
+ajidomarujido	25000
 ajja	6000
 ajjaaxe	6000
 ajjabow	6000
@@ -990,6 +1005,7 @@ akash	12000
 akasha	6000
 akashachaps	6000
 akaso	6000
+akbel	25000
 aketon	6000
 akhty	12000
 akin	20000
@@ -1257,7 +1273,7 @@ altars	3000
 altdorfs	6000
 altdorfsearring	6000
 altedour	12000
-altep	6000
+altep	25000
 altepa	20000
 alter	100000
 alteration	20000
@@ -1806,8 +1822,9 @@ anusgages	6000
 anusgaiters	6000
 anustiara	6000
 anutorque	6000
-anvil	6000
+anvil	25000
 anvilix	12000
+anvillightning	25000
 anvils	3000
 anwig	6000
 anwigsalade	6000
@@ -2833,6 +2850,7 @@ atones	3000
 atoning	3000
 atoyac	6000
 atramenterrane	6000
+atramentous	25000
 atrocities	20000
 atrocity	20000
 atrophy	12000
@@ -2896,10 +2914,12 @@ attracting	20000
 attraction	20000
 attractive	100000
 attracts	20000
+attri	25000
 attribute	20000
 attributed	20000
 attributes	20000
 attributing	20000
+attunement	25000
 attuner	6000
 atzintli	6000
 atzintlinecklace	6000
@@ -3779,6 +3799,7 @@ barters	3000
 bartholomews	6000
 barthunder	80000
 barthundra	25000
+baruha	25000
 barvira	25000
 barvirus	80000
 barwater	80000
@@ -4935,7 +4956,8 @@ blindest	3000
 blindfish	6000
 blindga	25000
 blindii	25000
-blinding	6000
+blinding	25000
+blindingfulgor	25000
 blindknife	6000
 blindly	20000
 blindmoby	12000
@@ -4985,6 +5007,7 @@ blizzagav	25000
 blizzaja	25000
 blizzara	25000
 blizzaraii	25000
+blizzaraiii	25000
 blizzard	80000
 blizzardbrand	6000
 blizzardgloves	6000
@@ -5464,13 +5487,20 @@ boorbracelets	6000
 boorish	3000
 boors	3000
 boos	3000
-boost	20000
+boost	25000
+boostagi	25000
+boostchr	25000
+boostdex	25000
 boosted	3000
 booster	6000
 boosterearring	6000
 boosters	3000
 boosting	3000
+boostint	25000
+boostmnd	25000
 boosts	3000
+booststr	25000
+boostvit	25000
 boot	100000
 booted	3000
 bootee	3000
@@ -7509,6 +7539,7 @@ cerveliere	6000
 cervical	3000
 cessance	6000
 cessanceearring	6000
+cesspool	25000
 cest	6000
 cesti	6000
 cestus	6000
@@ -7758,7 +7789,7 @@ cheat	20000
 cheated	20000
 cheating	20000
 cheats	20000
-chebukki	12000
+chebukki	25000
 check	100000
 checked	100000
 checker	20000
@@ -8074,6 +8105,7 @@ chowing	3000
 chows	3000
 chozoron	6000
 chozoroncoselete	6000
+chr	25000
 christelle	12000
 christen	3000
 chrome	3000
@@ -10075,6 +10107,7 @@ crash	100000
 crashed	100000
 crashes	100000
 crashing	100000
+crashingthunder	25000
 crass	20000
 crasser	3000
 crassest	3000
@@ -10374,8 +10407,9 @@ cruder	3000
 crudest	3000
 crudesword	6000
 crudity	3000
-cruel	20000
+cruel	25000
 cruelheart	12000
+crueljoke	25000
 cruelly	3000
 cruelscythe	6000
 cruelspear	6000
@@ -10410,7 +10444,7 @@ crusaded	3000
 crusader	3000
 crusades	3000
 cruse	12000
-crush	20000
+crush	25000
 crushed	20000
 crushedkrause	12000
 crushers	6000
@@ -11613,7 +11647,7 @@ delve	3000
 delved	3000
 delves	3000
 delving	3000
-dem	20000
+dem	25000
 demagogues	6000
 demagoguessash	6000
 demand	100000
@@ -11917,6 +11951,7 @@ destroyed	100000
 destroyers	6000
 destroying	100000
 destroys	100000
+destruct	25000
 destruction	20000
 destructive	20000
 desuetia	20000
@@ -12027,6 +12062,7 @@ devyuheadhunter	12000
 dew	6000
 dewdrop	6000
 dewsilkcape	6000
+dex	25000
 dexterity	6000
 dexteritypotion	6000
 dextrose	12000
@@ -12740,9 +12776,11 @@ domestic	20000
 domesticators	6000
 domi	12000
 domicile	3000
+domina	25000
 dominance	6000
 dominanceearring	6000
 dominant	20000
+dominashantotto	25000
 dominate	20000
 dominated	20000
 dominates	20000
@@ -13221,7 +13259,6 @@ drying	20000
 dryness	3000
 drys	3000
 dsc	6000
-dshantotto	25000
 dual	20000
 dualism	6000
 dualismcollar	6000
@@ -14585,6 +14622,7 @@ entitling	100000
 entity	100000
 entois	6000
 entoistrousers	6000
+entomb	25000
 entrails	3000
 entrance	100000
 entrancing	6000
@@ -15063,8 +15101,8 @@ evolve	20000
 evolved	20000
 evolves	20000
 evolving	20000
-evryone	25000
-evryonegrudge	25000
+evryones	25000
+evryonesgrudge	25000
 evs	6000
 ewer	6000
 ewes	3000
@@ -15457,7 +15495,7 @@ factual	20000
 factually	20000
 faculties	20000
 faculty	20000
-fade	3000
+fade	25000
 faded	12000
 fadedcraklaw	12000
 fadedcrystal	6000
@@ -15872,7 +15910,7 @@ fences	3000
 fencing	6000
 fencingbracers	6000
 fencingdegen	6000
-fend	3000
+fend	25000
 fended	3000
 fender	20000
 fenders	20000
@@ -16216,6 +16254,7 @@ firagaiii	25000
 firagaiv	25000
 firagav	25000
 firaii	25000
+firaiii	25000
 firaja	25000
 firangi	6000
 fire	100000
@@ -16614,6 +16653,7 @@ flocked	3000
 flocking	3000
 flockring	6000
 flocks	3000
+floe	25000
 floestone	6000
 flog	3000
 flogged	3000
@@ -16758,7 +16798,7 @@ foamy	3000
 focal	6000
 focalor	12000
 focalorb	6000
-focus	20000
+focus	25000
 focuscollar	6000
 focused	3000
 focuses	3000
@@ -17200,7 +17240,7 @@ fragrock	6000
 frail	3000
 frailer	3000
 frailest	3000
-frailty	3000
+frailty	25000
 fraises	6000
 frame	100000
 framed	3000
@@ -17471,6 +17511,7 @@ fulfilled	20000
 fulfilling	20000
 fulfillment	6000
 fulgent	6000
+fulgor	25000
 fulgurante	6000
 full	100000
 fulla	6000
@@ -17629,7 +17670,7 @@ furthest	100000
 furtive	6000
 furtivegrip	6000
 furusumi	6000
-fury	6000
+fury	25000
 fus	6000
 fuscina	6000
 fuse	20000
@@ -17718,10 +17759,17 @@ gaiardasring	6000
 gaiety	3000
 gaily	3000
 gain	100000
+gainagi	25000
+gainchr	25000
+gaindex	25000
 gained	100000
 gainful	3000
 gaining	100000
+gainint	25000
+gainmnd	25000
 gains	100000
+gainstr	25000
+gainvit	25000
 gait	3000
 gaiters	6000
 gaits	3000
@@ -18215,15 +18263,31 @@ genuine	100000
 genuinely	20000
 genus	3000
 geo	70000
+geoacumen	25000
+geoagi	25000
+geoattunement	25000
+geobarrier	25000
 geoc	6000
+geochr	25000
 geocrystal	6000
 geode	6000
+geodex	25000
+geofade	25000
+geofend	25000
+geofocus	25000
+geofrailty	25000
+geofury	25000
 geographical	20000
 geography	20000
+geogravity	25000
+geohaste	25000
 geohelix	25000
 geohelixii	25000
 geohelixschema	6000
+geoint	25000
+geolanguor	25000
 geology	20000
+geomalaise	25000
 geomancer	60000
 geomancerdie	6000
 geomancy	12000
@@ -18235,6 +18299,20 @@ geomancysandals	6000
 geomancysluopan	12000
 geomancytunic	6000
 geometry	20000
+geomnd	25000
+geoparalysis	25000
+geopoison	25000
+geoprecision	25000
+georefresh	25000
+georegen	25000
+geoslip	25000
+geoslow	25000
+geostr	25000
+geotorpor	25000
+geovex	25000
+geovit	25000
+geovoidance	25000
+geowilt	25000
 gepkzip	12000
 geranium	3000
 gerbil	3000
@@ -19000,7 +19078,7 @@ gotten	100000
 gotyo	12000
 gotyomagenapper	12000
 goublefaupe	12000
-gouge	3000
+gouge	25000
 gouged	3000
 gouges	3000
 gouging	3000
@@ -19615,7 +19693,7 @@ gusher	3000
 gushers	3000
 gushes	3000
 gushing	3000
-gust	6000
+gust	25000
 gustaberg	20000
 gustabergfront	20000
 gustav	20000
@@ -21000,7 +21078,7 @@ holier	3000
 holiest	3000
 holiness	3000
 holing	3000
-holla	20000
+holla	25000
 holler	3000
 hollered	3000
 hollers	3000
@@ -21113,9 +21191,10 @@ honk	3000
 honked	3000
 honking	3000
 honks	3000
-honor	12000
+honor	25000
 honorary	20000
 honorbound	6000
+honormarch	25000
 honorsword	6000
 hoo	12000
 hood	6000
@@ -22215,6 +22294,11 @@ index	100000
 indexed	20000
 indexes	20000
 indexing	20000
+indi	25000
+indiacumen	25000
+indiagi	25000
+indiattunement	25000
+indibarrier	25000
 indicate	100000
 indicated	20000
 indicates	100000
@@ -22226,19 +22310,45 @@ indicator	20000
 indicators	20000
 indices	3000
 indich	12000
+indichr	25000
 indict	3000
 indicted	3000
 indictment	20000
 indicts	3000
+indidex	25000
+indifade	25000
+indifend	25000
+indifocus	25000
+indifrailty	25000
+indifury	25000
 indignation	6000
 indigo	6000
 indigomemosphere	6000
+indigravity	25000
+indihaste	25000
+indiint	25000
+indilanguor	25000
+indimalaise	25000
+indimnd	25000
+indiparalysis	25000
+indipoison	25000
+indiprecision	25000
 indirect	20000
 indirection	20000
 indirectly	20000
+indirefresh	25000
+indiregen	25000
+indislip	25000
+indislow	25000
+indistr	25000
+inditorpor	25000
+indivex	25000
 individual	100000
 individually	100000
 individuals	100000
+indivit	25000
+indivoidance	25000
+indiwilt	25000
 indolence	6000
 indolent	3000
 indomitable	12000
@@ -22568,6 +22678,7 @@ insurer	3000
 insurers	3000
 insures	3000
 insuring	3000
+int	25000
 intact	20000
 intake	20000
 intakes	3000
@@ -22749,7 +22860,7 @@ invidiatorque	6000
 invidiousness	6000
 invigorating	6000
 invigoratingcape	6000
-invincible	6000
+invincible	25000
 invisible	100000
 invisiblemantle	6000
 invisiblering	6000
@@ -22929,7 +23040,6 @@ ischyrossandworm	12000
 isgebind	12000
 isgebinds	6000
 isgebindsheart	6000
-ishielduc	25000
 ishikirimaru	6000
 ishis	6000
 ishtar	12000
@@ -23507,7 +23617,7 @@ juggles	3000
 juggling	3000
 juglan	6000
 juglanjumble	6000
-jugner	20000
+jugner	25000
 jugnerforest	20000
 jugnerforests	20000
 jugo	6000
@@ -23831,6 +23941,8 @@ karagozguanti	6000
 karagozmantle	6000
 karagozpantaloni	6000
 karagozscarpe	6000
+karaha	25000
+karahabaruha	25000
 karahas	6000
 karakul	6000
 karakulcap	6000
@@ -23907,6 +24019,8 @@ kayaking	3000
 kayaks	3000
 kayapa	6000
 kayapacape	6000
+kayeel	25000
+kayeelpayeel	25000
 kayeels	6000
 kaykaus	6000
 kaykausbliaut	6000
@@ -24453,6 +24567,8 @@ korrigansuit	6000
 korroloka	20000
 korrolokaleech	12000
 korrolokatunnel	20000
+koru	25000
+korumoru	25000
 koruri	6000
 koryukagemitsu	6000
 koschei	6000
@@ -24510,8 +24626,8 @@ kuftaltunnel	20000
 kugui	6000
 kuina	6000
 kujaku	6000
-kukki	12000
-kukkichebukki	12000
+kukki	25000
+kukkichebukki	25000
 kukkis	6000
 kukri	6000
 kuku	6000
@@ -24796,7 +24912,7 @@ language	100000
 languages	100000
 languid	3000
 languish	3000
-languor	3000
+languor	25000
 languors	3000
 lankier	3000
 lankiest	3000
@@ -25370,6 +25486,7 @@ liaisons	3000
 liar	3000
 liars	3000
 libation	6000
+libations	25000
 libeccio	6000
 libecciomantle	6000
 libel	20000
@@ -26074,8 +26191,6 @@ loyaltyearring	6000
 loyaltyring	6000
 lozenge	3000
 lozenges	3000
-ltng	25000
-ltngthrenodyii	25000
 lu	6000
 luaith	12000
 lubricant	6000
@@ -26356,11 +26471,9 @@ macing	3000
 mackerel	6000
 macoquetza	6000
 macrame	6000
-macro	12000
 macrocosmic	6000
 macrocosmicorb	6000
 macroplasm	12000
-macrotest	12000
 macuahuitl	6000
 macuil	6000
 macuilhorn	6000
@@ -26627,8 +26740,8 @@ makeups	3000
 makhila	6000
 makibishi	6000
 making	100000
-makki	12000
-makkichebukki	12000
+makki	25000
+makkichebukki	25000
 makkis	6000
 makora	6000
 makorameikogai	6000
@@ -26638,6 +26751,7 @@ malachitecrystal	6000
 maladies	3000
 malady	3000
 malagigis	6000
+malaise	25000
 malaria	3000
 malatrix	12000
 malatrixs	6000
@@ -27134,6 +27248,7 @@ marts	3000
 martyr	3000
 martyred	3000
 martyrs	3000
+marujido	25000
 marvel	3000
 marvelous	6000
 marvelouscheer	6000
@@ -27241,6 +27356,8 @@ matronly	3000
 matrons	6000
 matronsknife	6000
 mats	3000
+matsui	25000
+matsuip	25000
 matsya	6000
 matte	3000
 matted	3000
@@ -27354,7 +27471,7 @@ mb	80000
 mdomo	6000
 mdomoaxe	6000
 me	100000
-mea	20000
+mea	25000
 meadow	3000
 meadows	20000
 meadsweet	6000
@@ -27691,6 +27808,7 @@ merging	20000
 meridian	6000
 meridianring	6000
 meringue	3000
+meriph	25000
 meriphataud	20000
 merirosvo	6000
 merirosvoring	6000
@@ -27872,10 +27990,11 @@ migawariichi	25000
 mighrah	12000
 might	100000
 mightier	3000
-mighty	20000
+mighty	25000
 mightyaxe	6000
 mightybow	6000
 mightycudgel	6000
+mightyguard	25000
 mightyknife	6000
 mightylance	6000
 mightypatas	6000
@@ -28278,6 +28397,7 @@ mk	12000
 mligni	12000
 mlignivorgut	12000
 mmm	6000
+mnd	25000
 mnejing	25000
 mnejings	6000
 mnemonic	20000
@@ -28451,6 +28571,8 @@ moltedmantis	12000
 molten	12000
 moltenclot	12000
 moltenox	12000
+molting	25000
+moltingplumage	25000
 molva	6000
 molvamaul	6000
 moly	12000
@@ -28549,7 +28671,6 @@ moogleiris	6000
 mooglemasque	6000
 mooglememorandum	6000
 mooglepie	6000
-mooglerhapsody	25000
 mooglerod	6000
 moogles	6000
 mooglesacoche	6000
@@ -28702,6 +28823,7 @@ mortilox	12000
 mortiloxwartpaws	12000
 mortuary	3000
 mortuus	12000
+moru	25000
 morukakas	6000
 morukakasearring	6000
 mosaic	3000
@@ -29489,6 +29611,8 @@ necroplasm	12000
 necropolis	20000
 necropsyche	6000
 nectar	6000
+nectarous	25000
+nectarousdeluge	25000
 nee	12000
 need	100000
 needed	100000
@@ -30891,6 +31015,7 @@ oraclesrobe	6000
 oral	20000
 orals	3000
 oramix	12000
+oran	25000
 orange	20000
 orangeaulaittank	6000
 orangecake	6000
@@ -31580,7 +31705,8 @@ pallid	12000
 pallidpercy	12000
 pallikari	12000
 pallikarimammet	12000
-palling	3000
+palling	25000
+pallingsalvo	25000
 pallor	3000
 palls	3000
 palm	6000
@@ -31739,7 +31865,7 @@ parallel	100000
 parallels	20000
 paralyga	25000
 paralyna	80000
-paralysis	6000
+paralysis	25000
 paralysisarrow	6000
 paralyze	25000
 paralyzeii	25000
@@ -31864,6 +31990,7 @@ party	100000
 partyegg	6000
 partying	3000
 pascerpot	12000
+pashh	25000
 pashhow	20000
 pass	100000
 passable	3000
@@ -32010,6 +32137,7 @@ paxgrip	6000
 pay	100000
 payable	3000
 payed	100000
+payeel	25000
 payer	3000
 payers	3000
 paying	100000
@@ -33129,7 +33257,7 @@ plugged	20000
 plugging	20000
 plugs	20000
 plum	3000
-plumage	3000
+plumage	25000
 plumb	6000
 plumbago	6000
 plumbboots	6000
@@ -33272,9 +33400,10 @@ pokier	3000
 pokiest	3000
 poking	3000
 poky	3000
-polar	20000
+polar	25000
 polarfirsapling	6000
 polarity	3000
+polarroar	25000
 pole	20000
 polearm	6000
 poled	3000
@@ -33696,7 +33825,7 @@ precise	100000
 precisebelt	6000
 precisely	100000
 preciser	3000
-precision	20000
+precision	25000
 precisionbandana	6000
 preclude	3000
 predator	3000
@@ -34108,7 +34237,7 @@ promptitudesolea	6000
 promptly	100000
 prompts	20000
 proms	3000
-promy	25000
+promyvion	25000
 prone	100000
 prong	3000
 prongs	3000
@@ -34703,7 +34832,6 @@ quack	3000
 quacked	3000
 quacking	3000
 quacks	3000
-quad	25000
 quadav	12000
 quadavbackplate	6000
 quadavbackscale	6000
@@ -34715,9 +34843,9 @@ quadavfeticharms	6000
 quadavfetichhead	6000
 quadavfetichlegs	6000
 quadavhelm	6000
-quadcontinuum	25000
 quadrant	3000
 quadrastrike	25000
+quadratic	25000
 quagmire	12000
 quagmirepugil	12000
 quail	3000
@@ -35612,6 +35740,9 @@ rebutted	3000
 recall	100000
 recalled	20000
 recalling	20000
+recalljugner	25000
+recallmeriph	25000
+recallpashh	25000
 recallringjugner	6000
 recalls	20000
 recant	3000
@@ -36666,7 +36797,7 @@ rex	12000
 rhadamanthus	6000
 rhapsodes	6000
 rhapsodescape	6000
-rhapsody	25000
+rhapsody	6000
 rhapsodyshirt	6000
 rheic	6000
 rheicdirs	6000
@@ -36935,6 +37066,8 @@ robbery	3000
 robbing	3000
 robe	6000
 robed	3000
+robel	25000
+robelakbel	25000
 robes	3000
 robin	3000
 robing	3000
@@ -37757,6 +37890,7 @@ salve	6000
 salved	3000
 salves	3000
 salving	3000
+salvo	25000
 salvus	6000
 salvusmantle	6000
 sam	70000
@@ -38016,8 +38150,9 @@ saunaing	3000
 saunas	3000
 saunter	3000
 saunters	3000
-saurian	6000
+saurian	25000
 saurianhelm	6000
+saurianslide	25000
 sauromugue	20000
 sausage	6000
 sausageroll	6000
@@ -38359,7 +38494,8 @@ scoured	3000
 scourge	3000
 scourged	3000
 scourges	3000
-scouring	3000
+scouring	25000
+scouringspate	25000
 scourquix	12000
 scours	3000
 scout	3000
@@ -38719,9 +38855,10 @@ searched	100000
 searches	100000
 searching	100000
 seared	3000
-searing	6000
+searing	25000
 searingcape	6000
 searingsash	6000
+searingtempest	25000
 searobbercudgel	6000
 sears	3000
 seas	3000
@@ -38925,8 +39062,8 @@ seleniancap	6000
 selenite	6000
 self	100000
 selfbow	6000
+selfdestruct	25000
 selfish	20000
-selh	25000
 selhteus	25000
 selhteuss	6000
 selkit	12000
@@ -39940,10 +40077,11 @@ silencega	25000
 silences	3000
 silencing	6000
 silencingtube	6000
-silent	20000
+silent	25000
 silenter	3000
 silently	3000
 silents	3000
+silentstorm	25000
 silica	6000
 silicon	20000
 silk	12000
@@ -40515,7 +40653,7 @@ slickest	3000
 slicking	3000
 slicks	3000
 slid	20000
-slide	20000
+slide	25000
 slides	20000
 sliding	20000
 slight	100000
@@ -40677,7 +40815,7 @@ smartgrenade	6000
 smarting	3000
 smartly	3000
 smarts	3000
-smash	20000
+smash	25000
 smashcesti	6000
 smashed	20000
 smasher	6000
@@ -41438,7 +41576,7 @@ spas	3000
 spasm	3000
 spasms	3000
 spat	3000
-spate	3000
+spate	25000
 spatemaker	12000
 spatha	6000
 spatial	20000
@@ -41496,8 +41634,9 @@ specter	12000
 specters	6000
 specterworm	12000
 spectra	3000
-spectral	6000
+spectral	25000
 spectralbelt	6000
+spectralfloe	25000
 spectrum	20000
 speculate	20000
 speculation	20000
@@ -42389,6 +42528,7 @@ stoneofwieldance	6000
 stonequiver	6000
 stonera	25000
 stoneraii	25000
+stoneraiii	25000
 stones	100000
 stoneskin	80000
 stoneskintorque	6000
@@ -42477,7 +42617,7 @@ stowaway	3000
 stowed	3000
 stowing	3000
 stows	3000
-str	6000
+str	25000
 straddle	3000
 straggle	3000
 straight	100000
@@ -42743,7 +42883,7 @@ styrnebyrnie	6000
 suave	3000
 suaver	3000
 suavest	3000
-sub	6000
+sub	25000
 subbed	3000
 subbing	3000
 subduction	25000
@@ -42811,6 +42951,7 @@ subvert	3000
 subverts	3000
 subway	20000
 subways	20000
+subzerosmash	25000
 succeed	100000
 succeeded	20000
 succeeding	20000
@@ -43256,7 +43397,8 @@ sweaty	3000
 sweep	20000
 sweeper	6000
 sweepers	3000
-sweeping	20000
+sweeping	25000
+sweepinggouge	25000
 sweeps	20000
 sweet	20000
 sweetbakedapple	6000
@@ -43928,7 +44070,8 @@ tear	20000
 teardrop	6000
 teared	20000
 tearful	3000
-tearing	20000
+tearing	25000
+tearinggust	25000
 tears	20000
 teas	3000
 tease	3000
@@ -43989,8 +44132,14 @@ telegram	3000
 telephone	100000
 telephones	20000
 teleport	80000
+teleportaltep	25000
+teleportdem	25000
+teleportholla	25000
+teleportmea	25000
 teleportringdem	6000
 teleportringmea	6000
+teleportvahzl	25000
+teleportyhoat	25000
 teles	12000
 telescope	20000
 teletype	3000
@@ -44052,7 +44201,7 @@ temperedcape	6000
 temperedchain	6000
 temperii	25000
 tempers	3000
-tempest	12000
+tempest	25000
 tempestbelt	6000
 tempests	3000
 tempesttigon	12000
@@ -44116,6 +44265,8 @@ tendons	3000
 tendril	6000
 tendrils	3000
 tends	100000
+tenebral	25000
+tenebralcrush	25000
 tenebreuse	6000
 tenebrite	6000
 tenebrium	6000
@@ -44288,7 +44439,6 @@ tethyancuffs	6000
 tethyansaio	6000
 tethyantrews	6000
 teugghia	12000
-teus	25000
 teutates	6000
 teutatessubligar	6000
 tewhatewha	6000
@@ -44488,6 +44638,7 @@ thoughts	100000
 thous	20000
 thousand	100000
 thousandarm	12000
+thousandneedles	25000
 thousands	100000
 thrace	6000
 thracestrap	6000
@@ -44587,6 +44738,7 @@ thundagav	25000
 thundaja	25000
 thundara	25000
 thundaraii	25000
+thundaraiii	25000
 thunder	80000
 thunderbelt	6000
 thunderbolt	25000
@@ -45146,6 +45298,7 @@ tornepistle	6000
 toro	6000
 torocape	6000
 torpedo	3000
+torpor	25000
 torque	6000
 torrent	12000
 torrentcrystal	6000
@@ -46614,7 +46767,7 @@ uprights	3000
 uprising	3000
 uproar	3000
 uproars	3000
-uproot	3000
+uproot	25000
 uprooted	12000
 uprootedsapling	12000
 uproots	3000
@@ -46792,7 +46945,7 @@ vague	100000
 vaguely	100000
 vaguer	3000
 vaguest	3000
-vahzl	20000
+vahzl	25000
 vain	20000
 vainer	3000
 vainest	3000
@@ -47259,6 +47412,7 @@ vets	3000
 vetted	3000
 vetting	3000
 veuglaire	6000
+vex	25000
 vexation	3000
 vexed	6000
 vexedbliaut	6000
@@ -47521,6 +47675,7 @@ visually	20000
 visuals	3000
 visuciuss	6000
 visuciussmantle	6000
+vit	25000
 vita	6000
 vitacape	6000
 vitae	6000
@@ -47580,6 +47735,7 @@ voiced	3000
 voices	20000
 voicing	3000
 void	20000
+voidance	25000
 voidcrystal	6000
 voiddust	6000
 voided	3000
@@ -48054,6 +48210,7 @@ warmly	3000
 warmonger	12000
 warms	20000
 warmth	3000
+warmup	25000
 warn	100000
 warned	100000
 warning	100000
@@ -48137,6 +48294,7 @@ watchmen	3000
 water	100000
 watera	25000
 wateraii	25000
+wateraiii	25000
 waterarrow	6000
 waterbarrel	6000
 waterbead	6000
@@ -48676,7 +48834,7 @@ willpower	6000
 willpowergrip	6000
 willpowertorque	6000
 wills	100000
-wilt	3000
+wilt	25000
 wilted	3000
 wilting	3000
 wilts	3000
@@ -48727,7 +48885,7 @@ winds	25000
 windshear	6000
 windshearhat	6000
 windslicer	6000
-windsofpromy	25000
+windsofpromyvion	25000
 windspear	6000
 windstaff	6000
 windstorm	25000
@@ -49496,7 +49654,7 @@ yha	12000
 yhatdhara	6000
 yhel	6000
 yheljacket	6000
-yhoat	6000
+yhoat	25000
 yhoator	20000
 yhoatorflea	6000
 yhoatorjungle	20000
@@ -49552,6 +49710,8 @@ yolk	3000
 yolks	3000
 yomis	6000
 yonder	3000
+yoran	25000
+yoranoranuc	25000
 yorchete	6000
 yorcia	20000
 yorciaring	6000
