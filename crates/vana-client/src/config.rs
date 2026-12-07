@@ -1021,7 +1021,7 @@ impl Default for Config {
             cam_keys_y: 0,
             auto_sort: 0,
             mods: Vec::new(),
-            modern_ui: false,
+            modern_ui: true,
             modern_scale: 60,
             modern_opacity: 0.85,
             modern_theme: "Bronze".into(),
