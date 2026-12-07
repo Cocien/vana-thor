@@ -122,14 +122,14 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "commands",
         name: "register",
-        doc: "Adds a command: typed as //name or /name, it calls `handler` with the words after it. Declare it in mod.toml ([commands.<name>] help and usage) so the chat line's hint, //mods and the Mods page show it.",
+        doc: "Adds a command: typed as //name or /name (//name only when a game or client command has the name), it calls `handler` with the words after it. Declare it in mod.toml ([commands.<name>] help and usage) so the chat line's hint, //mods and the Mods page show it.",
         params: &[("name", "string", "without the slash"), ("handler", "fun(...: string)", "")],
         ret: "",
     },
     Func {
         ns: "commands",
         name: "is_game",
-        doc: "Whether /name is one of the game's text commands (a mod's command may not take such a name; a typed-line filter can leave them alone).",
+        doc: "Whether /name is one of the game's (or the client's own) text commands (a mod's command of that name is //name only; a typed-line filter can leave them alone).",
         params: &[("name", "string", "with or without the slash")],
         ret: "boolean",
     },
@@ -466,6 +466,13 @@ pub const FUNCS: &[Func] = &[
     },
     Func {
         ns: "ui.native",
+        name: "party_rows",
+        doc: "The member rows of the modern party and alliance windows as last drawn, in window pixels, top to bottom: {panel (\"party\", \"alliance1\", \"alliance2\"), slot (the member's party slot from 1: 1-6 the party, 7-12 and 13-18 the alliance parties), name, x, y, w, h}. Empty in the classic UI, and while those windows are hidden.",
+        params: &[],
+        ret: "table[]",
+    },
+    Func {
+        ns: "ui.native",
         name: "panels",
         doc: "Every modern panel a mod may name: {name, about, hideable, movable, shown, placed_by (the mod placing it)} with x, y, w, h once it was drawn.",
         params: &[],
@@ -597,19 +604,62 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "render",
         name: "camera",
-        doc: "The camera: {distance (the drawn eye's distance as a share of the game's usual one, 1 unless a mod sets it), max_distance, speed (the pan speed's scale), battle_distance, first_person, eye, look (as drawn)}.",
+        doc: "The camera: {distance (the drawn eye's distance as a share of the game's usual one, 1 unless a mod sets it), max_distance, speed (the pan speed's scale), battle_distance, first_person, zoom (\"game\" or \"distance\"), lock, offset_x, offset_y, view_reset (as set_camera takes them), eye, look (as drawn)}.",
         params: &[],
         ret: "table",
     },
     Func {
         ns: "render",
         name: "set_camera",
-        doc: "Changes the camera (only the fields given): distance (the drawn eye's distance as a share of the game's usual one, for this session; the camera keeps the game's distances for its swing, and the eye stops short of walls), max_distance (the most a distance may be, up to 10; 3 by default), speed (the pan speed's scale, 0.1..5), battle_distance (the distance while engaged, back to the player's after; false clears it).",
+        doc: "Changes the camera (only the fields given): distance (the drawn eye's distance as a share of the game's usual one, for this session; the camera keeps the game's distances for its swing, and the eye stops short of walls), max_distance (the most a distance may be, up to 10; 3 by default), speed (the pan speed's scale, 0.1..5), battle_distance (the distance while engaged, back to the player's after; false clears it); and the extras, each off (the game's) until set: zoom (\"distance\": the wheel and zoom keys move the camera nearer and farther within distance's range and keep the field of view, both zoom keys put it back to 1; \"game\": they change the field of view, as the game does), lock (true: the camera goes with the character at once instead of easing after it, and eases back out to where it was after a wall pulls it in), offset_x / offset_y (where the character sits on screen, percent of the screen's height right of and above the middle, -45..45; eased out in first person, the lock-on camera, events and photo mode), view_reset (true: the controller's Change View button swings the camera behind the character as Home does instead of going to first person; the keyboard's key is unchanged). Turn them off again when the mod is turned off or unloaded.",
         params: &[(
             "camera",
-            "{distance: number?, max_distance: number?, speed: number?, battle_distance: number|false|nil}",
+            "{distance: number?, max_distance: number?, speed: number?, battle_distance: number|false|nil, zoom: string?, lock: boolean?, offset_x: number?, offset_y: number?, view_reset: boolean?}",
             "",
         )],
+        ret: "",
+    },
+    Func {
+        ns: "render",
+        name: "photo",
+        doc: "Photo mode, or nil while it is off: the photo camera's pose {x, y, z (the eye), yaw, pitch, roll (degrees; pitch up positive), focal (zoom: the game camera's focal length, 100..1600, 350 the game's default), focus (how far ahead the view's target point is, 0.5..50: depth of field focuses there)}, with the local looks weather (0..19, nil: the server's), hour (0..24, nil: the server's), dof (percent, nil: the setting's), our character's held pose (paused, frame: seconds past the hold), speed (the flying speed's scale), shots (how many), playing, looped, at (seconds into playback), length (playback's seconds) and mine (whether this mod turned it on).",
+        params: &[],
+        ret: "{x: number, y: number, z: number, yaw: number, pitch: number, roll: number, focal: number, focus: number, weather: integer?, hour: number?, dof: integer?, paused: boolean, frame: number, speed: number, shots: integer, playing: boolean, looped: boolean, at: number, length: number, mine: boolean}?",
+    },
+    Func {
+        ns: "render",
+        name: "set_photo",
+        doc: "Turns photo mode on (true) or off (false), or changes it (a table: on, then any of x, y, z (all three), yaw, pitch, roll, focal, focus, speed; and the looks only this client draws: weather (a zone weather number 0..19, at most one change drawn a second), hour (0..24, a fixed time of day for the light and sky, swept to rather than jumped), dof (a depth of field strength, 0..100, on adapters with Enhanced Graphics), each false to give the server's or the setting's back; pause (true holds our character's animation, false lets it go) and frame (seconds past the hold, 0..4, the held pose moved on)). Nothing of it is sent; it goes when photo mode ends. While it is on the movement keys or left stick fly a free camera, the camera keys, right stick or a mouse drag turn it, Q / E go down / up (with the default control type), the wheel zooms and Shift / B held flies slowly; the character stands and nothing is sent to the server. The eye stays within 50 of the character. Only the mod that turned it on changes it; any mod may turn it off. Setting a pose field stops playback (the speed alone does not). It ends on its own at an event or talk, zoning, K.O., fishing, the Mog House layout or garden, and when the mod is unloaded or suspended. Applied after the mod's code runs (render.photo() shows it from the next frame on).",
+        params: &[(
+            "photo",
+            "boolean|{on: boolean?, x: number?, y: number?, z: number?, yaw: number?, pitch: number?, roll: number?, focal: number?, focus: number?, speed: number?, weather: integer|false|nil, hour: number|false|nil, dof: number|false|nil, pause: boolean?, frame: number?}",
+            "",
+        )],
+        ret: "",
+    },
+    Func {
+        ns: "render",
+        name: "photo_shots",
+        doc: "Photo mode's shots (saved poses) in order: each a pose as render.photo() gives it with secs (the time from it to the next). Empty while photo mode is off.",
+        params: &[],
+        ret: "{x: number, y: number, z: number, yaw: number, pitch: number, roll: number, focal: number, focus: number, secs: number}[]",
+    },
+    Func {
+        ns: "render",
+        name: "set_photo_shots",
+        doc: "Replaces photo mode's shots (at most 64): each {x, y, z, yaw, pitch, roll, focal, focus, secs} (degrees; focus default 5; secs 0.5..60, default 4). Kept as given: a shot farther than 50 from the character is drawn with the eye held 50 from it. Stops playback.",
+        params: &[(
+            "shots",
+            "{x: number, y: number, z: number, yaw: number?, pitch: number?, roll: number?, focal: number?, focus: number?, secs: number?}[]",
+            "",
+        )],
+        ret: "",
+    },
+    Func {
+        ns: "render",
+        name: "photo_play",
+        doc: "Plays the shots (two or more): the camera moves along a smooth path through them, starting at rest and, not looped, ending at rest (looped, it goes round from the last to the first). true plays from the first, {from (1-based), loop} from a shot, false stops. Flying the camera stops it too.",
+        params: &[("play", "boolean|{from: integer?, loop: boolean?}", "")],
         ret: "",
     },
     Func {
@@ -686,6 +736,13 @@ pub const FUNCS: &[Func] = &[
         ns: "draw",
         name: "image",
         doc: "Creates or replaces a PNG from the mod's folder on a world quad: at {x, y, z} (its centre), w, h (world units), facing ('ground' (default): flat, the image's top toward yaw; 'upright': standing, its front toward yaw (read from there); 'camera': always turned to the camera), yaw (radians, 0 east as entity headings), colour (a tint); behind what stands in front of it.",
+        params: &[("id", "string", ""), ("spec", "table", "")],
+        ret: "",
+    },
+    Func {
+        ns: "draw",
+        name: "quad",
+        doc: "Creates or replaces a filled quad: corners (four points {x, y, z} in order around it), colour, colours (one per corner, blended across it; a corner without one takes colour). Seen from both sides, behind what stands in front of it.",
         params: &[("id", "string", ""), ("spec", "table", "")],
         ret: "",
     },
@@ -800,7 +857,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "packets",
         name: "inject_out",
-        doc: "Sends a packet to the server (it passes the hooks, injected = true). Needs packets.write.",
+        doc: "Sends a packet to the server with the next datagram, as the client's own sends go (it passes the hooks, injected = true, then the client's one-a-second gate for the ids it gates). Needs packets.write. On a PlayOnline login the mods Mod Automation on PlayOnline covers (Synthesis Amount, Event Rules, Loot Rules, Party Tools, Multibox, Auto Advance) send nothing unless it is on.",
         params: &[
             ("id_or_data", "integer|string", "an id, or a whole sub-packet"),
             ("body?", "string", "the body after the 4-byte header"),
@@ -1038,6 +1095,13 @@ pub const FUNCS: &[Func] = &[
         doc: "How many slots a bag has (0 before the server says; nil for a bag number above 17).",
         params: &[("bag", "integer", "")],
         ret: "integer?",
+    },
+    Func {
+        ns: "game",
+        name: "quest_areas",
+        doc: "The quest areas the game's quest menu lists (numbered as in game.quests), in order: 0 to 4 always, the others only when the server enables their expansion (Outlands: Zilart, Aht Urhgan: ToAU, Crystal War: WotG, Abyssea: an Abyssea add-on, Adoulin and Coalition: SoA).",
+        params: &[],
+        ret: "integer[]",
     },
     Func {
         ns: "game",
@@ -1408,7 +1472,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "actions",
         name: "target",
-        doc: "Sets the current target, or clears it with nil.",
+        doc: "Sets the current target, or clears it with nil. An actor the game would not let you target (hidden, out of reach, flagged untargetable, gone) is left alone.",
         params: &[("id", "integer?", "server id")],
         ret: "",
     },
@@ -2019,6 +2083,13 @@ pub const FUNCS: &[Func] = &[
     },
     Func {
         ns: "mods",
+        name: "caller",
+        doc: "Inside a function offered with mods.provide, while a mods.call runs it: the calling mod's id (its own on a self-call); nil anywhere else. Lets a mod offer a function only to the mods it trusts (the id is the one a mod is loaded under, not proof of who wrote it).",
+        params: &[],
+        ret: "string?",
+    },
+    Func {
+        ns: "mods",
         name: "emit",
         doc: "Raises an event in every other mod: their events.on handlers get the values after the running handler (in this frame or the next). Prefix the name with your mod's id.",
         params: &[("event", "string", ""), ("...", "any", "plain data")],
@@ -2155,7 +2226,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "client",
         name: "set_option",
-        doc: "Sets a behaviour switch while the mod is loaded (the game's usual behaviour back when it unloads): macro_palette_delay (false: the Ctrl / Alt palette opens at once, not at the next whole second), ah_result_delay (false: a bid's result prints at once), equipset_delay (false: no 0.9 s wait between equip sets), log_slide (false: new log lines show at once), cutscene_speed (1..4: events play that much faster), animation_rate (0.25..4: the actors' animation speed), clear_colour and ambient ({r, g, b} 0..255 in place of the zone's background colour and ambient light; false gives the zone's back), minimap_span (the minimap's zoom, map pixels across, 48..512; kept as the minimap's wheel keeps it), map_opacity (0..1: the HUD maps' opacity where a mod gives none, and the minimap marker's shade; the Map Overlay mod's Map Overlay Opacity; kept when the mod unloads and remembered across sessions); rules: move_lock (false: our abilities' and the weapon draw's move lock is lifted), all_maps (true: every map without its key item), dead_commands (true: text commands while K.O.), compass_monsters (true: monster dots on the compass for every job), player_collision (false: moving players never hold a step), occlusion (false: characters behind scenery still draw and target), menu_reach (false: the auction house and the nomad moogle menu stay open as we move away); send_interval (ms between the datagrams we send, 50..1000; the game's is 400); wireframe (true: the scenery drawn as lines, where the GPU draws them); ttf_text (true: the game font's text in the UI's TrueType face in the classic UI too: the log, the windows' text; sprite numbers and captions stay as the game draws them); stamp_all_lines (true: the game's chat timestamps on every log line, not only chat; with them off, hours, minutes and seconds); synth_amount (true: after Synthesize the synthesis window asks how many, 1 to the sets held, and gives the count to the mods' synth_amount event). A value of the wrong type is an error.",
+        doc: "Sets a behaviour switch while the mod is loaded (the game's usual behaviour back when it unloads): macro_palette_delay (false: the Ctrl / Alt palette opens at once, not at the next whole second), ah_result_delay (false: a bid's result prints at once), equipset_delay (false: no 0.9 s wait between equip sets), log_slide (false: new log lines show at once), cutscene_speed (1..4: events play that much faster), animation_rate (0.25..4: the actors' animation speed), clear_colour and ambient ({r, g, b} 0..255 in place of the zone's background colour and ambient light; false gives the zone's back), minimap_span (the minimap's zoom, map pixels across, 48..512; kept as the minimap's wheel keeps it), map_opacity (0..1: the HUD maps' opacity where a mod gives none, and the minimap marker's shade; the Map Overlay mod's Map Overlay Opacity; kept when the mod unloads and remembered across sessions); rules: move_lock (false: our abilities' move lock and the engage / sheathe lock are lifted), all_maps (true: every map without its key item), dead_commands (true: text commands while K.O.), compass_monsters (true: monster dots on the compass for every job), player_collision (false: moving players never hold a step), occlusion (false: characters behind scenery still draw and target), menu_reach (false: the auction house and the nomad moogle menu stay open as we move away); send_interval (ms between the datagrams we send to a private server, 50..1000; the game's is 400); wireframe (true: the scenery drawn as lines, where the GPU draws them); ttf_text (true: the game font's text in the UI's TrueType face in the classic UI too: the log, the windows' text; sprite numbers and captions stay as the game draws them); stamp_all_lines (true: the game's chat timestamps on every log line, not only chat; with them off, hours, minutes and seconds); synth_amount (true: after Synthesize the synthesis window asks how many, 1 to the sets held, and gives the count to the mods' synth_amount event). A value of the wrong type is an error. On a PlayOnline login the switches that change what the server sees (dead_commands, move_lock, menu_reach, occlusion, equipset_delay, cutscene_speed, animation_rate, player_collision, send_interval, synth_amount, ah_result_delay, all_maps, compass_monsters) stay as the game has them.",
         params: &[("name", "string", ""), ("value", "boolean|number|table", "")],
         ret: "",
     },
@@ -2415,6 +2486,11 @@ pub const EVENTS: &[Event] = &[
         args: &[("actor", "integer"), ("target", "integer"), ("value", "integer"), ("message", "integer")],
     },
     Event {
+        name: "damage_number",
+        doc: "The game asked for a number on screen (a hit, a recovery or a miss over a character), in that frame, whether or not the client option damage_numbers lets the game's own number show.",
+        args: &[("n", "vana.DamageNumber")],
+    },
+    Event {
         name: "ipc_message",
         doc: "Text the same mod sent from another game window on this machine (ipc.send; needs multibox).",
         args: &[("text", "string"), ("from", "string")],
@@ -2663,6 +2739,24 @@ pub const CLASSES: &[Class] = &[
             ("extdata", "string?", "24 raw bytes"),
             ("locked", "integer", ""),
             ("price", "integer?", ""),
+        ],
+    },
+    Class {
+        name: "vana.DamageNumber",
+        doc: "An on-screen number the game put up: the `damage_number` event's argument.",
+        fields: &[
+            ("kind", "\"damage\"|\"heal\"|\"miss\"", ""),
+            ("value", "integer", ""),
+            ("actor", "integer", "who it comes from"),
+            ("target", "integer", "who it shows over"),
+            ("colour", "integer[]", "{r, g, b}, the message's log colour"),
+            ("crit", "boolean", ""),
+            ("category", "integer", "the action's"),
+            ("param", "integer", "the spell, ability or weapon skill id"),
+            ("message", "integer", ""),
+            ("which", "integer", "0 main, 1 additional effect, 2 reaction"),
+            ("hit", "integer", ""),
+            ("hits", "integer", ""),
         ],
     },
     Class {

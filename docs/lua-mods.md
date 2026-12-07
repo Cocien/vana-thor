@@ -128,12 +128,13 @@ Built (client/lua/, modern/modwin.rs), each checked live:
 - **Audio** (`audio`): the mod's WAV files (16-bit PCM, any rate) through our mixer at the effects volume, the game's
   sound effects and interface sounds by id; the music held on a track or silenced and given back (`audio.music`,
   `mute_music`). Checked live (a WAV, a game effect, an 8-bit file refused; track 115 over the zone's, muted, back).
-- **World space** (`draw`): lines, rings (outline or filled) and wire boxes in entity coordinates, drawn after the
-  effects and tested against the scene's depth (no writes); `draw.to_screen` for labels (window pixels, as `hud` takes).
-  Checked live (rings at our feet, a line and a box at an NPC, a label over her head). `draw.text` (text at a world
-  point) and `draw.image` (a PNG of the mod's on a world quad: on the ground, upright toward a yaw, or turned to the
-  camera; in 8 x 8 pieces for its perspective), both drawn with the HUD behind what stands in front; checked live (a
-  circle under us, a label over us, an upright and a camera-facing panel).
+- **World space** (`draw`): lines, rings (outline or filled), wire boxes and filled quads (`draw.quad`, a colour per
+  corner) in entity coordinates, drawn after the effects and tested against the scene's depth (no writes);
+  `draw.to_screen` for labels (window pixels, as `hud` takes). Checked live (rings at our feet, a line and a box at an
+  NPC, a label over her head). `draw.text` (text at a world point) and `draw.image` (a PNG of the mod's on a world quad:
+  on the ground, upright toward a yaw, or turned to the camera; in 8 x 8 pieces for its perspective), both drawn with
+  the HUD behind what stands in front; checked live (a circle under us, a label over us, an upright and a camera-facing
+  panel).
 - **Network and other windows:** `net.request` (HTTP(S) on a separate thread, the answer to a callback in a later mod
   phase; `net`), `net.open_url`; `ipc.send` and the `ipc_message` event between game windows on one machine (local
   UDP, ports listed in the runtime folder; `multibox`). Checked live against a local server and a stand-in window.
@@ -163,7 +164,7 @@ Built (client/lua/, modern/modwin.rs), each checked live:
     pass with depth outlines; an error reported)
   - `client.process` / `set_affinity` / `set_priority` (`process`): the cores every thread may run on and the
     scheduling priority; checked live on Linux (cores 0-3, low, back to normal).
-  - Rules as switches too: `move_lock` (our abilities' and the weapon draw's move lock, scheduler op 0x2e), `all_maps`
+  - Rules as switches too: `move_lock` (our abilities' move lock, scheduler op 0x2e, and the engage / sheathe lock of the walk gate), `all_maps`
     (every map without its key item), `dead_commands`, `compass_monsters` (monster dots for every job),
     `player_collision`, `occlusion` (characters behind scenery), `menu_reach` (the AH and the nomad moogle menu
     closing 6 away), `send_interval` (ms between our datagrams, retail 400; checked live: 10 in 4 s at 400, 38 at
@@ -348,6 +349,7 @@ through the main thread, only while some mod hooks that direction (an atomic fla
   - A folder may also carry DAT overlays (one mod can ship both).
 - **`mod.toml`:**
   - Identity: `id`, `name`, `version`, `api` (integer), `authors`, `description`.
+  - `category`: the Mods window heading it is listed under when no catalogue gives it one (none: Other).
   - Loading: `dependencies` (required / optional, with version ranges), `load_after`, `lobby` (the VM lives from
     process start instead of from login), `entry`.
   - `permissions`, `settings`, and localised strings.
@@ -401,6 +403,8 @@ and revoke them there.
 | `process` | CPU affinity and scheduling priority of the client | Affinity |
 | `devices` | HID devices by their raw reports | Binder, GBinder, Stream Deck tools |
 | `mods` | `/lua load`, `unload`, `reload`, `hide`, `show` from the mod's lines (`commands.run`, binds) | add-on managers, per-job or per-zone loaders |
+
+On a PlayOnline (retail) login, the bundled mods that play for the player (Synthesis Amount, Event Rules, Loot Rules, Party Tools, Multibox, Auto Advance) lose `automation` and `packets.write` unless Settings' Mod Automation on PlayOnline is on (off by default). There `automation` counts as `actions`: they still act on the player's input (a typed command, a bind, a click in their window), and anything they would do on their own, inject or change does nothing (no error, one notice). Other mods keep their permissions. The behaviour switches that change what the server sees (`client.set_option`: dead_commands, move_lock, menu_reach, occlusion, equipset_delay, cutscene_speed, animation_rate, player_collision, send_interval, synth_amount, ah_result_delay, all_maps, compass_monsters) always stay as the game has them there, and injected packets go with the next timed datagram through the client's send gate, as the game's own sends do.
 
 Never exposed to any mod, not even read-only: the password, the 2FA secret, `secret.key`, session keys and the
 Blowfish state. Outgoing chat, commands and packets are rate-limited per mod. There is no WoW-style taint or combat

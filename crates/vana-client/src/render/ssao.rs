@@ -1,8 +1,8 @@
 //! Ambient occlusion (ours, not retail; Settings > Effects > Ambient Occlusion, config `ssao`): screen-space AO from
-//! the scene's depth, worked out after the opaque and cut-out scenery and before anything else draws (as the real
-//! shadows, render/sunshadow.rs), so it darkens creases and corners of the world but never the characters' painted
-//! light. Two passes: the occlusion into a half-size R8 target (12 samples in the hemisphere about the normal rebuilt
-//! from depth, turned per pixel), then a 4 x 4 blur of it, weighted by linear depth, that multiplies the frame.
+//! the scene's depth, worked out after the opaque and cut-out scenery and before anything else draws, so it darkens
+//! creases and corners of the world but never the characters' painted light. Two passes: the occlusion into a
+//! half-size R8 target (12 samples in the hemisphere about the normal rebuilt from depth, turned per pixel), then a
+//! 4 x 4 blur of it, weighted by linear depth, that multiplies the frame.
 
 use super::Gpu;
 use glam::{Mat4, Vec3};
@@ -60,6 +60,13 @@ fn world_at(uv: vec2<f32>, d: f32) -> vec3<f32> {
     let nl = length(n);
     n = select(vec3<f32>(0.0, -1.0, 0.0), n / max(nl, 1e-12), nl > 1e-12);
     n = select(n, -n, dot(n, u.eye.xyz - p) < 0.0);
+    // Nothing to occlude on the sky or past the fade (the result would be 0 there): the derivatives above are taken
+    // first, in uniform control flow.
+    let dist = distance(p, u.eye.xyz);
+    let fade = 1.0 - smoothstep(u.params.y, u.params.z, dist);
+    if (d >= 1.0 || fade <= 0.0) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     // A basis about the normal, turned by interleaved gradient noise.
     let noise = fract(52.9829189 * fract(dot(i.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     let a = noise * 6.2831853;
@@ -89,9 +96,7 @@ fn world_at(uv: vec2<f32>, d: f32) -> vec3<f32> {
         let range = 1.0 - smoothstep(0.5 * r, r, distance(hit, p));
         occ += near * range;
     }
-    let dist = distance(p, u.eye.xyz);
-    let fade = 1.0 - smoothstep(u.params.y, u.params.z, dist);
-    let v = select(occ / 12.0 * fade, 0.0, d >= 1.0);
+    let v = occ / 12.0 * fade;
     return vec4<f32>(v, 0.0, 0.0, 1.0);
 }
 
@@ -99,6 +104,10 @@ fn world_at(uv: vec2<f32>, d: f32) -> vec3<f32> {
 // 1 - strength x AO.
 @fragment fn fs_apply(i: VOut) -> @location(0) vec4<f32> {
     let d0 = depth_at(i.pos.xy);
+    // The sky keeps its light (no blur to gather).
+    if (d0 >= 1.0) {
+        return vec4<f32>(1.0);
+    }
     let l0 = linear(d0);
     let half = vec2<f32>(textureDimensions(ao));
     let c = i.pos.xy * 0.5;
@@ -113,7 +122,7 @@ fn world_at(uv: vec2<f32>, d: f32) -> vec3<f32> {
             w += wq;
         }
     }
-    let v = select(sum / max(w, 1e-4), 0.0, d0 >= 1.0);
+    let v = sum / max(w, 1e-4);
     return vec4<f32>(vec3<f32>(1.0 - u.params.x * v), 1.0);
 }
 "#;

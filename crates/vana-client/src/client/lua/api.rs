@@ -343,7 +343,7 @@ pub(super) fn install(
     )?;
     g.set("events", events)?;
 
-    // commands.register(name, fn): //name and /name; commands.run(line): as if typed.
+    // commands.register(name, fn): //name, and /name unless a game or client command has it; commands.run(line): as if typed.
     let commands = lua.create_table()?;
     commands.set(
         "register",
@@ -352,9 +352,15 @@ pub(super) fn install(
             if name.is_empty() || name.contains(char::is_whitespace) {
                 return Err(mlua::Error::runtime(format!("command name {name:?}")));
             }
-            // A mod command never hides a game command or /lua (the game's lines and actions would reach the mod).
-            if name == "lua" || super::super::textcmd::is_game_command(&name) {
-                return Err(mlua::Error::runtime(format!("/{name} is a game command: give yours another name")));
+            if name == "lua" {
+                return Err(mlua::Error::runtime("/lua is the client's: give yours another name"));
+            }
+            // A game command's (or the client's own) name stays theirs with one slash; the mod's answers to //name.
+            if super::super::textcmd::is_reserved(&name) {
+                log::warn!(
+                    "{}: /{name} is a game or client command: the mod's is //{name} only",
+                    mod_id(lua).unwrap_or_default()
+                );
             }
             // //mods is the client's list of the mods' commands.
             if name == "mods" {
@@ -371,8 +377,8 @@ pub(super) fn install(
     commands.set(
         "run",
         lua.create_function(|lua, line: String| {
-            if !line.starts_with("//") {
-                need_action(lua)?;
+            if !line.starts_with("//") && !need_action(lua)? {
+                return Ok(());
             }
             if super::controls_mods(&line) {
                 need(lua, "mods")?;
@@ -404,7 +410,7 @@ pub(super) fn install(
     commands.set(
         "is_game",
         lua.create_function(|_, name: String| {
-            Ok(super::super::textcmd::is_game_command(&name.trim_start_matches('/').to_ascii_lowercase()))
+            Ok(super::super::textcmd::is_reserved(&name.trim_start_matches('/').to_ascii_lowercase()))
         })?,
     )?;
     g.set("commands", commands)?;
@@ -465,7 +471,7 @@ pub(super) fn install(
             let k = match s.windows.iter().position(|w| w.id == id) {
                 Some(k) => k,
                 None => {
-                    s.windows.push(super::window::Window::new(&id));
+                    s.windows.push(super::window::Window::new(&id).into());
                     s.windows.len() - 1
                 }
             };
@@ -531,6 +537,7 @@ pub(super) fn install(
                 .windows
                 .iter_mut()
                 .find(|w| w.id == id)
+                .map(|w| &mut **w)
                 .ok_or_else(|| mlua::Error::runtime(format!("no window {id:?}")))?;
             let k = w
                 .elems
@@ -658,6 +665,7 @@ pub(super) fn install(
             w.open = true;
             w.settle();
             if !w.hud {
+                // (granted, it is also raised in the modern UI: Host::grant_focus; a repeat //calc too)
                 s.focus_request = Some(id);
             }
             Ok(())
@@ -825,6 +833,10 @@ pub(super) fn install(
                     return Err(mlua::Error::runtime("not available in the lobby (before login)"));
                 }
                 let data = packet_bytes(a, b)?;
+                if retail_locked(lua) {
+                    retail_denied(lua, "packets.inject");
+                    return Ok(());
+                }
                 let st = state(lua);
                 let mut s = st.borrow_mut();
                 if out {
@@ -951,7 +963,8 @@ pub(super) fn install(
             }
             let e =
                 w.entities.get(&key).map(|e| (key, e)).or_else(|| u16::try_from(key).ok().and_then(|i| w.entity_at(i)));
-            e.map(|(id, e)| entity(lua, w, id, e)).transpose()
+            // A despawned slot is out of range for mods, as in `entities`.
+            e.filter(|(id, _)| !super::super::event::is_parked(w, *id)).map(|(id, e)| entity(lua, w, id, e)).transpose()
         })?,
     )?;
     game.set(
@@ -980,7 +993,9 @@ pub(super) fn install(
             if kinds.as_ref().is_none_or(|k| k.iter().any(|k| k == "player")) {
                 out.push(self_entity(lua, w)?)?;
             }
-            let mut list: Vec<(&u32, &super::super::Entity)> = w.entities.iter().collect();
+            // A despawned slot (kept until the zone changes) is not in the zone for mods.
+            let mut list: Vec<(&u32, &super::super::Entity)> =
+                w.entities.iter().filter(|(id, _)| !super::super::event::is_parked(w, **id)).collect();
             list.sort_by_key(|(_, e)| e.index);
             let slots = w.party.slots();
             for (id, e) in list {
@@ -1063,6 +1078,14 @@ pub(super) fn install(
                 out.push(t)?;
             }
             Ok(out)
+        })?,
+    )?;
+    // The quest areas the game's quest menu lists, by the expansions the server enables (DAT_10386998).
+    game.set(
+        "quest_areas",
+        lua.create_function(|lua, ()| {
+            let w = world(lua)?;
+            lua.create_sequence_from((0..11).filter(|&a| super::super::quests::area_on(w.expansions, a)))
         })?,
     )?;
     // Every quest area's quests in the journal's order, with ours current or completed (s2c 0x056).
@@ -2181,10 +2204,10 @@ fn player(lua: &Lua) -> mlua::Result<Table> {
     t.set("pos", pos)?;
     t.set("heading", my_heading(w))?;
     t.set("status", w.my_motion.status)?;
-    // Our 0x037 flags word: bit 4 seeking a party, 5 anonymous, 7 away.
-    t.set("seeking", w.self_flags >> 4 & 1 != 0)?;
-    t.set("anonymous", w.self_flags >> 5 & 1 != 0)?;
-    t.set("away", w.self_flags >> 7 & 1 != 0)?;
+    // Our entity's flags (+0x124 bits 20 / 23 / 22): the 0x00A's at the zone-in, then 0x037 @0x28 bits 4 / 5 / 7.
+    t.set("seeking", w.my_plate.marks.lfg)?;
+    t.set("anonymous", w.my_plate.marks.anon)?;
+    t.set("away", w.my_plate.marks.away)?;
     if let Some((hp, mp, tp, hpp, mpp)) = w.vitals {
         t.set("hp", hp)?;
         t.set("mp", mp)?;
@@ -2262,7 +2285,7 @@ fn popup(
     w.anchor = at_pointer.then_some(cursor).or(at.map(|a| (a.0, a.1)));
     w.above = at.is_some_and(|a| a.2);
     w.settle();
-    s.windows.push(w);
+    s.windows.push(w.into());
     s.focus_request = Some(id.to_string());
     let key = lua.create_registry_value(wrap)?;
     s.window_handlers.retain(|(w, _)| w != id);
@@ -2947,6 +2970,30 @@ fn update(e: &mut super::window::Elem, t: &Table) -> mlua::Result<()> {
     Ok(())
 }
 
+/// The bundled mods that play without the player (Steven's grouping, 2026-11-28): the unattended crafting run, commands
+/// run on triggers, lots and passes, party invites, commands to other characters, event text moving on. Gear swapping
+/// (Gearshift, Steady Cast), hotbars and the rest keep their permissions on a retail login.
+pub(super) const RETAIL_LOCKED_MODS: [&str; 6] =
+    ["synth-amount", "event-rules", "loot-rules", "party-tools", "multibox", "auto-advance"];
+
+/// In the world on a PlayOnline login with Mod Automation on PlayOnline off, for one of RETAIL_LOCKED_MODS.
+pub(super) fn retail_locked(lua: &Lua) -> bool {
+    state(lua).borrow().retail_bot && world(lua).is_ok_and(|w| w.retail_locked())
+}
+
+const RETAIL_LOCKED_TEXT: &str = "off on a PlayOnline login (Settings > Mod Automation on PlayOnline)";
+
+/// A refusal by the PlayOnline policy, not a fault of the mod: nothing happens, no error (errors count toward the mod's
+/// suspension, and the mod should work again the moment the setting allows it), one notice per mod.
+pub(super) fn retail_denied(lua: &Lua, what: &str) {
+    let st = state(lua);
+    let mut s = st.borrow_mut();
+    if !s.retail_told {
+        s.retail_told = true;
+        s.notices.push(format!("{}: {what} is {RETAIL_LOCKED_TEXT}", mod_id(lua).unwrap_or_default()));
+    }
+}
+
 /// A permission the mod must hold (granted by the user, docs/lua-mods.md 3.5).
 pub(super) fn need(lua: &Lua, perm: &str) -> mlua::Result<()> {
     let st = state(lua);
@@ -2961,12 +3008,19 @@ pub(super) fn need(lua: &Lua, perm: &str) -> mlua::Result<()> {
 }
 
 /// A game action: `automation` any time, `actions` while handling the player's input (a typed command, a window event).
-pub(super) fn need_action(lua: &Lua) -> mlua::Result<()> {
+/// On a retail-locked login `automation` counts as `actions`: false (do nothing, no error) for an action of the mod's
+/// own (`retail_denied`).
+pub(super) fn need_action(lua: &Lua) -> mlua::Result<bool> {
+    let locked = retail_locked(lua);
     let st = state(lua);
     let s = st.borrow();
     let has = |p: &str| s.granted.iter().any(|g| g == p);
-    if has("automation") || (has("actions") && s.input) {
-        Ok(())
+    if (has("automation") && (!locked || s.input)) || (has("actions") && s.input) {
+        Ok(true)
+    } else if has("automation") {
+        drop(s);
+        retail_denied(lua, "a game action of the mod's own");
+        Ok(false)
     } else if has("actions") {
         Err(mlua::Error::runtime("a game action outside the player's input needs the automation permission"))
     } else {

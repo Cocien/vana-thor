@@ -443,6 +443,11 @@ fn menu_rows(name: &str) -> &'static [(u16, Pick)] {
     }
 }
 
+/// The bid list query's language word (FUN_1020bfe0 case 5 -> FUN_100e2ac0, request @0x0e).
+fn list_lang() -> u16 {
+    crate::dat::lang::client() as u16
+}
+
 /// The plain rows of the other menus (auc1, auc3, auc4).
 fn plain_rows(name: &str) -> u16 {
     match name {
@@ -510,7 +515,9 @@ impl Auction {
     fn requery(&mut self, w: &World) {
         log::info!("auction: list of category {:#x}, condition {:?}", self.cat, self.cond);
         let payload = crate::net::search::ah_list_payload(self.cat as u16, market(w.zone), &self.cond);
-        self.query = Some((false, crate::net::search::ah_spawn(w.search_addr, 0x15, payload, 1)));
+        // The slot's word @0x0e: the client language (FUN_1020bfe0 case 5, DAT_10457bd8 +8 as a word; the European
+        // flag not applied).
+        self.query = Some((false, crate::net::search::ah_spawn(w.search_addr, 0x15, payload, list_lang())));
         self.layers.retain(|l| !matches!(l, Layer::List | Layer::History));
         self.list = Some(List::default());
         self.layers.push(Layer::List);
@@ -652,7 +659,7 @@ pub(super) fn index_build(w: &mut World) {
         }
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    let (addr, market, path) = (w.search_addr, market(w.zone), cache_path(w));
+    let (addr, market, path, lang) = (w.search_addr, market(w.zone), cache_path(w), list_lang());
     // One connection for every category (LSB's search server closes a sixth session from one address, and counts a
     // finished one for some seconds); a dropped connection goes on from where it broke after a pause.
     std::thread::spawn(move || {
@@ -661,7 +668,7 @@ pub(super) fn index_build(w: &mut World) {
         for round in 0..4 {
             let payloads: Vec<Vec<u8>> =
                 left.iter().map(|&c| crate::net::search::ah_list_payload(c as u16, market, &[])).collect();
-            let replies = crate::net::search::ah_query_many(addr, 0x15, &payloads, 1);
+            let replies = crate::net::search::ah_query_many(addr, 0x15, &payloads, lang);
             let mut done = 0;
             for (r, &cat) in replies.into_iter().zip(&left) {
                 match r {
@@ -1691,9 +1698,10 @@ pub(super) fn bar(w: &mut World, m: super::scrollbar::Msg) -> bool {
 }
 
 /// The mouse on the focused window (winhits.rs): the menus and shopsell as the generic window, auclist / auchisto's
-/// rows and the sell list's as lists (hover moves the cursor, a click on it is Enter, a right click Escape); moneyctr
+/// rows and the sell list's as lists (a row takes the cursor by winhits::takes, a click on it is Enter, a right click
+/// Escape); moneyctr
 /// as retail's (winhits::ctr).
-pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), moved: bool, clicked: bool, right: bool) {
+pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
     use super::winhits::generic;
     // The modern layer draws these and takes their mouse.
     if w.modern {
@@ -1715,7 +1723,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
             sel,
             1..=2,
             p,
-            moved,
             clicked,
             right,
             |w, id| {
@@ -1737,7 +1744,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
                 sel,
                 1..=last,
                 p,
-                moved,
                 clicked,
                 right,
                 |w, id| {
@@ -1757,7 +1763,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
                 cursor,
                 1..=ROWS as u16,
                 p,
-                moved,
                 clicked,
                 right,
                 |w, id| {
@@ -1777,7 +1782,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
                 cursor,
                 1..=ROWS as u16,
                 p,
-                moved,
                 clicked,
                 right,
                 |w, id| {
@@ -1800,14 +1804,14 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
             if !on || row < 0.0 || row as usize >= crate::inventory::VISIBLE_ROWS || scroll + row as usize >= n {
                 return;
             }
-            gu.hover.set(true);
             let row = row as usize;
-            if row != cursor && (moved || clicked) {
+            let takes = super::winhits::takes(gu, "menu    inventor", row as u16 + 1, on);
+            if row != cursor && takes {
                 if let Some(a) = w.auction.as_mut() {
                     set_top(a, Layer::Sell(scroll, row));
                 }
                 w.sounds.push(Ui::Cursor as u32);
-            } else if clicked {
+            } else if clicked && row == cursor {
                 key(w, egui::Key::Enter);
             }
         }
@@ -1891,7 +1895,15 @@ pub fn draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> {
         }
     }
     if let Some((step, max, v, _)) = a.money
-        && let Some(win) = gu.lobby_window_off(MONEYCTR, sw, sh, (0.0, 0.0), Some(1), true, &[])
+        && let Some(win) = gu.lobby_window_off(
+            MONEYCTR,
+            sw,
+            sh,
+            (0.0, 0.0),
+            Some(super::winhits::ctr_cursor(w, gu, MONEYCTR)),
+            true,
+            &[],
+        )
     {
         super::winhits::record(w, MONEYCTR, &win);
         super::post::draw_moneyctr(gu, win.frame, step, max, v);

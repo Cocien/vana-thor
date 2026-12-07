@@ -9,8 +9,8 @@ use crate::dat::character::{Animation, Character};
 use crate::dat::motionfile::MotionFile;
 use crate::dat::sched;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// FUN_100d22a0's kind: FUN_100d2340(kind) drops every file of a kind (1 battle, 2 event, 3 emote).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,13 +197,41 @@ pub struct Battle {
     pub out: Option<String>,
     /// Frames since the sheathe started (ours: the effect queue starts "out N" and its `waot` a frame later).
     pub frames: u32,
+    /// State 2: "in N" started this frame (vtable +0x31c(1, 0) and state 3 come with the next machine call).
+    pub drew: bool,
 }
 
 impl Battle {
+    /// The machine's call each frame: state 2 goes to 3 on the next call that runs, so a draw's own hold (its op
+    /// 0x1f, the busy count) keeps it in state 2, the walk held.
+    fn machine_call(&mut self, busy: bool) {
+        if !busy {
+            self.drew = false;
+        }
+    }
+
     /// State 3: engaged with the files in, which a status of 3 (dead) keeps (0x1008c3f2: neither 1 nor 3 leaves).
     pub fn held(&self) -> bool {
         !self.on.is_empty() && !self.wait && !self.leaving
     }
+}
+
+/// FUN_1008b3a0 for the battle states: our walk (FUN_100964f0) is refused while the machine draws or sheathes. State 1
+/// (engaged, waiting for the battle files, FUN_100d12d0) and 2 (the frame "in N" starts); 0x11 / 6 (the status left 1
+/// / 3, the sheathe starts next frame) and 5 (sheathing until no `waot` runs and the files go). State 3 (engaged,
+/// drawn) does not hold.
+pub fn battle_walk_held(w: &World, id: u32) -> bool {
+    let Some(a) = w.actors.get(&id) else { return false };
+    let engaged = status(w, id) == 1
+        && a.character
+            .as_ref()
+            .and_then(|c| c.pc.as_ref())
+            .is_some_and(|pc| !crate::dat::motionfile::battle_files(pc).is_empty());
+    battle_holds(&a.battle, engaged, a.extra.iter().any(|(k, _)| *k == Kind::Battle))
+}
+
+fn battle_holds(b: &Battle, engaged: bool, listed: bool) -> bool {
+    (engaged && (b.on.is_empty() || b.leaving)) || b.drew || b.wait || (b.leaving && listed)
 }
 
 /// The DAT 0 schedulers FUN_1008b460 starts by name around the sheathe, and the `waot` it waits on.
@@ -212,26 +240,85 @@ const KLBT: u32 = u32::from_le_bytes(*b"klbt");
 const HWAT: u32 = u32::from_le_bytes(*b"hwat");
 pub(super) const WAOT: u32 = u32::from_le_bytes(*b"waot");
 
+/// Threads the motion-file loads share (one thread per file started hundreds at once on a zone-in to a city).
+const WORKERS: usize = 4;
+
+type Loaded = Option<Arc<MotionFile>>;
+type LoadFn = fn(&DatIndex, u32) -> Loaded;
+
 /// Loads motion files on worker threads and caches them by file id.
 pub struct Loader {
-    tx: Sender<(u32, Option<Arc<MotionFile>>)>,
-    rx: Receiver<(u32, Option<Arc<MotionFile>>)>,
+    tx: Sender<(u32, Loaded)>,
+    rx: Receiver<(u32, Loaded)>,
+    /// The workers' queue, made with the first load; None when no worker could start (loads then run here).
+    jobs: Option<Option<Sender<(Arc<DatIndex>, u32)>>>,
+    load: LoadFn,
     /// None while loading; Some(None) when the file is missing or bad.
-    files: HashMap<u32, Option<Option<Arc<MotionFile>>>>,
+    files: HashMap<u32, Option<Loaded>>,
 }
 
 impl Default for Loader {
     fn default() -> Self {
-        let (tx, rx) = channel();
-        Loader { tx, rx, files: HashMap::new() }
+        Self::with(load_file)
     }
 }
 
+/// A motion file read and packed; None when missing or bad.
+fn load_file(index: &DatIndex, id: u32) -> Loaded {
+    MotionFile::load(index, id).map_err(|e| log::warn!("motion file {id}: {e:#}")).ok().map(|mut f| {
+        f.packed = Some(Arc::new(crate::dat::animpack::pack(&f.animations)));
+        Arc::new(f)
+    })
+}
+
+/// `load`, with a panic (a malformed file from a mod) as None: a load that never answered left the file pending, and
+/// the engaged walk hold (battle_walk_held) waiting on it, for good.
+fn guarded(load: LoadFn, index: &DatIndex, id: u32) -> Loaded {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(index, id))).unwrap_or_else(|_| {
+        log::warn!("motion file {id}: reading it panicked");
+        None
+    })
+}
+
 impl Loader {
+    fn with(load: LoadFn) -> Self {
+        let (tx, rx) = channel();
+        Loader { tx, rx, jobs: None, load, files: HashMap::new() }
+    }
+
     pub fn poll(&mut self) {
         while let Ok((id, f)) = self.rx.try_recv() {
             self.files.insert(id, Some(f));
         }
+    }
+
+    /// The workers' queue, started on first use.
+    fn queue(&mut self) -> Option<&Sender<(Arc<DatIndex>, u32)>> {
+        let (tx, load) = (&self.tx, self.load);
+        self.jobs
+            .get_or_insert_with(|| {
+                let (jobs, queue) = channel::<(Arc<DatIndex>, u32)>();
+                let queue = Arc::new(Mutex::new(queue));
+                let started = (0..WORKERS)
+                    .filter(|i| {
+                        let (queue, tx) = (queue.clone(), tx.clone());
+                        std::thread::Builder::new()
+                            .name(format!("motion-{i}"))
+                            .spawn(move || {
+                                loop {
+                                    let job = queue.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                                    let Ok((index, id)) = job else { return };
+                                    if tx.send((id, guarded(load, &index, id))).is_err() {
+                                        return;
+                                    }
+                                }
+                            })
+                            .is_ok()
+                    })
+                    .count();
+                (started > 0).then_some(jobs)
+            })
+            .as_ref()
     }
 
     /// The file once loaded (inner None = unusable), None while it loads; the first call starts it.
@@ -240,15 +327,12 @@ impl Loader {
             return f.clone();
         }
         self.files.insert(id, None);
-        let (tx, index) = (self.tx.clone(), index.clone());
-        std::thread::spawn(move || {
-            let f =
-                MotionFile::load(&index, id).map_err(|e| log::warn!("motion file {id}: {e:#}")).ok().map(|mut f| {
-                    f.packed = Some(Arc::new(crate::dat::animpack::pack(&f.animations)));
-                    Arc::new(f)
-                });
-            let _ = tx.send((id, f));
-        });
+        let queued = self.queue().is_some_and(|q| q.send((index.clone(), id)).is_ok());
+        if !queued {
+            let f = guarded(self.load, index, id);
+            self.files.insert(id, Some(f.clone()));
+            return Some(f);
+        }
         None
     }
 
@@ -848,8 +932,15 @@ pub(super) fn update(w: &mut World, dt: f32) {
             add(&mut a.extra, Kind::Skill, files);
         }
         start_ready(w, id, &index, &ch, &base);
+        // FUN_1008e9a0 -> FUN_1008b460: while the entity's busy count is up (+0x11c, FUN_10083320) the machine returns
+        // 0 at its top, so no draw, sheathe or state change happens until every hold on the actor is over. The
+        // machine's schedulers are the entity loop's (Effects::in_loop).
+        let busy = super::combat::held(w, id);
         let a = w.actors.get_mut(&id).unwrap();
-        if a.battle.wait {
+        a.battle.machine_call(busy);
+        if busy {
+            // Paused: the machine keeps its state (a draw waiting in state 1 waits on).
+        } else if a.battle.wait {
             // States 0x11 / 6, the frame after the status left (they do not test it again): `klbt` (10 ticks on it
             // kills every `bntg` task, its hold with it), "out N", `hwat` on the actor itself (wep0 / wep1 shown,
             // wep2 hidden: a cast's `hwmg` or a shot may have left them otherwise), vtable +0x31c(0, 0), every glow
@@ -858,7 +949,7 @@ pub(super) fn update(w: &mut World, dt: f32) {
             a.battle.leaving = true;
             a.battle.frames = 0;
             log::info!("actor {id:#x}: disengaged, sheathing");
-            w.effects.on_scheduler_alone(id, KLBT);
+            w.effects.in_loop(|fx| fx.on_scheduler_alone(id, KLBT));
             a.drawn = false;
             a.status_blank();
             for n in 0..2 {
@@ -867,12 +958,12 @@ pub(super) fn update(w: &mut World, dt: f32) {
             let out = ch.pc.as_ref().map(|pc| crate::dat::motionfile::draw_scheduler(pc, true));
             match out {
                 Some(n) if start(a, &ch, &n, &base) => {
-                    fx_too(&mut w.effects, id, &n);
+                    w.effects.in_loop(|fx| fx_too(fx, id, &n));
                     a.battle.out = Some(n);
                 }
                 _ => a.play = None,
             }
-            w.effects.on_scheduler(id, id, HWAT);
+            w.effects.in_loop(|fx| fx.on_scheduler(id, id, HWAT));
         } else if !want.is_empty() && want != a.battle.on {
             // FUN_100d12d0: "in N" starts once the files are in, for its motions and its holds alike.
             let fx_ready = w.effects.libs_ready(&want);
@@ -884,7 +975,7 @@ pub(super) fn update(w: &mut World, dt: f32) {
                 // The draw ("in N") plays when the actor becomes engaged, not when its files change mid-fight (a
                 // weapon change while engaged).
                 let drawing = a.battle.on.is_empty() || a.battle.leaving;
-                a.battle = Battle { on: want, ..Default::default() };
+                a.battle = Battle { on: want, drew: drawing, ..Default::default() };
                 if drawing && let Some(pc) = &ch.pc {
                     // State 2 after "in N": vtable +0x31c(1, 0), the weapon drawn; +0x7d8 = "    " restarts the status
                     // motion.
@@ -897,7 +988,7 @@ pub(super) fn update(w: &mut World, dt: f32) {
                             "actor {id:#x}: draw {name:?}, carry bones pinned at ticks {:?}",
                             a.draw_pins.as_ref().map(|d| &d.1)
                         );
-                        fx_too(&mut w.effects, id, &name);
+                        w.effects.in_loop(|fx| fx_too(fx, id, &name));
                     }
                 }
             }
@@ -908,12 +999,12 @@ pub(super) fn update(w: &mut World, dt: f32) {
             // took them off.)*
             a.battle.wait = true;
             log::info!("actor {id:#x}: left the engaged status");
-            w.effects.on_scheduler_alone(id, BNTG);
+            w.effects.in_loop(|fx| fx.on_scheduler_alone(id, BNTG));
         }
         // State 5 / 7 (the machine's second call of the sheathe's frame, FUN_1008e9a0): FUN_100d44b0(1) takes the
         // battle files off the list once no `waot` runs on the actor. A dual wield "out0" starts one at its first
         // step (op 0x03, 50 ticks), so its second hand's scheduler (op 0x84 at tick 36) is still found.
-        if a.battle.leaving && a.extra.iter().any(|(k, _)| *k == Kind::Battle) {
+        if !busy && a.battle.leaving && a.extra.iter().any(|(k, _)| *k == Kind::Battle) {
             a.battle.frames += 1;
             if a.battle.frames > 2 && !w.effects.actor_scheduler_running(id, WAOT) {
                 for e in a.extra.iter_mut().filter(|e| e.0 == Kind::Battle) {
@@ -960,7 +1051,7 @@ pub(super) fn update(w: &mut World, dt: f32) {
             m.next -= ticks;
         }
         // FUN_100d2340(1) drops the battle files; the status motion restarts on foot (the battle "run" played on).
-        if a.battle.leaving && a.play.as_ref().is_none_or(|p| Some(&p.name) != a.battle.out.as_ref()) {
+        if !busy && a.battle.leaving && a.play.as_ref().is_none_or(|p| Some(&p.name) != a.battle.out.as_ref()) {
             drop_kind(&mut a.extra, Kind::Battle);
             drop_kind(&mut a.extra, Kind::Sheathed);
             a.battle = Battle::default();
@@ -1046,6 +1137,33 @@ impl Fade {
 mod tests {
     use super::*;
 
+    /// A load that panics still answers (None), so `all` completes and the engaged walk is not held for good; the
+    /// files load on the shared workers, many at once, and a worker goes on after a panic (8 panics, 4 workers).
+    #[test]
+    fn panicking_load_still_answers() {
+        fn load(_: &DatIndex, id: u32) -> Loaded {
+            if id % 5 == 3 {
+                panic!("malformed");
+            }
+            None
+        }
+        let index = Arc::new(DatIndex::empty());
+        let mut l = Loader::with(load);
+        let ids: Vec<u32> = (0..40).collect();
+        assert!(l.all(&index, &ids).is_none());
+        let t0 = std::time::Instant::now();
+        let got = loop {
+            l.poll();
+            if let Some(v) = l.all(&index, &ids) {
+                break v;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "a load never answered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert!(got.is_empty());
+        assert!(matches!(l.files.get(&13), Some(Some(None))));
+    }
+
     /// Battle files off the list (state 5's FUN_100d44b0(1)) still give the sheathe its motions, but no scheduler: a
     /// late swing finds no `ati?`. Hume M sword files 9672 + 9800.
     #[test]
@@ -1085,6 +1203,33 @@ mod tests {
         assert!(!Battle::default().held());
         assert!(!Battle { wait: true, ..on() }.held());
         assert!(!Battle { leaving: true, ..on() }.held());
+    }
+
+    /// FUN_1008b3a0's battle states hold our walk: engaged before the draw (1) and its frame (2), the frame after the
+    /// status left (0x11 / 6) and the sheathe while the files are still listed (5); not drawn and engaged (3), nor
+    /// after the files went.
+    #[test]
+    fn battle_states_hold_walk() {
+        let on = || Battle { on: vec![9672], ..Default::default() };
+        assert!(battle_holds(&Battle::default(), true, false));
+        assert!(!battle_holds(&Battle::default(), false, false));
+        assert!(battle_holds(&Battle { drew: true, ..on() }, true, true));
+        assert!(!battle_holds(&on(), true, true));
+        assert!(battle_holds(&Battle { wait: true, ..on() }, false, true));
+        assert!(battle_holds(&Battle { leaving: true, ..on() }, false, true));
+        assert!(!battle_holds(&Battle { leaving: true, ..on() }, false, false));
+        assert!(battle_holds(&Battle { leaving: true, ..on() }, true, false));
+    }
+
+    /// State 2 (the draw started) holds the walk until a machine call runs: frames with the busy count up keep it.
+    #[test]
+    fn draw_state_waits_out_the_holds() {
+        let mut b = Battle { on: vec![9672], drew: true, ..Default::default() };
+        b.machine_call(true);
+        b.machine_call(true);
+        assert!(battle_holds(&b, true, true));
+        b.machine_call(false);
+        assert!(!battle_holds(&b, true, true));
     }
 
     /// Event op 0x50: a scheduler stopped at tick 30 starts no later motion and is no longer busy; its looping motion
@@ -1284,6 +1429,8 @@ mod tests {
             mount: None,
             init_hidden: Default::default(),
             grips: [None; 2],
+            blur: None,
+            env: None,
             log: Vec::new(),
             packed: None,
             skin: None,

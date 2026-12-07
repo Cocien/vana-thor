@@ -6,6 +6,7 @@
 //! Blowfish-encrypted in whole 8-byte blocks. The coder is FUN_100dd590 (out) and FUN_100dd6c0 (in).
 
 use super::blowfish::Blowfish;
+use super::clock::Clock;
 use super::compress::Codec;
 use anyhow::{Result, bail};
 use md5::{Digest, Md5};
@@ -84,8 +85,11 @@ pub struct MapSession {
     logged: (u32, u32),
     /// From the zone-in (s2c 0x00A u32 @0x94 / @0x98): every later datagram's header carries it (FUN_100fa9f0).
     cert: Option<[u32; 2]>,
-    /// The header clock (DAT_10492e10): seconds and ms at an instant, set by the zone-in and every 30th datagram.
-    clock: Option<(u32, u32, std::time::Instant)>,
+    /// The game's clock: every header's time and c2s 0x015's TimeNow. It outlives the session (the next zone's takes
+    /// it over), as the game's one clock does.
+    pub clock: Clock,
+    /// A zone-in has set the clock in this session (one sets it; a repeated one is ignored, as by the client).
+    timed: bool,
     /// Retail's simulated loss (DAT_104e1ca0 +0x184, FUN_100fa710 0x100fa7f1): the percentage of read datagrams thrown
     /// away, and the generator's state. Ours takes it from FFXI_NET_DROP, for testing the lag step.
     drop: (u32, u32),
@@ -181,7 +185,8 @@ impl MapSession {
             last_in: None,
             logged: (0, 0),
             cert: None,
-            clock: None,
+            clock: Clock::new(),
+            timed: false,
         })
     }
 
@@ -203,23 +208,16 @@ impl MapSession {
         let mut h = vec![0u8; HEADER];
         h[..2].copy_from_slice(&self.seq.to_le_bytes());
         h[2..4].copy_from_slice(&self.server_seq.to_le_bytes());
-        let (secs, ms) = match self.clock {
-            Some((s, m, at)) => {
-                let t = m as u64 + at.elapsed().as_millis() as u64;
-                (s.wrapping_add((t / 1000) as u32), (t % 1000) as u32)
-            }
-            None => (now(), 0),
-        };
+        let (ms, secs) = self.clock.header();
         h[4..8].copy_from_slice(&ms.to_le_bytes());
         h[8..12].copy_from_slice(&secs.to_le_bytes());
         h
     }
 
-    /// The zone-in (s2c 0x00A, LAB_100facf0): its two words for every later header, its clock (@0x38 seconds, @0x34
-    /// ms, FUN_100dc150).
+    /// The zone-in (s2c 0x00A, FUN_100fae40): its two words for every later header. Its clock is set where the
+    /// datagram is read (`recv`).
     pub fn zoned_in(&mut self, p: &SubPacket) {
         self.cert = Some([p.u32(0x94), p.u32(0x98)]);
-        self.clock = Some((p.u32(0x38), p.u32(0x34), std::time::Instant::now()));
         log::info!("map: zone-in, header words {:08x} {:08x}", p.u32(0x94), p.u32(0x98));
     }
 
@@ -265,6 +263,7 @@ impl MapSession {
         let digest = Md5::digest(&dgram[HEADER..]);
         dgram.extend_from_slice(&digest);
         self.sock.send(&dgram)?;
+        self.clock.time_now();
         Ok(())
     }
 
@@ -366,6 +365,8 @@ impl MapSession {
             Err(e) => return Err(e.into()),
         }
         self.bytes_out += dgram.len() as u64;
+        // FUN_100fab40 reads the clock once the datagram is out.
+        self.clock.time_now();
         Ok(())
     }
 
@@ -519,11 +520,20 @@ impl MapSession {
         self.server_seq = seq;
         self.server_ack = u16::from_le_bytes([dgram[2], dgram[3]]);
         self.last_in = Some(seq);
-        // Every 30th datagram re-syncs the clock to the server's header (FUN_100fbd10; ours without the drift limit).
-        if seq.is_multiple_of(30) && self.clock.is_some() {
-            let at = |o: usize| u32::from_le_bytes(dgram[o..o + 4].try_into().unwrap());
-            self.clock = Some((at(8), at(4), std::time::Instant::now()));
+        // The game's handlers run inside the read (FUN_100fa710), the zone-in's among them: FUN_100fae40 sets the clock
+        // from s2c 0x00A (@0x38 seconds, @0x34 ms, FUN_100dc150) before what follows here. Ours does it here too,
+        // whenever the sub-packet itself is decoded (a mod's hook may hold it while later datagrams are read).
+        if let Some(p) = out.iter().find(|p| p.id == 0x00A).filter(|_| !self.timed) {
+            self.timed = true;
+            self.clock.set(p.u32(0x38), p.u32(0x34));
         }
+        // Every 30th datagram's header time is what the clock slews to (FUN_100fbe60, 0x100faa00), then the clock's
+        // time is kept as the receive's (0x100faa08).
+        let at = |o: usize| u32::from_le_bytes(dgram[o..o + 4].try_into().unwrap());
+        if seq.is_multiple_of(30) {
+            self.clock.sync(at(8), at(4));
+        }
+        self.clock.received();
         Ok(Some(out))
     }
 }
@@ -562,6 +572,62 @@ mod tests {
         assert_eq!(s.lag(), 1);
         s.send(&[build(0x015, &[0; 28])]).unwrap();
         assert_eq!((s.seq, s.pending(), s.unacked.len()), (2, 0, 1));
+    }
+
+    /// A header's @4 / @8 are the clock's ms and seconds: the time since the start before a zone-in, the zone-in's
+    /// (s2c 0x00A @0x34 / @0x38) after it.
+    #[test]
+    fn header_carries_the_clock() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut s = MapSession::connect(server.local_addr().unwrap(), &[7; 20], plain_codec()).unwrap();
+        let at = |h: &[u8], o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap());
+        let h = s.header();
+        assert!(at(&h, 4) < 1000 && at(&h, 8) < 60);
+        let mut zone_in = build(0x00A, &[0; 0x100]);
+        zone_in[0x34..0x38].copy_from_slice(&250u32.to_le_bytes());
+        zone_in[0x38..0x3c].copy_from_slice(&1_795_653_514u32.to_le_bytes());
+        let p = SubPacket { id: 0x00A, sync: 1, data: zone_in };
+        s.clock.set(p.u32(0x38), p.u32(0x34));
+        let h = s.header();
+        assert!((250..1000).contains(&at(&h, 4)) && at(&h, 8) == 1_795_653_514);
+        let t = s.clock.time_now();
+        assert!((357_184_522..357_185_272).contains(&t), "{t}");
+    }
+
+    /// The zone-in sets the clock inside the read, before its datagram's own sync (sequence 30 here); a second
+    /// zone-in in the session does not.
+    #[test]
+    fn zone_in_sets_the_clock_in_the_read() {
+        let key = [7u8; 20];
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut s = MapSession::connect(server.local_addr().unwrap(), &key, plain_codec()).unwrap();
+        let cipher = Blowfish::for_session_key(&key);
+        let dgram = |seq: u16, secs: u32| {
+            let mut sub = build(0x00A, &[0u8; 0x100]);
+            sub[2..4].copy_from_slice(&seq.to_le_bytes());
+            sub[0x34..0x38].copy_from_slice(&100u32.to_le_bytes());
+            sub[0x38..0x3c].copy_from_slice(&secs.to_le_bytes());
+            let (mut body, bits) = plain_codec().pack(&sub, ROOM).unwrap();
+            body.extend_from_slice(&bits.to_le_bytes());
+            let digest = Md5::digest(&body);
+            body.extend_from_slice(&digest);
+            cipher.encrypt(&mut body);
+            let mut d = vec![0u8; HEADER];
+            d[..2].copy_from_slice(&seq.to_le_bytes());
+            d[4..8].copy_from_slice(&400u32.to_le_bytes());
+            d[8..12].copy_from_slice(&secs.to_le_bytes());
+            d.extend_from_slice(&body);
+            d
+        };
+        let to = s.sock.local_addr().unwrap();
+        server.send_to(&dgram(30, 5000), to).unwrap();
+        assert_eq!(s.recv(Duration::from_secs(1)).unwrap().unwrap().len(), 1);
+        // 5000 s 100 ms from the 0x00A, then the header's 5000 s 400 ms: 300 ms to slew.
+        assert_eq!(s.clock.owed(), 300);
+        assert_eq!(s.clock.header().1, 5000);
+        server.send_to(&dgram(31, 9000), to).unwrap();
+        assert_eq!(s.recv(Duration::from_secs(1)).unwrap().unwrap().len(), 1);
+        assert_eq!(s.clock.header().1, 5000);
     }
 
     /// No datagram passes 0x550 bytes: the newest slots wait unsent, the last datagram keeps the packets given over

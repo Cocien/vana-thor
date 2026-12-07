@@ -242,7 +242,7 @@ fn commands() -> &'static Commands {
             map: rows.iter().map(|(n, id, f)| (n.clone(), (*id, *f))).collect(),
             rows,
             help: crate::dat::tables::text_help(dll).map_err(|e| log::warn!("{e:#}")).unwrap_or_default(),
-            help_file: crate::dat::msg::current_slot_file(dll, 1, 0x24),
+            help_file: crate::dat::msg::current_slot_file(dll, crate::dat::lang::files() as u8, 0x24),
         }
     })
 }
@@ -254,6 +254,15 @@ fn table() -> &'static Table {
 /// A game command's name (without the slash), as /item or /ma.
 pub(super) fn is_game_command(name: &str) -> bool {
     table().contains_key(format!("/{name}").as_str())
+}
+
+/// Ours (not retail): the client's own one-slash commands, /lua (the mods' host) and those `run_unfiltered` runs
+/// before the game's table.
+const CLIENT_COMMANDS: [&str; 6] = ["lua", "timers", "upcapture", "updebug", "uimodes", "favs"];
+
+/// A one-slash name that is never a mod's: a game command or one of the client's own (lowercase, no slash).
+pub(super) fn is_reserved(name: &str) -> bool {
+    CLIENT_COMMANDS.contains(&name) || is_game_command(name)
 }
 
 /// FUN_10076830: tokens split at spaces (and tabs outside typed lines); a token opening with a quote runs to the
@@ -348,13 +357,22 @@ fn current_target(w: &World) -> Option<(u32, u16)> {
     w.entities.get(&t).map(|e| (t, e.index))
 }
 
-/// FUN_10077d80: the first living actor claimed by a party member.
+/// FUN_10077d80's test of one slot: a model (+0xa0), +0x188 a party member's id, status (+0x170) not 2 or 3. It
+/// reads no HP and no kind: a player whose 0x00D names a party member there counts as a monster does.
+fn battle_rule(model: bool, claim: u32, party: &[u32], status: u8) -> bool {
+    model && claim != 0 && party.contains(&claim) && !matches!(status, 2 | 3)
+}
+
+/// FUN_10077d80: the first slot with a model that a party member claimed and that is not dead. FUN_10096640 frees
+/// the model on a despawned slot: a parked slot is never the battle target.
 fn battle_target(w: &World) -> Option<(u32, u16)> {
     let party: Vec<u32> = w.party.members().map(|m| m.id).filter(|&id| id != 0).chain([w.my_id]).collect();
     let mut found: Vec<(u32, u16)> = w
         .entities
         .iter()
-        .filter(|(_, e)| e.hpp > 0 && e.claim != 0 && party.contains(&e.claim))
+        .filter(|(id, e)| {
+            battle_rule(has_model(w, **id), e.claim, &party, e.motion.status) && !super::event::is_parked(w, **id)
+        })
         .map(|(id, e)| (*id, e.index))
         .collect();
     found.sort_by_key(|f| f.1);
@@ -363,6 +381,21 @@ fn battle_target(w: &World) -> Option<(u32, u16)> {
 
 fn pet(w: &World) -> Option<(u32, u16)> {
     (w.my_pet != 0).then(|| by_index(w, w.my_pet).map(|(id, _)| (id, w.my_pet))).flatten()
+}
+
+/// FUN_101cdb20: our adventuring fellow (player +0x2a0).
+fn fellow(w: &World) -> Option<(u32, u16)> {
+    (w.my_fellow != 0).then(|| by_index(w, w.my_fellow).map(|(id, _)| (id, w.my_fellow))).flatten()
+}
+
+/// Actor +0xa0: the actor has a model now (none before its load, or while an unload mark has freed it).
+fn has_model(w: &World, id: u32) -> bool {
+    w.actors.get(&id).is_some_and(|a| a.character.is_some())
+}
+
+/// FUN_100875d0: the pet status packet (s2c 0x068) is about our pet (its index is our +0x1fa).
+fn pet_sync(w: &World) -> Option<&super::net::PetSync> {
+    w.pet_sync.as_ref().filter(|p| p.index == w.my_pet)
 }
 
 /// The name a flag-0x08 command gets for a pick (`"%s\"%s\""`).
@@ -395,6 +428,15 @@ fn tag(w: &World, tag: &str, target_cmd: bool) -> Option<String> {
         "<me>" if !target_cmd => Some(w.name.clone()),
         "<bt>" if !target_cmd => battle_target(w).and_then(|t| name_of(w, t)),
         "<pet>" if !target_cmd => pet(w).and_then(|t| name_of(w, t)),
+        // Types 0x12 / 0x13 (0x1007712a / 0x10077172), in target commands too: the pet's HP% (+0xec) and MP% (the
+        // pet status packet's, 0 when it is about another pet: FUN_100875f0) as "%d%%", only while the pet has a
+        // model (+0xa0): not before it loads or while an unload mark has freed it. Type 0x14 (0x100771b7): its TP
+        // (FUN_10087610) as "%d", with no pet test at all.
+        "<pethpp>" => {
+            pet(w).filter(|t| has_model(w, t.0)).and_then(|t| w.entities.get(&t.0)).map(|e| format!("{}%", e.hpp))
+        }
+        "<petmpp>" => pet(w).filter(|t| has_model(w, t.0)).map(|_| format!("{}%", pet_sync(w).map_or(0, |p| p.mpp))),
+        "<pettp>" => Some(pet_sync(w).map_or(0, |p| p.tp).to_string()),
         "<lastst>" if !target_cmd => super::target::last_subtarget(w).and_then(|t| name_of(w, t)),
         // FUN_10076ff0 type 0x16: the zone NPC-list name of the call-for-help monster.
         "<ht>" if !target_cmd => super::target::call_for_help(w)
@@ -405,6 +447,12 @@ fn tag(w: &World, tag: &str, target_cmd: bool) -> Option<String> {
         "<focust>" => focus_name(w),
         // Ours, modern only: <ft> is <focust>; <lt> the last target's name (a target command resolves it itself).
         "<ft>" if w.modern => focus_name(w),
+        // Types 0x1b / 0x1c (0x100776c5): our adventuring fellow's name, and its HP% (in target commands too) while
+        // it has a model. The modern interface's <ft> above takes the name's tag.
+        "<ft>" if !target_cmd => fellow(w).and_then(|t| name_of(w, t)),
+        "<fthpp>" => {
+            fellow(w).filter(|t| has_model(w, t.0)).and_then(|t| w.entities.get(&t.0)).map(|e| format!("{}%", e.hpp))
+        }
         "<lt>" if w.modern && !target_cmd => super::target::last_target(w).and_then(|t| name_of(w, t)),
         "<r>" => w.tells.first().cloned(),
         "<tp>" => vit.map(|v| v.2.to_string()),
@@ -423,8 +471,9 @@ fn tag(w: &World, tag: &str, target_cmd: bool) -> Option<String> {
         }
         // Type 0xe: FUN_101f7600(1), worked out now (not the compass's cached suffix).
         "<pos>" => Some(super::map::grid_text(w, &w.map_regions)).filter(|g| !g.is_empty()),
-        // FUN_10076ff0 type 0x15: the tracked target's name from the zone NPC list.
-        "<scan>" => w.scan.tracking().and_then(|t| {
+        // FUN_10076ff0 type 0x15 (0x100771e1): the tracked target's name from the zone NPC list. Not in a target
+        // command, where the tag stays for the resolver (which wants the actor's model).
+        "<scan>" if !target_cmd => w.scan.tracking().and_then(|t| {
             w.npc_names.iter().find(|(id, _)| (*id & 0x3ff) as u16 == t.index & 0x3ff).map(|(_, n)| n.clone())
         }),
         _ => {
@@ -485,8 +534,12 @@ pub(super) fn resolve(w: &World, text: Option<&str>, fallback: bool, wide: bool,
             "<t>" => current_target(w),
             "<me>" => Some((w.my_id, w.my_index)),
             "<bt>" => battle_target(w),
-            // FUN_1007a1c0: the tracked actor while tracking, when it is here.
-            "<scan>" => w.scan.tracking().and_then(|t| w.entity_at(t.index).map(|(id, e)| (id, e.index))),
+            // FUN_1007a1c0 (0x1007a30c): the tracked actor while tracking, when it is here with a model (+0xa0).
+            "<scan>" => w
+                .scan
+                .tracking()
+                .and_then(|t| w.entity_at(t.index).map(|(id, e)| (id, e.index)))
+                .filter(|t| has_model(w, t.0)),
             "<pet>" => pet(w),
             "<lastst>" => super::target::last_subtarget(w),
             "<lt>" if w.modern => super::target::last_target(w),
@@ -507,7 +560,11 @@ pub(super) fn resolve(w: &World, text: Option<&str>, fallback: bool, wide: bool,
             let range =
                 (0x400..0x700).contains(&e.index) || (wide && (0x700..0x900).contains(&e.index) && ours(**id, e.index));
             let same = e.name == name || (wide && name_case(&e.name).is_some_and(|n| n == name));
-            range && e.targetable() && same
+            // FUN_1007a4c0 also passes over a slot with the despawn mark no event holds (0x1007a561), an actor
+            // with no id (+0x78) and one bound to the event that runs (+0x120 bit 7), so a typed name never picks an
+            // actor the game would not (queue row 204; its +0x120 bit 8 and +0x124 bit 12 tests are not mapped yet).
+            let bound = w.event.as_ref().is_some_and(|l| l.is_bound(**id));
+            range && **id != 0 && !bound && e.targetable() && !super::event::is_parked(w, **id) && same
         });
         if let Some((id, e)) = hit {
             return Some((*id, e.index));
@@ -799,22 +856,50 @@ fn open_prompt(w: &mut World, stash: &str, mask: u32, target_cmd: bool, quoted: 
         return;
     }
     let args = tokens(&stash, mode != Mode::Typed);
-    let spell = match args.first().and_then(|a| table().get(a.as_str())).map(|e| e.0) {
+    let cid = args.first().and_then(|a| table().get(a.as_str())).map(|e| e.0);
+    let spell = match cid {
         Some(id::MAGIC | id::NINJUTSU | id::SONG) => args.get(1).and_then(|n| find_spell(w, n, 0).ok()),
         _ => None,
     };
-    let range = spell
-        .and_then(|s| w.actions.as_ref()?.spell(s))
-        .map(|r| crate::dat::actions::RANGES[(r.range & 0xf) as usize] as f32);
+    // The area display's callback the command's dry run registers: /magic FUN_1007b710 -> FUN_1022ce60, /ja and /pet
+    // FUN_1007b900, /bstpet FUN_1007b9d0 and /ms FUN_1007bad0 -> FUN_102249f0, /weaponskill FUN_1007b820 ->
+    // FUN_10224d70.
+    use super::area::Of;
+    let word = args.get(1).map(String::as_str);
+    let area = match cid {
+        Some(id::MAGIC | id::NINJUTSU | id::SONG) => spell.map(Of::Spell),
+        Some(id::JA | id::PET) => word.and_then(|n| ja_named(w, n)).map(Of::Ability),
+        Some(id::BSTPET) => word.and_then(|n| bstpet_named(w, n)).map(Of::Ability),
+        Some(id::MONSTERSKILL) => word.and_then(|n| ms_named(w, n)).map(Of::Ability),
+        Some(id::WS) => word.and_then(|n| ability_named(w, n, 0..0x200)).map(Of::WeaponSkill),
+        _ => None,
+    };
+    // The arrow's (or the party hand's) range checks the same dry runs set (FUN_10158d50); /attack FUN_1007a7a0 ->
+    // FUN_10158e20, /shoot FUN_1007a730 -> FUN_10140a30(1). Any other command leaves none.
+    let range = match (cid, area) {
+        (_, Some(Of::Spell(s))) => target::spell_reaches(w, s),
+        (_, Some(Of::Ability(a))) => target::ability_reaches(w, a),
+        (_, Some(Of::WeaponSkill(a))) => target::ws_reaches(w, a),
+        (Some(id::ATTACK), _) => target::ATTACK_REACH,
+        (Some(id::SHOOT), _) => target::SHOOT_REACH,
+        _ => Default::default(),
+    };
     let then = target::SubThen::Line { stash, quoted, from_macro: mode == Mode::Macro };
     if matches!(mask, 5 | 0xd) {
         target::open_party_cursor(w, if mask == 5 { 6 } else { 18 }, then, range);
+        // 0x10076ef0 / 0x10076f43: the cursor's dry run registers the area callback as the prompt's does.
+        if let Some(of) = area {
+            super::area::register_cursor(w, of);
+        }
         return;
     }
     if target::open_sub(w, mask, then, range, String::new(), 0) {
         // 0x1007b7a8: /magic's prompt asks FUN_1022b850 too.
         if let Some(sp) = spell {
             target::ground_mode(w, sp);
+        }
+        if let Some(of) = area {
+            super::area::register(w, of);
         }
     } else {
         refuse(w, 0x46);
@@ -982,7 +1067,9 @@ fn handle(w: &mut World, cid: u16, args: &[String], line: &str, mode: Mode) -> D
         }
         // /bank2 (FUN_1007e440): without Safe 2 (s2c 0x067 @0x27 bit 0) group 7 0xa8, counted as done.
         // FUN_1007e490 / FUN_1007e560 (/mailbox, /deliverybox, /sendpost): one's Mog House, not visiting (0xbc),
-        // the status gate, the job-change cooldown, the moogle home (0x48); then c2s 0x04D PostOpen / DeliOpen.
+        // the status gate, the job-change cooldown, the window manager busy (FUN_10160c80: +0xae, set while leaving the
+        // house after the exit prompt or the mogdoor pick, 0x101d5f90 / FUN_101d6540), the moogle home (0x48); then
+        // c2s 0x04D PostOpen / DeliOpen.
         id::LASTSYNTH => {
             let a: Vec<&str> = args.iter().map(String::as_str).collect();
             super::synth::lastsynth(w, &a)
@@ -998,7 +1085,7 @@ fn handle(w: &mut World, cid: u16, args: &[String], line: &str, mode: Mode) -> D
             if !status_gate(w, 0x44) {
                 return Ok(());
             }
-            if super::moogle::job_cooling(w) {
+            if super::moogle::job_cooling(w) || w.leaving_room {
                 return Err(());
             }
             if !w.zone.is_some_and(super::items::moogle_zone) {
@@ -1053,7 +1140,8 @@ fn handle(w: &mut World, cid: u16, args: &[String], line: &str, mode: Mode) -> D
             if !status_gate(w, 0x44) {
                 return Ok(());
             }
-            // Ours: refused while gardening already (as read a second /garden would break the camera).
+            // Gardening already: every gardening window (bankmenu, inventor, plnt1..6, comyn) has registry flag
+            // 0x20000, so retail's UI_FREE gate (main_open in status_gate) refuses it; this covers the frames with none.
             if super::moogle::job_cooling(w) || w.layout.is_some() || w.remodel.is_some() || w.garden.is_some() {
                 return Err(());
             }
@@ -1599,28 +1687,36 @@ fn handle(w: &mut World, cid: u16, args: &[String], line: &str, mode: Mode) -> D
             }
             Ok(())
         }
-        // FUN_10079b30: an item name between languages (letters J 0, E 1, G 2, F 3; ours English): one letter is the
-        // target, two are from and to; c2s 0x02B {From, To, 0, Name[64]}; s2c 0x047 answers (translate_result).
+        // FUN_10079b30: an item name between languages; c2s 0x02B {From, To, 0, Name[0x40]}; s2c 0x047 answers
+        // (translate_result). No letters: from and to the client's language; one letter: from it to the letter; two:
+        // from and to. Both with the European flag read German and French as English (lang::files()).
         id::TRANSLATE => {
             if !(2..=3).contains(&args.len()) {
                 return Err(());
             }
-            let lang = |c: char| match c.to_ascii_uppercase() {
-                'J' => 0,
-                'G' => 2,
-                'F' => 3,
-                _ => 1,
-            };
-            let (from, to) = match args.get(2).map(|s| s.chars().collect::<Vec<char>>()) {
-                Some(l) if l.len() == 2 => (lang(l[0]), lang(l[1])),
-                Some(l) if l.len() == 1 => (1, lang(l[0])),
-                _ => (1, 1),
+            let own = crate::dat::lang::files() as u8;
+            // The letters: messages 0xc 0x5e..0x61's first bytes (J, E, G, F in English).
+            let mut letters = *b"JEGF";
+            if let Some(bt) = &w.battle {
+                for (k, l) in letters.iter_mut().enumerate() {
+                    if let Some(b) =
+                        bt.group12(0x5e + k).and_then(|t| crate::dat::font::encode_sjis(&t).first().copied())
+                    {
+                        *l = b;
+                    }
+                }
+            }
+            let letter =
+                |c| translate_letter(c, letters, crate::dat::lang::files(), crate::dat::lang::european_as_english());
+            let (from, to) = match args.get(2).map(|s| s.bytes().collect::<Vec<u8>>()) {
+                Some(l) if l.len() < 2 => (own, letter(l.first().copied().unwrap_or(0))),
+                Some(l) => (letter(l[0]), letter(l[1])),
+                None => (own, own),
             };
             let mut b = vec![0u8; 0x44];
             (b[0], b[1]) = (from, to);
-            for (k, c) in args[1].bytes().take(0x3f).enumerate() {
-                b[4 + k] = c;
-            }
+            let name = translate_name(&args[1]);
+            b[4..4 + name.len()].copy_from_slice(&name);
             send(w, NetCommand::Packet { id: 0x02B, body: b });
             w.translating = true;
             Ok(())
@@ -1770,12 +1866,14 @@ fn handle(w: &mut World, cid: u16, args: &[String], line: &str, mode: Mode) -> D
             server_flag(w, args, 8, w.conf_sys[3] & 2 != 0);
             Ok(())
         }
-        // FUN_1007b0a0: c2s 0x02C {Language 1 (English) @4, Name[0x40] @8}; s2c 0x049 answers (item_search_result).
+        // FUN_1007b0a0: c2s 0x02C {Language @4, Name[0x40] @8}; s2c 0x049 answers (item_search_result). The language is
+        // the client's (DAT_10457bd8 +8), English (1) for German and French under the European flag: the files'
+        // language. The name is strncpy'd into its 0x40 bytes (no NUL when it fills them).
         id::ITEMSEARCH => {
             let Some(name) = args.get(1) else { return Err(()) };
             let mut b = vec![0u8; 0x44];
-            b[0] = 1;
-            for (k, c) in name.bytes().take(0x3f).enumerate() {
+            b[0] = crate::dat::lang::files() as u8;
+            for (k, c) in crate::dat::font::encode_sjis(name).into_iter().take(0x40).enumerate() {
                 b[4 + k] = c;
             }
             send(w, NetCommand::Packet { id: 0x02C, body: b });
@@ -1894,12 +1992,13 @@ fn handle(w: &mut World, cid: u16, args: &[String], line: &str, mode: Mode) -> D
             if cid == id::INVITE && w.party.members().count() > 1 {
                 return Err(());
             }
-            let (which, bit) = if cid == id::ANON { (0, 5) } else { (2, 4) };
+            // No argument toggles the s2c 0x0B4 config block's bit (FUN_100e4590: +0x2cfd8 bit 2 / bit 0).
+            let (which, bit) = if cid == id::ANON { (0, 2) } else { (2, 0) };
             let set = match (args.len(), args.get(1).map(String::as_str)) {
                 (2, Some("on")) => true,
                 (2, Some("off")) => false,
                 (2, _) => return Ok(()),
-                _ => w.self_flags >> bit & 1 == 0,
+                _ => w.conf_sys[0] >> bit & 1 == 0,
             };
             config_flag(w, which, set);
             Ok(())
@@ -2022,7 +2121,7 @@ fn chat(w: &mut World, cid: u16, msg: &str) -> Done {
         send(w, NetCommand::Chat { kind, text: msg.to_string() });
         restore_temp_mode(w);
         // Ours (Modern; retail changes it only by /chatmode and the Chat window): the channel used last becomes the
-        // line's default, tells, shouts and emotes aside.
+        // line's default, tells, shouts and emotes aside; a mod's line (commands.run) leaves it.
         let stick = match cid {
             id::SAY => Some(2),
             id::PARTY => Some(5),
@@ -2031,7 +2130,7 @@ fn chat(w: &mut World, cid: u16, msg: &str) -> Done {
             id::UNITY => Some(0xb),
             _ => None,
         };
-        if let Some(m) = stick.filter(|&m| w.modern && w.chat_mode != m) {
+        if let Some(m) = stick.filter(|&m| w.modern && !w.mod_line && w.chat_mode != m) {
             set_chat_mode(w, m, None);
         }
     }
@@ -2074,7 +2173,8 @@ pub(super) fn set_chat_mode(w: &mut World, mode: u8, name: Option<&str>) {
 
 /// FUN_101adb80, after a channel send: a shout or message mode goes back to the previous mode.
 fn restore_temp_mode(w: &mut World) {
-    if matches!(w.chat_mode, 3 | 8) {
+    // Ours: a mod's line (commands.run) is not the player's send, so the player's one-off Shout / Message stays set.
+    if !w.mod_line && matches!(w.chat_mode, 3 | 8) {
         (w.chat_mode, w.chat_prefix) = w.chat_prev.clone();
     }
 }
@@ -2155,10 +2255,36 @@ fn attack(w: &mut World, args: &[String], mode: Mode) -> Done {
 /// (the same, then ear1, ear2, ring1, ring2).
 const SLOT_OF: [u8; 20] = [0, 1, 2, 3, 4, 9, 11, 12, 5, 6, 13, 14, 15, 10, 7, 8, 11, 12, 13, 14];
 
+/// /translate's name (FUN_100ec3e0): the line's Shift-JIS bytes strncpy'd into the 0x40-byte field @8.
+fn translate_name(name: &str) -> Vec<u8> {
+    let mut b = crate::dat::font::encode_sjis(name);
+    b.truncate(0x40);
+    b
+}
+
+/// FUN_10079c10: a /translate letter as a language. `letters` are messages 0xc 0x5e..0x61's first bytes (Japanese,
+/// English, German, French), each also matched + 0x20. German and French count only without the European flag; any
+/// other letter (and theirs with it) is the client's language, English for German and French with the flag
+/// (`files`).
+fn translate_letter(c: u8, letters: [u8; 4], files: crate::dat::items::Lang, european: bool) -> u8 {
+    let is = |k: usize| c == letters[k] || c == letters[k].wrapping_add(0x20);
+    if is(0) {
+        0
+    } else if is(1) {
+        1
+    } else if !european && is(2) {
+        2
+    } else if !european && is(3) {
+        3
+    } else {
+        files as u8
+    }
+}
+
 /// The bags /equip looks in, and its third argument's choices ("0" inventory, "1" wardrobe 8, "2".."8" 10..16).
 const EQUIP_BAGS: [u8; 9] = [0, 8, 10, 11, 12, 13, 14, 15, 16];
 
-/// A bag slot holding an item named `name` (record name, case-insensitive), in the bags' order.
+/// A bag slot holding an item named `name` (`items::named`), in the bags' order.
 fn find_item(w: &World, name: &str, bags: &[u8]) -> Option<(u8, u8, u16)> {
     let info = w.item_info.as_ref()?;
     bags.iter().find_map(|&bag| {
@@ -2166,7 +2292,7 @@ fn find_item(w: &World, name: &str, bags: &[u8]) -> Option<(u8, u8, u16)> {
             .slots
             .iter()
             .filter(|((c, i), _)| *c == bag && *i != 0)
-            .find(|(_, (id, _))| info.item(*id).is_some_and(|it| it.name.eq_ignore_ascii_case(name)))
+            .find(|(_, (id, _))| info.item(*id).is_some_and(|it| crate::dat::items::named(info.lang(), name, &it)))
             .map(|((c, i), (id, _))| (*c, *i, *id))
     })
 }
@@ -2350,8 +2476,8 @@ fn equip(w: &mut World, args: &[String]) -> Done {
     // FUN_1007b1c0: the slot already wears an item of that name: nothing.
     let worn = w.inv.equip[slot as usize]
         .and_then(|s| w.inv.slots.get(&s))
-        .and_then(|&(id, _)| w.item_info.as_ref()?.item(id))
-        .is_some_and(|it| it.name.eq_ignore_ascii_case(name));
+        .and_then(|&(id, _)| w.item_info.as_ref().and_then(|info| Some((info.lang(), info.item(id)?))))
+        .is_some_and(|(lang, it)| crate::dat::items::named(lang, name, &it));
     if worn {
         return Ok(());
     }
@@ -2384,7 +2510,7 @@ fn find_free(w: &World, name: &str, bags: &[u8]) -> Option<(u8, u8, u16)> {
             .iter()
             .filter(|((c, i), _)| *c == bag && *i != 0)
             .find(|(k, (id, _))| {
-                info.item(*id).is_some_and(|it| it.name.eq_ignore_ascii_case(name))
+                info.item(*id).is_some_and(|it| crate::dat::items::named(info.lang(), name, &it))
                     && w.inv.locks.get(k).is_none_or(|&l| l == 0)
                     && !claimed(k)
             })
@@ -2505,7 +2631,9 @@ pub(super) fn translate_result(w: &mut World, item: u16, from: u8, to: u8, from_
             vec![fmt(0x68, &[from_text, &letter(from), to_text, &letter(to)]), fmt(0x6a, &[&block])]
         }
     };
+    // Printed by FUN_1012b310 (the mode word {0x79, 3}): the log leaves the quotes.
     for l in lines {
+        w.chat.no_quotes_next();
         super::push_chat_mode(w, l, 0x79, 0);
     }
 }
@@ -2878,13 +3006,21 @@ fn recruitlist(w: &mut World, args: &[String]) -> Done {
 /// FUN_1007d9c0 (/partyrequestcmd, /prcmd): add [target] asks to join that player's party (c2s 0x11C kind 0, group 10
 /// 0x76), remove [target] takes it back (kind 1); someone not here is looked up by name. Refusals 7 0xc4 / 0xc5 (on
 /// our blacklist) / 0xc6 (blacklist not in yet; or we are /anon or /away: own actor +0x124 bit 23 / 22, from 0x037
-/// u32 @0x28 bits 5 / 7, asm 0x1007da8b..0x1007dab7; the name-lookup path does not test them).
+/// u32 @0x28 bits 5 / 7 or the zone-in's 0x00A, asm 0x1007da8b..0x1007dab7, before the target; the name-lookup
+/// callback does not test them).
 fn prcmd(w: &mut World, args: &[String], mode: Mode) -> Done {
     let kind = match args.get(1).map(String::as_str) {
         Some("add") => 0,
         Some("remove") => 1,
         _ => return Ok(()),
     };
+    // Anonymous or Away (our entity's +0x124 bits 23 / 22: the 0x00A's at the zone-in, then 0x037's): "You were
+    // unable to make a request to join." and nothing is sent. Add only, tested before the target is resolved or
+    // looked up (asm 0x1007da8b..0x1007dab7), so before the blacklist too.
+    if kind == 0 && (w.my_plate.marks.anon || w.my_plate.marks.away) {
+        refuse(w, 0xc6);
+        return Ok(());
+    }
     let arg = args.get(2).map(String::as_str);
     let Some((id, index)) = resolve(w, arg, true, false, mode) else {
         if let Some(name) = arg {
@@ -2894,11 +3030,7 @@ fn prcmd(w: &mut World, args: &[String], mode: Mode) -> Done {
     };
     let name =
         if id == w.my_id { w.name.clone() } else { w.entities.get(&id).map(|e| e.name.clone()).unwrap_or_default() };
-    // Anonymous (bit 5) or Away (bit 7): "You were unable to make a request to join." and nothing is sent. Checked
-    // here before the blacklist *(inf: the order between the two tests, and that remove skips it)*.
-    let anon_away = kind == 0 && w.self_flags & (1 << 5 | 1 << 7) != 0;
     match if kind == 0 { super::partyreq::blacklisted(w, &name) } else { 0 } {
-        _ if anon_away => refuse(w, 0xc6),
         1 => refuse(w, 0xc5),
         2 => refuse(w, 0xc6),
         _ if (kind == 0 && id == w.my_id) || id >> 24 == 1 => refuse(w, 0xc4),
@@ -3115,22 +3247,28 @@ fn weapon_skill(w: &mut World, args: &[String], mode: Mode) -> Done {
     Ok(())
 }
 
+/// FUN_1007b900's lookup: a job ability (not hidden, in s2c 0x0AC's bits) or a pet command by name, the later match
+/// winning.
+fn ja_named(w: &World, name: &str) -> Option<u16> {
+    let hidden = |i: u16| w.actions.as_ref().and_then(|a| a.abilities.get(i as usize)).is_some_and(|a| a.sub != 0);
+    let ja = ability_named(w, name, (0x200..0x400).filter(|&i| !hidden(i)));
+    let id = ability_named(w, name, 0x400..0x600).or(ja)?;
+    if (0x200..0x400).contains(&id) {
+        let bit = (id - 0x200) as usize;
+        if !w.commands_known.get(64 + bit / 8).is_some_and(|b| b & (1 << (bit % 8)) != 0) {
+            return None;
+        }
+    }
+    Some(id)
+}
+
 /// FUN_1007b900: /ja and /pet: records 0x200..0x3ff (not hidden), then 0x400..0x5ff, the later match winning;
 /// 0x01A category 9 with id - 0x200. A job ability must be in s2c 0x0AC's bits (pet commands: not checked, inf).
 fn ability(w: &mut World, _pet: bool, args: &[String], mode: Mode) -> Done {
     if !status_gate(w, 0x7f) {
         return Ok(());
     }
-    let name = args.get(1).ok_or(())?;
-    let hidden = |i: u16| w.actions.as_ref().and_then(|a| a.abilities.get(i as usize)).is_some_and(|a| a.sub != 0);
-    let ja = ability_named(w, name, (0x200..0x400).filter(|&i| !hidden(i)));
-    let id = ability_named(w, name, 0x400..0x600).or(ja).ok_or(())?;
-    if (0x200..0x400).contains(&id) {
-        let bit = (id - 0x200) as usize;
-        if !w.commands_known.get(64 + bit / 8).is_some_and(|b| b & (1 << (bit % 8)) != 0) {
-            return Err(());
-        }
-    }
+    let id = ja_named(w, args.get(1).ok_or(())?).ok_or(())?;
     let t = resolve(w, args.get(2).map(String::as_str), false, true, mode).ok_or(())?;
     act(w, t, cat::JA, (id - 0x200) as u32);
     Ok(())
@@ -3142,12 +3280,16 @@ fn monster_skill(w: &mut World, args: &[String], mode: Mode) -> Done {
     if !status_gate(w, 0x7f) {
         return Ok(());
     }
-    let name = args.get(1).ok_or(())?;
-    let moves: Vec<u16> = w.mon_moves.iter().map(|m| m.0).filter(|&m| m != 0).collect();
-    let id = ability_named(w, name, moves.into_iter()).filter(|id| (0x700..0xb00).contains(id)).ok_or(())?;
+    let id = ms_named(w, args.get(1).ok_or(())?).ok_or(())?;
     let t = resolve(w, args.get(2).map(String::as_str), false, true, mode).ok_or(())?;
     act(w, t, 0x19, (id - 0x600) as u32);
     Ok(())
+}
+
+/// FUN_1007bad0's lookup: the name among our 16 moves, an id in 0x700..0xaff.
+fn ms_named(w: &World, name: &str) -> Option<u16> {
+    let moves: Vec<u16> = w.mon_moves.iter().map(|m| m.0).filter(|&m| m != 0).collect();
+    ability_named(w, name, moves.into_iter()).filter(|id| (0x700..0xb00).contains(id))
 }
 
 /// FUN_1007ffa0 (/?): no word lists the commands with flag 1 or 4, "normal" those with flag 1 (none with 0x1e00), in
@@ -3228,20 +3370,56 @@ fn bstpet(w: &mut World, args: &[String], mode: Mode) -> Done {
         }
         return if ready.is_empty() { Err(()) } else { Ok(()) };
     };
-    let id = match number(word).filter(|n| word.len() <= 2 && (1..=99).contains(n)) {
-        Some(n) => ready.get(n as usize - 1).map(|a| a.id),
-        None => ability_named(w, word, super::magic::ability_rows(w, 0x12).into_iter()),
-    }
-    .filter(|&id| (0x200..0x700).contains(&id))
-    .ok_or(())?;
+    let id = bstpet_named(w, word).ok_or(())?;
     let t = resolve(w, args.get(2).map(String::as_str), false, false, mode).ok_or(())?;
     act(w, t, cat::JA, (id - 0x200) as u32);
     Ok(())
 }
 
+/// FUN_1007b9d0's lookup: the n-th known Ready move (1..99 in one or two characters) or one by name, an id in
+/// 0x200..0x6ff.
+fn bstpet_named(w: &World, word: &str) -> Option<u16> {
+    let rows = super::magic::ability_rows(w, 0x12);
+    match number(word).filter(|n| word.len() <= 2 && (1..=99).contains(n)) {
+        Some(n) => {
+            let acts = w.actions.as_ref()?;
+            rows.iter().filter_map(|&i| acts.abilities.get(i as usize)).nth(n as usize - 1).map(|a| a.id)
+        }
+        None => ability_named(w, word, rows.into_iter()),
+    }
+    .filter(|&id| (0x200..0x700).contains(&id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FUN_10077d80: `<bt>` wants a model, a party member's id in +0x188 and a status other than 2 / 3.
+    #[test]
+    fn battle_target_rule() {
+        let party = [0x0100_0004, 0x0100_0005];
+        assert!(battle_rule(true, 0x0100_0005, &party, 1));
+        assert!(battle_rule(true, 0x0100_0004, &party, 0));
+        assert!(!battle_rule(false, 0x0100_0005, &party, 1));
+        assert!(!battle_rule(true, 0, &party, 1));
+        assert!(!battle_rule(true, 0x0100_0006, &party, 1));
+        assert!(!battle_rule(true, 0x0100_0005, &party, 2));
+        assert!(!battle_rule(true, 0x0100_0005, &party, 3));
+    }
+
+    /// FUN_10079c10: J / E always, G / F only without the European flag, anything else the client's language.
+    #[test]
+    fn translate_letters() {
+        use crate::dat::items::Lang;
+        let l = *b"JEGF";
+        assert_eq!(b"jEgF".map(|c| translate_letter(c, l, Lang::En, false)), [0, 1, 2, 3]);
+        assert_eq!(translate_letter(b'x', l, Lang::Fr, false), 3);
+        assert_eq!(b"GFx".map(|c| translate_letter(c, l, Lang::En, true)), [1, 1, 1]);
+        assert_eq!(translate_letter(b'x', l, Lang::Ja, true), 0);
+        assert_eq!(translate_letter(b'D', *b"JEDF", Lang::En, false), 2);
+        assert_eq!(translate_name("ポーション")[..2], [0x83, 0x7c]);
+        assert_eq!(translate_name(&"ア".repeat(40)).len(), 0x40);
+    }
 
     #[test]
     fn quoted_tokens() {

@@ -132,8 +132,13 @@ fn check_target(lua: &Lua, t: &Target) -> mlua::Result<()> {
     }
     let w = super::api::world(lua)?;
     let here = match s.parse::<u32>() {
-        Ok(id) => id == w.my_id || w.entities.contains_key(&id),
-        Err(_) => s.eq_ignore_ascii_case(&w.name) || w.entities.values().any(|e| e.name.eq_ignore_ascii_case(s)),
+        Ok(id) => id == w.my_id || (w.entities.contains_key(&id) && !super::super::event::is_parked(w, id)),
+        Err(_) => {
+            s.eq_ignore_ascii_case(&w.name)
+                || w.entities
+                    .iter()
+                    .any(|(id, e)| e.name.eq_ignore_ascii_case(s) && !super::super::event::is_parked(w, *id))
+        }
     };
     if here { Ok(()) } else { Err(mlua::Error::runtime(format!("no {s} in the zone"))) }
 }
@@ -276,7 +281,10 @@ pub(super) fn apply(w: &mut World, gu: Option<&GameUi>, a: Action) {
         }
         Action::Menu(page, id) => w.menu_click = Some((page, id)),
         Action::Invite(name) => {
-            let here = w.entities.values().any(|e| e.name.eq_ignore_ascii_case(&name));
+            let here = w
+                .entities
+                .iter()
+                .any(|(id, e)| e.name.eq_ignore_ascii_case(&name) && !super::super::event::is_parked(w, *id));
             if here {
                 textcmd::run_unfiltered(w, &format!("/pcmd add {name}"), textcmd::Mode::Internal);
             } else {
@@ -333,7 +341,11 @@ pub(super) fn apply(w: &mut World, gu: Option<&GameUi>, a: Action) {
         Action::Talk(id) => {
             event::talk(w, id);
         }
-        Action::Target(t) => target::set(w, t),
+        Action::Target(t) => {
+            if t.is_none_or(|t| target::mod_may_target(w, t)) {
+                target::set(w, t)
+            }
+        }
         Action::BlueSlot(i, spell) => {
             if let Err(e) = super::super::bluset::set_slot(w, i, spell) {
                 w.chat.push_colour(
@@ -469,7 +481,9 @@ fn piece_arg(v: &Value) -> mlua::Result<Piece> {
 }
 
 fn queue(lua: &Lua, a: Action) -> mlua::Result<()> {
-    super::api::need_action(lua)?;
+    if !super::api::need_action(lua)? {
+        return Ok(());
+    }
     super::api::push_op(lua, super::Op::Act(a))?;
     Ok(())
 }
@@ -500,7 +514,9 @@ pub(super) fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
     t.set(
         "use_item",
         lua.create_function(|lua, (item, to): (u16, Option<Value>)| {
-            super::api::need_action(lua)?;
+            if !super::api::need_action(lua)? {
+                return Ok(());
+            }
             let w = super::api::world(lua)?;
             let it = w
                 .item_info
@@ -609,7 +625,9 @@ pub(super) fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
     t.set(
         "trade",
         lua.create_function(|lua, (npc, items, gil): (u32, Option<Table>, Option<u32>)| {
-            super::api::need_action(lua)?;
+            if !super::api::need_action(lua)? {
+                return Ok(());
+            }
             let list: Vec<(u8, u32)> = match items {
                 Some(t) => t
                     .sequence_values::<Table>()
@@ -624,7 +642,9 @@ pub(super) fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
     t.set(
         "buy",
         lua.create_function(|lua, (index, qty): (usize, Option<u32>)| {
-            super::api::need_action(lua)?;
+            if !super::api::need_action(lua)? {
+                return Ok(());
+            }
             let index = index.checked_sub(1).ok_or_else(|| mlua::Error::runtime("rows count from 1"))?;
             super::super::shop::buy(super::api::world(lua)?, index, qty.unwrap_or(1))
                 .map_err(|e| mlua::Error::runtime(format!("actions.buy: {e}")))
@@ -633,7 +653,9 @@ pub(super) fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
     t.set(
         "sell",
         lua.create_function(|lua, (slot, qty): (u8, Option<u32>)| {
-            super::api::need_action(lua)?;
+            if !super::api::need_action(lua)? {
+                return Ok(());
+            }
             super::super::shop::sell(super::api::world(lua)?, slot, qty.unwrap_or(1))
                 .map_err(|e| mlua::Error::runtime(format!("actions.sell: {e}")))
         })?,
@@ -804,7 +826,9 @@ pub(super) fn install(lua: &Lua, g: &Table) -> mlua::Result<()> {
     t.set(
         "when_done",
         lua.create_function(|lua, f: mlua::Function| {
-            super::api::need_action(lua)?;
+            if !super::api::need_action(lua)? {
+                return Ok(());
+            }
             let key = lua.create_registry_value(f)?;
             super::api::state(lua).borrow_mut().when_done.push(key);
             Ok(())

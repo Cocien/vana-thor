@@ -8,6 +8,7 @@
 
 use super::game_ui::{GREY, GameUi, WHITE, YELLOW};
 use super::{UiInput, inside};
+use crate::lock::Locked;
 use crate::net::auth::{Command, Reply};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -120,13 +121,13 @@ impl TwoFa {
             if let Some(dir) = start.ancestors().find(|d| d.is_dir()) {
                 dialog = dialog.set_directory(dir);
             }
-            *out.lock().unwrap() = Some(dialog.pick_folder());
+            *out.locked() = Some(dialog.pick_folder());
         });
     }
 
     /// The folder picked once the dialog closed (none: cancelled, or still open).
     pub fn take_picked(&mut self) -> Option<PathBuf> {
-        let answer = self.picked.lock().unwrap().take()?;
+        let answer = self.picked.locked().take()?;
         self.picking = false;
         answer
     }

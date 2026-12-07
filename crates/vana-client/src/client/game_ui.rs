@@ -4,13 +4,19 @@
 use crate::dat::DatIndex;
 use crate::dat::font::{Font, Quality, encode_sjis};
 use crate::dat::msg::{Messages, group_file};
-use crate::dat::ui::{LOBBY_US, SpriteLib, UiFile, WINDOW_STYLE_BASE, companions};
+use crate::dat::ui::{SpriteLib, UiFile, WINDOW_STYLE_BASE, companions};
 use crate::render::Gpu;
 use crate::render::mtext::{self, Face};
 use crate::render::screens::{self, HudState, LOBBY_CLEAR, TextSlot, TitleState};
 use crate::render::ui::{UiBatch, UiRenderer};
 use anyhow::{Context, Result};
 use std::time::Instant;
+
+/// FUN_1025ccf0's tail for the log and event lines (FUN_1012b980) and for text boxes (FUN_10158200 / FUN_101582a0).
+const TAIL_LINES: usize = 0x18;
+const TAIL_BOX: usize = 0x14;
+/// Their buffers (0x200; the log's are 0x7ff / 0x1ff): the byte cap no line comes near.
+const LINE_BUFFER: usize = 0x200;
 
 /// Texture name the font atlas is uploaded under (cannot clash with a DAT name).
 const ATLAS: &str = "\0font atlas";
@@ -68,18 +74,27 @@ pub struct GameUiData {
     /// The registry's group masks (u16 +0x2a, window +0x38): FUN_1015fa00 suspends a window whose bits a window
     /// above it holds.
     groups: std::collections::HashMap<String, u16>,
+    /// The registry's layer byte (+0x29, window +0x60): FUN_1015f0e0 puts a window of layer 4 or less under the
+    /// windows of layer 5 and up (the chat line 6, the auto-translate list 7, "menu    ok" 8 ...).
+    layers: std::collections::HashMap<String, u8>,
 }
 
 /// The menu registry in FFXiMain: {name[32], handler, u32 flags, ...} records 0x2c apart from "menu    menuwind" to
 /// an empty name. Found as the copy of that name followed by another "menu    " entry.
-fn menu_registry(ffximain: &[u8]) -> (std::collections::HashMap<String, u32>, std::collections::HashMap<String, u16>) {
-    let (mut out, mut groups) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+type Registry = (
+    std::collections::HashMap<String, u32>,
+    std::collections::HashMap<String, u16>,
+    std::collections::HashMap<String, u8>,
+);
+
+fn menu_registry(ffximain: &[u8]) -> Registry {
+    let (mut out, mut groups, mut layers) = Registry::default();
     let first = b"menu    menuwind";
     let Some(at) = (0..ffximain.len().saturating_sub(0x60)).find(|&i| {
         ffximain[i..].starts_with(first) && ffximain[i + 16] == 0 && ffximain[i + 0x2c..].starts_with(b"menu    ")
     }) else {
         log::warn!("menu registry not found");
-        return (out, groups);
+        return (out, groups, layers);
     };
     for e in ffximain[at..].as_chunks::<0x2c>().0 {
         let name = &e[..32];
@@ -90,9 +105,10 @@ fn menu_registry(ffximain: &[u8]) -> (std::collections::HashMap<String, u32>, st
         // Keyed like the layout names (trimmed, lower case), so the padded short names match too.
         let key = crate::dat::ui::norm_name(&name[..len]);
         groups.insert(key.clone(), u16::from_le_bytes([e[0x2a], e[0x2b]]));
+        layers.insert(key.clone(), e[0x29]);
         out.insert(key, u32::from_le_bytes(e[0x24..0x28].try_into().unwrap()));
     }
-    (out, groups)
+    (out, groups, layers)
 }
 
 // From FFXiMain (dat::tables): the creator stat table (STR DEX VIT AGI INT MND CHR per race and job), the action
@@ -113,8 +129,9 @@ impl GameUiData {
     /// With the font quality of Config-tool 0036.
     pub fn load_with(index: &DatIndex, ffximain: &[u8], quality: Quality) -> Result<Self> {
         let parse = |id: u32| -> Result<UiFile> { UiFile::parse(&index.read(id)?) };
-        let mut lobby = parse(LOBBY_US)?;
-        for &c in companions(LOBBY_US) {
+        let lobby_file = crate::dat::ui::lobby_file();
+        let mut lobby = parse(lobby_file)?;
+        for &c in companions(lobby_file) {
             lobby.absorb(parse(c)?, true);
         }
         match parse(crate::dat::ui::MAP_BACKDROP) {
@@ -140,11 +157,12 @@ impl GameUiData {
         }
         let style =
             parse(WINDOW_STYLE_BASE)?.libs.into_iter().next().context("window style file has no sprite library")?;
-        let font = Font::load(index, ffximain, 1, quality)?;
+        let lang = crate::dat::lang::files() as u8;
+        let font = Font::load(index, ffximain, lang, quality)?;
         let t = crate::dat::tables::of(ffximain)?;
-        let menu_msgs = group_file(ffximain, 1, 0x0e)
+        let menu_msgs = group_file(ffximain, lang, 0x0e)
             .and_then(|f| Messages::load(index, f).map_err(|e| log::warn!("menu messages: {e:#}")).ok());
-        let title_msgs = group_file(ffximain, 1, 0x0d)
+        let title_msgs = group_file(ffximain, lang, 0x0d)
             .and_then(|f| Messages::load(index, f).map_err(|e| log::warn!("title messages: {e:#}")).ok());
         let cmd_help = crate::dat::battle::va_bytes(ffximain, t.cmd_help, 0x1c * 12)
             .map_or(Vec::new(), |b| b.chunks(12).map(|r| u16::from_le_bytes([r[0], r[1]])).collect());
@@ -153,7 +171,7 @@ impl GameUiData {
             .filter_map(|g| {
                 Some((
                     g,
-                    group_file(ffximain, 1, g).and_then(|f| {
+                    group_file(ffximain, lang, g).and_then(|f| {
                         Messages::load(index, f).map_err(|e| log::warn!("message group {g:#x}: {e:#}")).ok()
                     })?,
                 ))
@@ -162,14 +180,14 @@ impl GameUiData {
         let stats = crate::dat::battle::va_bytes(ffximain, t.stats, 8 * 6 * 7).map(<[u8]>::to_vec).unwrap_or_default();
         let map_regions = super::map::regions(ffximain);
         let region_groups = super::map::region_groups(ffximain);
-        let aug_text = crate::dat::msg::slot_file(ffximain, 1, 0x1b)
+        let aug_text = crate::dat::msg::slot_file(ffximain, lang, 0x1b)
             .and_then(|f| Messages::load(index, f).map_err(|e| log::warn!("augment texts: {e:#}")).ok());
-        let servers = crate::dat::msg::group_file(ffximain, 1, 0x16).and_then(|f| Messages::load(index, f).ok());
+        let servers = crate::dat::msg::group_file(ffximain, lang, 0x16).and_then(|f| Messages::load(index, f).ok());
         let aug_tables = super::augment::AugTables::find(ffximain);
         let f81 = index.read(81).ok();
         let mnc2 = f81.as_deref().and_then(super::augment::mnc2);
         let mon_order = f81.as_deref().map(super::monstrosity::order).unwrap_or_default();
-        let item_fmt = crate::dat::msg::slot_file(ffximain, 1, 0x1c)
+        let item_fmt = crate::dat::msg::slot_file(ffximain, lang, 0x1c)
             .and_then(|f| Messages::load(index, f).map_err(|e| log::warn!("item info formats: {e:#}")).ok());
         let area_names = Messages::load(index, 0xd8aa).map_err(|e| log::error!("area names (group 4): {e:#}")).ok();
         let errors = crate::dat::battle::va_bytes(ffximain, t.errors, 16 * 128)
@@ -184,9 +202,9 @@ impl GameUiData {
         let styles = (0..8)
             .filter_map(|k| parse(WINDOW_STYLE_BASE + k).map_err(|e| log::warn!("window style {k}: {e:#}")).ok())
             .collect();
-        let (registry, groups) = menu_registry(ffximain);
+        let (registry, groups, layers) = menu_registry(ffximain);
         let status = [0x3a, 0x3b].map(|slot| {
-            crate::dat::msg::current_slot_file(ffximain, 1, slot)
+            crate::dat::msg::current_slot_file(ffximain, lang, slot)
                 .and_then(|f| index.read(f).map_err(|e| log::warn!("status info {f}: {e:#}")).ok())
                 .map(std::sync::Arc::new)
         });
@@ -214,6 +232,7 @@ impl GameUiData {
             status,
             registry,
             groups,
+            layers,
         })
     }
 }
@@ -353,7 +372,7 @@ pub struct GameUi {
     stale: Vec<String>,
     /// Wrapped lines by (text, widths, TrueType text): windows wrap the same text every frame, and a wrap measures its
     /// line again for every word (wrap_part).
-    wrapped: std::cell::RefCell<std::collections::HashMap<u64, (String, [u32; 2], bool, Vec<String>)>>,
+    wrapped: std::cell::RefCell<std::collections::HashMap<u64, (String, [u32; 3], bool, Vec<(usize, String)>)>>,
     /// Images made for a while (name plates' rasters): when each was last drawn; unseen for TEMP_KEEP, stale.
     temp_seen: std::collections::HashMap<String, std::time::Instant>,
     /// When temp_seen was last looked over.
@@ -363,11 +382,17 @@ pub struct GameUi {
     /// The pointer is over an enabled item (mouse cursor kind 1); set by the windows' hit tests, cleared when the
     /// pointer moves.
     pub hover: std::cell::Cell<bool>,
+    /// The children drawn in state 5 this frame by window (disabled_children), for the hand (winhits::takes).
+    off_parts: std::collections::HashMap<String, Vec<u16>>,
+    /// The window child under the pointer last frame and this frame, and the left button (winhits::takes).
+    pub ptr_hover: std::cell::RefCell<super::winhits::Hover>,
     /// Ours: the retail windows the modern layer draws as one column this frame, their children top to bottom.
     pub modern_order: std::cell::RefCell<std::collections::HashMap<String, Vec<u16>>>,
     /// The focused lists' bars drawn this frame, and a press held on one (client/scrollbar.rs).
     pub bars: Vec<super::scrollbar::Site>,
     pub bar_hold: Option<super::scrollbar::Hold>,
+    /// The frames of the windows drawn this frame, in draw order (`drawn_since`).
+    drawn_frames: Vec<[f32; 4]>,
     /// Window open / close animations by menu name, the UI frame number and the tick clock; `open_ticks` is N
     /// (DAT_1036c190: 25, 0 with config 0xa4).
     anims: std::collections::HashMap<String, WinAnim>,
@@ -383,9 +408,39 @@ pub struct GameUi {
     /// The window manager's focus (+0x54) and the warp it owes (`Focus`), and the pointer put on the cursor child of a
     /// window that took it (FUN_1015fe20 -> FUN_10126000), for the app to apply.
     focus_state: Focus,
-    focus_warp: Option<(f32, f32)>,
+    focus_warp: Option<PtrMove>,
     /// Window +0x5e, the generic press (FUN_10118260 on Enter: 9 ticks down): the child pressed and the count.
     presses: std::cell::RefCell<std::collections::HashMap<String, (u16, f32)>>,
+    /// A cursor move from window code that puts the pointer on the new cursor child (FUN_1011a240(child, 1), or a
+    /// cursor set followed by FUN_10126000): the window and child, owed until that hand is drawn.
+    cursor_warp: std::cell::RefCell<Option<(String, u16, bool)>>,
+    /// A pointer move window code made to a part it knows (`GameUi::warp_to_part`), paid at the frame's end.
+    part_warp: std::cell::Cell<Option<(f32, f32)>>,
+    /// The windows marked for the frame pass's raise (raise_focus_next_frame FUN_1015f150: window +0x71 the mark's
+    /// order, +0x98 `take`), in marking order.
+    raises: std::cell::RefCell<Vec<(String, bool)>>,
+}
+
+/// What the frame's window code and frame pass did to the game pointer (the mouse object DAT_104e2f04), in order:
+/// `at` where the last FUN_10125b90 put it (+4 / +8), `glide` whether FUN_10126000 set +0x48 = 18 on the way (a
+/// FUN_10125b90 with 0.0 leaves +0x48 as it was, DAT_1032a5d8; FUN_10126000 sets it before it looks for a cursor).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PtrMove {
+    pub at: Option<(f32, f32)>,
+    pub glide: bool,
+}
+
+impl PtrMove {
+    /// FUN_10126000: +0x48 = 18, and the pointer on `at` when the focus has a cursor part.
+    fn glide_to(&mut self, at: Option<(f32, f32)>) {
+        self.glide = true;
+        self.at = at.or(self.at);
+    }
+
+    /// FUN_10125b90(at, 0.0): the pointer moved, the glide left as it is.
+    fn put(&mut self, at: (f32, f32)) {
+        self.at = Some(at);
+    }
 }
 
 /// FUN_1015fa00's group walk (MODLOG "Window group walk"): the windows wanted this frame and last with their
@@ -403,6 +458,15 @@ struct Walk {
     gens: std::collections::HashMap<String, u32>,
     /// What each window renewed by key showed last (GameUi::renew_on).
     shown: std::collections::HashMap<String, u64>,
+    /// Windows opened again in place this frame (`renew`): new window objects, shown as new ones are.
+    fresh: std::collections::HashSet<String>,
+    /// The UI is hidden this frame (Scroll Lock, the download screen): the windows stay open in retail, only not
+    /// drawn. `hidden` is this frame's, `was_hidden` set from it at the frame's end.
+    hidden: bool,
+    was_hidden: bool,
+    /// Window +0x98: raised with `take` (FUN_1015f150), so FUN_1015fdb0 gives it the focus even with registry bit 0;
+    /// cleared when it loses the focus (FUN_1015fe20) or by a raise without it.
+    take: std::collections::HashSet<String>,
 }
 
 /// One window's open / close state (window +0x26 open count, +0x64 close count, +0x68 opened animated).
@@ -495,9 +559,12 @@ impl GameUi {
             temp_swept: std::time::Instant::now(),
             style_saved: Default::default(),
             hover: Default::default(),
+            off_parts: Default::default(),
+            ptr_hover: Default::default(),
             modern_order: Default::default(),
             bars: Vec::new(),
             bar_hold: None,
+            drawn_frames: Vec::new(),
             anims: Default::default(),
             contents: Default::default(),
             anim_frame: 1,
@@ -511,6 +578,9 @@ impl GameUi {
             focus_state: Focus::default(),
             focus_warp: None,
             presses: Default::default(),
+            cursor_warp: Default::default(),
+            part_warp: Default::default(),
+            raises: Default::default(),
         }
     }
 
@@ -541,9 +611,19 @@ impl GameUi {
         }
         (a.seen, a.shape) = (frame, shape.clone());
         if a.open <= 0.0 {
+            // Only a window at its place counts as drawn there (an opening one zooms from its centre).
+            if let Shape::Frame(r) = shape {
+                self.drawn_frames.push(r);
+            }
             return true;
         }
         let f = ((n - a.open) / n).max(0.0);
+        // An opening window covers what its zoom paints (zoom_frame's f^2 frame about the centre).
+        if let Shape::Frame([x, y, w, h]) = shape {
+            let s = f * f;
+            let at = |p: f32, d: f32| (p - (d / 2.0).trunc() * (s - 1.0)).trunc();
+            self.drawn_frames.push([at(x, w), at(y, h), w * s, h * s]);
+        }
         self.zoom(&shape, f);
         false
     }
@@ -629,13 +709,62 @@ impl GameUi {
         }
         self.anims.retain(|_, a| a.seen == frame || a.close > 0.0);
         self.anim_frame += 1;
+        // Windows shown this frame: new ones, and ones opened again in place.
+        let mut fresh = std::mem::take(&mut self.walk.fresh);
+        let reshown = std::mem::replace(&mut self.walk.was_hidden, std::mem::take(&mut self.walk.hidden));
+        if !reshown {
+            fresh.extend(self.walk.now.keys().filter(|k| !self.walk.last.contains_key(*k)).cloned());
+        }
+        self.drawn_frames.clear();
         self.run_walk();
-        let hand = self.batch.hand.take();
+        let hands = std::mem::take(&mut self.batch.hands);
+        // A window's hand is the last one it drew; with no focus window, the last one drawn.
+        let hand_of = |name: Option<&str>| {
+            hands.iter().rev().find(|h| name.is_none_or(|n| crate::dat::ui::norm_name(h.0.as_bytes()) == n)).cloned()
+        };
+        let mut mv = PtrMove::default();
+        // FUN_1015f920 -> FUN_1015fb00 -> FUN_10126000 for each window shown: +0x48 = 18, and the pointer on the
+        // cursor of the window that has the focus then (still the old one: the new window takes it in the frame pass),
+        // when that one is still up (FUN_10160380).
+        // FUN_1011c080 reads the old focus's cursor as it is now: its hand this frame, or last frame's when it drew
+        // none this frame.
+        if !fresh.is_empty() {
+            let old = self.focus.as_ref().filter(|h| self.was_up(&h.0)).map(|h| {
+                let now = crate::dat::ui::norm_name(h.0.as_bytes());
+                centre(hand_of(Some(&now)).map_or(h.2, |n| n.2))
+            });
+            mv.glide_to(old);
+        }
+        // The window code's cursor moves with the pointer (FUN_1011a240(child, 1), FUN_10126000).
+        let owed = self.cursor_warp.borrow().as_ref().map(|o| o.0.clone());
+        if let Some(at) = cursor_warp_due(&mut self.cursor_warp.borrow_mut(), hand_of(owed.as_deref()).as_ref())
+            .or(self.part_warp.take())
+        {
+            mv.glide_to(Some(at));
+        }
+        // The frame pass (FUN_10160fd0 0x10161190..0x10161248): the marked windows raised in marking order.
+        let raises = self.raises.take();
+        for (key, take) in raises {
+            self.raise_now(&key, take, hand_of(Some(&key)), &mut mv);
+        }
         let top = self.walk_focus();
+        let hand = hand_of(top.as_ref().map(|t| t.0.as_str()));
+        let before = self.focus_state.was.clone();
         let (focus, warp) = self.focus_state.step(top, !self.walk.last.is_empty(), hand);
         self.focus = focus;
-        if warp.is_some() {
-            self.focus_warp = warp;
+        if before != self.focus_state.was
+            && let Some(b) = before
+        {
+            self.walk.take.remove(&b.0);
+        }
+        // Then FUN_1015fdb0 -> FUN_1015fe20: a focus change gives FUN_10126000 to the new focus.
+        if let Some(at) = warp {
+            mv.glide_to(Some(at));
+        }
+        let open = &self.walk.last;
+        self.walk.take.retain(|k| open.contains_key(k));
+        if mv != PtrMove::default() {
+            self.focus_warp = Some(mv);
         }
         self.presses.borrow_mut().retain(|_, p| {
             p.1 -= ticks;
@@ -644,22 +773,51 @@ impl GameUi {
     }
 
     /// FUN_1015fdb0 on the walk's windows, top first: the first one the walk did not suspend whose registry flags lack
-    /// bit 0 (the log, the gauges, the party list, the help line ... never take the focus). Its key and generation.
-    /// Not modelled: +0x98 (such a window asked to take it anyway) and state 0xe.
+    /// bit 0 (the log, the gauges, the party list, the help line ... never take the focus) or that a raise gave +0x98.
+    /// Its key and generation. Not modelled: state 0xe.
     fn walk_focus(&self) -> Option<(String, u32)> {
         let mut order: Vec<(&String, &i64)> = self.walk.last.iter().collect();
         order.sort_by_key(|o| std::cmp::Reverse(*o.1));
         order
             .into_iter()
             .map(|(n, _)| n)
-            .find(|n| !self.walk.suspended.contains(*n) && self.reg_flags(n) & 1 == 0)
+            .find(|n| !self.walk.suspended.contains(*n) && self.can_focus(n))
             .map(|n| (n.clone(), self.walk.gens.get(n).copied().unwrap_or(0)))
+    }
+
+    /// Registry bit 0 clear, or +0x98 set.
+    fn can_focus(&self, key: &str) -> bool {
+        self.reg_flags(key) & 1 == 0 || self.walk.take.contains(key)
+    }
+
+    /// One marked window in the frame pass (`raise_in`).
+    fn raise_now(&mut self, key: &str, take: bool, hand: Option<Hand>, mv: &mut PtrMove) {
+        let layers: std::collections::HashMap<String, u8> =
+            self.walk.last.keys().map(|n| (n.clone(), self.layer(n))).collect();
+        let no_focus: std::collections::HashSet<String> =
+            self.walk.last.keys().filter(|n| self.reg_flags(n) & 1 != 0).cloned().collect();
+        raise_in(&mut self.walk, &mut self.focus_state, key, take, &layers, &no_focus, hand, mv);
     }
 
     /// `name` was opened again in place (a new window object under the same name, with no frame between): the focus
     /// moves to it as to any new window.
     pub fn renew(&mut self, name: &str) {
-        *self.walk.gens.entry(crate::dat::ui::norm_name(name.as_bytes())).or_default() += 1;
+        let key = crate::dat::ui::norm_name(name.as_bytes());
+        *self.walk.gens.entry(key.clone()).or_default() += 1;
+        self.walk.fresh.insert(key);
+    }
+
+    /// raise_focus_next_frame (FUN_1015f150): `name` is marked for the frame pass (FUN_10160fd0), which raises the
+    /// marked windows in marking order and gives each the focus when it can take it (registry bit 0 clear, or
+    /// `take`), with the pointer on its cursor part's centre. A window not open by then is not raised.
+    /// The UI is hidden this frame (Scroll Lock, the download screen): the windows it does not draw are still open,
+    /// so showing them again opens nothing.
+    pub fn hide_frame(&mut self) {
+        self.walk.hidden = true;
+    }
+
+    pub fn raise(&self, name: &str, take: bool) {
+        self.raises.borrow_mut().push((crate::dat::ui::norm_name(name.as_bytes()), take));
     }
 
     /// `renew` when what `name` shows (`key`) changed since the last call: a window the game opens again in place for
@@ -676,8 +834,41 @@ impl GameUi {
         self.batch.set_hand(name, child, rect);
     }
 
-    /// The pointer warp a focus change asked for at the last frame's end (UI pixels), once.
-    pub fn take_focus_warp(&mut self) -> Option<(f32, f32)> {
+    /// `focus_child` for layout child `child` of `name` laid out at (wx, wy), drawn or hidden: a window whose cursor
+    /// (+0x4c) rests on a child it does not draw still aims the focus warp at it (FUN_1011c080 takes any type-1 part).
+    pub fn focus_layout_child(&mut self, name: &str, child: u16, wx: f32, wy: f32) {
+        let rect = self
+            .data
+            .lobby
+            .menu(name)
+            .and_then(|m| m.elements.iter().skip(1).find(|e| e.id == child))
+            .map(|e| [wx + e.x as f32, wy + e.y as f32, e.w as f32, e.h as f32]);
+        if let Some(r) = rect {
+            self.focus_child(name, child, r);
+        }
+    }
+
+    /// Window code moved `name`'s cursor to `child` and puts the pointer on it: FUN_1011a240(child, 1) (the hand-over's
+    /// and the player trade's Escape and OK / Cancel steps) and the title's Escape (cursor set, then FUN_10126000).
+    /// Both give +0x48 = 18, the glide of a focus change; the pointer goes to the child's centre as soon as the window
+    /// draws its hand there. Call it only when the cursor changed (FUN_1011a240 does nothing for the same child).
+    pub fn warp_to_cursor(&self, name: &str, child: u16) {
+        *self.cursor_warp.borrow_mut() = Some((crate::dat::ui::norm_name(name.as_bytes()), child, false));
+        // The later pointer move wins (each is FUN_10125b90 at once in retail).
+        self.part_warp.set(None);
+    }
+
+    /// Window code set `name`'s cursor on a part whose rect it gives and put the pointer there (FUN_1011a240(child, 1)
+    /// -> FUN_1011c080 -> FUN_10125b90 with the 18-tick glide), where the hand is drawn on another part by the time
+    /// the frame ends (the auto-translate list's open hook puts it on its first row, and the list's draw moves it back
+    /// to the selected row with no pointer move).
+    pub fn warp_to_part(&self, rect: [f32; 4]) {
+        self.part_warp.set(Some(centre(rect)));
+        *self.cursor_warp.borrow_mut() = None;
+    }
+
+    /// The pointer warp a focus change or a window's cursor move asked for at the last frame's end (UI pixels), once.
+    pub fn take_focus_warp(&mut self) -> Option<PtrMove> {
         self.focus_warp.take()
     }
 
@@ -718,7 +909,7 @@ impl GameUi {
                     let under = if key == "menu    targetwi" {
                         self.walk.last.iter().filter(|(n, _)| self.win_group(n) & g != 0).map(|(_, &s)| s - 1).min()
                     } else {
-                        None
+                        self.layer_stamp(&key)
                     };
                     under.unwrap_or_else(|| {
                         self.walk.top += 1000;
@@ -729,6 +920,42 @@ impl GameUi {
             self.walk.now.insert(key.clone(), stamp);
         }
         !self.walk.suspended.contains(&key)
+    }
+
+    /// FUN_1015f0e0 for a new window of layer 4 or less: from the top down past the windows of layer 5 and up, it goes
+    /// just above the first window of layer 4 or less; with none, just above the lowest window (the walk ends on a
+    /// high one: retail's quirk). None (on top) when the top window is low already or nothing is open.
+    fn layer_stamp(&self, key: &str) -> Option<i64> {
+        let open: Vec<(i64, u8)> =
+            self.walk.last.iter().chain(self.walk.now.iter()).map(|(n, &s)| (s, self.layer(n))).collect();
+        under_high_layers(open, self.layer(key))
+    }
+
+    /// A window's registry layer (window +0x60); unlisted windows are 0.
+    fn layer(&self, name: &str) -> u8 {
+        self.data.layers.get(crate::dat::ui::norm_name(name.as_bytes()).as_str()).copied().unwrap_or(0)
+    }
+
+    /// How many framed windows were drawn so far this frame, to mark a point in the draw order.
+    pub fn drawn_count(&self) -> usize {
+        self.drawn_frames.len()
+    }
+
+    /// The frames of the windows drawn this frame after mark `from` (`drawn_count`).
+    pub fn drawn_since(&self, from: usize) -> Vec<[f32; 4]> {
+        self.drawn_frames.get(from..).map_or(Vec::new(), <[_]>::to_vec)
+    }
+
+    /// The window that has the focus (+0x54, walk key), as the last frame's end left it.
+    pub fn focused(&self) -> Option<&str> {
+        self.focus_state.was.as_ref().map(|w| w.0.as_str())
+    }
+
+    /// The raise stamp of window `name` while it stays open (this frame's walk, else the last one's): a new number for
+    /// each open, None while it is shut.
+    pub fn open_stamp(&self, name: &str) -> Option<i64> {
+        let key = crate::dat::ui::norm_name(name.as_bytes());
+        self.walk.now.get(&key).or_else(|| self.walk.last.get(&key)).copied()
     }
 
     /// A window the last walk had open and did not suspend; unlike `want`, it does not open it.
@@ -809,6 +1036,11 @@ impl GameUi {
         screens::title_button_rects(&self.data.lobby, w, h, Self::shift(owned))
     }
 
+    /// loby2win's child boxes at their places (`screens::title_child_boxes`), child ids 1..5.
+    pub fn title_boxes(&self, w: f32, h: f32, owned: u32) -> Vec<(u16, [f32; 4])> {
+        screens::title_child_boxes(&self.data.lobby, w, h, Self::shift(owned))
+    }
+
     pub fn text_width(&self, s: &str) -> f32 {
         if let Some(runs) = icon_runs(s) {
             return runs
@@ -839,6 +1071,13 @@ impl GameUi {
                     }
                 }
                 '\0' => break,
+                // The auto-translate brackets (EF 27 / EF 28, gaiji the TrueType face lacks): a green "{" and a red
+                // "}", as the modern chat log draws them.
+                '\u{E008}' | '\u{E009}' => {
+                    let (t, col) = if c == '\u{E008}' { ("{", [0x28, 0x68, 0x28]) } else { ("}", [0x28, 0x28, 0x70]) };
+                    out.push((t.to_string(), [col[0], col[1], col[2], base[3]]));
+                    out.push((String::new(), out[out.len() - 2].1));
+                }
                 // The same codes kept as one character (decode_sjis), as event item names.
                 c if (crate::dat::font::CODE_BASE..crate::dat::font::CODE_BASE + 0x200).contains(&(c as u32)) => {
                     let k = c as u32 - crate::dat::font::CODE_BASE;
@@ -1026,6 +1265,20 @@ impl GameUi {
         self.text(s, x, y, 0, tint.to_le_bytes());
     }
 
+    /// Game-font text cut to `max` px (FUN_10191c70 with its last argument 0): the last character goes while the
+    /// text (FUN_10191e00) is wider than `max - 14`; a cut text has "..." (DAT_1036d9dc) drawn right after it.
+    pub fn text_cut(&mut self, s: &str, x: f32, y: f32, max: f32, tint: u32) {
+        let mut t = s.to_string();
+        while !t.is_empty() && self.text_width(&t) > max - 14.0 {
+            t.pop();
+        }
+        self.text(&t, x, y, 0, tint.to_le_bytes());
+        if t.len() < s.len() {
+            let wd = self.text_width(&t);
+            self.text("...", x + wd, y, 0, tint.to_le_bytes());
+        }
+    }
+
     /// Sprite-font text fitted into `max` px (FUN_101c04c0).
     pub fn shape_fit(&mut self, s: &str, x: f32, y: f32, max: f32, tint: u32) -> f32 {
         screens::push_shape_fit(&mut self.batch, &self.data.lobby, &encode_sjis(s), x, y, max, tint)
@@ -1058,6 +1311,7 @@ impl GameUi {
     /// kind 0 or 4 wins; a kind-4 sprite at full tint (cursor 0x80805020 at +1 px), a kind-0 one dimmed to 0x30808080
     /// (cursor 0x40402810 at +1 px).
     pub fn disabled_children(&mut self, name: &str, x: f32, y: f32, off: &[u16], cursor: Option<u16>) {
+        self.off_parts.insert(name.to_string(), off.to_vec());
         let Some(l) = self.layout(name).cloned() else { return };
         for e in l.elements.iter().skip(1).filter(|e| off.contains(&e.id)) {
             let Some(r) = e.refs.iter().rfind(|r| r.kind == 0 || r.kind == 4) else { continue };
@@ -1133,6 +1387,11 @@ impl GameUi {
             self.batch.push_sprite_from(ui, lib, rf.index as usize, 1, x + off.0, y + off.1, 1.0, 1.0, 0x8080_8080, 0);
         }
         Some(r)
+    }
+
+    /// The augment tables' no-mark weapon list, once loaded.
+    pub fn aug_no_mark(&self) -> Option<Vec<u16>> {
+        self.data.aug_tables.as_ref().map(|t| t.no_mark_ids())
     }
 
     /// What augment decoding needs, when its texts and tables loaded.
@@ -1397,13 +1656,14 @@ impl GameUi {
     }
 
     /// ptc6yesn (draw FUN_10231f50), centred: the text in the frame rect with x0 + 0x30 (all but Japanese) and 28 px
-    /// off the bottom, Yes / No (children 1 / 2), the warning icon (child 3) unless hidden. Returns the Yes / No rects.
-    pub fn yes_no_window(&mut self, text: &str, yes: bool, icon: bool, w: f32, h: f32) -> Option<Vec<(u16, [f32; 4])>> {
+    /// off the bottom, Yes / No (children 1 / 2), the warning icon (child 3) unless hidden. Returns the window (its
+    /// frame and every child drawn).
+    pub fn yes_no_win(&mut self, text: &str, yes: bool, icon: bool, w: f32, h: f32) -> Option<LobbyWin> {
         let hide: &[u16] = if icon { &[] } else { &[3] };
         let win = self.lobby_window("menu    ptc6yesn", w, h, true, Some(if yes { 1 } else { 2 }), true, hide)?;
         let r = Self::clamp_rect(win.frame, w, h);
         self.text_block(text, [r[0] + 48.0, r[1], r[2], r[3] - 28.0]);
-        Some(win.children.into_iter().filter(|(id, _)| *id <= 2).collect())
+        Some(win)
     }
 
     /// Ours: the yes / no window's warning icon (ptc6yesn child 3's sprite) at (x, y), for a warning next to a label.
@@ -1422,10 +1682,15 @@ impl GameUi {
 
     /// menu ok (FUN_102319a0), centred: the text in the frame rect, 28 px off the bottom, and its OK child.
     pub fn ok_window(&mut self, text: &str, w: f32, h: f32) -> Option<[f32; 4]> {
+        self.ok_win(text, w, h)?.children.first().map(|c| c.1)
+    }
+
+    /// `ok_window` with its frame.
+    pub fn ok_win(&mut self, text: &str, w: f32, h: f32) -> Option<LobbyWin> {
         let win = self.lobby_window("menu    ok", w, h, true, Some(1), true, &[])?;
         let r = Self::clamp_rect(win.frame, w, h);
         self.text_block(text, [r[0], r[1], r[2], r[3] - 28.0]);
-        win.children.first().map(|c| c.1)
+        Some(win)
     }
 
     /// What an FFXI error code shows (FUN_10017310 / FUN_10017380): "Error code: FFXI-%04d" (group 7 id 1), then for
@@ -2432,24 +2697,48 @@ impl GameUi {
         })
     }
 
+    /// Children of window `name` in state 5 that the window draws by hand (not through `disabled_children`): the
+    /// pointer over them is no hand all the same (FUN_1011a140's out flag).
+    pub fn mark_disabled(&mut self, name: &str, off: &[u16]) {
+        if !off.is_empty() {
+            self.off_parts.entry(name.to_string()).or_default().extend_from_slice(off);
+        }
+    }
+
+    /// Child `id` of window `name` was drawn in state 5 (disabled_children): the pointer over it is no hand.
+    pub fn disabled_part(&self, name: &str, id: u16) -> bool {
+        self.off_parts.get(name).is_some_and(|off| off.contains(&id))
+    }
+
+    /// Before the windows draw: forget last frame's state-5 children.
+    pub fn clear_disabled_parts(&mut self) {
+        self.off_parts.clear();
+    }
+
     pub fn window_rect(&self, name: &str, w: f32, h: f32) -> Option<[f32; 4]> {
         let dy = self.stack_dy(name, w, h);
         screens::window_rect(&self.data.lobby, name, w, h).map(|[x, y, rw, rh]| [x, y + dy, rw, rh])
     }
 
-    /// Splits a line into pieces no wider than `max`, at each '\n' and at spaces where possible.
+    /// A text box's lines (FUN_10158200 / FUN_101582a0, tail 0x14): the game's line breaker, each line no wider than
+    /// `max`; a colour carries over as `wrap_indent` carries it.
     pub fn wrap(&self, line: &str, max: f32) -> Vec<String> {
-        self.wrap_indent(line, max, false)
+        self.wrap_cut(line, max, false, TAIL_BOX)
     }
 
-    /// FUN_1012a4f0: each wrapped line starts with the last `1e xx` before it, so a colour carries over; with `indent`
-    /// (wrapper mode 1) a continuation line starts with a full-width space and is narrower by its width.
+    /// FUN_1012b980 (the log and event lines, tail 0x18): each wrapped line starts with the last `1e xx` before it, so a
+    /// colour carries over; with `indent` (wrapper mode 1) a continuation line starts with a full-width space and is
+    /// narrower by its width.
     pub fn wrap_indent(&self, line: &str, max: f32, indent: bool) -> Vec<String> {
+        self.wrap_cut(line, max, indent, TAIL_LINES)
+    }
+
+    fn wrap_cut(&self, line: &str, max: f32, indent: bool, tail: usize) -> Vec<String> {
         let code = |c: &char| (crate::dat::font::CODE_BASE..crate::dat::font::CODE_BASE + 0x100).contains(&(*c as u32));
         let line_colour = crate::dat::font::colour_code(1);
         let mut cur = line_colour;
         let mut out = Vec::new();
-        for (_, piece) in self.wrap_spans(line, max, indent) {
+        for (_, piece) in self.spans_cut(line, max, indent, tail) {
             let mut s = if out.is_empty() || !indent { String::new() } else { "\u{3000}".to_string() };
             if cur != line_colour {
                 s.push(cur);
@@ -2464,25 +2753,18 @@ impl GameUi {
     /// The wrapped lines of `line` as `wrap_indent` cuts them, without its prefixes, with the byte offset each starts
     /// at.
     pub fn wrap_spans(&self, line: &str, max: f32, indent: bool) -> Vec<(usize, String)> {
-        let rest = if indent { max - self.text_width("\u{3000}") } else { max };
-        let mut out = Vec::new();
-        let mut base = 0;
-        for (k, part) in line.split('\n').enumerate() {
-            let mut off = 0;
-            for piece in self.wrap_part(part, if k == 0 { max } else { rest }, rest) {
-                let at = part[off..].find(piece.as_str()).map_or(off, |i| off + i);
-                off = at + piece.len();
-                out.push((base + at, piece));
-            }
-            base += part.len() + 1;
-        }
-        out
+        self.spans_cut(line, max, indent, TAIL_LINES)
     }
 
-    /// Words to lines: the first at most `first` wide, the others `rest` (wrapped once for the same text and widths).
-    fn wrap_part(&self, line: &str, first: f32, rest: f32) -> Vec<String> {
+    fn spans_cut(&self, line: &str, max: f32, indent: bool, tail: usize) -> Vec<(usize, String)> {
+        let rest = if indent { max - self.text_width("\u{3000}") } else { max };
+        self.wrap_part(line, max, rest, tail)
+    }
+
+    /// The lines of `line`: the first at most `first` wide, the others `rest` (cut once for the same text and widths).
+    fn wrap_part(&self, line: &str, first: f32, rest: f32, tail: usize) -> Vec<(usize, String)> {
         use std::hash::{Hash, Hasher};
-        let (widths, ttf) = ([first.to_bits(), rest.to_bits()], self.batch.ttf_text());
+        let (widths, ttf) = ([first.to_bits(), rest.to_bits(), tail as u32], self.batch.ttf_text());
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (line, widths, ttf).hash(&mut h);
         let key = h.finish();
@@ -2493,7 +2775,7 @@ impl GameUi {
         {
             return e.3.clone();
         }
-        let out = self.wrap_words(line, first, rest);
+        let out = self.break_lines(line, first, rest, tail);
         let mut c = self.wrapped.borrow_mut();
         if c.len() >= 512 {
             c.clear();
@@ -2502,33 +2784,16 @@ impl GameUi {
         out
     }
 
-    fn wrap_words(&self, line: &str, first: f32, rest: f32) -> Vec<String> {
-        let mut out = Vec::new();
-        let mut cur = String::new();
-        let max = |out: &Vec<String>| if out.is_empty() { first } else { rest };
-        for word in line.split_inclusive(' ') {
-            if !cur.is_empty() && self.text_width(&(cur.clone() + word.trim_end())) > max(&out) {
-                out.push(std::mem::take(&mut cur).trim_end().to_string());
-            }
-            cur.push_str(word);
-            // A single word wider than the line breaks anywhere.
-            while self.text_width(cur.trim_end()) > max(&out) && cur.chars().count() > 1 {
-                let mut head = String::new();
-                for ch in cur.chars() {
-                    if self.text_width(&format!("{head}{ch}")) > max(&out) {
-                        break;
-                    }
-                    head.push(ch);
-                }
-                if head.is_empty() {
-                    break;
-                }
-                cur = cur[head.len()..].to_string();
-                out.push(head);
-            }
-        }
-        if !cur.trim_end().is_empty() || out.is_empty() {
-            out.push(cur.trim_end().to_string());
+    /// The game's line breaker (FUN_1025ccf0, dat::linebreak) over `line` until the text ends: each line with the
+    /// byte offset in `line` it starts at.
+    fn break_lines(&self, line: &str, first: f32, rest: f32, tail: usize) -> Vec<(usize, String)> {
+        use crate::dat::linebreak;
+        let width = |s: &str| self.text_width(s);
+        let max = |k: usize| if k == 0 { first } else { rest };
+        let cut = linebreak::StrCut { width: &width, max: &max, tail, cap: LINE_BUFFER, hang: false, resume: true };
+        let mut out: Vec<_> = linebreak::str_lines(line, &cut).into_iter().map(|l| (l.start, l.text(line))).collect();
+        if out.is_empty() {
+            out.push((0, String::new()));
         }
         out
     }
@@ -3157,6 +3422,87 @@ impl Focus {
     }
 }
 
+/// A frame's end for an owed cursor warp (`GameUi::warp_to_cursor`): paid with the centre of the hand drawn on that
+/// window's child. Retail moves the pointer at once, so it waits one frame at most: the move came after this frame's
+/// draw, which still shows the old child. Next frame it is paid or dropped (another key moved the cursor on before
+/// the draw, the window drew no hand, or another window has it).
+fn cursor_warp_due(owed: &mut Option<(String, u16, bool)>, hand: Option<&Hand>) -> Option<(f32, f32)> {
+    let (name, child, waited) = owed.take()?;
+    let h = hand.filter(|h| crate::dat::ui::norm_name(h.0.as_bytes()) == name)?;
+    if h.1 == child {
+        return Some(centre(h.2));
+    }
+    if !waited {
+        *owed = Some((name, child, true));
+    }
+    None
+}
+
+/// One marked window in the frame pass: FUN_1015f1a0 takes it out of the window list and FUN_1015f0e0 puts it back
+/// (on top, or for layer 4 or less under the high-layer windows on top); +0x71 and +0x98 are its mark's. When it can
+/// take the focus (not in `no_focus`, registry bit 0, or `take`), FUN_1015fe20 gives it (a change: the old focus loses
+/// +0x98, FUN_10126000) and FUN_1011c080 / FUN_10125b90(centre, 0.0) put the pointer on its cursor part (`hand`), also
+/// when it had the focus already. A window not open is not raised.
+#[allow(clippy::too_many_arguments)]
+fn raise_in(
+    walk: &mut Walk,
+    focus: &mut Focus,
+    key: &str,
+    take: bool,
+    layers: &std::collections::HashMap<String, u8>,
+    no_focus: &std::collections::HashSet<String>,
+    hand: Option<Hand>,
+    mv: &mut PtrMove,
+) {
+    if !walk.last.contains_key(key) {
+        return;
+    }
+    let layer = |n: &str| layers.get(n).copied().unwrap_or(0);
+    let open: Vec<(i64, u8)> =
+        walk.last.iter().filter(|(n, _)| n.as_str() != key).map(|(n, &s)| (s, layer(n))).collect();
+    let stamp = under_high_layers(open, layer(key)).unwrap_or_else(|| {
+        walk.top += 1000;
+        walk.top
+    });
+    walk.last.insert(key.to_string(), stamp);
+    if take {
+        walk.take.insert(key.to_string());
+    } else {
+        walk.take.remove(key);
+    }
+    if no_focus.contains(key) && !take {
+        return;
+    }
+    let at = hand.map(|h| centre(h.2));
+    let id = Some((key.to_string(), walk.gens.get(key).copied().unwrap_or(0)));
+    if focus.was != id {
+        if let Some((old, _)) = focus.was.take()
+            && old != key
+        {
+            walk.take.remove(&old);
+        }
+        focus.was = id.clone();
+        // With no hand drawn yet the warp is owed, as for any focus change.
+        focus.owed = if at.is_some() { None } else { id };
+        mv.glide_to(at);
+    }
+    if let Some(at) = at {
+        mv.put(at);
+    }
+}
+
+/// `GameUi::layer_stamp` on the open windows' (stamp, layer).
+fn under_high_layers(mut open: Vec<(i64, u8)>, layer: u8) -> Option<i64> {
+    if layer >= 5 {
+        return None;
+    }
+    open.sort_by_key(|o| std::cmp::Reverse(o.0));
+    open.dedup();
+    let top_high = open.first().is_some_and(|o| o.1 >= 5);
+    let at = open.iter().find(|o| o.1 < 5).or(open.last()).map(|o| o.0);
+    at.filter(|_| top_high).map(|s| s + 1)
+}
+
 /// FUN_1011c080: the cursor part's centre, x + w / 2 and y + h / 2 on its shorts (C division).
 fn centre(r: [f32; 4]) -> (f32, f32) {
     let [x, y, w, h] = r.map(|v| v as i32);
@@ -3170,7 +3516,7 @@ fn faq_hand_frame(frames: f32) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{Focus, faq_hand_frame};
+    use super::{Focus, PtrMove, Walk, cursor_warp_due, faq_hand_frame, raise_in, under_high_layers};
 
     /// Registry flag 0x200000 (FUN_1015f920 at 0x1015fa80 -> FUN_1011a580) puts a window's last child in state 0x10.
     /// In every layout that child is the caption: it has no cursor link, and no window with the flag ends in a row.
@@ -3183,7 +3529,7 @@ mod tests {
         let dir = crate::config::Config::load().ffxi_dir();
         let Ok(index) = crate::dat::DatIndex::open(&dir) else { return };
         let Ok(dll) = std::fs::read(crate::dat::ffximain(&dir)) else { return };
-        let (flags, _) = super::menu_registry(&dll);
+        let (flags, ..) = super::menu_registry(&dll);
         let Ok(file) = index.read(LOBBY_US) else { return };
         let mut ui = UiFile::parse(&file).unwrap();
         for &c in companions(LOBBY_US) {
@@ -3258,6 +3604,107 @@ mod tests {
         assert_eq!(f.step(None, true, Some(hand("menu    titlehan"))).1, None);
         // Only windows that never take the focus up: none has it.
         assert_eq!(f.step(None, true, None), (None, None));
+    }
+
+    /// A cursor move with the pointer (FUN_1011a240(child, 1)) waits for the window to draw its hand on the new child,
+    /// then puts the pointer on that child's centre once; another window's hand, or none, drops it.
+    /// FUN_1015f0e0: a new window of layer 4 or less goes under the high-layer windows on top, just above the first
+    /// low one; with only high ones open, above the lowest of them; on top otherwise.
+    #[test]
+    fn low_layer_windows_open_under_high_ones() {
+        assert_eq!(under_high_layers(vec![], 0), None);
+        assert_eq!(under_high_layers(vec![(1000, 0), (2000, 6)], 7), None);
+        assert_eq!(under_high_layers(vec![(1000, 0), (2000, 1)], 0), None);
+        // A menu under the chat line (6) and its list (7), over the window under them.
+        assert_eq!(under_high_layers(vec![(3000, 7), (1000, 0), (2000, 6), (2000, 6)], 0), Some(1001));
+        // Only the chat line and the list open: above the chat line, under the list.
+        assert_eq!(under_high_layers(vec![(3000, 7), (2000, 6)], 1), Some(2001));
+    }
+
+    #[test]
+    fn cursor_warp_waits_for_the_new_child() {
+        let on = |c: u16| ("menu    trade".to_string(), c, [100.0, 40.0, 63.0, 15.0]);
+        let mut owed = Some(("menu    trade".to_string(), 10, false));
+        assert_eq!(cursor_warp_due(&mut owed, Some(&on(9))), None);
+        assert_eq!(cursor_warp_due(&mut owed, Some(&on(10))), Some((131.0, 47.0)));
+        assert_eq!((owed.clone(), cursor_warp_due(&mut owed, Some(&on(10)))), (None, None));
+        // The cursor moved on before the next draw: dropped, not paid when the child comes back later.
+        let mut owed = Some(("menu    trade".to_string(), 10, false));
+        assert_eq!(cursor_warp_due(&mut owed, Some(&on(9))), None);
+        assert_eq!(cursor_warp_due(&mut owed, Some(&on(8))), None);
+        assert_eq!((owed.clone(), cursor_warp_due(&mut owed, Some(&on(10)))), (None, None));
+        let mut owed = Some(("menu    trade".to_string(), 10, false));
+        assert_eq!(cursor_warp_due(&mut owed, Some(&hand("menu    gift"))), None);
+        assert_eq!(owed, None);
+        let mut owed = Some(("menu    trade".to_string(), 10, false));
+        assert_eq!((cursor_warp_due(&mut owed, None), owed), (None, None));
+    }
+
+    fn walk_of(open: &[(&str, i64)]) -> Walk {
+        let mut w = Walk::default();
+        for (n, st) in open {
+            w.last.insert(n.to_string(), *st);
+            w.top = w.top.max(*st);
+        }
+        w
+    }
+
+    /// FUN_10160fd0's raise: the hand-over's Enter on a slot raises the inventory list over it, which takes the focus
+    /// and the pointer on its cursor row with the 18-tick glide (FUN_1015fe20 -> FUN_10126000); raised again while it
+    /// has the focus, the pointer goes back on its cursor with the glide as it is (FUN_10125b90(centre, 0.0)).
+    #[test]
+    fn raise_puts_the_window_on_top_with_the_focus_and_the_pointer() {
+        let (inv, ho) = ("menu    inventor", "menu    handover");
+        let mut walk = walk_of(&[(inv, 1000), (ho, 2000)]);
+        let mut f = Focus::default();
+        f.step(win(ho, 0), true, Some(hand(ho)));
+        let none = Default::default();
+        let mut mv = PtrMove::default();
+        raise_in(&mut walk, &mut f, inv, false, &Default::default(), &none, Some(hand(inv)), &mut mv);
+        assert_eq!(mv, PtrMove { at: Some((131.0, 47.0)), glide: true });
+        assert!(walk.last[inv] > walk.last[ho]);
+        assert_eq!(f.was, win(inv, 0));
+        // The frame's focus step agrees: no second warp.
+        assert_eq!(f.step(win(inv, 0), true, Some(hand(inv))).1, None);
+        let mut mv = PtrMove::default();
+        raise_in(&mut walk, &mut f, inv, false, &Default::default(), &none, Some(hand(inv)), &mut mv);
+        assert_eq!(mv, PtrMove { at: Some((131.0, 47.0)), glide: false });
+        // A closed window is not raised.
+        let mut mv = PtrMove::default();
+        raise_in(&mut walk, &mut f, "menu    gone", false, &Default::default(), &none, None, &mut mv);
+        assert_eq!((mv, f.was.clone()), (PtrMove::default(), win(inv, 0)));
+    }
+
+    /// A registry bit-0 window raised without `take` only moves up; with it (+0x98) it takes the focus, and keeps
+    /// +0x98 until it loses the focus. A low-layer window raised goes under the high-layer ones on top.
+    #[test]
+    fn raise_take_and_layers() {
+        let (log, menu, line) = ("menu    log", "menu    menuwind", "menu    inline");
+        let mut walk = walk_of(&[(log, 1000), (menu, 2000), (line, 3000)]);
+        let layers = [(line.to_string(), 6u8)].into_iter().collect();
+        let no_focus = [log.to_string()].into_iter().collect();
+        let mut f = Focus::default();
+        f.step(win(menu, 0), true, Some(hand(menu)));
+        let mut mv = PtrMove::default();
+        raise_in(&mut walk, &mut f, log, false, &layers, &no_focus, None, &mut mv);
+        assert_eq!((walk.last[log], f.was.clone(), mv), (2001, win(menu, 0), PtrMove::default()));
+        raise_in(&mut walk, &mut f, log, true, &layers, &no_focus, None, &mut mv);
+        assert_eq!((f.was.clone(), f.owed.clone(), mv.glide), (win(log, 0), win(log, 0), true));
+        assert!(walk.take.contains(log));
+        raise_in(&mut walk, &mut f, menu, false, &layers, &no_focus, Some(hand(menu)), &mut mv);
+        assert!(!walk.take.contains(log));
+        assert_eq!(walk.last[menu], 2002);
+    }
+
+    /// The frame's pointer moves in order: the last position wins, and the glide once FUN_10126000 ran stays.
+    #[test]
+    fn pointer_moves_fold_in_order() {
+        let mut mv = PtrMove::default();
+        mv.glide_to(None);
+        assert_eq!(mv, PtrMove { at: None, glide: true });
+        mv.put((5.0, 6.0));
+        mv.glide_to(None);
+        assert_eq!(mv, PtrMove { at: Some((5.0, 6.0)), glide: true });
     }
 
     /// The Help Desk hand: six frames, four drawn frames each, a 24-frame cycle.

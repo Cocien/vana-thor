@@ -17,8 +17,11 @@ struct Params {
     extra: vec4<f32>,
     // the zone's area light (DAT_106175ac, MODLOG "Effect area-light tint")
     area: vec4<f32>,
-    // FUN_100467e0's light: the background light's travel direction (world), w = the light count (0 or 1)
+    // FUN_100467e0's light: the background light's travel direction (world), w = 1 with a light
     light: vec4<f32>,
+    // Bump mapping off (zone +0x3949c == 0, FUN_1018a140): the second light's travel direction (the moon's), w = 1;
+    // `light` is then the sun's
+    light2: vec4<f32>,
     // The scene projection (update op 0x53)
     proj: mat4x4<f32>,
     // focal length on the 384-line reference (cam +0x2f4), scene depth bound (1) or not (0)
@@ -229,6 +232,17 @@ fn wrap_pi(a: f32) -> f32 {
     return a;
 }
 
+// x87 fpatan: atan2 with its answers for two zeros (0 for x = +0, pi for x = -0, each with y's sign), which WGSL
+// leaves open.
+fn fpatan(y: f32, x: f32) -> f32 {
+    if (x == 0.0 && y == 0.0) {
+        let neg = (bitcast<u32>(y) >> 31u) != 0u;
+        if ((bitcast<u32>(x) >> 31u) != 0u) { return select(PI, -PI, neg); }
+        return y;
+    }
+    return atan2(y, x);
+}
+
 // FUN_1003d040: fmod(v, 2) * pi, wrapped into [-pi, pi].
 fn half_turns(v: f32) -> f32 {
     var a = (v - 2.0 * trunc(v / 2.0)) * PI;
@@ -331,6 +345,13 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let dt = p.time.x;
+    // Made behind the walk (ctl::LATE): its first update is the next frame's.
+    if ((el[b + E_CTRL] & CTL_LATE) != 0u) {
+        el[b + E_CTRL] = 0u;
+        outs[ob + 23u] = 0.0;
+        back[bb + 19u] = 0u;
+        return;
+    }
     // FUN_10043ca0: life counts down unless the CPU set it this frame.
     if ((el[b + E_CTRL] & CTL_LIFE_SET) == 0u && ef(b, E_MAX_LIFE) != 0.0) {
         set_ef(b, E_LIFE, ef(b, E_LIFE) - dt);
@@ -347,6 +368,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
     el[b + E_CTRL] = 0u;
     set_ef(b, E_FADE, 1.0);
     let parent = el[b + E_PARENT];
+    // Ours: the sun's disc and glow under the Sky setting's clouds (slot VEIL, 1 for everything else; the flares take
+    // it in their visible count, render/flare.wgsl).
+    if (parent != NONE && el[b + E_KIND] != DK_FLARE) { set_ef(b, E_FADE, slot_f(parent, S_VEIL)); }
     let old_pos = ev3(b, E_POS);
     var kill = 0u;
     // Op 0x60's additions to the screen flash (B, G, R bytes, saturating as FUN_10014f90 does).
@@ -464,12 +488,15 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
                     }
                 }
             }
-            // Case 0x1004b249: the element's angle about the slot's centre S[s..s+2] against the direction (S[s+3], S[s+5])
-            // turns it by the op's factors (x / y / z), each wrapped to +-pi (ducks circling face their way).
+            // Case 0x1004b249: the turn since the last frame. The slot holds the last position S[s..s+2] and the last
+            // step S[s+3..s+5] (emission op 0x87: the start position and a zero step); the angle from the last step to
+            // this one, times the op's factors, is the rotation (x / y / z, each wrapped once: birds bank into their
+            // turns). The case then stores this position and step (0x1004b40f).
             case 0x64u: {
-                let dv = ev3(b, E_POS) - slv3(b, s);
-                let a = -atan2(slf(b, s + 5u), slf(b, s + 3u));
-                let tt = atan2(dv.x * sin(a) + dv.z * cos(a), dv.x * cos(a) - dv.z * sin(a));
+                let pos = ev3(b, E_POS);
+                let dv = pos - slv3(b, s);
+                let a = -fpatan(slf(b, s + 5u), slf(b, s + 3u));
+                let tt = fpatan(dv.x * sin(a) + dv.z * cos(a), dv.x * cos(a) - dv.z * sin(a));
                 if (opf(r) != 0.0) { set_ef(b, E_ROT, wrap_pi(tt * opf(r))); }
                 if (opf(r + 1u) != 0.0) { set_ef(b, E_ROT + 1u, wrap_pi(tt * opf(r + 1u))); }
                 if (opf(r + 2u) != 0.0) { set_ef(b, E_ROT + 2u, wrap_pi(tt * opf(r + 2u))); }
@@ -599,15 +626,23 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             // Same case, 'H': 0 below rec1, in to rec2, kept to rec3, out to rec4, else 0 (expire on rec5 bit 0).
+            // FUN_1004a980 case 0x1004b052 (asm 1004b088..1004b115): d < r1 0; d < r2 fading in; d < r3 kept;
+            // d < r4 fading out; else 0. Tested in that order, so a record whose fade-out end lies under its keep
+            // limit (East Sarutabaruta's sea: -500, -500, 600, 500) keeps the element out to r3.
             case 0x48u: {
                 let d = fade_dist(b, parent);
                 if (d == 0.0) {
                     set_ef(b, E_FADE, 0.0);
-                } else if (d >= opf(r) && d < opf(r + 1u)) {
+                } else if (d < opf(r)) {
+                    set_ef(b, E_FADE, 0.0);
+                    if ((ops[r + 4u] & 1u) != 0u) { kill = 1u; }
+                } else if (d < opf(r + 1u)) {
                     set_ef(b, E_FADE, ef(b, E_FADE) * (1.0 - (d - opf(r + 1u)) / (opf(r) - opf(r + 1u))));
-                } else if (d >= opf(r) && d >= opf(r + 2u) && d < opf(r + 3u)) {
+                } else if (d < opf(r + 2u)) {
+                    // Kept.
+                } else if (d < opf(r + 3u)) {
                     set_ef(b, E_FADE, ef(b, E_FADE) * (1.0 - (d - opf(r + 2u)) / (opf(r + 3u) - opf(r + 2u))));
-                } else if (d < opf(r) || d >= opf(r + 3u)) {
+                } else {
                     set_ef(b, E_FADE, 0.0);
                     if ((ops[r + 4u] & 1u) != 0u) { kill = 1u; }
                 }
@@ -878,7 +913,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
     // FUN_100467e0 (op-1 flag 16 on a D3b or D3m): the light matrix B = the element's view rotation (+0xa0's base),
     // with a parent (generator +0xdf bit 1 clear) B Ry(3 pi / 2) P^-1, or for orientation 1 / 2 with bit 0
     // rot(V_b50) Ry(pi); the light's travel direction through it with the translation added (math +0x50).
-    if ((flags & 0x10000u) != 0u && (kind == DK_MORPH || kind == DK_MESH) && p.light.w > 0.0) {
+    if ((flags & 0x10000u) != 0u && (kind == DK_MORPH || kind == DK_MESH || kind == DK_GROUND_PROJ) && p.light.w > 0.0) {
         var bm = mat4x4<f32>(vec4<f32>(xm[0].xyz, 0.0), vec4<f32>(xm[1].xyz, 0.0), vec4<f32>(xm[2].xyz, 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
         let r3 = rot_y(4.712389);
         if (has_p && (el[b + E_GEN_BITS] & 2u) == 0u) {
@@ -889,14 +924,22 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             bm = mat4x4<f32>(vec4<f32>(ry[0], 0.0), vec4<f32>(ry[1], 0.0), vec4<f32>(ry[2], 0.0), vec4<f32>(0.0, 0.0, 0.0, 1.0));
         }
         let l = normalize((bm * vec4<f32>(p.light.xyz, 1.0)).xyz);
-        outs[ob + 37u] = l.x;
-        outs[ob + 38u] = l.y;
-        outs[ob + 39u] = l.z;
+        // The ground projection keeps its local 3x3 in 32..40, so its light goes to 41..43.
+        let lo = select(37u, 41u, kind == DK_GROUND_PROJ);
+        outs[ob + lo] = l.x;
+        outs[ob + lo + 1u] = l.y;
+        outs[ob + lo + 2u] = l.z;
+        // The second light of the two-light mode goes through the same matrix (0x10046d25, 0x10046d41).
+        if (p.light2.w > 0.0) {
+            let l2 = normalize((bm * vec4<f32>(p.light2.xyz, 1.0)).xyz);
+            outs[ob + 44u] = l2.x;
+            outs[ob + 45u] = l2.y;
+            outs[ob + 46u] = l2.z;
+        }
     }
     // CMoD3mSpecularElem (FUN_100412b0): the specular stage's texture matrix (bit 0: Rz(-a2) Ry(-(a1 + pi/2)) Rx(-a0),
-    // times the camera rotation with bit 1; else Ry(-pi/2)) and its gain: the colour C (bit 0 clear: rgb = element x
-    // specular / 128 per byte, wrapping) as 2 C over a 2D image, 1 when C is 0x80808080, 0 over a cube (its tinted copy
-    // samples face -Z with 2D coordinates: black).
+    // times the camera rotation with bit 1; else Ry(-pi/2)) and the tint C (bit 0 clear: rgb = element x specular / 128
+    // per byte, wrapping) as bytes / 255 for the tint copy (FUN_100759c0); -1 when C is 0x80808080 (the image itself).
     if (kind == DK_MESH && (el[b + E_SPEC_BITS] & 32u) != 0u) {
         let sb = el[b + E_SPEC_BITS];
         var ms = rot_y(-1.5707964);
@@ -913,9 +956,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             c = m;
         }
-        var g = vec3<f32>(1.0);
+        var g = vec3<f32>(-1.0);
         if (c != 0x80808080u) {
-            g = select(2.0 * vec3<f32>(f32((c >> 16u) & 0xffu), f32((c >> 8u) & 0xffu), f32(c & 0xffu)) / 255.0, vec3<f32>(0.0), (sb & 16u) != 0u);
+            g = vec3<f32>(f32((c >> 16u) & 0xffu), f32((c >> 8u) & 0xffu), f32(c & 0xffu)) / 255.0;
         }
         for (var k = 0u; k < 3u; k = k + 1u) {
             outs[ob + 32u + 3u * k] = ms[k].x;
@@ -1001,6 +1044,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
         bst = 4u | (n << 8u);
     }
     if (lit) { bst = bst | 16u; }
+    let shines = lit && drawn;
+    back[bb + 27u] = select(0u, bitcast<u32>(max(max(0.0, ef(b, E_L_INT)) * ef(b, E_L_ISCALE) * fade, 0.0)), shines);
+    back[bb + 28u] = select(0u, bitcast<u32>(ef(b, E_L_RSCALE) * ef(b, E_L_RANGE)), shines);
     back[bb + 1u] = back[bb + 1u] | bst;
     set_ef(b, E_KEY_PREV, key);
 }
@@ -1023,6 +1069,8 @@ struct Draw {
     // (FUN_10188e00: trunc(min(a, 1) x 128) / 255)
     light_col: vec4<f32>,
     ambient: vec4<f32>,
+    // The second light's colour in the two-light mode (bump mapping off; w = 1 then), light_col being the first's
+    light_col2: vec4<f32>,
     // x: the textures' LOD bias while upscaling (render lod_bias), else 0.
     lod: vec4<f32>,
 };
@@ -1040,6 +1088,32 @@ struct Draw {
 @group(2) @binding(0) var spec2d: texture_2d<f32>;
 @group(2) @binding(1) var speccube: texture_cube<f32>;
 @group(2) @binding(2) var spec_samp: sampler;
+@group(2) @binding(3) var speccopy: texture_2d<f32>;
+// Stage 2 as the last grouped specular draw left it (FUN_100412b0 never disables it; read by the no-groups path and
+// the lens flare): that element's image or the shared tint copy of its size, its sampler, and per element the leaving
+// element + 1 (0: stage 2 disabled).
+@group(3) @binding(1) var leak2d: texture_2d<f32>;
+@group(3) @binding(2) var leakcopy: texture_2d<f32>;
+@group(3) @binding(3) var leak_samp: sampler;
+@group(3) @binding(4) var<storage, read> drawst: array<u32>;
+
+// Stage 2 left by the last grouped specular draw (COLOROP MODULATEALPHA_ADDCOLOR, TEXCOORDINDEX 0, no transform), read
+// at the draw's own uv set 0: 1 that element's image, 2 the shared tint copy (its C is not 0x80808080), 0 nothing or a
+// cube (2D coordinates never reach face -Z: black).
+fn leak_mode(e: u32) -> u32 {
+    let l = drawst[e];
+    if (l == 0u) { return 0u; }
+    let le = l - 1u;
+    if (douts[le * OUT_WORDS + 41u] >= 0.0) { return 2u; }
+    if ((dels[le * E_WORDS + E_SPEC_BITS] & 16u) != 0u) { return 0u; }
+    return 1u;
+}
+
+fn leak_texel(m: u32, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    if (m == 2u) { return b; }
+    if (m == 1u) { return a; }
+    return vec3<f32>(0.0);
+}
 // fx/trail.rs gpu_words: per after-image a 32-word header and 80 samples of 8 words.
 @group(3) @binding(0) var<storage, read> trails: array<u32>;
 
@@ -1061,9 +1135,12 @@ struct VOut {
     @location(3) depth: f32,
     // flags, blend mode, shading variant (0 D3m, 1 D3m untextured, 2 MMB, 3 MMB untextured, 4 D3a)
     @location(4) @interpolate(flat) mode: vec3<u32>,
-    // The specular stage (vs_mesh_spec): the texture direction, and the gain rgb with w = 1 for a cube.
+    // The specular stage (vs_mesh_spec): the texture direction, and w = the bound image (0 the 2D image, 1 the cube,
+    // 2 the tint copy).
     @location(5) sd: vec3<f32>,
     @location(6) @interpolate(flat) sk: vec4<f32>,
+    // Stage 2 as the last grouped specular draw left it (leak_mode): 0 off or black, 1 its image, 2 the tint copy.
+    @location(7) @interpolate(flat) lk: u32,
 };
 
 fn out_mat(o: u32) -> mat4x4<f32> {
@@ -1074,15 +1151,17 @@ fn out_mat(o: u32) -> mat4x4<f32> {
         vec4<f32>(douts[o + 12u], douts[o + 13u], douts[o + 14u], douts[o + 15u]));
 }
 
-// View position to clip space with the projection depth bias (near and far pulled by f) and sky meshes past the
-// far plane kept at it. ZBIAS 15 is the pipelines' depth bias (render/effects.rs ZBIAS).
+// The effects' projection bias (render/effects.rs PROJ_BIAS): near and far + 0.0003 for every element draw.
+const PROJ_BIAS: f32 = 0.0003;
+
+// View position to clip space as retail's element draw projects it, and sky meshes past the far plane kept at it.
+// Near and far are the camera's + PROJ_BIAS (FUN_100467e0); an element with a depth offset (f, the draw wrapper
+// 0x10046070) takes near - f and far - f first and then adds PROJ_BIAS, in that order. D3DRS_ZBIAS stays 0.
 fn to_clip(vp: vec3<f32>, f: f32) -> vec4<f32> {
     var c = d.proj * vec4<f32>(vp, 1.0);
-    if (f != 0.0) {
-        let n = d.clip.x - f;
-        let fr = d.clip.y - f;
-        c.z = vp.z * fr / (n - fr) + n * fr / (n - fr);
-    }
+    let n = d.clip.x - f + PROJ_BIAS;
+    let fr = d.clip.y - f + PROJ_BIAS;
+    c.z = vp.z * fr / (n - fr) + n * fr / (n - fr);
     c.z = min(c.z, c.w * 0.999999);
     return c;
 }
@@ -1114,13 +1193,30 @@ fn fx_lit(e: u32, mv: mat4x4<f32>, n: vec3<f32>, cv: vec4<f32>) -> vec4<f32> {
     let k = dels[eb + E_KIND];
     if (d.light_col.w <= 0.0 || (dels[eb + E_FLAGS] & 0x10000u) == 0u || (k != DK_MORPH && k != DK_MESH)) { return cv; }
     let o = e * OUT_WORDS;
-    let m = mat3x3<f32>(mv[0].xyz, mv[1].xyz, mv[2].xyz);
+    return lit_by(mat3x3<f32>(mv[0].xyz, mv[1].xyz, mv[2].xyz), n, cv, vec3<f32>(douts[o + 37u], douts[o + 38u], douts[o + 39u]), o);
+}
+
+// The lit vertex colour under the 3x3 `m` (WORLD x VIEW) and the light's travel direction `l` in the same space;
+// `o` the element's out words, for the second light's direction (44..46) in the two-light mode. The normal is not
+// normalised, but each N.L is capped at 1, as wined3d's and DXVK's fixed function clamp it to 0..1 (retail screenshots
+// of East Sarutabaruta's sea, y scale -2^-26, agree at dusk: 38 29 31 against 38 30 30): such a sheet takes a light on one
+// side whole and none of one on the other.
+fn lit_by(m: mat3x3<f32>, n: vec3<f32>, cv: vec4<f32>, l: vec3<f32>, o: u32) -> vec4<f32> {
     let cof = mat3x3<f32>(cross(m[1], m[2]), cross(m[2], m[0]), cross(m[0], m[1]));
     let det = dot(m[0], cof[0]);
     let nv = select(vec3<f32>(0.0), cof * n / det, det != 0.0);
-    let l = vec3<f32>(douts[o + 37u], douts[o + 38u], douts[o + 39u]);
-    let s = d.ambient.rgb + d.light_col.rgb * max(dot(nv, -l), 0.0);
+    var s = d.ambient.rgb + d.light_col.rgb * clamp(dot(nv, -l), 0.0, 1.0);
+    if (d.light_col2.w > 0.0) {
+        let l2 = vec3<f32>(douts[o + 44u], douts[o + 45u], douts[o + 46u]);
+        s = s + d.light_col2.rgb * clamp(dot(nv, -l2), 0.0, 1.0);
+    }
     return vec4<f32>(clamp(cv.rgb * s, vec3<f32>(0.0), vec3<f32>(1.0)), cv.a);
+}
+
+// A lit ground projection (op-1 flag 16; 'fls1' of DATs 60756 / 60801): FUN_10046070 runs FUN_100467e0 before the
+// class draw, so LIGHTING is on for the image and again for the decal.
+fn gp_lit(e: u32) -> bool {
+    return d.light_col.w > 0.0 && (dels[e * E_WORDS + E_FLAGS] & 0x10000u) != 0u;
 }
 
 @vertex
@@ -1234,7 +1330,45 @@ fn vs_flare(@builtin(vertex_index) k: u32, @builtin(instance_index) inst: u32) -
     out.tf = vec4<f32>(douts[o + 16u], douts[o + 17u], douts[o + 18u], douts[o + 19u]);
     out.depth = 0.0;
     out.mode = vec3<u32>(dels[eb + E_FLAGS], dels[eb + E_BLEND], 5u);
+    out.lk = leak_mode(e);
     return out;
+}
+
+// The lens flare's stages (FUN_1003ebf0, TSS 0x103520a8): colour 2 x diffuse x texture, stage 1 SELECTARG1; alpha
+// 2 x diffuse x texture, then x TFACTOR x 2. Stage 2 is not set: what a grouped specular draw left there adds.
+@fragment
+fn fs_flare(i: VOut) -> @location(0) vec4<f32> {
+    let t = textureSampleBias(tex, samp, i.uv, d.lod.x);
+    let lk = leak_texel(i.lk, textureSample(leak2d, leak_samp, i.uv).rgb, textureSample(leakcopy, leak_samp, i.uv).rgb);
+    // The texture's alpha comes doubled from the upload (0x80 = 1.0), so stage 0's MODULATE2X is `t.a` here.
+    let a = sat(2.0 * sat(i.color.a * t.a) * i.tf.a);
+    var rgb = sat3(sat3(2.0 * i.color.rgb * t.rgb) + a * lk);
+    if (d.fog.z > 0.5) { rgb = pow(rgb, vec3<f32>(2.2)); }
+    return vec4<f32>(rgb, a);
+}
+
+// FUN_100759c0, the tint copy: a pre-transformed quad (0, 0)..(W, H) with uv 0..1 into the shared target of the
+// image's size. D3D8 samples pixel i at u = i / W, half a texel left of its centre, so linear filtering averages 2 x 2
+// texels; stage 0 MODULATE2X(TEXTURE, TFACTOR = C) into 8 bits (alpha MODULATE4X, never read). A cube bound there is
+// read with 2D coordinates, which never reach face -Z: black. Not drawn for C = 0x80808080 (outs 41 < 0).
+@vertex
+fn vs_spec_copy(@builtin(vertex_index) k: u32, @builtin(instance_index) e: u32) -> VOut {
+    let o = e * OUT_WORDS;
+    if (douts[o + 23u] < 0.5 || douts[o + 41u] < 0.0) { return hidden(); }
+    let p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+    var out: VOut;
+    out.clip = vec4<f32>(p[min(k, 2u)], 0.5, 1.0);
+    out.tf = vec4<f32>(douts[o + 41u], douts[o + 42u], douts[o + 43u], 1.0);
+    out.sk = vec4<f32>(0.0, 0.0, 0.0, select(0.0, 1.0, (dels[e * E_WORDS + E_SPEC_BITS] & 16u) != 0u));
+    return out;
+}
+
+@fragment
+fn fs_spec_copy(i: VOut) -> @location(0) vec4<f32> {
+    let sz = vec2<f32>(textureDimensions(tex, 0));
+    let t = textureSampleLevel(tex, samp, (i.clip.xy - 0.5) / sz, 0.0);
+    if (i.sk.w > 0.5) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    return vec4<f32>(sat3(2.0 * t.rgb * i.tf.rgb), 1.0);
 }
 
 // The screen glare of a flare (FUN_10053920 step 7 -> FUN_100125c0): g = max(0, 1 - r 2/3) from the screen
@@ -1376,7 +1510,12 @@ fn vs_mesh_rt(v: VIn, @builtin(instance_index) inst: u32) -> VOut {
     let l3 = mat3x3<f32>(vec3<f32>(douts[o + 32u], douts[o + 33u], douts[o + 34u]), vec3<f32>(douts[o + 35u], douts[o + 36u], douts[o + 37u]), vec3<f32>(douts[o + 38u], douts[o + 39u], douts[o + 40u]));
     let q = 0.25 * (l3 * v.pos);
     let vp = vec3<f32>(-q.x, -q.z, -2.0 - q.y);
-    var out = vout(e, vp, v.color, v.uv, inst % PER_ELEM);
+    // Lit: the normal goes through the inverse transpose of WORLD x VIEW = S(0.25) L x the look-down view,
+    // unnormalised, so it arrives 4 times as long (for a rigid L); the light set under the identity VIEW turns with
+    // the look-down view too, which leaves the dot product that of 0.25 L alone.
+    var col = v.color;
+    if (gp_lit(e)) { col = lit_by(0.25 * l3, v.normal, v.color, vec3<f32>(douts[o + 41u], douts[o + 42u], douts[o + 43u]), o); }
+    var out = vout(e, vp, col, v.uv, inst % PER_ELEM);
     out.clip = d.proj * vec4<f32>(vp, 1.0);
     return out;
 }
@@ -1394,7 +1533,11 @@ fn vs_decal(v: DIn, @builtin(instance_index) inst: u32) -> VOut {
     if (douts[o + 23u] < 0.5) { return hidden(); }
     let c = vec3<f32>(douts[o + 25u], douts[o + 26u], douts[o + 27u]);
     let vp = (d.view * vec4<f32>(v.pos, 1.0)).xyz;
-    var out = vout(e, vp, vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0), vec2<f32>(0.0), 13u);
+    // Lit, the faces have no normal (FVF 0x142), so the lights add nothing: AMBIENT x the vertex colour
+    // (AMBIENTMATERIALSOURCE COLOR1, emissive 0, the lights' own ambient 0), alpha the vertex alpha.
+    var col = vec4<f32>(128.0 / 255.0, 128.0 / 255.0, 128.0 / 255.0, 1.0);
+    if (gp_lit(e)) { col = vec4<f32>(clamp(col.rgb * d.ambient.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0); }
+    var out = vout(e, vp, col, vec2<f32>(0.0), 13u);
     out.uv = (v.pos.xz - c.xz) * 0.1 + 0.5;
     let eb = e * E_WORDS;
     if ((dels[eb + E_BLEND] & 0xffu) == 0x44u && out.tf.a > 126.0 / 255.0) { out.tf.a = 1.0; }
@@ -1418,7 +1561,12 @@ fn vs_mesh_spec(v: VIn, @builtin(instance_index) inst: u32) -> VOut {
     let ms = mat3x3<f32>(vec3<f32>(douts[o + 32u], douts[o + 33u], douts[o + 34u]), vec3<f32>(douts[o + 35u], douts[o + 36u], douts[o + 37u]), vec3<f32>(douts[o + 38u], douts[o + 39u], douts[o + 40u]));
     out.sd = ms * nc;
     let cube = (dels[e * E_WORDS + E_SPEC_BITS] & 16u) != 0u;
-    out.sk = vec4<f32>(douts[o + 41u], douts[o + 42u], douts[o + 43u], select(0.0, 1.0, cube));
+    out.sk = vec4<f32>(0.0, 0.0, 0.0, select(select(0.0, 1.0, cube), 2.0, douts[o + 41u] >= 0.0));
+    // The no-groups path: stage 0 untextured, stage 2 at the raw uv (the scroll is stage 0's texture matrix).
+    if (inst % PER_ELEM == 11u) {
+        out.uv = v.uv;
+        out.lk = leak_mode(e);
+    }
     return out;
 }
 
@@ -1434,7 +1582,10 @@ fn fs_spec(i: VOut) -> @location(0) vec4<f32> {
     let t0 = textureSampleBias(tex, samp, i.uv, d.lod.x);
     let s2 = textureSample(spec2d, spec_samp, i.sd.xy);
     let sc = textureSample(speccube, spec_samp, i.sd);
-    let sp = sat3(select(s2.rgb, sc.rgb, i.sk.w > 0.5) * i.sk.rgb);
+    let sy = textureSample(speccopy, spec_samp, i.sd.xy);
+    var sp = s2.rgb;
+    if (i.sk.w > 1.5) { sp = sy.rgb; } else if (i.sk.w > 0.5) { sp = sc.rgb; }
+    let lk = leak_texel(i.lk, textureSample(leak2d, leak_samp, i.uv).rgb, textureSample(leakcopy, leak_samp, i.uv).rgb);
     var rgb: vec3<f32>;
     var a: f32;
     if (variant == 10u) {
@@ -1448,6 +1599,8 @@ fn fs_spec(i: VOut) -> @location(0) vec4<f32> {
         let a0 = sat(4.0 * dd.a * f.a);
         rgb = sat3(sat3(2.0 * dd.rgb * f.rgb) + a0 * sp);
         a = a0;
+        // TSS 0x103528f0 sets stages 0 and 1 only: stage 2 adds what a grouped draw left there.
+        rgb = sat3(rgb + a * lk);
     } else {
         rgb = sat3(2.0 * dd.rgb * f.rgb);
         a = sat(4.0 * dd.a * f.a);
@@ -1842,10 +1995,11 @@ fn fs(i: VOut) -> @location(0) vec4<f32> {
         rgb = sat3(2.0 * dd.rgb * f.rgb);
         a = sat(4.0 * dd.a * f.a);
     } else if (variant == 5u) {
-        // Flare stages: colour diffuse x texture x 2 (TFACTOR rgb not applied), alpha x TFACTOR x 2.
+        // Flare stages (TSS 0x103520a8; drawn by fs_flare): colour diffuse x texture x 2 (TFACTOR rgb not applied),
+        // alpha diffuse x texture x 2, then x TFACTOR x 2.
         let t = textureSampleBias(tex, samp, i.uv, d.lod.x);
         rgb = sat3(2.0 * dd.rgb * t.rgb);
-        a = sat(sat(dd.a * t.a) * f.a * 2.0);
+        a = sat(sat(2.0 * dd.a * t.a) * f.a * 2.0);
     } else if (variant == 6u) {
         rgb = dd.rgb;
         a = 1.0;
@@ -1973,9 +2127,24 @@ fn dist_mirror(i: i32, n: i32) -> i32 {
     return m;
 }
 
+// The region's colour at pixel i: RGBA8, or (DIST_HDR, Tone Mapping's float scene; ours) four halves in two words,
+// so what is above white survives the write-back.
+fn dscene_get(i: u32) -> vec4<f32> {
+    if (DIST_HDR) { return vec4<f32>(unpack2x16float(dscene[2u * i]), unpack2x16float(dscene[2u * i + 1u])); }
+    return unpack4x8unorm(dscene[i]);
+}
+fn dscene_set(i: u32, v: vec4<f32>) {
+    if (DIST_HDR) {
+        dscene[2u * i] = pack2x16float(v.xy);
+        dscene[2u * i + 1u] = pack2x16float(v.zw);
+    } else {
+        dscene[i] = pack4x8unorm(v);
+    }
+}
+
 fn dist_scene_tap(x: i32, y: i32) -> vec3<f32> {
     let w = i32(d.clip.z);
-    let v = unpack4x8unorm(dscene[u32(dist_mirror(y, i32(d.clip.w)) * w + dist_mirror(x, w))]);
+    let v = dscene_get(u32(dist_mirror(y, i32(d.clip.w)) * w + dist_mirror(x, w)));
     return dist_dec(v.rgb);
 }
 
@@ -2147,7 +2316,7 @@ fn dist_load(@builtin(global_invocation_id) g: vec3<u32>) {
     let p = vec2<i32>(r.x + i32(g.x), r.y + i32(g.y));
     if (p.x >= r.z || p.y >= r.w) { return; }
     let i = u32(p.y * i32(d.clip.z) + p.x);
-    dscene[i] = pack4x8unorm(textureLoad(dsrc, p, 0));
+    dscene_set(i, textureLoad(dsrc, p, 0));
     ddepth[i] = textureLoad(dsrc_depth, p, 0).x;
 }
 
@@ -2212,9 +2381,9 @@ fn dist_fan(@builtin(global_invocation_id) g: vec3<u32>) {
             let k = d.clip.y / (d.clip.x - d.clip.y);
             a = a * sat(d.clip.x * k / (sz + k) - uvd.z);
         }
-        let dst = unpack4x8unorm(dscene[idx]);
+        let dst = dscene_get(idx);
         let c = rgb * a + dist_dec(dst.rgb) * (1.0 - a);
-        dscene[idx] = pack4x8unorm(vec4<f32>(dist_enc(c), dst.a));
+        dscene_set(idx, vec4<f32>(dist_enc(c), dst.a));
         if ((flags & 0x1000u) != 0u) { ddepth[idx] = z; }
         return;
     }
@@ -2224,6 +2393,6 @@ fn dist_fan(@builtin(global_invocation_id) g: vec3<u32>) {
 @fragment
 fn fs_dist_put(i: VOut) -> @location(0) vec4<f32> {
     let p = vec2<i32>(i.clip.xy);
-    let v = unpack4x8unorm(dscene[u32(p.y * i32(d.clip.z) + p.x)]);
+    let v = dscene_get(u32(p.y * i32(d.clip.z) + p.x));
     return vec4<f32>(dist_dec(v.rgb), 1.0);
 }

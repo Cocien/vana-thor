@@ -94,7 +94,8 @@ fn skip_ticks(now: u32, start: u32) -> i32 {
     if elapsed < 600 { 0 } else { elapsed }
 }
 
-/// FUN_10097a80: `elapsed = now - start` in ticks (start 0: now); under 600 from the first op, else caught up.
+/// FUN_10097a80: `elapsed = now - start` in ticks (start 0: now); under 600 from the first op, else caught up. Its
+/// callers FUN_1008c6c0 and FUN_1008f740 are inside the entity loop (Effects::in_loop).
 fn start_seq(w: &mut World, id: u32, start: u32) {
     let Some(a) = w.ships.actors.get(&id) else { return };
     let Some(name) = sequence(a.state) else {
@@ -108,7 +109,8 @@ fn start_seq(w: &mut World, id: u32, start: u32) {
         a.state,
         String::from_utf8_lossy(&name.to_le_bytes())
     );
-    w.effects.start_sequence(id, a.file, name, skip);
+    let file = a.file;
+    w.effects.in_loop(|fx| fx.start_sequence(id, file, name, skip));
 }
 
 /// Per frame, after the net events and doors: models to load for new ship entities (and rebuilt ones), gone ones
@@ -119,12 +121,15 @@ pub fn update(w: &mut World) -> Vec<Job> {
         .actors
         .keys()
         .copied()
-        .filter(|id| w.entities.get(id).is_none_or(|e| e.ship.is_none() || e.ship_rebuild))
+        .filter(|id| {
+            w.entities.get(id).is_none_or(|e| e.ship.is_none() || e.ship_rebuild) || super::event::is_parked(w, *id)
+        })
         .collect();
     for id in gone {
         drop_actor(w, id);
     }
-    w.ships.loading.retain(|id, _| w.entities.get(id).is_some_and(|e| e.ship.is_some()));
+    let parked = super::event::parked_set(w);
+    w.ships.loading.retain(|id, _| w.entities.get(id).is_some_and(|e| e.ship.is_some()) && !parked.contains(id));
     let mut jobs = Vec::new();
     // *(inf: seen on the retail client, the call not traced)* A position update moves a ship's model once no path
     // drive holds it; one that came mid-drive waits for the drive's end. Mhaura's ferry turns from -0.062 to the dock
@@ -144,8 +149,12 @@ pub fn update(w: &mut World) -> Vec<Job> {
             (a.pos, a.target, a.held) = (pos, Vec3::new(0.0, yaw, 0.0), false);
         }
     }
-    let ships: Vec<(u32, u32, u32)> =
-        w.entities.iter().filter_map(|(id, e)| e.ship.map(|(ship, start)| (*id, ship, start))).collect();
+    let ships: Vec<(u32, u32, u32)> = w
+        .entities
+        .iter()
+        .filter(|(id, _)| !super::event::is_parked(w, **id))
+        .filter_map(|(id, e)| e.ship.map(|(ship, start)| (*id, ship, start)))
+        .collect();
     for (id, ship, start) in ships {
         if let Some(e) = w.entities.get_mut(&id) {
             e.ship_rebuild = false;
@@ -197,6 +206,11 @@ pub fn create(w: &mut World, l: &Loaded) -> Option<Mat4> {
         log::info!("ship {:#x}: model now file {}, mesh {}", l.entity, l.file, l.mesh);
         // FUN_100c4290 clears +0x778 / +0x779 / +0x77a: the new file's 'init' waits for the second update again.
         (a.file, a.smooth, a.shown, a.updated, a.init) = (l.file, smooth, false, false, l.init);
+        // FUN_100c42f0 drops what ran on the old model; the new file's own start as at creation.
+        w.effects.stop_furniture(l.entity);
+        if !smooth {
+            w.effects.on_furniture(l.entity, l.file);
+        }
         return Some(a.matrix);
     }
     let (ship, start) = w.entities.get(&l.entity)?.ship?;
@@ -233,6 +247,11 @@ pub fn create(w: &mut World, l: &Loaded) -> Option<Mat4> {
     );
     let bound = super::event::active(w) && w.doors.event.contains_key(&l.entity);
     start_seq(w, l.entity, if bound { 0 } else { start });
+    // FUN_100c4410 -> FUN_100c46b0 (the generic MMB branch only): the file's time-window schedulers (op 0xa2: bells,
+    // chimes, the showcase) start on the prop.
+    if !smooth {
+        w.effects.on_furniture(l.entity, l.file);
+    }
     Some(matrix)
 }
 

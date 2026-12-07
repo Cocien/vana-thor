@@ -7,6 +7,64 @@ use super::{Gpu, INSTANCE_BYTES, Instance, Put};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3, Vec4};
 
+/// Enhanced Graphics' Model Detail (ours): how far the scenery's detailed meshes reach. Retail picks a placement's
+/// mesh by its record's two distances (FUN_1017c9c0); `scale2` multiplies both, squared as the bands are, and `high`
+/// draws every placement at its high mesh. zone.wgsl lod_shows is the same test (its `u.lod.y` / `u.lod.z`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Detail {
+    pub scale2: f32,
+    pub high: bool,
+}
+
+/// A band's far end from which it has none (the low mesh's, f32::MAX as built).
+const NO_END: f32 = 3.0e38;
+
+impl Detail {
+    pub const RETAIL: Self = Self { scale2: 1.0, high: false };
+    pub const MAX: Self = Self { scale2: 1.0, high: true };
+
+    /// The setting's (config `model_detail`): 0 Retail, 1 Far (2x), 2 Very far (4x), 3 Max.
+    pub fn of(setting: u32) -> Self {
+        match setting {
+            0 => Self::RETAIL,
+            1 => Self { scale2: 4.0, high: false },
+            2 => Self { scale2: 16.0, high: false },
+            3 => Self::MAX,
+            // A value no row writes (a hand-edited config, a tool's variable) is retail's, not the costliest.
+            _ => Self::RETAIL,
+        }
+    }
+
+    /// The world shadows' casters: retail's pick at Retail, above it every placement's high mesh, so a cached map
+    /// never holds a mesh the scene has since swapped.
+    pub fn casters(self) -> Self {
+        if self == Self::RETAIL { self } else { Self::MAX }
+    }
+
+    /// The globals' `lod` y / z.
+    pub fn uniform(self) -> [f32; 2] {
+        [self.scale2, self.high as u32 as f32]
+    }
+
+    /// Whether an instance with `band` draws at `d2`, the squared distance from the eye to its origin.
+    pub fn shows(self, band: [f32; 4], d2: f32) -> bool {
+        if always(band) {
+            return true;
+        }
+        if self.high {
+            return band[0] < 0.0;
+        }
+        let end = if band[1] >= NO_END { f32::INFINITY } else { band[1] * self.scale2 };
+        d2 > band[0] * self.scale2 && d2 <= end
+    }
+}
+
+/// An instance drawn at any distance (no LOD meshes, a door part): its band is all zero. A high mesh's band starts
+/// below zero, so one that ends at 0 (a record whose first distance is 0) is still a band, drawn only at d2 = 0.
+pub fn always(band: [f32; 4]) -> bool {
+    band[0] == 0.0 && band[1] == 0.0
+}
+
 /// A block of instances drawn together (a mesh's normal or mirrored placements, or both): where its visible copies
 /// go, and its draws' arguments (`args_start..+args_count` in the run-args list).
 #[repr(C)]
@@ -41,6 +99,8 @@ struct RunBox {
     org_lo: Vec3,
     org_hi: Vec3,
     band: Option<(f32, f32)>,
+    /// One of its instances is an always-drawn one or a high mesh's (what Model Detail Max draws).
+    high: bool,
     plain: bool,
     own: f32,
     moves: bool,
@@ -56,7 +116,7 @@ pub fn reach(own: Option<f32>, door: bool) -> [f32; 2] {
 }
 
 /// What the culling needs of a geometry, built with it (ZoneGeometry::build_keyed).
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CullData {
     /// Per instance: its mesh's box in model space, centre then half extents; the fourth words its reach().
     bounds: Vec<[f32; 8]>,
@@ -71,6 +131,12 @@ pub struct CullData {
 }
 
 impl CullData {
+    /// Each instance's box half extents (tests).
+    #[cfg(test)]
+    pub fn half_extents(&self) -> Vec<[f32; 3]> {
+        self.bounds.iter().map(|b| [b[4], b[5], b[6]]).collect()
+    }
+
     /// The compaction pass's read-only tables in one buffer (one storage buffer fewer each, for GPUs that allow 8):
     /// word 0 where the argument bases start, word 1 where the runs' argument slots start, then from word 4 the runs
     /// (8 words each), the argument bases (4 each) and the slots.
@@ -148,6 +214,7 @@ fn run_box(bounds: &[[f32; 8]], instances: &[Instance], range: std::ops::Range<u
         org_lo: Vec3::splat(f32::MAX),
         org_hi: Vec3::splat(f32::MIN),
         band: Some((f32::MAX, f32::MIN)),
+        high: false,
         plain: false,
         own: 0.0,
         moves: false,
@@ -167,8 +234,9 @@ fn run_box(bounds: &[[f32; 8]], instances: &[Instance], range: std::ops::Range<u
         (b.lo, b.hi) = (b.lo.min(centre - reach), b.hi.max(centre + reach));
         let origin = m.w_axis.truncate();
         (b.org_lo, b.org_hi) = (b.org_lo.min(origin), b.org_hi.max(origin));
+        b.high |= always(inst.band) || inst.band[0] < 0.0;
         b.band = match b.band {
-            Some((near, far)) if inst.band[1] > 0.0 => Some((near.min(inst.band[0]), far.max(inst.band[1]))),
+            Some((near, far)) if !always(inst.band) => Some((near.min(inst.band[0]), far.max(inst.band[1]))),
             _ => None,
         };
     }
@@ -184,8 +252,8 @@ fn planes(view_proj: Mat4) -> [Vec4; 6] {
 impl RunBox {
     /// Could any of its placements be drawn: its geometry box (a little larger, so the GPU's test decides at the
     /// edges) inside the frustum, and its origins within reach of the draw distance (`dk`: D, K; D 0 = none) and of
-    /// its bands.
-    fn maybe_visible(&self, planes: &[Vec4; 6], eye: Vec3, dk: [f32; 2]) -> bool {
+    /// its bands at `detail`.
+    fn maybe_visible(&self, planes: &[Vec4; 6], eye: Vec3, dk: [f32; 2], detail: Detail) -> bool {
         if self.moves {
             return true;
         }
@@ -200,7 +268,11 @@ impl RunBox {
         if nearest * 0.98 - 1.0 > limit {
             return false;
         }
+        if detail.high {
+            return self.high;
+        }
         let Some((near, far)) = self.band else { return true };
+        let (near, far) = (near * detail.scale2, if far >= NO_END { f32::INFINITY } else { far * detail.scale2 });
         let farthest = (eye - self.org_lo).abs().max((eye - self.org_hi).abs()).length_squared();
         farthest * 1.02 + 1.0 > near && nearest * 0.98 - 1.0 <= far
     }
@@ -339,12 +411,12 @@ impl Cull {
     }
 
     /// Per run, whether its draws go in this frame (RunBox::maybe_visible); the GPU counts what they draw.
-    pub fn runs_shown(&self, view_proj: Mat4, eye: Vec3, dk: [f32; 2]) -> Vec<bool> {
+    pub fn runs_shown(&self, view_proj: Mat4, eye: Vec3, dk: [f32; 2], detail: Detail) -> Vec<bool> {
         let p = planes(view_proj);
         self.boxes
             .iter()
             .enumerate()
-            .map(|(k, b)| self.listed.as_ref().is_none_or(|l| l[k]) && b.maybe_visible(&p, eye, dk))
+            .map(|(k, b)| self.listed.as_ref().is_none_or(|l| l[k]) && b.maybe_visible(&p, eye, dk, detail))
             .collect()
     }
 
@@ -417,6 +489,8 @@ pub struct View {
     pub voyage: Mat4,
     /// The draw distance D (0 = none) and K (the `area_info` z / w the shader reads).
     pub clip: [f32; 2],
+    /// Model Detail as the shader's `lod` y / z carry it.
+    pub detail: Detail,
 }
 
 /// The culling of one geometry on the CPU where the GPU's can't run (no indirect draws from any instance: GLES, older
@@ -500,13 +574,13 @@ impl CpuCull {
     }
 
     /// Cull::runs_shown.
-    pub fn runs_shown(&self, view_proj: Mat4, eye: Vec3, dk: [f32; 2]) -> Vec<bool> {
+    pub fn runs_shown(&self, view_proj: Mat4, eye: Vec3, dk: [f32; 2], detail: Detail) -> Vec<bool> {
         let p = planes(view_proj);
         let s = self.state();
         self.boxes
             .iter()
             .enumerate()
-            .map(|(k, b)| s.listed.as_ref().is_none_or(|l| l[k]) && b.maybe_visible(&p, eye, dk))
+            .map(|(k, b)| s.listed.as_ref().is_none_or(|l| l[k]) && b.maybe_visible(&p, eye, dk, detail))
             .collect()
     }
 
@@ -614,7 +688,7 @@ fn visible(
     if d2 > limit {
         return false;
     }
-    if band[1] > 0.0 && !(d2 > band[0] && d2 <= band[1]) {
+    if !view.detail.shows(band, d2) {
         return false;
     }
     if band[2] != 0.0 || voyaged {
@@ -662,22 +736,23 @@ mod tests {
         }
     }
 
-    /// The GPU culling's passes reading the merged tables: two draws sharing a run and a third in its own run get
-    /// their own index count, first index and base vertex, their run's visible count and its first culled instance.
-    #[test]
-    fn gpu_cull_writes_each_draws_arguments() {
-        let Ok(gpu) = Gpu::headless() else { return };
+    /// The GPU culling run once over `insts` (unit boxes, the zone's distance 100) at `detail`, the eye at the origin
+    /// looking along +z: the indirect arguments it wrote and each draw's slot. None where it can't run.
+    #[allow(clippy::type_complexity, reason = "a test helper's draws, as CullData::build takes them")]
+    fn gpu_args(
+        insts: &[Instance],
+        draws: &[Vec<(std::ops::Range<u32>, u32, u32, i32)>],
+        detail: Detail,
+    ) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
+        let gpu = Gpu::headless().ok()?;
         if !on_gpu(&gpu.device) {
-            return;
+            return None;
         }
         let device = &gpu.device;
         let p = gpu.pipes.zone(wgpu::TextureFormat::Rgba8Unorm);
         let (layout, pipes) = p.cull.as_ref().expect("the culling passes");
-        let insts: Vec<Instance> =
-            [10.0, -10.0, 20.0, 30.0, -5.0, 15.0].iter().map(|&z| at(Vec3::new(0.0, 0.0, z), [0.0; 4])).collect();
         let bounds = vec![[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]; insts.len()];
-        let draws = [vec![(0..5, 30, 6, -2), (0..5, 12, 0, 7)], vec![(5..6, 9, 90, 3)]];
-        let (data, slots) = CullData::build(bounds, &insts, &draws);
+        let (data, slots) = CullData::build(bounds, insts, draws);
         let buf = |bytes: &[u8], usage: wgpu::BufferUsages| {
             let b = device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -688,7 +763,7 @@ mod tests {
             gpu.queue.put(&b, 0, bytes);
             b
         };
-        let instances = buf(bytemuck::cast_slice(&insts), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX);
+        let instances = buf(bytemuck::cast_slice(insts), wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX);
         let cam = crate::render::Camera {
             jitter: glam::Vec2::ZERO,
             eye: Vec3::ZERO,
@@ -700,19 +775,24 @@ mod tests {
         u.view_proj = cam.view_proj(1.0).to_cols_array_2d();
         u.voyage = Mat4::IDENTITY.to_cols_array_2d();
         u.area_info = [0.0, 0.0, 100.0, 1.0];
+        u.set_detail(detail);
         let uniforms = buf(bytemuck::bytes_of(&u), wgpu::BufferUsages::UNIFORM);
         let zeros = vec![0u8; 4096];
         let [lights, areas, parts, deltas] = [(); 4].map(|_| buf(&zeros, wgpu::BufferUsages::STORAGE));
         let lamp = buf(&zeros, wgpu::BufferUsages::UNIFORM);
-        let globals = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &p.globals_layout,
-            entries: &[&uniforms, &lights, &areas, &parts, &deltas, &lamp]
-                .iter()
-                .enumerate()
-                .map(|(k, b)| wgpu::BindGroupEntry { binding: k as u32, resource: b.as_entire_binding() })
-                .collect::<Vec<_>>(),
-        });
+        let clamp = crate::render::clamp_sampler(device);
+        let off = super::super::worldshadow::Off::new(&gpu);
+        let globals = super::super::globals_group(
+            device,
+            &p.globals_layout,
+            [&uniforms, &lights, &areas, &parts, &deltas],
+            None,
+            (None, &lamp),
+            &off,
+            &clamp,
+            &super::super::probes::Probes::new(&gpu),
+            None,
+        );
         let c = Cull::new(&gpu, Some(layout), &data, &instances).expect("a GPU culling");
         let read = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -727,6 +807,17 @@ mod tests {
         read.slice(..).map_async(wgpu::MapMode::Read, |_| {});
         let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
         let words: Vec<u32> = bytemuck::pod_collect_to_vec(&read.slice(..).get_mapped_range().expect("mapped"));
+        Some((words, slots))
+    }
+
+    /// The GPU culling's passes reading the merged tables: two draws sharing a run and a third in its own run get
+    /// their own index count, first index and base vertex, their run's visible count and its first culled instance.
+    #[test]
+    fn gpu_cull_writes_each_draws_arguments() {
+        let insts: Vec<Instance> =
+            [10.0, -10.0, 20.0, 30.0, -5.0, 15.0].iter().map(|&z| at(Vec3::new(0.0, 0.0, z), [0.0; 4])).collect();
+        let draws = [vec![(0..5, 30, 6, -2), (0..5, 12, 0, 7)], vec![(5..6, 9, 90, 3)]];
+        let Some((words, slots)) = gpu_args(&insts, &draws, Detail::RETAIL) else { return };
         // Run 0..5 keeps the instances at z 10, 20 and 30 (copied from 0); run 5..6 keeps its one (copied from 5).
         let want = [
             (slots[0][0], [30, 3, 6, -2i32 as u32, 0]),
@@ -735,6 +826,29 @@ mod tests {
         ];
         for (slot, args) in want {
             assert_eq!(words[slot as usize * 5..][..5], args, "slot {slot}");
+        }
+    }
+
+    /// zone.wgsl lod_shows against Detail::shows: a placement's high, medium and low instances and an always-drawn
+    /// one at several distances, a run per kind; the GPU keeps as many of each as the CPU's test at every setting.
+    #[test]
+    fn gpu_cull_follows_detail() {
+        let kinds = [[-1.0, 100.0, 0.0, 0.0], [100.0, 400.0, 0.0, 0.0], [400.0, f32::MAX, 0.0, 0.0], [0.0; 4]];
+        // d2 on, just inside and just outside each end at 1x, 2x and 4x.
+        let zs = [0.5, 9.5, 10.0, 10.5, 19.5, 20.0, 20.5, 39.5, 40.0, 40.5, 79.5, 80.0, 80.5, 95.0];
+        let n = zs.len() as u32;
+        let insts: Vec<Instance> =
+            kinds.iter().flat_map(|&band| zs.iter().map(move |&z| at(Vec3::new(0.0, 0.0, z), band))).collect();
+        let draws: Vec<_> = (0..kinds.len() as u32).map(|k| vec![(k * n..(k + 1) * n, 3, 0, 0)]).collect();
+        for setting in 0..4 {
+            let detail = Detail::of(setting);
+            let Some((words, slots)) = gpu_args(&insts, &draws, detail) else { return };
+            let gpu: Vec<u32> = slots.iter().map(|s| words[s[0] as usize * 5 + 1]).collect();
+            let cpu: Vec<u32> =
+                kinds.iter().map(|&band| zs.iter().filter(|&&z| detail.shows(band, z * z)).count() as u32).collect();
+            assert_eq!(gpu, cpu, "setting {setting}");
+            // Each distance draws exactly one of the three meshes.
+            assert_eq!(cpu[0] + cpu[1] + cpu[2], n, "setting {setting}");
         }
     }
 
@@ -754,7 +868,13 @@ mod tests {
             up: Vec3::NEG_Y,
             fov_y: 0.8,
         };
-        let view = View { view_proj: cam.view_proj(1.0), eye: Vec3::ZERO, voyage: Mat4::IDENTITY, clip: [100.0, 1.0] };
+        let view = View {
+            view_proj: cam.view_proj(1.0),
+            eye: Vec3::ZERO,
+            voyage: Mat4::IDENTITY,
+            clip: [100.0, 1.0],
+            detail: Detail::RETAIL,
+        };
         let planes = frustum(&view);
         // A unit box; no own distance (the zone's D), or its own 30 (900 squared, flag 1).
         let zone = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
@@ -776,6 +896,73 @@ mod tests {
         let near = at(Vec3::new(0.0, 0.0, 3.0), [0.0; 4]);
         assert!(!visible(0, &near, &zone, &view, &planes, Some(&mask)));
         assert!(visible(0, &at(Vec3::new(0.0, 0.0, 10.0), [0.0; 4]), &zone, &view, &planes, Some(&mask)));
+    }
+
+    /// FUN_1017c9c0's pick as bands: high while d2 <= near2, medium to far2, low beyond; an all-zero band draws at any
+    /// distance, and a band of no width draws nothing (the low mesh takes d2 > 0).
+    #[test]
+    fn detail_retail_follows_the_records_distances() {
+        let r = Detail::RETAIL;
+        let (high, medium, low) = ([-1.0, 100.0, 0.0, 0.0], [100.0, 400.0, 0.0, 0.0], [400.0, f32::MAX, 0.0, 0.0]);
+        for (d2, want) in [(0.0, 0), (100.0, 0), (100.5, 1), (400.0, 1), (400.5, 2), (1.0e9, 2)] {
+            let got = [r.shows(high, d2), r.shows(medium, d2), r.shows(low, d2)];
+            assert_eq!(got, std::array::from_fn(|k| k == want), "d2 {d2}");
+        }
+        assert!(r.shows([0.0; 4], 0.0) && r.shows([0.0; 4], 1.0e9));
+        // Both distances 0: only the low mesh, from any distance above 0.
+        let (high0, low0) = ([-1.0, 0.0, 0.0, 0.0], [0.0, f32::MAX, 0.0, 0.0]);
+        assert!(!always(high0) && !always(low0) && always([0.0, 0.0, 3.0, 1.0]));
+        assert!(!r.shows(high0, 0.01) && r.shows(low0, 0.01));
+        assert!(r.shows(high0, 0.0) && !r.shows(low0, 0.0));
+    }
+
+    /// Far and Very far move both distances out 2x and 4x (4 and 16 on the squares); Max draws the high mesh alone;
+    /// the shadows cast from the high meshes above Retail.
+    #[test]
+    fn detail_scales_the_bands() {
+        let (high, medium, low) = ([-1.0, 100.0, 0.0, 0.0], [100.0, 400.0, 0.0, 0.0], [400.0, f32::MAX, 0.0, 0.0]);
+        let pick = |d: Detail, d2: f32| [d.shows(high, d2), d.shows(medium, d2), d.shows(low, d2)];
+        assert_eq!((Detail::of(0), Detail::of(3), Detail::of(4)), (Detail::RETAIL, Detail::MAX, Detail::RETAIL));
+        let far = Detail::of(1);
+        assert_eq!(pick(far, 400.0), [true, false, false]);
+        assert_eq!(pick(far, 401.0), [false, true, false]);
+        assert_eq!(pick(far, 1600.0), [false, true, false]);
+        assert_eq!(pick(far, 1601.0), [false, false, true]);
+        let very = Detail::of(2);
+        assert_eq!(pick(very, 1600.0), [true, false, false]);
+        assert_eq!(pick(very, 6400.0), [false, true, false]);
+        assert_eq!(pick(very, 6401.0), [false, false, true]);
+        for d2 in [0.0, 50.0, 1.0e9] {
+            assert_eq!(pick(Detail::MAX, d2), [true, false, false]);
+            assert!(Detail::MAX.shows([0.0; 4], d2));
+            // A high mesh whose record has both distances 0 draws at Max, and its low mesh doesn't.
+            assert!(Detail::MAX.shows([-1.0, 0.0, 0.0, 0.0], d2) && !Detail::MAX.shows([0.0, f32::MAX, 0.0, 0.0], d2));
+        }
+        assert_eq!(Detail::RETAIL.uniform(), [1.0, 0.0]);
+        assert_eq!((far.uniform(), very.uniform(), Detail::MAX.uniform()), ([4.0, 0.0], [16.0, 0.0], [1.0, 1.0]));
+        assert_eq!(
+            (Detail::RETAIL.casters(), far.casters(), Detail::MAX.casters()),
+            (Detail::RETAIL, Detail::MAX, Detail::MAX)
+        );
+    }
+
+    /// A run is skipped only when none of its instances can draw: by its bands' union at the scale, or at Max with
+    /// no high mesh in it.
+    #[test]
+    fn run_box_follows_detail() {
+        let bounds = vec![[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]; 2];
+        let p = planes(Mat4::IDENTITY);
+        let shown = |band: [f32; 4], z: f32, d: Detail| {
+            let insts = [at(Vec3::new(0.0, 0.0, 0.5), band), at(Vec3::new(0.0, 0.0, 0.5), band)];
+            run_box(&bounds, &insts, 0..2).maybe_visible(&p, Vec3::new(0.0, 0.0, 0.5 - z), [0.0, 1.0], d)
+        };
+        let (high, low) = ([-1.0, 100.0, 0.0, 0.0], [100.0, f32::MAX, 0.0, 0.0]);
+        assert!(shown(high, 5.0, Detail::RETAIL) && !shown(high, 30.0, Detail::RETAIL));
+        assert!(shown(high, 15.0, Detail::of(1)) && !shown(high, 30.0, Detail::of(1)));
+        assert!(shown(high, 30.0, Detail::of(2)) && shown(high, 500.0, Detail::MAX));
+        assert!(!shown(low, 5.0, Detail::RETAIL) && shown(low, 30.0, Detail::RETAIL));
+        assert!(!shown(low, 15.0, Detail::of(1)) && shown(low, 30.0, Detail::of(1)));
+        assert!(!shown(low, 30.0, Detail::MAX) && shown([0.0; 4], 30.0, Detail::MAX));
     }
 
     /// The copies: the visible instances of a run land in `out` in order, from the GPU's instance buffer (two spans
@@ -809,7 +996,13 @@ mod tests {
             up: Vec3::NEG_Y,
             fov_y: 0.8,
         };
-        let view = View { view_proj: cam.view_proj(1.0), eye: Vec3::ZERO, voyage: Mat4::IDENTITY, clip: [100.0, 1.0] };
+        let view = View {
+            view_proj: cam.view_proj(1.0),
+            eye: Vec3::ZERO,
+            voyage: Mat4::IDENTITY,
+            clip: [100.0, 1.0],
+            detail: Detail::RETAIL,
+        };
         let read = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 3 * INSTANCE_BYTES,

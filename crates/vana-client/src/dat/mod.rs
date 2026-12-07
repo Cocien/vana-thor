@@ -1,6 +1,7 @@
 //! The game's file system: numeric file ids mapped to ROM*/dir/file.DAT, and the chunk
 //! container most DATs use.
 
+use crate::lock::Locked;
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
@@ -116,6 +117,12 @@ impl DatIndex {
         Ok(Self { root: ffxi_dir.to_path_buf(), entries, overlays })
     }
 
+    /// An index of no files and no mods (tests that never read a file).
+    #[cfg(test)]
+    pub fn empty() -> Self {
+        Self { root: PathBuf::new(), entries: Vec::new(), overlays: None }
+    }
+
     /// The enabled mods' files by this install's ids: one scan for each install (a server's own game folder has its
     /// own file tables) while the enabled mods stay the same; every install shares the one mod list.
     fn overlays(ffxi_dir: &Path, entries: &[(u8, u16)]) -> Option<std::sync::Arc<overlay::Overlays>> {
@@ -126,7 +133,7 @@ impl DatIndex {
             return None;
         }
         static SCANNED: OnceLock<Mutex<Vec<Scan>>> = OnceLock::new();
-        let mut s = SCANNED.get_or_init(Default::default).lock().unwrap();
+        let mut s = SCANNED.get_or_init(Default::default).locked();
         if let Some((_, _, o)) = s.iter().find(|(r, d, _)| r == ffxi_dir && *d == dirs) {
             return Some(o.clone());
         }
@@ -256,6 +263,7 @@ pub mod autotrans;
 pub mod battle;
 pub mod blumagic;
 pub mod bump;
+pub mod case;
 pub mod character;
 pub mod collision;
 pub mod cursor;
@@ -267,9 +275,11 @@ pub mod event_ops;
 pub mod font;
 pub mod furniture;
 pub mod generator;
+pub mod grammar;
 pub mod items;
 pub mod journal;
 pub mod lang;
+pub mod linebreak;
 pub mod maze;
 pub mod merits;
 pub mod motionfile;

@@ -187,12 +187,17 @@ fn load_model_depth(index: &DatIndex, model: u16, depth: u32) -> Result<Characte
             ch.animations.splice(0..0, f.animations);
             ch.schedulers.splice(0..0, f.schedulers);
             ch.files.insert(0, id);
+            // The model-id file is searched first (vtable +0x1ec).
+            ch.blur = f.blur.or(ch.blur.take());
+            ch.env = f.env.or(ch.env.take());
             apply_motion_ops(&mut ch, &init);
             return Ok(ch);
         }
         let Some(look) = init.look else { bail!("model {model}: file {id} has no skeleton, PC look or base model") };
         let mut ch = load_character(index, &look)?;
         ch.files.insert(0, id);
+        ch.blur = f.blur.or(ch.blur.take());
+        ch.env = f.env.or(ch.env.take());
         prefer_size_info(&mut ch, f.info);
         apply_motion_ops(&mut ch, &init);
         ch.log.insert(0, format!("model {model} -> file {id}: init scheduler sets {look:?}"));
@@ -261,6 +266,8 @@ fn self_contained(
         ranged: -1,
         init_hidden: Default::default(),
         grips: [None; 2],
+        blur: f.blur,
+        env: f.env,
     };
     ch.merge_size_info(f.info);
     let init = init_scheduler(file);
@@ -298,6 +305,41 @@ pub fn load_npc(index: &DatIndex, look: &NpcLook) -> Result<Character> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hovering models float by their idle motion, not their rest pose: the Moogle's (82) head point 3 sits 0.35
+    /// above its feet at rest and 1.13 in idl0, a tome's (2290) on the ground at rest and 1.02 up. Head looks aim at
+    /// the drawn point (client attach_point), so the rest one would look at the ground.
+    #[test]
+    fn hover_head_point_is_posed() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        for (model, rest_y, idle_y) in [(82u16, -0.345f32, -1.128f32), (2290, 0.0, -1.018)] {
+            let Ok(ch) = load_model(&index, model) else { return };
+            let (bone, off) = ch.skeleton.points[3];
+            let idle: Vec<_> = ch.find_animations("idl0").into_iter().map(|a| (a, 0.0f32)).collect();
+            let rest = crate::dat::character::pose(&ch.skeleton, &[])[bone as usize].at(off);
+            let posed = crate::dat::character::pose(&ch.skeleton, &idle)[bone as usize].at(off);
+            assert!((rest.y - rest_y).abs() < 0.01 && (posed.y - idle_y).abs() < 0.01, "{model}: {rest} / {posed}");
+        }
+    }
+
+    /// The blur effect's chunk (kind 0x5e, in the model's `all_` folder): Lion II (3081) has it, flags 0x0b and eight
+    /// gold copies from radius 50; Lion (3011) and Zeid II (3086) do not; Prishe II (3082) and Carbuncle (16, four
+    /// copies, flags 9) do.
+    #[test]
+    fn blur_chunks() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let Ok(lion) = load_model(&index, 3081) else { return };
+        let b = lion.blur.expect("Lion II blur");
+        assert_eq!(b.flags, 0x0b);
+        assert_eq!(b.copies.len(), 8);
+        assert_eq!(b.copies[0], (50.0, [0xf9, 0xec, 0x02, 0x1e]));
+        assert_eq!(b.copies[5], (90.0, [0xff, 0xff, 0x80, 0x0a]));
+        for (model, has, n) in [(3011u16, false, 0), (3086, false, 0), (3082, true, 8), (16, true, 4)] {
+            let Ok(ch) = load_model(&index, model) else { continue };
+            assert_eq!(ch.blur.is_some(), has, "model {model}");
+            assert_eq!(ch.blur.map_or(0, |b| b.copies.len()), n, "model {model}");
+        }
+    }
 
     /// Titan's effect file (50196) keeps a whole model in folder 'iwa ' (skeleton, mesh hf_d, motions idl0 / iwa0): a
     /// CMoSkeletonElem's actor loads from that range alone.
@@ -500,6 +542,8 @@ mod tests {
             ranged: -1,
             init_hidden: Default::default(),
             grips: [None; 2],
+            blur: None,
+            env: None,
         };
         let mut later = [0xFFu8; 16];
         later[10..14].copy_from_slice(&[85, 100, 115, 140]);

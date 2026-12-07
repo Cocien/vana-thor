@@ -46,6 +46,26 @@ fn rel(path: &str) -> mlua::Result<PathBuf> {
 }
 
 /// Where a path lives: "shared/..." is the shared area (files.shared), anything else the mod's data folder.
+/// `fs.write`: the text goes to a sibling temporary file that then replaces `p`, so a failed write (a full disk)
+/// leaves the old file whole instead of truncated.
+fn write_whole(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut name = p.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = p.with_file_name(name);
+    let r = (|| {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, p)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
 fn place(lua: &Lua, data: &Path, path: &str) -> mlua::Result<PathBuf> {
     let r = rel(path)?;
     match r.strip_prefix("shared") {
@@ -305,7 +325,7 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
                         .open(&p)
                         .and_then(|mut f| f.write_all(&text.as_bytes()))
                 } else {
-                    std::fs::write(&p, &*text.as_bytes())
+                    write_whole(&p, &text.as_bytes())
                 };
                 r.map_err(|e| io_err(&path, e))
             })?,
@@ -504,13 +524,15 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
             Ok(())
         })?,
     )?;
+    let me = vm.manifest.id.clone();
+    let caller = me.clone();
     mods.set(
         "call",
-        lua.create_function(|lua, (id, name, args): (String, String, mlua::Variadic<Value>)| {
-            call(lua, &id, &name, args)
+        lua.create_function(move |lua, (id, name, args): (String, String, mlua::Variadic<Value>)| {
+            call(lua, &caller, &id, &name, args)
         })?,
     )?;
-    let me = vm.manifest.id.clone();
+    mods.set("caller", lua.create_function(|lua, ()| Ok(lua.app_data_ref::<Caller>().map(|c| c.0.clone())))?)?;
     mods.set(
         "emit",
         lua.create_function(move |lua, (event, args): (String, mlua::Variadic<Value>)| {
@@ -806,7 +828,10 @@ fn copies(args: impl IntoIterator<Item = Value>, what: &str) -> mlua::Result<Vec
 }
 
 /// mods.call: the other mod's provided function with copies of the values (plain data), in its VM.
-fn call(lua: &Lua, id: &str, name: &str, args: mlua::Variadic<Value>) -> mlua::Result<MultiValue> {
+/// The mod whose mods.call is running a provided function, for mods.caller() in that function.
+struct Caller(String);
+
+fn call(lua: &Lua, caller: &str, id: &str, name: &str, args: mlua::Variadic<Value>) -> mlua::Result<MultiValue> {
     let dir = directory(lua);
     let (tl, st) = {
         let d = dir.borrow();
@@ -837,7 +862,13 @@ fn call(lua: &Lua, id: &str, name: &str, args: mlua::Variadic<Value>) -> mlua::R
         tl.set_app_data(super::api::WorldRef(p));
     }
     let deadline = st.borrow_mut().deadline.replace(std::time::Instant::now() + super::vm::FILTER_CAP);
+    let outer = tl.remove_app_data::<Caller>();
+    tl.set_app_data(Caller(caller.to_string()));
     let r = f.call::<MultiValue>(MultiValue::from_vec(targs));
+    tl.remove_app_data::<Caller>();
+    if let Some(c) = outer {
+        tl.set_app_data(c);
+    }
     st.borrow_mut().deadline = deadline;
     if !lent {
         tl.remove_app_data::<super::api::WorldRef>();
@@ -849,6 +880,25 @@ fn call(lua: &Lua, id: &str, name: &str, args: mlua::Variadic<Value>) -> mlua::R
 
 #[cfg(test)]
 mod tests {
+    /// fs.write replaces the file whole and leaves no temporary file; a write that cannot finish (here: the place is a
+    /// directory) leaves what was there.
+    #[test]
+    fn write_whole_replaces() {
+        let d = std::env::temp_dir().join(format!("vana-lua-write-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.json");
+        super::write_whole(&f, b"first, the longer text").unwrap();
+        super::write_whole(&f, b"second").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"second");
+        let sub = d.join("dir");
+        std::fs::create_dir_all(sub.join("x")).unwrap();
+        assert!(super::write_whole(&sub, b"nope").is_err());
+        assert!(sub.join("x").is_dir());
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     /// fs.lock's lock: a second holder waits, then is refused, until the first lets go.
     #[test]
     fn lock_takes_turns() {

@@ -4,6 +4,7 @@
 
 use super::game_ui::{GameUi, WHITE};
 use super::ground::Ground;
+use super::winhits::LobbyFocus;
 use crate::audio::Ui as Se;
 use crate::dat::character::{Character as Model, Look, load_character};
 use crate::dat::weather::{Lighting, ZoneWeather};
@@ -111,6 +112,11 @@ impl LobbyFx {
     /// A title movie's op 0x7c: that weather's generators in place of the last one's.
     pub fn set_weather(&mut self, tag: &str) {
         self.fx.set_weather(tag, 0.0);
+    }
+
+    /// A title movie's op 0x7e: every weather object goes, its generators and schedulers with it (FUN_10189fe0).
+    pub fn end_weather(&mut self) {
+        self.fx.end_weathers();
     }
 
     /// Effect sounds since the last call, for the sound thread.
@@ -287,6 +293,8 @@ impl Curve {
 pub struct SelectScene {
     data: SelectData,
     zone: Option<ZoneRenderer>,
+    /// Config 0017 (bump mapping): set each frame; picks the lighting model as in the world (render::bump_lighting).
+    pub bump: u32,
     actors: Vec<Option<ActorGpu>>,
     /// The slot the camera is on (+0x14) and the slots whose point 7 has been read (E+0xa8).
     cam_slot: usize,
@@ -309,6 +317,7 @@ impl SelectScene {
         let mut scene = Self {
             data,
             zone: None,
+            bump: 0,
             actors: Vec::new(),
             cam_slot: 0,
             latched: [false; SLOTS],
@@ -428,6 +437,7 @@ impl SelectScene {
         let view = target.0;
         let zone = self.zone.get_or_insert_with(|| ZoneRenderer::new(gpu, &self.data.scene, format));
         zone.lighting = self.data.lighting;
+        zone.bump_mode = crate::render::bump_lighting(self.bump, ZONE);
         if self.actors.len() != self.data.models.len() {
             self.actors =
                 self.data.models.iter().map(|m| m.as_ref().map(|(model, _)| zone.new_actor(gpu, model))).collect();
@@ -593,6 +603,8 @@ struct Rects {
     list: Vec<[f32; 4]>,
     list_area: [f32; 4],
     children: Vec<(u16, [f32; 4])>,
+    /// The focused window as drawn (dbnamese, chfwin, chswin, ptc6yesn, ok or chmkname): its frame and hit boxes.
+    focus: Option<crate::client::winhits::LobbyFocus>,
 }
 
 pub struct SelectUi {
@@ -695,6 +707,13 @@ impl SelectUi {
         self.rects = draw(gu, self, list, chars, deleting, w, h, status);
         if let Some(p) = input.pointer {
             self.mouse(gu, p, input, list, chars, deleting, &mut out);
+            // The release over no child of the focused window (FUN_1015f420): SE 0004.
+            if input.clicked
+                && !input.busy
+                && crate::client::winhits::lobby_release_off(gu, self.rects.focus.as_ref(), p)
+            {
+                out.sounds.push(Se::Error);
+            }
         }
         out
     }
@@ -933,41 +952,52 @@ impl SelectUi {
         deleting: bool,
         out: &mut Out,
     ) {
-        if !(input.moved || input.clicked) {
-            return;
-        }
+        // The cursor moves by the shared window steps (winhits::takes) on the focused window's hit boxes, the held
+        // step inside its frame (FUN_1011a0a0); a click acts on the cursor's row or child.
+        use crate::client::winhits::takes;
+        let Some(win) = self.rects.focus.clone() else { return };
+        let in_frame = win.in_frame(p);
         match self.focus.clone() {
             Focus::List => {
-                let Some(i) = self.rects.list.iter().position(|r| inside(r, p)) else { return };
-                gu.hover.set(true);
-                out.input = true;
-                if input.moved || i != self.cursor {
-                    self.move_cursor(i, out);
+                let Some(c) = win.child(p) else { return };
+                let i = c as usize - 1;
+                if input.moved || input.clicked {
+                    out.input = true;
                 }
-                if input.clicked && !input.busy {
+                if takes(gu, "lobby list", c, in_frame) && i != self.cursor {
+                    out.input = true;
+                    self.move_cursor(i, out);
+                } else if input.clicked && i == self.cursor && !input.busy {
                     self.confirm(gu, list, chars, deleting, out);
                 }
             }
             focus => {
-                let Some(&(c, _)) = self.rects.children.iter().find(|(_, r)| inside(r, p)) else { return };
-                gu.hover.set(true);
+                // Yes / No only on the prompt (its icon, child 3, is hit but moves nothing here).
+                let Some(c) = win.child(p).filter(|&c| self.rects.children.iter().any(|k| k.0 == c)) else { return };
                 let enter = || egui::Key::Enter;
+                let (name, on) = match focus {
+                    Focus::Options(k) => ("lobby options", c == k),
+                    Focus::Slots(_, k) => ("lobby slots", c == k),
+                    Focus::Prompt(_, yes) => ("lobby prompt", (c == 1) == yes),
+                    _ => ("lobby", true),
+                };
+                let moves = takes(gu, name, c, in_frame) && !on;
                 match focus {
-                    Focus::Options(k) if c != k => {
+                    Focus::Options(_) if moves => {
                         out.sounds.push(Se::Cursor);
                         self.focus = Focus::Options(c);
                     }
-                    Focus::Slots(m, k) if c != k => {
+                    Focus::Slots(m, _) if moves => {
                         out.sounds.push(Se::Cursor);
                         self.focus = Focus::Slots(m, c);
                     }
-                    Focus::Prompt(pr, yes) if (c == 1) != yes => {
+                    Focus::Prompt(pr, _) if moves => {
                         out.sounds.push(Se::Cursor);
                         self.focus = Focus::Prompt(pr, c == 1);
                     }
                     _ => {}
                 }
-                if input.clicked {
+                if input.clicked && on {
                     self.key(gu, enter(), egui::Modifiers::NONE, list, chars, deleting, input.busy, out);
                 }
             }
@@ -1149,6 +1179,7 @@ fn draw(
         && let Some(win) = gu.lobby_window("menu    chfwin", w, h, false, options, options.is_some(), &[])
         && options.is_some()
     {
+        rects.focus = Some(LobbyFocus::new(gu, "menu    chfwin", win.frame, &win.children));
         rects.children = win.children;
     }
     let used: Vec<bool> = (0..SLOTS).map(|i| i < list.entries.len()).collect();
@@ -1173,26 +1204,36 @@ fn draw(
     }
     counts(gu, list, w);
     match &st.focus {
+        // dbnamese's frame is the 640 x 480 its open (FUN_10242f20) gives it with FUN_1011ba30.
+        Focus::List => {
+            let kids: Vec<(u16, [f32; 4])> = list_rects.iter().enumerate().map(|(i, r)| (i as u16 + 1, *r)).collect();
+            let frame = [w - 640.0, h - 480.0, 640.0, 480.0];
+            rects.focus = Some(LobbyFocus::new(gu, "menu    dbnamese", frame, &kids));
+        }
         Focus::Slots(_, k) => {
             if let Some(win) = gu.lobby_window("menu    chswin", w, h, false, Some(*k), true, &[]) {
+                rects.focus = Some(LobbyFocus::new(gu, "menu    chswin", win.frame, &win.children));
                 rects.children = win.children;
             }
         }
         Focus::Prompt(p, yes) => {
             let name = list.get(chars, st.cursor).map_or("", |c| c.name.as_str());
             let icon = !matches!(p, Prompt::Settings { .. });
-            if let Some(c) = gu.yes_no_window(&prompt_text(gu, p, name), *yes, icon, w, h) {
-                rects.children = c;
+            if let Some(win) = gu.yes_no_win(&prompt_text(gu, p, name), *yes, icon, w, h) {
+                rects.focus = Some(LobbyFocus::new(gu, "menu    ptc6yesn", win.frame, &win.children));
+                rects.children = win.children.into_iter().filter(|(id, _)| *id <= 2).collect();
             }
         }
         Focus::Ok(text, _) => {
-            if let Some(c) = gu.ok_window(text, w, h) {
-                rects.children = vec![(1, c)];
+            if let Some(win) = gu.ok_win(text, w, h) {
+                rects.focus = Some(LobbyFocus::new(gu, "menu    ok", win.frame, &win.children));
+                rects.children = win.children;
             }
         }
         Focus::Rename(name) => {
             gu.menu("menu    chmkname", w, h, 0);
             gu.name_entry(name, true, w, h);
+            rects.focus = LobbyFocus::layout(gu, "menu    chmkname", w, h);
         }
         _ => {}
     }
@@ -1293,7 +1334,6 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
             main_job: (i % 22) as u8 + 1,
             main_level: 1 + (i as u8 * 7) % 99,
             sub_job: 0,
-            face: 0,
             nation: 0,
             size: 1,
             zone: shot.zone,
@@ -1311,34 +1351,13 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
         main_job: 0,
         main_level: 0,
         sub_job: 0,
-        face: 0,
         nation: 0,
         size: 0,
         zone: 0,
         looks: [0; 8],
     }));
     let list = List::new(&chars);
-    let looks: Vec<Option<(Look, u8)>> = (0..SLOTS)
-        .map(|i| {
-            list.get(&chars, i).map(|c| {
-                (
-                    Look {
-                        race: c.race as u8,
-                        face: c.face,
-                        head: c.looks[1],
-                        body: c.looks[2],
-                        hands: c.looks[3],
-                        legs: c.looks[4],
-                        feet: c.looks[5],
-                        main: c.looks[6],
-                        sub: c.looks[7],
-                        range: 0,
-                    },
-                    c.size,
-                )
-            })
-        })
-        .collect();
+    let looks: Vec<Option<(Look, u8)>> = (0..SLOTS).map(|i| list.get(&chars, i).map(|c| (c.look(), c.size))).collect();
     let mut data = SelectData::load(&index, &keys, &looks)?;
     data.lighting = ZoneWeather::parse(&index.read(zone::file_id(ZONE))?)
         .ok()
@@ -1348,6 +1367,7 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
         println!("slot {i}: feet {:.3} point7 {:?}", s.feet, s.point.map(|p| (p.x, p.y, p.z)));
     }
     let mut scene = SelectScene::new(data);
+    scene.bump = cfg.tool("0017");
     let mut st = SelectUi::default();
     let (w, h) = (shot.width, shot.height);
     let gpu = Gpu::headless()?;
@@ -1471,7 +1491,6 @@ mod tests {
             main_job: 1,
             main_level: 1,
             sub_job: 0,
-            face: 0,
             nation: 0,
             size: 0,
             zone: 0,

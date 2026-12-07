@@ -135,6 +135,9 @@ pub mod ctl {
     /// Spawned this frame: updated, not drawn, so the t = 0 key sample (a placeholder, as the Heavens Tower waterfalls'
     /// `tk01`) never shows. Inferred: FUN_10043ca0 counts the life down before sampling (MODLOG "Effect elements").
     pub const BORN: u32 = 2;
+    /// Made behind the walk (`ElemCpu::late`): its first update is the next frame, so this dispatch runs nothing (no
+    /// life step, no update stream, not drawn).
+    pub const LATE: u32 = 4;
 }
 
 pub const NONE: u32 = u32::MAX;
@@ -142,11 +145,12 @@ pub const NONE: u32 = u32::MAX;
 /// Per element out of the update pass, for drawing: element-to-view matrix (0..16), the TFACTOR colour (bytes
 /// / 255, alpha per FUN_1003d4f0) (16..20), UV offset (20, 21), frame (22), visible (23), projection depth bias
 /// (24), particles drawn (25), particle t (26), d (27), gravity (28..31), particle placement matrix columns
-/// (32..44); morphs: normalised weights (32..37); flares: screen point (25, 26) and vis (27).
-pub const OUT_WORDS: usize = 44;
+/// (32..44); morphs: normalised weights (32..37); flares: screen point (25, 26) and vis (27); lit elements in the
+/// two-light mode: the second light's direction (44..47).
+pub const OUT_WORDS: usize = 48;
 /// Per element back to the CPU (a frame late): sort key +0x12c, status bits, world position, rotation, scale,
 /// colour.
-pub const BACK_WORDS: usize = 27;
+pub const BACK_WORDS: usize = 29;
 pub mod back {
     pub const KEY: usize = 0;
     pub const STATUS: usize = 1;
@@ -169,6 +173,9 @@ pub mod back {
     /// S[k + n] and S[k + 3] for the generator's emission op 0x3e + n (STATUS bits 8..9 = n; ops 0x98..0x9a).
     pub const SLOT_A: usize = 25;
     pub const SLOT_B: usize = 26;
+    /// A point light as it lights: its intensity and range after their scales and the fade (0 while not drawn).
+    pub const LIT_INT: usize = 27;
+    pub const LIT_RANGE: usize = 28;
     /// STATUS: op 0x2e / 0x48 asked to expire (life = 1); drawn this frame; SLOT_A / SLOT_B are set.
     pub const KILL: u32 = 1;
     pub const DRAWN: u32 = 2;
@@ -196,6 +203,9 @@ pub mod slot {
     /// Generator +0x37 low nibble != 0: the local matrix takes the size scale (FUN_10043f00).
     pub const SIZE_SCALED: usize = 25;
     pub const HAS_MATRIX: usize = 26;
+    /// Ours: how much of a sky lens flare shows under the Sky setting's clouds (1 but for the sun's and the moon's
+    /// flares while clouds cover them; render/flare.wgsl scales its visible count by it).
+    pub const VEIL: usize = 27;
 }
 
 /// One element's words.
@@ -340,6 +350,7 @@ pub fn wgsl_consts() -> String {
         ("E_SERIAL", w::SERIAL),
         ("CTL_LIFE_SET", ctl::LIFE_SET as usize),
         ("CTL_BORN", ctl::BORN as usize),
+        ("CTL_LATE", ctl::LATE as usize),
         ("ST_BATCHED", st::BATCHED as usize),
         ("ST_HAS_RES", st::HAS_RES as usize),
         ("OUT_WORDS", OUT_WORDS),
@@ -352,6 +363,7 @@ pub fn wgsl_consts() -> String {
         ("S_WEATHER", slot::WEATHER),
         ("S_SIZE_SCALED", slot::SIZE_SCALED),
         ("S_HAS_MATRIX", slot::HAS_MATRIX),
+        ("S_VEIL", slot::VEIL),
     ] {
         c(n, v);
     }
@@ -383,8 +395,8 @@ pub fn ambient_ref(a: glam::Vec3) -> glam::Vec3 {
 
 #[cfg(test)]
 /// FUN_100467e0 + D3D8 fixed function, one light: the light matrix B from the view rotation `v`, a parent `p` (none
-/// with +0xdf bit 1), the travel direction `dir` through it, then sat(Cv Ga + Cv Ld max(N.L, 0)) with N through
-/// `mv`'s inverse transpose, unnormalised.
+/// with +0xdf bit 1), the travel direction `dir` through it, then sat(Cv Ga + Cv Ld sat(N.L)) with N through `mv`'s
+/// inverse transpose, unnormalised.
 pub fn fx_lit_ref(
     cv: glam::Vec3,
     ambient: glam::Vec3,
@@ -408,8 +420,32 @@ pub fn fx_lit_ref(
     let l = (b * dir.extend(1.0)).truncate().normalize();
     let det = mv.determinant();
     let nv = if det != 0.0 { mv.inverse().transpose() * n } else { glam::Vec3::ZERO };
-    let s = ambient_ref(ambient) + light * nv.dot(-l).max(0.0);
+    let s = ambient_ref(ambient) + light * nv.dot(-l).clamp(0.0, 1.0);
     ((cv * s).clamp(glam::Vec3::ZERO, glam::Vec3::ONE), l)
+}
+
+/// The two-light mode (bump mapping off, FUN_100467e0 0x10046cbd.., lights from FUN_1018a140) without a parent or a
+/// view: sat(Cv Ga + Cv sum Ld sat(N.L)) over the (travel direction, colour) pairs, N through `mv`'s inverse
+/// transpose, unnormalised.
+#[cfg(test)]
+pub fn fx_lit_two_ref(
+    cv: glam::Vec3,
+    ambient: glam::Vec3,
+    lights: [(glam::Vec3, glam::Vec3); 2],
+    mv: glam::Mat3,
+    n: glam::Vec3,
+) -> glam::Vec3 {
+    let nv = if mv.determinant() != 0.0 { mv.inverse().transpose() * n } else { glam::Vec3::ZERO };
+    let s = lights.iter().fold(ambient_ref(ambient), |s, (d, c)| s + *c * nv.dot(-d.normalize()).clamp(0.0, 1.0));
+    (cv * s).clamp(glam::Vec3::ZERO, glam::Vec3::ONE)
+}
+
+/// Op 0x48's factor on the element's fade at distance `d` (0: behind the eye), record (r1, r2, r3, r4): FUN_1004a980
+/// case 0x1004b052 tests d < r1 (0), d < r2 (fading in), d < r3 (kept), d < r4 (fading out), else 0, in that order.
+#[cfg(test)]
+pub fn fade_48(d: f32, r: [f32; 4]) -> f32 {
+    // Op 0x6e's weight in the same order, with 0 behind the eye.
+    if d == 0.0 { 0.0 } else { crossfade_ref(d, r[0], r[1], r[2], r[3]) }
 }
 
 /// The update stream on the CPU, for checking the GPU pass (render/effects.wgsl `update`) in tests; the same ops
@@ -428,6 +464,11 @@ pub fn update_ref(
         return;
     }
     let dt = f.dt;
+    // Made behind the walk: its first update is the next frame's.
+    if e.0[w::CTRL] & ctl::LATE != 0 {
+        e.0[w::CTRL] = 0;
+        return;
+    }
     if e.0[w::CTRL] & ctl::LIFE_SET == 0 && e.f(w::MAX_LIFE) != 0.0 {
         e.set(w::LIFE, e.f(w::LIFE) - dt);
         if e.f(w::LIFE) < 1.0 {
@@ -572,17 +613,11 @@ pub fn update_ref(
                     e.set(w::FADE, e.f(w::FADE) * (1.0 - (d - near) / (far - near)));
                 }
             }
+            // FUN_1004a980 case 0x1004b052: d < r1 0; d < r2 fading in; d < r3 kept; d < r4 fading out; else 0, in
+            // that order (a fade-out end under the keep limit keeps the element out to r3).
             0x48 => {
                 let d = fade_dist(e);
-                if d == 0.0 {
-                    e.set(w::FADE, 0.0);
-                } else if d >= of(1) && d < of(2) {
-                    e.set(w::FADE, e.f(w::FADE) * (1.0 - (d - of(2)) / (of(1) - of(2))));
-                } else if d >= of(1) && d >= of(3) && d < of(4) {
-                    e.set(w::FADE, e.f(w::FADE) * (1.0 - (d - of(3)) / (of(4) - of(3))));
-                } else if d < of(1) || d >= of(4) {
-                    e.set(w::FADE, 0.0);
-                }
+                e.set(w::FADE, e.f(w::FADE) * fade_48(d, [of(1), of(2), of(3), of(4)]));
             }
             0x3c => e.set_cb(2, byte(kg(e, s))),
             0x3d => e.set_cb(1, byte(kg(e, s))),
@@ -600,6 +635,21 @@ pub fn update_ref(
             0x61..=0x63 => {
                 let k = w::ROT + (code - 0x61) as usize;
                 e.set(k, wrap(e.f(k) + half(kg(e, s)) * dt))
+            }
+            // Case 0x1004b249: the turn from the last step S[s+3..] to this one (from the last position S[s..]) times
+            // the factors; then the slot takes this position and step (f32::atan2 answers two zeros as fpatan does).
+            0x64 => {
+                let pos = e.v3(w::POS);
+                let d = pos - e.sv3(s);
+                let a = -e.sf(s + 5).atan2(e.sf(s + 3));
+                let t = (d.x * a.sin() + d.z * a.cos()).atan2(d.x * a.cos() - d.z * a.sin());
+                for k in 0..3 {
+                    if of(1 + k) != 0.0 {
+                        e.set(w::ROT + k, wrap(t * of(1 + k)));
+                    }
+                }
+                e.set_sv3(s, pos);
+                e.set_sv3(s + 3, d);
             }
             0x66..=0x68 => e.set(w::ROT + (code - 0x66) as usize, half(kg(e, s))),
             0x59 => e.set(w::ROT + 2, (e.f(w::KEY_PREV) * of(1) + of(2)) % OP59_TURN - OP59_HALF),
@@ -621,7 +671,7 @@ pub fn update_ref(
 
 #[cfg(test)]
 mod lit_tests {
-    use super::{ambient_ref, crossfade_ref, fx_lit_ref};
+    use super::{ambient_ref, crossfade_ref, fade_48, fx_lit_ref, fx_lit_two_ref};
     use glam::{Mat3, Mat4, Vec3};
 
     fn lit(mv: Mat3, n: Vec3, p: Option<Mat4>) -> (f32, Vec3) {
@@ -650,11 +700,68 @@ mod lit_tests {
         assert!(close(c, 0.08403) && (l - Vec3::new(-0.99995, 0.0099995, 0.0)).length() < 1e-5, "{c} {l}");
     }
 
+    /// The two-light mode, same Cv / ambient, the sun 0xc0 x 1.4 from above and the moon 0x02 x 1.4 from below. An
+    /// up-facing face takes the sun alone, as with one light; both above the face add up. East Sarutabaruta's sea
+    /// sheet (`umi1`: normals (0, -1, 0), y scale -2^-26) has its normal 2^26 long and turned down: ambient only
+    /// under the sun alone, with the moon under the horizon added whole.
+    #[test]
+    fn two_light_cases() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let (cv, ga) = (Vec3::splat(128.0 / 255.0), Vec3::splat(80.0 / 255.0));
+        let sun = (Vec3::new(0.3, 0.9, 0.1), Vec3::splat(192.0 / 255.0 * 1.4));
+        let moon = (-sun.0, Vec3::splat(2.0 / 255.0 * 1.4));
+        let none = (Vec3::Y, Vec3::ZERO);
+        let two = |l, mv, n| fx_lit_two_ref(cv, ga, l, mv, n).x;
+        let ny = sun.0.normalize().y;
+        let up = 128.0 / 255.0 * (40.0 / 255.0 + 192.0 / 255.0 * 1.4 * ny);
+        assert!(close(two([sun, moon], Mat3::IDENTITY, Vec3::NEG_Y), up));
+        assert!(close(two([sun, none], Mat3::IDENTITY, Vec3::NEG_Y), up));
+        let both = 128.0 / 255.0 * (40.0 / 255.0 + (192.0 + 2.0) / 255.0 * 1.4 * ny);
+        assert!(close(two([sun, (sun.0, moon.1)], Mat3::IDENTITY, Vec3::NEG_Y), both));
+        let sea = Mat3::from_diagonal(Vec3::new(300.0, f32::from_bits(0xb280_0000), 300.0));
+        assert!(close(two([sun, none], sea, Vec3::NEG_Y), 128.0 / 255.0 * 40.0 / 255.0));
+        // The moon under the horizon, whole: its colour once, however long the normal.
+        assert!(close(two([sun, moon], sea, Vec3::NEG_Y), 128.0 / 255.0 * (40.0 / 255.0 + 2.0 / 255.0 * 1.4)));
+        // One light through the one-light reference agrees on the sheet.
+        let one = fx_lit_ref(cv, ga, sun.1, sun.0, Mat4::IDENTITY, None, sea, Vec3::NEG_Y).0.x;
+        assert!(close(one, 128.0 / 255.0 * 40.0 / 255.0));
+    }
+
+    /// A lit ground projection (gaps item 126), same Cv / ambient / light: the image's mesh under WORLD = S(0.25) L
+    /// has its normal 4 times as long, so the facing side takes the light whole; the decal's faces have no normal and
+    /// keep Cv x Ga, whatever the light.
+    #[test]
+    fn ground_proj_lit() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
+        let quarter = Mat3::from_diagonal(Vec3::splat(0.25));
+        assert!(close(lit(quarter, Vec3::NEG_Y, None).0, 0.07874 + 128.0 / 255.0 * 192.0 / 255.0 * 1.4));
+        assert!(close(
+            lit(quarter, Vec3::new(1.0, -0.05, 0.0), None).0,
+            0.07874 + 128.0 / 255.0 * 192.0 / 255.0 * 1.4 * 0.2
+        ));
+        assert!(close(lit(quarter, Vec3::Y, None).0, 0.07874));
+        assert!(close(lit(Mat3::IDENTITY, Vec3::ZERO, None).0, 128.0 / 255.0 * 40.0 / 255.0));
+    }
+
     #[test]
     fn ambient_bytes() {
         assert_eq!(ambient_ref(Vec3::splat(80.0 / 255.0)).x * 255.0, 40.0);
         assert_eq!(ambient_ref(Vec3::ONE).x * 255.0, 128.0);
         assert!((ambient_ref(Vec3::splat(0.999)).x * 255.0 - 127.0).abs() < 1e-4);
+    }
+
+    /// Op 0x48: an ordinary record fades in and out; East Sarutabaruta's sea (umi1: -500, -500, 600, 500, its
+    /// fade-out end under its keep limit) is kept out to 600, as retail tests the keep limit first.
+    #[test]
+    fn fade_48_order() {
+        let r = |d: f32| fade_48(d, [10.0, 20.0, 100.0, 120.0]);
+        for (d, f) in [(5.0, 0.0), (15.0, 0.5), (50.0, 1.0), (110.0, 0.5), (120.0, 0.0), (0.0, 0.0)] {
+            assert!((r(d) - f).abs() < 1e-5, "{d}: {}", r(d));
+        }
+        let sea = |d: f32| fade_48(d, [-500.0, -500.0, 600.0, 500.0]);
+        for (d, f) in [(343.8, 1.0), (500.0, 1.0), (550.0, 1.0), (599.0, 1.0), (600.0, 0.0), (700.0, 0.0)] {
+            assert_eq!(sea(d), f, "{d}");
+        }
     }
 
     /// Op 0x6e: (11, 14, 100, 120) and (11, 13, 22, 28).

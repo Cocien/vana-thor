@@ -1,12 +1,21 @@
 //! wgpu renderer for zone scenery.
 
 pub mod anim;
+pub mod bloom;
+pub mod blurfx;
 pub mod character;
 pub mod cloth;
+pub mod clouds;
 pub mod cull;
 pub mod dancer;
+pub mod disint;
+pub mod dof;
 pub mod effects;
+pub mod fog;
+pub mod fsr1;
+pub mod godrays;
 pub mod gputime;
+pub mod grass;
 pub mod invwin;
 pub mod lampshadow;
 pub mod leak;
@@ -17,17 +26,25 @@ pub mod occlusion;
 pub mod points;
 pub mod portrait;
 pub mod postfx;
+pub mod probes;
+pub mod rain;
+pub mod reflect;
 pub mod scale;
+pub mod scenefx;
 pub mod screenfx;
 pub mod screens;
 pub mod shadow;
+pub mod shore;
 pub mod smaa;
 pub mod ssao;
-pub mod sunshadow;
 pub mod sway;
+pub mod tonemap;
 pub mod ui;
 pub mod upload;
 pub mod upscale;
+pub mod volfog;
+pub mod weatherfx;
+pub mod worldshadow;
 
 use crate::dat::zone::ZoneScene;
 use anyhow::{Context, Result};
@@ -36,6 +53,9 @@ use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
+/// Retail's depth buffer is D24S8 (FUN_100033c0, the table at 0x10350650; D16 only as the 16-bit fallback). A float
+/// just under 1.0 steps by 2^-24, a 24-bit buffer's step, so stacked layers (Port Bastok's harbour water) separate
+/// as on retail.
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 pub struct Gpu {
@@ -60,8 +80,8 @@ pub struct PipeCache {
     anim: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     cloth: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     zone: std::sync::Mutex<HashMap<wgpu::TextureFormat, ZonePipes>>,
-    /// The sun shadow's feet target format here (sunshadow::feet_format; None: no character shadows).
-    feet: Option<wgpu::TextureFormat>,
+    /// Grass (render/grass.rs), made at its first use.
+    grass: std::sync::Mutex<HashMap<wgpu::TextureFormat, grass::Pipes>>,
     /// The material maps of a texture without any: a flat normal, roughness 1, metal 0.
     flat_material: std::sync::OnceLock<(wgpu::TextureView, wgpu::TextureView)>,
 }
@@ -81,7 +101,15 @@ impl PipeCache {
 
     pub fn zone(&self, format: wgpu::TextureFormat) -> ZonePipes {
         let mut z = self.zone.lock().unwrap_or_else(|e| e.into_inner());
-        z.entry(format).or_insert_with(|| ZonePipes::new(&self.device, format, self.feet)).clone()
+        z.entry(format).or_insert_with(|| ZonePipes::new(&self.device, format)).clone()
+    }
+
+    pub fn grass(&self, format: wgpu::TextureFormat) -> grass::Pipes {
+        let zone = self.zone(format);
+        let mut g = self.grass.lock().unwrap_or_else(|e| e.into_inner());
+        g.entry(format)
+            .or_insert_with(|| grass::pipes(&self.device, &zone.globals_layout, &zone.texture_layout, format))
+            .clone()
     }
 }
 
@@ -120,12 +148,12 @@ const LOW_LIMITS: wgpu::Limits = wgpu::Limits {
 };
 
 /// What the client needs of a device, every limit: LOW_LIMITS, where the whole test suite runs on GLES 3.1, with the
-/// effects update's 8 storage buffers in one stage (render/effects.rs). zone.wgsl's widest vertex output takes 13
+/// effects update's 8 storage buffers in one stage (render/effects.rs). zone.wgsl's widest vertex output takes 14
 /// inter-stage variables and the mip generator's solve pass 256 invocations in x (render/mipgen.rs), both within it.
 const NEEDED: wgpu::Limits = wgpu::Limits {
     max_storage_buffers_per_shader_stage: effects::STORAGE_NEEDED,
     max_texture_dimension_1d: 2048,
-    max_inter_stage_shader_variables: 13,
+    max_inter_stage_shader_variables: 14,
     ..LOW_LIMITS
 };
 
@@ -300,9 +328,17 @@ impl Gpu {
             anyhow::bail!("{} ({:?}) can't run the client: {}", info.name, info.backend, short.join("; "));
         }
         let desc = wgpu::DeviceDescriptor { required_features, required_limits, ..Default::default() };
+        // The neural engine's device, else DLSS's (NGX's extensions, an NVIDIA GPU on Vulkan with the runtime only),
+        // else the usual one.
         let (device, queue) = match neural_device(&adapter, &desc) {
-            Some(made) => made,
-            None => pollster::block_on(adapter.request_device(&desc))?,
+            Some(made) => {
+                upscale::dlss::set_status(Err("the neural rendering engine's device is in use".into()));
+                made
+            }
+            None => match upscale::dlss::device(&adapter, &desc) {
+                Some(made) => made,
+                None => pollster::block_on(adapter.request_device(&desc))?,
+            },
         };
         let pipes = std::sync::Arc::new(PipeCache {
             device: device.clone(),
@@ -310,14 +346,9 @@ impl Gpu {
             anim: Default::default(),
             cloth: Default::default(),
             zone: Default::default(),
-            feet: sunshadow::feet_format(&adapter),
+            grass: Default::default(),
             flat_material: Default::default(),
         });
-        if pipes.feet.is_none() {
-            log::warn!(
-                "no renderable float format for the sun shadow map: no sun or moon shadows on this GPU (lamp shadows, depth only, still draw)"
-            );
-        }
         let max_texture_2d = device.limits().max_texture_dimension_2d;
         let gpu = Self {
             instance,
@@ -330,6 +361,7 @@ impl Gpu {
             max_texture_2d,
         };
         upscale::set_status(upscale::supported(&gpu));
+        crate::enhanced::Caps::set_running(&gpu.adapter.get_info());
         Ok(gpu)
     }
 
@@ -422,12 +454,17 @@ pub struct Uniforms {
     voyage: [[f32; 4]; 4],
     /// Config 0017 off (FUN_10181b50): the sun and the moon as two lights, (direction, colour) each.
     two: [[f32; 4]; 4],
-    /// x: 1 with bump mapping on (one eased light, vertex fog), 0 off (two lights, table fog).
+    /// x: 1 with bump mapping on (one eased light, vertex fog), 0 off (two lights, table fog); y: Lighting
+    /// Enhanced (per-pixel lights); z: 1 with Material Maps, w their strength.
     modes: [f32; 4],
     /// Windowed mode's light boost (light_boost): rgb factors, w = 1 on.
     boost: [f32; 4],
-    /// x: the textures' LOD bias (lod_bias).
+    /// x: the textures' LOD bias (lod_bias); y, z: Model Detail (cull::Detail::uniform).
     lod: [f32; 4],
+    /// The view matrix (D3DXMatrixLookAtRH): the gear shine's camera space (D3DTSS_TCI_CAMERASPACE*).
+    view: [[f32; 4]; 4],
+    /// x: 1 with PS2 Accuracy on.
+    ps2: [f32; 4],
 }
 
 /// Windowed mode's light boost (FUN_1000be50, the SetLight wrapper FUN_1000bf30's helper; only while config 0034 !=
@@ -442,6 +479,13 @@ pub fn light_boost(gamma: [f32; 3]) -> [f32; 4] {
     };
     let f = |i: u32, g: f32| ramp(i, g) as f32 * f32::from_bits(0x381333c6);
     [f(120, gamma[0]), f(116, gamma[1]), f(128, gamma[2]), 1.0]
+}
+
+/// Bump mapping's light mode (zone +0x3949c): config 0017 (copied from +0x394a0 at each zone load, FUN_1017a560
+/// 0x1017a76e), forced off in zones 0xb6, 0x2d3 and 0x2e6 (env +0x1b4, 0x1017a784..0x1017a7a4). On: one eased light
+/// for the scenery and the lit effects (FUN_100467e0 0x10046c01); off: the sun and the moon as two lights.
+pub fn bump_lighting(tool_0017: u32, zone: u32) -> bool {
+    tool_0017 != 0 && !matches!(zone, 0xb6 | 0x2d3 | 0x2e6)
 }
 
 /// A colour through the windowed boost (zone.wgsl `boost`, FUN_1000be50 for lights, FUN_10188e00 for the ambient):
@@ -529,6 +573,15 @@ impl Draw {
     }
 }
 
+/// The whole scene mirrored's culling (ZoneRenderer::mirror_scene_cull): the runs that may show (GPU culling) or each
+/// run's placed instances (CPU culling), for the zone and a shown sub-area.
+struct MirrorCull {
+    zone_shown: Vec<bool>,
+    zone_placed: Vec<std::ops::Range<u32>>,
+    sub_shown: Vec<bool>,
+    sub_placed: Vec<std::ops::Range<u32>>,
+}
+
 /// How a scenery draw's instances were culled this frame: on the GPU (its culled instances' indirect arguments, and
 /// the runs that may show), or on the CPU (each run's instances in its `out`).
 #[derive(Clone, Copy)]
@@ -612,12 +665,17 @@ pub struct ZoneRenderer {
     /// and vertex fog; off: two lights and table fog).
     bump_groups: Vec<wgpu::BindGroup>,
     pub bump_mode: bool,
-    /// Settings' Light Shading (ours): false Retail (the scenery's point lights per vertex, hard cut at the range),
-    /// true Smooth (per pixel, soft edge; not retail).
+    /// Enhanced Graphics' Lighting (ours): false Retail (the scenery's point lights per vertex, hard cut at the range),
+    /// true Enhanced (per pixel, soft edge; not retail).
     pub smooth_lights: bool,
     /// Settings' Material Maps (ours, material.rs): textures' normal / roughness / metal maps light the scenery and
     /// actors.
     pub material_maps: bool,
+    /// Enhanced Graphics' PS2 Accuracy: the gear shine as the PS2 draws it (zone.wgsl gear_shine).
+    pub ps2_accuracy: bool,
+    /// PS2 Accuracy's disintegrate (render/disint.rs), and zone.wgsl for its pipelines.
+    disint: disint::Disint,
+    zone_shader: wgpu::ShaderModule,
     /// Their strength: the normal maps' tilt and the relief they put on the baked light (1 = as generated).
     pub material_strength: f32,
     /// Windowed mode's light boost (light_boost; zero = off).
@@ -628,7 +686,7 @@ pub struct ZoneRenderer {
     cpu_cull: Option<cull::CpuCull>,
     /// The GPU culling's group 3 layout and passes (None where it can't run, cull::on_gpu).
     cull_gpu: Option<(wgpu::BindGroupLayout, [wgpu::ComputePipeline; 2])>,
-    /// Ours (the Lamp Lights setting): each zone instance's light slots and world sphere, the light slots
+    /// Ours (Enhanced Graphics' Lighting): each zone instance's light slots and world sphere, the light slots
     /// written over them now (instance -> slots), and lamps waiting for the streamed geometry (set_lamps).
     inst_lights: Vec<[u32; 4]>,
     spheres: Vec<[f32; 4]>,
@@ -661,21 +719,64 @@ pub struct ZoneRenderer {
     sil_layout: wgpu::BindGroupLayout,
     sil_pipeline: wgpu::RenderPipeline,
     shadows: Option<shadow::Shadows>,
-    /// Real character shadows (render/sunshadow.rs; prepare_sun_shadow), and whether render drew them this frame
-    /// (the client then leaves retail's out). Their depth pipelines: ZonePipes::sun_depth.
-    sun_depth: Option<[wgpu::RenderPipeline; 2]>,
-    lamp_depth_pipeline: wgpu::RenderPipeline,
-    sun_shadow: Option<sunshadow::SunShadow>,
+    /// World sun shadows (render/worldshadow.rs; prepare_world_shadow): their depth pipelines, their maps and cache,
+    /// the bindings in their place while they are off, and the globals with those (the depth pass's: its map can't
+    /// be bound while drawn into; `globals` is these too while they are off).
+    world_depth: [wgpu::RenderPipeline; 2],
+    world_shadow: Option<worldshadow::WorldShadow>,
+    /// Dynamic shadows: the characters' depth pipeline (their map's and the lamps'), and whether the characters cast into
+    /// their map (the client clears it with config 0x3a's shadows off; the scenery's cascades still draw).
+    char_depth: wgpu::RenderPipeline,
+    /// The near map's square erased from the characters' map.
+    char_erase: wgpu::RenderPipeline,
+    pub char_shadows: bool,
+    /// Our own character's (and mount's) centre and radius this frame, for its near map (worldshadow::focus).
+    pub near_focus: Option<(Vec3, f32)>,
+    world_off: worldshadow::Off,
+    /// Indirect Light (render/probes.rs; update_probes): the probes the frame's globals hold, and an unlit set for
+    /// portraits and mirrored actors.
+    probes: probes::Probes,
+    probes_off: probes::Probes,
+    globals_plain: wgpu::BindGroup,
+    /// The scenery's culling data and instances as built, from which the world shadows' own CPU culling is made at
+    /// their first use (shadow_cull; dropped with them).
+    shadow_src: Option<Box<(cull::CullData, Vec<u8>)>>,
+    shadow_cull: std::sync::OnceLock<Option<cull::CpuCull>>,
+    /// The camera list's mask in force (set_camera_list), for the world shadows' culling made after it.
+    list_mask: Option<(Vec<bool>, Vec<bool>, f32)>,
     /// Ambient occlusion on the scenery (render/ssao.rs; prepare_ssao).
     ssao: Option<ssao::Ssao>,
-    /// Lamp shadows (render/lampshadow.rs): the maps (always made) and this frame's lamps (light slot, matrix,
-    /// position; empty = none), which the client sets.
-    lamp_shadow: lampshadow::LampShadows,
-    pub lamp_shadows: Vec<(u32, Mat4, Vec3)>,
-    /// The real shadows' level from the Vana'diel clock (sunshadow::twilight; 0 at the sun / moon change) and their PCF
-    /// spacing (softer by the moon).
+    /// Grass (ours, render/grass.rs; prepare_grass).
+    grass: Option<grass::Grass>,
+    /// Water reflections (ours, render/reflect.rs): the zone's water faces, and the pass while the option is on.
+    water: std::sync::Arc<reflect::WaterSurface>,
+    levels: std::sync::Arc<Vec<reflect::Level>>,
+    shore: std::sync::Arc<shore::Shore>,
+    reflections: Option<reflect::Reflections>,
+    /// The rain on the water this frame for Water's rain rings (render/rain.rs Wetness `fall`, `clock`).
+    pub water_rain: [f32; 2],
+    /// Lamp shadows (render/lampshadow.rs; prepare_lamp_shadows), and their uniform in place while they are off.
+    pub lamp_shadow: Option<lampshadow::LampShadows>,
+    /// zone-shot's lamps for the volumetric fog's halos (FFXI_VOLUMETRIC_FOG; the client keeps its own, client/lamps.rs).
+    pub halo_sources: Vec<volfog::Source>,
+    lamp_off: wgpu::Buffer,
+    /// '#' placements' sampler (globals binding 10).
+    clamp_sampler: wgpu::Sampler,
+    /// The Dynamic shadows' level from the Vana'diel clock (worldshadow::twilight; 0 at the sun / moon change).
     pub shadow_level: f32,
-    pub shadow_soft: f32,
+    /// Whether the zone's light is the moon now (worldshadow::night, from the Vana'diel clock).
+    pub night: bool,
+    /// Enhanced Graphics' Night Shadows (config `night_shadows`): 0 As Day, 1 Moonlit (the moon's shadows fainter and
+    /// filled by lamplight; worldshadow::night_share, zone.wgsl lamp_fill).
+    pub night_shadows: u32,
+    /// Indoors, the light the characters' map falls from: our character's, eased as retail's silhouette's
+    /// (step_room_light).
+    room_light: Option<worldshadow::RoomCaster>,
+    /// Indoors, every other character's own room light by actor id (step_room_casters): each casts along it, sheared
+    /// into the map (set_room_shear).
+    room_casters: HashMap<u32, worldshadow::RoomCaster>,
+    /// Indirect Light's daylight from the Vana'diel clock (probes::daylight; 0 by night).
+    pub daylight: f32,
     refract_buf: wgpu::Buffer,
     refract_group: wgpu::BindGroup,
     /// The refraction pass's scene copy (DAT_10456e6c: scene size, one per frame per refracting actor).
@@ -689,14 +790,27 @@ pub struct ZoneRenderer {
     faded_buf: wgpu::Buffer,
     faded_group: wgpu::BindGroup,
     faded_rt: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
+    /// The blur effect's copy texture and passes (between a blur actor's offscreen pass and its composite).
+    blurfx: blurfx::BlurFx,
     color_format: wgpu::TextureFormat,
     /// Shine images by (effect file, IMG node).
     shine_tex: HashMap<(u32, usize), wgpu::BindGroup>,
     pose_layout: wgpu::BindGroupLayout,
+    /// The gear shine (zone.wgsl gear_shine): its group layout and sampler, a black stand-in image, DAT 0's
+    /// `cubemap spec` once the effects have it (set_spec_cube), and the group of actors without an `evev` image.
+    gear_shine_layout: wgpu::BindGroupLayout,
+    gear_sampler: wgpu::Sampler,
+    gear_black: wgpu::TextureView,
+    gear_cube: Option<wgpu::TextureView>,
+    /// The cube was looked for (want_spec_cube): once per renderer, found or not.
+    gear_cube_tried: bool,
+    gear_default: wgpu::BindGroup,
     /// This frame's pose regions (256-byte aligned), and the buffer they go up in with its bind group.
     poses: Vec<[f32; 4]>,
     pose_gpu: Option<(wgpu::Buffer, wgpu::BindGroup, u64)>,
     pose_frame: u64,
+    /// This frame's poses have gone up (upload_poses): a row written after it would never reach the GPU.
+    poses_up: bool,
     /// Motions evaluated on the GPU into the pose regions (render/anim.rs).
     anim: anim::GpuAnim,
     /// The actors' cloth, stepped on the GPU after the bones (render/cloth.rs).
@@ -735,11 +849,22 @@ pub struct ZoneRenderer {
     tex_bytes: (u64, u64, usize),
     /// The target is not sRGB, so the shader applies gamma itself.
     encode_gamma: bool,
+    /// The sky's clouds (render/clouds.rs): made at the first frame they show, and their state this frame.
+    clouds: Option<clouds::Clouds>,
+    /// The scene's height in pixels (the cloud shadows' far blur: cloud_shadow.wgsl cloud_lod); 0 = unknown (taken as
+    /// 540, which only blurs larger screens more than they need).
+    pub view_height: u32,
+    cloud_sky: clouds::Sky,
     pub fog_color: [f32; 3],
     /// Clear the colour target to the fog colour first (off to draw over something, e.g. the lobby art).
     pub clear_color: bool,
     /// Retail D3D8 lighting from the zone's weather keys; None keeps the placeholder shading.
     pub lighting: Option<crate::dat::weather::Lighting>,
+    /// The sun's direction the characters' map is held at (char_light): it follows the sun in steps of
+    /// worldshadow::CHAR_TURN, not every frame.
+    char_sun: std::cell::Cell<Option<Vec3>>,
+    /// The point the characters' map is centred and turns about (char_shadow_light, worldshadow::pivot).
+    char_pivot: std::cell::Cell<Option<Vec3>>,
     /// Posed actor points read back (footsteps).
     pub points: points::Points,
     /// The actors' occlusion test (FUN_1006c280), for the target keys.
@@ -768,6 +893,8 @@ pub struct ZoneRenderer {
     /// The sway deltas (globals binding 4), and each portrait's uniforms and globals (render_portrait).
     deltas_gpu: wgpu::Buffer,
     portrait_globals: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
+    /// The mirrored characters' uniforms, one per reflecting plane a frame (render/reflect.rs).
+    mirror_globals: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// Door parts: slots by door id, their base matrices, their animations (CPU copy of the GPU table) and the tick
     /// they run against.
     pub door_parts: HashMap<u32, Vec<u32>>,
@@ -782,8 +909,13 @@ pub struct ZoneRenderer {
     pub mod_ambient: Option<[f32; 3]>,
     /// The scenery's draw distance D and Clipping factor K (dat/weather.rs clipping); D 0 draws at any distance.
     pub clip: [f32; 2],
+    /// Enhanced Graphics' Model Detail (render/cull.rs); Detail::RETAIL is retail's pick.
+    pub detail: cull::Detail,
     /// Retail's D whatever the Draw Distance setting: where the camera list's reach ends (set_camera_list).
     pub retail_reach: f32,
+    /// The characters' draw distance (ours, Character Distance; clip's D unless set apart): 0 draws them at any
+    /// distance.
+    pub actor_clip: f32,
 }
 
 /// A sub-area's scenery (FUN_101787c0 loads it into zone slot 1): its buffers and draws, its textures in the
@@ -796,11 +928,14 @@ struct SubGeometry {
     cull: Option<cull::Cull>,
     /// Culled on the CPU where the GPU's can't run (render/cull.rs CpuCull).
     cpu_cull: Option<cull::CpuCull>,
+    /// The world shadows' culling, as the zone's (ZoneRenderer::shadow_src).
+    shadow_src: Option<Box<(cull::CullData, Vec<u8>)>>,
+    shadow_cull: std::sync::OnceLock<Option<cull::CpuCull>>,
     draws: Vec<Draw>,
     tex_base: usize,
     link: u32,
     shown: bool,
-    /// Ours (Lamp Lights, a sub-area only): each instance's light slots and world sphere, and the lamp slots
+    /// Ours (Enhanced Graphics' Lighting, a sub-area only): each instance's light slots and world sphere, and the lamp slots
     /// written over them now.
     inst_lights: Vec<[u32; 4]>,
     spheres: Vec<[f32; 4]>,
@@ -912,6 +1047,30 @@ pub fn mip_sampler(device: &wgpu::Device) -> wgpu::Sampler {
     device.create_sampler(&wgpu::SamplerDescriptor {
         address_mode_u: wgpu::AddressMode::Repeat,
         address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        lod_max_clamp: if MIPMAPS.load(std::sync::atomic::Ordering::Relaxed) { 32.0 } else { 0.0 },
+        anisotropy_clamp: ANISOTROPY.load(std::sync::atomic::Ordering::Relaxed).clamp(1, 16),
+        ..Default::default()
+    })
+}
+
+/// mip_sampler with ADDRESSU / ADDRESSV CLAMP ('#' placements).
+pub fn clamp_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    let clamp = wgpu::AddressMode::ClampToEdge;
+    if old_textures() {
+        return device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: clamp,
+            address_mode_v: clamp,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+    }
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        address_mode_u: clamp,
+        address_mode_v: clamp,
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
@@ -1038,6 +1197,7 @@ fn material_bind_group(
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
             wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(normal) },
             wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(rm) },
+            wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(view) },
         ],
     })
 }
@@ -1093,12 +1253,10 @@ fn upload_material(gpu: &Gpu, m: &crate::material::Material) -> (wgpu::TextureVi
 /// Which shadow depth pass draw_actor_depth draws.
 #[derive(Clone, Copy)]
 enum Depth {
-    /// The sun's: all but the lamp-lit (ActorGpu::lamp_lit).
+    /// The characters' map's.
     Sun,
-    /// The sun's, the lamp-lit, through the pipeline that leaves them out near a lit lamp.
-    SunLamped,
-    /// A lamp's: only the lamp casters (ActorGpu::lamp_caster).
-    Lamp,
+    /// A lamp slot's: its casters (ActorGpu::lamp_mask).
+    Lamp(usize),
 }
 
 /// A character's GPU side: its textures, and either a vertex buffer re-filled with a CPU-posed mesh
@@ -1134,6 +1292,10 @@ pub struct ActorGpu {
     pub area: u32,
     /// Model +0xa8 != 0 (event op 0x59 7 / 8, scheduler op 0xc1): lit by the scenery's lights, not the actors'.
     pub bg_lit: bool,
+    /// The blur effect this frame (the model's kind 0x5e chunk while config 0xc8 is on): drawn through the offscreen
+    /// target whatever its alpha, with its halo (render/blurfx.rs), and lit by the fixed ambient 0x707070
+    /// (FUN_100cb4e0; the floor's point lights are the caller's to drop).
+    pub blur: Option<blurfx::BlurDraw>,
     /// Cloth particles written from the CPU (only cloth-shot does: the game's step on the GPU, render/cloth.rs), two
     /// vec4s each in model space: position (w 1 = set) and normal (w 1 = set), in SkinMesh's order; missing ones
     /// draw skinned.
@@ -1147,15 +1309,22 @@ pub struct ActorGpu {
     /// Its box's screen rect this frame (NDC x0, y0, x1, y1; FUN_100c63d0's), so a faded actor's passes cover only
     /// it; none: the whole screen.
     pub screen: Option<[f32; 4]>,
-    /// Casts lamp shadows this frame (ours: only our character does; render/lampshadow.rs).
-    pub lamp_caster: bool,
-    /// A lamp map takes this actor in this frame (render/lampshadow.rs): the sun's map leaves it out while one of
-    /// those lamps is lit and near (zone.wgsl vs_skinned_sun_lamped).
-    pub lamp_lit: bool,
+    /// The lamp shadow slots it casts in this frame (bit per slot; render/lampshadow.rs).
+    pub lamp_mask: u16,
+    /// Stands for what it was posed from this frame: the same from one frame to the next while nothing moved (a lamp
+    /// shadow's map is then kept).
+    pub pose_key: u64,
+    /// Our own character or its mount: drawn into the near shadow map where there is one (render/worldshadow.rs).
+    pub near_caster: bool,
+    /// The gear shine's sphere-map image (Character::env), and its group with the highlight cube (gear_group).
+    env: Option<wgpu::TextureView>,
+    env_group: std::sync::Arc<std::sync::OnceLock<wgpu::BindGroup>>,
+    /// PS2 Accuracy's disintegrate while it lasts (render/disint.rs).
+    dis: Option<disint::State>,
 }
 
 impl ActorGpu {
-    /// Drawn into the real shadows' depth maps this frame (its mips in, opaque enough, skinned, no refraction, no
+    /// Drawn into the characters' shadow depth maps this frame (its mips in, opaque enough, skinned, no refraction, no
     /// no-shadow latch); `done` the mips finished. The others keep retail's shadow.
     pub fn casts_shadow(&self, done: u64) -> bool {
         self.mips <= done && self.refract.is_none() && self.alpha >= 0.5 && !self.shadow_off && self.skin.is_some()
@@ -1165,6 +1334,75 @@ impl ActorGpu {
     pub fn sort_key(&self, view: &Mat4) -> f32 {
         (-view.transform_point3(self.origin).z).clamp(0.0, 512.0)
     }
+}
+
+/// The gear shine's group 3: the sphere-map image, the highlight cube and their sampler.
+fn gear_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    env: &wgpu::TextureView,
+    cube: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("gear shine"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 24, resource: wgpu::BindingResource::TextureView(env) },
+            wgpu::BindGroupEntry { binding: 25, resource: wgpu::BindingResource::TextureView(cube) },
+            wgpu::BindGroupEntry { binding: 26, resource: wgpu::BindingResource::Sampler(sampler) },
+        ],
+    })
+}
+
+/// A 1 x 1 sRGB texel as a 2D view (`layers` 1) or a cube (6).
+fn solid_view(gpu: &Gpu, layers: u32, rgba: [u8; 4]) -> wgpu::TextureView {
+    let data: Vec<u8> = (0..layers).flat_map(|_| rgba).collect();
+    let tex = gpu.device.create_texture_with_data(
+        &gpu.queue,
+        &wgpu::TextureDescriptor {
+            label: Some("gear shine stand-in"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: layers },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        &data,
+    );
+    let dimension = if layers == 6 { wgpu::TextureViewDimension::Cube } else { wgpu::TextureViewDimension::D2 };
+    tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(dimension), ..Default::default() })
+}
+
+/// The six faces of the gear highlight's cube from DAT 0's `cubemap spec` image (FUN_10039e50): every face rgb 0 with
+/// alpha 0x80 (0x80000000; our alpha doubled as the images', 255), the image in face 5 (-Z). Level 0 only: the stage
+/// samples no mips.
+pub fn spec_cube_faces(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+    let face = (w * h * 4) as usize;
+    let mut out = Vec::with_capacity(face * 6);
+    for _ in 0..5 {
+        out.extend((0..w * h).flat_map(|_| [0u8, 0, 0, 255]));
+    }
+    out.extend_from_slice(&rgba[..face.min(rgba.len())]);
+    out.resize(face * 6, 0);
+    out
+}
+
+/// A material's shine for the shader (FUN_1002dc10): bits 0..1 the pass (0 none, 1 the light's highlight from
+/// `cubemap spec`, 2 the sphere map from the actor's `evev` image), bits 2..9 TFACTOR's alpha. The sphere map needs the
+/// image; without it a material asking for one falls to the highlight test.
+pub fn shine_code(s: &crate::dat::character::Shine, env: bool) -> u32 {
+    let kind = if s.sphere && env {
+        2
+    } else if s.highlight {
+        1
+    } else {
+        return 0;
+    };
+    kind | (s.tf_alpha() as u32) << 2
 }
 
 /// Bind-pose corners with up to two weighted influences, skinned in vs_skinned.
@@ -1178,7 +1416,7 @@ struct SkinVertex {
     bones: [u32; 2],
     w: [f32; 2],
     uv: [f32; 2],
-    /// The material's light factor and cloth flag (0 / 1).
+    /// The material's light factor, and its cloth flag (bit 0) with its shine (bits 1.., [`shine_code`]) as an integer.
     mat: [f32; 2],
     /// A cloth particle's position vec4 in the pose region (0 none; the normal follows); bit 31: a free particle,
     /// placed by the simulation rather than the skin.
@@ -1256,6 +1494,7 @@ impl SkinMesh {
             let wep = n.strip_prefix("wep").and_then(|d| d.parse::<u8>().ok()).filter(|d| *d < 16).unwrap_or(NO_WEP);
             for g in &part.groups {
                 let start = verts.len() as u32;
+                let code = part.cloth as u32 | shine_code(&g.shine, ch.env.is_some()) << 1;
                 for t in &g.triangles {
                     for c in t {
                         let inf = &part.vertices[c.vertex as usize];
@@ -1270,7 +1509,7 @@ impl SkinMesh {
                             bones: [slot_of(i0.bone), b1],
                             w: [i0.weight, w1],
                             uv: c.uv,
-                            mat: [g.light, part.cloth as u32 as f32],
+                            mat: [g.light, code as f32],
                             cloth: cloth_of(c.vertex),
                         });
                     }
@@ -1309,7 +1548,10 @@ impl ZoneRenderer {
     }
 
     /// A skinned actor's shine group: the shared uniform slots and its vertices.
-    fn shine_group<'a>(&self, gpu: &Gpu, skin: &'a Skinned) -> &'a wgpu::BindGroup {
+    /// A disintegrating actor's group reads the model's corners, not its own copy (the group is shared by the model's
+    /// actors).
+    fn shine_group<'a>(&self, gpu: &Gpu, a: &ActorGpu, skin: &'a Skinned) -> &'a wgpu::BindGroup {
+        let vertices = a.dis.as_ref().map_or(&skin.vertices, |d| &d.shared);
         skin.shine.get_or_init(|| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("actor shine"),
@@ -1323,7 +1565,7 @@ impl ZoneRenderer {
                             size: wgpu::BufferSize::new(32),
                         }),
                     },
-                    wgpu::BindGroupEntry { binding: 1, resource: skin.vertices.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: vertices.as_entire_binding() },
                 ],
             })
         })
@@ -1358,14 +1600,18 @@ struct MotionPrev {
 
 /// Bones a pose region holds; influences on later bones read the identity slot after them.
 const MAX_BONES: usize = 255;
-/// Pose region in vec4s: model matrix columns, (alpha, flash ambient, flash fog, 0), then (quat, translation, scale)
-/// per bone, the identity slot, then two per cloth particle (position, normal).
-const POSE_HEAD: usize = 6;
+/// Pose region in vec4s: model matrix columns, (alpha, flash ambient, flash fog, 0), (area, model colour), the room
+/// shear (POSE_ROOM), then (quat, translation, scale) per bone, the identity slot, then two per cloth particle
+/// (position, normal).
+const POSE_HEAD: usize = 7;
+/// The pose's room shear row: indoors (k.x, k.z, floor y, 0) casting the actor along its own room light
+/// (ZoneRenderer::set_room_shear), zero otherwise.
+const POSE_ROOM: usize = 6;
 pub const POSE_PER_BONE: usize = 3;
 const POSE_BINDING: u64 = ((POSE_HEAD + POSE_PER_BONE * (MAX_BONES + 1) + 2 * MAX_CLOTH) * 16) as u64;
 
 /// Strip to list, dropping the degenerate triangles that join strips.
-fn strip_to_list(strip: &[u16]) -> Vec<u16> {
+pub(crate) fn strip_to_list(strip: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(strip.len() * 3);
     for i in 0..strip.len().saturating_sub(2) {
         let (a, b, c) = (strip[i], strip[i + 1], strip[i + 2]);
@@ -1380,9 +1626,12 @@ fn strip_to_list(strip: &[u16]) -> Vec<u16> {
 /// Zone pipelines for one colour format, made once per device (PipeCache) and shared by every ZoneRenderer.
 #[derive(Clone)]
 pub struct ZonePipes {
+    /// zone.wgsl, kept for the pipelines made on first use (render/disint.rs).
+    shader: wgpu::ShaderModule,
     globals_layout: wgpu::BindGroupLayout,
     texture_layout: wgpu::BindGroupLayout,
     pose_layout: wgpu::BindGroupLayout,
+    gear_shine_layout: wgpu::BindGroupLayout,
     /// Scenery by Draw::mode (opaque, cut out, blend, blend + cut out) and cull (none, back, front).
     scenery: [[wgpu::RenderPipeline; 3]; 4],
     scenery_furn: [[wgpu::RenderPipeline; 3]; 2],
@@ -1411,21 +1660,23 @@ pub struct ZonePipes {
     /// The shadow silhouette pass (render/shadow.rs): its group 3 layout and pipeline.
     sil_layout: wgpu::BindGroupLayout,
     sil_pipeline: wgpu::RenderPipeline,
-    /// Real character shadows (render/sunshadow.rs, render/lampshadow.rs): the actors' depth from the sun (with
-    /// their feet heights, in PipeCache::feet; plain and lamp lit; None where no feet format renders) and from a lamp.
-    sun_depth: Option<[wgpu::RenderPipeline; 2]>,
-    lamp_depth_pipeline: wgpu::RenderPipeline,
+    /// World sun shadows (render/worldshadow.rs): the scenery's depth, opaque and cut out.
+    world_depth: [wgpu::RenderPipeline; 2],
+    /// Dynamic shadows' characters' depth (render/worldshadow.rs, render/lampshadow.rs).
+    char_depth: wgpu::RenderPipeline,
+    char_erase: wgpu::RenderPipeline,
     /// The scenery's frustum culling (render/cull.rs): its group 3 layout, the visibility and compaction passes; None
     /// where it can't run (cull::on_gpu: GLES, or too few storage buffers), which culls on the CPU instead.
     cull: Option<(wgpu::BindGroupLayout, [wgpu::ComputePipeline; 2])>,
 }
 
 impl ZonePipes {
-    fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat, feet: Option<wgpu::TextureFormat>) -> Self {
+    fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("zone"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("zone.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(ZONE_WGSL.into()),
         });
+        let [ws6, ws7, ws8, ws9, ws11, ws14, ws16, ws17] = worldshadow::layout_entries();
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
             entries: &[
@@ -1479,7 +1730,7 @@ impl ZonePipes {
                     },
                     count: None,
                 },
-                // Lamp shadows (render/lampshadow.rs): their uniform (the sun's depth pass reads which lamps take over).
+                // Lamp shadows (render/lampshadow.rs): their uniform (the maps are 15).
                 wgpu::BindGroupLayoutEntry {
                     binding: 5,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
@@ -1490,6 +1741,57 @@ impl ZonePipes {
                     },
                     count: None,
                 },
+                // World sun shadows (render/worldshadow.rs): their uniform, the two cascades' maps, the comparison.
+                ws6,
+                ws7,
+                ws8,
+                ws9,
+                // '#' placements' stage 0 (FUN_1017c9c0: ADDRESSU / ADDRESSV CLAMP): the scenery sampler clamped.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                // Dynamic shadows' characters' map (render/worldshadow.rs).
+                ws11,
+                // Indirect Light's probes (render/probes.rs): their uniform and grid.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 13,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // Our own character's near shadow map (render/worldshadow.rs).
+                ws14,
+                // Lamp shadows' maps (render/lampshadow.rs).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                // Cloud shadows (render/clouds.rs): the clouds' noise and its sampler.
+                ws16,
+                ws17,
             ],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1514,6 +1816,9 @@ impl ZonePipes {
                 // Material maps (material.rs): the normal map and roughness / metal.
                 material_entry(2),
                 material_entry(3),
+                // Binding 0's view again, for '#' placements' CLAMP sample (zone.wgsl tex0): GLSL ties a texture to
+                // one sampler, so the second sampler needs its own binding.
+                material_entry(4),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1579,9 +1884,46 @@ impl ZonePipes {
                 count: None,
             }],
         });
+        // The gear shine's images (zone.wgsl shine_env / shine_cube / shine_samp): group 3 of the skinned passes.
+        let gear_shine_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gear shine"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 24,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 25,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 26,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let skin_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("skinned"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout), Some(&pose_layout)],
+            bind_group_layouts: &[
+                Some(&globals_layout),
+                Some(&texture_layout),
+                Some(&pose_layout),
+                Some(&gear_shine_layout),
+            ],
             immediate_size: 0,
         });
         let skin_buffers = [Some(wgpu::VertexBufferLayout {
@@ -1609,7 +1951,7 @@ impl ZonePipes {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_actor"),
+                entry_point: Some("fs_skin"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: color_format,
@@ -1649,7 +1991,12 @@ impl ZonePipes {
             label: Some("actor motion"),
             layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("actor motion"),
-                bind_group_layouts: &[Some(&globals_layout), None, Some(&pose_layout), Some(&motion_layout)],
+                bind_group_layouts: &[
+                    Some(&globals_layout),
+                    Some(&texture_layout),
+                    Some(&pose_layout),
+                    Some(&motion_layout),
+                ],
                 immediate_size: 0,
             })),
             vertex: wgpu::VertexState {
@@ -1670,7 +2017,7 @@ impl ZonePipes {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fs_motion"),
+                entry_point: Some("fs_actor_motion"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format: upscale::OBJECT_MOTION_FORMAT,
@@ -1898,12 +2245,9 @@ impl ZonePipes {
             multiview_mask: None,
             cache: None,
         });
-        // Real character shadows (ours): the actors' depth from the sun or a lamp through the light matrix at group 3,
-        // both sides, textures ignored as the silhouette's. The sun's also writes each caster's feet height
-        // (sunshadow::feet_format), which its shadow fades against.
-        let shadow_depth = |label: &str, feet: Option<wgpu::TextureFormat>, entry: &str| {
-            let targets =
-                [feet.map(|format| wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })];
+        // The actors' depth from a lamp or the characters' map's light through the light matrix at group 3, both sides;
+        // the lamps' ignores textures as the silhouette's, the characters' map keeps actor_colour's alpha test (`cut`).
+        let shadow_depth = |label: &str, entry: &str, cut: Option<&str>| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1931,23 +2275,83 @@ impl ZonePipes {
                     bias: wgpu::DepthBiasState { constant: 2, slope_scale: 2.0, clamp: 0.0 },
                 }),
                 multisample: Default::default(),
-                fragment: feet.is_some().then(|| wgpu::FragmentState {
+                fragment: cut.map(|cut| wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_sun_feet"),
+                    entry_point: Some(cut),
                     compilation_options: Default::default(),
-                    targets: &targets,
+                    targets: &[],
                 }),
                 multiview_mask: None,
                 cache: None,
             })
         };
-        let sun_depth = feet.map(|f| {
-            [
-                shadow_depth("sun shadow depth", Some(f), "vs_skinned_sun"),
-                shadow_depth("sun shadow depth (lamp lit)", Some(f), "vs_skinned_sun_lamped"),
-            ]
+        // Dynamic shadows (render/worldshadow.rs, render/lampshadow.rs): the characters' depth from the sun or a lamp, cut
+        // out by the actors' alpha test.
+        let char_depth = shadow_depth("character shadow depth", "vs_char_shadow", Some("fs_char_cut"));
+        // Our own character's near map (render/worldshadow.rs): its square erased from the characters' map.
+        let char_erase = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("character shadow erase"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("character shadow erase"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_char_erase"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
         });
-        let lamp_depth_pipeline = shadow_depth("lamp shadow depth", None, "vs_skinned_silhouette");
+        // World sun shadows (render/worldshadow.rs): the scenery's depth through the cascade's matrix at group 3, both
+        // sides (single-sided walls and roofs still cast), the opaque without a fragment stage and the cut-outs with
+        // their alpha test.
+        let world_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("world shadow depth"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout), None, Some(&sil_layout)],
+            immediate_size: 0,
+        });
+        let world_depth = [None, Some("fs_world_cut")].map(|fragment| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("world shadow depth"),
+                layout: Some(&world_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_world_sun"),
+                    compilation_options: Default::default(),
+                    buffers: &vertex_layouts,
+                },
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState { constant: 4, slope_scale: 2.0, clamp: 0.0 },
+                }),
+                multisample: Default::default(),
+                fragment: fragment.map(|entry| wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        });
         // The shine overlay (FUN_10024e10's second pass): additive (SRCALPHA / ONE), z tested (as drawn) but not written.
         let shine_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shine"),
@@ -2301,9 +2705,11 @@ impl ZonePipes {
             (cull_layout, [make_cull("cs_cull_vis"), make_cull("cs_cull_compact")])
         });
         Self {
+            shader,
             globals_layout,
             texture_layout,
             pose_layout,
+            gear_shine_layout,
             scenery,
             scenery_furn,
             scenery_bump,
@@ -2321,8 +2727,9 @@ impl ZonePipes {
             skin_solid_pipeline,
             faded_pipeline,
             faded_clear_pipeline,
-            sun_depth,
-            lamp_depth_pipeline,
+            world_depth,
+            char_depth,
+            char_erase,
             color_format,
             line_pipeline,
             world_pipelines,
@@ -2337,7 +2744,7 @@ impl ZonePipes {
 pub const LIGHTS: usize = 256;
 /// Ours: how far past an instance's bounding sphere a lamp's light is offered to it (set_lamps; the light's range
 /// cuts it in the shader).
-const LAMP_REACH: f32 = 16.0;
+pub(crate) const LAMP_REACH: f32 = 16.0;
 
 /// A scenery instance: the placement matrix and its four point lights (table slot + 1, 0 = none).
 #[repr(C)]
@@ -2347,8 +2754,9 @@ pub struct Instance {
     lights: [u32; 4],
     /// x: the area slot it is lit by (0 = the zone's); y: the sway step (sway.rs); z: 1 with NORMALIZENORMALS.
     area: [u32; 4],
-    /// Level of detail: drawn while near² < d² <= far² from the camera to its origin; far 0 = always. z: the part,
-    /// w: 1 for a voyage zone's world (drawn through the voyage matrix).
+    /// Level of detail: drawn while near² < d² <= far² from the camera to its origin (cull::Detail::shows); both 0 =
+    /// always. A high mesh's band starts at -1. z: the part, w: 1 for a voyage zone's world (drawn through the voyage
+    /// matrix).
     band: [f32; 4],
 }
 
@@ -2427,6 +2835,19 @@ pub struct ZoneGeometry {
     sway_curves: crate::dat::zone::SwayCurves,
     /// Config 0017: the normal maps the bumped draws use.
     bumps: Vec<(u32, u32, Vec<u8>)>,
+    /// The water faces reflections draw on (render/reflect.rs); empty for a sub-area.
+    water: std::sync::Arc<reflect::WaterSurface>,
+    /// The collision's water levels (render/reflect.rs); empty for a sub-area.
+    levels: std::sync::Arc<Vec<reflect::Level>>,
+    /// Where the collision's water meets the land (render/shore.rs); empty for a sub-area.
+    shore: std::sync::Arc<shore::Shore>,
+}
+
+impl Uniforms {
+    /// Model Detail into `lod` y / z, as zone.wgsl lod_shows reads it.
+    pub fn set_detail(&mut self, d: cull::Detail) {
+        [self.lod[1], self.lod[2]] = d.uniform();
+    }
 }
 
 impl ZoneGeometry {
@@ -2466,7 +2887,25 @@ impl ZoneGeometry {
         let mesh_names: std::collections::HashSet<&str> = scene.meshes.iter().map(|m| m.name.as_str()).collect();
         // Per instance: the placement's link, whether mirrored, its distance rule for the culling (cull.rs) and its
         // record.
-        let mut by_mesh: HashMap<String, Vec<(Instance, u32, bool, [f32; 2], u32)>> = HashMap::new();
+        // Last: the box the culling tests, its high mesh's (FUN_1017c9c0 tests the frustum before it picks the mesh,
+        // FUN_10181bb0 on the placement's box). Retail's box is the high mesh's MMB header box (+0x24..+0x3b); ours
+        // is built from the vertices drawn, with the sway deltas.
+        type Placed = (Instance, u32, bool, [f32; 2], u32, (Vec3, Vec3));
+        let mut by_mesh: HashMap<String, Vec<Placed>> = HashMap::new();
+        // Each mesh's box over every model drawn; swaying meshes reach as far as pos + delta.
+        let mut mesh_box: HashMap<&str, (Vec3, Vec3)> = HashMap::new();
+        for mesh in &scene.meshes {
+            // The first of a name is the one placed (by_mesh below).
+            mesh_box.entry(mesh.name.as_str()).or_insert_with(|| {
+                mesh.models.iter().filter(|m| !m.indices.is_empty()).flat_map(|m| m.vertices.iter()).fold(
+                    (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
+                    |(lo, hi), v| {
+                        let (p, q) = (Vec3::from(v.pos), Vec3::from(v.pos) + Vec3::from(v.delta));
+                        (lo.min(p).min(q), hi.max(p).max(q))
+                    },
+                )
+            });
+        }
         // The scenery placements' refs as the slot leak replays them.
         let mut place_refs: HashMap<u32, [leak::Ref; 4]> = HashMap::new();
         for (pi, p) in scene.placements.iter().enumerate().filter(|(_, p)| p.drawn()) {
@@ -2482,8 +2921,14 @@ impl ZoneGeometry {
             // FUN_1017c9c0: high to near², medium to far², low beyond (near = +0x38, far = max(+0x38, +0x3c)); door
             // groups always take high (FUN_10183da0).
             let [l, m, h] = p.lod_names(|n| mesh_names.contains(n));
-            let (near, far) = (p.lod[0] * p.lod[0], p.lod[0].max(p.lod[1]).powi(2));
-            let bands: Vec<(std::borrow::Cow<str>, [f32; 2])> = if p.id != 0 || (l == m && m == h) {
+            // A high mesh with nothing to draw has no box: each instance keeps its own mesh's then.
+            let high_box = mesh_box.get(h.as_ref()).copied().filter(|(lo, hi)| lo.x <= hi.x);
+            let far = if p.lod[0] <= p.lod[1] { p.lod[1] } else { p.lod[0] };
+            // d² > far² is tested first: with a negative first distance of the larger size (its square above far²)
+            // the high mesh draws to far² and the medium never.
+            let (near, far) = ((p.lod[0] * p.lod[0]).min(far * far), far * far);
+            // An unordered compare (a NaN distance) falls through both tests to the high mesh.
+            let bands: Vec<(std::borrow::Cow<str>, [f32; 2])> = if p.id != 0 || (l == m && m == h) || far.is_nan() {
                 vec![(h, [0.0, 0.0])]
             } else {
                 let mut v: Vec<(std::borrow::Cow<str>, [f32; 2])> =
@@ -2498,6 +2943,9 @@ impl ZoneGeometry {
                         k += 1;
                     }
                 }
+                // A medium band that ends at 0 (both distances 0) never draws: d² > far² takes the low mesh. Left
+                // in, its all-zero band would read as "always".
+                v.retain(|(_, b)| b[0] < 0.0 || b[1] > 0.0);
                 v
             };
             let mut part = 0;
@@ -2532,12 +2980,15 @@ impl ZoneGeometry {
                     area: [area, 0, p.normalize as u32, 0],
                     band: [b[0], b[1], part as f32, p.world as u32 as f32],
                 };
+                let own = mesh_box.get(name.as_ref()).copied();
+                let boxed = high_box.or(own).unwrap_or((Vec3::ZERO, Vec3::ZERO));
                 by_mesh.entry(name.into_owned()).or_default().push((
                     inst,
                     p.link,
                     p.scale[0] * p.scale[2] < 0.0,
                     reach,
                     rec,
+                    boxed,
                 ));
             }
         }
@@ -2563,6 +3014,17 @@ impl ZoneGeometry {
             (!t.is_empty()).then(|| bump_keys.iter().position(|k| *k == t)).flatten()
         };
         let mut bumps: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        // The collision's water levels and the scenery water on them (render/reflect.rs); none for a sub-area.
+        let (levels, wet, shore) = match (&scene.collision, animate) {
+            (Some(c), true) => (reflect::water_levels(c), reflect::WetGrid::build(c), shore::Shore::of(c)),
+            _ => (Vec::new(), Default::default(), Default::default()),
+        };
+        let mut water_faces: Vec<reflect::Face> = Vec::new();
+        // The water's plain tiles, and those at a water height past its level with their faces (reflect::spread).
+        let mut water_sheets: Vec<reflect::Sheet> = Vec::new();
+        let mut far_sheets: Vec<reflect::Sheet> = Vec::new();
+        let mut far_faces: Vec<Vec<reflect::Face>> = Vec::new();
+        let mut tex_mean: HashMap<String, [u8; 4]> = HashMap::new();
         let mut bump_used: HashMap<usize, usize> = HashMap::new();
         for mesh in &scene.meshes {
             let Some(mut mats) = by_mesh.remove(mesh.name.as_str()) else { continue };
@@ -2571,24 +3033,16 @@ impl ZoneGeometry {
             let start = matrices.len() as u32;
             let split = start + mats.iter().filter(|m| !m.2).count() as u32;
             let mut reaches = Vec::with_capacity(mats.len());
-            for (inst, link, _, reach, pi) in mats {
+            for (inst, link, _, reach, pi, boxed) in mats {
                 if link != 0 {
                     links.push((matrices.len() as u32, link, inst));
                 }
                 matrices.push(inst);
                 inst_placement.push(pi);
-                reaches.push(reach);
+                reaches.push((reach, boxed));
             }
             let (instances, mirrored) = (start..split, split..matrices.len() as u32);
-            // The mesh's box over every model drawn, for each of its placements.
-            // Swaying meshes reach as far as pos + delta.
-            let (lo, hi) = mesh.models.iter().filter(|m| !m.indices.is_empty()).flat_map(|m| m.vertices.iter()).fold(
-                (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)),
-                |(lo, hi), v| {
-                    let (p, q) = (Vec3::from(v.pos), Vec3::from(v.pos) + Vec3::from(v.delta));
-                    (lo.min(p).min(q), hi.max(p).max(q))
-                },
-            );
+            let (lo, hi) = mesh_box[mesh.name.as_str()];
             let sways =
                 animate && mesh.animated && mesh.models.iter().any(|m| m.vertices.iter().any(|v| v.delta != [0.0; 3]));
             // FUN_10168eb0: a strip mesh (type 1) whose every model texture has a bump map becomes type 3.
@@ -2598,14 +3052,91 @@ impl ZoneGeometry {
             if sways {
                 sway_insts.extend(start..matrices.len() as u32);
             }
-            let (c, h) = if lo.x <= hi.x { ((lo + hi) / 2.0, (hi - lo) / 2.0) } else { (Vec3::ZERO, Vec3::ZERO) };
-            bounds.extend(reaches.iter().map(|r| [c.x, c.y, c.z, r[0], h.x, h.y, h.z, r[1]]));
+            let centred = |(lo, hi): (Vec3, Vec3)| {
+                if lo.x <= hi.x { ((lo + hi) / 2.0, (hi - lo) / 2.0) } else { (Vec3::ZERO, Vec3::ZERO) }
+            };
+            let (c, h) = centred((lo, hi));
+            bounds.extend(reaches.iter().map(|(r, boxed)| {
+                let (c, h) = centred(*boxed);
+                [c.x, c.y, c.z, r[0], h.x, h.y, h.z, r[1]]
+            }));
             for inst in &matrices[start as usize..] {
                 let m = Mat4::from_cols_array_2d(&inst.model);
                 let k =
                     m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
                 let at = m.transform_point3(c);
                 spheres.push([at.x, at.y, at.z, h.length() * k]);
+            }
+            // FUN_1017a... placement +0xd6 = 2 for a '#' name: FUN_1017c9c0 draws it with stage 0's ADDRESSU / ADDRESSV
+            // CLAMP and no alpha test (vertex flag bit 2).
+            let clamp_uv = (mesh.name.starts_with('#') as u32) << 2;
+            // Scenery water (render/reflect.rs water_mask): each model placed at full detail whose faces lie on the
+            // collision's water levels, its upward water faces with its colour. Only placements whose box may hold
+            // water (reflect::may_hold_water) are walked.
+            for model in mesh.models.iter().filter(|_| animate && (levels.iter().any(|l| l.exact) || !wet.is_empty())) {
+                let indices = if model.strip { strip_to_list(&model.indices) } else { model.indices.clone() };
+                for inst in matrices[start as usize..]
+                    .iter()
+                    .filter(|i| i.band[0] <= 0.0 && i.band[2] == 0.0 && i.band[3] == 0.0)
+                {
+                    let m = Mat4::from_cols_array_2d(&inst.model);
+                    let (wlo, whi) = (0..8).fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(a, b), k| {
+                        let c = Vec3::new(
+                            if k & 1 == 0 { lo.x } else { hi.x },
+                            if k & 2 == 0 { lo.y } else { hi.y },
+                            if k & 4 == 0 { lo.z } else { hi.z },
+                        );
+                        let w = m.transform_point3(c);
+                        (a.min(w), b.max(w))
+                    });
+                    if !reflect::may_hold_water(&levels, &wet, wlo, whi) {
+                        continue;
+                    }
+                    let tris: Vec<([Vec3; 3], [usize; 3])> = indices
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .filter(|t| t.iter().all(|&k| (k as usize) < model.vertices.len()))
+                        .map(|t| {
+                            let k = t.map(|k| k as usize);
+                            (k.map(|k| m.transform_point3(Vec3::from(model.vertices[k].pos))), k)
+                        })
+                        .collect();
+                    let corners: Vec<[Vec3; 3]> = tris.iter().map(|t| t.0).collect();
+                    let mask = reflect::water_mask(&corners, &levels, &wet);
+                    let sheet = reflect::Sheet::of(&corners, &model.texture);
+                    let far = mask.is_none() && sheet.is_some() && reflect::is_sheet(&corners, &levels);
+                    if far {
+                        far_sheets.extend(sheet);
+                    } else if mask == Some(reflect::WaterMask::Whole) {
+                        water_sheets.extend(sheet);
+                    }
+                    let Some(mask) = mask.or(far.then_some(reflect::WaterMask::Whole)) else { continue };
+                    let tex = *tex_mean.entry(model.texture.clone()).or_insert_with(|| {
+                        scene
+                            .textures
+                            .iter()
+                            .find(|t| t.name == model.texture)
+                            .map_or([128, 128, 128, 255], |t| reflect::mean_rgba(t.rgba()))
+                    });
+                    // Opaque unless blended (bit 0x8000: drawn after the opaque scenery, no depth written).
+                    let kind = if model.blending & 0x8000 != 0 { reflect::SEE_THROUGH } else { reflect::OPAQUE };
+                    let faces = if far {
+                        far_faces.push(Vec::new());
+                        far_faces.last_mut().expect("just pushed")
+                    } else {
+                        &mut water_faces
+                    };
+                    for (i, (c, k)) in tris.into_iter().enumerate() {
+                        if mask.keeps(i, &m, k.map(|k| model.vertices[k].normal)) {
+                            let rgba = k.map(|k| {
+                                let [b, g, r, a] = model.vertices[k].color.to_le_bytes();
+                                [r, g, b, a]
+                            });
+                            faces.push(reflect::Face { corners: c, kind, color: reflect::water_color(tex, rgba) });
+                        }
+                    }
+                }
             }
             for (mi, model) in mesh.models.iter().enumerate() {
                 let indices = if model.strip { strip_to_list(&model.indices) } else { model.indices.clone() };
@@ -2632,7 +3163,8 @@ impl ZoneGeometry {
                             let t = corner_tangent(&a, &b, &c);
                             deltas.push([t.x, t.y, t.z, 0.0]);
                             let [bb, g, r, al] = a.color.to_le_bytes();
-                            let flags = (model.blending & 0x1000 != 0) as u32 | 2 | (deltas.len() as u32) << 8;
+                            let flags =
+                                (model.blending & 0x1000 != 0) as u32 | 2 | clamp_uv | (deltas.len() as u32) << 8;
                             all_indices.push((all_verts.len() as i32 - base_vertex) as u16);
                             all_verts.push(GpuVertex {
                                 pos: a.pos,
@@ -2662,7 +3194,7 @@ impl ZoneGeometry {
                     .iter()
                     .map(|v| {
                         let [b, g, r, a] = v.color.to_le_bytes();
-                        let mut flags = (model.blending & 0x1000 != 0) as u32;
+                        let mut flags = (model.blending & 0x1000 != 0) as u32 | clamp_uv;
                         if sways && v.delta != [0.0; 3] && deltas.len() < 0xff_ffff {
                             deltas.push([v.delta[0], v.delta[1], v.delta[2], 0.0]);
                             flags |= (deltas.len() as u32) << 8;
@@ -2687,6 +3219,11 @@ impl ZoneGeometry {
                     args: [u32::MAX; 2],
                     bump: None,
                 });
+            }
+        }
+        for (faces, found) in far_faces.into_iter().zip(reflect::spread(&water_sheets, &far_sheets)) {
+            if found {
+                water_faces.extend(faces);
             }
         }
         let subs: Vec<Vec<(std::ops::Range<u32>, u32, u32, i32)>> = draws
@@ -2739,6 +3276,9 @@ impl ZoneGeometry {
             sway_insts,
             sway_curves,
             bumps,
+            water: std::sync::Arc::new(reflect::WaterSurface::from_faces(water_faces)),
+            levels: std::sync::Arc::new(levels),
+            shore: std::sync::Arc::new(shore),
         }
     }
 
@@ -2747,7 +3287,7 @@ impl ZoneGeometry {
     }
 }
 
-/// A leaker's resolved slots (render/leak.rs) with the lamps its Lamp Lights patch added (slots that were free in
+/// A leaker's resolved slots (render/leak.rs) with the lamps Lighting Enhanced added (slots that were free in
 /// `own`), in their order: each where it was if that is still free, else in the first free slot; none past four.
 fn with_lamps(resolved: [u32; 4], own: [u32; 4], patch: Option<[u32; 4]>) -> [u32; 4] {
     let mut v = resolved;
@@ -2843,6 +3383,18 @@ impl ZoneRenderer {
     ) -> Self {
         let device = &gpu.device;
         let p = gpu.pipes.zone(color_format);
+        // FUN_1002b6e0's stage 1: MAG / MIN LINEAR, MIPFILTER NONE, ADDRESSU / V CLAMP.
+        let gear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("gear shine"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let gear_black = solid_view(gpu, 1, [0, 0, 0, 255]);
+        let gear_black_cube = solid_view(gpu, 6, [0, 0, 0, 255]);
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms"),
             size: std::mem::size_of::<Uniforms>() as u64,
@@ -2877,19 +3429,22 @@ impl ZoneRenderer {
         if !geo.deltas.is_empty() {
             gpu.queue.put(&deltas, 0, bytemuck::cast_slice(&geo.deltas));
         }
-        let lamp_shadow = lampshadow::LampShadows::new(gpu, &p.sil_layout, color_format);
-        let globals = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("globals"),
-            layout: &p.globals_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: lights.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: areas.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: parts_gpu.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: deltas.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: lamp_shadow.uniform.as_entire_binding() },
-            ],
-        });
+        let lamp_off = lampshadow::uniform(device);
+        let clamp_sampler = clamp_sampler(device);
+        let world_off = worldshadow::Off::new(gpu);
+        let probes = probes::Probes::new(gpu);
+        let probes_off = probes::Probes::new(gpu);
+        let globals = globals_group(
+            device,
+            &p.globals_layout,
+            [&uniforms, &lights, &areas, &parts_gpu, &deltas],
+            None,
+            (None, &lamp_off),
+            &world_off,
+            &clamp_sampler,
+            &probes,
+            None,
+        );
         let sampler = mip_sampler(device);
         // Slot 0 is plain white for models whose texture lives elsewhere; the others fill in as they go up.
         let white = texture_bind_group(gpu, &p.texture_layout, &sampler, 1, 1, &[255, 255, 255, 255]);
@@ -2987,6 +3542,9 @@ impl ZoneRenderer {
             bump_mode: true,
             smooth_lights: false,
             material_maps: false,
+            ps2_accuracy: false,
+            disint: Default::default(),
+            zone_shader: p.shader.clone(),
             material_strength: 1.0,
             light_boost: [0.0; 4],
             scenery_bump: p.scenery_bump,
@@ -3005,7 +3563,7 @@ impl ZoneRenderer {
             texture_layout: p.texture_layout,
             sampler,
             uniforms,
-            globals,
+            globals: globals.clone(),
             textures: vec![white; textures + 1],
             magenta,
             instances,
@@ -3045,14 +3603,36 @@ impl ZoneRenderer {
             sil_layout: p.sil_layout,
             sil_pipeline: p.sil_pipeline,
             shadows: None,
-            sun_depth: p.sun_depth,
-            lamp_depth_pipeline: p.lamp_depth_pipeline,
-            sun_shadow: None,
+            world_depth: p.world_depth,
+            char_depth: p.char_depth,
+            char_erase: p.char_erase,
+            char_shadows: false,
+            near_focus: None,
+            globals_plain: globals.clone(),
+            world_shadow: None,
+            world_off,
+            probes,
+            probes_off,
+            shadow_src: Some(Box::new((geo.cull.clone(), geo.parts()[2].to_vec()))),
+            shadow_cull: Default::default(),
+            list_mask: None,
             ssao: None,
-            lamp_shadow,
-            lamp_shadows: Vec::new(),
+            grass: None,
+            water: geo.water.clone(),
+            levels: geo.levels.clone(),
+            shore: geo.shore.clone(),
+            reflections: None,
+            water_rain: [0.0; 2],
+            lamp_shadow: None,
+            halo_sources: Vec::new(),
+            lamp_off,
+            clamp_sampler,
             shadow_level: 1.0,
-            shadow_soft: 1.0,
+            night: false,
+            night_shadows: 0,
+            room_light: None,
+            room_casters: HashMap::new(),
+            daylight: 1.0,
             refract_buf,
             refract_group,
             refract_copy: None,
@@ -3062,12 +3642,20 @@ impl ZoneRenderer {
             faded_buf,
             faded_group,
             faded_rt: None,
+            blurfx: blurfx::BlurFx::new(device, p.color_format, SHINE_SLOTS),
             color_format: p.color_format,
             shine_tex: HashMap::new(),
             pose_layout: p.pose_layout,
+            gear_default: gear_group(device, &p.gear_shine_layout, &gear_sampler, &gear_black, &gear_black_cube),
+            gear_shine_layout: p.gear_shine_layout,
+            gear_sampler,
+            gear_black,
+            gear_cube: None,
+            gear_cube_tried: false,
             poses: Vec::new(),
             pose_gpu: None,
             pose_frame: 0,
+            poses_up: false,
             anim: anim::GpuAnim::new(gpu),
             cloth: cloth::ClothGpu::new(gpu),
             models: HashMap::new(),
@@ -3081,9 +3669,14 @@ impl ZoneRenderer {
             mips_seq: 0,
             tex_bytes: (TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed), 0, 0),
             encode_gamma: !color_format.is_srgb(),
+            clouds: None,
+            view_height: 0,
+            cloud_sky: Default::default(),
             fog_color: [0.55, 0.65, 0.8],
             clear_color: true,
             lighting: None,
+            char_sun: std::cell::Cell::new(None),
+            char_pivot: std::cell::Cell::new(None),
             points: points::Points::new(gpu),
             occl: occlusion::Occlusion::new(gpu),
             sub: None,
@@ -3101,6 +3694,7 @@ impl ZoneRenderer {
             areas,
             deltas_gpu: deltas,
             portrait_globals: Vec::new(),
+            mirror_globals: Vec::new(),
             door_parts: geo.door_parts.clone(),
             door_bases: geo.door_bases.clone(),
             parts: vec![PartGpu::default(); PARTS],
@@ -3110,7 +3704,9 @@ impl ZoneRenderer {
             mod_clear: None,
             mod_ambient: None,
             clip: [0.0, 1.0],
+            detail: cull::Detail::RETAIL,
             retail_reach: 0.0,
+            actor_clip: 0.0,
         }
     }
 
@@ -3192,9 +3788,6 @@ impl ZoneRenderer {
                 self.camera_lists.get(&list).map(|l| (0..base).chain(l.iter().copied()).collect());
             l.set_list(whole.as_deref());
         }
-        if self.cull.is_none() && self.cpu_cull.is_none() {
-            return;
-        }
         let mask = match self.camera_lists.get(&list) {
             Some(l) => {
                 let listed: std::collections::HashSet<u32> = l.iter().copied().collect();
@@ -3219,13 +3812,18 @@ impl ZoneRenderer {
             }
             None => None,
         };
-        let mask = mask.as_ref().map(|(a, b, r)| (a.as_slice(), b.as_slice(), *r));
+        let view = mask.as_ref().map(|(a, b, r)| (a.as_slice(), b.as_slice(), *r));
         if let Some(c) = self.cull.as_mut() {
-            c.set_mask(gpu, mask);
+            c.set_mask(gpu, view);
         }
         if let Some(c) = &self.cpu_cull {
-            c.set_mask(mask);
+            c.set_mask(view);
         }
+        // The world shadows' culling takes the same list (made later, it takes it then); shown_key redraws them.
+        if let Some(Some(c)) = self.shadow_cull.get() {
+            c.set_mask(view);
+        }
+        self.list_mask = mask;
     }
 
     /// Ours (the Lamp Lights setting, client/lamps.rs): the lamps' lights (position, table slot) go into the free light
@@ -3315,6 +3913,7 @@ impl ZoneRenderer {
             far: self.clip[0],
             k: self.clip[1],
             voyage: self.voyage,
+            detail: self.detail,
         };
         let hidden = |i: u32| self.links.iter().any(|(k, link, _)| *k == i && *link == self.hidden);
         let next = l.resolve(&view, hidden);
@@ -3394,6 +3993,8 @@ impl ZoneRenderer {
             instances,
             cull,
             cpu_cull,
+            shadow_src: Some(Box::new((geo.cull.clone(), m.to_vec()))),
+            shadow_cull: Default::default(),
             draws,
             tex_base,
             link,
@@ -3473,6 +4074,8 @@ impl ZoneRenderer {
                 // A few pieces that layout mode moves: drawn unculled.
                 cull: None,
                 cpu_cull: None,
+                shadow_src: None,
+                shadow_cull: Default::default(),
                 draws,
                 tex_base,
                 link: 0,
@@ -3890,6 +4493,9 @@ impl ZoneRenderer {
             let up = b.cur.get_or_insert_with(|| upload::TexUp::new(gpu, t, true));
             let Some(seq) = up.step(gpu, t, false) else { return false };
             let view = up.texture.create_view(&Default::default());
+            if b.actor.env.is_none() && b.ch.env.as_ref() == Some(&t.name) {
+                b.actor.env = Some(view.clone());
+            }
             b.actor.textures[b.tex + 1] =
                 material_bind_group(gpu, &self.texture_layout, &self.sampler, &view, t.material.as_deref());
             b.actor.mips = b.actor.mips.max(seq);
@@ -3988,13 +4594,18 @@ impl ZoneRenderer {
                 lights: [0; 4],
                 area: 0,
                 bg_lit: false,
+                blur: None,
                 cloth: Vec::new(),
                 cloth_state: Default::default(),
                 mips: 0,
                 origin: Vec3::ZERO,
                 screen: None,
-                lamp_caster: false,
-                lamp_lit: false,
+                lamp_mask: 0,
+                pose_key: 0,
+                near_caster: false,
+                env: None,
+                dis: None,
+                env_group: Default::default(),
             };
             self.builds
                 .push((key, Build { ch: ch.clone(), mesh, actor, registered: false, vert_at: 0, tex: 0, cur: None }));
@@ -4006,6 +4617,7 @@ impl ZoneRenderer {
     pub fn begin_poses(&mut self) {
         self.poses.clear();
         self.pose_frame += 1;
+        self.poses_up = false;
         self.anim.begin();
         self.cloth.begin();
     }
@@ -4025,9 +4637,13 @@ impl ZoneRenderer {
             return;
         }
         self.pose_actor(actor, &[], model);
+        actor.pose_key = pose_key(ch, layers, over, model, look, grips, actor.hidden_weps);
         if let Some(skin) = &actor.skin {
             let out = skin.offset / 16 + POSE_HEAD as u32;
-            self.anim.job(ch, layers, over, out, look, grips);
+            // A pose still waiting for a motion file is never the same twice.
+            if !self.anim.job(ch, layers, over, out, look, grips) {
+                actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
+            }
         }
     }
 
@@ -4039,7 +4655,8 @@ impl ZoneRenderer {
         let area = match self.area_keys.iter().position(|&k| k == actor.area) {
             Some(s) if actor.area != 0 => (s + 1) as f32,
             _ => 0.0,
-        } + if actor.bg_lit { 65536.0 } else { 0.0 };
+        } + if actor.bg_lit { 65536.0 } else { 0.0 }
+            + if actor.blur.is_some() { 131072.0 } else { 0.0 };
         actor.origin = model.w_axis.truncate();
         let Some(skin) = actor.skin.as_mut() else { return };
         while !self.poses.len().is_multiple_of(16) {
@@ -4051,6 +4668,7 @@ impl ZoneRenderer {
         self.poses.extend(model.to_cols_array_2d());
         self.poses.push([alpha, flash[0], flash[1], f32::from_bits(u32::from_le_bytes(actor.lights))]);
         self.poses.push([area, tint[0], tint[1], tint[2]]);
+        self.poses.push([0.0; 4]);
         for i in 0..skin.bones {
             let b = bones.get(i).copied().unwrap_or(crate::dat::character::BoneXf::IDENTITY);
             self.poses.push(b.q.to_array());
@@ -4071,6 +4689,8 @@ impl ZoneRenderer {
     pub fn cloth(&mut self, actor: &mut ActorGpu, tick: cloth::Tick, drawn: Option<(Mat4, Vec3)>) -> bool {
         let Some(skin) = actor.skin.as_ref() else { return false };
         let Some(sim) = skin.sim.clone() else { return false };
+        // Simulated cloth moves on its own: never twice the same pose.
+        actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
         let region = (skin.frame == self.pose_frame).then_some((skin.offset / 16, skin.bones as u32));
         self.cloth.job(&mut actor.cloth_state, &sim, tick, region, drawn)
     }
@@ -4085,6 +4705,7 @@ impl ZoneRenderer {
 
     /// Writes the frame's poses in one upload (the buffer grows as needed), then runs the GPU posing.
     pub fn upload_poses(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) {
+        self.poses_up = true;
         if self.poses.is_empty() {
             return;
         }
@@ -4119,7 +4740,66 @@ impl ZoneRenderer {
             self.anim.dispatch(gpu, encoder, buf, !self.budgeted);
             self.cloth.dispatch(gpu, encoder, buf, !self.budgeted);
             self.points.run(gpu, encoder, buf);
+            self.disint.dispatch(gpu, encoder, buf, POSE_BINDING);
         }
+    }
+
+    /// PS2 Accuracy's disintegrate for an actor posed this frame: this frame's spheres on it (render/disint.rs).
+    /// With the setting off, an actor that was breaking up gets its body back.
+    pub fn disint_actor(
+        &mut self,
+        gpu: &Gpu,
+        id: u32,
+        actor: &mut ActorGpu,
+        ch: &crate::dat::character::Character,
+        spheres: &[[f32; 4]],
+    ) {
+        if actor.dis.is_none() && spheres.is_empty() {
+            return;
+        }
+        let Some(skin) = actor.skin.as_mut() else { return };
+        if !self.ps2_accuracy {
+            if let Some(st) = actor.dis.take() {
+                skin.vertices = st.shared;
+                actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
+            }
+            return;
+        }
+        if skin.frame != self.pose_frame {
+            return;
+        }
+        // Its mesh changes under the same pose: lamp shadow maps keyed on the pose are made again.
+        actor.pose_key = actor.pose_key.wrapping_mul(31).wrapping_add(self.pose_frame);
+        let skin_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Uint32x2, 5 => Float32x2, 6 => Float32x2, 7 => Float32x2, 8 => Uint32],
+        })];
+        let z = disint::Zone {
+            shader: &self.zone_shader,
+            globals: &self.globals_layout,
+            texture: &self.texture_layout,
+            pose: &self.pose_layout,
+            gear: &self.gear_shine_layout,
+            color: self.color_format,
+            skin_buffers: &skin_buffers,
+        };
+        self.disint.actor(
+            gpu,
+            id,
+            &z,
+            POSE_BINDING,
+            &mut actor.dis,
+            &mut skin.vertices,
+            skin.offset,
+            || ch.skin.clone().unwrap_or_else(|| std::sync::Arc::new(SkinMesh::build(ch))),
+            spheres,
+        );
+    }
+
+    /// PS2 Accuracy's disintegrate: triangles each actor lost, read back a frame or two late.
+    pub fn disint_hits(&mut self) -> Vec<disint::Hit> {
+        self.disint.take_hits()
     }
 
     /// The motion pass's buffers while the upscaler wants it, sized as the pose buffer (a new one holds no
@@ -4179,6 +4859,7 @@ impl ZoneRenderer {
         actors: &[&ActorGpu],
         done: u64,
         zone: (&wgpu::Buffer, Option<Culled>),
+        (vp, eye): (Mat4, Vec3),
     ) {
         let Some(t) = &self.motion_target else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -4201,6 +4882,11 @@ impl ZoneRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
+        // The grass's sway needs no actor posed.
+        if let Some(g) = &self.grass {
+            pass.set_bind_group(0, &self.globals, &[]);
+            g.draw_motion(gpu, &mut pass, t, self.now, (vp, eye));
+        }
         let (Some((pose, group, _)), Some(m)) = (&self.pose_gpu, &self.motion_prev) else { return };
         let prev_ok = self.motion_copied.get().wrapping_add(1) == self.pose_frame;
         let (last_now, last_voyage) = if prev_ok { self.motion_last.get() } else { (self.now, self.voyage) };
@@ -4244,7 +4930,8 @@ impl ZoneRenderer {
         }
         pass.set_pipeline(&self.motion_pipeline);
         pass.set_bind_group(0, &self.globals, &[]);
-        for a in actors.iter().filter(|a| a.mips <= done && a.refract.is_none() && a.alpha >= 1.0) {
+        // Blur actors write depth in their offscreen pass, after this one: left out as the faded ones.
+        for a in actors.iter().filter(|a| a.mips <= done && a.refract.is_none() && a.alpha >= 1.0 && a.blur.is_none()) {
             let Some(skin) = a.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { continue };
             let (g3, off) = match skin.prev_offset {
                 Some(o) if prev_ok => (&m.prev_group, o),
@@ -4253,10 +4940,11 @@ impl ZoneRenderer {
             pass.set_bind_group(2, group, &[skin.offset]);
             pass.set_bind_group(3, g3, &[off]);
             pass.set_vertex_buffer(0, skin.vertices.slice(..));
-            for (_, range, wep) in &a.draws {
+            for (tex, range, wep) in &a.draws {
                 if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
                     continue;
                 }
+                pass.set_bind_group(1, &a.textures[*tex], &[]);
                 pass.draw(range.clone(), 0..1);
             }
         }
@@ -4271,9 +4959,13 @@ impl ZoneRenderer {
             vec![texture_bind_group(gpu, &self.texture_layout, &self.sampler, 1, 1, &[255, 0, 255, 255])];
         let mut slot = HashMap::new();
         let mut mips = 0;
+        let mut env = None;
         for t in &ch.textures {
             slot.entry(t.name.clone()).or_insert(textures.len());
             let (view, seq) = upload_texture_seq(gpu, t, true);
+            if env.is_none() && ch.env.as_ref() == Some(&t.name) {
+                env = Some(view.clone());
+            }
             mips = mips.max(seq);
             textures.push(material_bind_group(gpu, &self.texture_layout, &self.sampler, &view, t.material.as_deref()));
         }
@@ -4301,13 +4993,72 @@ impl ZoneRenderer {
             lights: [0; 4],
             area: 0,
             bg_lit: false,
+            blur: None,
             cloth: Vec::new(),
             cloth_state: Default::default(),
             mips,
             origin: Vec3::ZERO,
             screen: None,
-            lamp_caster: false,
-            lamp_lit: false,
+            lamp_mask: 0,
+            pose_key: 0,
+            near_caster: false,
+            env,
+            env_group: Default::default(),
+            dis: None,
+        }
+    }
+
+    /// The scene effects' frame (render/scenefx.rs) for `camera` at `aspect` under this lighting, its shade with the
+    /// windowed boost and a mod's ambient as the actors are lit.
+    pub fn fx_frame(&self, camera: &Camera, aspect: f32) -> scenefx::Frame {
+        let mut f = scenefx::Frame::new(camera, aspect, self.lighting.as_ref());
+        if let Some(l) = &self.lighting {
+            let ambient = self.mod_ambient.map_or(l.actor_ambient, Vec3::from);
+            f.shade = bloom::shade(ambient, self.light_boost);
+        }
+        f
+    }
+
+    /// True the first time it is asked: the caller looks for the gear highlight's cube then (set_spec_cube), and a
+    /// DAT 0 without one is not searched again every frame.
+    pub fn want_spec_cube(&mut self) -> bool {
+        !std::mem::replace(&mut self.gear_cube_tried, true)
+    }
+
+    /// DAT 0's `cubemap spec` image as the gear highlight's cube (spec_cube_faces); once per renderer.
+    pub fn set_spec_cube(&mut self, gpu: &Gpu, t: &crate::dat::zone::Texture) {
+        let tex = gpu.device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("cubemap spec"),
+                size: wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 6 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &spec_cube_faces(&t.pixels(), t.width, t.height),
+        );
+        let cube = tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::Cube),
+            ..Default::default()
+        });
+        self.gear_default =
+            gear_group(&gpu.device, &self.gear_shine_layout, &self.gear_sampler, &self.gear_black, &cube);
+        self.gear_cube = Some(cube);
+    }
+
+    /// An actor's gear shine group: its `evev` image with the cube, made at its first draw once the cube is up;
+    /// without an image (or before the cube), the shared one.
+    fn gear_group<'a>(&'a self, gpu: &Gpu, a: &'a ActorGpu) -> &'a wgpu::BindGroup {
+        match (&a.env, &self.gear_cube) {
+            (Some(env), Some(cube)) => a
+                .env_group
+                .get_or_init(|| gear_group(&gpu.device, &self.gear_shine_layout, &self.gear_sampler, env, cube)),
+            _ => &self.gear_default,
         }
     }
 
@@ -4323,6 +5074,60 @@ impl ZoneRenderer {
 
     /// This frame's environment animation (config 0011): 60 Hz ticks, steps 1 / 16 / 32, the weather tag's index
     /// in dat::zone::SWAY_TAGS (None: the "suny" curves).
+    /// The sky's clouds this frame (render/clouds.rs, client World::clouds); their pass is made the first time they
+    /// show and kept.
+    pub fn set_clouds(&mut self, gpu: &Gpu, sky: clouds::Sky) {
+        self.cloud_sky = sky;
+        if sky.shows() && self.clouds.is_none() {
+            self.clouds = Some(clouds::Clouds::new(gpu, self.color_format));
+            // The cloud shadows read their noise.
+            self.bind_globals(gpu);
+        }
+    }
+
+    /// Whether this frame's clouds show (render drew them and wrote their uniform: clouds::uniform with
+    /// CloudFrame::of's dome and no fixed light, over a cleared target), so retail's sky elements go under them
+    /// (snap_sky before the effects draw, draw_sky_veil at its sky break).
+    pub fn sky_veil_on(&self) -> bool {
+        self.clouds.is_some()
+            && self.clear_color
+            && self.cloud_sky.shows()
+            && self.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
+    }
+
+    /// The scene in `tex` (the target the effects draw into) kept as it is before retail's sky elements are drawn
+    /// over it (clouds::Clouds::snap); false when it can't be (then draw_sky_veil draws nothing).
+    pub fn snap_sky(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, tex: &wgpu::Texture) -> bool {
+        let on = self.sky_veil_on();
+        let format = self.color_format;
+        self.clouds.as_mut().is_some_and(|c| c.snap(gpu, encoder, on.then_some(tex), format))
+    }
+
+    /// Retail's sky elements drawn since snap_sky put under the clouds, pixel by pixel (clouds::Clouds::veil), into
+    /// `color` (the view of snap_sky's texture). The effects draw calls it at its sky break (effects::SKY_BREAK).
+    pub fn draw_sky_veil(&self, encoder: &mut wgpu::CommandEncoder, color: &wgpu::TextureView) {
+        if let Some(c) = self.clouds.as_ref().filter(|_| self.sky_veil_on()) {
+            c.veil(encoder, color);
+        }
+    }
+
+    /// How much of the sun and of the moon the clouds hide (clouds::Sky::veil): zone-shot's still frames
+    /// (clouds::Sky::veil_now), which don't step it.
+    pub fn set_cloud_veil(&mut self, veil: [f32; 2]) {
+        self.cloud_sky.veil = veil;
+    }
+
+    /// The clouds' state this frame.
+    pub fn cloud_sky(&self) -> &clouds::Sky {
+        &self.cloud_sky
+    }
+
+    /// The clouds' frame seen through `vp` from `eye` (clouds::CloudFrame::of), None indoors or over no cleared sky.
+    fn cloud_frame(&self, vp: Mat4, eye: Vec3) -> Option<clouds::CloudFrame> {
+        let l = self.lighting.as_ref()?;
+        clouds::CloudFrame::of(vp, eye, self.encode_gamma, l).filter(|_| self.clear_color)
+    }
+
     pub fn set_sway(&mut self, ticks: f32, steps: u32, tag: Option<usize>) {
         if let Some(s) = &mut self.sway {
             s.next = (ticks, steps, tag.unwrap_or(1) as u32);
@@ -4368,6 +5173,11 @@ impl ZoneRenderer {
         self.draws.len()
     }
 
+    /// Bump mapping off's two lights in environment `l` for the shader (worldshadow::two_lights).
+    fn two_lights(&self, l: &crate::dat::weather::Lighting) -> [[f32; 4]; 4] {
+        worldshadow::two_lights(l.two, self.world_shadow.is_some() && !l.fixed)
+    }
+
     /// The scene's uniforms seen from `camera` (this frame's lighting, fog and areas) and its clear colour.
     fn frame_uniforms(&self, camera: &Camera, aspect: f32) -> (Uniforms, [f32; 3]) {
         let vp = camera.view_proj(aspect);
@@ -4399,13 +5209,16 @@ impl ZoneRenderer {
                 self.material_strength,
             ],
             boost: self.light_boost,
-            lod: [lod_bias(), 0.0, 0.0, 0.0],
+            lod: [lod_bias(), 1.0, 0.0, 0.0],
+            view: camera.view().to_cols_array_2d(),
+            ps2: [self.ps2_accuracy as u32 as f32, 0.0, 0.0, 0.0],
         };
+        u.set_detail(self.detail);
         let mut clear = self.fog_color;
         if let Some(l) = &self.lighting {
             u.sun = v4(l.dir, 1.0);
             u.sun_color = v4(l.diffuse, 1.0);
-            u.two = l.two.map(|v| v4(v, 1.0));
+            u.two = self.two_lights(l);
             u.ambient = v4(l.ambient, 1.0);
             u.actor_sun = v4(l.actor_dir, 1.0);
             u.actor_color = v4(l.actor_diffuse, 1.0);
@@ -4475,7 +5288,7 @@ impl ZoneRenderer {
                     actor_sun: v4(l.actor_dir, 1.0),
                     actor_color: v4(l.actor_diffuse, 1.0),
                     actor_ambient: v4(l.actor_ambient, 1.0),
-                    two: l.two.map(|v| v4(v, 1.0)),
+                    two: self.two_lights(l),
                 };
                 if let Some(a) = self.mod_ambient {
                     (areas[slot + 1].ambient, areas[slot + 1].actor_ambient) =
@@ -4503,81 +5316,37 @@ impl ZoneRenderer {
             eye: camera.eye,
             voyage: Mat4::from_cols_array_2d(&u.voyage),
             clip: self.clip,
+            detail: self.detail,
         };
         let vp_now = Mat4::from_cols_array_2d(&u.view_proj);
         let mut cpu = |c: &cull::CpuCull, src: &wgpu::Buffer| {
-            c.run(encoder, src, &view, &c.runs_shown(vp_now, camera.eye, self.clip))
+            c.run(encoder, src, &view, &c.runs_shown(vp_now, camera.eye, self.clip, self.detail))
         };
         let placed = self.cpu_cull.as_ref().map(|c| cpu(c, &self.instances)).unwrap_or_default();
         let sub_placed = match self.sub.as_ref().filter(|s| s.shown) {
             Some(SubGeometry { cpu_cull: Some(c), instances, .. }) => cpu(c, instances),
             _ => Vec::new(),
         };
-        // Real character shadows (render/sunshadow.rs): the actors' depth from the zone's sun, laid on the scenery
-        // below after all the scenery (the blended too) and before the actors.
-        let sun = match (&self.sun_shadow, self.sun_shadow_light(camera.target), &self.pose_gpu) {
-            (Some(s), Some((m, d, st)), Some((_, group, _))) => Some((s, m, d, st, group)),
-            _ => None,
-        };
-        // sun_shadow is only made with the depth pipelines (prepare_sun_shadow).
-        if let Some((s, m, _, _, group)) = &sun
-            && let Some([sun_pipe, lamped_pipe]) = &self.sun_depth
-        {
-            s.set_light(gpu, *m);
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("sun shadow depth"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &s.feet,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &s.map,
-                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
-                    stencil_ops: None,
-                }),
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
+        // Dynamic shadows (render/worldshadow.rs): the stale cascades drawn again, the characters' map, the shaders'
+        // strength.
+        // A screen pixel's size at one unit from the eye, for the characters' map's taps (Params::with_pixel).
+        if let Some(ws) = &self.world_shadow {
+            ws.set_pixel(2.0 * (camera.fov_y * 0.5).tan() / depth.texture().height().max(1) as f32);
+        }
+        self.world_shadow_pass(gpu, encoder, camera, actors, done);
+        // Lamp shadows (render/lampshadow.rs): each slot's characters into its map, when they or its view moved (the
+        // globals without the maps, as the sun's).
+        if let Some(l) = &self.lamp_shadow {
+            l.draw(gpu, encoder, |pass, k| {
+                let Some((_, group, _)) = &self.pose_gpu else { return };
+                pass.set_pipeline(&self.char_depth);
+                pass.set_bind_group(0, &self.globals_plain, &[]);
+                self.draw_actor_depth(pass, actors, group, done, Depth::Lamp(k));
             });
-            pass.set_pipeline(sun_pipe);
-            pass.set_bind_group(0, &self.globals, &[]);
-            pass.set_bind_group(3, &s.matrix_group, &[0]);
-            self.draw_actor_depth(&mut pass, actors, group, done, Depth::Sun);
-            // Those a lamp map takes in leave the sun's map on the GPU, where the lights' live state is.
-            pass.set_pipeline(lamped_pipe);
-            self.draw_actor_depth(&mut pass, actors, group, done, Depth::SunLamped);
         }
-        // Lamp shadows (render/lampshadow.rs): each shadowed lamp's characters into its layer; its receive pass reads them.
-        let lamps: &[(u32, Mat4, Vec3)] = if self.pose_gpu.is_some() { &self.lamp_shadows } else { &[] };
-        self.lamp_shadow.set(gpu, lamps);
-        if let Some((_, group, _)) = &self.pose_gpu {
-            for (k, _) in lamps.iter().enumerate().take(lampshadow::LAYERS) {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("lamp shadow depth"),
-                    color_attachments: &[],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: &self.lamp_shadow.layers[k],
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(&self.lamp_depth_pipeline);
-                pass.set_bind_group(0, &self.globals, &[]);
-                pass.set_bind_group(3, &self.lamp_shadow.matrix_group, &[256 * k as u32]);
-                self.draw_actor_depth(&mut pass, actors, group, done, Depth::Lamp);
-            }
-        }
+        // The sky's clouds (render/clouds.rs), over the dome where it shows once the opaque scenery is drawn.
+        let cloud_frame = self.cloud_frame(vp, camera.eye);
+        let clouds = self.clouds.as_ref().filter(|c| c.prepare(gpu, cloud_frame.as_ref(), &self.cloud_sky));
         let [r, g, b] = clear;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("zone"),
@@ -4610,7 +5379,8 @@ impl ZoneRenderer {
             pass.draw(0..3, 0..1);
         }
         // The zone's scenery draws from its culled instances when it is culled, only runs that may show.
-        let shown = self.cull.as_ref().map(|c| c.runs_shown(vp, camera.eye, self.clip)).unwrap_or_default();
+        let shown =
+            self.cull.as_ref().map(|c| c.runs_shown(vp, camera.eye, self.clip, self.detail)).unwrap_or_default();
         let (zone_inst, zone_args) = match (&self.cull, &self.cpu_cull) {
             (Some(c), _) => (&c.out, Some(Culled::Gpu(c, &c.args, shown.as_slice()))),
             (None, Some(c)) => (&c.out, Some(Culled::Cpu(c, placed.as_slice()))),
@@ -4620,34 +5390,38 @@ impl ZoneRenderer {
             .sub
             .as_ref()
             .and_then(|s| s.cull.as_ref())
-            .map(|c| c.runs_shown(vp, camera.eye, self.clip))
+            .map(|c| c.runs_shown(vp, camera.eye, self.clip, self.detail))
             .unwrap_or_default();
         pass.set_vertex_buffer(1, zone_inst.slice(..));
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
         // Mode 4 is no scenery: the point after the blended scenery, before the actors.
         for mode in 0..5u8 {
-            // The ambient occlusion goes on the opaque and cut-out scenery (mode 2). The real shadows wait until the
-            // blended scenery is down too (mode 4): many ground pieces are blended layers laid over the terrain, which
-            // would otherwise cover the shadow and cut it off along their edges. They write no depth, so the pass
-            // reads the ground under them. Then the pass resumes.
+            // The ambient occlusion goes on the opaque and cut-out scenery (mode 2); then the pass resumes.
             let ssao_now = mode == 2 && self.ssao.is_some();
-            let sun_now = mode == 4 && (sun.is_some() || !lamps.is_empty());
             // The upscaler's snapshots: after the opaque scenery (and its occlusion), and after the blended.
             let snap_now = (mode == 2 || mode == 4) && self.snaps.is_some();
-            if ssao_now || sun_now || snap_now {
+            // Grass: on the opaque scenery, after its occlusion (which is the ground's, not the blades').
+            let grass_now = self.grass.as_ref().filter(|_| mode == 2);
+            if ssao_now || snap_now || grass_now.is_some() {
                 drop(pass);
                 if let Some(a) = self.ssao.as_ref().filter(|_| ssao_now) {
                     a.draw(gpu, encoder, color, depth, vp, camera.eye);
                 }
+                if let Some(g) = grass_now {
+                    let target = [Some(wgpu::RenderPassColorAttachment {
+                        view: color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })];
+                    let mut pass = encoder.begin_render_pass(&grass::pass_over(&target, depth));
+                    pass.set_bind_group(0, &self.globals, &[]);
+                    pass.set_bind_group(1, &self.textures[0], &[]);
+                    g.draw(&mut pass, vp, camera.eye);
+                }
                 if let Some((scene, s)) = self.snaps.as_ref().filter(|_| snap_now) {
                     upscale::snap(encoder, scene, &s[if mode == 2 { 0 } else { 1 }]);
-                }
-                if let Some((s, m, d, st, _)) = sun.as_ref().filter(|_| sun_now) {
-                    s.receive(gpu, encoder, color, depth, vp, *m, *d, *st, camera.eye, self.shadow_soft);
-                }
-                if sun_now {
-                    self.lamp_shadow.receive(gpu, encoder, color, depth, vp, lamps, camera.eye, &self.lights);
                 }
                 pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("zone (after shadows)"),
@@ -4673,6 +5447,10 @@ impl ZoneRenderer {
             }
             if mode == 4 {
                 break;
+            }
+            if let Some(c) = clouds.filter(|_| mode == 2) {
+                c.draw(&mut pass);
+                pass.set_bind_group(0, &self.globals, &[]);
             }
             let mut bound = usize::MAX;
             let mut pipe = usize::MAX;
@@ -4702,7 +5480,7 @@ impl ZoneRenderer {
                 for d in f.draws.iter().filter(|d| d.mode == mode) {
                     // FUN_101844c0 leaves depth writes on for the blended meshes (batch 7 item 23), so modes 2 / 3
                     // take the furniture pipelines; `pipe` is invalidated either way by the different set.
-                    self.draw_scenery_pipes(&mut pass, d, mode, &mut bound, &mut pipe, None, mode >= 2);
+                    self.draw_scenery_pipes(&mut pass, d, mode, &mut bound, &mut pipe, None, mode >= 2, false);
                 }
             }
             if self.furniture.iter().any(|f| f.shown) {
@@ -4751,7 +5529,7 @@ impl ZoneRenderer {
                 .filter(|(_, a)| {
                     a.mips <= done
                         && a.refract.is_none()
-                        && a.alpha < 1.0
+                        && (a.alpha < 1.0 || a.blur.is_some())
                         && a.skin.as_ref().is_some_and(|s| s.frame == self.pose_frame)
                 })
                 .map(|(i, _)| i)
@@ -4764,12 +5542,19 @@ impl ZoneRenderer {
             a.faded_pending.set(self.defer_faded && faded.contains(&i));
         }
         let mut slot = 0u64;
-        if let Some((_, group, _)) = &self.pose_gpu {
+        if let Some((poses, group, _)) = &self.pose_gpu {
             pass.set_pipeline(&self.skin_pipeline);
             for (_, a) in actors.iter().enumerate().filter(|(i, a)| a.mips <= done && a.refract.is_none() && solid(*i))
             {
                 let Some(skin) = a.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { continue };
+                // PS2 Accuracy's disintegrate: a breaking body one depth step nearer (render/disint.rs); not under a
+                // shine overlay, whose pass must meet the body's depth.
+                let near = a.dis.as_ref().filter(|_| a.shine.is_none()).and(self.disint.draw_pipes()).map(|p| p.1);
+                if let Some(p) = near {
+                    pass.set_pipeline(p);
+                }
                 pass.set_bind_group(2, group, &[skin.offset]);
+                pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
                 for (tex, range, wep) in &a.draws {
                     if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
@@ -4777,6 +5562,40 @@ impl ZoneRenderer {
                     }
                     pass.set_bind_group(1, &a.textures[*tex], &[]);
                     pass.draw(range.clone(), 0..1);
+                }
+                if near.is_some() {
+                    pass.set_pipeline(&self.skin_pipeline);
+                }
+            }
+            // Its pieces in the air, from the model's corners and the taken triangles.
+            if let Some((piece, _, layout, clock)) = self.disint.draw_pipes() {
+                let now = self.disint.now();
+                let mut clocked = false;
+                for (_, a) in
+                    actors.iter().enumerate().filter(|(i, a)| a.mips <= done && a.refract.is_none() && solid(*i))
+                {
+                    let (Some(st), Some(skin)) = (
+                        a.dis.as_ref().filter(|d| d.pieces(now)),
+                        a.skin.as_ref().filter(|s| s.frame == self.pose_frame),
+                    ) else {
+                        continue;
+                    };
+                    if !clocked {
+                        gpu.queue.put(clock, 0, bytemuck::cast_slice(&[now, 0.0, 0.0, 0.0]));
+                        clocked = true;
+                    }
+                    let g = self.disint.piece_group(gpu, layout, poses, POSE_BINDING, st, clock);
+                    pass.set_pipeline(piece);
+                    pass.set_bind_group(2, &g, &[skin.offset]);
+                    pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
+                    pass.set_vertex_buffer(0, st.shared.slice(..));
+                    for (tex, range, wep) in &a.draws {
+                        if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
+                            continue;
+                        }
+                        pass.set_bind_group(1, &a.textures[*tex], &[]);
+                        pass.draw(range.clone(), 0..1);
+                    }
                 }
             }
             // The shine overlay: every batch of the actor again, its image mapped by the world normal.
@@ -4795,7 +5614,7 @@ impl ZoneRenderer {
                     bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                 );
                 pass.set_pipeline(&self.shine_pipeline);
-                pass.set_bind_group(3, self.shine_group(gpu, skin), &[(slot * SHINE_STRIDE) as u32]);
+                pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[(slot * SHINE_STRIDE) as u32]);
                 pass.set_bind_group(2, group, &[skin.offset]);
                 pass.set_bind_group(1, tex, &[]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
@@ -4819,7 +5638,7 @@ impl ZoneRenderer {
             }
         }
         drop(pass);
-        self.draw_motion(gpu, encoder, depth, actors, done, (zone_inst, zone_args));
+        self.draw_motion(gpu, encoder, depth, actors, done, (zone_inst, zone_args), (vp, camera.eye));
         if self.defer_faded {
             self.faded_slot.set(slot);
             return;
@@ -4885,18 +5704,18 @@ impl ZoneRenderer {
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("portrait globals"),
-                layout: &self.globals_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.lights.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: self.areas.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: self.parts_gpu.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.deltas_gpu.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: self.lamp_shadow.uniform.as_entire_binding() },
-                ],
-            });
+            // Portraits are lit as the zone is, without its world shadows.
+            let group = globals_group(
+                &gpu.device,
+                &self.globals_layout,
+                [&buf, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu],
+                None,
+                (None, &self.lamp_off),
+                &self.world_off,
+                &self.clamp_sampler,
+                &self.probes_off,
+                None,
+            );
             self.portrait_globals.push((buf, group));
         }
         let (u, _) = self.frame_uniforms(camera, aspect);
@@ -4923,6 +5742,7 @@ impl ZoneRenderer {
         pass.set_pipeline(&self.skin_pipeline);
         pass.set_bind_group(0, globals, &[]);
         pass.set_bind_group(2, poses, &[skin.offset]);
+        pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
         pass.set_vertex_buffer(0, skin.vertices.slice(..));
         for (tex, range, wep) in &a.draws {
             if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
@@ -5004,6 +5824,7 @@ impl ZoneRenderer {
                 pass.set_bind_group(2, group, &[skin.offset]);
                 pass.set_vertex_buffer(0, skin.vertices.slice(..));
                 pass.set_pipeline(&self.skin_solid_pipeline);
+                pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
                 for (tex, range, wep) in &a.draws {
                     if shown(*wep) {
                         pass.set_bind_group(1, &a.textures[*tex], &[]);
@@ -5020,7 +5841,7 @@ impl ZoneRenderer {
                         bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                     );
                     pass.set_pipeline(&self.shine_pipeline);
-                    pass.set_bind_group(3, self.shine_group(gpu, skin), &[(*shine_slot * SHINE_STRIDE) as u32]);
+                    pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[(*shine_slot * SHINE_STRIDE) as u32]);
                     pass.set_bind_group(1, tex, &[]);
                     for (_, range, wep) in &a.draws {
                         if shown(*wep) {
@@ -5029,6 +5850,22 @@ impl ZoneRenderer {
                     }
                     *shine_slot += 1;
                 }
+            }
+            // FUN_1002b6e0 between the two: the blur effect's copy and halo (FUN_10038a80, FUN_10038e10).
+            if let Some(b) = &a.blur {
+                let wh = [size.width, size.height];
+                self.blurfx.draw(
+                    gpu,
+                    encoder,
+                    color,
+                    rt,
+                    [sx, sy, sw, sh],
+                    wh,
+                    b,
+                    k,
+                    self.encode_gamma,
+                    self.ps2_accuracy,
+                );
             }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("faded actor composite"),
@@ -5067,9 +5904,8 @@ impl ZoneRenderer {
         which: Depth,
     ) {
         let pick = |a: &ActorGpu| match which {
-            Depth::Sun => !a.lamp_lit,
-            Depth::SunLamped => a.lamp_lit,
-            Depth::Lamp => a.lamp_caster,
+            Depth::Sun => true,
+            Depth::Lamp(k) => a.lamp_mask & (1 << k) != 0,
         };
         for a in actors.iter().filter(|a| a.casts_shadow(done) && pick(a)) {
             let Some(skin) = a.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { continue };
@@ -5085,35 +5921,102 @@ impl ZoneRenderer {
         }
     }
 
-    /// The real shadows' light this frame around `target` (the camera's): matrix, sun direction, strength. None when
-    /// they are off, there is no lit sun or moon (no zone lighting, a dim outdoor light) or no poses; indoors the room's
-    /// fixed light casts. By night `lighting` carries the moon, whose dimmer colour gives fainter shadows.
-    pub fn sun_shadow_light(&self, target: Vec3) -> Option<(Mat4, Vec3, f32)> {
-        let s = self.sun_shadow.as_ref().filter(|_| self.pose_gpu.is_some())?;
-        let l = self.lighting.as_ref()?;
-        // A light too dim to cast, or the dawn / dusk fade near zero, falls back to retail's (sunshadow::HANDOFF).
-        // Indoors (no sun or moon) a dark room light still casts, from its data direction at a fixed strength.
-        let base = sunshadow::strength(l.diffuse);
-        let st = if l.fixed {
-            if base >= sunshadow::HANDOFF { base } else { sunshadow::INDOOR_STRENGTH }
-        } else {
-            base * self.shadow_level.clamp(0.0, 1.0)
-        };
-        (st >= sunshadow::HANDOFF).then_some(())?;
-        Some((sunshadow::light_matrix(l.dir, target, s.size)?, sunshadow::sun_direction(l.dir)?, st))
+    /// The Dynamic shadows' characters' map this frame around `target` (the camera's): its matrix, strength and
+    /// whether a room's fixed light casts it. None while they are off, the characters cast none (char_shadows) or
+    /// there are no poses, or without a light to cast them (char_light).
+    pub fn char_shadow_light(&self, target: Vec3) -> Option<(Mat4, f32, bool)> {
+        let ws = self.world_shadow.as_ref().filter(|_| self.char_shadows && self.pose_gpu.is_some())?;
+        let (d, st, room) = self.char_light()?;
+        let centre = worldshadow::pivot(self.char_pivot.get(), target);
+        self.char_pivot.set(Some(centre));
+        Some((worldshadow::char_matrix(d, centre, ws.char_size), st, room))
     }
 
-    /// Why the real shadows are off this frame, or how `actor` stands in their map (diagnostics, log target
-    /// "sunshadow"): the light's state, then the actor's (mips pending, too faded, not posed).
-    pub fn sun_shadow_state(&self, gpu: &Gpu, target: Vec3, actor: Option<&ActorGpu>) -> String {
-        let light = match (&self.sun_shadow, &self.pose_gpu, &self.lighting) {
-            (None, _, _) => "off".to_string(),
-            (_, None, _) => "no poses".to_string(),
-            (_, _, None) => "no zone lighting".to_string(),
-            (_, _, Some(l)) => match self.sun_shadow_light(target) {
-                Some((_, _, st)) => format!("on (strength {st:.2})"),
-                None => format!("dim light (diffuse {:.3}, strength {:.2})", l.diffuse, sunshadow::strength(l.diffuse)),
-            },
+    /// The light the characters' map is cast by this frame: the direction it travels, its strength, and whether it is
+    /// a room's fixed light. Outdoors the sun or moon, the cascades' direction (worldshadow::direction) so both shadows
+    /// fall alike, held until the sun has turned worldshadow::CHAR_TURN from it (the map's texels then stay put between
+    /// steps: a thin caster's texels, turned on and off as the sun crept across them, flickered its shade), at every
+    /// strength: no hand-back to retail's shadows at dawn, dusk or under a dim moon, where the
+    /// characters' shadow fades with the light as the scenery's does (worldshadow::strength, twilight).
+    /// Indoors (a fixed light, dark in every Mog House) the room's light always casts at the flat indoor strength,
+    /// from where retail's silhouette falls from (step_room_light: the room's lamp), else its data direction under
+    /// retail's silhouette rule (worldshadow::sun_direction).
+    fn char_light(&self) -> Option<(Vec3, f32, bool)> {
+        let l = self.lighting.as_ref()?;
+        if l.fixed {
+            let d = match self.room_light {
+                Some(r) => r.light.travel(),
+                None => worldshadow::sun_direction(l.dir)?,
+            };
+            return Some((d, worldshadow::INDOOR_STRENGTH, true));
+        }
+        let d = worldshadow::direction(l.dir)?;
+        let d = worldshadow::held_sun(self.char_sun.get(), d);
+        self.char_sun.set(Some(d));
+        Some((d, self.shadow_strength(l.diffuse), false))
+    }
+
+    /// The Dynamic shadows' strength this frame for the zone's light of colour `diffuse`: by its colour and the clock
+    /// (worldshadow::strength), the moon's at Night Shadows Moonlit a part of it.
+    fn shadow_strength(&self, diffuse: Vec3) -> f32 {
+        worldshadow::strength(diffuse, self.shadow_level) * worldshadow::night_share(self.night_shadows, self.night)
+    }
+
+    /// Whether the zone's sun shadow map is drawn: the cloud shadows come in only from then (clouds::Want::shadows),
+    /// easing in rather than appearing with the first map.
+    pub fn sun_map_drawn(&self) -> bool {
+        self.world_shadow.as_ref().is_some_and(worldshadow::WorldShadow::drawn)
+    }
+
+    /// The cloud shadows this frame (clouds::Sky::shadow) at the Dynamic shadows' strength `st`, seen from `eye`: by
+    /// day, outdoors, where the sky clouds draw (a dome over a cleared target, as cloud_frame).
+    fn cloud_shadow(&self, st: f32, eye: Vec3) -> Option<[[f32; 4]; 3]> {
+        let l = self.lighting.as_ref().filter(|l| !l.fixed && l.sky.is_some() && self.clear_color && !self.night)?;
+        self.cloud_sky.shadow(-l.two[0], eye, st / worldshadow::STRENGTH)
+    }
+
+    /// Whether the lamps fill the Dynamic shadows this frame: Night Shadows Moonlit by night, outdoors (a room's fixed
+    /// light casts only the characters', at the flat indoor strength).
+    fn lamp_fill(&self) -> bool {
+        self.night && self.night_shadows > 0 && self.lighting.as_ref().is_some_and(|l| !l.fixed)
+    }
+
+    /// Our own character's near map this frame (its matrix and half side): where the characters' map is drawn, at a
+    /// level that has one, while the character casts. `actors` the map's casters, `done` the mips finished.
+    fn near_map(&self, ws: &worldshadow::WorldShadow, actors: &[&ActorGpu], done: u64) -> Option<(Mat4, f32)> {
+        let (_, size) = ws.near.as_ref()?;
+        let (centre, radius) = self.near_focus?;
+        let half = worldshadow::near_half(radius)?;
+        let posed = |a: &&ActorGpu| a.skin.as_ref().is_some_and(|s| s.frame == self.pose_frame);
+        actors.iter().any(|a| a.near_caster && a.casts_shadow(done) && posed(a)).then_some(())?;
+        Some((worldshadow::near_matrix(self.char_light()?.0, centre, half, *size), half))
+    }
+
+    /// Whether area `area` (a 4cc, 0 the zone's) lights what stands in it with a light of its own this frame (a
+    /// shop's fixed light in a town): the Dynamic shadows, cast by the zone's light, leave it alone (zone.wgsl sun_lit).
+    pub fn area_lit(&self, area: u32) -> bool {
+        area != 0
+            && self
+                .area_keys
+                .iter()
+                .position(|k| *k == area)
+                .and_then(|i| self.area_lights.get(i))
+                .is_some_and(Option::is_some)
+    }
+
+    /// The map whose actors take no retail shadow this frame around `target` (the client asks worldshadow::covers):
+    /// the Dynamic shadows' characters' map; None draws retail's for all.
+    pub fn shadow_cover(&self, target: Vec3) -> Option<Mat4> {
+        self.char_shadow_light(target).map(|c| c.0)
+    }
+
+    /// Why the Dynamic characters' shadows are off this frame, or how `actor` stands in their map (diagnostics, log
+    /// target "sunshadow"): the light's state, then the actor's (mips pending, too faded, not posed).
+    pub fn char_shadow_state(&self, gpu: &Gpu, target: Vec3, actor: Option<&ActorGpu>) -> String {
+        let light = match (&self.world_shadow, self.char_shadow_light(target)) {
+            (None, _) => "off".to_string(),
+            (_, Some((_, st, room))) => format!("dynamic{} (strength {st:.2})", if room { ", room light" } else { "" }),
+            (_, None) => "dynamic, characters off (no poses, no light direction or config 0x3a)".to_string(),
         };
         let Some(a) = actor else { return format!("{light}; no actor") };
         let done = gpu.mips_done();
@@ -5127,6 +6030,337 @@ impl ZoneRenderer {
         )
     }
 
+    /// Dynamic shadows (ours) at `level` (config `shadows`: 0 Retail, 1 Low, 2 Medium, 3 High); made at the first use
+    /// or a level change, dropped with their culling at Retail. render draws the scenery's only with an outdoor sun or
+    /// moon, the characters' indoors too.
+    pub fn prepare_world_shadow(&mut self, gpu: &Gpu, level: u32) {
+        let level = level.min(3);
+        if self.world_shadow.as_ref().map_or(0, |w| w.level) == level {
+            return;
+        }
+        self.world_shadow = (level > 0).then(|| worldshadow::WorldShadow::new(gpu, &self.sil_layout, level));
+        if level == 0 {
+            self.shadow_cull = Default::default();
+            if let Some(s) = &mut self.sub {
+                s.shadow_cull = Default::default();
+            }
+        }
+        self.bind_globals(gpu);
+    }
+
+    /// Indoors (a fixed light), `ticks` (1/60 s) on for the light the characters' map falls from: as retail's
+    /// silhouette for our character at `at` on a floor taking `floor` (worldshadow::RoomCaster), eased; `ticks` None
+    /// settles it there. Outdoors it is let go.
+    pub fn step_room_light(&mut self, lights: &[lampshadow::Light], floor: [u8; 4], at: Vec3, ticks: Option<f32>) {
+        let Some(l) = self.lighting.filter(|l| l.fixed) else {
+            self.room_light = None;
+            return;
+        };
+        self.room_light = Some(worldshadow::RoomCaster::step(self.room_light, lights, floor, at, l.actor_dir, ticks));
+    }
+
+    /// Indoors, `ticks` (1/60 s) on for each other character's own room light, as step_room_light's for ours: `casters`
+    /// (actor id, the floor's lights, where it stands) this frame; those gone are dropped, new ones settle on their
+    /// light (retail's silhouette keeps a light state per caster). Outdoors all are let go.
+    pub fn step_room_casters(
+        &mut self,
+        lights: &[lampshadow::Light],
+        casters: &[(u32, [u8; 4], Vec3)],
+        ticks: Option<f32>,
+    ) {
+        let Some(l) = self.lighting.filter(|l| l.fixed) else {
+            self.room_casters.clear();
+            return;
+        };
+        self.room_casters.retain(|id, _| casters.iter().any(|c| c.0 == *id));
+        for &(id, floor, at) in casters {
+            let c = self.room_casters.get(&id).copied();
+            self.room_casters.insert(id, worldshadow::RoomCaster::step(c, lights, floor, at, l.actor_dir, ticks));
+        }
+    }
+
+    /// Indoors, actor `id`'s shadow cast along its own room light (step_room_casters) into the characters' map, which
+    /// falls along ours: the shear (worldshadow::room_shear, about its floor at `floor_y`, where it stands: a rider's
+    /// model sits up on the saddle) written into its pose this frame, before upload_poses, for the map's depth
+    /// (zone.wgsl vs_char_shadow) and its own surface's lookups (lit_actor). Zero, as everywhere else, outdoors,
+    /// without its own light, or posed in another frame.
+    pub fn set_room_shear(&mut self, id: u32, actor: &ActorGpu, floor_y: f32) {
+        debug_assert!(!self.poses_up, "set_room_shear after upload_poses");
+        let Some(skin) = actor.skin.as_ref().filter(|s| s.frame == self.pose_frame) else { return };
+        let s = self.room_shear(id, floor_y);
+        if let Some(row) = self.poses.get_mut(skin.offset as usize / 16 + POSE_ROOM) {
+            *row = s;
+        }
+    }
+
+    /// set_room_shear's shear for actor `id` standing on floor y `floor_y`.
+    fn room_shear(&self, id: u32, floor_y: f32) -> [f32; 4] {
+        let map = self.char_light().filter(|l| l.2).map(|l| l.0);
+        match (map, self.room_casters.get(&id)) {
+            (Some(map), Some(c)) => worldshadow::room_shear(map, c.light.travel(), floor_y),
+            _ => [0.0; 4],
+        }
+    }
+
+    /// Whether the lamp shadows fall this frame: not in a fixed light's room, where the characters' map is the one
+    /// shadow, cast from the room's lamp (step_room_light) as retail's silhouette is; a lamp's own shadow beside it
+    /// doubled it.
+    pub fn lamp_shadows_fall(&self) -> bool {
+        !self.lighting.is_some_and(|l| l.fixed)
+    }
+
+    /// Lamp shadows (ours) at `level` (config `shadows`, as prepare_world_shadow): made at the first use or a level
+    /// change, dropped at Retail. The client gives them the lights and casters each frame (lampshadow::Atlas::update).
+    pub fn prepare_lamp_shadows(&mut self, gpu: &Gpu, level: u32) {
+        let n = lampshadow::slots(level);
+        if self.lamp_shadow.as_ref().map_or(0, |l| l.slots()) == n {
+            return;
+        }
+        self.lamp_shadow = (n > 0).then(|| lampshadow::LampShadows::new(gpu, &self.sil_layout, level));
+        self.bind_globals(gpu);
+    }
+
+    /// The globals' bindings again, after the shadows' maps were made or dropped.
+    fn bind_globals(&mut self, gpu: &Gpu) {
+        self.globals = globals_group(
+            &gpu.device,
+            &self.globals_layout,
+            [&self.uniforms, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu],
+            self.world_shadow.as_ref(),
+            (self.lamp_shadow.as_ref(), &self.lamp_off),
+            &self.world_off,
+            &self.clamp_sampler,
+            &self.probes,
+            self.clouds.as_ref().map(clouds::Clouds::noise),
+        );
+    }
+
+    /// Indirect Light (ours, render/probes.rs): on around `feet`, from the collision triangles `tris` gives (made
+    /// again when `key`, the ground's, changes); off without feet and in a fixed light's room (its ambient is the
+    /// room's, every probe in it would be shut in). `wait` bakes in place (the shot tools).
+    pub fn update_probes(
+        &mut self,
+        gpu: &Gpu,
+        on: bool,
+        feet: Option<Vec3>,
+        key: usize,
+        tris: impl FnOnce() -> Vec<[Vec3; 3]>,
+        wait: bool,
+    ) {
+        let room = self.lighting.is_some_and(|l| l.fixed);
+        match feet.filter(|_| on && !room) {
+            Some(f) => self.probes.update(gpu, f, self.daylight, key, tris, wait),
+            None => self.probes.off(gpu),
+        }
+    }
+
+    /// The world shadows' strength this frame and how many cascades render drew again (diagnostics, the benchmark);
+    /// None while they are off.
+    pub fn world_shadow_stats(&self) -> Option<(f32, usize)> {
+        self.world_shadow.as_ref().map(|w| w.stats())
+    }
+
+    /// What the scenery shows that the world shadows' maps depend on: the sub-area and whether it shows, the hidden
+    /// link, the link-999 placements, the camera list, Model Detail, and how many textures are still to go up.
+    fn shown_key(&self) -> u64 {
+        let sub = self.sub.as_ref().map_or(0, |s| (s.tex_base as u64) << 2 | (s.shown as u64) << 1 | 1);
+        let list = (self.camera_list.0 as u64 ^ (self.camera_list.1.map_or(0, f32::to_bits) as u64) << 32)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        // Folded in as the list is: no bit of its own to collide with the link's or the pending count's.
+        let detail = (self.detail.casters().high as u64 + 1).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        sub ^ (self.hidden as u64) << 32
+            ^ (self.link999_off as u64) << 63
+            ^ list
+            ^ (self.pending.len() as u64) << 40
+            ^ detail
+    }
+
+    /// The Dynamic shadows' frame (render/worldshadow.rs): the characters' map drawn (char_shadow_light, indoors too);
+    /// the scenery's off without an outdoor light strong enough (night's change, dusk, a fixed indoor light), otherwise
+    /// each stale cascade drawn again from the scenery the light's box holds (culled on the CPU through the cascade's
+    /// matrix: a cached map is drawn rarely), a voyage's moving world every frame.
+    fn world_shadow_pass(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        camera: &Camera,
+        actors: &[&ActorGpu],
+        done: u64,
+    ) {
+        let Some(ws) = &self.world_shadow else { return };
+        ws.set_fill(self.lamp_fill());
+        // The characters, every frame, cut out as drawn; the depth pass binds the globals without the maps (this one
+        // can't be bound while drawn into).
+        let chars = self.char_shadow_light(camera.target).zip(self.pose_gpu.as_ref());
+        ws.set_chars(gpu, chars.map(|(c, _)| c));
+        ws.set_near(gpu, None);
+        // Indoors the shaders' facing test goes by the room light's direction, the map's.
+        let room = self.char_light().filter(|l| l.2 && chars.is_some()).map(|l| l.0);
+        // At strength 0 (the change at 6:00 and 18:00, a light too dark to cast) the maps would be thrown away.
+        if let Some(((m, _, _), (_, group, _))) = chars.filter(|c| c.0.1 > 0.0) {
+            // Not those standing in an area with a light of its own (a shop by a sunlit street): it casts nothing of
+            // the zone's sun, and the client gives them retail's shadow (area_lit).
+            let actors: Vec<&ActorGpu> = actors.iter().copied().filter(|a| !self.area_lit(a.area)).collect();
+            let near = self.near_map(ws, &actors, done);
+            ws.set_near(gpu, near);
+            // Our own go into their near map; of the characters' map they keep what reaches past it (drawn first and
+            // the near map's square erased, worldshadow::near_square).
+            let (own, others): (Vec<&ActorGpu>, Vec<&ActorGpu>) =
+                actors.into_iter().partition(|a| near.is_some() && a.near_caster);
+            let erase = near.and_then(|(n, _)| worldshadow::near_square(m, n, ws.char_size));
+            let mut depth = |view, offset, sets: [&[&ActorGpu]; 2], erase: Option<[u32; 4]>| {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("character shadow depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                for (k, actors) in sets.into_iter().enumerate() {
+                    if let Some([x, y, w, h]) = erase.filter(|_| k == 1) {
+                        pass.set_pipeline(&self.char_erase);
+                        pass.set_scissor_rect(x, y, w, h);
+                        pass.draw(0..3, 0..1);
+                        pass.set_scissor_rect(0, 0, ws.char_size, ws.char_size);
+                    }
+                    pass.set_bind_group(0, &self.globals_plain, &[]);
+                    pass.set_bind_group(3, &ws.matrix_group, &[offset]);
+                    pass.set_pipeline(&self.char_depth);
+                    self.draw_actor_depth(&mut pass, actors, group, done, Depth::Sun);
+                }
+            };
+            depth(&ws.chars, worldshadow::WorldShadow::char_offset(), [&own, &others], erase);
+            if let Some((view, _)) = ws.near.as_ref().filter(|_| near.is_some()) {
+                depth(view, worldshadow::WorldShadow::near_offset(), [&own, &[]], None);
+            }
+        }
+        let light = self.lighting.as_ref().filter(|l| !l.fixed).and_then(|l| {
+            let st = self.shadow_strength(l.diffuse);
+            (st > 0.0).then_some((worldshadow::direction(l.dir)?, st))
+        });
+        // Not before the zone's geometry, textures and mips are all up: a map drawn from placeholders would stay.
+        let Some((d, st)) = light else {
+            ws.set_cloud(None);
+            ws.set(gpu, 0.0, room.unwrap_or(Vec3::Y));
+            return;
+        };
+        let pixel = camera.fov_y / if self.view_height > 0 { self.view_height as f32 } else { 540.0 };
+        ws.set_cloud(self.cloud_shadow(st, camera.eye).map(|[c, s, mut v]| {
+            v[0] = pixel;
+            [c, s, v]
+        }));
+        let dir = self.lighting.map_or(d, |l| l.dir);
+        // Not drawn while geometry, textures or mips are still going up (a map drawn from placeholders would stay):
+        // before the first map the shadows wait; a sub-area uploading keeps the maps already drawn, which its
+        // finished textures (shown_key) then draw again.
+        let ready = self.geo_pending.is_none() && self.pending.is_empty() && gpu.mips_done() >= self.mips_seq;
+        if !ready {
+            ws.set(gpu, if ws.drawn() { st } else { 0.0 }, dir);
+            return;
+        }
+        let force = self.voyage != Mat4::IDENTITY || std::env::var_os("FFXI_WS_REDRAW").is_some();
+        // Door and lift parts moving (move_part): drawn each frame they move, and once more as they stop.
+        let moving = self.now <= self.parts_busy;
+        for (k, j, vp) in ws.stale(gpu, d, camera.target, camera.eye, force, self.shown_key(), moving) {
+            let view = cull::View {
+                view_proj: vp,
+                eye: camera.eye,
+                voyage: self.voyage,
+                clip: self.clip,
+                detail: self.detail.casters(),
+            };
+            fn culled<'a>(
+                gpu: &Gpu,
+                src: &Option<Box<(cull::CullData, Vec<u8>)>>,
+                lock: &'a std::sync::OnceLock<Option<cull::CpuCull>>,
+                instances: &wgpu::Buffer,
+                encoder: &mut wgpu::CommandEncoder,
+                view: &cull::View,
+                mask: Option<&(Vec<bool>, Vec<bool>, f32)>,
+            ) -> Option<(&'a cull::CpuCull, Vec<std::ops::Range<u32>>)> {
+                let c = lock
+                    .get_or_init(|| {
+                        let c = cull::CpuCull::new(gpu, &src.as_ref()?.0, &src.as_ref()?.1)?;
+                        c.set_mask(mask.map(|(a, b, r)| (a.as_slice(), b.as_slice(), *r)));
+                        Some(c)
+                    })
+                    .as_ref()?;
+                let placed =
+                    c.run(encoder, instances, view, &c.runs_shown(view.view_proj, view.eye, view.clip, view.detail));
+                Some((c, placed))
+            }
+            let zone = culled(
+                gpu,
+                &self.shadow_src,
+                &self.shadow_cull,
+                &self.instances,
+                encoder,
+                &view,
+                self.list_mask.as_ref(),
+            );
+            let sub = self
+                .sub
+                .as_ref()
+                .filter(|s| s.shown)
+                .map(|s| (s, culled(gpu, &s.shadow_src, &s.shadow_cull, &s.instances, encoder, &view, None)));
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("world shadow depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &ws.layers[k][j],
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.globals_plain, &[]);
+            pass.set_bind_group(1, &self.textures[0], &[]);
+            pass.set_bind_group(3, &ws.matrix_group, &[worldshadow::WorldShadow::slot(k, j)]);
+            let geos = [
+                Some((&self.vertices, &self.indices, &self.instances, &self.draws, zone)),
+                sub.map(|(s, c)| (&s.vertices, &s.indices, &s.instances, &s.draws, c)),
+            ];
+            for (vertices, indices, instances, draws, culled) in geos.into_iter().flatten() {
+                pass.set_vertex_buffer(1, culled.as_ref().map_or(instances, |(c, _)| &c.out).slice(..));
+                pass.set_vertex_buffer(0, vertices.slice(..));
+                pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint16);
+                let mut pipe = usize::MAX;
+                // The opaque and the cut-outs cast; plain blended meshes (water, glass, ground layers) don't.
+                for d in draws.iter().filter(|d| d.mode != 2) {
+                    let cut = (d.mode != 0) as usize;
+                    for (a, (_, range)) in d.runs().into_iter().enumerate() {
+                        let range = match &culled {
+                            Some((c, placed)) => placed[c.run_of(d.args[a])].clone(),
+                            None => range,
+                        };
+                        if range.is_empty() {
+                            continue;
+                        }
+                        if pipe != cut {
+                            pass.set_pipeline(&self.world_depth[cut]);
+                            pipe = cut;
+                        }
+                        if cut == 1 {
+                            pass.set_bind_group(1, &self.textures[d.texture], &[]);
+                        }
+                        pass.draw_indexed(d.first_index..d.first_index + d.index_count, d.base_vertex, range);
+                    }
+                }
+            }
+        }
+        ws.set(gpu, st, dir);
+    }
+
     /// Ambient occlusion (ours) on or off at the scene's `size`; made at the first use.
     pub fn prepare_ssao(&mut self, gpu: &Gpu, on: bool, size: [u32; 2]) {
         if !on {
@@ -5137,16 +6371,392 @@ impl ZoneRenderer {
         self.ssao.get_or_insert_with(|| ssao::Ssao::new(gpu, format)).resize(gpu, size);
     }
 
-    /// Real character shadows (ours) on or off with a `size` map; made at the first use or a size change. render draws
-    /// them only with a lit sun or moon.
-    pub fn prepare_sun_shadow(&mut self, gpu: &Gpu, on: bool, size: u32) {
-        let size = if sunshadow::MAP_SIZES.contains(&size) { size } else { sunshadow::MAP_SIZE };
-        let Some(feet) = gpu.pipes.feet.filter(|_| on && self.sun_depth.is_some()) else {
-            self.sun_shadow = None;
+    /// Grass (ours) as the config wants it around the camera in scene `scene`, or off; `source` is what a worker reads
+    /// the scene's ground and the plants from. `wait`: until all in reach is there (the shot tools).
+    pub fn prepare_grass(
+        &mut self,
+        gpu: &Gpu,
+        look: &grass::Look,
+        scene: u16,
+        eye: Vec3,
+        wait: bool,
+        source: impl FnOnce() -> grass::Source,
+    ) {
+        let Some(level) = grass::level(look.setting, look.range).map(|l| l.within(self.clip[0])) else {
+            self.grass = None;
             return;
         };
-        if self.sun_shadow.as_ref().is_none_or(|s| s.size != size) {
-            self.sun_shadow = Some(sunshadow::SunShadow::new(gpu, &self.sil_layout, self.color_format, feet, size));
+        if self.grass.as_ref().is_none_or(|g| !g.matches(scene)) {
+            let pipe = gpu.pipes.grass(self.color_format);
+            self.grass = Some(grass::Grass::new(gpu, pipe, scene, level, source()));
+        }
+        if let Some(g) = &mut self.grass {
+            g.set_level(level);
+            // The lamps Lighting Enhanced lit, as the ground's instances have them (apply_lamps).
+            g.set_lamps(&self.lamps_last);
+            g.set_shares(look.shares);
+            g.update(gpu, eye, look.shape, wait);
+        }
+    }
+
+    /// The grass's squares and tufts held, and the tufts drawn (diagnostics).
+    pub fn grass_stats(&self, camera: &Camera, aspect: f32) -> Option<(usize, usize, u32)> {
+        self.grass.as_ref().map(|g| g.stats(camera.view_proj(aspect), camera.eye))
+    }
+
+    /// Water reflections and Enhanced Graphics' Water (ours, render/reflect.rs), each on or off; the pass is made at
+    /// the first use in a zone with water. `on`: reflections; `water`: Water's level (0 Retail, 1 Enhanced: the
+    /// surface's own look, with or without the reflections).
+    pub fn prepare_reflections(&mut self, gpu: &Gpu, on: bool, water: u32) {
+        let surface = water >= 1;
+        if !(on || surface) || (self.water.is_empty() && self.levels.is_empty()) {
+            self.reflections = None;
+            return;
+        }
+        let r = self.reflections.get_or_insert_with(|| {
+            reflect::Reflections::new(
+                gpu,
+                self.color_format,
+                self.water.clone(),
+                self.levels.clone(),
+                self.shore.clone(),
+            )
+        });
+        r.reflect = on;
+        r.surface = surface;
+        r.high = water >= 2;
+    }
+
+    /// Builds the shore field before the next frame (render/shore.rs; the shot tools draw a single one).
+    pub fn build_shore(&self) {
+        self.shore.build_now();
+    }
+
+    /// Water reflections over `color` (the scene, after the actors; `color_tex` its texture when it can be copied).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_reflections(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        color: &wgpu::TextureView,
+        color_tex: Option<&wgpu::Texture>,
+        depth: &wgpu::TextureView,
+        camera: &Camera,
+        aspect: f32,
+        actors: &[&ActorGpu],
+    ) {
+        let Some(mut r) = self.reflections.take() else { return };
+        // Water's High: the scenery mirrored in the nearest water level, into the first layer, faded in and out.
+        let (scene, fade) = r.scene_plane(camera.eye, self.now / 60.0);
+        // The sky clouds in the water (render/clouds.rs): from the mirrored camera when the scene is mirrored (its
+        // layer draws them), else the frame's own (the water's rays use only the sky). The mirrored camera without
+        // reflect::scene_mirror's oblique near plane: that changes only the depth, and tilts the far plane the clouds
+        // find each pixel's ray through behind the eye for part of the view.
+        let (cvp, ceye) = scene.map_or((camera.view_proj(aspect), camera.eye), |h| {
+            (camera.proj(aspect) * camera.view() * reflect::mirror(h), reflect::mirror(h).transform_point3(camera.eye))
+        });
+        let frame = self.cloud_frame(cvp, ceye);
+        let water_clouds = self.clouds.as_ref().and_then(|c| c.prepare_water(gpu, frame.as_ref(), &self.cloud_sky));
+        let sky_clouds = water_clouds.is_some();
+        r.set_clouds(water_clouds);
+        let mirrored = if r.reflect || scene.is_some() {
+            self.mirror_actors(gpu, encoder, &mut r, color_tex, camera, aspect, actors, scene, sky_clouds)
+        } else {
+            None
+        };
+        let (u, _) = self.frame_uniforms(camera, aspect);
+        let (sun, sun_color, ambient) = self.water_light();
+        let params = reflect::Params {
+            view_proj: u.view_proj,
+            proj: camera.proj(aspect).to_cols_array_2d(),
+            view_inv: camera.view().inverse().to_cols_array_2d(),
+            eye: u.eye,
+            forward: (camera.target - camera.eye).normalize_or_zero().extend(0.0).to_array(),
+            info: [u.sky_info[0], self.encode_gamma as u32 as f32, self.now / 60.0, 0.0],
+            clear: u.clear,
+            fog_color: u.fog_color,
+            fog: [u.fog[0], u.fog[1], NEAR, FAR],
+            sky_colors: u.sky_colors,
+            sky_stops: u.sky_stops,
+            mirror_heights: [reflect::NO_PLANE; 4],
+            levels: [[0.0; 4]; reflect::MAX_LEVELS],
+            counts: [0.0; 4],
+            water: [r.surface as u32 as f32, r.reflect as u32 as f32, self.water_rain[0], self.water_rain[1]],
+            sun,
+            sun_color,
+            ambient,
+            motion: [0.0; 4],
+            shore: [0.0; 4],
+            horizon: [0.0; 4],
+            scene: [(scene.is_some() && mirrored.is_some()) as u32 as f32, fade, 0.0, 0.0],
+        };
+        r.draw(gpu, encoder, color, color_tex, depth, params, self.encode_gamma, mirrored);
+        self.reflections = Some(r);
+    }
+
+    /// The light on Water's surface (render/reflect.rs Params): the way to the sun or moon with how strongly it
+    /// glints (none below the horizon, in a room's fixed light, or at the 6:00 / 18:00 change, worldshadow::twilight),
+    /// the light's colour, and the ambient light's (foam is lit by both). The sky clouds over the sun or moon
+    /// (clouds::Sky::veil: eased, slow) dim its glint as they dim it.
+    fn water_light(&self) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        let Some(l) = self.lighting.as_ref() else { return ([0.0, -1.0, 0.0, 0.0], [0.0; 4], [1.0; 4]) };
+        let glint = match l.dir.try_normalize() {
+            Some(d) if !l.fixed && d.y > 0.0 => {
+                let lum = l.diffuse.dot(Vec3::new(0.299, 0.587, 0.114));
+                // The moon's while the sun is under the horizon (clouds::CloudFrame::of).
+                // Only where the clouds are drawn (a cleared sky: render's cloud_frame).
+                let veil = if self.clear_color { self.cloud_sky.veil[(l.two[0].y <= 0.0) as usize] } else { 0.0 };
+                (lum / 0.3).clamp(0.0, 1.0) * self.shadow_level.clamp(0.0, 1.0) * (1.0 - veil)
+            }
+            _ => 0.0,
+        };
+        let to_light = l.dir.try_normalize().map_or(Vec3::NEG_Y, |d| -d);
+        (to_light.extend(glint).to_array(), l.diffuse.extend(1.0).to_array(), l.ambient.extend(1.0).to_array())
+    }
+
+    /// The effect water for this frame's effects draw (after render_reflections; render/reflect.rs FxWater), handed
+    /// to `eg.water`. None with both Reflections and Water off, or no water level in the zone (with Water alone the
+    /// sheets still draw first, render/reflect.rs water_first).
+    pub fn fx_water(
+        &mut self,
+        gpu: &Gpu,
+        eg: &effects::EffectsGpu,
+        depth: &wgpu::TextureView,
+    ) -> Option<reflect::FxWater> {
+        self.reflections.as_mut()?.fx_water(gpu, eg.tex_layout(), eg.outs(), depth)
+    }
+
+    /// Characters mirrored in the reflecting plane under their feet (ours, render/reflect.rs): those within
+    /// reflect::MIRROR_REACH of the eye over a plane (`PlaneGrid::under`, one cell lookup each), at most
+    /// reflect::MIRROR_PLANES planes a frame taken nearest character first, each plane's drawn again through its
+    /// mirrored camera into its own half-size layer, which only surfaces at that height read. Fading characters and
+    /// shine overlays are left out (a solid reflection of a fading character would show more than the character).
+    /// Linear apart from sorting the few characters in reach; nothing is drawn when none stands over a plane. The
+    /// layers' heights when any holds this frame's.
+    ///
+    /// `scene` (Water's High, reflect::scene_plane): the first layer is that level's, and holds the whole scene
+    /// mirrored in it (`mirror_scene`) with its characters over it; without Reflections (`r.reflect`) the other
+    /// planes' characters are left out. `sky_clouds`: the sky clouds go over its sky (clouds::Clouds::draw_water,
+    /// prepared from the mirrored camera).
+    #[allow(clippy::too_many_arguments)]
+    fn mirror_actors(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        r: &mut reflect::Reflections,
+        color_tex: Option<&wgpu::Texture>,
+        camera: &Camera,
+        aspect: f32,
+        actors: &[&ActorGpu],
+        scene: Option<f32>,
+        sky_clouds: bool,
+    ) -> Option<[f32; 4]> {
+        let t = color_tex?;
+        let done = gpu.mips_done();
+        let reach = reflect::MIRROR_REACH * reflect::MIRROR_REACH;
+        let mut near: Vec<(f32, &ActorGpu)> = actors
+            .iter()
+            .copied()
+            .filter(|a| {
+                self.pose_gpu.is_some()
+                    && a.mips <= done
+                    && a.refract.is_none()
+                    && a.alpha >= 1.0
+                    && a.skin.as_ref().is_some_and(|s| s.frame == self.pose_frame)
+            })
+            .map(|a| (a.origin.distance_squared(camera.eye), a))
+            .filter(|(d, _)| *d < reach)
+            .collect();
+        near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut planes: Vec<(f32, Vec<&ActorGpu>)> = scene.map(|h| (h, Vec::new())).into_iter().collect();
+        for (_, a) in near {
+            let Some(h) = r.planes.under(a.origin) else { continue };
+            // On the mirrored scene's level: a drawn face lies within LEVEL_TOL of its level's height.
+            if let Some(p) = planes.first_mut().filter(|p| scene == Some(p.0) && (p.0 - h).abs() <= reflect::LEVEL_TOL)
+            {
+                p.1.push(a);
+            } else if let Some(p) = planes.iter_mut().find(|p| (p.0 - h).abs() < 0.1) {
+                p.1.push(a);
+            } else if r.reflect && planes.len() < reflect::MIRROR_PLANES {
+                planes.push((h, vec![a]));
+            }
+        }
+        if planes.is_empty() {
+            return None;
+        }
+        while self.mirror_globals.len() < planes.len() {
+            let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mirror uniforms"),
+                size: std::mem::size_of::<Uniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            // Mirrored actors are lit as the zone is, without its world shadows (as portraits).
+            let group = globals_group(
+                &gpu.device,
+                &self.globals_layout,
+                [&buf, &self.lights, &self.areas, &self.parts_gpu, &self.deltas_gpu],
+                None,
+                (None, &self.lamp_off),
+                &self.world_off,
+                &self.clamp_sampler,
+                &self.probes_off,
+                None,
+            );
+            self.mirror_globals.push((buf, group));
+        }
+        let (mut u, clear) = self.frame_uniforms(camera, aspect);
+        let vp = Mat4::from_cols_array_2d(&u.view_proj);
+        let plain = u;
+        // The whole scene: from the mirrored eye, nothing under the water.
+        let whole_view = scene.map(|h| reflect::scene_mirror(camera.view(), camera.proj(aspect), camera.eye, h));
+        for (k, (h, _)) in planes.iter().enumerate() {
+            u = plain;
+            if let (Some((svp, eye)), Some(h_scene)) = (whole_view.filter(|_| k == 0), scene) {
+                u.view_proj = svp.to_cols_array_2d();
+                u.inv_view_proj = svp.inverse().to_cols_array_2d();
+                u.eye = [eye.x, eye.y, eye.z, 1.0];
+                u.view = (camera.view() * reflect::mirror(h_scene)).to_cols_array_2d();
+                // Through a mirror: zone.wgsl turns the bumps' frame round.
+                u.lod[3] = 1.0;
+            } else {
+                u.view_proj = (vp * reflect::mirror(*h)).to_cols_array_2d();
+                u.view = (camera.view() * reflect::mirror(*h)).to_cols_array_2d();
+            }
+            gpu.queue.put(&self.mirror_globals[k].0, 0, bytemuck::bytes_of(&u));
+        }
+        let (colours, depth) = r.layer(gpu, [t.width(), t.height()], self.color_format);
+        let (colours, depth) = (colours.to_vec(), depth.clone());
+        let mut heights = [reflect::NO_PLANE; 4];
+        for (k, (h, list)) in planes.iter().enumerate() {
+            heights[k] = *h;
+            let whole = whole_view.filter(|_| k == 0);
+            let culled = whole.map(|(svp, eye)| self.mirror_scene_cull(encoder, k, svp, eye));
+            let [cr, cg, cb] = clear;
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(if whole.is_some() { "mirrored scene" } else { "mirrored actors" }),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &colours[k],
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(if whole.is_some() {
+                            wgpu::Color { r: cr as f64, g: cg as f64, b: cb as f64, a: 1.0 }
+                        } else {
+                            wgpu::Color::TRANSPARENT
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.mirror_globals[k].1, &[]);
+            if let Some(c) = &culled {
+                self.draw_mirror_scene(&mut pass, c);
+                // The sky clouds over its sky where the scenery left it (a far-plane depth test).
+                if let Some(cl) = self.clouds.as_ref().filter(|_| sky_clouds && self.lighting.is_some()) {
+                    cl.draw_water(&mut pass);
+                    pass.set_bind_group(0, &self.mirror_globals[k].1, &[]);
+                }
+            }
+            let Some((_, pose_group, _)) = &self.pose_gpu else { continue };
+            pass.set_pipeline(&self.skin_pipeline);
+            for a in list {
+                let Some(skin) = a.skin.as_ref() else { continue };
+                pass.set_bind_group(2, pose_group, &[skin.offset]);
+                pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
+                pass.set_vertex_buffer(0, skin.vertices.slice(..));
+                for (tex, range, wep) in &a.draws {
+                    if *wep != NO_WEP && a.hidden_weps & (1 << wep) != 0 {
+                        continue;
+                    }
+                    pass.set_bind_group(1, &a.textures[*tex], &[]);
+                    pass.draw(range.clone(), 0..1);
+                }
+            }
+        }
+        Some(heights)
+    }
+
+    /// The scenery's culling for the whole scene mirrored (Water's High) through `vp` from `eye`, with mirror layer
+    /// `k`'s globals: on the GPU, its passes again into the zone's culled instances (the zone pass has drawn from
+    /// them already; the next frame culls again first), or on the CPU.
+    fn mirror_scene_cull(&self, encoder: &mut wgpu::CommandEncoder, k: usize, vp: Mat4, eye: Vec3) -> MirrorCull {
+        let group = &self.mirror_globals[k].1;
+        let sub = self.sub.as_ref().filter(|s| s.shown);
+        if let Some((_, pipes)) = &self.cull_gpu {
+            if let Some(c) = &self.cull {
+                c.run(encoder, group, pipes);
+            }
+            if let Some(c) = sub.and_then(|s| s.cull.as_ref()) {
+                c.run(encoder, group, pipes);
+            }
+        }
+        let view = cull::View { view_proj: vp, eye, voyage: self.voyage, clip: self.clip, detail: self.detail };
+        let mut cpu = |c: &cull::CpuCull, src: &wgpu::Buffer| {
+            c.run(encoder, src, &view, &c.runs_shown(vp, eye, self.clip, self.detail))
+        };
+        MirrorCull {
+            zone_shown: self.cull.as_ref().map(|c| c.runs_shown(vp, eye, self.clip, self.detail)).unwrap_or_default(),
+            zone_placed: self.cpu_cull.as_ref().map(|c| cpu(c, &self.instances)).unwrap_or_default(),
+            sub_shown: sub
+                .and_then(|s| s.cull.as_ref())
+                .map(|c| c.runs_shown(vp, eye, self.clip, self.detail))
+                .unwrap_or_default(),
+            sub_placed: match sub {
+                Some(SubGeometry { cpu_cull: Some(c), instances, .. }) => cpu(c, instances),
+                _ => Vec::new(),
+            },
+        }
+    }
+
+    /// The whole scene mirrored (Water's High) into a mirror layer's pass, its globals bound: the sky, then the
+    /// zone's scenery and a shown sub-area's, mode by mode, both sides of each face (`draw_scenery_pipes` flip). No grass,
+    /// furniture, ships or ambient occlusion (the reflection is half size and bent by the ripples).
+    fn draw_mirror_scene(&self, pass: &mut wgpu::RenderPass, c: &MirrorCull) {
+        if self.lighting.is_some() && self.clear_color {
+            pass.set_pipeline(&self.sky_pipeline);
+            pass.set_bind_group(1, &self.textures[0], &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let (zone_inst, zone_args) = match (&self.cull, &self.cpu_cull) {
+            (Some(g), _) => (&g.out, Some(Culled::Gpu(g, &g.args, c.zone_shown.as_slice()))),
+            (None, Some(g)) => (&g.out, Some(Culled::Cpu(g, c.zone_placed.as_slice()))),
+            (None, None) => (&self.instances, None),
+        };
+        let sub = self.sub.as_ref().filter(|s| s.shown).map(|s| {
+            let culled = match (&s.cull, &s.cpu_cull) {
+                (Some(g), _) => (&g.out, Some(Culled::Gpu(g, &g.args, c.sub_shown.as_slice()))),
+                (None, Some(g)) => (&g.out, Some(Culled::Cpu(g, c.sub_placed.as_slice()))),
+                (None, None) => (&s.instances, None),
+            };
+            (s, culled)
+        });
+        let mut bound = usize::MAX;
+        for mode in 0..4u8 {
+            // Each mode its own pipelines (the cache below is by cull and kind, not mode).
+            let mut pipe = usize::MAX;
+            pass.set_vertex_buffer(1, zone_inst.slice(..));
+            pass.set_vertex_buffer(0, self.vertices.slice(..));
+            pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint16);
+            for d in self.draws.iter().filter(|d| d.mode == mode) {
+                self.draw_scenery_pipes(pass, d, mode, &mut bound, &mut pipe, zone_args, false, true);
+            }
+            if let Some((s, (inst, args))) = &sub {
+                pass.set_vertex_buffer(1, inst.slice(..));
+                pass.set_vertex_buffer(0, s.vertices.slice(..));
+                pass.set_index_buffer(s.indices.slice(..), wgpu::IndexFormat::Uint16);
+                for d in s.draws.iter().filter(|d| d.mode == mode) {
+                    self.draw_scenery_pipes(pass, d, mode, &mut bound, &mut pipe, *args, false, true);
+                }
+            }
         }
     }
 
@@ -5287,6 +6897,7 @@ impl ZoneRenderer {
             pass.set_vertex_buffer(0, skin.vertices.slice(..));
             let shown = |wep: u8| wep == NO_WEP || a.hidden_weps & (1 << wep) == 0;
             pass.set_pipeline(&self.skin_pipeline);
+            pass.set_bind_group(3, self.gear_group(gpu, a), &[]);
             for (tex, range, wep) in &a.draws {
                 if shown(*wep) {
                     pass.set_bind_group(1, &a.textures[*tex], &[]);
@@ -5304,7 +6915,7 @@ impl ZoneRenderer {
                     bytemuck::cast_slice(&[s.u, s.v, shine_wrap(), 0.0, s.tf[0], s.tf[1], s.tf[2], s.tf[3]]),
                 );
                 pass.set_pipeline(&self.shine_pipeline);
-                pass.set_bind_group(3, self.shine_group(gpu, skin), &[so as u32]);
+                pass.set_bind_group(3, self.shine_group(gpu, a, skin), &[so as u32]);
                 pass.set_bind_group(1, tex, &[]);
                 for (_, range, wep) in &a.draws {
                     if shown(*wep) {
@@ -5336,10 +6947,12 @@ impl ZoneRenderer {
         pipe: &mut usize,
         culled: Option<Culled>,
     ) {
-        self.draw_scenery_pipes(pass, d, mode, bound, pipe, culled, false)
+        self.draw_scenery_pipes(pass, d, mode, bound, pipe, culled, false, false)
     }
 
-    /// `furn`: the furniture pipelines for a blended mode (depth writes on, no bias).
+    /// `furn`: the furniture pipelines for a blended mode (depth writes on, no bias). `flip`: drawn through a mirror
+    /// (which turns every face's winding round): both sides of every face.
+    #[allow(clippy::too_many_arguments)]
     fn draw_scenery_pipes(
         &self,
         pass: &mut wgpu::RenderPass,
@@ -5349,6 +6962,7 @@ impl ZoneRenderer {
         pipe: &mut usize,
         culled: Option<Culled>,
         furn: bool,
+        flip: bool,
     ) {
         let furn = furn && mode >= 2;
         let runs = d.runs();
@@ -5375,6 +6989,10 @@ impl ZoneRenderer {
             if !live(k) {
                 continue;
             }
+            // The cull modes: none, back, front (the pipelines' `culls`). Through the mirror both sides draw: the
+            // scenery is open shells, and seen from under the water a bank's back faces stand for the earth inside it
+            // (culled, the sky showed through the reflection's shores).
+            let c = if flip { 0 } else { c };
             let want = if bump.is_some() {
                 8 + c
             } else if furn {
@@ -5430,6 +7048,87 @@ fn neural_device(adapter: &wgpu::Adapter, desc: &wgpu::DeviceDescriptor) -> Opti
         }
     }
 }
+
+/// ActorGpu::pose_key: everything a GPU pose is made from.
+fn pose_key(
+    ch: &std::sync::Arc<crate::dat::character::Character>,
+    layers: &[anim::JobLayer],
+    over: [f32; 2],
+    model: Mat4,
+    look: Option<anim::HeadLook>,
+    grips: &[(u16, u16)],
+    hidden_weps: u16,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    let mut floats = |v: &[f32]| v.iter().for_each(|f| f.to_bits().hash(&mut h));
+    floats(&model.to_cols_array());
+    floats(&over);
+    for l in layers {
+        floats(&[l.frame, l.weight]);
+    }
+    if let Some(k) = look {
+        floats(&[k.weight, k.drop]);
+        [k.point, k.p3, k.p4.1].iter().for_each(|p| floats(&p.to_array()));
+    }
+    for l in layers {
+        match l.src {
+            anim::AnimSrc::Model(i) => (0usize, i).hash(&mut h),
+            anim::AnimSrc::File(f, i) => (std::sync::Arc::as_ptr(f) as usize, i).hash(&mut h),
+        }
+        (l.start, l.over).hash(&mut h);
+    }
+    (std::sync::Arc::as_ptr(ch) as usize, look.map(|k| (k.bones, k.two)), grips, hidden_weps).hash(&mut h);
+    h.finish()
+}
+
+/// The zone shader's group 0 (zone.wgsl): uniforms, point lights, areas, door parts, sway deltas, lamp shadows, then
+/// the Dynamic shadows' uniform, maps and comparison and the characters' map (`world`'s, or `off`'s in their place),
+/// then the Indirect Light's probes, the Dynamic shadows' near map and the lamps' maps, and the cloud shadows' noise
+/// (`cloud`, the sky clouds' once made, else `off`'s stand-in).
+#[allow(clippy::too_many_arguments)]
+fn globals_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    buffers: [&wgpu::Buffer; 5],
+    world: Option<&worldshadow::WorldShadow>,
+    (lamps, lamp_off): (Option<&lampshadow::LampShadows>, &wgpu::Buffer),
+    off: &worldshadow::Off,
+    clamp: &wgpu::Sampler,
+    probes: &probes::Probes,
+    cloud: Option<&wgpu::TextureView>,
+) -> wgpu::BindGroup {
+    let (uniform, near, far, chars, own) = match world {
+        Some(w) => (&w.uniform, &w.maps[0], w.far(), &w.chars, w.near.as_ref().map_or(&off.map, |n| &n.0)),
+        None => (&off.uniform, &off.maps, &off.maps, &off.map, &off.map),
+    };
+    let (lamp_uniform, lamp_maps) = lamps.map_or((lamp_off, &off.maps), |l| (&l.uniform, &l.array));
+    let mut entries: Vec<wgpu::BindGroupEntry> = buffers
+        .iter()
+        .enumerate()
+        .map(|(k, b)| wgpu::BindGroupEntry { binding: k as u32, resource: b.as_entire_binding() })
+        .collect();
+    entries.extend([
+        wgpu::BindGroupEntry { binding: 5, resource: lamp_uniform.as_entire_binding() },
+        wgpu::BindGroupEntry { binding: 6, resource: uniform.as_entire_binding() },
+        wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(near) },
+        wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(far) },
+        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&off.cmp) },
+        // '#' placements' stage 0: the scenery sampler clamped.
+        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(clamp) },
+        wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(chars) },
+        wgpu::BindGroupEntry { binding: 12, resource: probes.uniform.as_entire_binding() },
+        wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(&probes.view) },
+        wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::TextureView(own) },
+        wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(lamp_maps) },
+        wgpu::BindGroupEntry { binding: 16, resource: wgpu::BindingResource::TextureView(cloud.unwrap_or(&off.cloud)) },
+        wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Sampler(&off.cloud_samp) },
+    ]);
+    device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("globals"), layout, entries: &entries })
+}
+
+/// The zone shader (zone.wgsl) with the cloud shadows' cover (cloud_shadow.wgsl) after it.
+pub const ZONE_WGSL: &str = concat!(include_str!("zone.wgsl"), include_str!("cloud_shadow.wgsl"));
 
 pub fn depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     device
@@ -5507,7 +7206,21 @@ pub fn render_pngs_post(
     let gpu = Gpu::headless()?;
     // A plain (not sRGB) target: the scene is written and blended in gamma space, as D3D8 did; its bytes are the PNG's.
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let mut renderer = ZoneRenderer::new(&gpu, scene, format);
+    // FFXI_EG_TONE_MAPPING=1|2 (ours): the scene drawn into Tone Mapping's float target and mapped to the frame by the
+    // scaling pass with Neutral or Filmic, as the client does (render/tonemap.rs).
+    // FFXI_EG_TONE_EXPOSURE / FFXI_EG_TONE_WHITE: its Exposure and White Point in percent.
+    let tone = crate::enhanced::Enhanced::from_env().map_or(tonemap::Tone::from(0), |e| {
+        let e = e.gated(crate::enhanced::Caps::running());
+        tonemap::Tone { curve: e.tone_mapping, exposure: e.tone_exposure, white: e.tone_white }
+    });
+    let hdr = tonemap::op(tone.curve) > 0.0;
+    let scene_format = if hdr { tonemap::HDR_FORMAT } else { format };
+    let mut renderer = ZoneRenderer::new(&gpu, scene, scene_format);
+    // FFXI_WORLD_SHADOWS=1|2 (ours): world sun shadows at Low / High (render/worldshadow.rs); FFXI_WS_REDRAW draws
+    // their maps every frame (their cost when the cache refreshes).
+    if let Some(level) = std::env::var("FFXI_WORLD_SHADOWS").ok().and_then(|v| v.parse::<u32>().ok()) {
+        renderer.prepare_world_shadow(&gpu, level);
+    }
     let actors = setup(&gpu, &mut renderer);
     let actor_refs: Vec<&ActorGpu> = actors.iter().collect();
     let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -5522,9 +7235,133 @@ pub fn render_pngs_post(
             | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
-    let view = target.create_view(&Default::default());
-    let depth = depth_view(&gpu.device, width, height);
+    let out_view = target.create_view(&Default::default());
     let row = (width * 4).div_ceil(256) * 256;
+    // FFXI_FSR1=1..4 / FFXI_CATROM=1..4 (ours): the scene drawn at that quality's render size (render/fsr1.rs) and
+    // scaled to the frame by FSR 1 (RCAS at FFXI_FSR1_SHARP percent, default 50) or by the plain Catmull-Rom
+    // scaling pass, as the client does; the frames compare the two with a native one.
+    let env_q = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok()).filter(|q| (1..=4).contains(q));
+    let up = env_q("FFXI_FSR1").map(|q| (q, true)).or_else(|| env_q("FFXI_CATROM").map(|q| (q, false)));
+    let sharp = std::env::var("FFXI_FSR1_SHARP").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(50);
+    // FFXI_FSR3=0..4 (ours): FSR 3.1 at that quality (0 Native AA), FFXI_FSR3_FRAMES (default 32) jittered frames
+    // of the still camera accumulated, the last one written; sharpness FFXI_FSR1_SHARP. FFXI_UPSCALER: another temporal
+    // upscaler in its place at that quality (config `upscaler`: 2 the external engine, 4 DLSS).
+    let fsr3_q = std::env::var("FFXI_FSR3").ok().and_then(|v| v.parse::<u32>().ok()).filter(|q| *q <= 4);
+    let fsr3_frames = std::env::var("FFXI_FSR3_FRAMES").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(32).max(1);
+    // FFXI_SWAY_STEP=T: the renderer clock (from FFXI_SWAY_TICKS) moves T ticks a frame through FSR 3.1's frames, so
+    // the written frame is the last of a swaying run (one run a frame makes a sequence: FFXI_FSR3_FRAMES N, N + 1, ...).
+    // It moves the grass, the sky and part animation; mesh sway stays at FFXI_SWAY_TICKS.
+    let sway_step = std::env::var("FFXI_SWAY_STEP").ok().and_then(|v| v.parse::<f32>().ok());
+    let up_kind = std::env::var("FFXI_UPSCALER")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|k| upscale::temporal(*k))
+        .unwrap_or(1);
+    // DLSS for a shot needs NGX running now: no plainly scaled frame passed off as DLSS.
+    if fsr3_q.is_some() && up_kind == upscale::dlss::DLSS {
+        upscale::dlss::status().map_err(|e| anyhow::anyhow!("DLSS: {e}"))?;
+        if !upscale::dlss::runtime_present() {
+            anyhow::bail!(
+                "DLSS: no runtime in {} (choose DLSS in the client once to download it)",
+                upscale::dlss::runtime_dir().display()
+            );
+        }
+    }
+    let mut fsr3 = fsr3_q.map(|_| upscale::Upscale::new(&gpu));
+    let mut scale = (up.is_some() || fsr3.is_some() || hdr).then(|| scale::SceneScale::new(&gpu, format));
+    let (rw, rh) = match (up, fsr3_q) {
+        (_, Some(q)) => {
+            let r = upscale::render_size([width, height], q);
+            (r[0], r[1])
+        }
+        (Some((q, _)), None) => {
+            let r = fsr1::render_size([width, height], q);
+            (r[0], r[1])
+        }
+        (None, None) => (width, height),
+    };
+    // The texture LOD bias the client gives the upscalers (FFXI_LODBIAS=0: none, to compare).
+    if std::env::var("FFXI_LODBIAS").as_deref() != Ok("0") && (up.is_some_and(|u| u.1) || fsr3.is_some()) {
+        set_lod_bias(upscale::lod_bias(rw, width, fsr3.is_some()));
+    }
+    let (view, depth, scene_target) = match scale.as_mut() {
+        Some(s) => s.target(&gpu, [rw, rh], hdr),
+        None => (out_view.clone(), depth_view(&gpu.device, width, height), target.clone()),
+    };
+    // The scene's own view, for FSR 3.1.
+    let raw = scale.as_ref().and_then(|s| s.raw_view()).unwrap_or_else(|| view.clone());
+    let mut scale_up = |encoder: &mut wgpu::CommandEncoder, upscaled: Option<(&wgpu::TextureView, [u32; 2])>| {
+        if let Some(s) = scale.as_mut() {
+            let fsr1 = up.and_then(|(_, fsr)| fsr.then_some(sharp));
+            s.blit(&gpu, encoder, &out_view, [width, height], [1.0; 3], None, false, 0, fsr1, upscaled, tone);
+        }
+    };
+    let out_size = [width, height];
+    let (width, height) = (rw, rh);
+    // The scene effects their FFXI_ switches turn on (render/scenefx.rs), over the frame after the post step (and in
+    // FFXI_BENCH's frames, so their cost is in its times).
+    let fx_want = scenefx::Want::from_env();
+    // FFXI_VOLUMETRIC_FOG's frames are in FFXI_WEATHER's weather (the number or the tag), the mist drifted to
+    // FFXI_VOL_CLOCK seconds (37 by default: the same picture each run); FFXI_VOL_TURN: the camera's eased turning
+    // (radians a second) the halos fade by, for frame sequences.
+    let vol_tag = std::env::var("FFXI_WEATHER")
+        .ok()
+        .map(|v| v.parse::<u16>().map_or(v.clone(), |n| crate::dat::weather::weather_tag(n).to_string()))
+        .unwrap_or_default();
+    let vol_clock = std::env::var("FFXI_VOL_CLOCK").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(37.0);
+    let vol_turn = std::env::var("FFXI_VOL_TURN").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let mut scene_fx = fx_want.any().then(|| scenefx::SceneFx::new(scene_format));
+    if let Some(fx) = scene_fx.as_mut() {
+        fx.prepare(&gpu, fx_want, [width, height]);
+        // FFXI_WET_GROUND's frames are soaked, the ripples caught at a fixed moment (the same picture each run).
+        fx.set_rain(rain::Wetness::soaked(1.3));
+        // FFXI_WEATHER_PARTICLES's frames show the kind FFXI_WEATHER (the weather's number or tag, as zone-shot's
+        // --weather) brings, in full, at a fixed moment, lit by the first frame's light.
+        let weather = std::env::var("FFXI_WEATHER").ok().and_then(|v| {
+            v.parse::<u16>().ok().or_else(|| crate::dat::weather::table_find(0, v.as_bytes().try_into().ok()?))
+        });
+        if let Some((kind, heavy)) = weather.and_then(weatherfx::kind_of).filter(|_| fx_want.air.any()) {
+            let mut air = weatherfx::Air::full(kind, heavy, 37.0);
+            if let Some(l) = frames.first().and_then(|f| f.2.as_ref()) {
+                air.light = weatherfx::light_of(l);
+            }
+            air.kinds[kind].density *= weatherfx::strength_share(fx_want.air.strength);
+            fx.set_air(air);
+        }
+        // FFXI_BENCH's frames have no lamp scan: the volume's worst case, every halo it draws, round the target.
+        if fx_want.vol != 0
+            && let Some((camera, ..)) = frames.first()
+        {
+            let ring = (0..volfog::NEAREST).map(|k| {
+                let a = k as f32 * 2.399_963;
+                let r = 4.0 + 1.5 * k as f32;
+                volfog::Source::of(camera.target + Vec3::new(a.cos() * r, -3.0, a.sin() * r), 0x8060_80a0, 1.0, 12.0)
+            });
+            fx.set_volume(&volfog::Volume::full(
+                &vol_tag,
+                fx_want.vol,
+                &ring.collect::<Vec<_>>(),
+                camera.eye,
+                vol_clock,
+            ));
+        }
+    }
+    // FFXI_SKY_CLOUDS=1|2: the sky's clouds (render/clouds.rs) in FFXI_WEATHER's weather (the number or the tag) in
+    // full, the wind at FFXI_SKY_CLOCK seconds (60 by default: the same picture each run). FFXI_SKY_AMOUNT and
+    // FFXI_SKY_ZONE (the wind's direction) as the client has them.
+    if let Some(strength) =
+        std::env::var("FFXI_SKY_CLOUDS").ok().and_then(|v| v.parse::<u32>().ok()).filter(|n| *n != 0)
+    {
+        let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
+        let mut sky =
+            clouds::Sky::full(&vol_tag, num("FFXI_SKY_ZONE", 100.0) as u16, strength, num("FFXI_SKY_CLOCK", 60.0));
+        sky.amount(num("FFXI_SKY_AMOUNT", 100.0) as u32);
+        // FFXI_CLOUD_SHADOWS=1: their shadows too (with the world shadows on).
+        if std::env::var("FFXI_CLOUD_SHADOWS").is_ok_and(|v| v != "0") {
+            sky = sky.with_shadows();
+        }
+        renderer.set_clouds(&gpu, sky);
+    }
     // FFXI_BENCH=N: the first view N more times after a warm-up, its time a frame printed (GPU-bound offscreen).
     if let (Some(n), Some((camera, _, lighting))) =
         (std::env::var("FFXI_BENCH").ok().and_then(|v| v.parse::<u32>().ok()), frames.first())
@@ -5536,6 +7373,13 @@ pub fn render_pngs_post(
             .features()
             .contains(wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
         let n = n.min(2048);
+        // FFXI_REFLECTIONS=1 / FFXI_EG_WATER: the water in the bench's frames too, as zone-shot draws it.
+        let refl = std::env::var("FFXI_REFLECTIONS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0) > 0;
+        let caps = crate::enhanced::Caps::detect(&gpu.adapter.get_info());
+        let water = crate::enhanced::Enhanced::from_env().map_or(0, |e| e.gated(caps).water);
+        if refl || water > 0 {
+            renderer.prepare_reflections(&gpu, refl, water);
+        }
         let qs = ts.then(|| {
             gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
                 label: Some("bench"),
@@ -5543,7 +7387,7 @@ pub fn render_pngs_post(
                 count: n * 2,
             })
         });
-        let run = |k: u32, timed: bool| -> Result<(f32, Option<f32>)> {
+        let mut run = |k: u32, timed: bool| -> Result<(f32, Option<f32>)> {
             let t = std::time::Instant::now();
             for f in 0..k {
                 let mut encoder = gpu.device.create_command_encoder(&Default::default());
@@ -5551,7 +7395,45 @@ pub fn render_pngs_post(
                 if let Some(q) = q {
                     encoder.write_timestamp(q, f * 2);
                 }
-                renderer.render(&gpu, &mut encoder, &view, &depth, camera, width as f32 / height as f32, &actor_refs);
+                let aspect = width as f32 / height as f32;
+                // FSR 3.1 (FFXI_FSR3): the jittered frame, its snapshots and the upscaler, as the shot does.
+                let mut cam = **camera;
+                if let (Some(f), Some(q)) = (fsr3.as_mut(), fsr3_q) {
+                    cam.jitter = f.begin(&gpu, out_size, q, scene_format, true).1;
+                    renderer.snaps = f.targets.as_ref().map(|t| {
+                        (scene_target.clone(), [t.snap_opaque.clone(), t.snap_blend.clone(), t.snap_pre_fx.clone()])
+                    });
+                    renderer.motion_target = f.motion_target().map(|mut m| {
+                        m.vp = cam.steady().view_proj(aspect);
+                        m.prev_vp = m.vp;
+                        m
+                    });
+                }
+                renderer.render(&gpu, &mut encoder, &view, &depth, &cam, aspect, &actor_refs);
+                if refl || water > 0 {
+                    renderer.render_reflections(
+                        &gpu,
+                        &mut encoder,
+                        &view,
+                        Some(&scene_target),
+                        &depth,
+                        &cam,
+                        aspect,
+                        &actor_refs,
+                    );
+                }
+                if let Some((scene, s)) = renderer.snaps.as_ref().filter(|_| fsr3.is_some()) {
+                    upscale::snap(&mut encoder, scene, &s[2]);
+                }
+                if let Some(fx) = &scene_fx {
+                    let frame = renderer.fx_frame(&cam, aspect);
+                    fx.draw(&gpu, &mut encoder, &view, &depth, &frame);
+                }
+                let out = fsr3.as_mut().and_then(|f| {
+                    f.frame_camera = Some(upscale::FrameCamera { camera: cam, aspect });
+                    f.run(&gpu, &mut encoder, &raw, &depth, up_kind, sharp, 0, false)
+                });
+                scale_up(&mut encoder, out.as_ref().map(|(v, sz)| (v, *sz)));
                 if let Some(q) = q {
                     encoder.write_timestamp(q, f * 2 + 1);
                 }
@@ -5600,30 +7482,91 @@ pub fn render_pngs_post(
         if let Some(c) = &renderer.cpu_cull {
             println!("cull (CPU): {} instances drawn", c.drawn());
         }
+        if let Some((st, redrawn)) = renderer.world_shadow_stats() {
+            println!("world shadows: strength {st:.2}, {redrawn} cascades drawn in the last frame");
+        }
     }
+    // Every pass of a camera starts from the same clock, so a stepped run ends at the same tick each time.
+    let sway_base = renderer.now;
     for (camera, path, lighting) in frames {
         renderer.lighting = *lighting;
         let readback = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
-            size: (row * height) as u64,
+            size: (row * out_size[1]) as u64,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
         renderer.update_leak(&gpu, camera, width as f32 / height as f32);
+        let aspect = width as f32 / height as f32;
+        // FSR 3.1: the frames before the written one, each jittered, accumulated into the upscaler's history.
+        let mut jittered = **camera;
+        if let (Some(f), Some(q)) = (fsr3.as_mut(), fsr3_q) {
+            for k in 0..fsr3_frames {
+                if let Some(s) = sway_step {
+                    renderer.now = sway_base + k as f32 * s;
+                }
+                let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                let (_, jitter) = f.begin(&gpu, out_size, q, scene_format, true);
+                jittered.jitter = jitter;
+                renderer.snaps = f.targets.as_ref().map(|t| {
+                    (scene_target.clone(), [t.snap_opaque.clone(), t.snap_blend.clone(), t.snap_pre_fx.clone()])
+                });
+                renderer.motion_target = f.motion_target().map(|mut m| {
+                    m.vp = jittered.steady().view_proj(aspect);
+                    m.prev_vp = m.vp;
+                    m
+                });
+                if k + 1 == fsr3_frames {
+                    break;
+                }
+                renderer.render(&gpu, &mut encoder, &view, &depth, &jittered, aspect, &actor_refs);
+                if let Some((scene, s)) = &renderer.snaps {
+                    upscale::snap(&mut encoder, scene, &s[2]);
+                }
+                f.frame_camera = Some(upscale::FrameCamera { camera: jittered, aspect });
+                f.run(&gpu, &mut encoder, &raw, &depth, up_kind, sharp, 0, false);
+                gpu.queue.submit([encoder.finish()]);
+                f.after_submit(&gpu);
+            }
+        }
+        let camera = &&jittered;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.render(&gpu, &mut encoder, &view, &depth, camera, width as f32 / height as f32, &actor_refs);
         renderer.render_refraction(
             &gpu,
             &mut encoder,
             &view,
-            Some(&target),
+            Some(&scene_target),
             &depth,
             camera,
             width as f32 / height as f32,
             &actor_refs,
         );
         // An error (a GPU short of what the pass needs) stops before the frame is written over an older one.
-        post(&gpu, &mut encoder, (&view, &target), &depth, camera, lighting.as_ref(), &mut renderer)?;
+        post(&gpu, &mut encoder, (&view, &scene_target), &depth, camera, lighting.as_ref(), &mut renderer)?;
+        // FSR 3.1: the snapshot before the effects, as the client takes it.
+        if let Some((scene, s)) = renderer.snaps.as_ref().filter(|_| fsr3.is_some()) {
+            upscale::snap(&mut encoder, scene, &s[2]);
+        }
+        if let Some(fx) = &mut scene_fx {
+            if fx_want.vol != 0 {
+                let src = &renderer.halo_sources;
+                let mut v = volfog::Volume::full(&vol_tag, fx_want.vol, src, camera.eye, vol_clock);
+                v.turn = vol_turn;
+                fx.set_volume(&v);
+            }
+            let frame = renderer.fx_frame(camera, width as f32 / height as f32);
+            fx.draw(&gpu, &mut encoder, &view, &depth, &frame);
+        }
+        let out = fsr3.as_mut().and_then(|f| {
+            f.frame_camera = Some(upscale::FrameCamera { camera: **camera, aspect });
+            f.run(&gpu, &mut encoder, &raw, &depth, up_kind, sharp, 0, false)
+        });
+        if fsr3_q.is_some() && up_kind == upscale::dlss::DLSS && out.is_none() {
+            anyhow::bail!("DLSS gave no frame (see the log)");
+        }
+        scale_up(&mut encoder, out.as_ref().map(|(v, sz)| (v, *sz)));
+        let (width, height) = if up.is_some() || fsr3.is_some() { (out_size[0], out_size[1]) } else { (width, height) };
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &target,
@@ -5720,8 +7663,217 @@ mod faded_tests {
         }
     }
 
-    /// An empty zone builds its globals (the lamp shadow maps bound in them) and renders a frame with a lamp shadow
-    /// set, without validation errors.
+    /// A one-bone character of one untextured quad, a yalm wide and two tall.
+    fn quad() -> crate::dat::character::Character {
+        use crate::dat::character::{Bone, Corner, Group, Influence, MeshPart, Skeleton};
+        let v = |x: f32, y: f32| {
+            vec![Influence { bone: 0, pos: glam::Vec3::new(x, y, 0.0), normal: glam::Vec3::Z, weight: 1.0 }]
+        };
+        let c = |vertex: u16| Corner { vertex, uv: [0.5; 2] };
+        let group = Group {
+            texture: String::new(),
+            triangles: vec![[c(0), c(1), c(2)], [c(0), c(2), c(3)]],
+            light: 1.0,
+            part: 0,
+            shine: Default::default(),
+        };
+        crate::dat::character::Character {
+            skeleton: Skeleton {
+                name: String::new(),
+                bones: vec![Bone { parent: 0, term: 0, rot: glam::Quat::IDENTITY, pos: glam::Vec3::ZERO }],
+                points: Vec::new(),
+                point_rots: Vec::new(),
+                look_limits: [[0.0; 3]; 2],
+                boxes: Vec::new(),
+                spheres: Vec::new(),
+            },
+            parts: vec![MeshPart {
+                name: String::new(),
+                mirrored: false,
+                vertices: vec![v(-0.5, 0.0), v(0.5, 0.0), v(0.5, -2.0), v(-0.5, -2.0)],
+                groups: vec![group],
+                cloth: false,
+                sim: None,
+                hides: 0,
+            }],
+            textures: Vec::new(),
+            animations: Vec::new(),
+            size_info: [0xFF; 4],
+            motions: Default::default(),
+            schedulers: Vec::new(),
+            files: Vec::new(),
+            part_files: Vec::new(),
+            cib: [-1; 3],
+            ranged: -1,
+            pc: None,
+            mount: None,
+            init_hidden: Default::default(),
+            grips: [None; 2],
+            blur: None,
+            env: None,
+            log: Vec::new(),
+            packed: None,
+            skin: None,
+        }
+    }
+
+    /// Grass around the camera draws, and its sway into the upscaler's motion, without validation errors; off, nothing
+    /// is kept.
+    #[test]
+    fn zone_renders_with_grass() {
+        let Ok(gpu) = super::Gpu::headless() else { return };
+        let scene = crate::dat::zone::ZoneScene {
+            regions: vec![],
+            collision: None,
+            placements: vec![],
+            meshes: vec![],
+            textures: vec![],
+            warnings: vec![],
+            light_keys: vec![],
+            paths: Default::default(),
+            camera_lists: Default::default(),
+            list_base: 0,
+            sway: Default::default(),
+            bumps: vec![],
+        };
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = super::ZoneRenderer::new(&gpu, &scene, format);
+        let target = |format| {
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+        };
+        let tex = target(format);
+        let depth = super::depth_view(&gpu.device, 64, 64);
+        let camera = super::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: glam::Vec3::new(8.0, -2.0, 2.0),
+            target: glam::Vec3::new(8.0, 0.0, 10.0),
+            up: glam::Vec3::NEG_Y,
+            fov_y: 1.0,
+        };
+        let shape = super::grass::Shape::of(100, 100, 1.0, 1.0);
+        // The blades alone, then with two plants (one can't be read), then off.
+        let mut plants = crate::grasslib::DEFAULT;
+        (plants[6], plants[7]) = (100, 100);
+        for (setting, shares) in [(3, crate::grasslib::DEFAULT), (1, plants), (0, plants)] {
+            let look = super::grass::Look { setting, range: 0, shares, shape };
+            let source = || super::grass::Source {
+                field: Box::new(|| Ok(crate::grass::test_meadow())),
+                plant: Box::new(|i| {
+                    anyhow::ensure!(i == 6, "no plant");
+                    let mip = |k: u32| vec![200u8; ((crate::grasslib::SIDE >> k).pow(2) * 4) as usize];
+                    Ok(vec![(0..crate::grasslib::MIPS).map(mip).collect(); 2])
+                }),
+            };
+            r.prepare_grass(&gpu, &look, 1, camera.eye, true, source);
+            let there = r.grass.as_ref().map(|g| g.there());
+            assert_eq!(there, (setting != 0).then(|| if setting == 1 { vec![6] } else { vec![] }));
+            let drawn = r.grass_stats(&camera, 1.0).map(|s| s.2);
+            assert_eq!(drawn.is_some_and(|n| n > 0), setting != 0, "{setting}: {drawn:?}");
+            r.motion_target = Some(super::upscale::MotionTarget {
+                view: target(super::upscale::OBJECT_MOTION_FORMAT).create_view(&Default::default()),
+                vp: camera.view_proj(1.0),
+                prev_vp: camera.view_proj(1.0),
+                size: [64, 64],
+            });
+            // Nobody posed: the sway's motion does not wait for an actor.
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            for now in [100.0, 101.0] {
+                r.now = now;
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
+                gpu.queue.submit([enc.finish()]);
+            }
+            assert!(r.motion_prev.is_none());
+            assert_eq!(r.grass.as_ref().map(|g| g.motion_from()), (setting != 0).then_some(Some(100.0)));
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "{setting}: {err:?}");
+        }
+        assert!(r.grass.is_none());
+    }
+
+    /// The scenery's LOD instances (FUN_1017c9c0): a placement with all three meshes gets a band each; with both
+    /// distances 0 the medium one is left out (its band would read as "always") and only the low mesh draws past 0.
+    /// Every band's instance is culled by the high mesh's box.
+    #[test]
+    fn lod_bands_and_boxes() {
+        use crate::dat::zone::{Mmb, Model, Placement, Vertex};
+        let mesh = |name: &str, half: f32| Mmb {
+            name: name.into(),
+            min: [-half; 3],
+            max: [half; 3],
+            models: vec![Model {
+                texture: String::new(),
+                blending: 0,
+                vertices: [[-half, -half, -half], [half, half, half], [half, -half, half]]
+                    .map(|pos| Vertex { pos, normal: [0.0, -1.0, 0.0], color: !0, uv: [0.0; 2], delta: [0.0; 3] })
+                    .to_vec(),
+                indices: vec![0, 1, 2],
+                strip: false,
+            }],
+            animated: false,
+            mesh_type: 0,
+        };
+        let place = |lod: [f32; 2]| Placement {
+            name: "rock_h".into(),
+            translate: [0.0; 3],
+            rotate: [0.0; 3],
+            scale: [1.0; 3],
+            lights: [0; 4],
+            link: 0,
+            area: 0,
+            id: 0,
+            lod,
+            world: false,
+            own_dist: None,
+            normalize: false,
+            deferred: false,
+        };
+        let scene = |lod: [f32; 2]| crate::dat::zone::ZoneScene {
+            regions: vec![],
+            collision: None,
+            placements: vec![place(lod)],
+            meshes: vec![mesh("rock_h", 8.0), mesh("rock_m", 4.0), mesh("rock_l", 1.0)],
+            textures: vec![],
+            warnings: vec![],
+            light_keys: vec![],
+            paths: Default::default(),
+            camera_lists: Default::default(),
+            list_base: 0,
+            sway: Default::default(),
+            bumps: vec![],
+        };
+        let bands = |lod: [f32; 2]| -> Vec<[f32; 2]> {
+            super::ZoneGeometry::build(&scene(lod)).matrices.iter().map(|i| [i.band[0], i.band[1]]).collect()
+        };
+        assert_eq!(bands([10.0, 20.0]), [[-1.0, 100.0], [100.0, 400.0], [400.0, f32::MAX]]);
+        // The larger of the two is the far one.
+        assert_eq!(bands([20.0, 10.0]), [[-1.0, 400.0], [400.0, 400.0], [400.0, f32::MAX]]);
+        assert_eq!(bands([0.0, 20.0]), [[-1.0, 0.0], [0.0, 400.0], [400.0, f32::MAX]]);
+        assert_eq!(bands([0.0, 0.0]), [[-1.0, 0.0], [0.0, f32::MAX]]);
+        // A first distance below zero and larger in size: far² (tested first) ends the high mesh's band.
+        assert_eq!(bands([-10.0, 5.0]), [[-1.0, 25.0], [25.0, 25.0], [25.0, f32::MAX]]);
+        // A NaN first distance fails both compares: the high mesh at any distance. A NaN second leaves the first.
+        assert_eq!(bands([f32::NAN, 5.0]), [[0.0, 0.0]]);
+        assert_eq!(bands([10.0, f32::NAN]), [[-1.0, 100.0], [100.0, 100.0], [100.0, f32::MAX]]);
+        // A high mesh with nothing to draw: each instance is culled by its own mesh's box.
+        let mut bare = scene([10.0, 20.0]);
+        bare.meshes[0].models[0].indices.clear();
+        assert_eq!(super::ZoneGeometry::build(&bare).cull.half_extents(), vec![[0.0; 3], [4.0; 3], [1.0; 3]]);
+        let geo = super::ZoneGeometry::build(&scene([10.0, 20.0]));
+        assert_eq!(geo.cull.half_extents(), vec![[8.0; 3]; 3]);
+    }
+
+    /// An empty zone renders at every Shadows level with a character drawn into a lamp's shadow map, the maps made,
+    /// bound and dropped again, without validation errors.
     #[test]
     fn zone_renders_with_lamp_shadows() {
         let Ok(gpu) = super::Gpu::headless() else { return };
@@ -5741,7 +7893,6 @@ mod faded_tests {
         };
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut r = super::ZoneRenderer::new(&gpu, &scene, format);
-        r.lamp_shadows = vec![(0, glam::Mat4::IDENTITY, glam::Vec3::ZERO)];
         let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
@@ -5760,12 +7911,340 @@ mod faded_tests {
             up: glam::Vec3::NEG_Y,
             fov_y: 1.0,
         };
-        let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
-        gpu.queue.submit([enc.finish()]);
-        let err = pollster::block_on(scope.pop());
-        assert!(err.is_none(), "{err:?}");
+        let light = super::lampshadow::Light {
+            slot: 3,
+            pos: glam::Vec3::new(1.0, -3.0, 0.0),
+            range: 8.0,
+            power: 10.0,
+            intensity: 10.0,
+        };
+        let caster =
+            super::lampshadow::Caster { id: 1, centre: glam::Vec3::NEG_Y, radius: 1.2, lights: [4, 0, 0, 0], pose: 1 };
+        let mut actor = r.new_skinned(&gpu, &quad());
+        for level in [1, 2, 3, 0] {
+            r.prepare_lamp_shadows(&gpu, level);
+            r.begin_poses();
+            r.pose_actor(&mut actor, &[crate::dat::character::BoneXf::IDENTITY], glam::Mat4::IDENTITY);
+            actor.lamp_mask = 0;
+            assert_eq!(r.lamp_shadow.as_ref().map_or(0, |l| l.slots()), super::lampshadow::slots(level));
+            if let Some(l) = &mut r.lamp_shadow {
+                l.atlas.update(&[light], &[caster], camera.eye, camera.view_proj(1.0), 1.0);
+                actor.lamp_mask = l.atlas.mask(1);
+                assert_eq!(actor.lamp_mask, 1);
+            }
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.upload_poses(&gpu, &mut enc);
+            assert!(actor.casts_shadow(u64::MAX) && r.pose_gpu.is_some());
+            r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[&actor]);
+            gpu.queue.submit([enc.finish()]);
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "level {level}: {err:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod dynamic_shadow_tests {
+    use glam::Vec3;
+
+    fn empty_scene() -> crate::dat::zone::ZoneScene {
+        crate::dat::zone::ZoneScene {
+            regions: vec![],
+            collision: None,
+            placements: vec![],
+            meshes: vec![],
+            textures: vec![],
+            warnings: vec![],
+            light_keys: vec![],
+            paths: Default::default(),
+            camera_lists: Default::default(),
+            list_base: 0,
+            sway: Default::default(),
+            bumps: vec![],
+        }
+    }
+
+    /// Outdoors at noon (a bright sun straight down), or indoors (a fixed light).
+    fn light(fixed: bool) -> crate::dat::weather::Lighting {
+        let dir = Vec3::new(0.3, 1.0, 0.2);
+        crate::dat::weather::Lighting {
+            dir,
+            diffuse: Vec3::ONE,
+            ambient: Vec3::splat(0.4),
+            actor_dir: dir,
+            actor_diffuse: Vec3::ONE,
+            actor_ambient: Vec3::splat(0.4),
+            fog: Vec3::ZERO,
+            fog_start: 100.0,
+            fog_end: 200.0,
+            clear: Vec3::ZERO,
+            sky: None,
+            area: Vec3::ZERO,
+            draw_dist: 100.0,
+            two: [dir, Vec3::ONE, -dir, Vec3::ZERO],
+            fixed,
+        }
+    }
+
+    /// Our character casting into its near map (needs the game's DATs): drawn and looked up without validation errors
+    /// at Medium and High, changing part of the frame but not its overall light, and none of it without a caster of
+    /// ours, at Low, or with a focus too large. Another character still shades ours.
+    #[test]
+    fn near_map_draws_our_character() {
+        let Ok(gpu) = super::Gpu::headless() else { return };
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let look = crate::dat::character::Look {
+            race: 1,
+            face: 2,
+            head: 18,
+            body: 21,
+            hands: 1,
+            legs: 1,
+            feet: 1,
+            main: 0,
+            sub: 0,
+            range: 0,
+        };
+        let Ok(ch) = crate::dat::character::load_character(&index, &look) else { return };
+        let ch = std::sync::Arc::new(ch);
+        let mut r = super::ZoneRenderer::new(&gpu, &empty_scene(), wgpu::TextureFormat::Rgba8Unorm);
+        r.lighting = Some(light(false));
+        r.shadow_level = 1.0;
+        r.char_shadows = true;
+        let camera = super::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(1.5, -1.6, 0.6),
+            target: Vec3::new(0.0, -1.2, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 1.0,
+        };
+        let mut actor = r.new_skinned(&gpu, &ch);
+        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+        let layers = super::anim::plain_layers(&ch, &idle);
+        let depth = super::depth_view(&gpu.device, 256, 256);
+        // Another, toward the light: the same body in the light's view, so its shadow covers ours.
+        let mut other = r.new_skinned(&gpu, &ch);
+        let up = super::worldshadow::direction(light(false).dir).unwrap() * -8.0;
+        let mut frame = |r: &mut super::ZoneRenderer, level: u32, ours: bool, radius: f32, two: bool| {
+            r.prepare_world_shadow(&gpu, level);
+            r.near_focus = Some((Vec3::new(0.0, -1.0, 0.0), radius));
+            actor.near_caster = ours;
+            let (tex, view) = super::scenefx::test_util::filled(&gpu, [256, 256], |_, _| [0, 0, 0, 255]);
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.begin_poses();
+            r.pose_actor_gpu(&mut actor, &ch, &layers, [0.0; 2], glam::Mat4::IDENTITY, None, &[]);
+            let at = glam::Mat4::from_translation(up);
+            r.pose_actor_gpu(&mut other, &ch, &layers, [0.0; 2], at, None, &[]);
+            r.upload_poses(&gpu, &mut enc);
+            let both = [&actor, &other];
+            r.render(&gpu, &mut enc, &view, &depth, &camera, 1.0, if two { &both } else { &both[..1] });
+            gpu.queue.submit([enc.finish()]);
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "level {level}: {err:?}");
+            super::scenefx::test_util::read(&gpu, &tex)
+        };
+        let sum = |px: &[[u8; 4]]| px.iter().map(|p| p[0] as f32 + p[1] as f32 + p[2] as f32).sum::<f32>();
+        // The first frame's mips: warm up.
+        frame(&mut r, 3, true, 1.2, false);
+        gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
+        for level in [2, 3] {
+            let (far, near) = (frame(&mut r, level, false, 1.2, false), frame(&mut r, level, true, 1.2, false));
+            let changed = far.iter().zip(&near).filter(|(a, b)| a != b).count();
+            assert!(changed > 100, "level {level}: {changed} pixels changed");
+            let (a, b) = (sum(&far), sum(&near));
+            assert!((a - b).abs() < 0.05 * a, "level {level}: {a} then {b}");
+            // The other's shadow stays where ours was erased: all of ours in the shade (its edges soft, the other 8
+            // units off: the sun's penumbra, zone.wgsl chars_lit_sheared).
+            let shaded = sum(&frame(&mut r, level, true, 1.2, true));
+            assert!(shaded < 0.97 * b, "level {level}: {b} then {shaded} under another's shadow");
+            assert!(frame(&mut r, level, true, 100.0, false) == far, "level {level}: too large a body");
+        }
+        assert!(frame(&mut r, 1, true, 1.2, false) == frame(&mut r, 1, false, 1.2, false), "Low has no near map");
+    }
+
+    /// An empty zone renders at every Shadows level, the characters' map drawn and bound, without validation errors;
+    /// the characters' map is offered outdoors only while the characters cast (config 0x3a) and poses are up.
+    #[test]
+    fn levels_render_and_hand_over() {
+        let Ok(gpu) = super::Gpu::headless() else { return };
+        let scene = empty_scene();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = super::ZoneRenderer::new(&gpu, &scene, format);
+        r.lighting = Some(light(false));
+        r.shadow_level = 1.0;
+        let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth = super::depth_view(&gpu.device, 8, 8);
+        let camera = super::Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(0.0, -2.0, 5.0),
+            target: Vec3::ZERO,
+            up: Vec3::NEG_Y,
+            fov_y: 1.0,
+        };
+        for level in [1, 2, 3, 0] {
+            r.prepare_world_shadow(&gpu, level);
+            r.char_shadows = true;
+            // No poses yet: no characters' map.
+            if r.pose_gpu.is_none() {
+                assert!(r.char_shadow_light(camera.target).is_none());
+            }
+            r.begin_poses();
+            r.poses.resize(64, [0.0; 4]);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.upload_poses(&gpu, &mut enc);
+            gpu.queue.submit([enc.finish()]);
+            let lit = r.char_shadow_light(camera.target);
+            assert_eq!(lit.is_some(), level > 0, "level {level}");
+            if let Some((m, st, room)) = lit {
+                assert!(st > 0.0 && !room);
+                assert_eq!(r.shadow_cover(camera.target), Some(m));
+                // The same map the depth pass draws: the level's size around the target.
+                let size = super::worldshadow::char_size(level);
+                let d = super::worldshadow::direction(light(false).dir).unwrap();
+                assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, size));
+            }
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
+            gpu.queue.submit([enc.finish()]);
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "level {level}: {err:?}");
+        }
+        // The near map: at Medium and High only, around our own character while it casts.
+        r.near_focus = Some((Vec3::ZERO, 1.2));
+        for level in [1, 2, 3] {
+            r.prepare_world_shadow(&gpu, level);
+            let ws = r.world_shadow.as_ref().unwrap();
+            assert_eq!(ws.near.as_ref().map_or(0, |n| n.1), super::worldshadow::near_size(level));
+            // No caster of ours among the actors: none.
+            assert!(r.near_map(ws, &[], 0).is_none());
+        }
+        // An area with a light of its own (a shop in a town) is left to retail's shadows; one without, and the
+        // zone's, take the Dynamic ones.
+        let shop = u32::from_le_bytes(*b"shop");
+        assert!(!r.area_lit(0) && !r.area_lit(shop));
+        r.area_keys = vec![shop];
+        r.set_area_lights(vec![None]);
+        assert!(!r.area_lit(shop));
+        r.set_area_lights(vec![Some(light(true))]);
+        assert!(r.area_lit(shop) && !r.area_lit(0));
+        r.prepare_world_shadow(&gpu, 2);
+        // Config 0x3a off: the scenery still casts, the characters don't.
+        r.char_shadows = false;
+        assert!(r.char_shadow_light(camera.target).is_none());
+        r.char_shadows = true;
+        // Dusk, dawn and a dim moon: the characters' map stays theirs, fading with the light; retail's shadows don't
+        // come back for those it covers.
+        for level in [0.0, 0.1] {
+            r.shadow_level = level;
+            let (m, st, room) = r.char_shadow_light(camera.target).expect("dim light still casts");
+            assert!(st < 0.1 && !room);
+            assert_eq!(r.shadow_cover(camera.target), Some(m));
+        }
+        let mut dim = light(false);
+        dim.diffuse = Vec3::splat(0.02);
+        r.lighting = Some(dim);
+        assert!(r.char_shadow_light(camera.target).is_some_and(|c| c.1 == 0.0));
+        r.lighting = Some(light(false));
+        r.shadow_level = 1.0;
+        // Indoors (a fixed light) the room's light casts the characters' map at every level, whatever its colour and
+        // the hour, from its direction under retail's silhouette rule at the flat indoor strength; the scenery casts
+        // nothing.
+        let mut room = light(true);
+        room.diffuse = Vec3::ZERO;
+        r.lighting = Some(room);
+        r.shadow_level = 0.0;
+        for level in [1, 2, 3] {
+            r.prepare_world_shadow(&gpu, level);
+            let (m, st, indoors) = r.char_shadow_light(camera.target).expect("room light casts");
+            assert!(indoors && st == super::worldshadow::INDOOR_STRENGTH, "level {level}");
+            let d = super::worldshadow::sun_direction(room.dir).unwrap();
+            let size = super::worldshadow::char_size(level);
+            assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, size));
+            assert_eq!(r.shadow_cover(camera.target), Some(m));
+            let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.render(&gpu, &mut enc, &tex.create_view(&Default::default()), &depth, &camera, 1.0, &[]);
+            gpu.queue.submit([enc.finish()]);
+            let err = pollster::block_on(scope.pop());
+            assert!(err.is_none(), "indoors, level {level}: {err:?}");
+            assert_eq!(r.world_shadow_stats().map(|s| s.0), Some(0.0), "level {level}: the scenery casts indoors");
+        }
+        // A lamp lighting our floor: the map falls away from it as retail's silhouette, and no lamp shadow beside it.
+        assert!(!r.lamp_shadows_fall());
+        let lamp = super::lampshadow::Light {
+            slot: 0,
+            pos: Vec3::new(0.0, -3.2, 0.0),
+            range: 11.0,
+            power: 5.0,
+            intensity: 6.0,
+        };
+        let at = Vec3::new(4.0, 0.0, 0.0);
+        r.step_room_light(&[lamp], [1, 0, 0, 0], at, None);
+        let d = super::worldshadow::RoomLight::new(lamp.pos - at).travel();
+        let (m, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
+        assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, super::worldshadow::char_size(3)));
+        // Outdoors the room's light is let go, and the lamps cast again.
+        r.lighting = Some(light(false));
+        r.step_room_light(&[lamp], [1, 0, 0, 0], at, Some(1.0));
+        assert!(r.lamp_shadows_fall() && r.room_light.is_none());
+        // Back indoors with the lamp not yet read back: from the room's light; the lamp's first frame settles on it,
+        // not a swing over from straight down.
+        r.lighting = Some(room);
+        r.step_room_light(&[], [0; 4], at, Some(1.0));
+        let (down, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
+        r.step_room_light(&[lamp], [1, 0, 0, 0], at, Some(1.0));
+        let (m, _, _) = r.char_shadow_light(camera.target).expect("room light casts");
+        assert_ne!(m, down);
+        assert_eq!(m, super::worldshadow::char_matrix(d, camera.target, super::worldshadow::char_size(3)));
+        // The moogle standing still while we walk about: its shadow falls along its own light all the way (the map's
+        // direction turns with ours, its shear with it), and ours casts unsheared.
+        let still = Vec3::new(-3.0, 0.0, 1.0);
+        r.step_room_casters(&[lamp], &[(9, [1, 0, 0, 0], still)], Some(1.0));
+        let own_light = |r: &super::ZoneRenderer| {
+            let map = r.char_light().unwrap().0;
+            let s = r.room_shear(9, 0.0);
+            (map / map.y + Vec3::new(s[0], 0.0, s[1])).normalize()
+        };
+        let first = own_light(&r);
+        assert!(first.angle_between(super::worldshadow::RoomLight::new(lamp.pos - still).travel()) < 1e-5);
+        let mut turned = 0.0f32;
+        for k in 0..120 {
+            let p = Vec3::new(4.0, 0.0, 4.0 - 8.0 * k as f32 / 120.0);
+            let map = r.char_light().unwrap().0;
+            r.step_room_light(&[lamp], [1, 0, 0, 0], p, Some(1.0));
+            turned = turned.max(r.char_light().unwrap().0.angle_between(map));
+            r.step_room_casters(&[lamp], &[(9, [1, 0, 0, 0], still)], Some(1.0));
+            assert!(own_light(&r).angle_between(first) < 1e-4, "frame {k}");
+        }
+        assert!(turned > 0.0);
+        assert_eq!(r.room_shear(1, 0.0), [0.0; 4], "one without its own light");
+        // Gone: dropped; outdoors all are let go.
+        r.step_room_casters(&[lamp], &[], Some(1.0));
+        assert!(r.room_casters.is_empty());
+        r.step_room_casters(&[lamp], &[(9, [1, 0, 0, 0], still)], Some(1.0));
+        r.lighting = Some(light(false));
+        r.step_room_casters(&[lamp], &[(9, [1, 0, 0, 0], still)], Some(1.0));
+        assert!(r.room_casters.is_empty() && r.room_shear(9, 0.0) == [0.0; 4]);
+        r.lighting = Some(room);
+        // Config 0x3a off: none indoors either.
+        r.char_shadows = false;
+        assert!(r.char_shadow_light(camera.target).is_none());
+        r.char_shadows = true;
+        r.prepare_world_shadow(&gpu, 0);
+        assert!(r.char_shadow_light(camera.target).is_none());
     }
 }
 
@@ -5854,5 +8333,197 @@ mod limits_tests {
         assert!(super::short_limits(&super::NEEDED).is_empty());
         let desktop = wgpu::Limits { max_storage_buffers_per_shader_stage: 16, ..Default::default() };
         assert!(super::short_limits(&super::wanted_limits(&desktop)).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod actor_shade_tests {
+    use super::*;
+
+    /// Windurst Woods at 7:48, clear: a fair-haired Tarutaru at Taraihi-Perunhi's spot (in the shade of the tree beside
+    /// her), World Shadows High when `shade`. The actor's pixels' luma (gamma space, sorted), told apart by a frame
+    /// without it; None without the game's DATs or a GPU.
+    fn actor_luma(shade: bool) -> Option<Vec<f32>> {
+        let cfg = crate::config::Config::load();
+        let index = crate::dat::DatIndex::open(&cfg.ffxi_dir()).ok()?;
+        let keys =
+            crate::dat::zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())).ok()?).ok()?;
+        let file = index.read(crate::dat::zone::file_id(241)).ok()?;
+        let scene = crate::dat::zone::load_scene(&keys, &file).ok()?;
+        let sky = crate::dat::weather::Sky::of_zone_file(&file);
+        let m = sky.minute(7.8 * 60.0);
+        let env = crate::dat::weather::ZoneWeather::parse(&file).ok()?.at("suny", m)?;
+        let look = crate::dat::character::Look {
+            race: 5,
+            face: 0,
+            head: 0,
+            body: 8,
+            hands: 8,
+            legs: 8,
+            feet: 8,
+            main: 0,
+            sub: 0,
+            range: 0,
+        };
+        let ch = std::sync::Arc::new(crate::dat::character::load_character(&index, &look).ok()?);
+        let gpu = Gpu::headless().ok()?;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = ZoneRenderer::new(&gpu, &scene, format);
+        r.lighting = Some(crate::dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0));
+        if shade {
+            r.prepare_world_shadow(&gpu, 2);
+        }
+        let camera = Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: Vec3::new(97.0, -6.4, -57.0),
+            target: Vec3::new(99.6, -5.7, -60.0),
+            up: Vec3::NEG_Y,
+            fov_y: 60f32.to_radians(),
+        };
+        if let Some(c) = scene.collision.as_ref() {
+            let list = crate::client::ground::Ground::from_collision(c, &scene.light_keys).camera_list(camera.eye);
+            r.set_camera_list(&gpu, list, None);
+        }
+        let mut actor = r.new_skinned(&gpu, &ch);
+        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+        let model = Mat4::from_translation(Vec3::new(99.6, -5.0, -60.0)) * Mat4::from_rotation_y(3.94);
+        let (w, h) = (320u32, 240u32);
+        let frame = |r: &mut ZoneRenderer, actors: &[&ActorGpu]| {
+            let (tex, view) = super::scenefx::test_util::filled(&gpu, [w, h], |_, _| [0, 0, 0, 255]);
+            let depth = depth_view(&gpu.device, w, h);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.render(&gpu, &mut enc, &view, &depth, &camera, w as f32 / h as f32, actors);
+            gpu.queue.submit([enc.finish()]);
+            super::scenefx::test_util::read(&gpu, &tex)
+        };
+        r.begin_poses();
+        r.pose_actor_gpu(&mut actor, &ch, &anim::plain_layers(&ch, &idle), [0.0; 2], model, None, &[]);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        r.upload_poses(&gpu, &mut enc);
+        gpu.queue.submit([enc.finish()]);
+        let with = frame(&mut r, &[&actor]);
+        let without = frame(&mut r, &[]);
+        let luma = |p: [u8; 4]| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
+        let mut px: Vec<f32> = with.iter().zip(&without).filter(|(a, b)| a != b).map(|(a, _)| luma(*a)).collect();
+        px.sort_by(f32::total_cmp);
+        Some(px)
+    }
+
+    /// Bastok Markets at night, a lamp beside a Hume: with lamp shadows the frame only loses light (the shadow on the
+    /// ground behind, the character's own), and a lamp on the other side takes none of the first's. The luma lost at
+    /// each pixel; None without the game's DATs or a GPU that runs Enhanced Graphics.
+    fn lamp_lost(side: f32) -> Option<Vec<f32>> {
+        let cfg = crate::config::Config::load();
+        let index = crate::dat::DatIndex::open(&cfg.ffxi_dir()).ok()?;
+        let keys =
+            crate::dat::zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())).ok()?).ok()?;
+        let file = index.read(crate::dat::zone::file_id(235)).ok()?;
+        let scene = crate::dat::zone::load_scene(&keys, &file).ok()?;
+        let sky = crate::dat::weather::Sky::of_zone_file(&file);
+        let m = sky.minute(22.0 * 60.0);
+        let env = crate::dat::weather::ZoneWeather::parse(&file).ok()?.at("suny", m)?;
+        let look = crate::dat::character::Look {
+            race: 1,
+            face: 2,
+            head: 0,
+            body: 8,
+            hands: 8,
+            legs: 8,
+            feet: 8,
+            main: 0,
+            sub: 0,
+            range: 0,
+        };
+        let ch = std::sync::Arc::new(crate::dat::character::load_character(&index, &look).ok()?);
+        let gpu = Gpu::headless().ok()?;
+        // Enhanced Graphics' adapters only.
+        if !crate::enhanced::Caps::of(&gpu.adapter.get_info()).enhanced {
+            return None;
+        }
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut r = ZoneRenderer::new(&gpu, &scene, format);
+        r.lighting = Some(crate::dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0));
+        r.smooth_lights = true;
+        let feet = Vec3::new(-198.0, -6.0, -69.0);
+        let camera = Camera {
+            jitter: glam::Vec2::ZERO,
+            eye: feet + Vec3::new(4.0, -4.4, -1.5),
+            target: feet + Vec3::new(0.0, -0.5, 0.0),
+            up: Vec3::NEG_Y,
+            fov_y: 60f32.to_radians(),
+        };
+        if let Some(c) = scene.collision.as_ref() {
+            let list = crate::client::ground::Ground::from_collision(c, &scene.light_keys).camera_list(camera.eye);
+            r.set_camera_list(&gpu, list, None);
+        }
+        let slot = r.light_keys.len() as u32;
+        let light = lampshadow::Light {
+            slot,
+            pos: feet + Vec3::new(0.0, -2.5, side),
+            range: 8.0,
+            power: 20.0,
+            intensity: 20.0,
+        };
+        let p = light.pos;
+        gpu.queue.write_buffer(
+            &r.lights,
+            slot as u64 * 32,
+            bytemuck::cast_slice(&[p.x, p.y, p.z, 8.0, 1.0, 1.0, 1.0, 20.0]),
+        );
+        r.set_lamps(&gpu, &[(p, slot)]);
+        let mut actor = r.new_skinned(&gpu, &ch);
+        actor.lights = [slot as u8 + 1, 0, 0, 0];
+        let idle: Vec<_> = ch.find_animations("idl").into_iter().map(|a| (a, 0.0)).collect();
+        let model = Mat4::from_translation(feet);
+        let (w, h) = (320u32, 240u32);
+        let mut frame = |level: u32| {
+            r.prepare_lamp_shadows(&gpu, level);
+            r.begin_poses();
+            r.pose_actor_gpu(&mut actor, &ch, &anim::plain_layers(&ch, &idle), [0.0; 2], model, None, &[]);
+            let aspect = w as f32 / h as f32;
+            if let Some(l) = &mut r.lamp_shadow {
+                let b = crate::client::box_corners(ch.skeleton.boxes[0]).map(|c| model.transform_point3(c));
+                let c = lampshadow::Caster::new(1, &b, actor.lights, actor.pose_key);
+                l.atlas.update(&[light], &[c], camera.eye, camera.view_proj(aspect), 1.0);
+                actor.lamp_mask = l.atlas.mask(1);
+            }
+            let (tex, view) = super::scenefx::test_util::filled(&gpu, [w, h], |_, _| [0, 0, 0, 255]);
+            let depth = depth_view(&gpu.device, w, h);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            r.upload_poses(&gpu, &mut enc);
+            r.render(&gpu, &mut enc, &view, &depth, &camera, aspect, &[&actor]);
+            gpu.queue.submit([enc.finish()]);
+            super::scenefx::test_util::read(&gpu, &tex)
+        };
+        let luma = |p: &[u8; 4]| (0.299 * p[0] as f32 + 0.587 * p[1] as f32 + 0.114 * p[2] as f32) / 255.0;
+        let (off, on) = (frame(0), frame(3));
+        Some(off.iter().zip(&on).map(|(a, b)| luma(a) - luma(b)).collect())
+    }
+
+    #[test]
+    fn lamp_shadow_falls_away_from_its_lamp() {
+        let (Some(left), Some(right)) = (lamp_lost(-2.5), lamp_lost(2.5)) else { return };
+        for lost in [&left, &right] {
+            assert!(lost.iter().all(|l| *l > -0.01), "brighter: {}", lost.iter().copied().fold(0.0, f32::min));
+            let dark = lost.iter().filter(|l| **l > 0.08).count();
+            assert!(dark > 200, "{dark} pixels in shadow");
+        }
+        let both = left.iter().zip(&right).filter(|(a, b)| **a > 0.08 && **b > 0.08).count();
+        let least = left.iter().filter(|l| **l > 0.08).count().min(right.iter().filter(|l| **l > 0.08).count());
+        assert!(both * 2 < least, "{both} of {least} pixels dark either way");
+    }
+
+    /// In the shade of the scenery a character keeps only part of its ambient: its brightest parts (pale hair) come out
+    /// well under what the bare ambient gives them (p95 0.50 with the whole ambient kept, 0.29 now).
+    #[test]
+    fn world_shade_dims_an_actors_ambient() {
+        let Some(shaded) = actor_luma(true) else { return };
+        assert!(shaded.len() > 200, "the actor drew {} pixels", shaded.len());
+        let p95 = shaded[shaded.len() * 95 / 100];
+        assert!(p95 < 0.4, "{p95}");
+        // Without World Shadows the same actor stands in the sun.
+        let Some(lit) = actor_luma(false) else { return };
+        assert!(lit.len() > 200, "the actor drew {} pixels", lit.len());
+        assert!(lit[lit.len() * 95 / 100] > 0.5, "{}", lit[lit.len() * 95 / 100]);
     }
 }

@@ -490,6 +490,37 @@ pub fn from_step(s: usize) -> u8 {
     ((s.min(STEPS - 1) * 255 + (STEPS - 1) / 2) / (STEPS - 1)) as u8
 }
 
+/// A mod's window as the mod state keeps it: shared, so the UI's per-frame copies (Host::windows_where) are a count,
+/// not a deep clone of every element. A change copies it only while such a copy is still held.
+#[derive(Clone, Debug)]
+pub struct Shared(std::rc::Rc<Window>);
+
+impl From<Window> for Shared {
+    fn from(w: Window) -> Self {
+        Self(std::rc::Rc::new(w))
+    }
+}
+
+impl std::ops::Deref for Shared {
+    type Target = Window;
+    fn deref(&self) -> &Window {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Shared {
+    fn deref_mut(&mut self) -> &mut Window {
+        std::rc::Rc::make_mut(&mut self.0)
+    }
+}
+
+impl Shared {
+    /// The window as it is now, for the UI to draw while the world changes.
+    pub fn snapshot(&self) -> std::rc::Rc<Window> {
+        self.0.clone()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Window {
     pub id: String,
@@ -502,6 +533,9 @@ pub struct Window {
     pub meta: Vec<Meta>,
     pub open: bool,
     pub focus: bool,
+    /// Its open (ui.open, a prompt) was granted the focus: the modern UI brings it to the front at its next draw. Not the focus itself: a
+    /// hover or a key moving the focus does not reorder the windows.
+    pub raise: bool,
     /// The cursor's element (an index into `elems`, a stop), its column, and an element being edited (a slider, a
     /// colour, a line being typed).
     pub at: usize,
@@ -943,6 +977,7 @@ impl Window {
             fit: false,
             dock: None,
             hovered: None,
+            raise: false,
             pointed: None,
             panel: None,
             fit_w: std::cell::Cell::new(0.0),
@@ -2028,6 +2063,28 @@ impl Window {
         Some((i, [x + 32.0, ey + 30.0, w - 64.0, LINE * items.len().min(DROP_ROWS) as f32]))
     }
 
+    /// Whether `p` is on the open dropdown's list of the classic page at (x, y).
+    pub fn over_drop(&self, x: f32, y: f32, p: (f32, f32)) -> bool {
+        self.drop_box(x, y).is_some_and(|(_, b)| p.0 >= b[0] && p.1 >= b[1] && p.0 < b[0] + b[2] && p.1 < b[1] + b[3])
+    }
+
+    /// The wheel over the open dropdown's list on the classic page at (x, y): its rows scroll `notches` (up positive),
+    /// the highlight kept among them. True when it took the wheel.
+    pub fn drop_wheel(&mut self, x: f32, y: f32, p: (f32, f32), notches: i32) -> bool {
+        if notches == 0 || !self.over_drop(x, y, p) {
+            return false;
+        }
+        let n = match self.drop_open().and_then(|i| self.elems.get(i)) {
+            Some(Elem::Choice { items, .. }) => items.len(),
+            _ => return false,
+        };
+        let shown = self.drop_rows().len();
+        let top = (self.drop_top.get() as i64 - notches as i64).clamp(0, (n - shown) as i64) as usize;
+        self.drop_top.set(top);
+        self.drop_at = self.drop_at.clamp(top, top + shown - 1);
+        true
+    }
+
     /// The open dropdown's items in view (at most DROP_ROWS), moved to keep its highlight among them.
     fn drop_rows(&self) -> std::ops::Range<usize> {
         let n = match self.drop_open().and_then(|i| self.elems.get(i)) {
@@ -2580,6 +2637,22 @@ mod tests {
     use super::*;
     use egui::Key as K;
 
+    /// A window's per-frame copy is shared, not cloned; a change after it copies the window and leaves the copy as
+    /// it was drawn.
+    #[test]
+    fn shared_window_copies_on_change_only() {
+        let mut w: Shared = Window::new("w").into();
+        let a = w.snapshot();
+        assert!(std::rc::Rc::ptr_eq(&a, &w.snapshot()));
+        w.title = "changed".into();
+        assert_eq!(a.title, "");
+        assert_eq!(w.title, "changed");
+        drop(a);
+        let before = std::rc::Rc::as_ptr(&w.snapshot());
+        w.title = "again".into();
+        assert_eq!(std::rc::Rc::as_ptr(&w.snapshot()), before, "no copy once nothing holds the old one");
+    }
+
     fn win() -> Window {
         let mut w = Window::new("w");
         w.elems = vec![
@@ -2688,6 +2761,27 @@ mod tests {
         assert_eq!((w.drop_at, w.drop_rows()), (5, 5..17));
         w.key(K::ArrowDown);
         assert_eq!(w.drop_rows(), 5..17, "a move inside the view keeps it");
+    }
+
+    /// The wheel over a long dropdown's open list scrolls it, the highlight kept in view; elsewhere it does nothing.
+    #[test]
+    fn long_dropdown_wheel() {
+        let mut w = Window::new("w");
+        let items: Vec<String> = (0..40).map(|k| format!("Set {k}")).collect();
+        w.elems = vec![Elem::Choice { id: "t".into(), label: "Set".into(), items, at: 0, drop: true }];
+        (w.open, w.focus) = (true, true);
+        w.settle();
+        w.key(K::Enter);
+        assert_eq!(w.drop_rows(), 0..12);
+        let b = w.drop_box(0.0, 0.0).unwrap().1;
+        let on = (b[0] + 4.0, b[1] + 4.0);
+        assert!(!w.drop_wheel(0.0, 0.0, (b[0] - 10.0, b[1]), -3), "off the list");
+        assert!(w.drop_wheel(0.0, 0.0, on, -3));
+        assert_eq!((w.drop_rows(), w.drop_at), (3..15, 3));
+        assert!(w.drop_wheel(0.0, 0.0, on, -100));
+        assert_eq!((w.drop_rows(), w.drop_at), (28..40, 28), "stops at the end");
+        assert!(w.drop_wheel(0.0, 0.0, on, 5));
+        assert_eq!((w.drop_rows(), w.drop_at), (23..35, 28), "a highlight still in view stays");
     }
 
     /// `moved`: yes the first time and on a change, no while the place stays (in the clones the modern UI draws too);

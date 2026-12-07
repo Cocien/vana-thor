@@ -145,6 +145,31 @@ pub struct Group {
     pub light: f32,
     /// The body part another mesh can hide (0x8010 record byte @15 low nibble; 0 never hidden).
     pub part: u8,
+    /// The material's shine (FUN_1002dc10, see [`Shine`]).
+    pub shine: Shine,
+}
+
+/// A material's shine fields (FUN_1002dc10 copies the 0x8010 record from +2 to esp+0x34): u16 @16 asks for the
+/// sphere map (the actor's `evev` image), f32 @42 != 0 for the light's highlight (`cubemap spec`), f32 @38 the
+/// strength, TFACTOR alpha = ftol(strength x 0.5) (asm 0x1002e254 / 0x1002e3ba).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shine {
+    pub sphere: bool,
+    pub highlight: bool,
+    pub strength: f32,
+}
+
+impl Shine {
+    fn parse(rec: &[u8]) -> Shine {
+        // fcomp against 0.0 then `test ah, 0x44; jnp`: only an exact 0 (either sign) is no highlight; NaN is one.
+        Shine { sphere: u16_at(rec, 16) != 0, highlight: f32_at(rec, 42) != 0.0, strength: f32_at(rec, 38) }
+    }
+
+    /// TFACTOR's alpha byte: __ftol truncates, and the shift to bits 24..31 keeps the low byte.
+    pub fn tf_alpha(&self) -> u8 {
+        let v = (self.strength * 0.5) as f64;
+        if v.is_finite() { (v.trunc() as i64 as u64 & 0xff) as u8 } else { 0 }
+    }
 }
 
 /// One drawable copy of a 0x2A mesh; mirrored meshes yield a second copy for the other side.
@@ -446,6 +471,7 @@ fn parse_polys(name: &str, p: &[u8]) -> Result<Vec<Group>> {
     let mut groups: Vec<Group> = Vec::new();
     let mut texture = String::new();
     let mut light = 1.0f32;
+    let mut shine = Shine::default();
     let (mut part, mut alt) = (0u8, false);
     let mut alts = Vec::new();
     // FUN_1002cb80's +0x69: any material record with a face part, drawn or not.
@@ -462,6 +488,7 @@ fn parse_polys(name: &str, p: &[u8]) -> Result<Vec<Group>> {
             need(46)?;
             light = Some(f32_at(p, at + 18)).filter(|f| f.is_finite()).unwrap_or(1.0);
             (part, alt) = (p[at + 15] & 0xf, u16_at(p, at + 30) != 0);
+            shine = Shine::parse(&p[at..at + 46]);
             face |= (1..=4).contains(&part);
             at += 46;
         } else if tag & 0x80F0 == 0x8000 {
@@ -483,7 +510,7 @@ fn parse_polys(name: &str, p: &[u8]) -> Result<Vec<Group>> {
                 }
                 tris.push(if i % 2 == 0 { [a, b, c] } else { [b, a, c] });
             }
-            groups.push(Group { texture: texture.clone(), triangles: tris, light, part });
+            groups.push(Group { texture: texture.clone(), triangles: tris, light, part, shine });
             alts.push(alt);
             at += 4 + 30 + n.saturating_sub(1) * 10;
         } else if tag == 0x0054 {
@@ -493,6 +520,7 @@ fn parse_polys(name: &str, p: &[u8]) -> Result<Vec<Group>> {
                 triangles: (0..n).map(|k| tri(at + 4 + k * 30)).collect(),
                 light,
                 part,
+                shine,
             });
             alts.push(alt);
             at += 4 + n * 30;
@@ -809,7 +837,38 @@ pub struct CharFile {
     pub moun: Option<[u8; 16]>,
     /// Type-0x07 schedulers (name, data): attack, damage and death scripts (dat::sched).
     pub schedulers: Vec<(String, Vec<u8>)>,
+    /// The first kind 0x5e chunk: the blur effect.
+    pub blur: Option<Blur>,
+    /// The texture name of the first IMG chunk named `evev`: the sphere-map shine's image.
+    pub env: Option<String>,
     pub warnings: Vec<String>,
+}
+
+/// A model's kind 0x5e chunk, the blur effect (avatars, Lion II and the other glowing trusts). FUN_10071270 case 0x5e
+/// copies the chunk whole into its resource (header at +0x20, so byte 0 is +0x30); FUN_100d6d30 takes the actor's
+/// first (vtable +0x1ec, kind 0x5e, any name) into +0x85c and +0x714. Read only while config 0xc8 (blureffect) is on,
+/// through FUN_10039410, except by the near-camera fade (FUN_100cd040).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Blur {
+    /// Byte 0: bit 1 keeps the floor's point lights (FUN_100cb4e0). Bits 0 and 3 have no reader.
+    pub flags: u8,
+    /// (r, colour R G B A) per copy, byte 1 of them from byte 0xc in 8-byte steps (FUN_10038e10). Bytes 2..0xc and the
+    /// rest have no reader.
+    pub copies: Vec<(f32, [u8; 4])>,
+}
+
+impl Blur {
+    pub fn parse(d: &[u8]) -> Option<Blur> {
+        let (&flags, &n) = (d.first()?, d.get(1)?);
+        let copies = (0..n as usize)
+            .map_while(|i| {
+                let o = 0xc + 8 * i;
+                let r = f32::from_le_bytes(d.get(o..o + 4)?.try_into().ok()?);
+                Some((r, d.get(o + 4..o + 8)?.try_into().ok()?))
+            })
+            .collect();
+        Some(Blur { flags, copies })
+    }
 }
 
 pub fn load_file(file: &[u8]) -> Result<CharFile> {
@@ -819,9 +878,18 @@ pub fn load_file(file: &[u8]) -> Result<CharFile> {
             0x29 => parse_skeleton(c.name(), c.data).map(|s| out.skeleton = Some(s)),
             0x2A => parse_mesh(&c.name(), c.data).map(|p| out.parts.extend(p)),
             0x2B => parse_animation(c.name(), c.data).map(|a| out.animations.push(a)),
-            0x20 => parse_img(c.data).map(|t| out.textures.push(t)),
+            0x20 => parse_img(c.data).map(|t| {
+                if out.env.is_none() && c.name() == "evev" {
+                    out.env = Some(t.name.clone());
+                }
+                out.textures.push(t)
+            }),
             0x07 => {
                 out.schedulers.push((c.name(), c.data.to_vec()));
+                Ok(())
+            }
+            0x5e if out.blur.is_none() => {
+                out.blur = Blur::parse(c.data);
                 Ok(())
             }
             0x45 if c.data.len() >= 16 && c.name() == "moun" => {
@@ -1006,11 +1074,41 @@ pub fn part_file(race: u8, slot: usize, id: u16) -> Option<u32> {
     None
 }
 
-/// File ids for a look: skeleton file first, then (slot, model id, file id) per part.
+/// The model ids a PC race's slot holds: its ranges' counts summed (u16::MAX for a race without the tables).
+fn slot_count(race: u8, slot: usize) -> u16 {
+    let Some(ranges) = pc_race(race).and_then(|r| SLOT_RANGES[r].get(slot)) else { return u16::MAX };
+    ranges.iter().map(|&(_, n)| n).sum::<u32>().min(u16::MAX as u32) as u16
+}
+
+fn slot_ids(look: &Look) -> [u16; 9] {
+    [look.face, look.head, look.body, look.hands, look.legs, look.feet, look.main, look.sub, look.range]
+}
+
+/// The look as FUN_100d2f60 loads it: a PC model id at or past its slot's total count (the six ranges summed) is
+/// logged and loaded as model id 0 of that slot; the weapon infos (motions, dual wield) then come from that file.
+/// NPC races are left as they are. Also returns the slots that were moved to 0, with the ids sent.
+pub fn effective_look(look: &Look) -> (Look, Vec<(&'static str, u16)>) {
+    if pc_race(look.race).is_none() {
+        return (*look, Vec::new());
+    }
+    let mut ids = slot_ids(look);
+    let mut moved = Vec::new();
+    for (slot, id) in ids.iter_mut().enumerate() {
+        if *id >= slot_count(look.race, slot) {
+            moved.push((SLOTS[slot], *id));
+            *id = 0;
+        }
+    }
+    let [face, head, body, hands, legs, feet, main, sub, range] = ids;
+    (Look { race: look.race, face, head, body, hands, legs, feet, main, sub, range }, moved)
+}
+
+/// File ids for a look: skeleton file first, then (slot, model id, file id) per part, after `effective_look`.
 pub fn file_ids(look: &Look) -> Result<(u32, Vec<(&'static str, u16, u32)>)> {
+    let look = &effective_look(look).0;
     let Some(skel) = skeleton_file(look.race) else { bail!("race {} has no model tables (0..8, 29..36)", look.race) };
     let npc = pc_race(look.race).is_none();
-    let ids = [look.face, look.head, look.body, look.hands, look.legs, look.feet, look.main, look.sub, look.range];
+    let ids = slot_ids(look);
     let mut parts = Vec::new();
     for (slot, &id) in ids.iter().enumerate() {
         // Weapon id 0 is an empty dummy mesh; skip it rather than draw it. The range slot always loads, id 0 too
@@ -1101,6 +1199,11 @@ pub struct Character {
     /// bone(point sub info[6]) on bone(point 126).
     pub grips: [Option<(u16, u16)>; 2],
     pub log: Vec<String>,
+    /// The blur effect: the first kind 0x5e chunk of the model's files.
+    pub blur: Option<Blur>,
+    /// The sphere-map shine's image (FUN_100d6d30: vtable +0x1ec, kind 10, `evev`, into +0x858 and DAT_1045860c): the
+    /// texture name of the first `evev` IMG in the part files, then the model's.
+    pub env: Option<String>,
     /// The animations as GPU words (`prepare`), else packed when first posed.
     pub packed: Option<std::sync::Arc<super::animpack::Packed>>,
     /// The skinned vertices for the GPU (`prepare`).
@@ -1221,6 +1324,8 @@ pub fn load_character(index: &DatIndex, look: &Look) -> Result<Character> {
 
 fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
     let (skel_id, part_ids) = file_ids(look)?;
+    let (eff, moved) = effective_look(look);
+    let look = &eff;
     let base = match pc_race(look.race) {
         Some(_) => race_file(index, skel_id)?.as_ref().clone(),
         None => load_file(&index.read(skel_id)?)?,
@@ -1229,6 +1334,11 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
     let mut log =
         vec![format!("skeleton {skel_id}: {} bones, {} animations", skeleton.bones.len(), base.animations.len())];
     log.extend(base.warnings);
+    // FUN_100d2f60 prints these (FUN_10017d30) before loading model id 0.
+    for (slot, id) in moved {
+        log::debug!("{slot} model id {id} is past the race {} table: model id 0 loaded", look.race);
+        log.push(format!("{slot} model id {id} is past the race {} table: model id 0 loaded", look.race));
+    }
     let mut ch = Character {
         skeleton,
         parts: base.parts,
@@ -1248,6 +1358,8 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
         ranged: -1,
         init_hidden: Default::default(),
         grips: [None; 2],
+        blur: None,
+        env: None,
     };
     ch.merge_size_info(base.info);
     let (mut body_info, mut sub_info, mut main_info) = (None, None, None);
@@ -1264,6 +1376,13 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
             f.parts.len(),
             f.textures.len()
         ));
+        // vtable +0x1ec (FUN_100ce9b0) searches the meshes' files, then the model's: the first kind 0x5e chunk.
+        if ch.blur.is_none() {
+            ch.blur = f.blur;
+        }
+        if ch.env.is_none() {
+            ch.env = f.env;
+        }
         ch.log.extend(f.warnings.into_iter().map(|w| format!("{slot} {id}: {w}")));
         match slot {
             "body" => body_info = f.info,
@@ -1287,6 +1406,13 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
         ch.schedulers.extend(f.schedulers);
         ch.files.push(id);
         ch.part_files.push(id);
+    }
+    // Then the model's own file.
+    if ch.blur.is_none() {
+        ch.blur = base.blur;
+    }
+    if ch.env.is_none() {
+        ch.env = base.env;
     }
     // Motions are split by region: "xxx0" legs (skeleton file), "xxx1" upper body, "xxx2" skirt bones
     // 38-47. Client (FUN_100d0dc0 / FUN_100d0d00): upper = skeleton + 1 + sub info[5],
@@ -1338,7 +1464,91 @@ fn load_look(index: &DatIndex, look: &Look) -> Result<Character> {
 
 #[cfg(test)]
 mod tests {
+    /// FUN_100d2f60: a model id past the slot's ranges loads model id 0 of that slot instead of failing the model
+    /// (a Tarutaru female body 1145, as a squad mate's name over its look in XI: Forever Offline's 0x00E sends).
+    #[test]
+    fn model_id_past_the_table_is_id_0() {
+        let look = super::Look { race: 6, face: 1, head: 326, body: 1145, ..Default::default() };
+        let (_, parts) = super::file_ids(&look).unwrap();
+        let body = parts.iter().find(|p| p.0 == "body").unwrap();
+        assert_eq!((body.1, body.2), (0, super::part_file(6, 2, 0).unwrap()));
+        let head = parts.iter().find(|p| p.0 == "head").unwrap();
+        assert_eq!((head.1, head.2), (326, super::part_file(6, 1, 326).unwrap()));
+        // The last id inside the table still loads its own file.
+        let last = super::slot_count(6, 2) - 1;
+        let look = super::Look { race: 6, body: last, ..look };
+        let (_, parts) = super::file_ids(&look).unwrap();
+        assert_eq!(parts.iter().find(|p| p.0 == "body").unwrap().1, last);
+    }
+
+    /// The weapon infos follow the loaded file: a main or sub past the table counts as model id 0 (unarmed, no dual
+    /// wield), the same look as one sent with 0 there.
+    #[test]
+    fn weapons_past_the_table_are_id_0() {
+        // Race 8: race 1's shared race files are race_files_shared's, which runs alongside.
+        let look = super::Look { race: 8, main: 1300, sub: 1300, range: 4000, ..Default::default() };
+        let (eff, moved) = super::effective_look(&look);
+        assert_eq!(eff, super::Look { race: 8, ..Default::default() });
+        assert_eq!(moved, vec![("main", 1300), ("sub", 1300), ("range", 4000)]);
+        assert!(!crate::dat::motionfile::dual_wield(eff.sub));
+        // NPC races keep their ids.
+        let npc = super::Look { race: 29, body: 900, ..Default::default() };
+        assert_eq!(super::effective_look(&npc), (npc, Vec::new()));
+        // Loaded, the motion infos are those of the look with 0 there (needs the game files).
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let zero = super::Look { race: 8, ..Default::default() };
+        // Only a missing stock look skips; the look past the table must load whenever the stock one does.
+        let Ok(b) = super::load_look(&index, &zero) else { return };
+        let a = super::load_look(&index, &look).expect("the look past the table loads as the stock look");
+        assert!(a.pc.is_some());
+        assert_eq!(a.pc, b.pc);
+        assert_eq!(a.part_files, b.part_files);
+    }
+
     /// Point 2 of the PC skeletons anchors the name plate: bone 0, (0, -h, 0) with h by race.
+    /// FUN_1002dc10's reads of a material record: u16 @16 the sphere map, f32 @42 != 0 the highlight (NaN one too),
+    /// TFACTOR alpha ftol(f32 @38 / 2) in the low byte.
+    #[test]
+    fn shine_fields() {
+        let rec = |sphere: u16, strength: f32, hl: f32| {
+            let mut r = vec![0u8; 46];
+            r[16..18].copy_from_slice(&sphere.to_le_bytes());
+            r[38..42].copy_from_slice(&strength.to_le_bytes());
+            r[42..46].copy_from_slice(&hl.to_le_bytes());
+            super::Shine::parse(&r)
+        };
+        let s = rec(1, 128.0, 0.0);
+        assert!(s.sphere && !s.highlight);
+        assert_eq!(s.tf_alpha(), 64);
+        let s = rec(0, 35.0, 1.0);
+        assert!(!s.sphere && s.highlight);
+        assert_eq!(s.tf_alpha(), 17);
+        assert!(rec(0, 0.0, f32::NAN).highlight);
+        assert!(!rec(0, 0.0, -0.0).highlight);
+        assert_eq!(rec(0, 600.0, 1.0).tf_alpha(), 44);
+    }
+
+    /// The gold set's armour asks for the highlight; file 10969 (ROM/163/7, a Hume male's hands) carries an `evev`
+    /// image for its sphere-mapped material.
+    #[test]
+    fn gear_shine_data() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let gold =
+            super::Look { race: 1, face: 2, head: 25, body: 25, hands: 25, legs: 25, feet: 25, ..Default::default() };
+        let Ok(ch) = super::load_character(&index, &gold) else { return };
+        assert!(ch.parts.iter().flat_map(|p| &p.groups).any(|g| g.shine.highlight));
+        let want = std::path::Path::new("ROM").join("163").join("7.DAT");
+        if !index.path(10969).is_some_and(|p| p.ends_with(&want)) {
+            return;
+        }
+        let f = super::load_file(&index.read(10969).unwrap()).unwrap();
+        let env = f.env.expect("evev image");
+        let t = f.textures.iter().find(|t| t.name == env).expect("evev texture");
+        // Opaque (0x80, doubled to 255): the sphere map's alpha the test adds keeps the material drawn.
+        assert!(t.rgba().chunks(4).all(|p| p[3] == 255), "evev alpha");
+        assert!(f.parts.iter().flat_map(|p| &p.groups).any(|g| g.shine.sphere));
+    }
+
     #[test]
     fn plate_points() {
         let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };

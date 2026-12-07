@@ -11,6 +11,7 @@ pub mod math;
 pub mod sched;
 pub mod sound;
 pub mod spline;
+mod tasklist;
 mod tasks;
 pub use tasks::is_skill_file;
 pub mod trail;
@@ -85,6 +86,21 @@ pub trait Actors {
     fn posed(&self, _id: u32) -> bool {
         true
     }
+    /// The actor of the entity this one faces (entity +0x1f8, the 0x00D / 0x00E face target; FUN_10098360), for
+    /// attach modes 0x16..0x1b.
+    fn face_target(&self, _id: u32) -> Option<u32> {
+        None
+    }
+    /// The actor's heading (vtable +0x1c0's y) where its frame also carries a ground tilt; None = read it off the
+    /// frame.
+    fn yaw(&self, _id: u32) -> Option<f32> {
+        None
+    }
+    /// A skeleton actor before its first pose (model +0x30 bit 4 clear: FUN_1002c2d0 sets it in the actor's update once
+    /// every skeleton of the model is computed): its bone frames (vtable +0x1d0) are the identity.
+    fn never_posed(&self, _id: u32) -> bool {
+        false
+    }
     /// Hidden actors (+0xb2 bit 1) get no attached effects.
     fn hidden(&self, id: u32) -> bool;
     /// Actors whose model is up, with the model's files (FUN_10083970 reads their generators).
@@ -117,6 +133,14 @@ pub trait Actors {
     /// The actor's status (2 / 3 dead, scheduler ops 0xb1 / 0xb2).
     fn status(&self, _id: u32) -> u8 {
         0
+    }
+    /// The applied status (entity +0x170, FUN_10084390), not a bound actor's posed event status.
+    fn applied_status(&self, id: u32) -> u8 {
+        self.status(id)
+    }
+    /// InvisFlag (+0x128 bit 6).
+    fn invisible(&self, _id: u32) -> bool {
+        false
     }
     /// The wade point in the world (actor+0x64c, attach point 0x35): the position, y the water surface while wading.
     fn wade(&self, _id: u32) -> Option<Vec3> {
@@ -181,6 +205,31 @@ pub trait Actors {
     fn swings(&self, _id: u32, _moving: bool) -> Option<Vec<String>> {
         None
     }
+    /// FUN_1009e090's tests for record `k`'s message `which` (0 main, 1 proc, 2 react) of an action: whether its
+    /// number goes on screen and whether its line goes to the log.
+    fn record_print(&self, _a: &crate::net::action::Action, _k: usize, _which: u32) -> RecordPrint {
+        RecordPrint { number: None, line: true }
+    }
+}
+
+/// What FUN_1009e090 does with one message of a 0x028 record.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RecordPrint {
+    /// The on-screen number it starts (0x1009e22f..0x1009e322).
+    pub number: Option<RecordNumber>,
+    /// The log line prints (FUN_100ad660 at 0x1009e35d).
+    pub line: bool,
+}
+
+/// DAT 27's scheduler of a record's number: `damv` / `curv` / `misv` (kind 1 / 2 / 3, DAT_1047e2b8 / DAT_1047e2cc /
+/// DAT_1047e2d0) on (a1, a2), task +0xa8 the value and +0xa4 the message colour 0xRRGGBB.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RecordNumber {
+    pub kind: u8,
+    pub a1: u32,
+    pub a2: u32,
+    pub value: i32,
+    pub rgb: u32,
 }
 
 /// No actors (offscreen shots).
@@ -281,6 +330,9 @@ pub struct ElemCpu {
     pub serial: u32,
     /// The tick it was made in (`Effects::ticks`): elements run newest first (`run_order`).
     pub born: u32,
+    /// Where the walk was when it was made (`Effects::visits`: its generator's task, the running scheduler, bucket
+    /// 0xb for one made inside an element's update).
+    pub rank: u32,
     /// Made inside an element's update (an end-stream burst, an element's clone): the factory puts it at the front
     /// of task bucket 0xb, behind the walk, so its first update is the next frame.
     pub late: bool,
@@ -355,15 +407,18 @@ pub struct Knock {
     pub count: u8,
 }
 
-/// Scheduler ops for the zone environment (FUN_10057fb0), applied by the client.
+/// Scheduler ops on the zone environment (FUN_10057fb0), for the client's side of them: the weather objects themselves
+/// (their generators and schedulers) change inside the op, in `Effects`.
 #[derive(Clone, Copy, Debug)]
 pub enum EnvOp {
-    /// Case 0x7c: FUN_101874f0(4cc @8, i16 @6 clock units, 0): the weather becomes `tag`, blended over `blend`.
-    Weather { tag: u32, blend: i16 },
-    /// Case 0x7d: FUN_1018c210(u32 @8): the clock's time of day (216000 units an hour), its day kept.
+    /// Cases 0x7c (0x1005801e) and 0xae (0x1005d01f): FUN_10188ac0 made a weather object for `tag`, blended in over
+    /// `seconds` (0: the older ones went at once).
+    Weather { tag: [u8; 4], seconds: f32 },
+    /// Case 0x7d: FUN_1018d7e0(u32 @8): the clock's time of day (216000 units an hour), its day kept.
     Clock(u32),
-    /// Case 0x7e (0x10058469): the scoped 0x2f block 4cc @8 becomes the env (FUN_1018b010); each frame
-    /// FUN_101874a0 puts a weather object's own back over it, so it holds only where the zone has none for the weather.
+    /// Case 0x7e (0x10058469): the scoped 0x2f block 4cc @8 is copied over the static env DAT_1065dc10
+    /// (FUN_1018c5e0 -> FUN_1018bd30) and every weather object is deleted (FUN_10189fe0), so the scene is lit by the
+    /// block until a weather object with an env of its own is made.
     Static(crate::dat::weather::Env),
 }
 
@@ -452,6 +507,15 @@ pub struct Instance {
     pub target_depth: f32,
     pub mslot: u32,
     pub weather: f32,
+    /// One of the weather's cloud layers over the sky (Registry::sky_layer): faded by Effects::sky_keep while the
+    /// Sky setting's clouds (render/clouds.rs, ours) are drawn in its place.
+    pub sky_layer: bool,
+    /// Among the weather's effects (sky_veil_kind): the sun's (1) or the moon's (2) lens flare, or the sun's disc and
+    /// glow (3), dimmed by Effects::sky_veil while the Sky setting's clouds cover them; 0 for anything else.
+    pub veil: u8,
+    /// In a weather's `star` folder (the stars, and the pole star whose key is its view depth): drawn under the Sky
+    /// setting's clouds with the sky's elements (render::effects::sky_first; ours).
+    pub star: bool,
     /// Oldest first (the first is the one `model_hide` and `ramp_light` take); deaths are mostly at the front.
     pub live: std::collections::VecDeque<u32>,
     pub finished: bool,
@@ -472,17 +536,48 @@ pub struct Instance {
     pub area_light: Option<Vec3>,
     /// The damage number of the task that started it (gen +0x64 -> task +0xa8 / +0xa4); clones inherit it.
     pub dam: Option<DamValue>,
-    /// Its start in the serial order: the task list runs unattached generators in start order (FUN_10075120
-    /// appends).
+    /// Its start in the serial order; its task's node in the list (`tasklist::Node::Gen`).
     pub started: u32,
+    /// Its task's update is owed (the walk reached its node since it was linked, or it was linked ahead of the walk):
+    /// one linked behind the walk (before the running task, or in a bucket the walk has passed) makes nothing until
+    /// the next walk reaches it.
+    pub due: bool,
+    /// Where the last walk reached its task (`Effects::visits`): the elements it makes go to the front of bucket 0xb
+    /// in that order (`run_order`).
+    pub rank: u32,
+    /// Its task sits after bucket 0xb's anchor: what it makes is behind the walk, its first update the next frame.
+    pub past_elems: bool,
 }
 
-type RunKey = (u32, (u8, u32), u32);
+type RunKey = (u32, u32, u32);
 
-/// `Effects::run_order`'s key: the tick the element was made in, its generator's place in the walk (attach mode,
-/// start serial), its serial.
-fn run_key(born: u32, mode: u8, started: u32, serial: u32) -> RunKey {
-    (born, if matches!(mode, 0 | 0xe | 0xf | 0x14) { (0, started) } else { (1, !started) }, serial)
+/// `Effects::run_order`'s key: the tick the element was made in, where the walk was when it was made (`ElemCpu::rank`),
+/// its serial.
+fn run_key(born: u32, rank: u32, serial: u32) -> RunKey {
+    (born, rank, serial)
+}
+
+/// FUN_100531d0's test (0x10053318..0x10053343): attach modes 0, 0xe, 0xf and 0x14 are the unattached ones.
+fn attached_mode(mode: u8) -> bool {
+    !matches!(mode, 0 | 0xe | 0xf | 0x14)
+}
+
+/// Element update ops 0x33 / 0x46 (0x1004b604): a linked clone's matrix. Euler(element rotation), then for 0x33 the
+/// element frame's rotation (none when it has no frame matrix), for 0x46 the inverse view rotation (DAT_104568fc +
+/// 0x294, the rigid inverse of the view FUN_10015120 stores; translation dropped) so the clone faces the camera; the
+/// translation is the element's world position (FUN_10044c40).
+pub fn clone_follow(face_camera: bool, rot: Vec3, world: Vec3, frame: Option<Mat4>, view: Mat4) -> Mat4 {
+    let mut m = math::euler(rot);
+    if face_camera {
+        let mut r = view;
+        r.w_axis = glam::Vec4::W;
+        m = math::then(m, r.transpose());
+    } else if let Some(mut fm) = frame {
+        fm.w_axis = glam::Vec4::W;
+        m = math::then(m, fm);
+    }
+    m.w_axis = world.extend(1.0);
+    m
 }
 
 /// A word range of an element for the GPU this frame.
@@ -668,7 +763,7 @@ struct ShineDrive {
 }
 
 /// Scheduler ops 0x75 / 0xa3 (FUN_100d60e0 hide, FUN_100d5f10 show) on actor1's `wepN` meshes, hide byte 0 / 1;
-/// a timed hide's end shows byte 0.
+/// a timed hide's end shows byte 0. The glow each starts was started in fx (`Effects::glow_in_op`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WeaponOp {
     pub actor: u32,
@@ -679,7 +774,9 @@ pub struct WeaponOp {
 
 pub use equip::{EquipCall, EquipState};
 
-/// A camera path an event's task asked for: its file and scheduler, the path's 4cc, its length in ticks, the actors.
+/// A camera path a task asked for (op 0x04 / 0x81, FUN_1003c8a0): the path's file and the scheduler's 4cc, the path's
+/// 4cc, its length in ticks (trunc(dur x speed)), the actors, the scheduler task it is a child of (FUN_100747d0: it
+/// dies with it, FUN_10074ad0 -> FUN_10074890).
 #[derive(Clone, Debug)]
 pub struct EventCamera {
     pub file: u32,
@@ -687,6 +784,14 @@ pub struct EventCamera {
     pub path: u32,
     pub ticks: f32,
     pub who: [sched::Who; 2],
+    pub owner: u64,
+}
+
+/// A task's camera op: a path started, or op 0xb0's path (4cc) ended.
+#[derive(Clone, Debug)]
+pub enum CameraOp {
+    Start(EventCamera),
+    Stop(u32),
 }
 
 /// What effect runs skipped or could not resolve (the fx-sweep command, main.rs).
@@ -705,7 +810,61 @@ pub struct Audit {
     pub no_attach: std::collections::BTreeMap<u8, u32>,
 }
 
+/// How much of instance `x` shows under the Sky setting's clouds (ours): its weather weight (`keep` for retail's own
+/// cloud layers, else 1) and its sky veil share (slot VEIL: 1 less the sun's veil for the sun's flare, disc and glow,
+/// 1 less the moon's for the moon's flare, else 1).
+fn sky_keep_of(x: &Instance, keep: f32, veil: [f32; 2]) -> (f32, f32) {
+    let w = if x.sky_layer { keep } else { 1.0 };
+    let v = match x.veil {
+        1 | 3 => 1.0 - veil[0],
+        2 => 1.0 - veil[1],
+        _ => 1.0,
+    };
+    (w, v)
+}
+
+/// What weather generator `g` is to the Sky setting's clouds' veil (ours): the sun's lens flare (1: draw kind 0x39
+/// held at the sun, attach mode 0x0e: `lf01`, `lf02`, `lf03`, `lf31`), the moon's (2: at the moon, 0x0f: `kas1`), the
+/// sun's disc and glow (3: anything else held at the sun: `sun0`, `sun1`, whose wide additive glow lights the clouds
+/// round the sun, so it stays over them and dims as a whole), else 0. The flares (key -10000) draw last, over
+/// everything; the flares' visible count (render/flare.wgsl) and the glow's fade (render/effects.wgsl) take slot
+/// VEIL. The moon's disc and halo and the stars go under the clouds pixel by pixel instead (render::effects::
+/// sky_first). Census of La Theine, Ronfaure, Gustaberg, Sarutabaruta and Qufim, 2026-12-04.
+fn sky_veil_kind(g: &crate::dat::generator::Generator) -> u8 {
+    let flare = g.template().is_some_and(|op1| op1.byte(0x21) == 0x39);
+    match g.attach_mode() {
+        0x0e if flare => 1,
+        0x0f if flare => 2,
+        0x0e => 3,
+        _ => 0,
+    }
+}
+
 impl Registry {
+    /// Whether generator `g` of library `l` is one of the weather's cloud layers over the sky (ours, for the Sky
+    /// setting, render/clouds.rs): a model (draw kind 0x0b) kept round the camera (op 1 flag 4, or attach mode 0x15)
+    /// whose MMB is a wide dome wholly over the eye (at least 60 across, its lowest point no lower than the eye; y is
+    /// down), faded by the weather blend (element op 0x50), and not the stars' or the sun's glow by name. Every zone's
+    /// `cld1`..`cld9`, `clod`, `cls*` / `clh*` and `~4cl` layers are; the stars (`star`, `sta1`), suns, moons and
+    /// lightning are not (census of zones 0..299 and 600..999, 2026-12-04).
+    fn sky_layer(&mut self, l: usize, g: &crate::dat::generator::Generator) -> bool {
+        let Some(op1) = g.template() else { return false };
+        let camera = op1.u32(1) & 4 != 0 || g.attach_mode() == 0x15;
+        let faded = g.streams[crate::dat::generator::stream::ELEMENT].iter().any(|o| o.code == 0x50);
+        let name = &g.name[..];
+        let named_other = [&b"sta"[..], b"str", b"sun", b"moo", b"lig", b"thd"].iter().any(|p| name.starts_with(p));
+        if op1.byte(0x21) != 0x0b || !camera || !faded || named_other {
+            return false;
+        }
+        let Some(keys) = self.zone_keys.clone() else { return false };
+        let lib = &mut self.libs[l];
+        let Some(node) = lib.find(g.node, kind::MMB, op1.u32(3)) else { return false };
+        lib.mesh(node, &keys).is_some_and(|m| {
+            let [lo, hi] = m.bbox;
+            (hi[0] - lo[0]).max(hi[2] - lo[2]) >= 60.0 && hi[1] <= 1.0
+        })
+    }
+
     fn new() -> Self {
         Self {
             libs: Vec::new(),
@@ -970,13 +1129,31 @@ impl Registry {
     }
 }
 
-/// Effects::lamp_scan's findings: glow positions, data lights (position, table slot), shells found.
+/// Effects::lamp_scan's findings: glow positions, data lights, shells found.
 #[derive(Default, Debug)]
 pub struct LampScan {
     /// The glows' positions and colours (BGRA, 0x80 = 1.0).
     pub glows: Vec<(Vec3, u32)>,
-    pub lights: Vec<(Vec3, u32)>,
+    pub lights: Vec<DataLight>,
     pub shells: usize,
+}
+
+/// A zone's data light (a kind 0x47 element) as last read back: where it is, its table slot, its range, its
+/// intensity x its colour's brightness (0 = unlit), its intensity alone, and its colour (BGRA, 0x80 = 1.0).
+#[derive(Clone, Copy, Debug)]
+pub struct DataLight {
+    pub pos: Vec3,
+    pub slot: u32,
+    pub range: f32,
+    pub power: f32,
+    pub intensity: f32,
+    pub colour: u32,
+}
+
+/// A colour's brightness (BGRA, 0x80 = 1.0).
+pub fn brightness(colour: u32) -> f32 {
+    let [b, g, r, _] = colour.to_le_bytes().map(|c| c as f32 / 128.0);
+    0.299 * r + 0.587 * g + 0.114 * b
 }
 
 /// Every running generator and live element.
@@ -1003,12 +1180,23 @@ pub struct Effects {
     /// Weather objects (YmCombineWeather), oldest first.
     weathers: Vec<WeatherSet>,
     weather_serial: u32,
+    /// The zone object's weather tag table (+0x1d8): 0 = `fine` ..., 1 = `fin1` ... (scheduler op 0xae).
+    weather_table: u8,
+    /// How much of the weather's cloud layers over the sky still shows (Instance::sky_layer): 1 but while the Sky
+    /// setting's clouds are drawn (render/clouds.rs, ours).
+    sky_keep: f32,
+    /// How much of the sun's and of the moon's lens flares the Sky setting's clouds hide (Instance::veil; ours).
+    sky_veil: [f32; 2],
     tasks: Vec<Option<sched::Task>>,
     /// The tasks being run, outermost first (their slots are empty meanwhile; a task an op creates runs inside its
     /// creator's step).
     stepping: Vec<usize>,
+    /// Retail's task list: the walk's order of the tasks and where it goes next (tasklist.rs).
+    list: tasklist::TaskList,
     dolls: Vec<tasks::Doll>,
     pending: Vec<tasks::Pending>,
+    /// Furniture actors whose model file is still to come (tasks.rs on_furniture): actor, file.
+    furn_starts: Vec<(u32, u32)>,
     /// FUN_1008c480: the wanted sub-animation while an `init` start (on_init) takes its first step.
     sub_now: Option<(u32, u8)>,
     /// Actor +0xa0: the cast 4cc stored by FUN_10083d60.
@@ -1034,7 +1222,14 @@ pub struct Effects {
     walk_ticks: f32,
     walk_owed: f32,
     walk_serial: u32,
+    /// How often the entity loop's task ran in this tick's walk (`loop_runs`).
+    loop_runs: u32,
+    /// Inside `in_loop`: the starts asked now are the entity loop's (`Pending::looped`).
+    asking: bool,
     vana_seen: bool,
+    /// The zone object's fixed sky time and sun tilt (W+0x1c8 / +0x1cc): cleared at every scene load, set by
+    /// scheduler ops 0xc0 / 0xc3 (the zone's `@ini`).
+    sky: crate::dat::weather::Sky,
     /// Action contexts of looping tasks that restarted: retail drops them without the release, so their rest never
     /// prints.
     leaked: Vec<std::rc::Rc<std::cell::RefCell<sched::ActionCtx>>>,
@@ -1075,6 +1270,8 @@ pub struct Effects {
     /// Ops 0x75 / 0xa3: an actor's `wepN` meshes hidden or shown.
     pub weapons: Vec<WeaponOp>,
     wep_timers: Vec<equip::WepTimer>,
+    /// The last op 0x75 timer's number (`equip::WepTimer::id`).
+    timer_ids: u64,
     /// fx/equip.rs: per actor, and the calls waiting to run.
     equip: HashMap<u32, EquipState>,
     equip_calls: Vec<(u32, EquipCall)>,
@@ -1102,8 +1299,16 @@ pub struct Effects {
     wading: HashMap<u32, Option<usize>>,
     /// Op 0x99: actor1's entity scale (+0x204).
     pub entity_scales: Vec<(u32, f32)>,
-    /// Messages that print now: (action, record, which: 0 main (op 0x2b, the action's end), 1 proc / 2 react (op 0x71)).
-    pub action_prints: Vec<(crate::net::action::Action, usize, u8)>,
+    /// Messages whose line the client prints after the walk: (action, record, which: 0 main (op 0x2b, the action's
+    /// end), 1 proc / 2 react (op 0x71), whether FUN_1009e090 prints the line, the number it put up). Their numbers
+    /// have started already.
+    pub action_prints: Vec<(crate::net::action::Action, usize, u32, bool, Option<RecordNumber>)>,
+    /// Ours (the mods' client option `damage_numbers` off): the on-screen numbers FUN_1009e090 asks for do not start
+    /// (DAT 27's `damv` / `curv` / `misv`); everything else about the record, its line too, is as retail's.
+    pub hide_numbers: bool,
+    /// Records printed where no actor view was at hand (an action ended outside the frame's update): FUN_1009e090
+    /// runs for them at the next update's start.
+    late_prints: Vec<(crate::net::action::Action, usize, u32)>,
     /// Motion files to put on an actor's list (FUN_100d22a0 kind 6: weapon-skill files).
     pub motion_files: Vec<(u32, Vec<u32>)>,
     /// Op 0x05 motions found in their scheduler's file (FUN_10057000 case 5 looks there before the actor's
@@ -1138,13 +1343,16 @@ pub struct Effects {
     /// Scheduler ops 0x0f / 0x72 / 0x0e for the screen (client/event.rs Screen): code, the RGBA bytes @8, f32 @0xc
     /// (0x0e's zoom), dur x speed.
     pub screen_ops: Vec<(u8, [u8; 4], f32, f32)>,
-    /// Camera ops (0x04 / 0x81) of an event's tasks this frame, for the cutscene camera (client/event.rs Screen).
-    pub event_cameras: Vec<EventCamera>,
-    /// Ops 0x10 (crossfade ticks) and 0xb0 (camera path 4cc to end) of an event's tasks this frame.
+    /// Camera ops 0x04 / 0x81 (start) and 0xb0 (end) of the tasks this frame but an event's own scheduler, in their
+    /// order, for the camera task (client/event.rs Screen).
+    pub event_cameras: Vec<CameraOp>,
+    /// Camera ops this frame with their path found, an event's own scheduler's too: each forces every actor's next
+    /// pose (FUN_1003c8a0 -> FUN_10085310, actor +0xa04).
+    pub camera_cuts: u32,
+    /// Op 0x10 (crossfade ticks) of an event's tasks this frame.
     pub event_crosses: Vec<f32>,
     /// Ops 0x7c / 0x7d this frame.
     pub env_ops: Vec<EnvOp>,
-    pub event_path_stops: Vec<u32>,
     /// The running task's event: the tasks its op creates take it (tasks.rs run_op).
     spawn_event: bool,
     /// Ops 0x79 / 0x8c / 0xa4 / 0xa5: actor1's battle / idle / run / walk motion set (motion::MotionNames::apply).
@@ -1171,10 +1379,6 @@ pub struct Effects {
     pub model_spawns: Vec<(u32, u32, u32, u32)>,
     pub model_places: Vec<(u32, Vec3, Vec3, Vec3, u32)>,
     pub model_drops: Vec<u32>,
-    /// Scheduler ops 0xc0 / 0xc3 (an area's `@ini`): the zone's clock override (+0x1c8, FUN_10182c40: the lighting's
-    /// time while online) and its sun / moon yaw in degrees (+0x1cc, FUN_10180700); reset with each zone.
-    pub zone_clock: Option<u32>,
-    pub zone_yaw: i16,
     /// Scheduler op 0xb4: (actor, the plate's lift in y, ticks) for client/mod.rs.
     pub plate_lifts: Vec<(u32, f32, f32)>,
     /// Op 0xab: actor1's entity +0x130 bit 4 (its motion bases reset at each model creation).
@@ -1212,10 +1416,23 @@ pub struct Effects {
     /// generators (`first_run`), as the walk reaches bucket 0xb after them.
     lives_done: bool,
     first_run: Vec<(u32, u32)>,
+    /// Nodes the walks have reached, counted (`Instance::rank`), and where the last walk reached bucket 0xb's anchor.
+    visits: u32,
+    elem_rank: u32,
+    /// The rank and the place behind bucket 0xb of what makes elements now (the running scheduler, the generator in
+    /// the generator pass): `ElemCpu::rank`, and `ElemCpu::late` for one behind the walk.
+    emit_rank: u32,
+    emit_late: bool,
+    /// Generator instances by start serial (`tasklist::Node::Gen`).
+    gen_at: HashMap<u32, usize>,
     /// Bumped whenever a ground projection's faces change (the renderer re-uploads them).
     pub decal_version: u64,
     /// Footstep dust to start next tick: generator and actor; actors that left a footprint.
     dust: Vec<(Ref, u32)>,
+    /// PS2 Accuracy's disintegrate: triangles each actor lost in the frames read back since the last tick with the
+    /// centres of some, and seconds since its last smoke (`dis_bursts`).
+    dis_hits: HashMap<u32, (u32, Vec<Vec3>)>,
+    dis_smoke: HashMap<u32, f32>,
     prints: Vec<u32>,
     pub sound_cmds: Vec<sound::SoundCmd>,
     alive: HashSet<u32>,
@@ -1228,10 +1445,12 @@ pub struct Effects {
     solo: Option<u32>,
 }
 
-/// One weather's generators (FUN_10183780): its tag, crossfade length and what is left of it (seconds).
+/// One weather object (FUN_1018bd70): its folder (+0xc) and that folder's tag (+0x10: `suny` when the asked one is
+/// missing), its crossfade length and what is left of it (seconds).
 struct WeatherSet {
     serial: u32,
     tag: [u8; 4],
+    folder: usize,
     duration: f32,
     remaining: f32,
 }
@@ -1268,10 +1487,15 @@ impl Effects {
             part_free: vec![(0, MAX_PARTS as u32)],
             weathers: Vec::new(),
             weather_serial: 0,
+            weather_table: 0,
+            sky_keep: 1.0,
+            sky_veil: [0.0; 2],
             tasks: Vec::new(),
             stepping: Vec::new(),
+            list: Default::default(),
             dolls: Vec::new(),
             pending: Vec::new(),
+            furn_starts: Vec::new(),
             sub_now: None,
             casting: HashMap::new(),
             sched_cache: HashMap::new(),
@@ -1282,11 +1506,14 @@ impl Effects {
             load_rx,
             hidden_actors: HashSet::new(),
             vana_now: 0,
+            sky: Default::default(),
             vana_dt: 0.0,
             vana_acc: 0.0,
             walk_ticks: RETAIL_FRAME,
             walk_owed: 0.0,
             walk_serial: 0,
+            loop_runs: 0,
+            asking: false,
             vana_seen: false,
             leaked: Vec::new(),
             models: HashMap::new(),
@@ -1310,6 +1537,7 @@ impl Effects {
             status_restarts: Vec::new(),
             weapons: Vec::new(),
             wep_timers: Vec::new(),
+            timer_ids: 0,
             equip: HashMap::new(),
             equip_calls: Vec::new(),
             weapon_effect_off: false,
@@ -1325,6 +1553,8 @@ impl Effects {
             wading: HashMap::new(),
             entity_scales: Vec::new(),
             action_prints: Vec::new(),
+            hide_numbers: false,
+            late_prints: Vec::new(),
             motion_files: Vec::new(),
             effect_motions: Vec::new(),
             last_frame: None,
@@ -1345,9 +1575,9 @@ impl Effects {
             door_moves: Vec::new(),
             screen_ops: Vec::new(),
             event_cameras: Vec::new(),
+            camera_cuts: 0,
             event_crosses: Vec::new(),
             env_ops: Vec::new(),
-            event_path_stops: Vec::new(),
             spawn_event: false,
             motion_sets: Vec::new(),
             look_holds: Vec::new(),
@@ -1362,8 +1592,6 @@ impl Effects {
             model_spawns: Vec::new(),
             model_places: Vec::new(),
             model_drops: Vec::new(),
-            zone_clock: None,
-            zone_yaw: 0,
             plate_lifts: Vec::new(),
             base_resets: Vec::new(),
             death_picks: Vec::new(),
@@ -1383,8 +1611,15 @@ impl Effects {
             in_elem: false,
             lives_done: false,
             first_run: Vec::new(),
+            visits: 0,
+            elem_rank: 0,
+            emit_rank: 0,
+            emit_late: false,
+            gen_at: HashMap::new(),
             decal_version: 0,
             dust: Vec::new(),
+            dis_hits: HashMap::new(),
+            dis_smoke: HashMap::new(),
             prints: Vec::new(),
             sound_cmds: Vec::new(),
             alive: HashSet::new(),
@@ -1423,7 +1658,11 @@ impl Effects {
 
     /// A new zone: the old zone's instances go, and its auto-start world generators start (FUN_10046d30).
     /// Returns the library's registry index, for [`Effects::switch_zone`].
-    pub fn load_zone(&mut self, lib: Library) -> usize {
+    pub fn load_zone(&mut self, mut lib: Library) -> usize {
+        // FUN_1003fee0's colour pass runs only when FUN_10072fd0 prepares the file during the zone load; a file
+        // already resident (an effect file loaded before as the zone's DAT) is a cache hit there and keeps its
+        // colours, so a registered library is kept as it is.
+        lib.mark_zone_load();
         // A zone come back to keeps its library: another copy (and its meshes and textures on the GPU) per visit grew
         // for the whole session. Its caches are the same either way.
         let l = self.reg.lib_of(lib.file_id).unwrap_or_else(|| self.reg.add(lib));
@@ -1432,7 +1671,10 @@ impl Effects {
     }
 
     /// An event area (op 0x34) or the zone again (op 0x35) by its registered library: only the old scene's effects go.
-    pub fn load_area(&mut self, lib: Library) -> usize {
+    pub fn load_area(&mut self, mut lib: Library) -> usize {
+        // Op 0x34 / 0x35 load the scene through the zone loader too: a fresh file's D3m colours are doubled, a file
+        // already registered keeps its own (as in load_zone).
+        lib.mark_zone_load();
         let l = self.reg.lib_of(lib.file_id).unwrap_or_else(|| self.reg.add(lib));
         self.switch_zone(l, true);
         l
@@ -1459,10 +1701,11 @@ impl Effects {
                 }
             }
             self.weathers.clear();
+            // FUN_1018c970 (the scene load) -> FUN_1018d0b0(0).
+            self.weather_table = 0;
             self.wading.clear();
             self.foot_folder.clear();
             self.sub_lib = None;
-            (self.zone_clock, self.zone_yaw) = (None, 0);
             self.zone_lib = Some(l);
             self.reg.zone = Some(l);
             self.start_zone(l);
@@ -1479,6 +1722,7 @@ impl Effects {
         }
         self.leaked.clear();
         self.weathers.clear();
+        self.weather_table = 0;
         self.wading.clear();
         self.foot_folder.clear();
         self.tasks.clear();
@@ -1488,6 +1732,8 @@ impl Effects {
         self.trails_dirty = true;
         self.dolls.clear();
         self.pending.clear();
+        self.late_prints.clear();
+        self.furn_starts.clear();
         self.models.clear();
         self.shine.clear();
         self.shine_drives.clear();
@@ -1496,7 +1742,6 @@ impl Effects {
         self.hidden_actors.clear();
         self.zone_lib = Some(l);
         self.reg.zone = Some(l);
-        (self.zone_clock, self.zone_yaw) = (None, 0);
         // FUN_100361d0: the zone reset forgets the stream.
         self.stream_fade = None;
         for s in self.sounds.iter_mut() {
@@ -1536,12 +1781,28 @@ impl Effects {
         // FUN_10073430's link pass: the zone's self-starting schedulers, `weat` ones too (the weather that follows
         // replaces those).
         self.start_auto(l, None);
+        // FUN_1018b500: FUN_1018b620 clears the sky fixes before the parse, and after it the zone object starts the
+        // file's `@ini` scheduler on no actors (vtable +0x18 FUN_1018b770: FUN_10072290 type 7 from the file's root,
+        // FUN_10056c70), stepped at once inside the load, so its ops stand before the first light frame. Five files
+        // have one: Escha - Zi'Tah, Escha - Ru'Aun and Reisenjima Sanctorium fix the time (op 0xc0), Reisenjima
+        // and Reisenjima Henge tilt the sun (op 0xc3).
+        self.sky = Default::default();
+        if let Some(n) = self.reg.libs[l].find_global(kind::SCHEDULER, u32::from_le_bytes(*b"@ini")) {
+            let t = self.spawn_task((l, n), sched::Who::None, sched::Who::None, None, 1.0, None);
+            _ = self.run_new(t, &NoActors);
+        }
+    }
+
+    /// The zone's fixed sky time and sun tilt (scheduler ops 0xc0 / 0xc3), for the light and the weather keys.
+    pub fn sky(&self) -> crate::dat::weather::Sky {
+        self.sky
     }
 
     /// A sub-area DAT (an interior) loaded beside the zone: the old one's generators go and its auto-start world
     /// generators start, as a zone's do *(inf: the chunk loader starts them the same way)*. A file loaded before is
     /// reused.
-    pub fn load_sub_area(&mut self, lib: Library) {
+    pub fn load_sub_area(&mut self, mut lib: Library) {
+        lib.mark_zone_load();
         self.drop_sub_area();
         let l = self.reg.lib_of(lib.file_id).unwrap_or_else(|| self.reg.add(lib));
         self.sub_lib = Some(l);
@@ -1570,7 +1831,10 @@ impl Effects {
         for node in starts {
             self.start((l, node), Owner::SubArea);
         }
-        // Parsed again at each load, so its self-starting schedulers start again.
+        // Parsed again at each load, so its self-starting schedulers start again. Its environments take the zone's
+        // weather tag at once (FUN_101873a0 -> FUN_101874f0) and would switch their own `weat` folder's schedulers
+        // and generators as the zone's do, but no sub-area file has that folder (census
+        // dat::sched::census::sub_area_weat_census: 0 of 259).
         self.start_auto(l, None);
     }
 
@@ -1694,30 +1958,164 @@ impl Effects {
         }
     }
 
-    /// FUN_101804d0 / FUN_10183780: the zone's `weat/<tag>` generators start (fallback `suny`, then `weat`
-    /// itself) and crossfade with the current set over `seconds` (op 0x50 reads the weight); the same tag does
-    /// nothing, and 0 seconds replaces the old set at once.
+    /// The weather becomes `tag` from outside the task walk (the zone-in, s2c 0x057, the event ops): FUN_10188ac0
+    /// with `seconds` as its blend time. The new folder's schedulers take their first update at the next walk here
+    /// (retail's take it inside the call).
     pub fn set_weather(&mut self, tag: &str, seconds: f32) {
-        let Some(l) = self.zone_lib else { return };
-        let tag4 = crate::dat::generator::fourcc(tag);
-        if self.weathers.last().is_some_and(|w| w.tag == tag4) {
-            return;
+        self.change_weather(crate::dat::generator::fourcc(tag), seconds, None);
+    }
+
+    /// How much of the weather's cloud layers over the sky shows (0..1, Instance::sky_layer): the Sky setting's clouds
+    /// (render/clouds.rs, ours) fade them out as they come in.
+    pub fn set_sky_keep(&mut self, keep: f32) {
+        self.sky_keep = keep.clamp(0.0, 1.0);
+    }
+
+    /// How much of the sun's and the moon's lens flares the Sky setting's clouds hide (0..1 each, Instance::veil;
+    /// render/clouds.rs Sky::veil, ours): the flares draw last, over everything, so the clouds can't cover them.
+    pub fn set_sky_veil(&mut self, veil: [f32; 2]) {
+        self.sky_veil = veil.map(|v| v.clamp(0.0, 1.0));
+        // Elements with the emitter frame at spawn (flag 0x800000) hold their own slot: theirs follow too.
+        for c in self.elems.iter().flatten().filter(|c| c.snapshot.is_some() && c.mslot != NONE) {
+            let Some(x) = self.insts.get(c.inst).and_then(|x| x.as_ref()).filter(|x| x.veil != 0) else { continue };
+            let v = sky_keep_of(x, self.sky_keep, self.sky_veil).1;
+            if let Some(slot) = self.slots.get_mut(c.mslot as usize) {
+                slot[slot::VEIL] = v.to_bits();
+            }
         }
-        if seconds <= 0.0 {
-            self.drop_weathers(usize::MAX);
-        }
-        let tree = &self.reg.libs[l].tree;
-        let named = |parent: Option<usize>, n: &str| {
-            let n = crate::dat::generator::fourcc(n);
-            tree.nodes
-                .iter()
-                .enumerate()
-                .find(|(_, x)| x.kind == kind::FOLDER && x.name == n && (parent.is_none() || x.parent == parent))
-                .map(|(i, _)| i)
+    }
+
+    /// The way from the eye to the sun and to the moon as the weather's effects place them (instances held at the sun,
+    /// attach mode 0x0e, and at the moon, 0x0f; a voyage turns them), None when none is placed (ours: the Sky
+    /// setting's veil, render/clouds.rs).
+    pub fn sky_dirs(&self) -> [Option<Vec3>; 2] {
+        let Some(eye) = self.last_frame.map(|f| f.eye) else { return [None; 2] };
+        let at = |mode: u8| {
+            self.insts.iter().flatten().find_map(|x| {
+                (x.mode == mode && matches!(x.owner, Owner::Weather(_)))
+                    .then_some(x.matrix?)
+                    .map(|m| m.w_axis.truncate() - eye)
+                    .filter(|d| d.length_squared() > 1.0)
+            })
         };
-        let Some(weat) = named(None, "weat") else { return };
-        // FUN_1018a7a0: neither the tag nor `suny`: nothing starts and nothing is killed.
-        let Some(folder) = named(Some(weat), tag).or_else(|| named(Some(weat), "suny")) else { return };
+        [at(0x0e), at(0x0f)]
+    }
+
+    /// The sun's and the moon's veils as set (set_sky_veil).
+    pub fn sky_veil(&self) -> [f32; 2] {
+        self.sky_veil
+    }
+
+    /// Each live element of a veiled instance (Instance::veil): its generator, kind and its parent slot's VEIL (zone-shot).
+    pub fn veil_report(&self) -> Vec<String> {
+        self.elems
+            .iter()
+            .flatten()
+            .filter_map(|c| {
+                let x = self.insts.get(c.inst)?.as_ref().filter(|x| x.veil != 0)?;
+                let v = f32::from_bits(self.slots.get(c.frame as usize)?[slot::VEIL]);
+                Some(format!("{} kind {} veil {v:.2}", String::from_utf8_lossy(&x.name), x.veil))
+            })
+            .collect()
+    }
+
+    /// FUN_1018d0e0: the tag of weather `number` in the zone object's table (+0x1d8).
+    pub fn weather_tag(&self, number: u16) -> &'static str {
+        crate::dat::weather::table_tag(self.weather_table, number)
+    }
+
+    /// The tag table in force (the zone object's +0x1d8): 0 or 1.
+    pub fn weather_table(&self) -> u8 {
+        self.weather_table
+    }
+
+    /// The newest weather object's tag (FUN_10189680), None with no object.
+    pub fn weather_now(&self) -> Option<[u8; 4]> {
+        self.weathers.last().map(|w| w.tag)
+    }
+
+    /// FUN_100724c0 for a folder: the first one named `name` in file order in `base`'s subtree, `base` itself
+    /// included; the whole file with no base.
+    fn first_folder(&self, l: usize, base: Option<usize>, name: [u8; 4]) -> Option<usize> {
+        let tree = &self.reg.libs[l].tree;
+        let inside = |mut i: usize, f: usize| loop {
+            if i == f {
+                return true;
+            }
+            match tree.nodes[i].parent {
+                Some(p) => i = p,
+                None => return false,
+            }
+        };
+        (0..tree.nodes.len()).find(|&i| {
+            tree.nodes[i].kind == kind::FOLDER && tree.nodes[i].name == name && base.is_none_or(|b| inside(i, b))
+        })
+    }
+
+    /// The schedulers under folder `f` of library `l`, in file order (FUN_100742b0 kind 7).
+    fn schedulers_under(&self, l: usize, f: usize) -> Vec<usize> {
+        let tree = &self.reg.libs[l].tree;
+        let under = |mut i: usize| loop {
+            match tree.nodes[i].parent {
+                Some(p) if p == f => return true,
+                Some(p) => i = p,
+                None => return false,
+            }
+        };
+        (0..tree.nodes.len()).filter(|&n| tree.nodes[n].kind == kind::SCHEDULER && under(n)).collect()
+    }
+
+    /// FUN_10188ac0(tag, _, blend): with no blend time and another tag in force every weather object is deleted
+    /// first; then, unless the newest object's tag is `tag`, a new one is made (FUN_1018bd70). True when either
+    /// happened. `now`: inside a scheduler's op, where the new schedulers take their first update at once
+    /// (FUN_10056b80 -> FUN_100748c0).
+    ///
+    /// The object's folder (FUN_1018bd70, 0x1018bdb3..0x1018be46): the file's first `weat` folder, then the first
+    /// folder named `tag` inside it, else the first named `suny`; with no `weat` the whole file is searched. Neither
+    /// found: the object is left out of the list (no weather in force). The found folder's name is the object's tag,
+    /// so after a fall back to `suny` the asked tag makes a new object again and `suny` does not.
+    ///
+    /// Then, in this order: every task of a scheduler under `weat` is deleted (FUN_10056eb0, 0x1018be53); the
+    /// folder's self-starting schedulers start (FUN_10056e80, 0x1018beea); the object is linked as the newest
+    /// (0x1018bf26); the folder's generators with flag 0x1000 start (FUN_1018c020 -> FUN_100531d0, 0x1018bf5c), each
+    /// one's task moved before the running task or to the front of bucket 9.
+    pub(super) fn change_weather(&mut self, tag: [u8; 4], seconds: f32, now: Option<&dyn Actors>) -> bool {
+        // 0x10188ac6: no file (+0x14), nothing.
+        let Some(l) = self.zone_lib else { return false };
+        let mut changed = false;
+        if seconds <= 0.0 && self.weather_now() != Some(tag) {
+            changed = true;
+            self.end_weathers();
+        }
+        if self.weather_now() == Some(tag) {
+            return changed;
+        }
+        let fc = crate::dat::generator::fourcc;
+        let weat = self.first_folder(l, None, fc("weat"));
+        let Some(folder) = self.first_folder(l, weat, tag).or_else(|| self.first_folder(l, weat, fc("suny"))) else {
+            return true;
+        };
+        let found = self.reg.libs[l].tree.nodes[folder].name;
+        if let Some(weat) = weat {
+            for n in self.schedulers_under(l, weat) {
+                self.kill_tasks((l, n), None);
+            }
+        }
+        let autos: Vec<usize> = self
+            .schedulers_under(l, folder)
+            .into_iter()
+            .filter(|&n| crate::dat::sched::auto_start(self.reg.libs[l].data(n)))
+            .collect();
+        for n in autos {
+            let i = self.spawn_task((l, n), sched::Who::None, sched::Who::None, None, 1.0, None);
+            if let Some(actors) = now {
+                self.run_new(i, actors);
+            }
+        }
+        self.weather_serial += 1;
+        let serial = self.weather_serial;
+        self.weathers.push(WeatherSet { serial, tag: found, folder, duration: seconds, remaining: seconds });
+        let tree = &self.reg.libs[l].tree;
         let within = |mut i: usize| loop {
             match tree.nodes[i].parent {
                 Some(p) if p == folder => return true,
@@ -1732,32 +2130,55 @@ impl Effects {
             .filter(|g| g.flags & 0x1000 != 0 && within(g.node) && !(covered && roofed(g)))
             .map(|g| g.node)
             .collect();
-        self.weather_serial += 1;
-        let serial = self.weather_serial;
-        log::info!("effects: weather {tag} over {seconds:.0} s: {} generators", gens.len());
+        log::info!(
+            "effects: weather {} over {seconds:.0} s: {} generators",
+            String::from_utf8_lossy(&found).trim_end_matches('\0'),
+            gens.len()
+        );
         for node in gens {
+            // FUN_1018c020 -> FUN_100531d0: the generator's task, moved (FUN_10074a00 / FUN_100749b0(9)).
             if let Some(i) = self.start((l, node), Owner::Weather(serial))
                 && let Some(x) = self.insts[i].as_mut()
             {
                 x.weather = if seconds > 0.0 { 0.0 } else { 1.0 };
             }
         }
-        self.weathers.push(WeatherSet { serial, tag: tag4, duration: seconds, remaining: seconds });
-        // Its schedulers switch at once: every task of a `weat` scheduler ends, then the folder's self-starting ones.
-        let tree = &self.reg.libs[l].tree;
-        let under = |mut i: usize, f: usize| loop {
-            match tree.nodes[i].parent {
-                Some(p) if p == f => return true,
-                Some(p) => i = p,
-                None => return false,
-            }
-        };
-        let old: Vec<usize> =
-            (0..tree.nodes.len()).filter(|&n| tree.nodes[n].kind == kind::SCHEDULER && under(n, weat)).collect();
-        for n in old {
-            self.kill_tasks((l, n), None);
+        true
+    }
+
+    /// FUN_10189fe0 (and FUN_10188ac0's loop at 0x10188b10): every weather object is deleted, the ones behind the
+    /// newest first and the newest last.
+    pub fn end_weathers(&mut self) {
+        while !self.weathers.is_empty() {
+            let k = self.weathers.len().saturating_sub(2);
+            let w = self.weathers.remove(k);
+            self.end_weather(w);
         }
-        self.start_auto(l, Some(folder));
+    }
+
+    /// The scene load's part for a scene that stays loaded (FUN_1018c970: FUN_1018d0b0(0), then FUN_1018cad0 ->
+    /// FUN_1018cbf0 -> FUN_10189fe0): the tag table back at 0 and no weather object.
+    pub fn reset_weather(&mut self) {
+        self.end_weathers();
+        self.weather_table = 0;
+    }
+
+    /// A weather object's destructor (FUN_1018c1c0): its generators stop and lose their elements (FUN_1018c180 on
+    /// each whose +0x64 is the object), then every task of a scheduler under its folder is deleted (FUN_10056eb0,
+    /// 0x1018c2da).
+    fn end_weather(&mut self, w: WeatherSet) {
+        for i in 0..self.insts.len() {
+            if self.insts[i].as_ref().is_some_and(|x| x.owner == Owner::Weather(w.serial)) {
+                self.kill(i);
+            }
+        }
+        // By folder, not by object: a newer object made from the same folder (a blend back to it, FUN_1018c3b0
+        // deleting this one when that blend is over) loses its schedulers' tasks too, as in retail.
+        if let Some(l) = self.zone_lib {
+            for n in self.schedulers_under(l, w.folder) {
+                self.kill_tasks((l, n), None);
+            }
+        }
     }
 
     /// The zone's ambient loop (FUN_10189ca0 via FUN_1018a220, played by FUN_10036170): a SeSep (type 0x3d) under the
@@ -1819,8 +2240,10 @@ impl Effects {
         sound::sesep(lib.data(node)).map(|(se, _)| se)
     }
 
-    /// FUN_101845c0: on a change, covered stops the transient weather emitters that spawn at the camera (op-1
-    /// flags 4 or 0x4000000: rain, snow, dust) and kills their elements (FUN_10183b90); uncovered starts them again.
+    /// FUN_1018cbb0: on a change, covered stops the transient weather emitters that spawn at the camera (op-1
+    /// flags 4 or 0x4000000: rain, snow, dust) and kills their elements (FUN_10188b90 -> FUN_1018c130 ->
+    /// FUN_1018c180); uncovered starts them again (FUN_10188bb0 -> FUN_1018c0b0 -> FUN_100531d0), for every weather
+    /// object: also the ones a weather made under the roof passed by (FUN_1018c020).
     pub fn set_covered(&mut self, covered: bool) {
         if covered == self.covered {
             return;
@@ -1849,18 +2272,52 @@ impl Effects {
                 x.emitted = 0;
             }
         }
+        let Some(l) = self.zone_lib.filter(|_| !covered) else { return };
+        // FUN_1018c0b0 walks each object's folder: flag 0x1000, not running, not static, op-1 flag 4 or 0x4000000.
+        // A static emitter with flag 0x4000000 that FUN_1018c020 passed by under the roof is not among them: retail
+        // leaves it off until the weather is made again.
+        for k in 0..self.weathers.len() {
+            let (serial, folder) = (self.weathers[k].serial, self.weathers[k].folder);
+            let tree = &self.reg.libs[l].tree;
+            let within = |mut i: usize| loop {
+                match tree.nodes[i].parent {
+                    Some(p) if p == folder => return true,
+                    Some(p) => i = p,
+                    None => return false,
+                }
+            };
+            let missing: Vec<usize> = self.reg.libs[l]
+                .gens
+                .iter()
+                .filter(|g| {
+                    let transient = !(g.flags & 0x400 != 0 || g.template().is_some_and(|o| o.i16_at(0x22) == 0));
+                    g.flags & 0x1000 != 0 && transient && roofed(g) && within(g.node)
+                })
+                .map(|g| g.node)
+                .filter(|&n| !self.insts.iter().flatten().any(|x| x.owner == Owner::Weather(serial) && x.src == (l, n)))
+                .collect();
+            // The object's blend weight, as weather_step sets it.
+            let newest = self.weathers.last().map_or((serial, 1.0), |w| {
+                (w.serial, if w.duration > 0.0 { (w.duration - w.remaining) / w.duration } else { 1.0 })
+            });
+            let weight = if serial == newest.0 { newest.1 } else { 1.0 - newest.1 };
+            for n in missing {
+                // FUN_1018c0b0 -> FUN_100531d0.
+                if let Some(i) = self.start((l, n), Owner::Weather(serial))
+                    && let Some(x) = self.insts[i].as_mut()
+                {
+                    x.weather = weight;
+                }
+            }
+        }
     }
 
-    /// FUN_10183bd0 for the oldest `n` weather sets: their elements go now.
+    /// The oldest `n` weather objects are deleted (a blend that is over deletes the objects behind it).
     fn drop_weathers(&mut self, n: usize) {
         let n = n.min(self.weathers.len());
-        let gone: Vec<u32> = self.weathers.drain(..n).map(|w| w.serial).collect();
-        for i in 0..self.insts.len() {
-            if let Some(Owner::Weather(s)) = self.insts[i].as_ref().map(|x| x.owner)
-                && gone.contains(&s)
-            {
-                self.kill(i);
-            }
+        let gone: Vec<WeatherSet> = self.weathers.drain(..n).collect();
+        for w in gone {
+            self.end_weather(w);
         }
     }
 
@@ -1889,9 +2346,13 @@ impl Effects {
             de = (g.name[1].wrapping_sub(b'0') & 0xfb) | 0x80;
         }
         let weat = crate::dat::generator::fourcc("weat");
-        if self.reg.libs[src.0].tree.path(src.1).contains(&weat) {
+        let in_weat = self.reg.libs[src.0].tree.path(src.1).contains(&weat);
+        if in_weat {
             de |= 0x83;
         }
+        let sky_layer = in_weat && self.reg.sky_layer(src.0, &g);
+        let veil = if in_weat { sky_veil_kind(&g) } else { 0 };
+        let star = in_weat && self.reg.libs[src.0].tree.path(src.1).contains(&crate::dat::generator::fourcc("star"));
         let mslot = self.alloc_slot();
         self.serial = self.serial.wrapping_add(1);
         let inst = Instance {
@@ -1925,6 +2386,9 @@ impl Effects {
             target_depth: 1.0,
             mslot,
             weather: 1.0,
+            sky_layer,
+            veil,
+            star,
             live: Default::default(),
             finished: false,
             clone: false,
@@ -1937,6 +2401,9 @@ impl Effects {
             area_light: None,
             dam: None,
             started: self.serial,
+            due: true,
+            rank: 0,
+            past_elems: false,
         };
         let i = match self.insts.iter().position(|x| x.is_none()) {
             Some(i) => {
@@ -1950,7 +2417,37 @@ impl Effects {
         };
         let v = self.by_src.entry(src).or_default();
         v.insert(v.partition_point(|&k| k < i), i);
+        self.gen_at.insert(self.serial, i);
+        self.link_gen(i, tasklist::GenLink::Start { attached: attached_mode(g.attach_mode()) });
         Some(i)
+    }
+
+    /// Instance `i`'s task made anew (FUN_100531d0 / FUN_10053370): its old one deleted, the new one linked. Inside a
+    /// walk or an element's update it is behind the walk unless the walk reaches it later (`Instance::due`).
+    pub(super) fn link_gen(&mut self, i: usize, how: tasklist::GenLink) {
+        let Some(x) = self.insts.get_mut(i).and_then(|x| x.as_mut()) else { return };
+        if self.in_elem {
+            self.list.new_generator_in_elem(x.started);
+        } else {
+            self.list.new_generator(x.started, how);
+        }
+        x.due = !(self.list.walking || self.in_elem);
+    }
+
+    /// An instance with no task of its own (an element's clone, FUN_100536c0 with its fourth argument 0 at
+    /// 0x1004ee86): it runs inside its element's update.
+    fn unlink_gen(&mut self, i: usize) {
+        let Some(x) = self.insts.get_mut(i).and_then(|x| x.as_mut()) else { return };
+        self.list.unlink(tasklist::Node::Gen(x.started));
+        x.due = true;
+    }
+
+    /// The walk reaches generator `serial`'s task: its update is owed, and what it makes goes where the walk is.
+    pub(super) fn visit_gen(&mut self, serial: u32, past_elems: bool) {
+        let rank = self.visits;
+        if let Some(x) = self.gen_at.get(&serial).and_then(|&i| self.insts.get_mut(i)).and_then(|x| x.as_mut()) {
+            (x.due, x.rank, x.past_elems) = (true, rank, past_elems);
+        }
     }
 
     /// FUN_100531d0 on a running instance: its clock and emissions from the start again (the start's matrix too), its
@@ -1966,6 +2463,8 @@ impl Effects {
             0x15 => Some(Mat4::from_cols(voyage.x_axis, voyage.y_axis, voyage.z_axis, glam::Vec4::W)),
             _ => None,
         };
+        let attached = attached_mode(x.mode);
+        self.link_gen(i, tasklist::GenLink::Start { attached });
     }
 
     fn alloc_slot(&mut self) -> u32 {
@@ -1979,6 +2478,7 @@ impl Effects {
             s[slot::SCALE_B + k] = 1f32.to_bits();
         }
         s[slot::WEATHER] = 1f32.to_bits();
+        s[slot::VEIL] = 1f32.to_bits();
         if let Some(i) = self.slot_free.pop() {
             self.slots[i as usize] = s;
             i
@@ -1988,7 +2488,8 @@ impl Effects {
         }
     }
 
-    fn put_slot(&mut self, i: u32, m: Option<Mat4>, a: Vec3, b: Vec3, weather: f32, size_scaled: bool) {
+    /// `weather`: the weather weight (slot WEATHER) and the sky flare's share (slot VEIL, ours).
+    fn put_slot(&mut self, i: u32, m: Option<Mat4>, a: Vec3, b: Vec3, (weather, veil): (f32, f32), size_scaled: bool) {
         let s = &mut self.slots[i as usize];
         let arr = m.unwrap_or(Mat4::IDENTITY).to_cols_array();
         for k in 0..16 {
@@ -1999,6 +2500,7 @@ impl Effects {
             s[slot::SCALE_B + k] = b[k].to_bits();
         }
         s[slot::WEATHER] = weather.to_bits();
+        s[slot::VEIL] = veil.to_bits();
         s[slot::SIZE_SCALED] = size_scaled as u32;
         s[slot::HAS_MATRIX] = m.is_some() as u32;
     }
@@ -2006,6 +2508,8 @@ impl Effects {
     /// FUN_10052930(0): the instance and its elements go now.
     pub fn kill(&mut self, i: usize) {
         let Some(inst) = self.insts[i].take() else { return };
+        self.gen_at.remove(&inst.started);
+        self.list.unlink(tasklist::Node::Gen(inst.started));
         if let Some(v) = self.by_src.get_mut(&inst.src) {
             v.retain(|&k| k != i);
             if v.is_empty() {
@@ -2101,6 +2605,7 @@ impl Effects {
                 frame: None,
                 src: self.insts.get(c.inst).and_then(|x| x.as_ref()).map(|x| x.src),
                 light: (r[back::STATUS] & back::LIGHT != 0).then(|| [f(back::L_INT), f(back::L_RANGE)]),
+                lit: [f(back::LIT_INT), f(back::LIT_RANGE)],
                 slots: (r[back::STATUS] & back::SLOTS != 0)
                     .then(|| (0x3e + ((r[back::STATUS] >> 8) & 3) as u8, [r[back::SLOT_A], r[back::SLOT_B]])),
             });
@@ -2143,7 +2648,7 @@ impl Effects {
         self.run_equip(actors);
         if walk {
             // Retail starts what it was asked once a frame, before the walk.
-            self.run_pending(&Frame { dt: self.walk_ticks, ..*f }, actors);
+            self.run_pending(&Frame { dt: self.walk_ticks, ..*f }, actors, false);
         }
         self.step_tasks(f, walk, actors);
         self.step_drives(f, actors);
@@ -2158,6 +2663,7 @@ impl Effects {
         self.knocks.extend(due.into_iter().map(|k| k.1));
         self.last_frame = Some(*f);
         self.start_dust(f, actors);
+        self.dis_bursts(f, actors);
         self.lives_done = false;
         self.first_run.clear();
         // Lives first, as each element's Exec does before its update stream.
@@ -2167,10 +2673,24 @@ impl Effects {
         self.lives_done = true;
         self.step_models(f, actors);
         self.step_decals(actors);
-        let voyage = self.voyage;
-        for i in 0..self.insts.len() {
-            let Some(inst) = self.insts[i].as_mut().filter(|x| !x.held) else { continue };
-            attach(inst, f, voyage);
+        let (voyage, sky) = (self.voyage, self.sky);
+        // In walk order, as their emissions draw on the one random stream: the generators' tasks where the walk
+        // reached them, an element's clone inside its element's update (bucket 0xb, newest element first).
+        let mut order: Vec<usize> = (0..self.insts.len()).filter(|&i| self.insts[i].is_some()).collect();
+        order.sort_by_cached_key(|&i| {
+            let x = self.insts[i].as_ref();
+            match x.and_then(|x| x.driven) {
+                Some(e) => {
+                    let c = self.elems.get(e as usize).and_then(|c| c.as_ref());
+                    (self.elem_rank, std::cmp::Reverse(c.map(|c| self.run_order(c))))
+                }
+                None => (x.map_or(0, |x| x.rank), std::cmp::Reverse(None)),
+            }
+        });
+        for i in order {
+            // A task linked behind the walk makes nothing until the next walk reaches it.
+            let Some(inst) = self.insts[i].as_mut().filter(|x| !x.held && x.due) else { continue };
+            attach(inst, f, voyage, sky);
             // Generator op 0x11: follow the actors every frame.
             if let Some(word) = inst.streams[0].iter().find(|o| o.code == 0x11).map(|o| o.u32(1))
                 && !matches!(inst.mode, 0 | 0xe | 0xf)
@@ -2184,20 +2704,34 @@ impl Effects {
                 self.spin(i, op, f, actors);
             }
             self.ground_frame(i, actors);
-            let driven = self.drive(i, f);
+            let runs = self.drive(i, f);
             let Some(inst) = self.insts[i].as_ref() else { continue };
             // An element's clone runs inside that element's update (ops 0x25 / 0x33 / 0x46: FUN_1004a980 0x1004b5d0,
             // 0x1004b604 -> FUN_100496f0); a generator's own task runs before the elements (buckets 8 / 9).
             let in_elem = inst.driven.is_some();
+            (self.emit_rank, self.emit_late) = (inst.rank, inst.past_elems);
+            let (keep, veil) = sky_keep_of(inst, self.sky_keep, self.sky_veil);
             let (m, a, b, wgt, ss, ms) =
-                (inst.matrix, inst.scale_a, inst.scale_b, inst.weather, inst.size_scaled, inst.mslot);
-            self.put_slot(ms, m, a, b, wgt, ss);
-            if driven {
-                self.in_elem = in_elem;
-                self.update_instance(i, f, actors);
-                self.in_elem = false;
+                (inst.matrix, inst.scale_a, inst.scale_b, inst.weather * keep, inst.size_scaled, inst.mslot);
+            self.put_slot(ms, m, a, b, (wgt, veil), ss);
+            for (place, run) in runs {
+                if let Some((m, a)) = place
+                    && let Some(x) = self.insts[i].as_mut()
+                {
+                    x.matrix = Some(m);
+                    x.scale_a = a;
+                    let (keep, veil) = sky_keep_of(x, self.sky_keep, self.sky_veil);
+                    let (b, wgt, ss, ms) = (x.scale_b, x.weather * keep, x.size_scaled, x.mslot);
+                    self.put_slot(ms, Some(m), a, b, (wgt, veil), ss);
+                }
+                if run {
+                    self.in_elem = in_elem;
+                    self.update_instance(i, f, actors);
+                    self.in_elem = false;
+                }
             }
         }
+        (self.emit_rank, self.emit_late) = (0, false);
         // The walk reaches bucket 0xb after the generators' tasks: what they made this frame runs its first update
         // now (FUN_10045a40 -> FUN_10044ae0: the life, then the update stream), the kicks of op 0x5f included.
         for (e, serial) in std::mem::take(&mut self.first_run) {
@@ -2223,51 +2757,45 @@ impl Effects {
         }
     }
 
-    /// Whether instance `i` runs this frame: its task always; an element's clone while the element lives and its
-    /// update stream has op 0x25 (emit every frame, life != 0), or 0x33 / 0x46 (the clone follows the element:
-    /// its rotation, scale and world position, 0x46 also turned to the camera; it runs while either life is not 0).
+    /// How instance `i` runs this frame (FUN_1004a980, the element update stream): its own task once; an element's
+    /// clone (+0x164) once per op 0x25 / 0x33 / 0x46 in the element's update stream, in stream order. Each entry is
+    /// the placement to apply first (ops 0x33 / 0x46) and whether the clone then runs (FUN_100496f0):
+    /// - 0x25 (0x1004b5d0): runs while the element's life (+0x110) is not 0; no placement.
+    /// - 0x33 / 0x46 (0x1004b604): matrix = Euler(element rotation +0xe0), for 0x33 through the element's frame
+    ///   rotation (FUN_100473f0: its borrowed frame, else its generator's attach matrix; skipped when it has none),
+    ///   for 0x46 through the inverse view rotation (FUN_10015240, DAT_104568fc + 0x294) instead; translation the
+    ///   element's world position (FUN_10044c40); clone +0x78 = the element generator's +0x78 x the element's scale
+    ///   (+0xec; +0x84 untouched). Runs while the element's or the clone's own life (+0xd0) is not 0.
+    ///
     /// The clone of a dead element stops.
-    fn drive(&mut self, i: usize, f: &Frame) -> bool {
-        let Some(e) = self.insts[i].as_ref().and_then(|x| x.driven) else { return true };
+    fn drive(&mut self, i: usize, f: &Frame) -> Vec<(Option<(Mat4, Vec3)>, bool)> {
+        let Some(e) = self.insts[i].as_ref().and_then(|x| x.driven) else { return vec![(None, true)] };
         let elem = self.elems.get(e as usize).and_then(|c| c.as_ref()).filter(|c| c.child == Some(i));
         let Some(c) = elem else {
             if let Some(x) = self.insts[i].as_mut() {
                 x.stopping = true;
             }
-            return false;
+            return Vec::new();
         };
-        let (life, back, owner) = (c.life, c.back, self.insts.get(c.inst).and_then(|x| x.as_ref()).map(|x| x.src));
-        let pf = self.parent_frame(c);
-        let Some(owner) = owner else { return false };
-        let has = |reg: &Registry, code: u8| reg.update_op_slot(owner, code).is_some();
-        let follow = if has(&self.reg, 0x46) {
-            Some(true)
-        } else if has(&self.reg, 0x33) {
-            Some(false)
-        } else {
-            None
-        };
-        if let (Some(cam), Some(b)) = (follow, back)
-            && let Some(x) = self.insts[i].as_mut()
-        {
-            // 0x1004b604 (0x33): euler(rot) x the element's parent frame rotation (FUN_100473f0: its snapshot or the
-            // generator's matrix, translation cleared), then the world position; scale A = the owner's x the element's.
-            let mut m = math::euler(b.rot);
-            if cam {
-                // 0x1004b6e8 (0x46): the camera object's +0x294 (FUN_10015240), the inverse of its LookAt view
-                // (FUN_10015120 -> FUN_100283c0), translation cleared: the view rotation's inverse.
-                m = math::then(m, f.view_rot.transpose());
-            } else if let Some(mut p) = pf.as_ref().and_then(|p| p.matrix) {
-                p.w_axis = glam::Vec4::W;
-                m = math::then(m, p);
+        let (life, back) = (c.life, c.back);
+        let Some(owner) = self.insts.get(c.inst).and_then(|x| x.as_ref()) else { return Vec::new() };
+        let (src, owner_scale) = (owner.src, owner.scale_a);
+        let frame = self.parent_frame(c).and_then(|p| p.matrix);
+        let Some(g) = self.reg.libs[src.0].generator(src.1) else { return Vec::new() };
+        let ops: Vec<u8> = g.streams[2].iter().map(|o| o.code).filter(|c| matches!(c, 0x25 | 0x33 | 0x46)).collect();
+        let clone_life = self.insts[i].as_ref().map_or(0.0, |x| x.life);
+        let mut runs = Vec::with_capacity(ops.len());
+        for code in ops {
+            if code == 0x25 {
+                runs.push((None, life != 0.0));
+                continue;
             }
-            m.w_axis = b.world.extend(1.0);
-            x.matrix = Some(m);
-            x.scale_a = pf.as_ref().map_or(Vec3::ONE, |p| p.scale_a) * b.scale;
-            // Run only while the element's life or the clone's (+0xd0) is not 0: a held element stops it.
-            return life != 0.0 || x.life != 0.0;
+            // Placement needs the element's read-back position, rotation and scale.
+            let Some(b) = back else { continue };
+            let m = clone_follow(code == 0x46, b.rot, b.world, frame, f.view_rot);
+            runs.push((Some((m, owner_scale * b.scale)), life != 0.0 || clone_life != 0.0));
         }
-        has(&self.reg, 0x25) && life != 0.0
+        runs
     }
 
     /// FUN_10048740 for one instance.
@@ -2389,13 +2917,11 @@ impl Effects {
 
     /// Where an element stands in retail's task walk, larger = earlier. The element factory moves every new element
     /// to the front of task bucket 0xb (FUN_1004e8d0 0x100511a4: FUN_100749b0(elem, DAT_10353710 = 0xb) ->
-    /// FUN_10074f80), so elements update newest first. Elements made in one frame come from generators the walk
-    /// reached in order: the unattached kinds (0, 0xe, 0xf, 0x14: FUN_100531d0 -> FUN_10075120, appended) in start
-    /// order, then the actor-attached ones (front of bucket 9), the last started first *(inf: an unattached generator
-    /// started by a running task goes just before that task instead)*.
+    /// FUN_10074f80), so elements update newest first. Ours makes a frame's elements in its own passes, so each
+    /// keeps where the walk was when retail would have made it (`ElemCpu::rank`: its generator's task in the list, the
+    /// running scheduler, bucket 0xb for one made in an element's update).
     fn run_order(&self, c: &ElemCpu) -> RunKey {
-        let (mode, started) = self.insts.get(c.inst).and_then(|x| x.as_ref()).map_or((0, 0), |x| (x.mode, x.started));
-        run_key(c.born, mode, started, c.serial)
+        run_key(c.born, c.rank, c.serial)
     }
 
     /// The CMoSkeletonElem models: actor id and whether its scheduler started (fx-shot's report).
@@ -2549,8 +3075,12 @@ impl Effects {
         cpu.inst = inst;
         cpu.serial = self.serial;
         cpu.born = self.ticks;
-        cpu.late = self.in_elem;
-        let first_run = !self.in_elem && self.lives_done;
+        // FUN_1004e8d0 puts it at the front of bucket 0xb: inside an element's update, or from a task past bucket 0xb,
+        // that is behind the walk (its first update the next frame).
+        cpu.late = self.in_elem || self.emit_late;
+        cpu.rank = if self.in_elem { self.elem_rank } else { self.emit_rank };
+        let late = cpu.late;
+        let first_run = !late && self.lives_done;
         if first_run {
             self.first_run.push((e, self.serial));
         }
@@ -2608,8 +3138,9 @@ impl Effects {
         if let Some(m) = cpu.snapshot {
             let ms = self.alloc_slot();
             let ss = self.insts[inst].as_ref().is_some_and(|x| x.size_scaled);
+            let veil = self.insts[inst].as_ref().map_or(1.0, |x| sky_keep_of(x, self.sky_keep, self.sky_veil).1);
             let (a, b) = cpu.snap_scale;
-            self.put_slot(ms, Some(m), a, b, 1.0, ss);
+            self.put_slot(ms, Some(m), a, b, (1.0, veil), ss);
             cpu.mslot = ms;
             cpu.frame = ms;
             elem.0[w::PARENT] = ms;
@@ -2635,6 +3166,7 @@ impl Effects {
             frame: None,
             src: self.insts[inst].as_ref().map(|x| x.src),
             light: (elem.0[w::KIND] == elem::dk::LIGHT).then(|| [elem.f(w::L_INT), elem.f(w::L_RANGE)]),
+            lit: [0.0; 2],
             slots: None,
         };
         cpu.back = Some(parent);
@@ -2643,26 +3175,33 @@ impl Effects {
             x.live.push_back(e);
         }
         // One made by a generator's task after the lives gets its whole first update this frame (`first_run`): its
-        // life counted down on both sides, then drawn (FUN_10045a40). Else the CPU's lives ran before this spawn (or
-        // its first update is the next frame: `late`): the GPU skips its first decrement too, or it would run a
-        // frame's dt ahead and sample t >= 1 on the last frame (keys ending in a spike at 1.0 flash white). That
-        // frame's t = 0 sample is not drawn (ctl::BORN).
-        if !first_run {
+        // life counted down on both sides, then drawn (FUN_10045a40). One whose first update is the next frame
+        // (`late`) runs nothing in this one (ctl::LATE). Else the CPU's lives ran before this spawn: the GPU skips its
+        // first decrement too, or it would run a frame's dt ahead and sample t >= 1 on the last frame (keys ending in
+        // a spike at 1.0 flash white). That frame's t = 0 sample is not drawn (ctl::BORN).
+        if late {
+            // Behind the walk: nothing this frame on either side, a whole first update (drawn) the next.
+            elem.0[w::CTRL] |= ctl::LATE;
+        } else if !first_run {
             elem.0[w::CTRL] |= ctl::LIFE_SET | ctl::BORN;
         }
         self.writes.push(Write::Full(e, Box::new(elem)));
         for ch in s.children {
             match ch {
                 emit::Child::Clone { src, op } => {
-                    // Ops 0x53 / 0x6a: the clone's matrix is the element's rotation (through the emitter's
-                    // rotation, and the camera's for 0x6a) at the element's world position, its scales the
-                    // element's; 0x44 leaves the clone's placement.
-                    let (emitter, size, actors) = self.insts[inst]
-                        .as_ref()
-                        .map_or((None, Vec3::ONE, [sched::Who::None; 2]), |x| (x.matrix, x.scale_b, x.actors));
+                    // Ops 0x53 / 0x6a (FUN_1004e8d0 0x1004eef5): the clone's matrix is the element's rotation
+                    // through its frame's rotation (FUN_100473f0: the borrowed frame, else the emitter's attach
+                    // matrix) and the camera's c10 for 0x6a, at the element's world position; +0x78 the element's
+                    // scale, +0x84 its frame's scale B (FUN_10047490). 0x44 leaves the clone's own placement.
+                    let pf = self.elems[e as usize].as_ref().and_then(|c| self.parent_frame(c));
+                    let actors = self.insts[inst].as_ref().map_or([sched::Who::None; 2], |x| x.actors);
+                    let emitter = pf.as_ref().and_then(|p| p.matrix);
+                    let size = pf.as_ref().map_or(Vec3::ONE, |p| p.scale_b);
                     // 0x1004ee4a: +0x64 (the damage number) only from a parent that is a clone itself.
                     let dam = self.insts[inst].as_ref().filter(|x| x.clone).and_then(|x| x.dam.clone());
                     if let Some(ci) = self.start(src, Owner::Element(e as usize)) {
+                        // FUN_100536c0's fourth argument 0 (0x1004ee6d): no task; it runs in its element's update.
+                        self.unlink_gen(ci);
                         if let Some(x) = self.insts[ci].as_mut() {
                             x.parent_elem = Some(e);
                             x.driven = Some(e);
@@ -2692,6 +3231,14 @@ impl Effects {
                         }
                         if let Some(c) = self.elems[e as usize].as_mut() {
                             c.child = Some(ci);
+                        }
+                        // Its slot now, before it runs: a clone it emits at once reads this frame through it
+                        // (FUN_100473f0 reads the generator's +0xa4 directly in retail).
+                        if let Some(x) = self.insts[ci].as_ref() {
+                            let (keep, veil) = sky_keep_of(x, self.sky_keep, self.sky_veil);
+                            let (m, a, b, wgt, ss, ms) =
+                                (x.matrix, x.scale_a, x.scale_b, x.weather * keep, x.size_scaled, x.mslot);
+                            self.put_slot(ms, m, a, b, (wgt, veil), ss);
                         }
                         self.update_instance(ci, f, acts);
                     }
@@ -2797,6 +3344,10 @@ impl Effects {
         if new && let Some(x) = self.insts[ci].as_mut() {
             x.actors = actors;
         }
+        // A resource that runs only for bursts has no task until FUN_10053370 makes one (an end burst below).
+        if new && !end {
+            self.unlink_gen(ci);
+        }
         if end && self.is_static(src) {
             self.clear_elems(ci);
         }
@@ -2844,6 +3395,10 @@ impl Effects {
         let mut kept = None;
         // The parent is an argument of this one update; the per-frame task passes none (0x1005425e).
         let mut before = None;
+        if reset {
+            // FUN_10053370: the generator's task made anew, before the running task.
+            self.link_gen(i, tasklist::GenLink::Before);
+        }
         if let Some(x) = self.insts[i].as_mut() {
             before = Some(x.parent_elem);
             x.parent_elem = Some(e);
@@ -3300,7 +3855,7 @@ impl Effects {
         out
     }
 
-    /// Ours (the Lamp Lights setting): the zone's lamp glows (meshes textured "light..."), its data lights (kind 0x47
+    /// Ours (Enhanced Graphics' Lighting): the zone's lamp glows (meshes textured "light..."), its data lights (kind 0x47
     /// elements with a table slot) by position, and the untextured mesh shells in a glow's folder, which are hidden
     /// while `hide` (the baked lamplight the real lights stand in for).
     pub fn lamp_scan(&mut self, hide: bool) -> LampScan {
@@ -3336,7 +3891,15 @@ impl Effects {
                 Draw::None if inst.streams[1].first().is_some_and(|o| o.code == 0x01 && o.byte(0x21) == 0x47) => {
                     let key = u32::from_le_bytes(inst.name);
                     if let Some(s) = self.reg.light_keys.iter().position(|&k| k == key) {
-                        scan.lights.push((pos, s as u32));
+                        let [int, range] = c.back.map_or([0.0; 2], |b| b.lit);
+                        scan.lights.push(DataLight {
+                            pos,
+                            slot: s as u32,
+                            range,
+                            power: int * brightness(colour),
+                            intensity: int,
+                            colour,
+                        });
                     }
                 }
                 _ => {}
@@ -3352,6 +3915,25 @@ impl Effects {
             }
         }
         scan
+    }
+
+    /// Whether a generator instance belongs to the scene (the zone's, a sub-area's, a weather's or an event's), not
+    /// to an actor's model or footsteps, following element owners up: water reflections (render/reflect.rs) look only
+    /// at these.
+    pub fn zone_owned(&self, inst: usize) -> bool {
+        let mut inst = inst;
+        for _ in 0..8 {
+            let Some(i) = self.insts.get(inst).and_then(|x| x.as_ref()) else { return false };
+            match i.owner {
+                Owner::Actor(_) | Owner::Step(_) => return false,
+                Owner::Element(e) => match self.elems.get(e).and_then(|c| c.as_ref()) {
+                    Some(c) => inst = c.inst,
+                    None => return true,
+                },
+                _ => return true,
+            }
+        }
+        true
     }
 
     /// One line per live element: generator path, what it draws, blend, flags, key, life.
@@ -3466,34 +4048,38 @@ fn folder_of(lib: &lib::Library, rain: bool) -> Option<usize> {
     lib.tree.nodes.iter().position(|n| n.kind == kind::FOLDER && n.name == w)
 }
 
-/// Op-1 flags 4 (camera-relative) or 0x4000000 (spawned in view space): stopped under a roof (LAB_10183a30 /
-/// LAB_10183b40).
+/// FUN_1018c020 (0x1018c042) under a roof (the zone object's +0x1bc): a weather generator does not start when its
+/// op 1 has flag 0x4000000 (spawned in view space), or flag 4 (camera-relative) unless it is static (FUN_100539e0:
+/// generator flag 0x400, or op 1's life 0).
 fn roofed(g: &crate::dat::generator::Generator) -> bool {
-    g.template().is_some_and(|o| o.u32(1) & 0x400_0004 != 0)
+    g.template().is_some_and(|o| {
+        let f = o.u32(1);
+        f & 0x400_0000 != 0 || (f & 4 != 0 && !(g.flags & 0x400 != 0 || o.i16_at(0x22) == 0))
+    })
 }
 
 /// FUN_10052eb0 / FUN_1003afd0 for the modes the zone uses; actor modes come with the battle triggers.
-fn attach(inst: &mut Instance, f: &Frame, voyage: Mat4) {
+fn attach(inst: &mut Instance, f: &Frame, voyage: Mat4, sky: crate::dat::weather::Sky) {
     match inst.mode {
         // FUN_10052eb0 returns at once for mode 0: the matrix stays (an element sub-clone's, set at its spawn).
         0 => {}
-        // Sun / moon (FUN_10180700): a = day fraction x 2pi; moon dir (sin a, cos a, 0), the sun opposite;
-        // placed 1000 / 900 units from the eye against the direction *(inf: the rotation of DAT_105ec978 is
-        // left out)*; FUN_1003be10 0xe / 0xf turn that point by the voyage matrix's rotation, eye included.
-        0xe | 0xf => inst.matrix = Some(Mat4::from_translation(sky_point(inst.mode == 0xe, f.dayfrac, f.eye, voyage))),
+        // Sun / moon: the zone object's +0xb4 / +0xd4 (FUN_1003be10 0xe / 0xf through FUN_10186e90 /
+        // FUN_10186eb0), which FUN_10187720 sets each frame from the light's own directions: the fixed sky time
+        // when the zone has one, and the zone's tilt. FUN_1003be10 turns the point by the voyage matrix's
+        // rotation, eye included *(inf: the rotation of DAT_105ec978 is left out)*.
+        0xe | 0xf => {
+            let minute = sky.minute(f.dayfrac * 1440.0);
+            inst.matrix = Some(Mat4::from_translation(sky_point(inst.mode == 0xe, minute, sky.tilt, f.eye, voyage)));
+        }
         _ => {}
     }
 }
 
-/// The sun's (or the moon's) place: 1000 (900) units from the eye against its direction, turned by V's rotation.
-fn sky_point(sun: bool, dayfrac: f32, eye: Vec3, voyage: Mat4) -> Vec3 {
-    use std::f32::consts::PI;
-    let a = dayfrac * 2.0 * PI;
-    let (dir, d) = if sun {
-        (Vec3::new((a + PI).sin(), (a + PI).cos(), 0.0), 1000.0)
-    } else {
-        (Vec3::new(a.sin(), a.cos(), 0.0), 900.0)
-    };
+/// The sun's (or the moon's) place: 1000 (900) units from the eye against its direction (FUN_10187720, 0x10329cd8 /
+/// 0x1032a3d8), turned by V's rotation.
+fn sky_point(sun: bool, minute: f32, tilt: i16, eye: Vec3, voyage: Mat4) -> Vec3 {
+    let (s, m) = crate::dat::weather::sun_moon_tilted(minute, tilt);
+    let (dir, d) = if sun { (s, 1000.0) } else { (m, 900.0) };
     voyage.transform_vector3(eye - dir * d)
 }
 
@@ -3501,16 +4087,44 @@ fn sky_point(sun: bool, dayfrac: f32, eye: Vec3, voyage: Mat4) -> Vec3 {
 mod tests {
     use super::*;
 
+    /// The sun's and the moon's lens flares and the sun's glow are found among La Theine's weather generators, and
+    /// nothing else there is: not the moon's disc or halo, the stars or the cloud layers.
+    #[test]
+    fn sky_veil_kinds_of_la_theine() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let file = crate::dat::zone::file_id(102);
+        let Ok(lib) = index.read(file).and_then(|d| lib::Library::load(file, d)) else { return };
+        let weat = crate::dat::generator::fourcc("weat");
+        let mut found: std::collections::BTreeMap<String, u8> = Default::default();
+        for (n, node) in lib.tree.nodes.iter().enumerate() {
+            if node.kind != crate::dat::generator::kind::GENERATOR || !lib.tree.path(n).contains(&weat) {
+                continue;
+            }
+            let Some(g) = lib.generator(n) else { continue };
+            let v = sky_veil_kind(g);
+            let name = node.name().trim_end_matches(['\0', ' ']).to_string();
+            let was = *found.entry(name.clone()).or_insert(v);
+            assert_eq!(was, v, "{name}");
+        }
+        let want = [("lf01", 1), ("lf02", 1), ("lf03", 1), ("lf31", 1), ("kas1", 2), ("sun0", 3), ("sun1", 3)];
+        for (name, k) in want.into_iter().chain([("kasa", 0), ("moon", 0), ("star", 0), ("cld1", 0)]) {
+            assert_eq!(found.get(name), Some(&k), "{name}: {found:?}");
+        }
+        // Any other glow held at the sun is a sun's (sun*); no other flare.
+        for (name, k) in &found {
+            assert!(*k == 0 || *k == 3 && name.starts_with("sun") || want.iter().any(|w| w.0 == name), "{name} {k}");
+        }
+    }
+
     /// Retail's element walk (task bucket 0xb, each new element at its front): newest first. Within one tick the
-    /// generators ran unattached first in start order, then the attached ones newest first, so their elements come
-    /// in the reverse of that; a generator's burst, last made first.
+    /// elements were made where the walk reached what made them, so the later rank comes first; one generator's in
+    /// reverse order of making.
     #[test]
     fn elements_run_newest_first() {
-        // (born, generator mode, generator start serial, element serial), as the walk reaches them.
-        let walk =
-            [(9, 0, 5, 40), (8, 1, 3, 31), (8, 1, 3, 30), (8, 1, 7, 33), (8, 0, 6, 34), (8, 0xe, 2, 32), (7, 1, 3, 20)];
+        // (born, rank of what made it, element serial), as the walk reaches them.
+        let walk = [(9, 5, 40), (8, 9, 31), (8, 9, 30), (8, 7, 33), (8, 6, 34), (8, 2, 32), (7, 3, 20)];
         let mut sorted = walk;
-        sorted.sort_by_key(|&(b, m, st, se)| std::cmp::Reverse(run_key(b, m, st, se)));
+        sorted.sort_by_key(|&(b, r, se)| std::cmp::Reverse(run_key(b, r, se)));
         assert_eq!(sorted, walk);
     }
 
@@ -3518,7 +4132,7 @@ mod tests {
     /// elements newest first), keys below 0 last and the last inserted first, keys that are no number left out.
     #[test]
     fn table_ties_draw_as_inserted() {
-        let e = |born, serial| Some(run_key(born, 0, 1, serial));
+        let e = |born, serial| Some(run_key(born, 0, serial));
         let nodes = vec![
             (5000.0, e(1, 1), 1),
             (4000.0, e(1, 2), 2),
@@ -3620,5 +4234,154 @@ mod tests {
         let c = fx.elems.iter().flatten().find(|c| c.quake.is_some()).expect("vib1's element");
         assert!(c.max_life > f.dt + 1.0 && c.life == c.max_life - f.dt, "{} of {}", c.life, c.max_life);
         assert!(!fx.quakes.is_empty() && fx.rumble > 0, "no kick in the frame it was made");
+    }
+
+    /// PS2 Accuracy's disintegrate: g000 of file 5069 (Kam'lanaut, ROM2/23/93) marks a sphere per live element on
+    /// its actor1 at the element's readback position, the radius keyed by 'brk0' over the element's t (update op
+    /// 0x6a, its slot bound by emission op 0x93); g000 of file 51230 (ROM/128/76) has no 0x6a: the record's radius.
+    #[test]
+    fn disintegrate_spheres() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::new(0.0, -2.0, -10.0),
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        for (file, keyed) in [(5069u32, true), (51230, false)] {
+            let Ok(bytes) = index.read(file) else { return };
+            let mut fx = Effects::new();
+            let lib = lib::Library::load(file, bytes).unwrap();
+            let node = lib.gens.iter().find(|g| &g.name == b"g000").unwrap().node;
+            let l = fx.reg.add(lib);
+            let i = fx.start((l, node), Owner::Zone).unwrap();
+            fx.insts[i].as_mut().unwrap().actors[0] = sched::Who::Actor(0x1234);
+            for _ in 0..20 {
+                fx.tick(&f, &NoActors);
+            }
+            use elem::{BACK_WORDS, back};
+            let mut words = vec![0u32; fx.elems.len() * BACK_WORDS];
+            for (e, c) in fx.elems.iter().enumerate() {
+                if let Some(c) = c {
+                    let r = &mut words[e * BACK_WORDS..][..BACK_WORDS];
+                    r[back::SERIAL] = c.serial;
+                    r[back::WORLD..back::WORLD + 3].copy_from_slice(&[1.0f32, 2.0, e as f32].map(f32::to_bits));
+                }
+            }
+            fx.take_back(&words);
+            let s = fx.dis_spheres();
+            assert!(!s.is_empty(), "file {file}: no sphere");
+            let x = fx.insts[i].as_ref().unwrap();
+            let base = x.streams[2].iter().find(|o| o.code == 0x65).unwrap().f32(3);
+            let key =
+                fx.reg.resolve(l, node, kind::KEYFRAME, u32::from_le_bytes(*b"brk0")).and_then(|r| fx.reg.keyframe(r));
+            assert_eq!(key.is_some(), keyed);
+            for (id, [x, y, z, r]) in s {
+                assert_eq!((id, x, y), (0x1234, 1.0, 2.0));
+                let c = fx.elems[z as usize].as_ref().unwrap();
+                let want = key.map_or(base, |k| k.sample(1.0 - c.life / c.max_life, false));
+                assert_eq!(r, want, "file {file}");
+            }
+        }
+    }
+
+    /// PS2 Accuracy's disintegrate smoke: triangles lost by jk01's actor (file 5036, the Shadow Lord) burst mt01, the
+    /// first op 0x3c child of the generator its op 0x65 names (g000, not run itself), once a 30 Hz frame, its parent
+    /// moved onto the broken triangle and put back after.
+    #[test]
+    fn disintegrate_smoke() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let Ok(bytes) = index.read(5036) else { return };
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::new(0.0, -2.0, -10.0),
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        let mut fx = Effects::new();
+        let lib = lib::Library::load(5036, bytes).unwrap();
+        let node = |n: &[u8; 4]| lib.gens.iter().find(|g| &g.name == n).unwrap().node;
+        let (jk01, g000, mt01) = (node(b"jk01"), node(b"g000"), node(b"mt01"));
+        let l = fx.reg.add(lib);
+        let i = fx.start((l, jk01), Owner::Zone).unwrap();
+        fx.insts[i].as_mut().unwrap().actors[0] = sched::Who::Actor(0x1234);
+        for _ in 0..10 {
+            fx.tick(&f, &NoActors);
+        }
+        // Readback positions for jk01's elements.
+        use elem::{BACK_WORDS, back};
+        let mut words = vec![0u32; fx.elems.len() * BACK_WORDS];
+        for (e, c) in fx.elems.iter().enumerate() {
+            if let Some(c) = c {
+                words[e * BACK_WORDS + back::SERIAL] = c.serial;
+            }
+        }
+        fx.take_back(&words);
+        let made =
+            |fx: &Effects, src| fx.insts.iter().flatten().filter(|x| x.src == src).map(|x| x.emitted).sum::<u32>();
+        let hit = vec![Vec3::new(1.0, 2.0, 3.0)];
+        // Another actor's triangles burst nothing.
+        fx.dis_hits(0x99, 5, hit.clone());
+        fx.tick(&f, &NoActors);
+        assert_eq!(made(&fx, (l, mt01)), 0);
+        let e = *fx.insts[i].as_ref().unwrap().live.back().unwrap();
+        let before = fx.elems[e as usize].as_ref().unwrap().back.unwrap().pos;
+        fx.dis_hits(0x1234, 5, hit.clone());
+        fx.tick(&f, &NoActors);
+        let first = made(&fx, (l, mt01));
+        assert!(first > 0, "mt01's smoke");
+        assert_eq!(made(&fx, (l, g000)), 0, "g000 itself is not run");
+        assert_eq!(fx.elems[e as usize].as_ref().unwrap().back.unwrap().pos, before, "the parent is put back");
+        // Within the same 30 Hz frame: held for the next.
+        fx.dis_hits(0x1234, 5, hit);
+        fx.tick(&f, &NoActors);
+        assert_eq!(made(&fx, (l, mt01)), first);
+        fx.tick(&f, &NoActors);
+        assert!(made(&fx, (l, mt01)) > first);
+    }
+
+    /// Op 0x46: the clone's axes come out as the view's (it faces the camera), at the element's world position.
+    #[test]
+    fn clone_follow_faces_camera() {
+        let view = Mat4::from_rotation_x(0.4)
+            * Mat4::from_rotation_y(-1.1)
+            * Mat4::from_translation(Vec3::new(4.0, -3.0, 9.0));
+        let world = Vec3::new(1.0, 2.0, 3.0);
+        let m = clone_follow(true, Vec3::ZERO, world, Some(Mat4::from_rotation_y(1.0)), view);
+        for v in [Vec3::X, Vec3::Y, Vec3::Z] {
+            assert!(view.transform_vector3(m.transform_vector3(v)).abs_diff_eq(v, 1e-5));
+        }
+        assert_eq!(m.w_axis.truncate(), world);
+    }
+
+    /// Op 0x33: Euler(rotation) then the frame's rotation; the frame's translation is dropped.
+    #[test]
+    fn clone_follow_frame_rotation() {
+        let frame =
+            Mat4::from_translation(Vec3::new(50.0, 0.0, 0.0)) * Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let rot = Vec3::new(0.0, 0.0, 0.3);
+        let m = clone_follow(false, rot, Vec3::ONE, Some(frame), Mat4::IDENTITY);
+        let want = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2) * math::euler(rot);
+        assert!(m.transform_vector3(Vec3::X).abs_diff_eq(want.transform_vector3(Vec3::X), 1e-5));
+        assert_eq!(m.w_axis.truncate(), Vec3::ONE);
+        // No frame matrix: the element's rotation alone.
+        let m = clone_follow(false, rot, Vec3::ONE, None, Mat4::IDENTITY);
+        assert!(m.transform_vector3(Vec3::X).abs_diff_eq(math::euler(rot).transform_vector3(Vec3::X), 1e-5));
     }
 }

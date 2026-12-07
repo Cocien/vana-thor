@@ -14,6 +14,7 @@
 //! used; every new file is staged as `<name>.tmp2` and all of them are renamed into place at the end, so a
 //! stopped update leaves the old files whole and is picked up from the staged ones.
 
+use crate::lock::Locked;
 use anyhow::{Context, Result, anyhow, bail};
 use md5::{Digest, Md5};
 use std::io::{Read, Write};
@@ -56,6 +57,10 @@ pub const PATCH_VER: &str = "patch.ver";
 const MAGIC: &[u8; 4] = b"POLP";
 const HEADER: usize = 16;
 const CHUNK: u32 = 0x10000;
+/// The most a frame or a fetched file is given before its bytes arrive (each grows as they come).
+const START: usize = 1 << 20;
+/// The largest file a manifest may name (retail's largest is far under it); past it the server is not believed.
+const MAX_FILE: u64 = 1 << 30;
 const VERSION_BLOCK: usize = 0x40;
 /// Our record of the last manifest applied (not the Viewer's patch.cfg: code files may stay behind).
 pub const STAMP_FILE: &str = "vana-update.cfg";
@@ -239,9 +244,13 @@ impl Session {
         if !(HEADER..=1 << 30).contains(&total) {
             bail!("patch server announced a {total}-byte frame");
         }
-        let mut f = vec![0u8; total];
-        f[..4].copy_from_slice(&head);
-        self.s.read_exact(&mut f[4..])?;
+        // Grown as the bytes come: a length the server only announces allocates at most START.
+        let mut f = Vec::with_capacity(total.min(START));
+        f.extend_from_slice(&head);
+        (&mut self.s).take((total - 4) as u64).read_to_end(&mut f)?;
+        if f.len() != total {
+            bail!("patch server sent {} of a {total}-byte frame", f.len());
+        }
         let (k, _) = open(&f)?;
         match k {
             k if k == want => Ok(f),
@@ -278,8 +287,11 @@ impl Session {
 
     /// `len` bytes of a server path in 64 KiB chunks (body: offset, len, extra, [extra bytes], data).
     pub fn fetch(&mut self, path: &str, len: u64) -> Result<Vec<u8>> {
+        if len > MAX_FILE {
+            bail!("{path}: the manifest gives it {len} bytes");
+        }
         self.keep_alive()?;
-        let mut out = Vec::with_capacity(len as usize);
+        let mut out = Vec::with_capacity(len.min(START as u64) as usize);
         while (out.len() as u64) < len {
             let offset = out.len() as u32;
             let want = ((len - out.len() as u64) as u32).min(CHUNK);
@@ -731,6 +743,29 @@ pub fn applied_version(root: &Path) -> Option<String> {
     [stamped, installed_version(root, GAME)].into_iter().flatten().max_by_key(|s| version_key(s))
 }
 
+/// The version the patch files record for these FFXiMain.dll bytes at `path` (dat::ffximain's pick under `root`):
+/// the stamped manifest's version whose FFXiMain.dll entry has these bytes' signature (our updater's copy, or a game
+/// folder it wrote), and patch.ver's when these are the game folder's own DLL bytes (the Viewer patched it), the
+/// newer of the two. A stamp file our updater left before the Viewer moved the folder on (a DAT-only release keeps
+/// the DLL) would otherwise send the older release, which PlayOnline refuses (FFXI-3331). None when neither names
+/// these bytes: the client's copy with no matching manifest entry, say, beside a game folder the Viewer moved on.
+pub fn ffximain_version(root: &Path, path: &Path, bytes: &[u8]) -> Option<String> {
+    let sig = Sig::of(bytes);
+    let stamped = std::fs::read_to_string(root.join(STAMP_FILE)).ok().and_then(|text| {
+        let entries = parse_manifest(&text).ok()?;
+        let e = entries.iter().find(|e| e.path.eq_ignore_ascii_case("FFXiMain.dll"))?;
+        let k = e.versions.iter().rposition(|v| v.sig == sig)?;
+        // The current DLL of that manifest: the release it belongs to (its newest stamp over every file, as
+        // applied_version reads it), not the stamp the DLL last changed at. An older one: its own stamp.
+        if k + 1 == e.versions.len() { release_of(&entries) } else { Some(e.versions[k].stamp.clone()) }
+    });
+    // patch.ver describes the game folder's own DLL: these bytes when they are that file or a copy of it.
+    let folder = root.join("FFXiMain.dll");
+    let folder_bytes = path == folder || sig_of_path(&folder).ok().flatten().is_some_and(|s| s == sig);
+    let viewer = folder_bytes.then(|| installed_version(root, GAME)).flatten();
+    [stamped, viewer].into_iter().flatten().max_by_key(|s| version_key(s))
+}
+
 /// A title's version as its patch.ver holds it: under the no-registry key (ours), else the installer's "0" (a folder
 /// the Viewer patched).
 pub fn installed_version(root: &Path, service: Service) -> Option<String> {
@@ -918,8 +953,8 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(e) = entries.get(i) else { return Ok(()) };
                         let (d, old) = check(root, e, applied, lags)?;
-                        found.lock().unwrap().push((i, d.0, d.1));
-                        stale.lock().unwrap().extend(old);
+                        found.locked().push((i, d.0, d.1));
+                        stale.locked().extend(old);
                     }
                 })
             })
@@ -984,18 +1019,42 @@ fn produce(s: &mut Session, root: &Path, e: &Entry, a: Action) -> Result<Vec<u8>
     Ok(data)
 }
 
-/// The current version of one manifest file, written under `dir` at its manifest path (the install untouched).
-pub fn fetch_one(path: &str, dir: &Path) -> Result<(PathBuf, String)> {
+/// A manifest's release: the newest stamp over every file (a DAT-only release leaves the DLL's own stamp older).
+pub fn release_of(entries: &[Entry]) -> Option<String> {
+    entries.iter().flat_map(|e| e.versions.iter().map(|v| v.stamp.clone())).max_by_key(|s| version_key(s))
+}
+
+/// The current version of one manifest file, kept in memory.
+pub struct Fetched {
+    /// The file's path as the manifest spells it.
+    pub path: String,
+    pub data: Vec<u8>,
+    /// The file's own newest stamp.
+    pub stamp: String,
+    /// The manifest's release (`release_of`).
+    pub release: String,
+}
+
+pub fn fetch_current(path: &str) -> Result<Fetched> {
     let manifest = Session::connect()?.manifest()?;
     let entries = parse_manifest(&String::from_utf8_lossy(&manifest))?;
     let e = entries
         .iter()
         .find(|e| e.path.eq_ignore_ascii_case(path))
         .ok_or_else(|| anyhow!("{path} is not in the manifest"))?;
-    let data = produce(&mut Session::connect()?, dir, e, Action::Direct)?;
-    let out = writable(dir, &e.path)?;
-    write_atomic(&out, &data)?;
-    Ok((out, e.versions.last().map(|v| v.stamp.clone()).unwrap_or_default()))
+    // A direct download reads no local file: the root is not used.
+    let data = produce(&mut Session::connect()?, Path::new("."), e, Action::Direct)?;
+    let stamp = e.versions.last().map(|v| v.stamp.clone()).unwrap_or_default();
+    let release = release_of(&entries).unwrap_or_else(|| stamp.clone());
+    Ok(Fetched { path: e.path.clone(), data, stamp, release })
+}
+
+/// The current version of one manifest file, written under `dir` at its manifest path (the install untouched).
+pub fn fetch_one(path: &str, dir: &Path) -> Result<(PathBuf, String)> {
+    let f = fetch_current(path)?;
+    let out = writable(dir, &f.path)?;
+    write_atomic(&out, &f.data)?;
+    Ok((out, f.stamp))
 }
 
 /// Fetches every planned file on `connections` sessions into its staged `.tmp2`, then moves them all into place
@@ -1015,7 +1074,7 @@ pub fn apply(root: &Path, plan: &Plan, connections: usize, progress: &(dyn Fn(us
                 // Connected at the first file to fetch: a run that only moves staged files needs no server.
                 let mut sess: Option<Session> = None;
                 loop {
-                    if failed.lock().unwrap().is_some() {
+                    if failed.locked().is_some() {
                         return;
                     }
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1038,7 +1097,7 @@ pub fn apply(root: &Path, plan: &Plan, connections: usize, progress: &(dyn Fn(us
                             let b = bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
                             progress(f, b);
                         }
-                        Err(e) => return *failed.lock().unwrap() = Some(e),
+                        Err(e) => return *failed.locked() = Some(e),
                     }
                 }
             });
@@ -1113,6 +1172,73 @@ mod tests {
         );
         let paths: Vec<_> = parse_manifest(&text).unwrap().into_iter().map(|e| e.path).collect();
         assert_eq!(paths, ["y.bin", "a.txt"]);
+    }
+
+    /// A frame or file length the server only announces allocates nothing: a huge frame that never comes is an
+    /// error, and a manifest length past MAX_FILE is refused before any request.
+    #[test]
+    fn announced_sizes_are_not_trusted() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut head = [0u8; 4];
+            c.read_exact(&mut head).unwrap();
+            let mut f = vec![0u8; u32::from_le_bytes(head) as usize - 4];
+            c.read_exact(&mut f).unwrap();
+            c.write_all(&((1u32 << 30) - 1).to_le_bytes()).unwrap();
+            c.write_all(&[0u8; 32]).unwrap();
+        });
+        let service = Service { host: "127.0.0.1", port, ..VIEWER };
+        let mut s = Session::open(service, None, None).unwrap();
+        let e = s.version(None).unwrap_err().to_string();
+        assert!(e.contains("sent 36 of"), "{e}");
+        server.join().unwrap();
+        let e = s.fetch("x", MAX_FILE + 1).unwrap_err().to_string();
+        assert!(e.contains("manifest gives it"), "{e}");
+    }
+
+    /// FFXiMain.dll's version from the patch files: the newer of the stamped manifest's entry whose signature matches
+    /// these bytes and patch.ver (for the game folder's DLL bytes, its own file or the client's copy of them); the
+    /// client's copy no entry names, beside another folder DLL, has none.
+    #[test]
+    fn ffximain_version_matches_the_bytes() {
+        let root = std::env::temp_dir().join(format!("vana-patch-ffximain-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (old, new) = (b"MZ old".as_slice(), b"MZ new".as_slice());
+        let line = |stamp: &str, d: &[u8]| {
+            let g = Sig::of(d);
+            format!("{stamp} {} {} {} {stamp}/Direct/FFXiMain.dll.slc {}\n", g.len, g.sum, g.md5, d.len() + 1)
+        };
+        // A later release changed only a DAT: the current DLL belongs to it, the older DLL keeps its own stamp.
+        let dat =
+            format!("file ROM/1/1.DAT {{\n{}}}\n", line("30261215_0", b"dat").replace("FFXiMain.dll", "ROM/1/1.DAT"));
+        let text = format!("file FFXiMain.dll {{\n{}{}}}\n{dat}", line("30261102_0", old), line("30261201_0", new));
+        std::fs::write(root.join(STAMP_FILE), &text).unwrap();
+        let own = crate::dat::own_ffximain(&root);
+        assert_eq!(ffximain_version(&root, &own, new).as_deref(), Some("30261215_0"));
+        assert_eq!(ffximain_version(&root, &own, old).as_deref(), Some("30261102_0"));
+        assert_eq!(ffximain_version(&root, &own, b"MZ other"), None);
+        // The game folder's DLL with no matching entry and no patch.ver: none either.
+        assert_eq!(ffximain_version(&root, &root.join("FFXiMain.dll"), b"MZ other"), None);
+        // The Viewer took the folder past the stamp file (a DAT-only release, same DLL): patch.ver's newer release, for
+        // the folder's DLL and for the client's copy of the same bytes; an older patch.ver leaves the stamp's.
+        std::fs::write(root.join("FFXiMain.dll"), new).unwrap();
+        std::fs::write(root.join(PATCH_VER), crate::net::pol::patchver::write("30261215_1", GAME.title)).unwrap();
+        assert_eq!(ffximain_version(&root, &root.join("FFXiMain.dll"), new).as_deref(), Some("30261215_1"));
+        assert_eq!(ffximain_version(&root, &own, new).as_deref(), Some("30261215_1"));
+        assert_eq!(ffximain_version(&root, &own, old).as_deref(), Some("30261102_0"));
+        std::fs::write(root.join(PATCH_VER), crate::net::pol::patchver::write("30261102_0", GAME.title)).unwrap();
+        assert_eq!(ffximain_version(&root, &own, new).as_deref(), Some("30261215_0"));
+        std::fs::remove_file(root.join(STAMP_FILE)).unwrap();
+        assert_eq!(ffximain_version(&root, &own, new).as_deref(), Some("30261102_0"));
+        std::fs::write(root.join(STAMP_FILE), text).unwrap();
+        // `known-build`'s version for the server's current DLL: the release, not the DLL's own stamp.
+        let entries = parse_manifest(&std::fs::read_to_string(root.join(STAMP_FILE)).unwrap()).unwrap();
+        assert_eq!(release_of(&entries).as_deref(), Some("30261215_0"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A Viewer update against a local patch server: version, manifest, files (code too; an absent option file left

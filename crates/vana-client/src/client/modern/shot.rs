@@ -118,10 +118,15 @@ fn kit_sample(p: &mut Panels) {
         640.0,
         |ui| {
             ui.set_width(440.0);
-            kit::slider_setting(ui, m, "Resolution", false, false, 17, 16, "2560x1440");
-            kit::slider_setting(ui, m, "GPU", true, false, 3, 1, "AMD Radeon RX 6800 XT (RADV NAVI21)");
+            kit::slider_setting(ui, m, "Music Volume", false, false, 21, 16, "80%");
+            let gpus = ["Default".to_string(), "AMD Radeon RX 6800 XT (RADV NAVI21)".to_string()];
+            kit::setting(ui, m, "GPU", true, true, false, |ui| kit::dropdown(ui, m, &gpus, &gpus[1], 1));
             kit::setting(ui, m, "3D Aspect", false, true, false, |ui| {
-                kit::choice(ui, m, &["Window".to_string(), "Config".to_string()], 1, 0)
+                kit::picker(ui, m, &["Window".to_string(), "Config".to_string()], 1, 0, false)
+            });
+            let aniso: Vec<String> = ["Off", "2x", "4x", "8x", "16x"].map(String::from).to_vec();
+            kit::setting(ui, m, "Anisotropic Filtering", false, true, false, |ui| {
+                kit::picker(ui, m, &aniso, 4, 0, false)
             });
             kit::line(
                 ui,
@@ -512,6 +517,7 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         scan_kinds: &mut 7,
         this: Default::default(),
         rooms: Default::default(),
+        party_rows: Vec::new(),
         retail: Default::default(),
         focus: Some("target"),
         hidden: Vec::new(),
@@ -738,7 +744,9 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         super::modmgr::sample(&mut p);
     }
     if opts.settings {
-        let s = super::super::settings::SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        let mut s = super::super::settings::SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        // Enhanced Graphics' group shows unless FFXI_EG_GATED (the shot's adapter is not the player's).
+        s.enhanced = std::env::var_os("FFXI_EG_GATED").is_none();
         super::config::sample(&mut p, &s);
     }
     if opts.menus {

@@ -142,7 +142,7 @@ pub(super) struct ModState {
     /// The user's setting values by key (account and character scopes merged); declared defaults fill the rest.
     pub settings: serde_json::Map<String, serde_json::Value>,
     /// The mod's windows (docs/lua-mods.md 4.10) and each one's handler.
-    pub windows: Vec<super::window::Window>,
+    pub windows: Vec<super::window::Shared>,
     pub window_handlers: Vec<(String, RegistryKey)>,
     /// A window opened this phase takes the focus (the host moves it there).
     pub focus_request: Option<String>,
@@ -152,6 +152,11 @@ pub(super) struct ModState {
     pub hooks_out: Vec<(u64, Option<u16>, RegistryKey)>,
     pub inject_in: Vec<Vec<u8>>,
     pub inject_out: Vec<Vec<u8>>,
+    /// One of the bundled mods that play for the player (RETAIL_LOCKED_MODS): automation and packets.write are off for
+    /// it on a PlayOnline login unless Settings' Mod Automation on PlayOnline is on.
+    pub retail_bot: bool,
+    /// The PlayOnline-policy notice was given (api::retail_denied).
+    pub retail_told: bool,
     /// The permissions the user granted this mod.
     pub granted: Vec<String>,
     /// Folders outside the mod's that the player picked or allowed (fs.pick_folder, fs.open_folder), canonical.

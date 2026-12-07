@@ -75,6 +75,20 @@ impl Roe {
         self.flags & 2 != 0 && id >= 0xe000 && self.active.iter().any(|r| r & 0xfff == num(id))
     }
 
+    /// The list a set objective is listed in: Current (mode 2: records 63, 42 and 0..30) or Vana'Bout (mode 4: records
+    /// 43..63), as `update` builds them; None when it is in neither.
+    fn listed_in(&self, id: u16) -> Option<usize> {
+        if self.flags & 2 == 0 || id < 0xe000 {
+            return None;
+        }
+        let k = self.active.iter().position(|r| r & 0xfff == num(id))?;
+        match k {
+            43..63 => Some(4),
+            63 | 42 | 0..30 => Some(2),
+            _ => None,
+        }
+    }
+
     /// FUN_10230a80: the first such record's count.
     fn progress(&self, id: u16) -> u32 {
         if self.flags & 2 == 0 {
@@ -195,21 +209,22 @@ pub fn timed_seen(w: &mut World) {
     w.roe_timed = id;
 }
 
-/// FUN_10087230 each frame: once the zone is in, no event runs and our model is loaded, "New Challenge" (file 0xaf0 +
-/// 0x396, en / ja; fr 0x397, de 0x398: table 0x1035b53c) `main` on us, with no text.
+/// Table 0x1035c53c: the "New Challenge" file past 0xaf0 by language (ja, en, de, fr); German and French take the
+/// English one with the European flag (FUN_10087230).
+const NEW_CHALLENGE: [u32; 4] = [0x396, 0x396, 0x398, 0x397];
+
+/// FUN_10087230 each frame: once the zone is in, no event runs and our model is up (+0x120 bit 9, 0x1008723c: not
+/// while an unload mark has freed it), "New Challenge" (file 0xaf0 + NEW_CHALLENGE[language]) `main` on us, with no
+/// text.
 pub fn new_challenge(w: &mut World) {
-    if !w.new_challenge
-        || !w.in_scene()
-        || w.zone_uploading.is_some()
-        || super::event::active(w)
-        || !w.actors.get(&w.my_id).is_some_and(|a| a.character.is_some())
-    {
+    if !w.new_challenge || !w.in_scene() || w.zone_uploading.is_some() || super::event::active(w) || !w.my_model_up() {
         return;
     }
     w.new_challenge = false;
     log::info!("RoE: New Challenge, limited-time record {}", w.roe_timed);
     let me = crate::fx::sched::Who::Actor(w.my_id);
-    w.effects.on_event_scheduler(0xaf0 + 0x396, u32::from_le_bytes(*b"main"), me, me);
+    let file = 0xaf0 + NEW_CHALLENGE[crate::dat::lang::files() as usize];
+    w.effects.on_event_scheduler(file, u32::from_le_bytes(*b"main"), me, me);
 }
 
 fn objective(w: &World, id: u16) -> Option<std::sync::Arc<Objective>> {
@@ -582,8 +597,9 @@ fn has_siblings(l: &List) -> bool {
     l.mode == 3 && l.stack.len() > 1 && l.siblings.0 != 0 && l.siblings.1 != 0
 }
 
-/// Mouse: rows hover and click as Enter, the arrows as Left / Right, a click in a description as Enter.
-pub fn pointer(w: &mut World, l: &List, hit: Option<u16>, moved: bool, clicked: bool) {
+/// Mouse: a row takes the cursor when `takes` (winhits::takes) and a click on the cursor's row is Enter, the arrows
+/// are Left / Right, a click in a description is Enter.
+pub fn pointer(w: &mut World, l: &List, hit: Option<u16>, takes: bool, clicked: bool) {
     let Some(c) = hit else { return };
     let mut l = l.clone();
     match c {
@@ -595,10 +611,10 @@ pub fn pointer(w: &mut World, l: &List, hit: Option<u16>, moved: bool, clicked: 
             if row >= l.rows.len() {
                 return;
             }
-            if row != l.cursor && (moved || clicked) {
+            if row != l.cursor && takes {
                 l.cursor = row;
                 w.sounds.push(Ui::Cursor as u32);
-            } else if clicked {
+            } else if clicked && row == l.cursor {
                 key(w, &mut l, egui::Key::Enter, false);
             }
         }
@@ -844,7 +860,7 @@ fn search_all(w: &World) -> Vec<Found> {
         all.into_iter().enumerate().filter(|(i, f)| best[(f.id & 0xfff) as usize] == Some(*i)).map(|x| x.1).collect();
     set_in_current(&w.roe, &mut out);
     out.sort_by_key(|f| f.lock.is_some());
-    for s in [63, 42].into_iter().chain(0..30) {
+    for s in [63, 42].into_iter().chain(0..30).chain(43..63) {
         let n = (w.roe.active[s] & 0xfff) as u16;
         if n != 0 && best[n as usize].is_none() {
             best[n as usize] = Some(0);
@@ -862,9 +878,9 @@ fn set_in_current(r: &Roe, found: &mut [Found]) {
     }
 }
 
-/// The search's rows: the name and its categories as the note ("current" for a set one outside the tree or hidden in
-/// it), greyed as the list greys a record done for good; a hidden one greyed, with the objective that opens it (else
-/// "hidden").
+/// The search's rows: the name and its categories as the note ("current" or "Vana'Bout" for a set one outside the
+/// tree or hidden in it), greyed as the list greys a record done for good; a hidden one greyed, with the objective that
+/// opens it (else "hidden").
 pub fn search_rows(w: &World) -> Vec<super::listsearch::Entry> {
     let cat = |id: u16| w.item_info.as_ref().and_then(|c| c.category(id)).map(|c| c.name.clone()).unwrap_or_default();
     search_all(w)
@@ -878,6 +894,7 @@ pub fn search_rows(w: &World) -> Vec<super::listsearch::Entry> {
                     after.map_or("hidden".into(), |a| format!("after {}", a.name))
                 }
                 Some(_) => "hidden".into(),
+                None if f.path.is_empty() && w.roe.listed_in(f.id) == Some(4) => "Vana'Bout".into(),
                 None if f.path.is_empty() => "current".into(),
                 None => f.path.iter().map(|&c| cat(c)).collect::<Vec<_>>().join(" › "),
             };
@@ -886,12 +903,12 @@ pub fn search_rows(w: &World) -> Vec<super::listsearch::Entry> {
         .collect()
 }
 
-/// A search pick: a set objective in Current, any other in its Objective List category (each category above it left
-/// on the row that leads there), the cursor on it, then Enter as a click on the row. A hidden one opens the deepest
-/// category the list reaches on its way.
+/// A search pick: a set objective in Current or Vana'Bout (the list it is in), any other in its Objective List category
+/// (each category above it left on the row that leads there), the cursor on it, then Enter as a click on the row. A
+/// hidden one opens the deepest category the list reaches on its way.
 pub fn search_pick(w: &mut World, k: usize) {
     let Some(f) = search_all(w).into_iter().nth(k) else { return };
-    let mode = if f.lock.is_none() && w.roe.is_active(f.id) { 2 } else { 3 };
+    let mode = f.lock.is_none().then(|| w.roe.listed_in(f.id)).flatten().unwrap_or(3);
     let mut stack = vec![(ROOT, 0)];
     if mode == 3 {
         let c = ctx(w);
@@ -1044,6 +1061,20 @@ mod tests {
         assert!(one([4, 0, 0, 7]) && !one([0, 0, 0, 7]));
         assert!(one([1, 0, 0, 8]) && !one([0, 0, 0, 8]));
         assert!(!one([0, 0, 0, 9]));
+    }
+
+    /// A set objective's list for the search: Vana'Bout records 43..63 open Vana'Bout, the Current records Current.
+    #[test]
+    fn search_list_of_set_objectives() {
+        let mut r = roe();
+        r.active[0] = 0x0c;
+        r.active[63] = 0x05;
+        r.active[50] = 0x21;
+        r.active[35] = 0x30;
+        assert_eq!(
+            [0xe00c, 0xe005, 0xe021, 0xe030, 0xe031].map(|id| r.listed_in(id)),
+            [Some(2), Some(2), Some(4), None, None]
+        );
     }
 
     #[test]

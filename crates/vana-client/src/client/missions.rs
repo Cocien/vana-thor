@@ -301,39 +301,43 @@ fn list_key(w: &mut World, l: &mut List, key: egui::Key, page: bool) {
     }
 }
 
-/// Mouse on the list: hover moves the cursor to a row (headers passed over), a click on the cursor row is Enter, a
+/// Mouse on the list: a row takes the cursor by winhits::takes (headers passed over), a click on the cursor row is Enter, a
 /// click on the arrows (children 9 / 10) Left / Right; on missionm the generic hover and click.
-pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), moved: bool, clicked: bool, page: bool) {
+pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, page: bool) {
     let Some(m) = w.missions.clone() else { return };
     if let Some(l) = &m.list {
         // The shared hit test: the arrows' boxes are moved by their header offsets ((-2, 2) and (0, 2)).
         let Some(id) = gu.hit(LIST, sw, sh, p) else { return };
+        let frame = super::winhits::in_frame(gu, LIST, sw, sh, p);
         // FUN_10221cd0: over the page arrows the list is disabled, so no hand and no list keys; a click on them is
         // Left / Right through the 0xa8 test, which with Ctrl / Alt held is a page on the disabled list, i.e. nothing.
         if matches!(id, 9 | 10) && l.state == 1 {
+            // The hover taking the arrow (message 9 there) turns the list off (+0x62 = 0); it stays off while the
+            // pointer moves on the arrow, and after the click (the list rebuilt) only a new hover turns it off again.
+            let takes = super::winhits::takes_no_hand(gu, LIST, id, frame) || w.list_arrow_keep;
             // The click's Left / Right goes to the window (the log switch), not the list, so it is sent before the
             // hover disables the list.
             if clicked && !page {
                 w.list_arrow_hover = false;
                 key(w, gu, if id == 9 { egui::Key::ArrowLeft } else { egui::Key::ArrowRight }, false);
-            } else if moved {
+            } else if takes {
                 w.list_arrow_hover = true;
             }
             return;
         }
-        gu.hover.set(true);
+        let takes = super::winhits::takes(gu, LIST, id, frame);
         match id {
             c @ 1..=8 if l.state == 1 => {
                 let row = l.top + c as usize - 1;
                 if row >= l.rows.len() || matches!(l.rows[row], Row::CurHead | Row::DoneHead) {
                     return;
                 }
-                if row != l.cursor && (moved || clicked) {
+                if row != l.cursor && takes {
                     if let Some(ll) = w.missions.as_mut().and_then(|m| m.list.as_mut()) {
                         ll.cursor = row;
                     }
                     w.sounds.push(Ui::Cursor as u32);
-                } else if clicked {
+                } else if clicked && row == l.cursor {
                     key(w, gu, egui::Key::Enter, false);
                 }
             }
@@ -343,11 +347,11 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
         return;
     }
     let (Some(sel), Some(id)) = (m.menu, gu.hit(MENU, sw, sh, p)) else { return };
-    gu.hover.set(true);
-    if id != sel && (moved || clicked) {
+    let takes = super::winhits::takes(gu, MENU, id, super::winhits::in_frame(gu, MENU, sw, sh, p));
+    if id != sel && takes {
         w.missions.as_mut().unwrap().menu = Some(id);
         w.sounds.push(Ui::Cursor as u32);
-    } else if clicked {
+    } else if clicked && id == sel {
         key(w, gu, egui::Key::Enter, false);
     }
 }
@@ -435,7 +439,8 @@ pub fn draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> {
                         let (name, n) = journal::indent(&e.name);
                         let n = if matches!(r, Row::Current(_)) { 0.0 } else { 6.0 * n as f32 };
                         gu.sprite("menu    framesus", 35, cx + 4.0 + n, cy + 5.0, WHITE);
-                        lines(gu, name, cx + 18.0 + n, cy, 319.0 - 18.0 - n, tint);
+                        // FUN_10234890: the entry with its first char up (FUN_1025d7a0).
+                        lines(gu, &crate::dat::case::cap_str(name), cx + 18.0 + n, cy, 319.0 - 18.0 - n, tint);
                     }
                 }
             }
@@ -450,7 +455,9 @@ pub fn draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> {
             };
             if let Some(e) = f.entries.get(i) {
                 gu.sprite("menu    framesus", 35, x + 36.0, y + 25.0, WHITE);
-                gu.text(journal::indent(&e.name).0, x + 50.0, y + 20.0, 0, WHITE.to_le_bytes());
+                // FUN_102347a0: the name with its first char up (FUN_1025d7a0).
+                let name = crate::dat::case::cap_str(journal::indent(&e.name).0);
+                gu.text(&name, x + 50.0, y + 20.0, 0, WHITE.to_le_bytes());
                 lines(gu, &e.desc, x + 40.0, y + 50.0, 327.0, WHITE);
             }
         }

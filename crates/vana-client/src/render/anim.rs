@@ -514,7 +514,8 @@ impl GpuAnim {
     }
 
     /// Queues one actor: its model and the layers of its motion queues (motionq::Queues::layers order, with the
-    /// overlay regions' weights), written to pose vec4 index `out`.
+    /// overlay regions' weights), written to pose vec4 index `out`. False while a layer's motion file is not up yet (it
+    /// sits out, so the pose is not the layers').
     pub fn job(
         &mut self,
         ch: &Arc<Character>,
@@ -523,11 +524,11 @@ impl GpuAnim {
         out: u32,
         look: Option<HeadLook>,
         grips: &[(u16, u16)],
-    ) {
+    ) -> bool {
         let (Some(skel), _) =
             self.source(Arc::as_ptr(ch) as usize, ch.clone(), Some(&ch.skeleton), &ch.animations, ch.packed.as_deref())
         else {
-            return;
+            return false;
         };
         let mut lookup = |src: AnimSrc| -> Option<u32> {
             match src {
@@ -570,6 +571,7 @@ impl GpuAnim {
         // A layer that sits out (its file not up yet) hands its region's opening on to the next one of the region.
         let mut k = 0;
         let mut open = false;
+        let mut whole = true;
         for l in layers {
             open |= l.start;
             if k == MAX_SET {
@@ -582,10 +584,13 @@ impl GpuAnim {
                 words[at + 2] = l.weight.to_bits();
                 words[at + 3] = l.over as u32 | (std::mem::take(&mut open) as u32) << 8;
                 k += 1;
+            } else {
+                whole = false;
             }
         }
         words[2] = k as u32;
         self.jobs.extend(words);
+        whole
     }
 
     /// Words registered but not yet on the GPU go up (under the frame copy budget, or all with `all`), whether or

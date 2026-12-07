@@ -66,12 +66,30 @@ pub struct PartyCursor {
     pub index: usize,
     pub count: usize,
     pub then: SubThen,
-    pub range: Option<f32>,
+    /// The hand's range checks (FUN_102038c0 reads the target object's +0x6c record).
+    pub range: Reaches,
     /// Rearrange's second stage (DAT_106643fc / +0x3f5 / +0x3f6): the member picked first and its window party's
     /// first slot; the cursor stays inside that party.
     pub moving: Option<(u32, usize)>,
     /// Row -1, the fellow row (batch 1 §4): only for `<stpt>` / `<stal>` (modes 2 / 3), never in a two-step pick.
     pub fellow: bool,
+    /// Target object +0xd0 / +0x78 while the cursor is up: the line's dry run (FUN_10076ab0 0x10076ef0 / 0x10076f43, FUN_10081440(1)
+    /// then FUN_102045f0(1)) registers the area callback too; FUN_10204510 clears it on close (client/area.rs).
+    pub area: Option<super::area::Of>,
+}
+
+/// FUN_10159280 with +0x59 set: the cursor's row (FUN_10204ad0(0, 0) +0x70), the fellow's actor on row -1 (FUN_101cdb20),
+/// none for an away member.
+pub fn cursor_pick(w: &World) -> Option<u32> {
+    let pc = w.party_cursor.as_ref()?;
+    if pc.fellow {
+        return super::petrow::fellow(w).map(|f| f.0);
+    }
+    if pc.index == 0 {
+        return Some(w.my_id);
+    }
+    let m = w.party.slots().here(pc.index, w.pos_zone)?.index;
+    w.entity_at(m).map(|(id, _)| id)
 }
 
 /// FUN_10202d80's low bound -1 (modes 2 / 3: the text-command picks, not the party menu's) and a fellow here.
@@ -87,7 +105,7 @@ pub fn in_own_six(w: &World, id: u32) -> bool {
 /// Ours (modern): the last target while it is still here and targetable, `<lt>`.
 pub fn last_target(w: &World) -> Option<(u32, u16)> {
     let id = w.last_target.filter(|&id| Some(id) != w.target)?;
-    let e = w.entities.get(&id).filter(|e| e.targetable())?;
+    let e = w.entities.get(&id).filter(|e| e.targetable() && !super::event::is_parked(w, id))?;
     Some((id, e.index))
 }
 
@@ -183,7 +201,7 @@ pub fn sub_up(w: &World) -> bool {
 }
 
 /// FUN_10202d80: the cursor opens on the current target's slot when it is below `count`, else on us (slot 0).
-pub fn open_party_cursor(w: &mut World, count: usize, then: SubThen, range: Option<f32>) {
+pub fn open_party_cursor(w: &mut World, count: usize, then: SubThen, range: Reaches) {
     let slots = w.party.slots();
     let row = w
         .target
@@ -191,7 +209,8 @@ pub fn open_party_cursor(w: &mut World, count: usize, then: SubThen, range: Opti
         .filter(|&i| i < count);
     // FUN_10203540 failing: -1 when the target is the fellow.
     let fellow = row.is_none() && fellow_ok(w, &then) && super::petrow::fellow(w).map(|f| f.0) == w.target;
-    w.party_cursor = Some(PartyCursor { index: row.unwrap_or(0), count, then, range, moving: None, fellow });
+    w.party_cursor =
+        Some(PartyCursor { index: row.unwrap_or(0), count, then, range, moving: None, fellow, area: None });
 }
 
 /// FUN_10203570 / FUN_10203630 (FUN_102035c0 / FUN_10203680 in a stage-2 range): the next / previous used slot in
@@ -334,15 +353,14 @@ pub fn party_cursor_pick(w: &mut World, index: usize) -> bool {
     party_cursor_key(w, egui::Key::Enter)
 }
 
-/// The cursor with the mouse over the party windows' rows (the windows' generic events *(inf)*): hovering a used row
-/// moves it (SE 0001), a click on the cursor row is Enter, a right click on a party window Escape.
+/// The cursor with the mouse over the party windows' rows (the windows' generic events *(inf)*): a used row takes it
+/// by winhits::takes (SE 0001), a click on the cursor row is Enter, a right click on a party window Escape.
 pub fn party_cursor_pointer(
     w: &mut World,
     gu: &super::game_ui::GameUi,
     sw: f32,
     sh: f32,
     p: (f32, f32),
-    moved: bool,
     clicked: bool,
     right: bool,
 ) {
@@ -361,10 +379,11 @@ pub fn party_cursor_pointer(
         if !used.iter().skip(base).take(6).any(|&u| u) {
             continue;
         }
-        over |= gu.window_rect(&name, sw, sh).is_some_and(inside);
+        let on = gu.window_rect(&name, sw, sh).is_some_and(inside);
+        over |= on;
         for e in l.elements.iter().skip(1).filter(|e| (1..=6).contains(&e.id)) {
             if inside([x + e.x as f32, y + e.y as f32, e.w as f32, e.h as f32]) {
-                hit = Some(base + e.id as usize - 1);
+                hit = Some((base + e.id as usize - 1, name.clone(), e.id, on));
             }
         }
     }
@@ -374,14 +393,16 @@ pub fn party_cursor_pointer(
         }
         return;
     }
-    let Some(i) = hit.filter(|&i| used.get(i).copied().unwrap_or(false) && (lo..hi).contains(&i)) else { return };
-    gu.hover.set(true);
-    if (moved || clicked) && i != index {
+    let Some((i, name, child, on)) = hit.filter(|h| used.get(h.0).copied().unwrap_or(false) && (lo..hi).contains(&h.0))
+    else {
+        return;
+    };
+    if super::winhits::takes(gu, &name, child, on) && i != index {
         if let Some(pc) = w.party_cursor.as_mut() {
             (pc.index, pc.fellow) = (i, false);
         }
         w.sounds.push(crate::audio::Ui::Cursor as u32);
-    } else if clicked {
+    } else if clicked && i == index {
         party_cursor_key(w, egui::Key::Enter);
     }
 }
@@ -401,30 +422,17 @@ pub fn party_cursor_update(w: &mut World) {
     }
 }
 
-/// FUN_101505a0: the cursor hand's tint by the pick's range from us.
-fn hand_tint(w: &World, id: Option<u32>, range: Option<f32>) -> u32 {
-    match (id, range) {
-        (Some(id), Some(r)) => {
-            let p = if id == w.my_id { w.pos } else { w.entities.get(&id).map_or(w.pos, |e| e.pos) };
-            let raw = (p - w.pos).length();
-            let d = Vec3::new(p.x - w.pos.x, 0.0, p.z - w.pos.z).length();
-            if d > r + 0.5 || raw >= 25.0 {
-                0xe0d0_4040
-            } else if d > r - 0.5 {
-                0xe0d0_d040
-            } else {
-                0xa040_40d0
-            }
-        }
-        _ => 0xa040_40d0,
-    }
+/// FUN_102038c0: the cursor hand's tint by the pick's range checks, from base 0xa04040d0 (DAT_10386374 while the
+/// cursor is up).
+fn hand_tint(w: &World, id: Option<u32>, range: &Reaches) -> u32 {
+    reach_tint(w, range, id, 0xa040_40d0)
 }
 
 /// FUN_10202110 with the cursor at -1: the hand at the fellow row (FUN_102022b0), its tint and the fellow to flash.
 pub fn fellow_hand(w: &World) -> Option<(u32, Option<u32>)> {
     let pc = w.party_cursor.as_ref().filter(|pc| pc.fellow)?;
     let id = super::petrow::fellow(w)?.0;
-    let tint = hand_tint(w, Some(id), pc.range);
+    let tint = hand_tint(w, Some(id), &pc.range);
     Some((tint, (tint != 0xe0d0_4040).then_some(id)))
 }
 
@@ -437,15 +445,12 @@ pub fn party_hand(w: &World) -> Option<(usize, u32, Option<u32>)> {
         // Row -1 hides all three windows' hands (each window's vtbl+0x48); see fellow_hand.
         Some(pc) if pc.fellow => None,
         Some(pc) => {
-            let id = match pc.index {
-                0 => Some(w.my_id),
-                // FUN_102033c0: an away member keeps the base tint and flashes nothing.
-                i => match slots.here(i, w.pos_zone) {
-                    Some(m) => w.entity_at(m.index).map(|(id, _)| id),
-                    None => return slots.slots.get(i).cloned().flatten().map(|_| (pc.index, 0xa040_40d0, None)),
-                },
-            };
-            let tint = hand_tint(w, id, pc.range);
+            // FUN_102033c0: an away member keeps the base tint and flashes nothing.
+            if pc.index != 0 && slots.here(pc.index, w.pos_zone).is_none() {
+                return slots.slots.get(pc.index).cloned().flatten().map(|_| (pc.index, 0xa040_40d0, None));
+            }
+            let id = party_cursor_member(w);
+            let tint = hand_tint(w, id, &pc.range);
             Some((pc.index, tint, id.filter(|_| tint != 0xe0d0_4040)))
         }
         None => {
@@ -460,6 +465,16 @@ pub fn party_hand(w: &World) -> Option<(usize, u32, Option<u32>)> {
     }
 }
 
+/// The party cursor's member, here in our zone, whatever its hand's tint (FUN_10157cb0's pick while the cursor is
+/// up); none on the fellow row or an away member's slot.
+pub fn party_cursor_member(w: &World) -> Option<u32> {
+    let pc = w.party_cursor.as_ref().filter(|pc| !pc.fellow)?;
+    match pc.index {
+        0 => Some(w.my_id),
+        i => w.party.slots().here(i, w.pos_zone).and_then(|m| w.entity_at(m.index)).map(|(id, _)| id),
+    }
+}
+
 /// The sub-target prompt (T+0x28 slot B, +0x5c bits 2-3, +0x60 / +0x64, +0x6c range, +0xc4 / +200 callbacks).
 #[derive(Clone, Debug)]
 pub struct Sub {
@@ -468,14 +483,16 @@ pub struct Sub {
     pub saved: Option<u32>,
     pub saved_lock: bool,
     pub then: SubThen,
-    /// The arrow colour's range from us (spell +0x45 through table 0x103644a8), if any.
-    pub range: Option<f32>,
+    /// The arrow colour's range checks (+0x6c / +0x70, FUN_10158d50).
+    pub range: Reaches,
     /// The spell or ability name for titlewin slot 2, and helpwind slot 2's text id (group 0xe).
     pub title: String,
     pub help: u16,
     /// Field +0x58 (FUN_1022b850): the spell's record +0x44 bit 5 (the Geo- spells) lets LT / RT + the d-pad, or Ctrl /
     /// Alt + the arrows, move a ground-position cursor from the pick (key functions 0xb0..0xb3).
     pub ground: bool,
+    /// Target object +0xd0 / +0x78 (FUN_10158e30): the area display's callback and its argument (client/area.rs).
+    pub area: Option<super::area::Of>,
 }
 
 impl Sub {
@@ -535,9 +552,10 @@ fn sub_kind(w: &World, id: u32) -> u32 {
 /// FUN_10159440: opens the prompt for DAT target `flags`; the first pick (FUN_101591d0) keeps a fitting target
 /// (not an enemy when we may pick ourselves), else us when allowed, else the nearest candidate in front. False when
 /// nothing fits (the caller prints its line).
-pub fn open_sub(w: &mut World, flags: u32, then: SubThen, range: Option<f32>, title: String, help: u16) -> bool {
+pub fn open_sub(w: &mut World, flags: u32, then: SubThen, range: Reaches, title: String, help: u16) -> bool {
     let (inc, exc) = sub_kinds(flags);
-    let sub = Sub { inc, exc, saved: w.target, saved_lock: w.locked, then, range, title, help, ground: false };
+    let sub =
+        Sub { inc, exc, saved: w.target, saved_lock: w.locked, then, range, title, help, ground: false, area: None };
     let current = w.target.filter(|&t| t == w.my_id || w.entities.contains_key(&t));
     let first = match current {
         Some(t) if sub.takes(sub_kind(w, t)) && !(inc & 0x200 != 0 && sub_kind(w, t) & 0x10 != 0) => Some(t),
@@ -734,25 +752,142 @@ pub fn sub_slot(w: &mut World, slot: usize) {
     }
 }
 
-/// FUN_10150610: the prompt arrow's tint by distance from us against the range (y ignored), less both model radii
-/// (+0x208; the spell and ability records set the radii flag): red past range + 0.5 or at 25 and more, yellow past
-/// range - 0.5, else blue.
-pub fn range_tint(w: &World, t: u32) -> u32 {
-    let Some(r) = w.prompt.as_ref().and_then(|s| s.range) else { return 0xe040_40d0 };
-    let (p, radius) = if t == w.my_id {
-        (w.pos, w.my_plate.hitbox)
-    } else {
-        w.entities.get(&t).map_or((w.pos, 0.0), |e| (e.pos, e.hitbox))
+/// One of the target object's two range checks (+0x6c / +0x70, set by FUN_10158d50, read by FUN_10151be0): from
+/// whom (byte 0: 0 none, 1 us, 2 our pet, us without one), the range in yalms (byte 1), whether height counts
+/// (byte 2) and whether the two model radii (+0x208) come off (byte 3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    pub from: u8,
+    pub range: u8,
+    pub height: bool,
+    pub radii: bool,
+}
+
+/// Both checks; all zero (no check: the base tint) after a prompt closes (FUN_10159b60) or the party cursor opens
+/// (FUN_10204390).
+pub type Reaches = [Reach; 2];
+
+const fn from_us(range: u8, height: bool, radii: bool) -> Reaches {
+    [Reach { from: 1, range, height, radii }, Reach { from: 0, range: 0, height: false, radii: false }]
+}
+
+/// Table 0x103654a8 by a record's range index.
+fn table_range(i: u8) -> u8 {
+    crate::dat::actions::RANGES[(i & 0xf) as usize] as u8
+}
+
+/// FUN_1022ce60 (the magic list, /magic's dry run): from us, the spell's +0x45 range, flat, less the radii.
+pub fn spell_reaches(w: &World, id: u16) -> Reaches {
+    let r = w.actions.as_ref().and_then(|a| a.spell(id)).map_or(0, |s| table_range(s.range));
+    from_us(r, false, true)
+}
+
+/// FUN_102249f0 (the ability list; /ja, /pet, /bstpet and /ms dry runs): from us, the ability's +0x10 range, flat,
+/// less the radii. A move of sub-list 6 or 10 (record +2) checks twice: from us by the range of the row opening that
+/// list (ability 0x25b / 0x2ac), then from our pet by its own.
+pub fn ability_reaches(w: &World, id: u16) -> Reaches {
+    ability_reaches_in(w.actions.as_ref().map_or(&[], |a| &a.abilities[..]), id)
+}
+
+fn ability_reaches_in(abilities: &[crate::dat::actions::Ability], id: u16) -> Reaches {
+    let rec = |i: u16| abilities.get(i as usize);
+    let own = rec(id).map_or(0, |a| table_range(a.range));
+    let mut out = from_us(own, false, true);
+    out[1].radii = true;
+    let Some(a) = rec(id) else { return out };
+    let opener = match a.kind {
+        6 => Some(0x25b),
+        10 => Some(0x2ac),
+        _ => None,
     };
-    let raw = (p - w.pos).length();
-    let d = Vec3::new(p.x - w.pos.x, 0.0, p.z - w.pos.z).length() - (w.my_plate.hitbox + radius);
-    if d > r + 0.5 || raw >= 25.0 {
-        0xe0d0_4040
-    } else if d > r - 0.5 {
-        0xe0d0_d040
-    } else {
-        0xe040_40d0
+    if let Some(o) = opener.and_then(rec) {
+        out[0].range = table_range(o.range);
+        out[1] = Reach { from: 2, range: own, height: false, radii: true };
     }
+    out
+}
+
+/// FUN_10224d70 (/weaponskill's dry run): from us, the weapon skill's +0x10 range, flat, less the radii.
+pub fn ws_reaches(w: &World, id: u16) -> Reaches {
+    let r = w.actions.as_ref().and_then(|a| a.abilities.get(id as usize)).map_or(0, |a| table_range(a.range));
+    from_us(r, false, true)
+}
+
+/// FUN_10158e20 (the menu's Switch Target, /attack's dry run): table 0x10336388, 30 with height, less the radii.
+pub const ATTACK_REACH: Reaches = from_us(30, true, true);
+/// FUN_10140a30 (the menu's Ranged Attack, /shoot's dry run): 25 with height, the radii kept.
+pub const SHOOT_REACH: Reaches = from_us(25, true, false);
+/// FUN_10141c50 (Trade): 5, flat, less the radii.
+pub const TRADE_REACH: Reaches = from_us(5, false, true);
+
+/// FUN_10151be0's red and yellow.
+pub const RED: u32 = 0xe0d0_4040;
+const YELLOW: u32 = 0xe0d0_d040;
+
+/// An actor's position and model radius (+0x208).
+fn place(w: &World, id: u32) -> Option<(Vec3, f32)> {
+    if id == w.my_id { Some((w.pos, w.my_plate.hitbox)) } else { w.entities.get(&id).map(|e| (e.pos, e.hitbox)) }
+}
+
+/// FUN_10151b70 -> FUN_10151be0: the tint of `pick` by the range checks, from `base`. Each check measures from its
+/// actor to the pick (with the ground-position cursor up, to whichever of the pick and the cursor is farther, and
+/// height and radii always count), height dropped unless asked for, both radii off when asked for: red when the
+/// distance less the radii is past range + 0.5 or the distance is 25 or more (at once); yellow past range - 0.5
+/// (0 for a range of 0.5 or less); else `base`.
+pub fn reach_tint(w: &World, range: &Reaches, pick: Option<u32>, base: u32) -> u32 {
+    let Some(to) = pick.and_then(|t| place(w, t)) else { return base };
+    let us = (w.pos, w.my_plate.hitbox);
+    // FUN_101cdaf0: our pet (our +0x1fa).
+    let pet = super::area::our_pet(w).and_then(|p| place(w, p));
+    tint_of(range, us, pet, to, ground_cursor(w), base)
+}
+
+/// FUN_10151be0 on places (position, model radius): us, our pet, the pick, and the ground-position cursor.
+fn tint_of(
+    range: &Reaches,
+    us: (Vec3, f32),
+    pet: Option<(Vec3, f32)>,
+    pick: (Vec3, f32),
+    cursor: Option<Vec3>,
+    base: u32,
+) -> u32 {
+    let mut out = base;
+    for r in range.iter().filter(|r| r.from != 0) {
+        let range = r.range as f32;
+        let low = if range <= 0.5 { 0.0 } else { range - 0.5 };
+        let high = range + 0.5;
+        // From 2 without a pet is from us.
+        let (mut from, from_radius) = if r.from == 2 { pet.unwrap_or(us) } else { us };
+        let mut at = pick.0;
+        let mut radii = if r.radii { from_radius + pick.1 } else { 0.0 };
+        match cursor {
+            Some(c) => {
+                if at.distance(from) < c.distance(from) {
+                    at = c;
+                }
+                radii = 0.0;
+            }
+            None if !r.height => {
+                from.y = 0.0;
+                at.y = 0.0;
+            }
+            None => {}
+        }
+        let d = at.distance(from);
+        if high < d - radii || d >= 25.0 {
+            return RED;
+        }
+        if low < d - radii {
+            out = YELLOW;
+        }
+    }
+    out
+}
+
+/// FUN_10151770's arrow over the prompt's pick: the range checks from base 0xe04040d0.
+pub fn range_tint(w: &World, t: u32) -> u32 {
+    let range = w.prompt.as_ref().map(|s| s.range).unwrap_or_default();
+    reach_tint(w, &range, Some(t), 0xe040_40d0)
 }
 
 /// FUN_10151280: sets the target with its sound; a different target ends the lock (FUN_10153040), a prompt's pick
@@ -817,6 +952,13 @@ pub fn lock(w: &mut World, on: bool, why: &str) {
     }
 }
 
+/// A mod's target (actions.target): only what the player's own targeting could hold, so the server never hears of a
+/// target (0x015 @0x16, the actions after it) the game would not have: not hidden, not one FUN_10152c70 drops at
+/// once, not TargetOffFlag.
+pub fn mod_may_target(w: &World, t: u32) -> bool {
+    invalid(w, t).is_none() && (t == w.my_id || w.entities.get(&t).is_some_and(|e| !e.target_off))
+}
+
 /// Why the target goes (FUN_10151bb0 -> FUN_10152c70), checked every frame; Some(true) also sends /attackoff
 /// (FUN_10151c40, +0x130 bit 7).
 fn invalid(w: &World, t: u32) -> Option<bool> {
@@ -857,13 +999,15 @@ fn kind_bits(id: u32, e: &super::Entity) -> u32 {
     }
 }
 
-/// FUN_10083430: drawn on screen this frame (+0xb2 bit 0 clear: World::visible), not hidden, not ourselves, not a
+/// FUN_10083430: drawn on screen this frame (+0xb2 bit 0 clear: World::visible) within retail's draw distance
+/// (World::past_reach, ours), not hidden, not ourselves, not a
 /// dead or despawning monster, not TargetOffFlag (+0x128 bit 4, FUN_10084580), and in a prompt's include / exclude
 /// kinds (T+0x60 / +0x64). No name test. Not done: event ops 0x12..0x15's +0x128 bit 4 and the occlusion part of the
 /// cull.
 fn candidate(w: &World, hidden: &std::collections::HashSet<u32>, id: u32, e: &super::Entity) -> bool {
     id != w.my_id
         && w.visible.contains(&id)
+        && !w.past_reach.contains(&id)
         && !hidden.contains(&id)
         && !e.target_off
         && !(e.flags & 1 != 0 && matches!(e.motion.status, 2 | 3))
@@ -1204,14 +1348,25 @@ fn pad_party_step(slots: &[Option<u32>], pick: Option<u32>, me: u32, inc: u32, d
     found.or_else(|| (inc & 0x200 != 0).then_some(me))
 }
 
-/// FUN_101514a0: while engaged with no target, the first attackable actor we claimed that is alive. With the closest
-/// auto-target, the closest one fighting our side instead, and the attack switched to it.
+/// FUN_1008e8d0: both on a Belligerency side (+0x1ff 8 or 9), and not the same one.
+fn opposed(mine: u8, theirs: u8) -> bool {
+    matches!(mine, 8 | 9) && matches!(theirs, 8 | 9) && mine != theirs
+}
+
+/// FUN_10159330 (from the per-frame FUN_101597b0): while engaged with no target, the first slot we claimed (+0x188)
+/// that is a monster (+0x120 bit 13) or on the other Belligerency side, targetable (+0x130 bit 7, +0x128 bit 4 clear),
+/// not dead (status 2 / 3) and with a model. It sends nothing. With the closest auto-target, the closest one fighting
+/// our side instead, and the attack switched to it.
 fn auto_target(w: &World) -> Option<u32> {
     if closest_on(w) {
         return closest(w, None, None);
     }
     let alive = |e: &super::Entity| {
-        e.flags & 1 != 0 && e.claim == w.my_id && !e.untargetable && !e.target_off && !matches!(e.motion.status, 2 | 3)
+        (e.flags & 1 != 0 || opposed(w.my_team, e.marks.alleg))
+            && e.claim == w.my_id
+            && !e.untargetable
+            && !e.target_off
+            && !matches!(e.motion.status, 2 | 3)
     };
     w.entities
         .iter()
@@ -1246,9 +1401,16 @@ fn asked_lately(w: &World) -> bool {
     w.closest.asked.is_some_and(|t| t.elapsed().as_secs_f32() < ASKED_SECS)
 }
 
-/// On, and the server's auto-target too (/autotarget: 0x0B4 byte 1 bit 6 set is off).
+/// On, and the server's auto-target too (/autotarget: 0x0B4 byte 1 bit 6 set is off). Never on a PlayOnline login:
+/// the game switches targets with c2s 0x01A 0x0f only from two typed-command handlers (FUN_1007a7a0, /attack, and
+/// FUN_1007a9d0; table pointers 0x10357f90 / 0x10357fb4), and neither its 0x058 handler (FUN_1009fed0) nor its own
+/// pick (FUN_10159330) sends anything, so there the server's auto-target stands.
 fn closest_on(w: &World) -> bool {
-    w.closest.on && w.conf_sys[1] & 0x40 == 0
+    closest_allowed(w.closest.on, w.playonline, w.conf_sys[1])
+}
+
+fn closest_allowed(on: bool, playonline: bool, conf1: u8) -> bool {
+    on && !playonline && conf1 & 0x40 == 0
 }
 
 fn fightable(w: &World, id: u32, e: &super::Entity) -> bool {
@@ -1370,18 +1532,46 @@ pub fn numpad_star(w: &mut World) {
     }
 }
 
-/// What LAB_1009e570 does with an s2c 0x058: None = nothing (not about us, no target, or no such actor with a
-/// model, +0x120 bit 9), else Some(lock): set the target, and lock when it is a monster (+0x120 bit 13, inferred
-/// the 0x00E monster bit) and auto lock-on is on (+0x51, config 7 = 0, the default).
-fn assist_rule(player: u32, me: u32, target: u32, modelled: bool, monster: bool, auto_lock: bool) -> Option<bool> {
-    (player == me && target != 0 && modelled).then_some(monster && auto_lock)
+/// The actor's kind byte (+0xee) as FUN_10099ae0 (0x00D: 0) and FUN_1009b550's look switch (0x00E @0x30 & 7) leave
+/// it: a model id 2; a slot look 1, or 0 on a talkable pet (+0x12c bit 30); then 3..8 (doors, lifts and ships, props,
+/// and the two 0x9000 looks at 6 / 7).
+fn kind_byte(pc: bool, sub_kind: u8, npc_pet: bool) -> u8 {
+    match (pc, sub_kind) {
+        (true, _) => 0,
+        (_, 0) => 2,
+        (_, 1) => u8::from(!npc_pet),
+        (_, k) => k + 1,
+    }
+}
+
+/// What the 0x058 handler reads of its target: the kind byte, the monster bit (+0x120 bit 13) and the team (+0x1ff).
+#[derive(Clone, Copy)]
+struct Assisted {
+    kind: u8,
+    monster: bool,
+    team: u8,
+}
+
+/// What FUN_1009fed0 does with an s2c 0x058: None = nothing (not about us, no target, no such actor with a model
+/// (+0x120 bit 9), or a kind that is never taken: 1 unless a monster, 3..5, 8), else Some(lock): set the target, and
+/// lock when auto lock-on is on (+0x51, config 7 = 0, the default) and it is a monster or both of us are on a
+/// Belligerency side (+0x1ff 8 or 9, the same one too).
+fn assist_rule(player: u32, me: u32, target: u32, it: Option<Assisted>, my_team: u8, auto_lock: bool) -> Option<bool> {
+    let it = it.filter(|_| player == me && target != 0)?;
+    let taken = matches!(it.kind, 0 | 2 | 6 | 7) || (it.kind == 1 && it.monster);
+    let teams = matches!(my_team, 8 | 9) && matches!(it.team, 8 | 9);
+    taken.then_some((it.monster || teams) && auto_lock)
 }
 
 /// s2c 0x058 (LSB sends it on engage, on a target change and on auto-target): our assist target.
 pub fn assist(w: &mut World, player: u32, target: u32) {
-    let modelled = w.entities.contains_key(&target)
-        && w.actors.get(&target).is_some_and(|a| a.gpu.is_some() || a.character.is_some());
-    let monster = w.entities.get(&target).is_some_and(|e| e.mob);
+    let modelled = w.actors.get(&target).is_some_and(|a| a.gpu.is_some() || a.character.is_some());
+    let it = w.entities.get(&target).filter(|_| modelled).map(|e| Assisted {
+        kind: kind_byte(e.kind == super::EntityKind::Player, e.sub_kind, e.marks.npc_pet),
+        monster: e.mob,
+        team: e.marks.alleg,
+    });
+    let monster = it.is_some_and(|i| i.monster);
     if player == w.my_id
         && target != 0
         && w.my_motion.status == 1
@@ -1408,7 +1598,7 @@ pub fn assist(w: &mut World, player: u32, target: u32) {
         closest_attack(w, c, "over the server's pick");
         return;
     }
-    let rule = assist_rule(player, w.my_id, target, modelled, monster, w.auto_lock);
+    let rule = assist_rule(player, w.my_id, target, it, w.my_team, w.auto_lock);
     log::info!("0x058 assist {target:#x}: {rule:?} (monster {monster}, auto lock-on {})", w.auto_lock);
     let Some(locks) = rule else { return };
     set(w, Some(target));
@@ -1434,7 +1624,8 @@ fn closest_after_letgo(w: &mut World, st: u8) {
 
 /// Per frame (FUN_10151100): own death unlocks (FUN_10150e30); leaving the engaged status (not by dying)
 /// unlocks and keeps the target (FUN_10089d50 case 3); an invalid target goes at once with the lock; engaged
-/// with no target picks one (FUN_10151910).
+/// with no target picks one (FUN_10151910; in 30261102_0 FUN_101597b0 -> FUN_10159330), unless busy (an event,
+/// frozen, charmed).
 pub fn update(w: &mut World) {
     let st = w.my_motion.status;
     if w.locked && (w.dead() || (w.last_status == 1 && st != 1 && st != 3)) {
@@ -1451,7 +1642,8 @@ pub fn update(w: &mut World) {
             super::send_chat(w, "/attackoff".into());
         }
     }
-    if st == 1 && w.target.is_none() && !super::event::active(w) {
+    // FUN_101597b0 sets its pick unforced (FUN_10159230(.., 0, 0)): FUN_10159110 refuses it while FUN_10087070(0).
+    if st == 1 && w.target.is_none() && !super::textcmd::busy(w) {
         let t = auto_target(w);
         if let Some(id) = t.filter(|_| closest_on(w)) {
             closest_attack(w, id, "our target gone");
@@ -1629,6 +1821,75 @@ mod tests {
 
     use super::*;
 
+    const BASE: u32 = 0xe040_40d0;
+
+    /// FUN_10151be0: red past range + 0.5 less the radii, yellow past range - 0.5, base inside; flat unless height
+    /// counts; 25 and more is red whatever the range.
+    #[test]
+    fn reach_tint_bands() {
+        let us = (Vec3::ZERO, 0.5);
+        let at = |x: f32, y: f32| (Vec3::new(x, y, 0.0), 0.5);
+        let spell = from_us(20, false, true);
+        assert_eq!(tint_of(&spell, us, None, at(20.0, 0.0), None, BASE), BASE);
+        assert_eq!(tint_of(&spell, us, None, at(20.8, 0.0), None, BASE), YELLOW);
+        assert_eq!(tint_of(&spell, us, None, at(21.6, 0.0), None, BASE), RED);
+        // Flat: height is dropped, also for the 25 test.
+        assert_eq!(tint_of(&spell, us, None, at(20.0, 30.0), None, BASE), BASE);
+        let shoot = SHOOT_REACH;
+        assert_eq!(tint_of(&shoot, us, None, at(24.0, 0.0), None, BASE), BASE);
+        assert_eq!(tint_of(&shoot, us, None, at(24.0, 8.0), None, BASE), RED);
+        // Range 255 still stops at 25.
+        let far = from_us(255, false, false);
+        assert_eq!(tint_of(&far, us, None, at(24.9, 0.0), None, BASE), BASE);
+        assert_eq!(tint_of(&far, us, None, at(25.0, 0.0), None, BASE), RED);
+        // A range of 0.5 or less: yellow from any distance past the radii, not before.
+        let zero = from_us(0, false, true);
+        assert_eq!(tint_of(&zero, us, None, at(1.0, 0.0), None, BASE), BASE);
+        assert_eq!(tint_of(&zero, us, None, at(1.2, 0.0), None, BASE), YELLOW);
+        // No checks: the base.
+        assert_eq!(tint_of(&Reaches::default(), us, None, at(40.0, 0.0), None, BASE), BASE);
+    }
+
+    /// With the ground-position cursor up the farther of the pick and the cursor counts, in 3D, radii kept.
+    #[test]
+    fn reach_tint_ground_cursor() {
+        let us = (Vec3::ZERO, 2.0);
+        let pick = (Vec3::new(5.0, 0.0, 0.0), 2.0);
+        let r = from_us(10, false, true);
+        assert_eq!(tint_of(&r, us, None, pick, Some(Vec3::new(2.0, 0.0, 0.0)), BASE), BASE);
+        assert_eq!(tint_of(&r, us, None, pick, Some(Vec3::new(10.0, 0.0, 0.0)), BASE), YELLOW);
+        assert_eq!(tint_of(&r, us, None, pick, Some(Vec3::new(5.0, 9.0, 0.0)), BASE), YELLOW);
+    }
+
+    /// FUN_102249f0: one check from us by the ability's own range; a sub-list 6 / 10 move checks from us by the
+    /// opening row's range, then from our pet by its own; the pet check falls back to us without a pet.
+    #[test]
+    fn ability_reach_pairs() {
+        use crate::dat::actions::Ability;
+        let mut abilities = vec![Ability::default(); 0x2ad];
+        abilities[0x210] = Ability { kind: 1, range: 2, ..Default::default() };
+        abilities[0x25b] = Ability { kind: 2, range: 12, sub: 6, ..Default::default() };
+        abilities[0x2ac] = Ability { kind: 2, range: 12, sub: 10, ..Default::default() };
+        abilities[0x2a0] = Ability { kind: 6, range: 4, ..Default::default() };
+        abilities[0x2a1] = Ability { kind: 10, range: 9, ..Default::default() };
+        let ja = ability_reaches_in(&abilities, 0x210);
+        assert_eq!(ja[0], Reach { from: 1, range: 3, height: false, radii: true });
+        assert_eq!(ja[1].from, 0);
+        let ready = ability_reaches_in(&abilities, 0x2a0);
+        assert_eq!(ready[0], Reach { from: 1, range: 20, height: false, radii: true });
+        assert_eq!(ready[1], Reach { from: 2, range: 5, height: false, radii: true });
+        let bp = ability_reaches_in(&abilities, 0x2a1);
+        assert_eq!((bp[0].range, bp[1].from, bp[1].range), (20, 2, 12));
+        // Us at 0, the pet at 15 near the pick at 18: within 20 of us and 5 of the pet.
+        let us = (Vec3::ZERO, 0.0);
+        let pet = Some((Vec3::new(15.0, 0.0, 0.0), 0.0));
+        assert_eq!(tint_of(&ready, us, pet, (Vec3::new(18.0, 0.0, 0.0), 0.0), None, BASE), BASE);
+        // Too far from the pet (red), and without the pet the second check is from us.
+        assert_eq!(tint_of(&ready, us, pet, (Vec3::new(8.0, 0.0, 0.0), 0.0), None, BASE), RED);
+        assert_eq!(tint_of(&ready, us, None, (Vec3::new(4.0, 0.0, 0.0), 0.0), None, BASE), BASE);
+        assert_eq!(tint_of(&ready, us, None, (Vec3::new(18.0, 0.0, 0.0), 0.0), None, BASE), RED);
+    }
+
     /// The ground cursor's d-pad: up away from the camera, right to the screen's right (as walking's
     /// forward.cross(NEG_Y)), whatever the camera's height.
     #[test]
@@ -1704,12 +1965,62 @@ mod tests {
         let me = 0x0100_0004;
         let auto = crate::gamecfg::Values::default().get(7) == 0;
         assert!(auto, "config 7 defaults to 0 = auto lock-on");
-        assert_eq!(assist_rule(me, me, 0x0106_5013, true, true, auto), Some(true));
-        assert_eq!(assist_rule(me, me, 0x0106_5013, true, true, false), Some(false));
-        assert_eq!(assist_rule(me, me, 0x0106_5239, true, false, auto), Some(false));
-        assert_eq!(assist_rule(0x0100_0099, me, 0x0106_5013, true, true, auto), None);
-        assert_eq!(assist_rule(me, me, 0, true, true, auto), None);
-        assert_eq!(assist_rule(me, me, 0x0106_5013, false, true, auto), None);
+        let it = |kind, monster, team| Some(Assisted { kind, monster, team });
+        let (mob, npc) = (it(2, true, 0), it(2, false, 0));
+        assert_eq!(assist_rule(me, me, 0x0106_5013, mob, 0, auto), Some(true));
+        assert_eq!(assist_rule(me, me, 0x0106_5013, mob, 0, false), Some(false));
+        assert_eq!(assist_rule(me, me, 0x0106_5239, npc, 0, auto), Some(false));
+        assert_eq!(assist_rule(0x0100_0099, me, 0x0106_5013, mob, 0, auto), None);
+        assert_eq!(assist_rule(me, me, 0, mob, 0, auto), None);
+        assert_eq!(assist_rule(me, me, 0x0106_5013, None, 0, auto), None);
+    }
+
+    /// FUN_1009fed0's kind test (+0xee): players, model-id actors and the 0x9000 looks are taken; a slot-look NPC only
+    /// as a monster (or as a talkable pet, kind 0); doors, lifts, props and kind 8 never. A player locks only when
+    /// both are on a Belligerency side.
+    #[test]
+    fn assist_kinds() {
+        let me = 0x0100_0004;
+        let rule = |kind, monster, team, mine| {
+            assist_rule(me, me, 0x0106_5013, Some(Assisted { kind, monster, team }), mine, true)
+        };
+        for kind in [0, 2, 6, 7] {
+            assert_eq!(rule(kind, false, 0, 0), Some(false), "kind {kind}");
+        }
+        assert_eq!(rule(1, false, 0, 0), None);
+        assert_eq!(rule(1, true, 0, 0), Some(true));
+        for kind in [3, 4, 5, 8] {
+            assert_eq!(rule(kind, true, 0, 0), None, "kind {kind}");
+        }
+        assert_eq!(rule(0, false, 8, 9), Some(true));
+        assert_eq!(rule(0, false, 9, 9), Some(true));
+        assert_eq!(rule(0, false, 8, 0), Some(false));
+        assert_eq!(rule(0, false, 7, 8), Some(false));
+        assert_eq!(rule(0, false, 10, 9), Some(false));
+        // 0x00D players 0; 0x00E look kinds 0..7.
+        assert_eq!(kind_byte(true, 0, false), 0);
+        assert_eq!((0..8).map(|k| kind_byte(false, k, false)).collect::<Vec<_>>(), [2, 1, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(kind_byte(false, 1, true), 0);
+        assert_eq!(kind_byte(false, 0, true), 2);
+    }
+
+    /// FUN_1008e8d0: the engaged pick also takes a claimed actor on the other Belligerency side.
+    #[test]
+    fn belligerency_opponents() {
+        assert!(opposed(8, 9) && opposed(9, 8));
+        assert!(!opposed(8, 8) && !opposed(9, 9));
+        assert!(!opposed(0, 9) && !opposed(8, 0) && !opposed(7, 8) && !opposed(9, 10));
+    }
+
+    /// The closest auto-target is ours: never on a PlayOnline login, and elsewhere only with the setting and
+    /// /autotarget on (0x0B4 byte 1 bit 6 clear).
+    #[test]
+    fn closest_never_on_playonline() {
+        assert!(closest_allowed(true, false, 0));
+        assert!(!closest_allowed(true, true, 0));
+        assert!(!closest_allowed(false, false, 0));
+        assert!(!closest_allowed(true, false, 0x40));
+        assert!(closest_allowed(true, false, 0xbf));
     }
 
     /// `<lastst>` resolves us by our index, anyone else by the entity's, and nobody gone.

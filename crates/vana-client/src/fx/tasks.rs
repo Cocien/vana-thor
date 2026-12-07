@@ -4,6 +4,7 @@
 use super::drive;
 use super::lib::Library;
 use super::sched::{ActionCtx, SOp, Task, Who, block_end, parse};
+use super::tasklist;
 use super::{Actors, Effects, Frame, Owner, Ref};
 use crate::dat::generator::kind;
 use crate::net::action::Action;
@@ -58,8 +59,12 @@ pub(super) struct Pending {
     pub seq: Option<f32>,
     /// An event op's scheduler (on_event_scheduler).
     pub event: bool,
+    /// The event runner's own scheduler (on_runner_scheduler): client/event.rs plays its camera ops and fades.
+    pub root: bool,
     /// An `init` start's wanted sub-animation (on_init).
     pub init_sub: Option<u8>,
+    /// Asked by the entity loop (`Effects::in_loop`): it starts at the loop's task in the walk.
+    pub looped: bool,
 }
 
 /// A doll (CXiDollActor, FUN_100abea0): the actor's placement and its 48 points when a scheduler froze it. Ops
@@ -331,14 +336,16 @@ impl Effects {
                 own: false,
                 seq: None,
                 event: false,
+                root: false,
                 init_sub: None,
+                looped: self.asking,
             }),
             3..=6 | 0xb | 0xd..=0xf => {
                 let anim = a.targets.first().and_then(|t| t.results.first()).map_or(0, |r| r.animation as u32);
                 let Some(base) = effect_base(a.category, anim) else {
                     let ctx = Some(ctx);
                     self.release(&ctx);
-                    self.end_action(&ctx);
+                    self.end_action(&ctx, None);
                     return;
                 };
                 // The generic file; run_pending swaps in the per-race files for a skeleton caster.
@@ -360,7 +367,9 @@ impl Effects {
                     own: false,
                     seq: None,
                     event: false,
+                    root: false,
                     init_sub: None,
+                    looped: self.asking,
                 });
             }
             7..=0xa | 0xc => {
@@ -386,7 +395,9 @@ impl Effects {
                     own: true,
                     seq: None,
                     event: false,
+                    root: false,
                     init_sub: None,
+                    looped: self.asking,
                 });
             }
             _ => {}
@@ -421,7 +432,9 @@ impl Effects {
                 own: true,
                 seq: None,
                 event: false,
+                root: false,
                 init_sub: None,
+                looped: self.asking,
             });
         }
         if arg != 0 {
@@ -429,9 +442,19 @@ impl Effects {
         }
     }
 
-    /// Event opcodes 0x45 and family: the scheduler `name` of DAT `file` as a task on (a1, a2), the same task the
-    /// event's camera runner follows (its camera / fade ops are the runner's; the rest run here).
+    /// The scheduler `name` of DAT `file` as a task on (a1, a2) for an event op, a 0x039, a battle message or the
+    /// like: a scheduler as any other, whose camera ops and fades reach the screen from here.
     pub fn on_event_scheduler(&mut self, file: u32, name: u32, a1: Who, a2: Who) {
+        self.start_event_scheduler(file, name, a1, a2, false);
+    }
+
+    /// Event opcodes 0x45 and family: the same task the event's camera runner follows (client/event.rs plays its
+    /// camera / fade ops; the rest run here).
+    pub fn on_runner_scheduler(&mut self, file: u32, name: u32, a1: Who, a2: Who) {
+        self.start_event_scheduler(file, name, a1, a2, true);
+    }
+
+    fn start_event_scheduler(&mut self, file: u32, name: u32, a1: Who, a2: Who, root: bool) {
         log::debug!("effects: event scheduler {} of DAT {file}", String::from_utf8_lossy(&name.to_le_bytes()));
         self.pending.push(Pending {
             file: Some(file),
@@ -451,7 +474,9 @@ impl Effects {
             own: false,
             seq: None,
             event: true,
+            root,
             init_sub: None,
+            looped: self.asking,
         });
     }
 
@@ -483,9 +508,22 @@ impl Effects {
         self.zone_lib.map(|l| self.reg.libs[l].file_id)
     }
 
-    /// FUN_1009e090's on-screen number: DAT 27's `damv` / `curv` / `misv` (kind 1 / 2 / 3) on (a1, a2) with the value
-    /// and the message colour 0xRRGGBB.
+    /// Ours, the client option `damage_numbers`: hidden, the game's numbers do not start, those waiting to start
+    /// neither.
+    pub fn set_hide_numbers(&mut self, hide: bool) {
+        self.hide_numbers = hide;
+        if hide {
+            self.pending.retain(|p| !(p.file == Some(27) && p.num.is_some()));
+        }
+    }
+
+    /// FUN_1009e090's on-screen number asked for outside the frame's update (the client's own melee line; a print
+    /// before DAT 27 is in): DAT 27's `damv` / `curv` / `misv` (kind 1 / 2 / 3) on (a1, a2) with the value and the
+    /// message colour 0xRRGGBB, started at the next update's start.
     pub fn on_damage_number(&mut self, kind: u8, a1: u32, a2: u32, value: i32, rgb: u32) {
+        if self.hide_numbers {
+            return;
+        }
         let name = match kind {
             1 => *b"damv",
             2 => *b"curv",
@@ -510,7 +548,9 @@ impl Effects {
             own: false,
             seq: None,
             event: false,
+            root: false,
             init_sub: None,
+            looped: self.asking,
         });
     }
 
@@ -539,8 +579,74 @@ impl Effects {
             own: false,
             seq: None,
             event: false,
+            root: false,
             init_sub: None,
+            looped: self.asking,
         });
+    }
+
+    /// FUN_100c4410 -> FUN_100c46b0: a furniture actor takes its model file. Every scheduler of the file that is marked
+    /// self-starting and holds op 0xa2 (dat::sched::furniture_start: clocks, bells, chimes, music boxes on their
+    /// Vana'diel time windows) starts on (actor, actor), stepped at once; here when the file is in.
+    pub fn on_furniture(&mut self, actor: u32, file: u32) {
+        self.furn_starts.push((actor, file));
+    }
+
+    /// The furniture actor goes: its waiting start, the tasks on_furniture started on it with their copies, and the
+    /// generator clones those started on it, a finished copy's too (the actor's links delete them all, FUN_10082b10:
+    /// FUN_10057cf0 the tasks, FUN_10054380 the clones; a template instance is only unlinked).
+    pub fn stop_furniture(&mut self, actor: u32) {
+        let who = Who::Actor(actor);
+        self.furn_starts.retain(|f| f.0 != actor);
+        let (mut gone, mut libs) = (Vec::new(), Vec::new());
+        for t in self.tasks.iter_mut() {
+            if let Some(x) = t.as_ref().filter(|t| t.a1 == who && t.ops.iter().any(|o| o.code == 0xa2)) {
+                gone.push(x.uid);
+                libs.push(x.res.0);
+                *t = None;
+            }
+        }
+        let live: Vec<u64> = self.tasks.iter().flatten().map(|t| t.uid).collect();
+        for i in 0..self.insts.len() {
+            let linked = self.insts[i].as_ref().is_some_and(|x| {
+                x.actors.contains(&who)
+                    && match x.owner {
+                        super::Owner::Task(u) => gone.contains(&u) || (libs.contains(&x.src.0) && !live.contains(&u)),
+                        _ => false,
+                    }
+            });
+            if !linked {
+                continue;
+            }
+            // A generator run as its own template only forgets the actor and runs on, as in forget_actor.
+            if self.insts[i].as_ref().is_some_and(|x| x.clone) {
+                self.kill(i);
+            } else if let Some(x) = self.insts[i].as_mut() {
+                x.actors.iter_mut().filter(|a| **a == who).for_each(|a| *a = Who::None);
+            }
+        }
+    }
+
+    fn run_furniture(&mut self, actors: &dyn Actors) {
+        for (actor, file) in std::mem::take(&mut self.furn_starts) {
+            let Some(l) = self.lib_for(file) else {
+                if !self.failed.contains(&file) {
+                    self.furn_starts.push((actor, file));
+                }
+                continue;
+            };
+            let lib = &self.reg.libs[l];
+            let nodes: Vec<usize> = lib
+                .tree
+                .of_kind(kind::SCHEDULER)
+                .filter(|&n| crate::dat::sched::furniture_start(lib.data(n)))
+                .collect();
+            let who = Who::Actor(actor);
+            for n in nodes {
+                let ti = self.spawn_task((l, n), who, who, None, 1.0, None);
+                _ = self.run_new(ti, actors);
+            }
+        }
     }
 
     /// FUN_10083650: a scheduler `name` waiting or running on the actor (as actor1).
@@ -566,7 +672,7 @@ impl Effects {
                     .is_some_and(|t| t.a1 == who && u32::from_le_bytes(libs[t.res.0].tree.nodes[t.res.1].name) == name)
             })
             .collect();
-        self.kill_slots(hit);
+        self.kill_slots(hit, None);
     }
 
     /// The tasks of the zone file's scheduler `name` (the one `zone_scheduler` starts) with `actor` as actor1 and,
@@ -592,7 +698,7 @@ impl Effects {
     /// (FUN_10056ef0).
     pub fn stop_zone_scheduler(&mut self, actor: u32, target: u32, name: u32) {
         let hit = self.zone_scheduler_slots(actor, Some(target), name);
-        self.kill_slots(hit);
+        self.kill_slots(hit, None);
     }
 
     /// The actor's destructor (FUN_100c5c00 -> FUN_10082b10, its caster and target links): every scheduler task and
@@ -611,6 +717,7 @@ impl Effects {
             }
         };
         self.pending.retain(|p| p.actor != Some(id));
+        self.furn_starts.retain(|f| f.0 != id);
         self.equip.remove(&id);
         self.equip_calls.retain(|c| c.0 != id);
         self.wading.remove(&id);
@@ -692,7 +799,9 @@ impl Effects {
             own: true,
             seq: None,
             event: false,
+            root: false,
             init_sub: None,
+            looped: self.asking,
         });
     }
 
@@ -715,9 +824,60 @@ impl Effects {
         }
     }
 
-    /// Starts waiting for files, when they are in.
-    pub(super) fn run_pending(&mut self, f: &Frame, actors: &dyn Actors) {
-        let list = std::mem::take(&mut self.pending);
+    /// What `ask` asks to start is the entity loop's: FUN_10096640 (the update of the task made at 0x100142b0, vtable
+    /// 0x1032acfc +0x20 = FUN_100106c0) starts it from inside the walk, so the scheduler is linked right before the
+    /// loop's task (FUN_10075120 with it running) and takes its first update there. The starts read in the loop:
+    /// - FUN_1008e9a0 -> FUN_1008c480 (0x1008c598): `init`, `inte` on status 0x22, `hen0` (vtable +0x298 =
+    ///   FUN_100cee40 -> FUN_10056c70) and `!in?` (FUN_100cf060 -> FUN_100cef00).
+    /// - FUN_1008e9a0 -> FUN_1008c6c0: the status change's `bton` / `ntob`, the status' own name (`dead`, `sdep`,
+    ///   `fsh?`...), `ntoe` / `eton`, a door's open and close (FUN_100ad1e0 / FUN_100ad270), a model actor's
+    ///   sequence (FUN_10097a80 -> FUN_100c4730 -> FUN_10056c70, or FUN_10056b20 caught up).
+    /// - FUN_1008e9a0 -> FUN_1008b460 (the actor's machine): `res0` / `res2`, `sit0` / `sit2`, `chi2`, `coff`,
+    ///   `bntg`, `klbt`, `hwat`, the draw and the sheathe.
+    /// - FUN_10094190 / FUN_10095900 -> FUN_1008f740 (a model made): FUN_1008ef60's `ini<n>`, FUN_10097a80's
+    ///   sequence.
+    ///
+    /// A packet's start is not: FUN_100daf30 dispatches them after the walk (FUN_10001b50), with no task running.
+    pub fn in_loop<R>(&mut self, ask: impl FnOnce(&mut Self) -> R) -> R {
+        let was = std::mem::replace(&mut self.asking, true);
+        let r = ask(self);
+        self.asking = was;
+        r
+    }
+
+    /// How often the entity loop's task ran in this tick's walk (0 with no walk). Past 1, a start of its made a task
+    /// in its first update and left the walk's next before the loop's task: retail runs FUN_10096640 again with
+    /// the same ticks (FUN_10014cf0). The client's actor pass does not take that second run yet (queue row 211), so
+    /// only the tests read it.
+    #[cfg(test)]
+    pub fn loop_runs(&self) -> u32 {
+        self.loop_runs
+    }
+
+    /// The entity loop's task in the walk (FUN_100106c0): what the loop asked to start starts now, with the loop's
+    /// task as the running one. A second run in the same walk finds nothing new to start.
+    fn loop_task(&mut self, f: &Frame, actors: &dyn Actors) {
+        self.loop_runs += 1;
+        if self.loop_runs == 1 {
+            self.run_pending(f, actors, true);
+        } else {
+            log::debug!("effects: the entity loop's task runs again ({})", self.loop_runs);
+        }
+    }
+
+    /// Starts waiting for files, when they are in: the entity loop's (`looped`) at its task in the walk, the others
+    /// before the walk.
+    pub(super) fn run_pending(&mut self, f: &Frame, actors: &dyn Actors, looped: bool) {
+        if !looped {
+            self.run_furniture(actors);
+            // Records an action printed with no actor view at hand (it ended outside the update).
+            for (a, k, which) in std::mem::take(&mut self.late_prints) {
+                self.print_record(&a, k, which, Some(actors));
+            }
+        }
+        let (list, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.pending).into_iter().partition(|p| p.looped == looped);
+        self.pending = rest;
         for mut p in list {
             p.age += f.dt;
             // FUN_100a9230 -> FUN_100d25e0: a skeleton caster (any actor with a model) takes weapon skills from its race
@@ -739,7 +899,7 @@ impl Effects {
                     self.pending.push(p);
                 } else {
                     self.release(&p.action);
-                    self.end_action(&p.action);
+                    self.end_action(&p.action, Some(actors));
                 }
                 continue;
             }
@@ -752,7 +912,7 @@ impl Effects {
                     None => {
                         log::debug!("effects: {caster:#x} has no actor, no main");
                         self.release(&p.action);
-                        self.end_action(&p.action);
+                        self.end_action(&p.action, Some(actors));
                         continue;
                     }
                     Some(false) if p.age < 600.0 => {
@@ -789,7 +949,7 @@ impl Effects {
                         });
                     if blocked && res.is_some() {
                         log::debug!("effects: main not started, a target's model is not in");
-                        self.end_action(&p.action);
+                        self.end_action(&p.action, Some(actors));
                         continue;
                     }
                     match res {
@@ -806,7 +966,7 @@ impl Effects {
                                     self.skill_mains.push((t.uid, c));
                                 }
                                 t.seq = p.seq.is_some();
-                                (t.event, t.event_root) = (p.event, p.event);
+                                (t.event, t.event_root) = (p.event, p.root);
                             }
                             match p.seq {
                                 // A file that came in later skips the time waited too (this frame's ticks came
@@ -832,7 +992,7 @@ impl Effects {
                                 "effects: scheduler {} not found",
                                 String::from_utf8_lossy(&p.name.to_le_bytes())
                             );
-                            self.end_action(&p.action);
+                            self.end_action(&p.action, Some(actors));
                         }
                     }
                 }
@@ -842,7 +1002,7 @@ impl Effects {
                     if p.name == MAIN {
                         self.release(&p.action);
                     }
-                    self.end_action(&p.action);
+                    self.end_action(&p.action, Some(actors));
                 }
             }
         }
@@ -859,19 +1019,74 @@ impl Effects {
         self.releases.extend(a.records().iter().map(|r| r.0));
     }
 
-    /// FUN_1018c620: an action ending prints every record not printed yet.
-    fn end_action(&mut self, action: &Option<Rc<RefCell<ActionCtx>>>) {
-        let Some(a) = action else { return };
-        let mut a = a.borrow_mut();
-        if matches!(a.action.category, 1 | 2) {
+    /// FUN_1018dbf0: an action ending prints every record not printed yet (FUN_1018dde0 0x40 times), each with its
+    /// number started on the spot. `actors` is None where the action ends outside the frame's update.
+    fn end_action(&mut self, action: &Option<Rc<RefCell<ActionCtx>>>, actors: Option<&dyn Actors>) {
+        let Some(ctx) = action else { return };
+        if matches!(ctx.borrow().action.category, 1 | 2) {
             return;
         }
-        for k in 0..a.printed.len() {
-            if !a.printed[k] {
-                a.printed[k] = true;
-                self.action_prints.push((a.action.clone(), k, 0));
-            }
+        while self.print_next(ctx, actors) {}
+    }
+
+    /// FUN_1018dde0 (op 0x2b, and the action's end): the first record not printed yet prints its main message. The
+    /// record is marked, and remembered for op 0x71 (+10 = the count of records printed before it, which is its
+    /// index), after FUN_1009e090 returns. False when every record has printed.
+    fn print_next(&mut self, ctx: &Rc<RefCell<ActionCtx>>, actors: Option<&dyn Actors>) -> bool {
+        let (action, k) = {
+            let a = ctx.borrow();
+            let Some(k) = a.printed.iter().position(|p| !p) else { return false };
+            (a.action.clone(), k)
+        };
+        self.print_record(&action, k, 0, actors);
+        let mut a = ctx.borrow_mut();
+        a.printed[k] = true;
+        a.last = k;
+        true
+    }
+
+    /// FUN_1009e090: record `k`'s message `which` (0 main, 1 proc, 2 react). The number's scheduler starts here with
+    /// its first update at once (FUN_10056c70 at 0x1009e2a8 / 0x1009e2c3 / 0x1009e2de), before the line goes to the
+    /// log (FUN_100ad660 at 0x1009e35d; the client prints it after the walk, in the same frame, from the answer
+    /// taken here).
+    fn print_record(&mut self, action: &Action, k: usize, which: u32, actors: Option<&dyn Actors>) {
+        let Some(actors) = actors else {
+            self.late_prints.push((action.clone(), k, which));
+            return;
+        };
+        let p = actors.record_print(action, k, which);
+        if let Some(n) = p.number.filter(|_| !self.hide_numbers) {
+            self.start_number(&n, actors);
         }
+        self.action_prints.push((action.clone(), k, which, p.line, p.number));
+    }
+
+    /// FUN_10056c70(actor1's model, actor2's model, 0, 0) on DAT 27's `damv` / `curv` / `misv`: no action and no
+    /// speed, linked before the running task, its first update at once (FUN_100748c0). Retail writes the value
+    /// (+0xa8) and the colour (+0xa4) once that returns (0x1009e31c / 0x1009e322); the number's element reads them when
+    /// it is made (FUN_10041f40), which is after. Ours fixes them on the generator at its start, so they are set first.
+    fn start_number(&mut self, n: &super::RecordNumber, actors: &dyn Actors) {
+        let name = match n.kind {
+            1 => *b"damv",
+            2 => *b"curv",
+            3 => *b"misv",
+            _ => return,
+        };
+        // DAT 27 is resident with DAT 0 (FUN_10072ed0); ours loads it on a thread, so a print before it is in waits
+        // for it as a pending start.
+        let Some(l) = self.reg.lib_of(27) else {
+            self.on_damage_number(n.kind, n.a1, n.a2, n.value, n.rgb);
+            return;
+        };
+        let Some(node) = self.reg.libs[l].find_global(kind::SCHEDULER, u32::from_le_bytes(name)) else { return };
+        // Not a task of the running task's event (no parent is passed).
+        let outer = std::mem::replace(&mut self.spawn_event, false);
+        let i = self.spawn_task((l, node), Who::Actor(n.a1), Who::Actor(n.a2), None, 1.0, None);
+        self.spawn_event = outer;
+        if let Some(Some(t)) = self.tasks.get_mut(i) {
+            t.num = Some((n.value, n.rgb));
+        }
+        _ = self.run_new(i, actors);
     }
 
     /// FUN_100cc970 (equipment part files, `parts`) and FUN_100cc440 (motion files newest first, then the model's),
@@ -976,6 +1191,8 @@ impl Effects {
         if let Some(p) = parent.and_then(|p| self.tasks.get(p)?.as_ref()) {
             t.motions = p.motions;
         }
+        // FUN_10057270: linked before the running task.
+        self.list.new_scheduler(t.uid);
         // Not the slot of a task being run (it is taken out while it runs).
         match self.tasks.iter().enumerate().position(|(i, t)| t.is_none() && !self.stepping.contains(&i)) {
             Some(i) => {
@@ -1019,52 +1236,91 @@ impl Effects {
                 d.points.get(0x2b).copied().flatten()
             );
         }
+        self.loop_runs = 0;
         if walk {
             self.walk(&Frame { dt: self.walk_ticks, ..*f }, actors);
         }
         self.after_tasks(f, actors);
     }
 
-    /// FUN_10073910's walk over the tasks, one retail frame (`f.dt` its ticks).
+    /// FUN_10074c30's walk over retail's one task list (tasklist.rs), one retail frame (`f.dt` its ticks): each node
+    /// in list order (the schedulers and the entity loop's task), the walk's next taken before the node's update. A task an op's new scheduler makes in that
+    /// scheduler's first update leaves the walk's next in front of the running task, which then runs again.
+    ///
+    /// Generators' tasks and op 0x75's timers are nodes too: a generator's update is owed from where the walk reaches
+    /// it (`Instance::due`), and what it makes goes to the front of bucket 0xb in walk order (`Instance::rank`), behind
+    /// the walk when its task is past bucket 0xb's anchor (`Instance::past_elems`).
     fn walk(&mut self, f: &Frame, actors: &dyn Actors) {
-        let mut i = 0;
-        while i < self.tasks.len() {
-            let Some(mut t) = self.tasks[i].take() else {
-                i += 1;
-                continue;
-            };
-            if t.paused > 0 || t.walked == self.walk_serial {
-                self.tasks[i] = Some(t);
-                i += 1;
-                continue;
-            }
-            // FUN_10057e10: +0x145 is tested first, and deletes the task (its destructor FUN_100574a0 lets the parent
-            // that waits on it go, FUN_10074a50, and ends its action). The parent sits after it in retail's list
-            // (FUN_10075120 links a scheduler before the task that started it), so it runs in this frame too.
-            if t.dying {
-                let parent = t.parent.filter(|&p| p < i && self.tasks[p].as_ref().is_some_and(|pt| pt.waiting));
-                t.done = true;
-                self.settle(t, i);
-                if let Some(p) = parent {
-                    self.step_slot(p, f, actors);
+        self.end_orphan_timers(actors);
+        self.purge_list();
+        self.list.walking = true;
+        let mut past = false;
+        let mut cur = self.list.head();
+        while let Some(n) = cur {
+            self.list.step(n);
+            self.visits = self.visits.wrapping_add(1);
+            (self.emit_rank, self.emit_late) = (self.visits, past);
+            match n {
+                tasklist::Node::Task(uid) => self.walk_task(uid, f, actors),
+                tasklist::Node::Entity => self.loop_task(f, actors),
+                tasklist::Node::Gen(serial) => self.visit_gen(serial, past),
+                tasklist::Node::Timer(id) => self.walk_timer(id, f, actors),
+                tasklist::Node::Anchor(tasklist::ELEM_BUCKET) => {
+                    past = true;
+                    self.elem_rank = self.visits;
                 }
-                i += 1;
-                continue;
+                _ => {}
             }
-            // The update after the end op: the countdown is 0 and no op is left, FUN_10057c20 finds no loop, +0x145.
-            // An end op with a wait keeps it there until the countdown runs out.
-            if t.ended {
-                t.walked = self.walk_serial;
-                t.countdown -= if t.vana { self.vana_dt } else { f.dt };
-                t.dying = t.countdown <= 0.0;
-                self.tasks[i] = Some(t);
-                i += 1;
-                continue;
-            }
-            self.tasks[i] = Some(t);
-            self.step_slot(i, f, actors);
-            i += 1;
+            cur = self.list.advance();
         }
+        self.list.walking = false;
+        (self.emit_rank, self.emit_late) = (0, false);
+        self.purge_list();
+    }
+
+    /// Drops the list's nodes of tasks that are gone (they would do nothing in the walk).
+    fn purge_list(&mut self) {
+        let live: std::collections::HashSet<u64> = self.tasks.iter().flatten().map(|t| t.uid).collect();
+        let timers: std::collections::HashSet<u64> = self.wep_timers.iter().map(|t| t.id).collect();
+        let gens = &self.gen_at;
+        self.list.purge(|n| match n {
+            tasklist::Node::Task(u) => live.contains(&u),
+            tasklist::Node::Gen(s) => gens.contains_key(&s),
+            tasklist::Node::Timer(id) => timers.contains(&id),
+            _ => false,
+        });
+        for t in self.tasks.iter().flatten() {
+            self.list.adopt(t.uid);
+        }
+    }
+
+    /// One scheduler's update in the walk (FUN_10057e10), `uid` its task.
+    fn walk_task(&mut self, uid: u64, f: &Frame, actors: &dyn Actors) {
+        let Some(i) = self.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.uid == uid)) else { return };
+        let Some(mut t) = self.tasks[i].take() else { return };
+        // +0x22 holds it; a first update outside this walk took this frame's.
+        if t.paused > 0 || t.walked == self.walk_serial {
+            self.tasks[i] = Some(t);
+            return;
+        }
+        // +0x145 is tested first, and deletes the task (its destructor FUN_100574a0 lets the parent that waits on it
+        // go, FUN_10074a50, and ends its action). The parent sits after it in the list (FUN_10075120 linked it before
+        // the task that started it), so it runs in this frame too.
+        if t.dying {
+            t.done = true;
+            self.settle(t, i, Some(actors));
+            return;
+        }
+        // The update after the end op: the countdown is 0 and no op is left, FUN_10057c20 finds no loop, +0x145.
+        // An end op with a wait keeps it there until the countdown runs out.
+        if t.ended {
+            t.countdown -= if t.vana { self.vana_dt } else { f.dt };
+            t.dying = t.countdown <= 0.0;
+            self.tasks[i] = Some(t);
+            return;
+        }
+        self.tasks[i] = Some(t);
+        self.step_slot(i, f, actors);
     }
 
     /// One task's update in the frame's walk.
@@ -1086,31 +1342,33 @@ impl Effects {
                 return;
             }
             self.stepping.push(i);
-            t.walked = self.walk_serial;
             if !t.waiting {
                 t.countdown -= if t.vana { self.vana_dt } else { f.dt };
             }
             self.run_ready(i, &mut t, actors);
-            self.settle(t, i);
+            self.settle(t, i, Some(actors));
             self.stepping.pop();
         }
     }
 
-    /// A new task's first step, the whole update (FUN_100748c0): the retail frame's ticks, then its ops; the frame's
-    /// walk passes it by.
+    /// A new task's first step, the whole update (FUN_100748c0): the retail frame's ticks, then its ops, with itself
+    /// as the list's running task (the walk's next is not put back). Outside the walk, the frame's walk passes it by.
     fn first_update(&mut self, i: usize, t: &mut Task, actors: &dyn Actors) {
-        t.walked = self.walk_serial;
+        if !self.list.walking {
+            t.walked = self.walk_serial;
+        }
         if !t.waiting {
             t.countdown -= if t.vana { self.vana_dt } else { self.walk_ticks };
         }
+        let saved = self.list.enter(tasklist::Node::Task(t.uid));
         self.run_ready(i, t, actors);
+        self.list.leave(saved);
     }
 
     /// What the tasks own (holds, roots, pins, light ramps, drives), every tick of ours (`f.dt`).
     fn after_tasks(&mut self, f: &Frame, actors: &dyn Actors) {
         let live: Vec<u64> = self.tasks.iter().flatten().map(|t| t.uid).collect();
         self.step_shine(f.dt, &live);
-        self.step_wep_timers(f.dt, &live);
         // The hold sub-tasks end with their time or their task (its dtor deletes its children, FUN_10074890).
         self.held.clear();
         for (owner, id, kind, left) in std::mem::take(&mut self.task_holds) {
@@ -1302,27 +1560,31 @@ impl Effects {
     }
 
     /// After a step: a task that ended wakes its parent and ends its action; one still running goes back in its slot.
-    fn settle(&mut self, t: Task, i: usize) {
+    fn settle(&mut self, t: Task, i: usize, actors: Option<&dyn Actors>) {
         if t.done {
+            // Its children go with it (FUN_10074890): op 0x75's timers show their weapon now (FUN_10061920).
+            if let Some(a) = actors {
+                self.end_timers_of(t.uid, a);
+            }
             if let Some(p) = t.parent
                 && let Some(Some(pt)) = self.tasks.get_mut(p)
             {
                 pt.waiting = false;
             }
+            // FUN_1018e470: the last task that holds the action lets it go, and FUN_1018dbf0 prints what is left.
             if t.action.as_ref().is_some_and(|a| Rc::strong_count(a) == 1) {
-                self.end_action(&t.action);
+                self.end_action(&t.action, actors);
             }
         } else {
             self.tasks[i] = Some(t);
         }
     }
 
-    /// A copy that runs the rest of its task this frame (ops 0x52, 0x64 / 0x65): a free slot the frame's step has still to
-    /// reach (past the running task's), else a new one. Pushing every copy grew the list for good, each frame's walks
-    /// over it with it.
+    /// A copy that runs the rest of its task (ops 0x52, 0x64 / 0x65, FUN_10074920): linked after the running task and
+    /// the walk's next, so a walk reaches it this frame. Any free slot (the walk goes by the list, not the slots).
     fn later_slot(&mut self, t: Task) -> usize {
-        let from = self.stepping.first().map_or(0, |o| o + 1);
-        match (from..self.tasks.len()).find(|&i| self.tasks[i].is_none() && !self.stepping.contains(&i)) {
+        self.list.new_copy(t.uid);
+        match self.tasks.iter().enumerate().position(|(i, t)| t.is_none() && !self.stepping.contains(&i)) {
             Some(i) => {
                 self.tasks[i] = Some(t);
                 i
@@ -1336,7 +1598,7 @@ impl Effects {
 
     /// FUN_10055c00 / FUN_10055cc0 -> FUN_10073910: a task an op creates takes its first step at once (vtable +0x20), before
     /// the op after its creator's (efon's efkl kills the old orbs before the new ones start). True when it already ended.
-    fn run_new(&mut self, i: usize, actors: &dyn Actors) -> bool {
+    pub(super) fn run_new(&mut self, i: usize, actors: &dyn Actors) -> bool {
         let Some(mut t) = self.tasks[i].take() else { return true };
         self.stepping.push(i);
         // Inside an `init`'s first step a task stepped at once sees its wanted sub-animation too (kept over a file
@@ -1344,7 +1606,7 @@ impl Effects {
         t.init_sub = t.init_sub.or(self.sub_now);
         self.first_update(i, &mut t, actors);
         let done = t.done;
-        self.settle(t, i);
+        self.settle(t, i, Some(actors));
         self.stepping.pop();
         done
     }
@@ -1397,6 +1659,20 @@ impl Effects {
             }
             // No case (0x1005ac96): it only keeps the scheduler from starting by itself.
             0xa2 => Flow::Next,
+            // Case 0xc0 (0x10058079): the zone object's fixed sky time W+0x1c8 = u32 @8 (FUN_1018bc40), which the
+            // light (FUN_10187720) and the weather keys (FUN_10189c60) read instead of the clock while it is not
+            // negative. Op 0x52's windows and the element curves keep the clock.
+            0xc0 => {
+                self.sky.set_time(op.u32_at(8));
+                Flow::Next
+            }
+            // Case 0xc3 (0x1005809b): the sun's tilt W+0x1cc = i16 @8 (degrees). The case has no break and runs on
+            // into case 0x1b (0x100580ab), which looks for an actor named by the same bytes (FUN_100841a0); the two
+            // in the data (36 = "$") name none, so nothing follows.
+            0xc3 => {
+                self.sky.tilt = op.u16_at(8) as i16;
+                Flow::Next
+            }
             0x02 => {
                 self.op_start_generator(t, op, actors);
                 Flow::Next
@@ -1419,6 +1695,8 @@ impl Effects {
                 } else {
                     None
                 };
+                // FUN_1005e890's drive task.
+                self.list.made(tasklist::Made::After);
                 self.drives.push(drive::Drive::new(
                     id,
                     t.uid,
@@ -1440,6 +1718,8 @@ impl Effects {
                 let rot = actors.rotation(a).unwrap_or(Vec3::ZERO);
                 let ticks = op.dur.max(0) as f32 * t.speed;
                 self.face_drives.retain(|d| d.actor != a);
+                // FUN_10060f80's task.
+                self.list.made(tasklist::Made::After);
                 self.face_drives.push(drive::FaceDrive::new(
                     a,
                     pa.w_axis.truncate(),
@@ -1454,6 +1734,7 @@ impl Effects {
                 let on = if op.code == 0xa9 { t.a1 } else { t.a2 };
                 let Some(id) = on.id() else { return Flow::Next };
                 let start = actors.rotation(id).unwrap_or(Vec3::ZERO);
+                self.list.made(tasklist::Made::After);
                 self.rot_drives.push(drive::RotDrive::new(id, t.uid, &op.raw, t.speed, start));
                 Flow::Next
             }
@@ -1477,8 +1758,17 @@ impl Effects {
                 Flow::Next
             }
             // No case in FUN_10057fb0's switch: 0x01 opens most schedulers, 0x69 opens a block (0x64 / 0x65 take it);
-            // 0x50, 0x74; 0x7f and 0x86 write fields nothing reads.
-            0x01 | 0x50 | 0x74 | 0x69 | 0x7f | 0x86 => Flow::Next,
+            // 0x50, 0x74; 0x86 writes fields nothing reads.
+            0x01 | 0x50 | 0x74 | 0x69 | 0x86 => Flow::Next,
+            // Case 0x7f (0x1005ba4b): on actor1 (through its dolls) a child task (FUN_100613d0 -> FUN_100610c0 ->
+            // FUN_10074790) ramps the actor's +0x668 (vtable +0x38 / +0x34, FUN_100a4870 / FUN_100a4860) to u32 @8 over
+            // dur x speed; nothing reads that field, so only the task's link is kept.
+            0x7f => {
+                if self.doll_of(t.a1).id().is_some() {
+                    self.list.made(tasklist::Made::After);
+                }
+                Flow::Next
+            }
             // Reached in the main flow (no 0x64 took the block): the task is killed (vtable +0x18).
             0x6a | 0x67 => Flow::End,
             0x3b => match scope(self, kind::SCHEDULER) {
@@ -1501,7 +1791,7 @@ impl Effects {
                 let r = found.or_else(|| scope(self, kind::SCHEDULER));
                 if let Some(r) = r {
                     if op.code == 0x85 {
-                        self.kill_tasks(r, Some((t.a1, t.a2)));
+                        self.kill_tasks_in(r, Some((t.a1, t.a2)), Some(actors));
                     } else {
                         let i = self.spawn_task(r, a1, a2, t.action.clone(), t.speed, None);
                         self.run_new(i, actors);
@@ -1523,7 +1813,7 @@ impl Effects {
             }
             0x5f => {
                 if let Some(r) = scope(self, kind::SCHEDULER) {
-                    self.kill_tasks(r, None);
+                    self.kill_tasks_in(r, None, Some(actors));
                 }
                 Flow::Next
             }
@@ -1553,7 +1843,9 @@ impl Effects {
                 ]);
                 match self.find_on_actor(a1, name, actors, Parts::Last, false) {
                     Ok(Some(r)) => {
-                        self.spawn_task(r, Who::Actor(a1), Who::Actor(a2), t.action.clone(), t.speed, None);
+                        // FUN_10056bb0: its first update at once (FUN_100748c0).
+                        let i = self.spawn_task(r, Who::Actor(a1), Who::Actor(a2), t.action.clone(), t.speed, None);
+                        self.run_new(i, actors);
                         Flow::Next
                     }
                     Ok(None) => Flow::Next,
@@ -1574,6 +1866,8 @@ impl Effects {
                         if let Some(c) = self.tasks[i].as_mut() {
                             c.motions = t.motions;
                         }
+                        // FUN_10056bb0: its first update at once.
+                        self.run_new(i, actors);
                         Flow::Next
                     }
                     Ok(None) => Flow::Next,
@@ -1597,7 +1891,9 @@ impl Effects {
                 };
                 match self.find_on_actor(id, u32::from_le_bytes(name), actors, Parts::Last, true) {
                     Ok(Some(r)) => {
-                        self.spawn_task(r, t.a1, t.a2, t.action.clone(), t.speed, None);
+                        // FUN_10056bb0: its first update at once.
+                        let i = self.spawn_task(r, t.a1, t.a2, t.action.clone(), t.speed, None);
+                        self.run_new(i, actors);
                         Flow::Next
                     }
                     Ok(None) => Flow::Next,
@@ -1645,19 +1941,19 @@ impl Effects {
                 }
             }
             0x15 | 0x22 => {
-                t.a1 = self.doll(t.a1, 0, op.code == 0x22, actors, t.uid);
+                t.a1 = self.doll(t.a1, op.code == 0x22, actors);
                 Flow::Next
             }
             0x16 | 0x23 => {
-                t.a2 = self.doll(t.a2, 1, op.code == 0x23, actors, t.uid);
+                t.a2 = self.doll(t.a2, op.code == 0x23, actors);
                 Flow::Next
             }
             0x17 => {
-                t.a1 = self.undoll(t.a1, 0, t.uid);
+                t.a1 = self.doll_of(t.a1);
                 Flow::Next
             }
             0x18 => {
-                t.a2 = self.undoll(t.a2, 1, t.uid);
+                t.a2 = self.doll_of(t.a2);
                 Flow::Next
             }
             0x31 => {
@@ -1690,8 +1986,10 @@ impl Effects {
                         .as_ref()
                         .map(|a| a.borrow().records().iter().map(|r| r.0).collect())
                         .unwrap_or_default();
+                    // One FUN_10056bb0 each: its first update at once, before the next target's start.
                     for target in targets {
-                        self.spawn_task(r, t.a1, Who::Actor(target), t.action.clone(), t.speed, None);
+                        let i = self.spawn_task(r, t.a1, Who::Actor(target), t.action.clone(), t.speed, None);
+                        self.run_new(i, actors);
                     }
                 }
                 Flow::Next
@@ -1700,6 +1998,7 @@ impl Effects {
             // part u32 @0x14; actor1 must be a door (the client checks).
             0x0c | 0x0d => {
                 if let Some(actor) = t.a1.id() {
+                    self.list.made(tasklist::Made::After);
                     let to = [8, 0xc, 0x10].map(|o| f32::from_bits(op.u32_at(o)));
                     self.door_moves.push(super::DoorMove {
                         actor,
@@ -1715,6 +2014,7 @@ impl Effects {
             0x1d => {
                 if let Some(actor) = t.a1.id() {
                     let name = self.reg.libs[t.res.0].tree.nodes[t.res.1].name;
+                    self.list.made(tasklist::Made::After);
                     self.lift_moves.push(super::LiftMove { actor, floor: name[3].wrapping_sub(b'0') });
                 }
                 Flow::Next
@@ -1760,6 +2060,8 @@ impl Effects {
                     && let Some((se, loops)) = super::sound::sesep(self.reg.libs[r.0].data(r.1))
                 {
                     log::debug!("effects: sound {se} op {:#x}", op.code);
+                    // FUN_100370d0's sound task.
+                    self.list.made(tasklist::Made::After);
                     let mut s = super::sound::Sound::new(se, loops);
                     s.res = r;
                     s.pos = m.w_axis.truncate();
@@ -1819,6 +2121,8 @@ impl Effects {
             0xa6 => {
                 if self.sounds.iter().any(|s| s.cur_stream) {
                     self.land_stream_fade();
+                    // FUN_10035e30's fade task goes to its bucket.
+                    self.list.made(tasklist::Made::Moved);
                     let ticks = op.u32_at(0xc) as i32 as f32;
                     self.stream_fade = Some((f32::from_bits(op.u32_at(8)), ticks, ticks));
                 }
@@ -1856,7 +2160,9 @@ impl Effects {
                     own: false,
                     seq: None,
                     event: false,
+                    root: false,
                     init_sub: None,
+                    looped: self.asking,
                 });
                 Flow::Next
             }
@@ -1975,6 +2281,7 @@ impl Effects {
                 self.light_ramps.retain(|r| !(r.src == g && r.k == k));
                 let to = f32::from_bits(op.u32_at(0x10));
                 let light = self.ramp_light(inst, k);
+                self.list.made(tasklist::Made::After);
                 self.light_ramps.push(super::LightRamp {
                     owner: t.uid,
                     src: g,
@@ -2001,6 +2308,8 @@ impl Effects {
                 let who = if matches!(op.code, 0x2a | 0xa1) { t.a2 } else { t.a1 };
                 if let Some(id) = self.doll_of(who).id() {
                     let land = matches!(op.code, 0xa0 | 0xa1);
+                    // FUN_1005f6c0's task, made whether it writes or not.
+                    self.list.made(tasklist::Made::After);
                     self.color_drive(id, t.uid, op.u32_at(8), op.dur.max(0) as f32 * t.speed, land);
                 }
                 Flow::Next
@@ -2062,6 +2371,7 @@ impl Effects {
                     _ => (t.a2, HOLD_REACT),
                 };
                 if let Some(id) = self.doll_of(who).id() {
+                    self.list.made(tasklist::Made::After);
                     self.task_holds.push((t.uid, id, kind, op.dur.max(0) as f32 * t.speed));
                 }
                 Flow::Next
@@ -2072,10 +2382,14 @@ impl Effects {
                 match &t.action {
                     Some(a) => {
                         let ids: Vec<u32> = a.borrow().action.targets.iter().map(|x| x.id).collect();
+                        for _ in &ids {
+                            self.list.made(tasklist::Made::After);
+                        }
                         self.task_holds.extend(ids.into_iter().map(|id| (t.uid, id, HOLD_STATUS, ticks)));
                     }
                     None => {
                         if let Some(id) = self.doll_of(t.a2).id() {
+                            self.list.made(tasklist::Made::After);
                             self.task_holds.push((t.uid, id, HOLD_STATUS, ticks));
                         }
                     }
@@ -2106,6 +2420,7 @@ impl Effects {
                             .retain(|d| !(d.actor == id && matches!(d.kind, crate::fx::ShineKind::Tf { .. })));
                         // Another scheduler's op 0x88 on the actor: the drive never writes (the running one is gone).
                         if self.color_locked(id, t.uid) {
+                            self.list.made(tasklist::Made::After);
                             return Flow::Next;
                         }
                         crate::fx::ShineKind::Tf {
@@ -2126,6 +2441,7 @@ impl Effects {
                     }
                 };
                 self.next_drive += 1;
+                self.list.made(tasklist::Made::After);
                 self.shine_drives.push(crate::fx::ShineDrive {
                     id: self.next_drive,
                     owner: t.uid,
@@ -2146,6 +2462,7 @@ impl Effects {
                 let kind =
                     crate::fx::ShineKind::Refract { start: s.level, target: f32::from_bits(op.u32_at(8)), total: left };
                 self.next_drive += 1;
+                self.list.made(tasklist::Made::After);
                 self.shine_drives.push(crate::fx::ShineDrive {
                     id: self.next_drive,
                     owner: t.uid,
@@ -2168,6 +2485,7 @@ impl Effects {
             // write; when its scheduler task ends before that, actor1's model colour goes back to 0x80808080.
             0x88 => {
                 if let Some(id) = self.doll_of(t.a1).id() {
+                    self.list.made(tasklist::Made::After);
                     self.color_guards.push((t.uid, id, op.dur.max(0) as f32 * t.speed));
                 }
                 Flow::Next
@@ -2185,6 +2503,8 @@ impl Effects {
                             String::from_utf8_lossy(&op.raw[8..11]),
                             afb.a.len()
                         );
+                        // FUN_1005e800 / FUN_10060b30's tasks.
+                        self.list.made(tasklist::Made::After);
                         let tr = super::trail::Trail::new(id, afb, &op.raw);
                         match self.trails.iter().position(|t| t.is_none()) {
                             Some(i) => self.trails[i] = Some(tr),
@@ -2199,6 +2519,7 @@ impl Effects {
             // FUN_10061af0: actor1 does not blink for dur x speed (actor +0x8aa += 1, FUN_100ce0b0).
             0xb5 => {
                 if let Some(id) = self.doll_of(t.a1).id() {
+                    self.list.made(tasklist::Made::After);
                     self.blink_holds.push((t.uid, id, op.dur.max(0) as f32 * t.speed));
                 }
                 Flow::Next
@@ -2240,17 +2561,12 @@ impl Effects {
                 if let Some(id) = self.doll_of(t.a1).id() {
                     let slot = if op.u32_at(8) > 1 { 0 } else { op.u32_at(8) as usize };
                     let ticks = if op.code == 0x9b { op.dur.max(0) as f32 * t.speed } else { 0.0 };
+                    if op.code == 0x9b {
+                        // FUN_10061e00's task.
+                        self.list.made(tasklist::Made::After);
+                    }
                     self.draw_overrides.push((id, slot, op.code != 0xa8, ticks));
                 }
-                Flow::Next
-            }
-            // FUN_1018bc40 on the weather manager's +0x1c8 (wrapped to 360 days) / +0x1cc = i16 @8.
-            0xc0 => {
-                self.zone_clock = Some(op.u32_at(8) % 0x6f3c_9000);
-                Flow::Next
-            }
-            0xc3 => {
-                self.zone_yaw = op.u16_at(8) as i16;
                 Flow::Next
             }
             0xc1 => {
@@ -2273,6 +2589,7 @@ impl Effects {
             }
             0xbc => {
                 if let Some(id) = self.doll_of(t.a1).id() {
+                    self.list.made(tasklist::Made::After);
                     self.step_holds.push((id, op.dur.max(0) as f32 * t.speed));
                 }
                 Flow::Next
@@ -2286,6 +2603,7 @@ impl Effects {
             }
             0x89 => {
                 if let Some(id) = self.doll_of(t.a1).id() {
+                    self.list.made(tasklist::Made::After);
                     self.look_holds.push((id, (op.dur as f32 * t.speed).trunc()));
                 }
                 Flow::Next
@@ -2294,6 +2612,7 @@ impl Effects {
             // dur x speed ticks, then back to 0; no wait.
             0xb4 => {
                 if let Some(id) = self.doll_of(t.a1).id() {
+                    self.list.made(tasklist::Made::After);
                     self.plate_lifts.push((id, f32::from_bits(op.u32_at(8)), (op.dur as f32 * t.speed).trunc()));
                 }
                 Flow::Next
@@ -2305,60 +2624,124 @@ impl Effects {
                 }
                 Flow::Next
             }
-            // FUN_10057000 case 4 / 0x81 (0x1005908c): the camera path 4cc @8 (resource kind 6) for dur x speed. Only an
-            // event's tasks move the cutscene camera; the event's scheduler is client/event.rs's to play.
+            // FUN_10057000 case 4 / 0x81 (0x1005908c -> 0x1005a03c): the camera path 4cc @8 (resource kind 6, FUN_10071060)
+            // for trunc(dur x speed) ticks (_ftol, 0x1005a090), in any scheduler: the game camera's one task
+            // (DAT_1047cb30) writes the camera object, inside an event or not. An event's own scheduler leaves it to
+            // client/event.rs's runner, which plays it too.
             0x04 | 0x81 => {
-                if t.event && !t.event_root {
-                    let file = self.reg.libs[t.res.0].file_id;
-                    let tag = self.reg.libs[t.res.0].tree.nodes[t.res.1].name;
-                    self.event_cameras.push(super::EventCamera {
-                        file,
-                        tag,
-                        path: op.u32_at(8),
-                        ticks: op.dur.max(1) as f32 * t.speed,
-                        who: [t.a1, t.a2],
-                    });
+                // FUN_1003c8a0: every actor's next update is forced (FUN_100852f0 / FUN_10085310 -> vtable +0x18c /
+                // +0x190 = FUN_100a4b30 / FUN_100a4b40: +0x9f8 the screen test, +0xa04 the pose), the last camera task
+                // is deleted, and the new one made (FUN_1003cc80 -> FUN_10074740, then the scheduler's child,
+                // FUN_100747d0); none when the path counts one camera (keys, +0x70 low byte, and its current / follow
+                // bits 19 / 20) and the ticks are 0: FUN_1003c970 sets the camera at once.
+                if let Some(r) = scope(self, 6) {
+                    let flags = self.reg.libs[r.0]
+                        .data(r.1)
+                        .get(0x10..0x14)
+                        .map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap_or_default()));
+                    let cams = (flags & 0xff) + (flags >> 19 & 1) + (flags >> 20 & 1);
+                    let ticks = (op.dur as f32 * t.speed) as i32;
+                    if !(cams == 1 && ticks == 0) {
+                        self.list.made(tasklist::Made::After);
+                    }
+                    self.camera_cuts += 1;
+                    if !t.event_root {
+                        let tag = self.reg.libs[t.res.0].tree.nodes[t.res.1].name;
+                        self.event_cameras.push(super::CameraOp::Start(super::EventCamera {
+                            file: self.reg.libs[r.0].file_id,
+                            tag,
+                            path: op.u32_at(8),
+                            ticks: ticks as f32,
+                            who: [t.a1, t.a2],
+                            owner: t.uid,
+                        }));
+                    }
                 }
                 Flow::Next
             }
+            // 0x10057fdf: FUN_1018c970(u32 @8) loads scene u32 @8 as a zone-in does (the tag table back to 0, the old
+            // scene's weather objects deleted, FUN_1018cad0). Only the title's and the character creator's movies hold
+            // it (files 23..26, census `weather_op_census`), which client/flyover.rs plays; no file the game loads
+            // into this list does.
+            0x7b => Flow::Next,
+            // 0x1005801e: FUN_10188ac0(4cc @8, the op's duration, 0), with a zone object (DAT_1065dcbc). The duration
+            // (i16 @6) is the second argument, which FUN_10188ac0 hands to the linked object's call and never reads;
+            // the third, the blend time, is 0, so the older weather objects go at once. All inside the op: the old
+            // generators and schedulers end, the new folder's schedulers start with their first update, its
+            // generators start.
             0x7c => {
-                self.env_ops.push(super::EnvOp::Weather { tag: op.u32_at(8), blend: op.u16_at(6) as i16 });
+                let tag = op.u32_at(8).to_le_bytes();
+                if self.change_weather(tag, 0.0, Some(actors)) {
+                    self.env_ops.push(super::EnvOp::Weather { tag, seconds: 0.0 });
+                }
                 Flow::Next
             }
             0x7d => {
                 self.env_ops.push(super::EnvOp::Clock(op.u32_at(8)));
                 Flow::Next
             }
+            // 0x10058469: the scoped 0x2f block (FUN_10072290) + 0x30 to FUN_1018c5e0: copied over the static env,
+            // then FUN_10189fe0 deletes every weather object (their generators and schedulers end inside the op) and
+            // each zone object's env pointer goes to the static block (FUN_10189690). No block: nothing.
             0x7e => {
                 if let Some(r) = scope(self, 0x2f)
                     && let Some(e) = crate::dat::weather::Env::parse(self.reg.libs[r.0].data(r.1))
                 {
+                    self.end_weathers();
                     self.env_ops.push(super::EnvOp::Static(e));
+                }
+                Flow::Next
+            }
+            // 0x1005d01f: the weather tag table. i = the newest weather object's tag in the table in force
+            // (FUN_10189680, FUN_1018d0f0: 0 when it is not there or there is no object); the table becomes u32 @8
+            // (FUN_1018d0b0: above 1 is 0); then FUN_10188ac0(the new table's tag i, 0, trunc(f32 @0xc x 3600)): the
+            // same weather under the other table's folder, blended in over f32 @0xc Vana'diel minutes (3600 clock
+            // units each, 1500 a second), at once with 0. The doors of the Silver Sea ferries (158 / 159) and of the
+            // Remnants (173..177) hold it.
+            0xae => {
+                let i = self.weather_now().map_or(0, |t| crate::dat::weather::table_index(self.weather_table, t));
+                self.weather_table = if op.u32_at(8) <= 1 { op.u32_at(8) as u8 } else { 0 };
+                let tag = crate::dat::generator::fourcc(self.weather_tag(i));
+                // FUN_1018d210: a time above 0x6f3c9000 (360 days) wraps into 1..=0x6f3c9000.
+                const YEAR: i32 = 0x6f3c_9000;
+                let units = (f32::from_bits(op.u32_at(0xc)) * 3600.0) as i32;
+                let units = if units > YEAR { (units - 1) % YEAR + 1 } else { units };
+                let seconds = units as f32 / 1500.0;
+                if self.change_weather(tag, seconds, Some(actors)) {
+                    self.env_ops.push(super::EnvOp::Weather { tag, seconds });
                 }
                 Flow::Next
             }
             // FUN_10057000 cases 0x0f / 0x72 / 0x0e: the scene multiply, the additive screen flash and the feedback
             // blur, a global task each (a new one ends the last at its target).
-            // Cases 0x10 (crossfade, FUN_1005f020) and 0xb0 (FUN_1003bd70: the camera task playing path u32 @8 ends) in an
-            // event's task; the event's scheduler's are the runner's.
+            // Case 0x10 (crossfade, FUN_1005f020) in an event's task; the event's scheduler's is the runner's.
             0x10 => {
+                // FUN_1005f020's task (FUN_10074790), in any scheduler.
+                self.list.made(tasklist::Made::After);
                 if t.event && !t.event_root {
                     self.event_crosses.push(op.dur.max(1) as f32 * t.speed);
                 }
                 Flow::Next
             }
+            // 0x1005a12c: FUN_1003cbb0 deletes the camera task playing the path found (the list's CMoCameraTask whose
+            // +0x74 is it), from any scheduler.
             0xb0 => {
-                if t.event && !t.event_root {
-                    self.event_path_stops.push(op.u32_at(8));
+                if !t.event_root {
+                    self.event_cameras.push(super::CameraOp::Stop(op.u32_at(8)));
                 }
                 Flow::Next
             }
             // An event's scheduler's fade is client/event.rs's runner's (played twice, the second started at the
             // first's target: a cut).
-            0x0f | 0x51 if t.event_root => Flow::Next,
+            0x0f | 0x51 if t.event_root => {
+                // Retail's op makes its task all the same (FUN_10074740).
+                self.list.made(tasklist::Made::After);
+                Flow::Next
+            }
             0x0f | 0x51 | 0x72 | 0x0e => {
                 let c = op.u32_at(8).to_le_bytes();
                 let zoom = if op.code == 0x0e { f32::from_bits(op.u32_at(0xc)) } else { 0.0 };
+                self.list.made(tasklist::Made::After);
                 self.screen_ops.push((op.code, c, zoom, op.dur.max(0) as f32 * t.speed));
                 Flow::Next
             }
@@ -2374,6 +2757,7 @@ impl Effects {
                         f32::from_bits(op.u32_at(0x18)),
                     );
                     self.pins.retain(|p| p.1 != a);
+                    self.list.made(tasklist::Made::After);
                     self.pins.push((t.uid, a, b, op.u32_at(0x20) as u16, off, op.dur.max(0) as f32 * t.speed));
                 }
                 Flow::Next
@@ -2388,6 +2772,8 @@ impl Effects {
                     return Flow::Next;
                 };
                 let Some(f) = self.last_frame else { return Flow::Next };
+                // The generator tasks: B's clone made (FUN_100536c0(0, 0, 1) -> FUN_100531d0) and then, per A element,
+                // made anew before the running task (FUN_100538e0 -> FUN_10053370, `emit_once`).
                 // FUN_100538e0 per A element: one emission of the target with the element as parent (its count reset),
                 // the A element deleted.
                 let any = self.template_wide(ga);
@@ -2442,17 +2828,25 @@ impl Effects {
             0x75 | 0xa3 => {
                 let Some(id) = self.doll_of(t.a1).id() else { return Flow::Next };
                 let (n, show) = (op.u16_at(0xc) as u8, op.u32_at(8) == 0);
+                // FUN_100d5f10: the glow on while engaged and not invisible (+0x128 bit 6), else off; FUN_100d60e0: off.
+                let glow_on = |actors: &dyn Actors| super::equip::glow_on(id, actors);
                 if op.code == 0xa3 {
                     self.weapons.push(crate::fx::WeaponOp { actor: id, n, byte: 1, hide: !show });
+                    self.glow_in_op(id, n, show && glow_on(actors), actors);
                     return Flow::Next;
                 }
-                if op.u16_at(0xe) != 0 && actors.status(id) != 1 {
+                if op.u16_at(0xe) != 0 && actors.applied_status(id) != 1 {
                     return Flow::Next;
                 }
                 let len = op.dur as f32 * t.speed;
-                self.weapons.push(crate::fx::WeaponOp { actor: id, n, byte: 0, hide: !show || len != 0.0 });
+                let hide = !show || len != 0.0;
+                self.weapons.push(crate::fx::WeaponOp { actor: id, n, byte: 0, hide });
                 if len != 0.0 {
+                    // FUN_10061960: the timer (a child, FUN_10074790) is linked before its hide starts `!w02`.
+                    self.timer_ids += 1;
+                    self.list.new_timer(self.timer_ids);
                     self.wep_timers.push(super::equip::WepTimer {
+                        id: self.timer_ids,
                         owner: t.uid,
                         actor: id,
                         n,
@@ -2460,6 +2854,7 @@ impl Effects {
                         show,
                     });
                 }
+                self.glow_in_op(id, n, !hide && glow_on(actors), actors);
                 Flow::Next
             }
             // Actor1's move input (FUN_10062310, +0xfc: the player's walk is ignored; a child of the scheduler) and
@@ -2467,6 +2862,8 @@ impl Effects {
             0x2e | 0x2f => {
                 if let Some(id) = self.doll_of(t.a1).id() {
                     let len = op.dur.max(0) as f32 * t.speed;
+                    // FUN_10062310 / FUN_100624b0's task.
+                    self.list.made(tasklist::Made::After);
                     if op.code == 0x2e {
                         self.roots.push((t.uid, id, len));
                     } else {
@@ -2538,6 +2935,8 @@ impl Effects {
                 if op.code == 0x5e {
                     self.knocks.push(k);
                 } else {
+                    // FUN_10060da0's task.
+                    self.list.made(tasklist::Made::After);
                     self.knocks_later.push((op.u16_at(6) as f32 * t.speed, k));
                 }
                 Flow::Next
@@ -2561,6 +2960,7 @@ impl Effects {
                     && let Some((se, loops)) = super::sound::sesep(lib.data(n))
                 {
                     log::debug!("effects: sound {se} op 0x78 ({})", String::from_utf8_lossy(&name));
+                    self.list.made(tasklist::Made::After);
                     let mut snd = super::sound::Sound::new(se, loops);
                     snd.res = (l, n);
                     snd.pos = m.w_axis.truncate();
@@ -2586,24 +2986,24 @@ impl Effects {
                 }
                 Flow::Next
             }
-            // FUN_1018c810: the first record not printed yet prints its main message.
-            0x2b if t.motions => {
-                if let Some(a) = &t.action {
-                    let mut a = a.borrow_mut();
-                    if let Some(k) = a.printed.iter().position(|p| !p) {
-                        a.printed[k] = true;
-                        a.last = k;
-                        self.action_prints.push((a.action.clone(), k, 0));
-                    }
+            // Case 0x2b (0x100593b4): with an action (task +0x90), FUN_1018dde0: the first record not printed yet
+            // prints its main message, its number started inside the op.
+            0x2b => {
+                if let Some(ctx) = t.action.clone() {
+                    self.print_next(&ctx, Some(actors));
                 }
                 Flow::Next
             }
-            // FUN_1018c870: message n (1 proc, 2 react) of the record op 0x2b printed last (`mprc`, `wapr`, `sb0?`,
-            // `dcnt`).
+            // Case 0x71 (0x100593d4): with an action, FUN_1018de40: message n (the op's u32 @8: 1 proc, 2 react; 0
+            // the main one again, anything else none) of the record op 0x2b printed last (+10; `mprc`, `wapr`,
+            // `sb0?`, `dcnt`).
             0x71 => {
-                if let Some(a) = &t.action {
-                    let a = a.borrow();
-                    self.action_prints.push((a.action.clone(), a.last, op.u32_at(8) as u8));
+                if let Some(ctx) = &t.action {
+                    let (action, last) = {
+                        let a = ctx.borrow();
+                        (a.action.clone(), a.last)
+                    };
+                    self.print_record(&action, last, op.u32_at(8), Some(actors));
                 }
                 Flow::Next
             }
@@ -2625,6 +3025,8 @@ impl Effects {
                     0xaf0 + anim as u32
                 );
                 let n = recs.len();
+                // FUN_100a8e30: the waiting task (FUN_100730e0) is moved before the running one.
+                self.list.made(tasklist::Made::Moved);
                 self.loads.push(caster);
                 self.loads.extend(recs.iter().map(|r| r.0));
                 let speed = action_speed(&a);
@@ -2654,13 +3056,15 @@ impl Effects {
                     own: false,
                     seq: None,
                     event: false,
+                    root: false,
                     init_sub: None,
+                    looped: self.asking,
                 });
                 Flow::Next
             }
             _ => {
                 // The motion-gated arms (client/combat.rs plays those) are not gaps.
-                if !matches!(op.code, 0x05 | 0x28 | 0x20 | 0x59 | 0x2b | 0x80 | 0x4a)
+                if !matches!(op.code, 0x05 | 0x28 | 0x20 | 0x59 | 0x80 | 0x4a)
                     && let Some(a) = self.reg.audit.as_mut()
                 {
                     *a.sched.entry(op.code).or_default() += 1;
@@ -2779,6 +3183,8 @@ impl Effects {
             self.attach_now(i, actors);
             return Some(i);
         }
+        // The generator's task (FUN_100536c0(.., 1) at 0x10059b10 -> FUN_100531d0): attached to the front of bucket 9,
+        // else before the running task.
         let i = self.start(g, Owner::Task(t.uid))?;
         // FUN_10041f40: "%d" of the task's number, ":" (the "Miss!" art) under `misv`; fixed at emission.
         let misv = self.reg.libs[t.res.0].tree.nodes[t.res.1].name == *b"misv";
@@ -2826,7 +3232,9 @@ impl Effects {
             own: false,
             seq: Some(skip),
             event: false,
+            root: false,
             init_sub: None,
+            looped: self.asking,
         });
     }
 
@@ -2933,9 +3341,11 @@ impl Effects {
             self.first_update(i, &mut t, actors);
             ended = t.done;
         }
-        t.walked = self.walk_serial;
+        if !self.list.walking {
+            t.walked = self.walk_serial;
+        }
         t.done = ended;
-        self.settle(t, i);
+        self.settle(t, i, Some(actors));
         self.stepping.pop();
         ended
     }
@@ -3022,6 +3432,9 @@ impl Effects {
             if !hit {
                 continue;
             }
+            // No task is made: ops 0x1e / 0x2d and op 2's 0x1000 stop (0x10059d51 / 0x10059d95 / 0x10059d21 /
+            // 0x10059d77 / 0x10059ab4) pass FUN_10053a00 / FUN_100538e0 a null hand-over, so FUN_100538e0 only deletes
+            // (FUN_10053370 / FUN_100496f0 run for a non-null one) and FUN_10053890 marks in place.
             if soft {
                 if let Some(x) = self.insts[i].as_mut() {
                     x.stopping = true;
@@ -3043,7 +3456,11 @@ impl Effects {
     }
 
     /// FUN_10056a50 / FUN_1018a7a0: every self-starting scheduler of library `l` (under folder `under` when given) starts
-    /// on no actors, speed 1.0 (retail steps it at once inside the load; ours at the next tick).
+    /// on no actors, speed 1.0 (retail steps it at once inside the load; ours at the next tick). The zone's `weat`
+    /// ones never reach that tick: retail builds the weather object in the same zone-in call as the parse
+    /// (FUN_10094190: FUN_1018b3a0, then FUN_101874f0), which ends them, and so does the set_weather that follows every
+    /// load here. Their one step inside the parse shows nothing: all 232 open with op 0x52 alone (census
+    /// dat::sched::census::auto_first_step_census), whose copy dies with them.
     pub(super) fn start_auto(&mut self, l: usize, under: Option<usize>) {
         let tree = &self.reg.libs[l].tree;
         let inside = |mut i: usize, f: usize| loop {
@@ -3070,28 +3487,42 @@ impl Effects {
 
     /// FUN_10055f00 / FUN_10055f40: tasks running scheduler `r` (on one actor pair when given) end now.
     pub(super) fn kill_tasks(&mut self, r: Ref, pair: Option<(Who, Who)>) {
-        self.kill_tasks_where(|t| t.res == r && pair.is_none_or(|(a, b)| t.a1 == a && t.a2 == b));
+        self.kill_tasks_in(r, pair, None);
+    }
+
+    /// kill_tasks inside the frame's update (an op's kill): an action a deleted task was the last to hold prints
+    /// what it has left on the spot.
+    fn kill_tasks_in(&mut self, r: Ref, pair: Option<(Who, Who)>, actors: Option<&dyn Actors>) {
+        let slots: Vec<usize> = (0..self.tasks.len())
+            .filter(|&i| {
+                self.tasks[i].as_ref().is_some_and(|t| t.res == r && pair.is_none_or(|(a, b)| t.a1 == a && t.a2 == b))
+            })
+            .collect();
+        self.kill_slots(slots, actors);
     }
 
     /// Deletes the tasks `hit` picks through their destructor, as retail's kills do: each wakes a parent waiting on
     /// it (FUN_100574a0 -> FUN_10074a50) and ends its action, as a task that ran to its end does (settle).
     fn kill_tasks_where(&mut self, hit: impl Fn(&Task) -> bool) {
         let slots: Vec<usize> = (0..self.tasks.len()).filter(|&i| self.tasks[i].as_ref().is_some_and(&hit)).collect();
-        self.kill_slots(slots);
+        self.kill_slots(slots, None);
     }
 
-    fn kill_slots(&mut self, slots: Vec<usize>) {
+    fn kill_slots(&mut self, slots: Vec<usize>, actors: Option<&dyn Actors>) {
         for i in slots {
             if let Some(mut t) = self.tasks[i].take() {
                 t.done = true;
-                self.settle(t, i);
+                self.settle(t, i, actors);
             }
         }
     }
 
-    /// FUN_100abea0: a doll where the actor in slot `slot` (0 actor1, 1 actor2) stands now; FUN_10062d50 moves the
-    /// clones this task started (clone +0xf0 == the task) to it in that slot, others stay on the actor.
-    fn doll(&mut self, w: Who, slot: usize, follow: bool, actors: &dyn Actors, uid: u64) -> Who {
+    /// FUN_100abea0: a doll where the actor stands now, which the task's slot takes (FUN_10062830 / FUN_10062880).
+    /// The clones the task already started stay on the actor: FUN_10062d50, called just before, walks the actor's
+    /// list for CMoGeneratorClones whose +0xf0 is the task, and nothing in the DLL ever stores there (the clone's
+    /// constructor FUN_100536c0 zeroes it; op 0x02 puts the task at +0x64, FUN_1005e0f0), so it moves none. Only what
+    /// the task starts from here on attaches to the doll.
+    fn doll(&mut self, w: Who, follow: bool, actors: &dyn Actors) -> Who {
         let Who::Actor(id) = w else { return w };
         let Some(m) = actors.matrix(id) else { return w };
         let d = Who::Doll(self.dolls.len());
@@ -3103,34 +3534,18 @@ impl Effects {
             );
         }
         let points = (0..DOLL_POINTS).map(|k| if unposed { None } else { actors.point(id, k) }).collect();
+        // FUN_100abea0 (a CXiActor: FUN_10081cf0 -> FUN_10074740).
+        self.list.made(tasklist::Made::After);
         self.dolls.push(Doll { of: id, matrix: m, follow, points, unposed });
-        self.move_clones(w, d, uid, slot);
         d
     }
 
-    /// Ops 0x17 / 0x18: back to the actor, with the clones of this task.
-    fn undoll(&mut self, w: Who, slot: usize, uid: u64) -> Who {
-        let back = self.doll_of(w);
-        if back != w {
-            self.move_clones(w, back, uid, slot);
-        }
-        back
-    }
-
-    /// The actor a doll stands for.
+    /// The actor a doll stands for (ops 0x17 / 0x18 put it back in the task's slot; the clones started on the doll
+    /// stay on it, as FUN_10062d50 matches none).
     pub(super) fn doll_of(&self, w: Who) -> Who {
         match w {
             Who::Doll(k) => self.dolls.get(k).map_or(w, |d| Who::Actor(d.of)),
             _ => w,
-        }
-    }
-
-    /// Only the one slot's handle moves (FUN_10062d50 walks the actor's actor1 list +0x68 or actor2 list +0x6c).
-    fn move_clones(&mut self, from: Who, to: Who, uid: u64, slot: usize) {
-        for x in self.insts.iter_mut().flatten().filter(|x| x.owner == Owner::Task(uid)) {
-            if x.actors[slot] == from {
-                x.actors[slot] = to;
-            }
         }
     }
 
@@ -3169,16 +3584,23 @@ impl Effects {
             }
             _ => actors.point(id, k),
         };
-        // Op 0x7b's offset turns with the actor (TransformCoord by its yaw).
-        let off = m.transform_vector3(off);
-        let world = |k: u16| local(k).map(|p| m.transform_point3(p) + off);
+        // Op 0x7b's offset turns by the actor's yaw alone (FUN_1003ba20: RotationY of vtable +0x1c0's y, then
+        // TransformCoord), not by its ground tilt.
+        let yaw = match w {
+            Who::Actor(id) => actors.yaw(id),
+            _ => None,
+        }
+        .unwrap_or_else(|| (-m.x_axis.z).atan2(m.x_axis.x));
+        let off = Mat4::from_rotation_y(yaw).transform_vector3(off);
+        let bare = |k: u16| local(k).map(|p| m.transform_point3(p));
+        let world = |k: u16| bare(k).map(|p| p + off);
         let nearest = |to: Vec3| {
             (0xd..=0x14u16).filter_map(world).min_by(|a, b| a.distance_squared(to).total_cmp(&b.distance_squared(to)))
         };
         let p = match k {
-            // From 1 above to 6 below; retail's miss is (0, 0, 0), ours keeps the position (our collision is not
-            // retail's everywhere).
-            0x30 => world(0).and_then(|p| actors.ground_hit(p - Vec3::Y, p + Vec3::Y * 6.0)),
+            // From 1 above to 6 below point 0, without op 0x7b's offset (the case never adds it); retail's miss is
+            // (0, 0, 0), ours keeps the position (our collision is not retail's everywhere).
+            0x30 => bare(0).and_then(|p| actors.ground_hit(p - Vec3::Y, p + Vec3::Y * 6.0)),
             0x31 | 0x32 => self.who_matrix(other, actors).and_then(|(_, o)| nearest(o.w_axis.truncate())),
             0x33 => eye.and_then(nearest),
             0x34 => actors.foot(id),
@@ -3209,6 +3631,19 @@ impl Effects {
         f: Option<&Frame>,
         actors: &dyn Actors,
     ) -> Option<(Option<Mat4>, Vec3, Vec3, f32)> {
+        self.attach_matrix_into(i, f, actors, self.insts[i].as_ref()?.matrix)
+    }
+
+    /// [`Self::attach_matrix`] built into `out`, the matrix FUN_1003be10 is handed: the generator's own (+0xa4) from
+    /// FUN_10053e60 (the start, the spin ops), a math pool scratch from op 0x11 (FUN_10053c80). Only a doll's bone
+    /// frame reads what is there (FUN_10082180 multiplies it, every other path writes it whole).
+    fn attach_matrix_into(
+        &self,
+        i: usize,
+        f: Option<&Frame>,
+        actors: &dyn Actors,
+        out: Option<Mat4>,
+    ) -> Option<(Option<Mat4>, Vec3, Vec3, f32)> {
         let x = self.insts[i].as_ref()?;
         let g = self.reg.libs[x.src.0].generator(x.src.1)?;
         let w = x.attach;
@@ -3225,7 +3660,7 @@ impl Effects {
             }
             _ => (Vec3::ZERO, Vec3::ZERO),
         };
-        let (m, dist) = self.attach_frame(x.mode, w, x.actors, (off_a, off_b), x.matrix, f, actors)?;
+        let (m, dist) = self.attach_frame(x.mode, w, x.actors, (off_a, off_b), out, f, actors)?;
         // Scale A from bits 20..23 (1-4 caster, 5-8 target), scale B from byte 3 low nibble.
         let size = |src: u32, blend: f32| -> Vec3 {
             let who = match src & 0xf {
@@ -3269,6 +3704,12 @@ impl Effects {
         if attach_missing(mode, [a1, a2]) {
             return Some((Some(Mat4::IDENTITY), 0.0));
         }
+        // Modes 0x16..0x1b: the target is the caster's face target when that has an actor (FUN_100845e0 ->
+        // FUN_10098360: entity +0x1f8, the 0x00D / 0x00E face target), else the target. Only 0x1a is in the data.
+        let a2 = match a1 {
+            Who::Actor(id) if (0x16..=0x1b).contains(&mode) => actors.face_target(id).map_or(a2, Who::Actor),
+            _ => a2,
+        };
         let pc = ((((w >> 18) & 1) << 6) | ((w >> 4) & 0x3f)) as u16;
         let pt = ((w >> 10) & 0x3f) as u16;
         let rot = |m: Mat4| Mat4::from_cols(m.x_axis, m.y_axis, m.z_axis, glam::Vec4::W);
@@ -3299,9 +3740,11 @@ impl Effects {
         let p2 = |k: u16| self.who_point(a2, k, a1, eye, off_b, actors);
         let mut dist = 0.0;
         // FUN_1003bd90 remaps points 0x36..0x3c, then vtable +0x1d0: a skeleton's point frame Rx Ry Rz T(offset) on
-        // its drawn bone, whose rows carry the actor size (FUN_100d49d0 -> FUN_1002a900); a doll's (FUN_10082180) is
-        // the generator's last matrix moved by the doll's position: no rotation, the point ignored, so a rebuild adds
-        // the position again (as decompiled).
+        // its drawn bone, whose rows carry the actor size (FUN_100d49d0 -> FUN_1002a900), and the identity until the
+        // skeleton's first pose (FUN_1002c520 runs only with model +0x30 bit 4, set by FUN_1002c2d0 in the actor's
+        // update); a doll's (FUN_10082180) is the matrix it is handed (`last`) moved by the doll's position: no
+        // rotation, the point ignored, nothing reset, so a rebuild into the generator's own matrix adds the position
+        // again (as decompiled).
         let remap = |k: u16| match k {
             0x36 => 0x7e,
             0x37 => 0x7f,
@@ -3309,6 +3752,7 @@ impl Effects {
             _ => k,
         };
         let bone_frame = |w: Who, k: u16| match w {
+            Who::Actor(id) if actors.never_posed(id) => Some(Mat4::IDENTITY),
             Who::Actor(id) => {
                 let f = actors.matrix(id)? * actors.point_frame(id, remap(k))?;
                 let s = actors.scale(id);
@@ -3466,10 +3910,15 @@ impl Effects {
         x.dist = d;
     }
 
-    /// Generator op 0x11 (FUN_10052cd0): the attach matrix again, lerped by k = ((op[1] >> 2) & 0xff) / 255 —
-    /// bit 0 the translation, bit 1 the rotation rows.
+    /// Generator op 0x11 (FUN_10053c80 [2019 FUN_10052cd0]): the attach matrix again, lerped by
+    /// k = ((op[1] >> 2) & 0xff) / 255 — bit 0 the translation, bit 1 the rotation rows.
     pub(super) fn follow(&mut self, i: usize, word: u32, f: &Frame, actors: &dyn Actors) {
-        let Some((Some(m), a, b, d)) = self.attach_matrix(i, Some(f), actors) else { return };
+        // The target is built in a math pool scratch, not in the generator's matrix. A doll's bone frame (modes 9 /
+        // 0xa) multiplies what the last user of that slot left there by T(its position), so retail's target is not
+        // defined; the scratch is taken as the identity here *(inf)*: the doll's position, no rotation.
+        let Some((Some(m), a, b, d)) = self.attach_matrix_into(i, Some(f), actors, Some(Mat4::IDENTITY)) else {
+            return;
+        };
         let Some(x) = self.insts[i].as_mut() else { return };
         // FUN_10052cd0 runs once per pass at retail's 2 ticks a frame: the same pull per 2 ticks at any frame rate.
         let k = 1.0 - (1.0 - ((word >> 2) & 0xff) as f32 / 255.0).powf(f.dt / 2.0);
@@ -3648,6 +4097,11 @@ impl Effects {
             .chain(trails)
     }
 
+    /// The task `uid` is alive (a camera task dies with its scheduler, FUN_10074ad0 -> FUN_10074890).
+    pub fn task_live(&self, uid: u64) -> bool {
+        self.tasks.iter().flatten().any(|t| t.uid == uid)
+    }
+
     pub fn task_count(&self) -> usize {
         self.tasks.iter().filter(|t| t.is_some()).count()
     }
@@ -3736,6 +4190,114 @@ impl Effects {
         }
         self.fades.push(ColorOp::Drive { actor: id, argb: target, ticks });
         self.color_drives.push(crate::fx::ColorDrive { actor: id, owner, left: ticks, target, snap });
+    }
+
+    /// PS2 Accuracy's disintegrate (render/disint.rs): the spheres element update op 0x65 marks, as (actor, centre
+    /// and radius). The PC's interpreter sends 0x65 to its no-op case (0x1004b87e); on the PS2 the body breaks up
+    /// inside them. Each live element of a generator with the op marks one on its actor1 (gen +0x3c), centred on the
+    /// element's world position (the readback's) with the record's radius (+0xc). Update op 0x6a (0x1004c05c) keys
+    /// that radius by the element's t (op 0x0e) when emission op 0x93 bound its slot (0x10050b70: S[s+2] = the op
+    /// 0x65 record) to a keyframe that resolves (FUN_10072fb0), linear or eased by S[s+1] & 0xf.
+    pub fn dis_spheres(&self) -> Vec<(u32, [f32; 4])> {
+        let mut out = Vec::new();
+        for inst in self.insts.iter().flatten() {
+            let Some(rec) = inst.streams[2].iter().find(|o| o.code == 0x65) else { continue };
+            let Some(actor) = inst.actors[0].id() else { continue };
+            let keyed = inst.streams[2]
+                .iter()
+                .find(|o| o.code == 0x6a)
+                .and_then(|k| inst.streams[1].iter().find(|o| o.code == 0x93 && o.slot == k.slot))
+                .and_then(|b| {
+                    let r = self.reg.resolve(inst.src.0, inst.src.1, kind::KEYFRAME, b.u32(2))?;
+                    Some((self.reg.keyframe(r)?, b.u32(3) & 0xf != 0))
+                });
+            for &e in &inst.live {
+                let Some(Some(c)) = self.elems.get(e as usize) else { continue };
+                let Some(at) = c.back.as_ref().map(|b| b.world) else { continue };
+                let r = match keyed {
+                    Some((k, eased)) => {
+                        k.sample(if c.max_life == 0.0 { 0.0 } else { 1.0 - c.life / c.max_life }, eased)
+                    }
+                    None => rec.f32(3),
+                };
+                if r > 0.0 && r <= 1000.0 {
+                    out.push((actor, [at.x, at.y, at.z, r]));
+                }
+            }
+        }
+        out
+    }
+
+    /// PS2 Accuracy's disintegrate: `n` triangles of actor `id` broke off, `at` the centres of some of them (world;
+    /// render/disint.rs, read back a frame or two late).
+    pub fn dis_hits(&mut self, id: u32, n: u32, at: Vec<Vec3>) {
+        let h = self.dis_hits.entry(id).or_default();
+        h.0 += n;
+        if !at.is_empty() {
+            h.1 = at;
+        }
+    }
+
+    /// The smoke of PS2 Accuracy's disintegrate, as portfix makes it: once a 30 Hz frame while triangles break off,
+    /// one emission a frame gone by (at most one a triangle and four at once; one after a pause of over 0.15 s), of
+    /// the first generator op 0x3c bursts in the creation list of the generator op 0x65's record names ([1]: g000
+    /// mt01's purple smoke for the Shadow Lord, br00 ds00's heat haze for the others), with the newest sweeping
+    /// element as its parent, moved onto a broken triangle (op 0x45 takes the parent's position). The record's own
+    /// generator is not run (g000's heat haze: portfix draws it by hand).
+    pub(super) fn dis_bursts(&mut self, f: &super::Frame, acts: &dyn super::Actors) {
+        for t in self.dis_smoke.values_mut() {
+            *t += f.seconds;
+        }
+        self.dis_smoke.retain(|_, t| *t < 10.0);
+        // In actor order: the bursts draw on the one random stream.
+        let mut pending: Vec<_> = std::mem::take(&mut self.dis_hits).into_iter().collect();
+        pending.sort_unstable_by_key(|p| p.0);
+        for (id, (hits, at)) in pending {
+            let Some((src, e)) = self.insts.iter().flatten().find_map(|x| {
+                let rec = x.streams[2].iter().find(|o| o.code == 0x65)?;
+                if x.actors[0].id() != Some(id) {
+                    return None;
+                }
+                let e = *x.live.back()?;
+                let g = self.reg.resolve(x.src.0, x.src.1, kind::GENERATOR, rec.u32(1))?;
+                let child = self.reg.libs[g.0].generator(g.1)?.streams[1].iter().find(|o| o.code == 0x3c)?.u32(2);
+                Some((self.reg.resolve(g.0, g.1, kind::GENERATOR, child)?, e))
+            }) else {
+                continue;
+            };
+            if at.is_empty() {
+                continue;
+            }
+            let gap = self.dis_smoke.get(&id).copied().unwrap_or(f32::MAX);
+            let frames = if gap > 0.15 { 1 } else { (gap * 30.0) as u32 };
+            let n = frames.min(hits).min(4);
+            if n == 0 {
+                // Not a 30 Hz frame yet: these count with the next.
+                self.dis_hits.insert(id, (hits, at));
+                continue;
+            }
+            self.dis_smoke.insert(id, if gap > 0.15 { 0.0 } else { gap - n as f32 / 30.0 });
+            let Some(c) = self.elems.get(e as usize).and_then(|c| c.as_ref()) else { continue };
+            let (Some(kept), Some(pf)) = (c.back, self.parent_frame(c)) else { continue };
+            for k in 0..n as usize {
+                // The parent's own position for this world point: world = frame (pos x scale A).
+                let w = at[k % at.len()];
+                let l = pf.matrix.map_or(w, |m| m.inverse().transform_point3(w));
+                let a = pf.scale_a;
+                let pos = Vec3::new(
+                    if a.x != 0.0 { l.x / a.x } else { l.x },
+                    if a.y != 0.0 { l.y / a.y } else { l.y },
+                    if a.z != 0.0 { l.z / a.z } else { l.z },
+                );
+                if let Some(c) = self.elems[e as usize].as_mut() {
+                    c.back = Some(super::emit::Parent { pos, world: w, ..kept });
+                }
+                self.burst(src, e, f, acts, false);
+            }
+            if let Some(c) = self.elems[e as usize].as_mut() {
+                c.back = Some(kept);
+            }
+        }
     }
 
     /// Actors with the refraction pass on, and its level.
@@ -3870,6 +4432,85 @@ mod tests {
         assert!(!fx.tasks[parent].as_ref().unwrap().waiting);
     }
 
+    /// A tilted stand-in at x 5: yaw 0.7 under a 0.3 pitch, every point 1 above its origin, the ground 3 below a
+    /// ray's start. A third actor (id 7) stands at z 9, and HUME faces it when `face` is set.
+    struct Tilted {
+        face: bool,
+    }
+
+    impl Actors for Tilted {
+        fn matrix(&self, id: u32) -> Option<Mat4> {
+            Some(match id {
+                7 => Mat4::from_translation(Vec3::new(0.0, 0.0, 9.0)),
+                _ => {
+                    // Pitched about the world X after the yaw, as the client's plain_frame tilts.
+                    Mat4::from_translation(Vec3::new(5.0, 0.0, 0.0))
+                        * Mat4::from_rotation_x(0.3)
+                        * Mat4::from_rotation_y(0.7)
+                }
+            })
+        }
+        fn point(&self, _: u32, _: u16) -> Option<Vec3> {
+            Some(Vec3::new(0.0, -1.0, 0.0))
+        }
+        fn scale(&self, _: u32) -> f32 {
+            1.0
+        }
+        fn files(&self, _: u32) -> (Vec<u32>, Vec<u32>) {
+            (Vec::new(), Vec::new())
+        }
+        fn hidden(&self, _: u32) -> bool {
+            false
+        }
+        fn models(&self) -> Vec<(u32, Vec<u32>)> {
+            Vec::new()
+        }
+        fn ground_hit(&self, from: Vec3, _: Vec3) -> Option<Vec3> {
+            Some(from + Vec3::Y * 3.0)
+        }
+        fn face_target(&self, id: u32) -> Option<u32> {
+            (self.face && id == HUME).then_some(7)
+        }
+        fn yaw(&self, id: u32) -> Option<f32> {
+            (id != 7).then_some(0.7)
+        }
+    }
+
+    /// FUN_1003ba20: op 0x7b's offset turns by the actor's yaw only, and point 0x30 (the ground under point 0) does
+    /// not take it.
+    #[test]
+    fn point_offset_yaw_only() {
+        let fx = Effects::new();
+        let a = Tilted { face: false };
+        let off = Vec3::new(1.0, -2.0, 0.5);
+        let m = a.matrix(HUME).unwrap();
+        let p0 = m.transform_point3(Vec3::new(0.0, -1.0, 0.0));
+        let (_, p) = fx.who_point(Who::Actor(HUME), 5, Who::None, None, off, &a).unwrap();
+        let want = p0 + Mat4::from_rotation_y(0.7).transform_vector3(off);
+        assert!(p.abs_diff_eq(want, 1e-5), "{p} != {want}");
+        let (_, g) = fx.who_point(Who::Actor(HUME), 0x30, Who::None, None, off, &a).unwrap();
+        let want = p0 - Vec3::Y + Vec3::Y * 3.0;
+        assert!(g.abs_diff_eq(want, 1e-5), "{g} != {want}");
+    }
+
+    /// Modes 0x16..0x1b (FUN_100845e0): the target is the caster's face target when it has one. 101739's mode 0x1a
+    /// generator then points from the caster at actor 7, not at the task's target.
+    #[test]
+    fn attach_linked_target() {
+        // Only a missing game install skips; with the files a failed start fails the test.
+        if crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()).is_err() {
+            return;
+        }
+        let (plain, _) = attached(101739, 0x1a, None, &Tilted { face: false }).expect("101739's mode 0x1a generator");
+        let (linked, _) = attached(101739, 0x1a, None, &Tilted { face: true }).expect("101739's mode 0x1a generator");
+        // Without a face target both points sit on the same stand-in pose: no length to aim along.
+        assert!(!plain.abs_diff_eq(linked, 1e-5), "{plain}");
+        let from = linked.w_axis.truncate();
+        let to = Tilted { face: true }.matrix(7).unwrap().transform_point3(Vec3::new(0.0, -1.0, 0.0));
+        let dir = (to - from).normalize();
+        assert!(linked.x_axis.truncate().normalize().abs_diff_eq(dir, 1e-3), "{linked} / {dir}");
+    }
+
     /// Op 0x7a (86913's layout): the orc stands at the Hume's point + (2, 0, 0), facing back, for dur ticks.
     #[test]
     fn pin_holds_actor1() {
@@ -3920,6 +4561,11 @@ mod tests {
 
     /// A library of schedulers (name, ops), with no DAT behind it.
     fn sched_lib(file: u32, schedulers: &[(u32, Vec<SOp>)]) -> Library {
+        Library::load(file, sched_dat(schedulers)).unwrap()
+    }
+
+    /// The DAT bytes of `sched_lib`.
+    fn sched_dat(schedulers: &[(u32, Vec<SOp>)]) -> Vec<u8> {
         let mut dat = Vec::new();
         for (name, ops) in schedulers {
             let mut chunk = vec![0; 0x30];
@@ -3933,7 +4579,7 @@ mod tests {
             chunk[4..8].copy_from_slice(&header.to_le_bytes());
             dat.extend(chunk);
         }
-        Library::load(file, dat).unwrap()
+        dat
     }
 
     /// A frame of `dt` ticks.
@@ -3962,7 +4608,7 @@ mod tests {
         let rec = |id| ActionTarget { id, results: vec![ActionResult::default()] };
         let targets = vec![rec(HUME), rec(ORC), rec(HUME)];
         let ctx = Rc::new(RefCell::new(ActionCtx {
-            action: Action { actor: HUME, category: 4, arg: 0, info: 0, targets, seq: 0 },
+            action: Action { actor: HUME, category: 4, arg: 0, info: 0, targets, seq: 0, round: None },
             cur: 0,
             swing: None,
             printed: vec![false; 3],
@@ -4112,6 +4758,843 @@ mod tests {
         // The next walk ends the wait.
         fx.tick(&f, &Two);
         assert!(at(&fx, child).is_none());
+    }
+
+    /// Row 172 (FUN_10074c30 / FUN_100748c0): a task whose op starts a scheduler, whose first update makes a task
+    /// (op 0x0f's), runs again in the same walk: the walk's next was left at the made task, linked before the parent.
+    /// Its countdown takes the frame's ticks twice. A task the parent makes itself after the start puts the walk's
+    /// next back after it: one run.
+    #[test]
+    fn parent_runs_twice_when_its_child_makes_a_task() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let (parent, child) = (name(b"prnt"), name(b"chld"));
+        let run = |own_task: bool| -> Vec<f32> {
+            let mut ops = vec![sop(0x01, 10, 0, 0), sop(0x03, 0, 0, child)];
+            if own_task {
+                ops.push(sop(0x72, 0, 0, 0));
+            }
+            ops.extend([sop(0x01, 100, 0, 0), sop(0x00, 0, 0, 0)]);
+            let lib = sched_lib(
+                1,
+                &[(parent, ops), (child, vec![sop(0x72, 0, 0, 0), sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)])],
+            );
+            let mut fx = Effects::new();
+            fx.reg.add(lib);
+            fx.on_event_scheduler(1, parent, Who::None, Who::None);
+            let f = ticks_frame(RETAIL_FRAME);
+            let mut out = Vec::new();
+            for _ in 0..6 {
+                fx.tick(&f, &Two);
+                let named = |t: &Task| fx.reg.libs[t.res.0].tree.nodes[t.res.1].name == parent.to_le_bytes();
+                out.push(fx.tasks.iter().flatten().find(|t| named(t)).map_or(-1.0, |t| t.countdown));
+            }
+            out
+        };
+        // Started before frame 0's walk (8 left after its first update); the child starts in frame 4's walk.
+        assert_eq!(run(false), [8.0, 6.0, 4.0, 2.0, 98.0, 96.0]);
+        assert_eq!(run(true), [8.0, 6.0, 4.0, 2.0, 100.0, 98.0]);
+    }
+
+    /// FUN_1009e090's answers for the tests: a number (kind 1, value 100 + record, on the caster and the record's
+    /// target, swapped for a reaction) and the line, or neither; and what was asked.
+    struct Prints {
+        number: bool,
+        asked: RefCell<Vec<(usize, u32)>>,
+    }
+
+    impl Actors for Prints {
+        fn matrix(&self, id: u32) -> Option<Mat4> {
+            Two.matrix(id)
+        }
+        fn point(&self, id: u32, k: u16) -> Option<Vec3> {
+            Two.point(id, k)
+        }
+        fn scale(&self, id: u32) -> f32 {
+            Two.scale(id)
+        }
+        fn files(&self, id: u32) -> (Vec<u32>, Vec<u32>) {
+            Two.files(id)
+        }
+        fn hidden(&self, id: u32) -> bool {
+            Two.hidden(id)
+        }
+        fn models(&self) -> Vec<(u32, Vec<u32>)> {
+            Two.models()
+        }
+        fn record_print(&self, a: &Action, k: usize, which: u32) -> crate::fx::RecordPrint {
+            self.asked.borrow_mut().push((k, which));
+            if !self.number || which > 2 {
+                return Default::default();
+            }
+            let target = a.records()[k].0;
+            let (a1, a2) = if which == 2 { (target, a.actor) } else { (a.actor, target) };
+            crate::fx::RecordPrint {
+                number: Some(crate::fx::RecordNumber { kind: 1, a1, a2, value: 100 + k as i32, rgb: 0x10_20_30 }),
+                line: true,
+            }
+        }
+    }
+
+    /// An action of `n` records on ORC from HUME, and a task of scheduler `name` of file 1 that holds it.
+    fn action_task(fx: &mut Effects, name: u32, n: usize) -> Rc<RefCell<ActionCtx>> {
+        let action = Action {
+            round: None,
+            actor: HUME,
+            category: 4,
+            arg: 1,
+            info: 0,
+            targets: vec![ActionTarget {
+                id: ORC,
+                results: vec![ActionResult { message: 2, value: 40, ..Default::default() }; n],
+            }],
+            seq: 0,
+        };
+        let ctx = Rc::new(RefCell::new(ActionCtx {
+            action,
+            cur: 0,
+            swing: None,
+            printed: vec![false; n],
+            client_swing: false,
+            last: 0,
+        }));
+        let l = fx.lib_for(1).unwrap();
+        let r = (l, fx.reg.libs[l].find_global(kind::SCHEDULER, name).unwrap());
+        let ops = fx.sched_ops(r);
+        fx.tasks.push(Some(Task::new(r, ops, Who::Actor(HUME), Who::Actor(ORC), Some(ctx.clone()), 1.0)));
+        ctx
+    }
+
+    /// The `damv` tasks: (actor1, actor2, number, countdown).
+    fn numbers(fx: &Effects) -> Vec<(Who, Who, Option<(i32, u32)>, f32)> {
+        let mut out: Vec<_> = fx
+            .tasks
+            .iter()
+            .flatten()
+            .filter(|t| fx.reg.libs[t.res.0].tree.nodes[t.res.1].name == *b"damv")
+            .map(|t| (t.a1, t.a2, t.num, t.countdown))
+            .collect();
+        out.sort_by_key(|n| n.2);
+        out
+    }
+
+    /// Row 189 (case 0x2b at 0x100593b4 -> FUN_1018dde0 -> FUN_1009e090 -> FUN_10056c70): the record's number starts
+    /// inside the op with its first update at once. `damv` here makes a task in that update, so the walk reaches the
+    /// printing task again (row 172): its countdown takes the frame's ticks twice. With no number (off the screen, a
+    /// model missing) nothing starts, and the line's answer still reaches the client.
+    #[test]
+    fn op_0x2b_starts_the_number_inside_the_op() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let run = |number: bool| {
+            let ops = vec![sop(0x01, 10, 0, 0), sop(0x2b, 0, 0, 0), sop(0x01, 100, 0, 0), sop(0x00, 0, 0, 0)];
+            let mut fx = Effects::new();
+            fx.reg.add(sched_lib(1, &[(name(b"prnt"), ops)]));
+            fx.reg.add(sched_lib(
+                27,
+                &[(name(b"damv"), vec![sop(0x72, 0, 0, 0), sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)])],
+            ));
+            let ctx = action_task(&mut fx, name(b"prnt"), 1);
+            let actors = Prints { number, asked: RefCell::new(Vec::new()) };
+            let f = ticks_frame(RETAIL_FRAME);
+            let mut out = Vec::new();
+            for frame in 0..6 {
+                fx.tick(&f, &actors);
+                // Nothing before the op's walk; in it, the task is there already, its first update done.
+                assert_eq!(numbers(&fx).len(), (number && frame >= 4) as usize, "frame {frame}");
+                let named = |t: &Task| fx.reg.libs[t.res.0].tree.nodes[t.res.1].name == *b"prnt";
+                out.push(fx.tasks.iter().flatten().find(|t| named(t)).map_or(-1.0, |t| t.countdown));
+            }
+            assert_eq!(*actors.asked.borrow(), [(0, 0)]);
+            assert_eq!(fx.action_prints.iter().map(|p| (p.1, p.2, p.3)).collect::<Vec<_>>(), [(0, 0, number)]);
+            assert!(fx.pending.is_empty());
+            assert_eq!((ctx.borrow().printed.clone(), ctx.borrow().last), (vec![true], 0));
+            (out, numbers(&fx))
+        };
+        let (countdowns, nums) = run(true);
+        assert_eq!(countdowns, [8.0, 6.0, 4.0, 2.0, 98.0, 96.0]);
+        // Started in frame 4's walk (48 left after its first update), one more walk since.
+        assert_eq!(nums, [(Who::Actor(HUME), Who::Actor(ORC), Some((100, 0x10_20_30)), 46.0)]);
+        let (countdowns, nums) = run(false);
+        assert_eq!(countdowns, [8.0, 6.0, 4.0, 2.0, 100.0, 98.0]);
+        assert!(nums.is_empty());
+    }
+
+    /// Ours, the client option `damage_numbers` off (hide_numbers): the number FUN_1009e090 asks for does not start,
+    /// but it still reaches the client with the line's answer (for the mods' `damage_number` event); a number the
+    /// client asks for itself (on_damage_number) does not wait either. On, as retail.
+    #[test]
+    fn hidden_numbers_do_not_start() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        for hide in [false, true] {
+            let ops = vec![sop(0x01, 10, 0, 0), sop(0x2b, 0, 0, 0), sop(0x01, 100, 0, 0), sop(0x00, 0, 0, 0)];
+            let mut fx = Effects::new();
+            fx.hide_numbers = hide;
+            fx.reg.add(sched_lib(1, &[(name(b"prnt"), ops)]));
+            fx.reg.add(sched_lib(
+                27,
+                &[(name(b"damv"), vec![sop(0x72, 0, 0, 0), sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)])],
+            ));
+            action_task(&mut fx, name(b"prnt"), 1);
+            let actors = Prints { number: true, asked: RefCell::new(Vec::new()) };
+            let f = ticks_frame(RETAIL_FRAME);
+            for _ in 0..6 {
+                fx.tick(&f, &actors);
+            }
+            assert_eq!(numbers(&fx).len(), !hide as usize, "hide {hide}");
+            let printed: Vec<_> = fx.action_prints.iter().map(|p| (p.3, p.4.map(|n| (n.kind, n.value)))).collect();
+            assert_eq!(printed, [(true, Some((1, 100)))], "hide {hide}");
+            fx.on_damage_number(1, HUME, ORC, 7, 0);
+            assert_eq!(fx.pending.len(), !hide as usize, "hide {hide}");
+            // Hidden while one waits: it goes.
+            fx.set_hide_numbers(true);
+            assert!(fx.pending.is_empty());
+        }
+    }
+
+    /// The same with the game's DAT 27: `damv` is a task after the op's walk, with no pending start, and the
+    /// generators its first update started carry the number.
+    #[test]
+    fn op_0x2b_starts_dat_27s_number() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let index = std::sync::Arc::new(index);
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let mut fx = Effects::new();
+        fx.set_index(index.clone());
+        fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
+        // DAT 27 comes in on a thread; a file that does not load in 10 s fails the test.
+        let asked = std::time::Instant::now();
+        while fx.reg.lib_of(27).is_none() {
+            assert!(asked.elapsed().as_secs() < 10, "DAT 27 did not load");
+            fx.poll_loads();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        fx.reg
+            .add(sched_lib(1, &[(name(b"prnt"), vec![sop(0x2b, 0, 0, 0), sop(0x01, 100, 0, 0), sop(0x00, 0, 0, 0)])]));
+        drop(action_task(&mut fx, name(b"prnt"), 1));
+        let actors = Prints { number: true, asked: RefCell::new(Vec::new()) };
+        fx.tick(&ticks_frame(RETAIL_FRAME), &actors);
+        assert!(fx.pending.is_empty());
+        let nums = numbers(&fx);
+        assert_eq!(
+            nums.iter().map(|n| (n.0, n.1, n.2)).collect::<Vec<_>>(),
+            [(Who::Actor(HUME), Who::Actor(ORC), Some((100, 0x10_20_30)))]
+        );
+        let dams: Vec<_> = fx.insts.iter().flatten().filter_map(|x| x.dam.as_ref()).collect();
+        assert!(!dams.is_empty());
+        assert!(dams.iter().all(|d| d.glyphs == [1, 0, 0] && d.rgb == 0x10_20_30));
+    }
+
+    /// FUN_1018de40 (case 0x71 at 0x100593d4): message n of the record op 0x2b printed last, a reaction's number on
+    /// (target, caster); n above 2 asks FUN_1009e090, which prints nothing. FUN_1018dbf0 at the action's end (the
+    /// last task that holds it deleted, in the walk): the records left print with their numbers on the spot.
+    #[test]
+    fn op_0x71_and_the_action_end_start_numbers() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let ops = vec![
+            sop(0x2b, 0, 0, 0),
+            sop(0x2b, 0, 0, 0),
+            sop(0x71, 0, 0, 2),
+            sop(0x71, 0, 0, 3),
+            sop(0x01, 10, 0, 0),
+            sop(0x00, 0, 0, 0),
+        ];
+        let mut fx = Effects::new();
+        fx.reg.add(sched_lib(1, &[(name(b"prnt"), ops)]));
+        fx.reg.add(sched_lib(27, &[(name(b"damv"), vec![sop(0x01, 500, 0, 0), sop(0x00, 0, 0, 0)])]));
+        let ctx = action_task(&mut fx, name(b"prnt"), 4);
+        let actors = Prints { number: true, asked: RefCell::new(Vec::new()) };
+        let f = ticks_frame(RETAIL_FRAME);
+        fx.tick(&f, &actors);
+        assert_eq!(*actors.asked.borrow(), [(0, 0), (1, 0), (1, 2), (1, 3)]);
+        assert_eq!(ctx.borrow().printed, [true, true, false, false]);
+        let pair = |n: &(Who, Who, Option<(i32, u32)>, f32)| (n.0, n.1, n.2.map(|v| v.0));
+        let (h, o) = (Who::Actor(HUME), Who::Actor(ORC));
+        assert_eq!(
+            numbers(&fx).iter().map(pair).collect::<Vec<_>>(),
+            [(h, o, Some(100)), (h, o, Some(101)), (o, h, Some(101))]
+        );
+        drop(ctx);
+        // The task ends; two walks later it is deleted and the action prints records 2 and 3.
+        let before = fx.action_prints.len();
+        for _ in 0..12 {
+            fx.tick(&f, &actors);
+            if fx.action_prints.len() > before {
+                break;
+            }
+        }
+        assert_eq!(actors.asked.borrow()[4..], [(2, 0), (3, 0)]);
+        assert_eq!(
+            fx.action_prints.iter().map(|p| (p.1, p.2, p.3)).collect::<Vec<_>>()[before..],
+            [(2, 0, true), (3, 0, true)]
+        );
+        assert_eq!(numbers(&fx).iter().map(pair).collect::<Vec<_>>()[3..], [(h, o, Some(102)), (h, o, Some(103))]);
+        assert!(fx.pending.is_empty() && fx.late_prints.is_empty());
+    }
+
+    /// An action that ends where no actor view is at hand (a kill from outside the update) prints at the next
+    /// update's start.
+    #[test]
+    fn action_end_outside_the_update_prints_at_the_next() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let mut fx = Effects::new();
+        fx.reg.add(sched_lib(1, &[(name(b"prnt"), vec![sop(0x01, 500, 0, 0), sop(0x00, 0, 0, 0)])]));
+        fx.reg.add(sched_lib(27, &[(name(b"damv"), vec![sop(0x01, 500, 0, 0), sop(0x00, 0, 0, 0)])]));
+        drop(action_task(&mut fx, name(b"prnt"), 2));
+        let actors = Prints { number: true, asked: RefCell::new(Vec::new()) };
+        let f = ticks_frame(RETAIL_FRAME);
+        fx.tick(&f, &actors);
+        fx.kill_tasks_where(|t| t.action.is_some());
+        assert!(fx.action_prints.is_empty() && actors.asked.borrow().is_empty());
+        assert_eq!(fx.late_prints.len(), 2);
+        fx.tick(&f, &actors);
+        assert_eq!(*actors.asked.borrow(), [(0, 0), (1, 0)]);
+        assert_eq!(numbers(&fx).len(), 2);
+        assert_eq!(fx.action_prints.len(), 2);
+    }
+
+    /// Row 187: a start the entity loop asks for (`in_loop`) runs at the loop's task in the walk (FUN_100106c0 ->
+    /// FUN_10096640): its scheduler is linked right before that task, in bucket 13, where a start from outside the
+    /// walk goes before bucket 9. When its first update makes a task the loop's task runs again in that walk; a
+    /// later start of the loop's that makes none puts the walk's next back (one run). The new scheduler takes the
+    /// frame's ticks once either way.
+    #[test]
+    fn entity_loop_starts_run_at_its_task() {
+        use tasklist::Node;
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let (makes, plain) = (name(b"make"), name(b"plin"));
+        // (the loop's runs in the first walk and in the second, where the first start's task sits, its countdowns)
+        let run = |names: &[u32], looped: bool| -> ([u32; 2], bool, [f32; 2]) {
+            let lib = sched_lib(
+                1,
+                &[
+                    (makes, vec![sop(0x72, 0, 0, 0), sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)]),
+                    (plain, vec![sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)]),
+                ],
+            );
+            let mut fx = Effects::new();
+            fx.reg.add(lib);
+            for &n in names {
+                if looped {
+                    fx.in_loop(|fx| fx.on_event_scheduler(1, n, Who::None, Who::None));
+                } else {
+                    fx.on_event_scheduler(1, n, Who::None, Who::None);
+                }
+            }
+            let f = ticks_frame(RETAIL_FRAME);
+            let first = |fx: &Effects| {
+                let named = |t: &Task| fx.reg.libs[t.res.0].tree.nodes[t.res.1].name == names[0].to_le_bytes();
+                fx.tasks.iter().flatten().find(|t| named(t)).map(|t| (t.uid, t.countdown)).unwrap()
+            };
+            fx.tick(&f, &Two);
+            let (runs, (uid, left)) = (fx.loop_runs(), first(&fx));
+            let at = |n: Node| fx.list.nodes().iter().position(|&x| x == n).unwrap();
+            let in_13 = at(Node::Anchor(13)) < at(Node::Task(uid)) && at(Node::Task(uid)) < at(Node::Entity);
+            assert_eq!(in_13, !(at(Node::Task(uid)) < at(Node::Anchor(9))));
+            fx.tick(&f, &Two);
+            ([runs, fx.loop_runs()], in_13, [left, first(&fx).1])
+        };
+        let left = [48.0, 46.0];
+        assert_eq!(run(&[makes], true), ([2, 1], true, left));
+        assert_eq!(run(&[plain], true), ([1, 1], true, left));
+        assert_eq!(run(&[makes, plain], true), ([1, 1], true, left));
+        assert_eq!(run(&[plain, makes], true), ([2, 1], true, left));
+        // Outside the walk: before bucket 9, and nothing for the loop's task to run again for.
+        assert_eq!(run(&[makes], false), ([1, 1], false, left));
+        // A sequence that replaces one still waiting for its file (start_sequence drops the old request first) is
+        // the loop's too.
+        let mut fx = Effects::new();
+        for n in [makes, plain] {
+            fx.in_loop(|fx| fx.start_sequence(HUME, 1, n, 0.0));
+        }
+        assert_eq!(fx.pending.iter().map(|p| (p.name, p.looped)).collect::<Vec<_>>(), [(plain, true)]);
+        // A tick of ours with no walk (half a retail frame): the loop's task did not run.
+        let mut fx = Effects::new();
+        fx.tick(&ticks_frame(1.0), &Two);
+        assert_eq!(fx.loop_runs(), 1);
+        fx.tick(&ticks_frame(1.0), &Two);
+        assert_eq!(fx.loop_runs(), 0);
+    }
+
+    /// Row 181: ops 0x7f (FUN_100613d0's ramp on actor1) and 0x04 (FUN_1003c8a0's camera task) make a task, so either
+    /// in a child's first update runs the parent again. Op 0x04 makes none for a path that counts one camera when
+    /// trunc(dur x speed) is 0, nor for a path not found; op 0x7f none without actor1.
+    #[test]
+    fn ramp_and_camera_ops_make_a_task() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let (parent, child, path) = (name(b"prnt"), name(b"chld"), name(b"cm01"));
+        let run = |first: SOp, flags: u32, a1: Who| -> Vec<f32> {
+            let ops = vec![sop(0x01, 10, 0, 0), sop(0x03, 0, 0, child), sop(0x01, 100, 0, 0), sop(0x00, 0, 0, 0)];
+            let mut lib = sched_dat(&[(parent, ops), (child, vec![first, sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)])]);
+            // A camera path (kind 6): 16-byte header, then its payload with the key count and flags at 0x10.
+            let mut cam = vec![0u8; 0x20 + 0x20 + 0x30];
+            cam[..4].copy_from_slice(&path.to_le_bytes());
+            let header = ((cam.len() as u32 / 16) << 7) | 6;
+            cam[4..8].copy_from_slice(&header.to_le_bytes());
+            cam[0x20..0x24].copy_from_slice(&flags.to_le_bytes());
+            lib.extend(cam);
+            let mut fx = Effects::new();
+            fx.reg.add(Library::load(1, lib).unwrap());
+            let r = (fx.lib_for(1).unwrap(), 0);
+            let ops = fx.sched_ops(r);
+            fx.tasks.push(Some(Task::new(r, ops, a1, Who::None, None, 1.0)));
+            let f = ticks_frame(RETAIL_FRAME);
+            let mut out = Vec::new();
+            for _ in 0..6 {
+                fx.tick(&f, &Two);
+                let named = |t: &Task| fx.reg.libs[t.res.0].tree.nodes[t.res.1].name == parent.to_le_bytes();
+                out.push(fx.tasks.iter().flatten().find(|t| named(t)).map_or(-1.0, |t| t.countdown));
+            }
+            out
+        };
+        let (twice, once) = ([8.0, 6.0, 4.0, 2.0, 98.0, 96.0], [8.0, 6.0, 4.0, 2.0, 100.0, 98.0]);
+        assert_eq!(run(sop(0x7f, 0, 30, 0x80), 0, Who::Actor(HUME)), twice);
+        assert_eq!(run(sop(0x7f, 0, 30, 0x80), 0, Who::None), once);
+        assert_eq!(run(sop(0x04, 0, 0, path), 1, Who::None), once);
+        assert_eq!(run(sop(0x04, 0, 30, path), 1, Who::None), twice);
+        assert_eq!(run(sop(0x04, 0, 0, path), 2, Who::None), twice);
+        // Bit 19 (the current camera first) counts as one.
+        assert_eq!(run(sop(0x04, 0, 0, path), 1 << 19, Who::None), once);
+        assert_eq!(run(sop(0x04, 0, 0, path), 1 | 1 << 20, Who::None), twice);
+        assert_eq!(run(sop(0x04, 0, 30, name(b"cm02")), 2, Who::None), once);
+    }
+
+    /// Row 190: op 0x04 asks for the camera task in a scheduler outside any event, for trunc(dur x speed) ticks, as
+    /// the child of the task that ran it, and counts a cut (FUN_1003c8a0 forces every actor's next pose); a path not
+    /// found does nothing (0x1005a121).
+    #[test]
+    fn camera_op_outside_an_event() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let (main, path) = (name(b"main"), name(b"cm01"));
+        let run = |op: SOp, speed: f32| {
+            let mut lib = sched_dat(&[(main, vec![op, sop(0x01, 100, 0, 0), sop(0x00, 0, 0, 0)])]);
+            let mut cam = vec![0u8; 0x20 + 0x20 + 0x30];
+            cam[..4].copy_from_slice(&path.to_le_bytes());
+            let header = ((cam.len() as u32 / 16) << 7) | 6;
+            cam[4..8].copy_from_slice(&header.to_le_bytes());
+            cam[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
+            lib.extend(cam);
+            let mut fx = Effects::new();
+            fx.reg.add(Library::load(7, lib).unwrap());
+            let r = (fx.lib_for(7).unwrap(), 0);
+            let ops = fx.sched_ops(r);
+            fx.tasks.push(Some(Task::new(r, ops, Who::Actor(HUME), Who::Actor(ORC), None, speed)));
+            fx.tick(&ticks_frame(RETAIL_FRAME), &Two);
+            let uid = fx.tasks.iter().flatten().next().map(|t| t.uid);
+            (std::mem::take(&mut fx.event_cameras), fx.camera_cuts, uid)
+        };
+        let (cams, cuts, uid) = run(sop(0x04, 0, 45, path), 0.5);
+        assert_eq!(cuts, 1);
+        let [super::super::CameraOp::Start(c)] = &cams[..] else { panic!("{cams:?}") };
+        assert_eq!((c.file, c.tag, c.path, c.ticks, Some(c.owner)), (7, *b"main", path, 22.0, uid));
+        assert_eq!(c.who, [Who::Actor(HUME), Who::Actor(ORC)]);
+        let (cams, cuts, _) = run(sop(0x04, 0, 45, name(b"cm02")), 1.0);
+        assert!(cams.is_empty() && cuts == 0);
+    }
+
+    /// An engaged actor whose part file (2) holds the `wep0` glow schedulers.
+    struct Armed {
+        invisible: bool,
+    }
+
+    impl Actors for Armed {
+        fn matrix(&self, _: u32) -> Option<Mat4> {
+            Some(Mat4::IDENTITY)
+        }
+        fn point(&self, _: u32, _: u16) -> Option<Vec3> {
+            Some(Vec3::ZERO)
+        }
+        fn scale(&self, _: u32) -> f32 {
+            1.0
+        }
+        fn files(&self, _: u32) -> (Vec<u32>, Vec<u32>) {
+            (vec![2], Vec::new())
+        }
+        fn hidden(&self, _: u32) -> bool {
+            false
+        }
+        fn models(&self) -> Vec<(u32, Vec<u32>)> {
+            Vec::new()
+        }
+        fn status(&self, _: u32) -> u8 {
+            1
+        }
+        fn invisible(&self, _: u32) -> bool {
+            self.invisible
+        }
+    }
+
+    /// Op 0x75 / 0xa3 on `wepN` (u32 @8 hide, i16 @0xc N, i16 @0xe engaged only), dur `dur`.
+    fn wep_op(code: u8, hide: bool, n: i16, dur: i16) -> SOp {
+        let mut raw = vec![0u8; 16];
+        (raw[0], raw[1]) = (code, 4);
+        raw[6..8].copy_from_slice(&dur.to_le_bytes());
+        raw[8] = u8::from(hide);
+        raw[0xc..0xe].copy_from_slice(&n.to_le_bytes());
+        SOp { code, wait: 0, dur, raw }
+    }
+
+    /// Row 181: ops 0x75 / 0xa3 start the glow schedulers inside the op (FUN_100d5f10 / FUN_100d60e0 ->
+    /// FUN_100d5fe0 / FUN_100d6180 -> FUN_100cef00 -> FUN_10056c70): `!w02` runs its first update at once, so a task
+    /// it makes there runs its scheduler again in the same walk, as a child of any op would. The glow's call is not
+    /// left to the client (`WeaponOp::glow`), and an invisible actor's show turns the glow off.
+    #[test]
+    fn weapon_op_glow_starts_inside_the_op() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let (parent, off, on) = (name(b"prnt"), name(b"!w02"), name(b"!w01"));
+        const A: u32 = 0x0001_0005;
+        let run = |op: SOp, makes: bool, invisible: bool| -> (Vec<f32>, Vec<String>, Vec<crate::fx::WeaponOp>) {
+            let mut fx = Effects::new();
+            let ops = vec![sop(0x01, 10, 0, 0), op, sop(0x01, 100, 0, 0), sop(0x00, 0, 0, 0)];
+            fx.reg.add(sched_lib(1, &[(parent, ops)]));
+            let glow = |first: Vec<SOp>| [first, vec![sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)]].concat();
+            let first = if makes { vec![sop(0x72, 0, 0, 0)] } else { Vec::new() };
+            fx.reg.add(sched_lib(2, &[(off, glow(first.clone())), (on, glow(first))]));
+            let actors = Armed { invisible };
+            let mut glow_names = Vec::new();
+            let r = (fx.lib_for(1).unwrap(), 0);
+            let ops = fx.sched_ops(r);
+            fx.tasks.push(Some(Task::new(r, ops, Who::Actor(A), Who::None, None, 1.0)));
+            let f = ticks_frame(RETAIL_FRAME);
+            let mut out = Vec::new();
+            let mut weapons = Vec::new();
+            for _ in 0..6 {
+                fx.tick(&f, &actors);
+                weapons.append(&mut fx.weapons);
+                let named = |t: &Task, n: u32| fx.reg.libs[t.res.0].tree.nodes[t.res.1].name == n.to_le_bytes();
+                out.push(fx.tasks.iter().flatten().find(|t| named(t, parent)).map_or(-1.0, |t| t.countdown));
+                for t in fx.tasks.iter().flatten().filter(|t| named(t, off) || named(t, on)) {
+                    let n = String::from_utf8_lossy(&fx.reg.libs[t.res.0].tree.nodes[t.res.1].name).into_owned();
+                    if !glow_names.contains(&n) {
+                        glow_names.push(n);
+                    }
+                }
+            }
+            (out, glow_names, weapons)
+        };
+        let op = |hide: bool| crate::fx::WeaponOp { actor: A, n: 0, byte: 0, hide };
+        // The hide's `!w02` makes a task in its first update: the scheduler runs again in frame 4's walk.
+        let (counts, names, weapons) = run(wep_op(0x75, true, 0, 0), true, false);
+        assert_eq!(counts, [8.0, 6.0, 4.0, 2.0, 98.0, 96.0]);
+        assert_eq!((names, weapons), (vec!["!w02".to_string()], vec![op(true)]));
+        assert_eq!(run(wep_op(0x75, true, 0, 0), false, false).0, [8.0, 6.0, 4.0, 2.0, 100.0, 98.0]);
+        // Op 0xa3 does the same on byte 1; a timed hide links its timer before the start.
+        assert_eq!(run(wep_op(0xa3, true, 0, 0), true, false).0, [8.0, 6.0, 4.0, 2.0, 98.0, 96.0]);
+        assert_eq!(run(wep_op(0x75, false, 0, 30), true, false).0, [8.0, 6.0, 4.0, 2.0, 98.0, 96.0]);
+        // A show of a glow that is not off starts nothing; on `wep2` (no glow schedulers) neither.
+        assert_eq!(run(wep_op(0x75, false, 0, 0), true, false).1, Vec::<String>::new());
+        assert_eq!(run(wep_op(0x75, true, 2, 0), true, false).0, [8.0, 6.0, 4.0, 2.0, 100.0, 98.0]);
+        // An invisible actor's show is the glow off.
+        let (counts, names, _) = run(wep_op(0x75, false, 0, 0), true, true);
+        assert_eq!((counts.as_slice(), names), (&[8.0, 6.0, 4.0, 2.0, 98.0, 96.0][..], vec!["!w02".to_string()]));
+    }
+
+    /// Row 191: op 0x75's timed hide is a task of the list, after its scheduler (FUN_10074790). Its update in the walk
+    /// (FUN_100619d0) takes the frame's ticks and under 0.0 deletes it; its destructor (FUN_10061920) shows the weapon
+    /// and starts the glow there (FUN_100d5f10 -> FUN_100d5fe0), first update at once, the timer still the running
+    /// task: a task that update makes leaves the walk's next before the timer, which is unlinked, so nothing runs again.
+    /// The scheduler's end deletes the timer with it, inside its own update.
+    #[test]
+    fn timed_hide_ends_in_the_walk() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let (parent, off, on) = (name(b"prnt"), name(b"!w02"), name(b"!w01"));
+        const A: u32 = 0x0001_0005;
+        // (the frame the weapon shows, the glow on's countdown then, the parent's countdowns)
+        let run = |rest: i16| -> (usize, f32, Vec<f32>) {
+            let mut fx = Effects::new();
+            let ops = vec![sop(0x01, 2, 0, 0), wep_op(0x75, false, 0, 6), sop(0x01, rest, 0, 0), sop(0x00, 0, 0, 0)];
+            fx.reg.add(sched_lib(1, &[(parent, ops)]));
+            let glow = vec![sop(0x72, 0, 0, 0), sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)];
+            fx.reg.add(sched_lib(2, &[(off, glow.clone()), (on, glow)]));
+            let actors = Armed { invisible: false };
+            let r = (fx.lib_for(1).unwrap(), 0);
+            let ops = fx.sched_ops(r);
+            fx.tasks.push(Some(Task::new(r, ops, Who::Actor(A), Who::None, None, 1.0)));
+            let f = ticks_frame(RETAIL_FRAME);
+            let (mut shown, mut glow_left, mut counts) = (0, -1.0, Vec::new());
+            for k in 0..8 {
+                fx.tick(&f, &actors);
+                let named = |t: &Task, n: u32| fx.reg.libs[t.res.0].tree.nodes[t.res.1].name == n.to_le_bytes();
+                counts.push(fx.tasks.iter().flatten().find(|t| named(t, parent)).map_or(-1.0, |t| t.countdown));
+                if std::mem::take(&mut fx.weapons).iter().any(|w| !w.hide) {
+                    shown = k;
+                    glow_left = fx.tasks.iter().flatten().find(|t| named(t, on)).map_or(-1.0, |t| t.countdown);
+                }
+            }
+            (shown, glow_left, counts)
+        };
+        // The op runs in frame 0's walk, the timer right after it (6 - 2), then 2, 0, and -2 in frame 3: shown, `!w01`
+        // started with its first update (50 - 2), and the parent's countdown untouched by it.
+        let (shown, glow_left, counts) = run(100);
+        assert_eq!((shown, glow_left), (3, 48.0));
+        assert_eq!(counts[..6], [98.0, 96.0, 94.0, 92.0, 90.0, 88.0]);
+        // The scheduler ends first (its rest 2, gone in frame 2's walk): the timer goes with it in that update, and the
+        // weapon shows then.
+        let (shown, glow_left, _) = run(2);
+        assert_eq!((shown, glow_left), (2, 48.0));
+    }
+
+    /// Row 191: generators' tasks in the list (FUN_100531d0). Outside a walk the unattached ones go before bucket 9 in
+    /// start order and the attached ones to its front, so the walk reaches them in that order (`Instance::rank`). A
+    /// scheduler in the walk before bucket 9 links its unattached generator before itself (behind the walk: no update
+    /// until the next walk) and its attached one to the front of bucket 9 (reached in this walk). From the entity
+    /// loop's task (bucket 13) both are behind the walk, the unattached one past bucket 0xb's anchor.
+    #[test]
+    fn generator_tasks_in_the_walk() {
+        let name = |n: &[u8; 4]| u32::from_le_bytes(*n);
+        let strt = name(b"strt");
+        let mut dat = Vec::new();
+        res_dat(
+            &[
+                Res::Gen(b"gu01", 0),
+                Res::Gen(b"gu02", 0),
+                Res::Gen(b"ga01", 1),
+                Res::Gen(b"ga02", 1),
+                Res::Gen(b"gu03", 0),
+                Res::Gen(b"ga03", 1),
+                Res::Sched(
+                    b"strt",
+                    vec![
+                        sop(0x01, 3, 0, 0),
+                        sop(0x02, 0, 100, name(b"gu03")),
+                        sop(0x02, 0, 100, name(b"ga03")),
+                        sop(0x01, 100, 0, 0),
+                        sop(0x00, 0, 0, 0),
+                    ],
+                    false,
+                ),
+            ],
+            &mut dat,
+        );
+        let f = ticks_frame(RETAIL_FRAME);
+        let setup = || {
+            let mut fx = Effects::new();
+            fx.reg.add(Library::load(1, dat.clone()).unwrap());
+            fx
+        };
+        let inst = |fx: &Effects, n: &[u8; 4]| {
+            let names: Vec<_> =
+                fx.insts.iter().flatten().map(|x| String::from_utf8_lossy(&x.name).into_owned()).collect();
+            let x = fx.insts.iter().flatten().find(|x| x.name == *n).unwrap_or_else(|| panic!("{n:?} in {names:?}"));
+            (x.due, x.rank, x.past_elems)
+        };
+        let mut fx = setup();
+        let l = fx.reg.lib_of(1).unwrap();
+        for n in [b"gu01", b"ga01", b"gu02", b"ga02"] {
+            let g = fx.reg.libs[l].find_global(kind::GENERATOR, name(n)).unwrap();
+            fx.start((l, g), crate::fx::Owner::Zone).unwrap();
+        }
+        fx.tick(&f, &Two);
+        let ranks: Vec<_> = [b"gu01", b"gu02", b"ga02", b"ga01"].map(|n| inst(&fx, n)).to_vec();
+        assert!(ranks.iter().all(|r| r.0 && !r.2), "{ranks:?}");
+        assert!(ranks.windows(2).all(|w| w[0].1 < w[1].1), "{ranks:?}");
+        // A scheduler before bucket 9 starts them after its wait, in a walk.
+        fx.on_event_scheduler(1, strt, Who::None, Who::None);
+        fx.tick(&f, &Two);
+        assert!(fx.insts.iter().flatten().all(|x| x.name != *b"gu03"));
+        fx.tick(&f, &Two);
+        assert_eq!((inst(&fx, b"gu03").0, inst(&fx, b"ga03").0), (false, true));
+        assert!(inst(&fx, b"ga03").1 < inst(&fx, b"ga02").1);
+        fx.tick(&f, &Two);
+        // gu01, gu02, gu03 (before strt), strt, anchor 9, ga03, ga02, ga01.
+        let (u, a) = (inst(&fx, b"gu03"), inst(&fx, b"ga03"));
+        assert!(u.0 && !u.2 && inst(&fx, b"gu02").1 < u.1 && u.1 < a.1, "{u:?} {a:?}");
+        assert!(a.0 && !a.2 && a.1 < inst(&fx, b"ga02").1, "{a:?}");
+        // The same scheduler started by the entity loop.
+        let mut fx = setup();
+        fx.in_loop(|fx| fx.on_event_scheduler(1, strt, Who::None, Who::None));
+        fx.tick(&f, &Two);
+        fx.tick(&f, &Two);
+        assert_eq!((inst(&fx, b"gu03").0, inst(&fx, b"ga03").0), (false, false));
+        fx.tick(&f, &Two);
+        assert_eq!((inst(&fx, b"gu03").0, inst(&fx, b"gu03").2), (true, true));
+        assert_eq!((inst(&fx, b"ga03").0, inst(&fx, b"ga03").2), (true, false));
+    }
+
+    /// A resource of a made-up scene file: a folder, a scheduler (looping: self-starting) or a 0x2f env block.
+    enum Res {
+        Folder(&'static [u8; 4], Vec<Res>),
+        Sched(&'static [u8; 4], Vec<SOp>, bool),
+        Env(&'static [u8; 4]),
+        /// A generator with no streams, its attach word.
+        Gen(&'static [u8; 4], u32),
+    }
+
+    fn res_dat(items: &[Res], dat: &mut Vec<u8>) {
+        let head = |name: &[u8; 4], units: u32, kind: u8| {
+            let mut h = vec![0u8; 16];
+            h[..4].copy_from_slice(name);
+            h[4..8].copy_from_slice(&((units << 7) | u32::from(kind)).to_le_bytes());
+            h
+        };
+        for r in items {
+            match r {
+                Res::Folder(name, inner) => {
+                    dat.extend(head(name, 1, kind::FOLDER));
+                    res_dat(inner, dat);
+                    dat.extend(head(b"end ", 1, kind::END));
+                }
+                Res::Sched(name, ops, looping) => {
+                    let mut chunk = vec![0; 0x30];
+                    chunk[0x24..0x28].copy_from_slice(&0x30u32.to_le_bytes());
+                    for op in ops {
+                        chunk.extend(&op.raw);
+                    }
+                    if *looping {
+                        // The end stream: an op 0x01, then the end.
+                        let at = chunk.len() as u32;
+                        chunk[0x28..0x2c].copy_from_slice(&at.to_le_bytes());
+                        chunk.extend([1, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0]);
+                    }
+                    chunk.resize(chunk.len().next_multiple_of(16), 0);
+                    let h = head(name, chunk.len() as u32 / 16, kind::SCHEDULER);
+                    chunk[..16].copy_from_slice(&h);
+                    dat.extend(chunk);
+                }
+                Res::Env(name) => {
+                    dat.extend(head(name, 12, 0x2f));
+                    dat.extend(vec![0u8; 0xb0]);
+                }
+                Res::Gen(name, attach) => {
+                    dat.extend(head(name, 9, kind::GENERATOR));
+                    let mut d = vec![0u8; 0x80];
+                    d[..4].copy_from_slice(&attach.to_le_bytes());
+                    dat.extend(d);
+                }
+            }
+        }
+    }
+
+    /// Row 188: the weather ops change the weather objects inside the op. Op 0x7c (FUN_10188ac0 with no blend
+    /// time; its duration is never read): the old folder's tasks end, the new folder's self-starting scheduler starts
+    /// and takes its first update there, so a task it makes runs the op's scheduler again in the same walk. A tag the
+    /// file lacks takes `suny`, whose name is then the tag in force. Op 0x7e with its block deletes every weather
+    /// object; without it nothing changes. Op 0xae swaps the tag table and makes the same weather's other folder,
+    /// blended over f32 @0xc Vana'diel minutes (the older object stays) or at once with 0.
+    #[test]
+    fn weather_ops_change_the_weather_inside_the_op() {
+        use crate::fx::EnvOp;
+        let fc = crate::dat::generator::fourcc;
+        let table_op = |table: u32, minutes: f32| {
+            let mut raw = vec![0u8; 16];
+            (raw[0], raw[1]) = (0xae, 4);
+            raw[8..12].copy_from_slice(&table.to_le_bytes());
+            raw[12..16].copy_from_slice(&minutes.to_le_bytes());
+            SOp { code: 0xae, wait: 0, dur: 0, raw }
+        };
+        let name_op = |code: u8, dur: i16, name: &[u8; 4]| sop(code, 0, dur, u32::from_le_bytes(*name));
+        struct Out {
+            counts: Vec<f32>,
+            live: Vec<String>,
+            env: Vec<String>,
+            now: Option<[u8; 4]>,
+            objects: usize,
+            table: u8,
+        }
+        let run = |ops: Vec<SOp>, makes: bool| -> Out {
+            let body = |first: bool| {
+                let mut o = if first && makes { vec![sop(0x72, 0, 0, 0)] } else { Vec::new() };
+                o.extend([sop(0x01, 50, 0, 0), sop(0x00, 0, 0, 0)]);
+                o
+            };
+            let mut dat = Vec::new();
+            res_dat(
+                &[
+                    Res::Sched(
+                        b"prnt",
+                        [vec![sop(0x01, 10, 0, 0)], ops, vec![sop(0x01, 100, 0, 0), sop(0, 0, 0, 0)]].concat(),
+                        false,
+                    ),
+                    Res::Env(b"s101"),
+                    Res::Folder(
+                        b"weat",
+                        vec![
+                            Res::Folder(b"suny", vec![Res::Sched(b"sunA", body(false), true)]),
+                            Res::Folder(b"rain", vec![Res::Sched(b"raiA", body(true), true)]),
+                            Res::Folder(b"sun1", vec![Res::Sched(b"su1A", body(true), true)]),
+                        ],
+                    ),
+                ],
+                &mut dat,
+            );
+            let mut fx = Effects::new();
+            let l = fx.load_zone(Library::load(900, dat).unwrap());
+            fx.set_weather("suny", 0.0);
+            let r = (l, fx.reg.libs[l].tree.nodes.iter().position(|n| &n.name == b"prnt").unwrap());
+            let ops = fx.sched_ops(r);
+            fx.tasks.push(Some(Task::new(r, ops, Who::None, Who::None, None, 1.0)));
+            let f = ticks_frame(RETAIL_FRAME);
+            let actors = Armed { invisible: false };
+            let (mut counts, mut env) = (Vec::new(), Vec::new());
+            for _ in 0..6 {
+                fx.tick(&f, &actors);
+                for e in fx.env_ops.drain(..) {
+                    env.push(match e {
+                        EnvOp::Weather { tag, seconds } => format!("{} {seconds}", String::from_utf8_lossy(&tag)),
+                        EnvOp::Static(_) => "static".into(),
+                        EnvOp::Clock(_) => "clock".into(),
+                    });
+                }
+                let named = |t: &Task| &fx.reg.libs[t.res.0].tree.nodes[t.res.1].name == b"prnt";
+                counts.push(fx.tasks.iter().flatten().find(|t| named(t)).map_or(-1.0, |t| t.countdown));
+            }
+            let mut live: Vec<String> = fx
+                .tasks
+                .iter()
+                .flatten()
+                .map(|t| String::from_utf8_lossy(&fx.reg.libs[t.res.0].tree.nodes[t.res.1].name).into_owned())
+                .filter(|n| n != "prnt")
+                .collect();
+            live.sort();
+            live.dedup();
+            Out { counts, live, env, now: fx.weather_now(), objects: fx.weathers.len(), table: fx.weather_table() }
+        };
+        // Op 0x7c: `rain`'s scheduler makes a task in its first update, inside the op: the scheduler runs again in
+        // frame 5's walk. The duration (200 here) blends nothing.
+        let o = run(vec![name_op(0x7c, 200, b"rain")], true);
+        assert_eq!(o.counts, [8.0, 6.0, 4.0, 2.0, 98.0, 96.0]);
+        assert_eq!(
+            (o.live, o.env, o.now, o.objects),
+            (vec!["raiA".to_string()], vec!["rain 0".to_string()], Some(fc("rain")), 1)
+        );
+        assert_eq!(run(vec![name_op(0x7c, 0, b"rain")], false).counts, [8.0, 6.0, 4.0, 2.0, 100.0, 98.0]);
+        // The tag in force: nothing.
+        let o = run(vec![name_op(0x7c, 0, b"suny")], true);
+        assert_eq!((o.live, o.env.len(), o.objects), (vec!["sunA".to_string()], 0, 1));
+        // A tag the file lacks: `suny`'s folder again, and `suny` is the tag in force, so a second ask does it again.
+        let o = run(vec![name_op(0x7c, 0, b"snow"), name_op(0x7c, 0, b"snow")], true);
+        assert_eq!((o.live, o.env, o.now), (vec!["sunA".to_string()], vec!["snow 0".to_string(); 2], Some(fc("suny"))));
+        // Op 0x7e: with its block no weather object is left; with none nothing changes.
+        let o = run(vec![name_op(0x7e, 0, b"s101")], true);
+        assert_eq!((o.live, o.env, o.now, o.objects), (Vec::<String>::new(), vec!["static".to_string()], None, 0));
+        let o = run(vec![name_op(0x7e, 0, b"s999")], true);
+        assert_eq!((o.live, o.env.len(), o.now), (vec!["sunA".to_string()], 0, Some(fc("suny"))));
+        // After it the same tag makes an object again.
+        let o = run(vec![name_op(0x7e, 0, b"s101"), name_op(0x7c, 0, b"suny")], true);
+        assert_eq!(
+            (o.live, o.env, o.objects),
+            (vec!["sunA".to_string()], vec!["static".to_string(), "suny 0".to_string()], 1)
+        );
+        // Op 0xae: table 1's folder of the weather in force, over 30 Vana'diel minutes (72 s) beside the old object;
+        // every `weat` scheduler's tasks end at once all the same, and the new one's first update is inside the op.
+        let o = run(vec![table_op(1, 30.0)], true);
+        assert_eq!(o.counts, [8.0, 6.0, 4.0, 2.0, 98.0, 96.0]);
+        assert_eq!(
+            (o.live, o.env, o.now, o.objects, o.table),
+            (vec!["su1A".to_string()], vec!["sun1 72".to_string()], Some(fc("sun1")), 2, 1)
+        );
+        // And back at once; a table above 1 is table 0.
+        let o = run(vec![table_op(1, 0.0), table_op(0, 0.0)], true);
+        assert_eq!(
+            (o.live, o.env, o.now, o.objects, o.table),
+            (vec!["sunA".to_string()], vec!["sun1 0".to_string(), "suny 0".to_string()], Some(fc("suny")), 1, 0)
+        );
+        let o = run(vec![table_op(1, 0.0), table_op(2, 0.0)], true);
+        assert_eq!((o.now, o.table), (Some(fc("suny")), 0));
+        // The table in force names the server's weather numbers (FUN_1018d0e0).
+        let mut fx = Effects::new();
+        assert_eq!((fx.weather_tag(6), fx.weather_tag(26)), ("rain", "rai1"));
+        fx.weather_table = 1;
+        assert_eq!((fx.weather_tag(6), fx.weather_tag(26)), ("rai1", "suny"));
     }
 
     /// Op 0x2e (dur 30): the root holds while its counter is not below 0, so the restart comes on the 31st frame;
@@ -4485,9 +5968,10 @@ mod tests {
         }
     }
 
-    /// A doll goes with the actor it stands for, and the clones on it with the doll. Weapon skill file 35595's `main`
-    /// starts g000 (endless, flag 0x1000) on the pair, dolls actor2 (op 0x23), and its `st44` stops g000 on the
-    /// undolled pair, which misses it: it glows on until the target despawns. Only actor2 moved to the doll.
+    /// A doll takes none of the clones its task already started (FUN_10062d50 matches clone +0xf0, which nothing
+    /// sets), and goes with the actor it stands for, the clones on it with it. Weapon skill file 35595's `main`
+    /// starts g000 (endless, flag 0x1000) on the pair and then dolls actor2 (op 0x23): g000 stays on the target,
+    /// where `st44`'s stop finds it, and the generators started after the op sit on the doll.
     #[test]
     fn despawn_takes_its_dolls() {
         let cfg = crate::config::Config::load();
@@ -4517,17 +6001,27 @@ mod tests {
             weekday: 0,
         };
         fx.on_event_scheduler(35595, u32::from_le_bytes(*b"main"), Who::Actor(HUME), Who::Actor(ORC));
-        for _ in 0..400 {
+        let of_lib = |fx: &Effects| -> Vec<([u8; 4], [Who; 2])> {
+            fx.insts.iter().flatten().filter(|x| x.src.0 == lib).map(|x| (x.name, x.actors)).collect()
+        };
+        for _ in 0..100 {
             fx.tick(&f, &Skilled);
         }
-        let left: Vec<_> = fx.insts.iter().flatten().filter(|x| x.src.0 == lib).map(|x| (x.name, x.actors)).collect();
-        assert!(
-            left.len() == 1
-                && &left[0].0 == b"g000"
-                && left[0].1[0] == Who::Actor(HUME)
-                && matches!(left[0].1[1], Who::Doll(_)),
-            "{left:?}"
-        );
+        // g000, started before the doll op, is still on the actor; what came after it is on the doll.
+        let now = of_lib(&fx);
+        assert!(now.iter().any(|x| &x.0 == b"g000" && x.1 == [Who::Actor(HUME), Who::Actor(ORC)]), "{now:?}");
+        assert!(now.iter().any(|x| x.1[0] == Who::Actor(HUME) && matches!(x.1[1], Who::Doll(_))), "{now:?}");
+        assert!(now.iter().all(|x| &x.0 == b"g000" || matches!(x.1[1], Who::Doll(_))), "{now:?}");
+        for _ in 0..300 {
+            fx.tick(&f, &Skilled);
+        }
+        // `st44` found g000 on the pair and stopped it; the rest ran out.
+        assert!(of_lib(&fx).is_empty(), "{:?}", of_lib(&fx));
+        fx.on_event_scheduler(35595, u32::from_le_bytes(*b"main"), Who::Actor(HUME), Who::Actor(ORC));
+        for _ in 0..100 {
+            fx.tick(&f, &Skilled);
+        }
+        assert!(of_lib(&fx).iter().any(|x| matches!(x.1[1], Who::Doll(_))));
         fx.forget_actor(ORC);
         assert!(fx.insts.iter().flatten().all(|x| x.src.0 != lib));
     }
@@ -4581,6 +6075,49 @@ mod tests {
             assert!(fx.tasks.iter().flatten().all(|t| t.a1 != Who::Actor(ORC) && t.a2 != Who::Actor(ORC)));
         }
         assert!(counts[0] > 0 && counts.iter().all(|&c| c == counts[0]), "{counts:?}");
+    }
+
+    /// Ops 0x1e / 0x2d make no task (FUN_100538e0 / FUN_10053890 with a null hand-over): a child scheduler that only
+    /// stops a generator in its first update leaves the walk's next where it was, so the parent does not run again.
+    #[test]
+    fn generator_stop_makes_no_task() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let index = std::sync::Arc::new(index);
+        let mut fx = Effects::new();
+        fx.set_index(index.clone());
+        fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
+        fx.preload(&[52742]);
+        while fx.reg.lib_of(52742).is_none() {
+            fx.poll_loads();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let model = fx.reg.lib_of(52742).unwrap();
+        let a = Coming { files: vec![52742], present: std::cell::Cell::new(true) };
+        let f = Frame { eye: Vec3::new(0.0, -2.0, -10.0), ..ticks_frame(1.0) };
+        fx.on_scheduler_quiet(ORC, u32::from_le_bytes(*b"init"));
+        for _ in 0..120 {
+            fx.tick(&f, &a);
+        }
+        let srcs: Vec<Ref> = fx.insts.iter().flatten().filter(|x| x.src.0 == model).map(|x| x.src).collect();
+        assert!(!srcs.is_empty());
+        for soft in [true, false] {
+            // The parent runs with nothing after it but the anchor; its child is linked before it and updates.
+            let (parent, child) = (u64::MAX - 1, u64::MAX - 2);
+            fx.list.new_scheduler(parent);
+            fx.list.step(tasklist::Node::Task(parent));
+            fx.list.new_scheduler(child);
+            let saved = fx.list.enter(tasklist::Node::Task(child));
+            for &g in &srcs {
+                fx.stop_generator(g, Who::None, Who::None, soft);
+            }
+            fx.list.leave(saved);
+            // The parent stands just before anchor 9 (linked with none running): the walk goes on there, with no
+            // node made between the child and the parent.
+            assert_eq!(fx.list.advance(), Some(tasklist::Node::Anchor(9)), "soft {soft}");
+            while fx.list.advance().is_some() {}
+            fx.purge_list();
+        }
     }
 
     /// FUN_100d62c0: a part file's looping generators start on the actor too (Hume M main 8700: `gm01..gm06`).
@@ -4676,6 +6213,85 @@ mod tests {
         let want = Mat4::from_translation(Vec3::new(1.0, -1.26, 0.0)) * Mat4::from_rotation_y(0.5);
         let want = Mat4::from_cols(want.x_axis * 2.0, want.y_axis * 2.0, want.z_axis * 2.0, want.w_axis);
         assert!(m.abs_diff_eq(want, 1e-5), "{m} != {want}");
+    }
+
+    /// A skeleton before its first pose (model +0x30 bit 4 clear): FUN_100d49d0 leaves the identity, the world origin.
+    #[test]
+    fn attach_never_posed_identity() {
+        struct Fresh;
+        impl Actors for Fresh {
+            fn matrix(&self, id: u32) -> Option<Mat4> {
+                Skel.matrix(id)
+            }
+            fn point(&self, id: u32, k: u16) -> Option<Vec3> {
+                Skel.point(id, k)
+            }
+            fn scale(&self, id: u32) -> f32 {
+                Skel.scale(id)
+            }
+            fn files(&self, _: u32) -> (Vec<u32>, Vec<u32>) {
+                (Vec::new(), Vec::new())
+            }
+            fn hidden(&self, _: u32) -> bool {
+                false
+            }
+            fn models(&self) -> Vec<(u32, Vec<u32>)> {
+                Vec::new()
+            }
+            fn point_frame(&self, id: u32, k: u16) -> Option<Mat4> {
+                Skel.point_frame(id, k)
+            }
+            fn never_posed(&self, _: u32) -> bool {
+                true
+            }
+        }
+        let Some((m, _)) = attached(87053, 9, Some(0x36), &Fresh) else { return };
+        assert_eq!(m, Mat4::IDENTITY);
+    }
+
+    /// Op 0x11 on a doll in mode 9 (FUN_10053c80 -> FUN_10082180): the target is a scratch moved by the doll's
+    /// position, not the generator's own matrix, so following does not add the position again every frame.
+    #[test]
+    fn doll_follow_stays() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let mut fx = Effects::new();
+        let lib = Library::load(87053, index.read(87053).unwrap()).unwrap();
+        let (node, word) = lib
+            .gens
+            .iter()
+            .filter(|g| g.attach_mode() == 9)
+            .find_map(|g| g.streams[0].iter().find(|o| o.code == 0x11).map(|o| (g.node, o.u32(1))))
+            .expect("a mode 9 generator with op 0x11");
+        let l = fx.reg.add(lib);
+        let i = fx.start((l, node), super::super::Owner::Zone).unwrap();
+        let at = Vec3::new(-100.0, 0.0, -10.0);
+        fx.dolls.push(Doll {
+            of: HUME,
+            matrix: Mat4::from_translation(at),
+            follow: false,
+            points: Vec::new(),
+            unposed: false,
+        });
+        fx.insts[i].as_mut().unwrap().actors = [Who::Doll(0), Who::Actor(ORC)];
+        fx.attach_now(i, &Skel);
+        let f = Frame {
+            dt: 2.0,
+            seconds: 1.0 / 30.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::new(0.0, -2.0, -10.0),
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        for _ in 0..10 {
+            fx.follow(i, word, &f, &Skel);
+            let m = fx.insts[i].as_ref().unwrap().matrix.unwrap();
+            assert!(m.abs_diff_eq(Mat4::from_translation(at), 1e-4), "{m}");
+        }
     }
 
     /// Mode 0x14 (56775 alex): the voyage matrix, identity off a ship's voyage.
@@ -5005,6 +6621,7 @@ mod tests {
         fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
         let hit = ActionResult { kind: 1, scale: 1, value: 7, message: 1, ..Default::default() };
         let a = Action {
+            round: None,
             actor: HUME,
             category: 1,
             arg: u32::from_le_bytes(*b"atk0"),
@@ -5030,12 +6647,15 @@ mod tests {
                 }
             }
         }
-        // dada at 40, damg and its spark 5 ticks later; three first steps each take a frame's 2 ticks: frame 20.
+        // dada at 40, damg and its spark 5 ticks later; three first steps each take a frame's 2 ticks, and the walk's
+        // order and second runs (row 172: a parent after its child, run again when the child's first update makes a
+        // task) take two frames more: frame 18.
         for g in ["g010", "g011", "g012", "g013"] {
-            assert!(started.iter().any(|s| s.1 == g && s.0 == 20), "{g}: {started:?}");
+            assert!(started.iter().any(|s| s.1 == g && s.0 == 18), "{g}: {started:?}");
         }
         // The orc hits back: orc ati0 dada at 36, then chit on the orc plays DAT 0 hit2 at the Hume (a doll).
         let a = Action {
+            round: None,
             actor: ORC,
             category: 1,
             arg: u32::from_le_bytes(*b"atk0"),
@@ -5100,6 +6720,7 @@ mod tests {
                 .collect()
         };
         let start = Action {
+            round: None,
             actor: HUME,
             category: 8,
             arg: u32::from_le_bytes(*b"cawh"),
@@ -5121,6 +6742,7 @@ mod tests {
             fx.motions.drain(..).filter_map(|(id, m)| (id == HUME).then_some(m).flatten().map(|m| m.name)).collect();
         assert!(moved.iter().any(|n| n == "mw0"), "{moved:?}");
         let finish = Action {
+            round: None,
             actor: HUME,
             category: 4,
             arg: 1,
@@ -5215,6 +6837,7 @@ mod tests {
             weekday: 0,
         };
         let a = Action {
+            round: None,
             actor: HUME,
             category: 3,
             arg: 1,
@@ -5366,6 +6989,7 @@ mod tests {
             weekday: 0,
         };
         let a = Action {
+            round: None,
             actor: HUME,
             category: 3,
             arg: 1,
@@ -5393,6 +7017,7 @@ mod tests {
         let index = std::sync::Arc::new(index);
         let f = Frame { eye: Vec3::new(0.0, -2.0, -10.0), ..ticks_frame(RETAIL_FRAME) };
         let combo = Action {
+            round: None,
             actor: HUME,
             category: 3,
             arg: 1,
@@ -5427,11 +7052,12 @@ mod tests {
             done
         };
         // Frames of 2 ticks, the start frame counting: 140 ticks end in frame 70 (99 for the second), the task goes two
-        // frames after its end op.
+        // frames after its end op, less the frame `main` loses running twice in the walk where a child it starts makes
+        // a task in its first update (row 172).
         let once = run(None);
-        assert_eq!(once, [72]);
+        assert_eq!(once, [71]);
         let twice = run(Some(30));
-        assert_eq!(twice, [101]);
+        assert_eq!(twice, [100]);
     }
 
     /// A Mithra with Nightmare Scythe's file (37131) on her motion list.
@@ -5495,6 +7121,7 @@ mod tests {
             weekday: 0,
         };
         let a = Action {
+            round: None,
             actor: HUME,
             category: 3,
             arg: 99,
@@ -5521,61 +7148,75 @@ mod tests {
         assert!(checked > 0, "no disc clone alive past frame 130");
     }
 
-    /// Nightmare Scythe's `g000` (endless, flag 0x1000) outlives its stop (`st44` runs on the undolled pair) until the
-    /// skill file is freed at `main`'s end: then nothing from 37131 is left.
+    /// Nightmare Scythe (skill file 37131): a freed skill file (FUN_100d44b0(caster, 6) at `main`'s end) takes its live
+    /// clones and tasks with it. Its endless `g000` does not outlive the skill: its `st44` stop ends it, as the doll ops
+    /// move no clones (FUN_10062d50 matches a clone +0xf0 nothing sets), so it stays on the pair the stop names.
     #[test]
     fn released_skill_file_takes_its_clones() {
         let cfg = crate::config::Config::load();
         let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
         let index = std::sync::Arc::new(index);
-        let mut fx = Effects::new();
-        fx.set_index(index.clone());
-        fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
-        fx.preload(&[8392, 37131]);
-        while [8392, 37131].iter().any(|f| fx.reg.lib_of(*f).is_none()) {
-            fx.poll_loads();
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        let start = || {
+            let mut fx = Effects::new();
+            fx.set_index(index.clone());
+            fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
+            fx.preload(&[8392, 37131]);
+            while [8392, 37131].iter().any(|f| fx.reg.lib_of(*f).is_none()) {
+                fx.poll_loads();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let lib = fx.reg.lib_of(37131).unwrap();
+            let f = Frame {
+                dt: 1.0,
+                seconds: 1.0 / 60.0,
+                dayfrac: 0.5,
+                view: Mat4::IDENTITY,
+                view_rot: Mat4::IDENTITY,
+                eye: Vec3::new(0.0, -2.0, -10.0),
+                draw_distance: 2000.0,
+                area_light: Vec3::ONE,
+                focal: 350.0,
+                moon_phase: 0,
+                weekday: 0,
+            };
+            let a = Action {
+                round: None,
+                actor: HUME,
+                category: 3,
+                arg: 99,
+                info: 0,
+                targets: vec![ActionTarget {
+                    id: ORC,
+                    results: vec![ActionResult { animation: 64, message: 185, value: 40, ..Default::default() }],
+                }],
+                seq: 0,
+            };
+            fx.on_action(&a, None);
+            (fx, lib, f)
+        };
+        let live = |fx: &Effects, lib: usize| {
+            fx.insts.iter().flatten().filter(|x| x.src.0 == lib).map(|x| x.name).collect::<Vec<_>>()
+        };
+        // Freed mid-skill: what is alive goes, and the file's tasks with it.
+        let (mut fx, lib, f) = start();
+        for _ in 0..150 {
+            fx.tick(&f, &MithraWs);
         }
-        let lib = fx.reg.lib_of(37131).unwrap();
-        let f = Frame {
-            dt: 1.0,
-            seconds: 1.0 / 60.0,
-            dayfrac: 0.5,
-            view: Mat4::IDENTITY,
-            view_rot: Mat4::IDENTITY,
-            eye: Vec3::new(0.0, -2.0, -10.0),
-            draw_distance: 2000.0,
-            area_light: Vec3::ONE,
-            focal: 350.0,
-            moon_phase: 0,
-            weekday: 0,
-        };
-        let a = Action {
-            actor: HUME,
-            category: 3,
-            arg: 99,
-            info: 0,
-            targets: vec![ActionTarget {
-                id: ORC,
-                results: vec![ActionResult { animation: 64, message: 185, value: 40, ..Default::default() }],
-            }],
-            seq: 0,
-        };
-        fx.on_action(&a, None);
-        let mut done = None;
-        for frame in 1..=400 {
+        assert!(!live(&fx, lib).is_empty(), "nothing from 37131 alive at frame 150");
+        fx.release_file(37131);
+        assert!(live(&fx, lib).is_empty() && fx.tasks.iter().flatten().all(|t| t.res.0 != lib));
+        // Run to `main`'s end: the sphere has gone by then.
+        let (mut fx, lib, f) = start();
+        let mut done = false;
+        for _ in 1..=400 {
             fx.tick(&f, &MithraWs);
             if fx.skill_files_done.drain(..).any(|c| c == HUME) {
-                done = Some(frame);
+                done = true;
                 break;
             }
         }
-        assert!(done.is_some(), "main never ended");
-        let live =
-            |fx: &Effects| fx.insts.iter().flatten().filter(|x| x.src.0 == lib).map(|x| x.name).collect::<Vec<_>>();
-        assert!(live(&fx).contains(b"g000"), "{:?}", live(&fx));
-        fx.release_file(37131);
-        assert!(live(&fx).is_empty() && fx.tasks.iter().flatten().all(|t| t.res.0 != lib));
+        assert!(done, "main never ended");
+        assert!(!live(&fx, lib).contains(b"g000"), "{:?}", live(&fx, lib));
     }
 }
 
@@ -5690,6 +7331,7 @@ mod skillchain_tests {
                 ..Default::default()
             };
             let a = Action {
+                round: None,
                 actor: 1,
                 category: 3,
                 arg: 1,
@@ -5925,6 +7567,108 @@ mod auto_tests {
         Frame { dayfrac, eye: Vec3::new(0.0, -2.0, -10.0), ..super::tests::ticks_frame(crate::fx::RETAIL_FRAME) }
     }
 
+    /// DAT 158 (a Silver Sea ferry): the door `_1m6`'s `evst` holds op 0xae (table 1, 30 Vana'diel minutes) and its
+    /// `eved` op 0xae (table 0, 30). From `suny`, `evst` makes `sun1`'s object beside the old one, with that folder's
+    /// generators; `eved` makes `suny`'s again; `ints` (table 1, no time) deletes the others at once.
+    #[test]
+    fn ferry_door_swaps_the_weather_table() {
+        let Some(index) = index() else { return };
+        let Ok(bytes) = index.read(158) else { return };
+        let mut fx = Effects::new();
+        fx.set_index(index.clone());
+        fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
+        let l = fx.load_zone(Library::load(158, bytes).unwrap());
+        fx.set_weather("suny", 0.0);
+        let play = |fx: &mut Effects, name: &str| {
+            let r = (l, sched(&fx.reg.libs[l], &["door", "_1m6"], name));
+            let i = fx.spawn_task(r, Who::None, Who::None, None, 1.0, None);
+            fx.run_new(i, &crate::fx::NoActors);
+            fx.env_ops.drain(..).filter(|e| matches!(e, crate::fx::EnvOp::Weather { .. })).count()
+        };
+        let owned = |fx: &Effects| {
+            let newest = fx.weathers.last().map(|w| w.serial);
+            fx.insts.iter().flatten().filter(|x| matches!(x.owner, Owner::Weather(s) if Some(s) == newest)).count()
+        };
+        assert_eq!((fx.weather_now(), fx.weather_table(), fx.weather_tag(1)), (Some(fourcc("suny")), 0, "suny"));
+        assert_eq!(play(&mut fx, "evst"), 1);
+        assert_eq!((fx.weather_now(), fx.weather_table(), fx.weathers.len()), (Some(fourcc("sun1")), 1, 2));
+        assert_eq!((fx.weathers[1].duration, owned(&fx), fx.weather_tag(1)), (72.0, 1, "sun1"));
+        assert_eq!(play(&mut fx, "eved"), 1);
+        assert_eq!((fx.weather_now(), fx.weather_table(), fx.weathers.len()), (Some(fourcc("suny")), 0, 3));
+        assert_eq!(play(&mut fx, "ints"), 1);
+        assert_eq!((fx.weather_now(), fx.weather_table(), fx.weathers.len()), (Some(fourcc("sun1")), 1, 1));
+        // The same table and weather again: nothing.
+        assert_eq!(play(&mut fx, "ints"), 0);
+    }
+
+    /// FUN_1018cbb0: a weather made under a roof passes its camera emitters by (FUN_1018c020), and leaving the roof
+    /// starts them (FUN_10188bb0 -> FUN_1018c0b0), as many as the weather has in the open. On the first of zones
+    /// 100..126 whose rain, snow, dust or sand has such emitters.
+    #[test]
+    fn leaving_cover_starts_the_passed_by_emitters() {
+        let Some(index) = index() else { return };
+        let count = |fx: &Effects| fx.insts.iter().flatten().filter(|x| matches!(x.owner, Owner::Weather(_))).count();
+        let load = |file: u32, tag: &str, covered: bool| {
+            let mut fx = Effects::new();
+            fx.set_index(index.clone());
+            fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
+            fx.load_zone(Library::load(file, index.read(file).ok()?).ok()?);
+            fx.set_covered(covered);
+            fx.set_weather(tag, 0.0);
+            Some(fx)
+        };
+        let found = (100..=126).flat_map(|z| ["rain", "snow", "dust", "sand"].map(|t| (z, t))).find_map(|(z, tag)| {
+            let file = crate::dat::zone::file_id(z);
+            let open = count(&load(file, tag, false)?);
+            let fx = load(file, tag, true)?;
+            (count(&fx) < open).then_some((fx, open, z, tag))
+        });
+        let Some((mut fx, open, z, tag)) = found else { panic!("no zone with roofed weather emitters") };
+        println!("zone {z} {tag}: {} under the roof, {open} in the open", count(&fx));
+        fx.set_covered(false);
+        assert_eq!(count(&fx), open);
+        // Under the roof again they stop (their elements go), and come back without a second copy.
+        fx.set_covered(true);
+        fx.set_covered(false);
+        assert_eq!(count(&fx), open);
+    }
+
+    /// FUN_1018b500: the load runs the zone file's `@ini` at once. Escha - Zi'Tah (83923) and Ru'Aun (83924) fix the
+    /// sky at 10:00, Reisenjima Sanctorium (83928) at 14:00, Reisenjima (83926) and its Henge (83927) tilt the sun 36
+    /// degrees; the next load clears both, and the sun generator's point follows them.
+    #[test]
+    fn zone_ini_sky() {
+        use crate::dat::weather::Sky;
+        let Some(index) = index() else { return };
+        let mut fx = Effects::new();
+        for (file, want) in [
+            (83923, Sky { time: Some(10 * 216000), tilt: 0 }),
+            (83926, Sky { time: None, tilt: 36 }),
+            (83928, Sky { time: Some(14 * 216000), tilt: 0 }),
+            (83924, Sky { time: Some(10 * 216000), tilt: 0 }),
+            (83927, Sky { time: None, tilt: 36 }),
+            (crate::dat::zone::file_id(230), Sky::default()),
+        ] {
+            let Ok(bytes) = index.read(file) else { return };
+            assert_eq!(Sky::of_zone_file(&bytes), want, "{file}");
+            fx.load_zone(Library::load(file, bytes).unwrap());
+            // Set by the one step inside the load (the task itself goes two updates after its end op).
+            assert_eq!(fx.sky(), want, "{file}");
+        }
+        // FUN_10187720's sun point at a 06:00 clock: on +x; at a fixed 10:00 it stands 60 degrees up; tilted 36
+        // degrees at noon it leans toward -z.
+        let eye = Vec3::new(0.0, -2.0, -10.0);
+        let at = |sky: Sky, clock: f32| {
+            super::super::sky_point(true, sky.minute(clock), sky.tilt, eye, Mat4::IDENTITY) - eye
+        };
+        let near = |a: Vec3, b: Vec3| (a - b).abs().max_element() < 0.1;
+        assert!(near(at(Sky::default(), 360.0), Vec3::new(1000.0, 0.0, 0.0)));
+        let fixed = at(Sky { time: Some(10 * 216000), tilt: 0 }, 360.0);
+        assert!(near(fixed, Vec3::new(500.0, -866.0, 0.0)), "{fixed}");
+        let tilted = at(Sky { time: None, tilt: 36 }, 720.0);
+        assert!(near(tilted, Vec3::new(0.0, -809.0, -587.8)), "{tilted}");
+    }
+
     /// FUN_10056e10 / e80 / ae0 on the data: the end loops, the windows, op 0xa2's exception.
     #[test]
     fn end_stream_and_auto() {
@@ -6059,6 +7803,48 @@ mod auto_tests {
         assert!(!copy.vana && copy.countdown == 78.0, "{}", copy.countdown);
     }
 
+    /// FUN_100c46b0 on the clock (DAT 62933 `m_ev/toke`: `st00` / `st12`, op 0xa2 and a two-minute window at 00:00 /
+    /// 12:00): the parse starts neither; the furniture actor starts both on itself, and at 12:00 `st12` strikes (a copy
+    /// runs its ops); the actor's end takes them all.
+    #[test]
+    fn furniture_clock_strikes() {
+        let Some(index) = index() else { return };
+        if index.read(62933).is_err() {
+            return;
+        }
+        const CLOCK: u32 = 0x0400_03ff;
+        let who = Who::Actor(CLOCK);
+        let run = |dayfrac: f32| {
+            let mut fx = Effects::new();
+            fx.set_index(index.clone());
+            fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
+            while !fx.libs_ready(&[62933]) {
+                fx.poll_loads();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(fx.tasks.iter().flatten().count(), 0, "the parse starts no op-0xa2 scheduler");
+            fx.on_furniture(CLOCK, 62933);
+            let clock = Ship { file: 62933, pos: Default::default(), rot: Default::default() };
+            fx.tick(&frame(dayfrac), &clock);
+            fx
+        };
+        // The strike's first generator, on the clock.
+        let struck = |fx: &Effects| fx.insts.iter().flatten().filter(|x| x.name == *b"8075").count();
+        let on_clock = |fx: &Effects| fx.tasks.iter().flatten().filter(|t| t.a1 == who && t.a2 == who).count();
+        let waiting = |fx: &Effects| fx.tasks.iter().flatten().filter(|t| t.vana).count();
+        let mut fx = run(0.5);
+        assert_eq!((on_clock(&fx), waiting(&fx)), (3, 2), "st00 and st12 wait, a copy of st12 strikes");
+        assert_eq!(struck(&fx), 1);
+        let l = fx.reg.lib_of(62933).unwrap();
+        let st12 = (l, sched(&fx.reg.libs[l], &["m_ev", "toke"], "st12"));
+        assert_eq!(fx.tasks.iter().flatten().filter(|t| t.res == st12).count(), 2);
+        fx.stop_furniture(CLOCK);
+        assert_eq!((fx.tasks.iter().flatten().count(), struck(&fx)), (0, 0), "the strike goes with the clock");
+        let fx = run(11.0 / 24.0);
+        assert_eq!((on_clock(&fx), waiting(&fx)), (2, 2), "no strike at 11:00");
+        assert_eq!(struck(&fx), 0);
+    }
+
     /// A ship (client/ships.rs in small): the drives' poses move it; the heading target eases 1/8 a tick.
     struct Ship {
         file: u32,
@@ -6173,8 +7959,8 @@ mod auto_tests {
 
     /// Selbina's arrival (file 31008 `seq0`; MODLOG "Ship actors"): `path` backward from the staging point, its
     /// heading following the course, then `pat2` sideways into the berth. The sequence's first step takes the frame's
-    /// 2 ticks (FUN_100748c0 runs the whole update), so its wait for `pat2` ends 2 ticks early and `pat2` runs 2 ticks
-    /// ahead of the clock.
+    /// 2 ticks (FUN_100748c0 runs the whole update), and the sequence runs twice in the walk that starts `path` (its
+    /// first update makes the drive: row 172), so its wait for `pat2` ends early and `pat2` runs ahead of the clock.
     #[test]
     fn selbina_arrival() {
         let Some(run) = sail(31008, b"seq0", 0.0, 1201, Vec3::new(9.294, 0.0, -69.775)) else { return };
@@ -6185,7 +7971,7 @@ mod auto_tests {
         assert!((at(300).1.y - -0.0980).abs() < 0.002, "t 300 yaw {}", at(300).1.y);
         assert!(near(at(1798).0, [9.295, 0.0, -100.0]), "t 1798: {}", at(1798).0);
         assert!(near(at(1800).0, [9.295, 0.0, -100.0]), "t 1800: {}", at(1800).0);
-        assert!(near(at(2098).0, [9.295, 0.0, -84.887]), "t 2098: {}", at(2098).0);
+        assert!(near(at(2098).0, [9.295, 0.0, -84.729]), "t 2098: {}", at(2098).0);
         assert!(near(at(2398).0, [9.295, 0.0, -69.775]), "t 2398: {}", at(2398).0);
     }
 
@@ -6198,20 +7984,22 @@ mod auto_tests {
         assert!(near(run[149].0, [9.295, 0.0, -100.0]), "t 1800: {}", run[149].0);
     }
 
-    /// 3.7: Port Jeuno's San d'Oria berth (file 31010 `seq0`): down from the sky, nose down.
+    /// 3.7: Port Jeuno's San d'Oria berth (file 31010 `seq0`): down from the sky, nose down. The sequence's second run
+    /// in the walk that starts its drive (row 172) leaves the drive's time off 0 at its end, so the ship stays one frame
+    /// short of the berth point (-68, 10.45, 117).
     #[test]
     fn jeuno_descent() {
         let Some(run) = sail(31010, b"seq0", 0.0, 801, Vec3::new(-68.0, 10.45, 117.0)) else { return };
         let (p, r) = run[99];
         assert!(near(p, [-254.825, -25.673, 356.751]), "t 200: {p}");
         assert!((r.y - 0.5498).abs() < 0.002 && (r.z - 0.1880).abs() < 0.002, "t 200 rot {r}");
-        assert!(near(run[798].0, [-68.0, 10.45, 117.0]), "t 1598: {}", run[798].0);
-        assert!(near(run[800].0, [-68.0, 10.45, 117.0]), "after: {}", run[800].0);
+        assert!(near(run[798].0, [-68.001, 10.45, 117.012]), "t 1598: {}", run[798].0);
+        assert!(near(run[800].0, [-68.001, 10.45, 117.012]), "after: {}", run[800].0);
     }
 
     /// Port Jeuno's Kazham berth, leaving (file 31010 `seq7`): `ptv2` (backward, 2040 ticks from 900, made in the
-    /// frame the clock reaches 900 with that frame's ticks off) has its last running frame at k 1468 and ends in the
-    /// next, 60 ticks before its sequence. The end's point at u = 1.0 (the path's far end, where `ptv2` began) never
+    /// frame the clock reaches 900 with that frame's ticks off, a frame sooner for the sequence's second run, row 172;
+    /// a generator stop makes no task) has its last running frame at k 1467 and ends in the next. The end's point at u = 1.0 (the path's far end, where `ptv2` began) never
     /// reaches the model (FUN_100a57f0 takes the position back from +0x34): the ship stays where it stopped.
     #[test]
     fn jeuno_leaving_drive_end() {
@@ -6221,11 +8009,11 @@ mod auto_tests {
         }) else {
             return;
         };
-        assert!(driving[1468] && !driving[1469], "ptv2's last frame");
-        let stop = run[1468].0;
+        assert!(driving[1467] && !driving[1468], "ptv2's last frame {:?}", driving.iter().rposition(|&d| d));
+        let stop = run[1467].0;
         assert!(run[450].0.distance(stop) > 100.0, "ptv2 starts far from its end: {} .. {stop}", run[450].0);
-        for k in 1469..1520 {
-            assert_eq!((run[k].0, run[k].1), (stop, run[1468].1), "frame {k}");
+        for k in 1468..1520 {
+            assert_eq!((run[k].0, run[k].1), (stop, run[1467].1), "frame {k}");
         }
     }
 
@@ -6284,7 +8072,7 @@ mod event_camera_tests {
             fx.poll_loads();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        fx.on_event_scheduler(51252, u32::from_le_bytes(fourcc("main")), Who::None, Who::None);
+        fx.on_runner_scheduler(51252, u32::from_le_bytes(fourcc("main")), Who::None, Who::None);
         let f = Frame {
             dt: 1.0,
             seconds: 1.0 / 60.0,
@@ -6302,6 +8090,7 @@ mod event_camera_tests {
         for tick in 0..3400 {
             fx.tick(&f, &crate::fx::NoActors);
             for c in std::mem::take(&mut fx.event_cameras) {
+                let crate::fx::CameraOp::Start(c) = c else { continue };
                 shots.push((tick, String::from_utf8_lossy(&c.path.to_le_bytes()).to_string(), c.ticks));
             }
         }

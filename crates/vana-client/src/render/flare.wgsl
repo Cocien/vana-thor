@@ -79,5 +79,10 @@ fn flare_vis(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (textureLoad(depth, vec2<i32>(i32(px), i32(py)), 0).x >= 0.99999988) { n = n + 1u; }
         }
     }
-    outs[o + 27u] = f32(4u * n);
+    // Ours: a sky flare's share under the Sky setting's clouds (slot VEIL, 1 otherwise).
+    var veil = 1.0;
+    if (parent != NONE) {
+        veil = bitcast<f32>(slots[parent * SLOT_WORDS + S_VEIL]);
+    }
+    outs[o + 27u] = f32(4u * n) * veil;
 }

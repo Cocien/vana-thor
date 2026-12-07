@@ -329,13 +329,13 @@ pub trait Host {
     fn game_time(&self) -> u32 {
         0
     }
-    /// The client language (DAT_10456a28 + 8): 0 Japanese, 1 English, 2 / 3 the European ones.
+    /// The client language (DAT_10457bd8 +8 in 30261102_0): 0 Japanese, 1 English, 2 German, 3 French.
     fn language(&self) -> u32 {
-        1
+        crate::dat::lang::client() as u32
     }
-    /// DAT_10456a28 +0x18 bit 7: German and French play the English branches (current retail sets it).
+    /// DAT_10457bd8 +0x18 bit 7: German and French play the English branches (dat::lang).
     fn eu_as_en(&self) -> bool {
-        true
+        crate::dat::lang::european_as_english()
     }
     /// An actor's ActIndex (FUN_100afb00's second result); None when it is not in the zone.
     fn index(&self, actor: u32) -> Option<u16> {
@@ -1733,6 +1733,10 @@ impl Runtime {
                 });
                 if busy { self.yield_(v) } else { self.adv(v, 15) }
             }
+            // FUN_100b6440 (0x100b6454): with our own model not up (+0x120 bit 9: an area load's ops 0x34 / 0x35, or
+            // an unload mark on a player the event does not bind) no sub runs and the op is passed as 2 bytes,
+            // whatever the sub's length (sub 2 is 4 bytes, sub 3 is 8: the script goes on inside the operands).
+            0x46 if !host.modelled(PLAYER) => self.adv(v, 2),
             0x46 => {
                 match sub {
                     Some(0) | Some(1) => {
@@ -3235,7 +3239,7 @@ pub fn run_cli(
     host.weather = Some(Box::new(move |zone, day| crate::dat::weather::forecast_day(&weather, zone, day)));
     let start = Start { zone, event, target, params, strings: Vec::new() };
     let mut rt = Runtime::start(blocks, dialog, start, Memory::default(), &mut host);
-    if let Ok(n) = crate::dat::names::Names::load(&index, crate::dat::items::Lang::En) {
+    if let Ok(n) = crate::dat::names::Names::load(&index, crate::dat::lang::files()) {
         rt.set_names(std::sync::Arc::new(n));
     }
     let frames = run_scripted(&mut rt, &mut host, 60 * 60 * 20);
@@ -3410,7 +3414,7 @@ mod tests {
                 &mut host,
             );
             rt.params([1, u32::MAX, u32::MAX, u32::MAX, u32::MAX, 100_000, 4095, 0]);
-            if let Ok(n) = crate::dat::names::Names::load(&index, crate::dat::items::Lang::En) {
+            if let Ok(n) = crate::dat::names::Names::load(&index, crate::dat::lang::files()) {
                 rt.set_names(std::sync::Arc::new(n));
             }
             run_scripted(&mut rt, &mut host, 60 * 60);
@@ -3760,6 +3764,42 @@ mod tests {
             log.iter().filter(|e| matches!(e, Effect::ActorFade { .. })).count()
         };
         let (with, without) = (fades(true), fades(false));
+        assert!(with > 0 && without == 0, "{with} {without}");
+    }
+
+    /// Op 0x46 (FUN_100b6440 0x100b6454) with our own model not up (+0x120 bit 9): no sub runs and the op is passed as
+    /// 2 bytes, so sub 2's operand (here an event_end) is the next op. With the model sub 2 is 4 bytes.
+    #[test]
+    fn follow_camera_op_needs_our_model() {
+        struct Modelless(Scripted);
+        impl Host for Modelless {
+            fn effect(&mut self, e: Effect) {
+                self.0.effect(e)
+            }
+            fn modelled(&self, _actor: u32) -> bool {
+                false
+            }
+        }
+        // follow_camera 2 (query into the operand's variable); scheduler guard 1; event_end.
+        let code = vec![0x46, 0x02, 0x21, 0x00, 0x5f, 0x01, 0x21, 0x00];
+        let actor = 0x010e_601b;
+        let guards = |modelled: bool| {
+            let blocks = vec![event::Block { actor, events: vec![(1, 0)], consts: vec![], code: code.clone() }];
+            let start = Start { zone: 230, event: 1, target: actor, ..Default::default() };
+            let mut host = Modelless(Scripted::new(&[]));
+            if modelled {
+                let mut rt = Runtime::start(blocks, None, start, Memory::default(), &mut host.0);
+                run_scripted(&mut rt, &mut host.0, 60).expect("finished");
+            } else {
+                let mut rt = Runtime::start(blocks, None, start, Memory::default(), &mut host);
+                for _ in 0..60 {
+                    rt.tick(&mut host, 1.0);
+                }
+                assert!(rt.done(), "the operand's event_end ran");
+            }
+            host.0.log.iter().filter(|e| matches!(e, Effect::Op { op: 0x5f, .. })).count()
+        };
+        let (with, without) = (guards(true), guards(false));
         assert!(with > 0 && without == 0, "{with} {without}");
     }
 

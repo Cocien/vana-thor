@@ -898,7 +898,7 @@ pub fn topbar_shot(
             gu.open_ticks = 0.0;
             if let Some(it) = crate::dat::DatIndex::open(&cfg.ffxi_dir())
                 .ok()
-                .and_then(|i| crate::dat::items::Items::load(&i, crate::dat::items::Lang::En).ok())
+                .and_then(|i| crate::dat::items::Items::load(&i, crate::dat::lang::files()).ok())
                 .and_then(|t| t.item(id))
             {
                 let aug = gu.aug_ctx();
@@ -994,6 +994,8 @@ pub fn topbar_shot(
                     if f[0] == "extras" { super::settings::Kind::Extras } else { super::settings::Kind::Settings };
                 let mut s = super::settings::SettingsUi::open_kind(&cfg, [width, height], kind);
                 s.in_game = true;
+                // The shot's adapter says nothing of the player's: Enhanced Graphics' pages show unless FFXI_EG_GATED.
+                s.enhanced = std::env::var_os("FFXI_EG_GATED").is_none();
                 s.gpus = crate::render::adapter_names(
                     &wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()),
                     None,

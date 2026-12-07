@@ -19,8 +19,28 @@ impl Request {
         let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let label: String = label.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
         let name = if label.is_empty() { t.to_string() } else { format!("{t}-{label}") };
-        Request { dir: crate::config::data_dir().join("captures").join(name), frames: frames.clamp(1, 240), index: 0 }
+        Request {
+            dir: reserve(&crate::config::data_dir().join("captures"), &name),
+            frames: frames.clamp(1, 240),
+            index: 0,
+        }
     }
+}
+
+/// A folder name of its own under `parent`: `name`, else `name`-2, -3.. when a capture in the same second has it
+/// (on disk, or handed out this run and not written yet). Nothing is made here: the writer makes it with the first
+/// frame, so a capture that never starts (upscaling off, a logout first) leaves no empty folder.
+fn reserve(parent: &std::path::Path, name: &str) -> PathBuf {
+    static GIVEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+    for n in 1u32..1000 {
+        let dir = if n == 1 { parent.join(name) } else { parent.join(format!("{name}-{n}")) };
+        if !dir.exists() && !given.contains(&dir) {
+            given.push(dir.clone());
+            return dir;
+        }
+    }
+    parent.join(name)
 }
 
 struct Image {
@@ -163,6 +183,20 @@ pub fn finish(gpu: &Gpu, p: Pending) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::f16_to_f32;
+
+    /// Two captures in the same second get folders of their own, a folder already on disk is skipped, and nothing
+    /// is made before the first frame is written.
+    #[test]
+    fn same_second_captures_kept_apart() {
+        let parent = std::env::temp_dir().join(format!("vana-capture-test-{}", std::process::id()));
+        let a = super::reserve(&parent, "100-x");
+        let b = super::reserve(&parent, "100-x");
+        assert_eq!((a.clone(), b), (parent.join("100-x"), parent.join("100-x-2")));
+        assert!(!a.exists());
+        std::fs::create_dir_all(parent.join("100-y")).unwrap();
+        assert_eq!(super::reserve(&parent, "100-y"), parent.join("100-y-2"));
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 
     #[test]
     fn halves() {

@@ -49,6 +49,9 @@ pub struct Mods {
     pub top: usize,
     /// The modern page's file picker, while open.
     pub browse: Option<Browse>,
+    /// The material pack's version when it is installed (`<data>/materials`; "" without the catalogue's mark). It is
+    /// not a DAT pack in `mods`, so the DATs page lists it apart, after them.
+    pub materials: Option<String>,
 }
 
 /// Rows shown at once (a page of 296 px from y 36, 34 px apart).
@@ -153,6 +156,7 @@ impl Mods {
             error: None,
             top: 0,
             browse: None,
+            materials: installed_materials(),
         }
     }
 
@@ -181,6 +185,7 @@ impl Mods {
             error: None,
             top: 0,
             browse: None,
+            materials: None,
         }
     }
 
@@ -401,6 +406,15 @@ impl Mods {
         archives.chain(listed).chain(all).collect()
     }
 
+    /// The heading a catalogue lists mod `id` under: the standard list's, else a server list's (none: neither has one).
+    pub fn category_of(&self, id: &str) -> Option<&str> {
+        [&self.entries, &self.server_entries]
+            .into_iter()
+            .flat_map(|l| l.iter())
+            .find(|(e, _)| e.id.eq_ignore_ascii_case(id) && !e.category.trim().is_empty())
+            .map(|(e, _)| e.category.trim())
+    }
+
     /// The standard Lua mods by name: each entry's place in `entries`.
     fn standard_at(&self) -> Vec<usize> {
         let mut at: Vec<usize> = (0..self.entries.len()).filter(|&k| self.entries[k].0.kind == "lua").collect();
@@ -616,6 +630,7 @@ impl Mods {
                     .any(|e| e.0.id == slug && e.0.kind == "materials")
                 {
                     crate::material::reopen();
+                    self.materials = installed_materials();
                 } else if !mods.iter().any(|m| m.name == slug) {
                     mods.insert(0, ModRef::new(slug, true));
                 }
@@ -694,6 +709,45 @@ impl Mods {
                 self.top = i + 1 - VISIBLE;
             }
         }
+    }
+}
+
+/// The installed material pack's version (catalogue::installed), if there is one.
+fn installed_materials() -> Option<String> {
+    catalogue::installed(&crate::config::data_dir(), catalogue::MATERIALS)
+}
+
+impl Mods {
+    /// The material pack uninstalled: its folder moved aside at once (so the pack opened again finds none) and deleted
+    /// off the UI thread; the catalogue rows offer it again. False when it is not installed, or is being updated.
+    pub fn remove_materials(&mut self) -> bool {
+        let root = crate::config::data_dir();
+        let dir = root.join(catalogue::MATERIALS);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let gone = root.join(format!(".{}-removed-{stamp}", catalogue::MATERIALS));
+        // Not while it is being updated: the new copy would be put back after.
+        let busy = self.installing.as_ref().is_some_and(|i| i.0 == catalogue::MATERIALS)
+            || self.queue.iter().any(|id| id == catalogue::MATERIALS);
+        if self.materials.is_none() || busy || !dir.is_dir() {
+            return false;
+        }
+        if let Err(e) = std::fs::rename(&dir, &gone) {
+            log::warn!("mods: removing {}: {e}", dir.display());
+            return false;
+        }
+        std::thread::spawn(move || match std::fs::remove_dir_all(&gone) {
+            Err(e) => log::warn!("mods: removing {}: {e}", gone.display()),
+            Ok(()) => log::info!("mods: removed {}", dir.display()),
+        });
+        crate::material::reopen();
+        self.materials = None;
+        for e in self.entries.iter_mut().filter(|e| e.0.kind == "materials") {
+            e.1 = catalogue::entry_status(&e.0, catalogue::Source::Standard, &[]);
+        }
+        for e in self.server_entries.iter_mut().filter(|e| e.0.kind == "materials") {
+            e.1 = catalogue::entry_status(&e.0, catalogue::Source::Server, &self.server_keys);
+        }
+        true
     }
 }
 
@@ -837,5 +891,24 @@ mod tests {
         assert!(m.update("a"));
         assert_eq!(m.queue, ["a"]);
         assert!(!m.update("b"));
+    }
+
+    /// A mod's category comes from the standard list, else a server list, by id in any case; a blank one is none.
+    #[test]
+    fn category_from_the_lists() {
+        let with = |id: &str, cat: &str| {
+            let mut e = entry(id, "lua");
+            e.category = cat.into();
+            (e, Some(false))
+        };
+        let mut m = Mods::empty();
+        m.entries = vec![with("hotbar", "Macros & Controls"), with("blank", " ")];
+        m.server_entries = vec![with("hotbar", "Server Pick"), with("srv", "Server Mods")];
+        assert_eq!(m.category_of("Hotbar"), Some("Macros & Controls"));
+        assert_eq!(m.category_of("srv"), Some("Server Mods"));
+        assert_eq!(m.category_of("blank"), None);
+        assert_eq!(m.category_of("none"), None);
+        m.entries.push((entry("timers", "lua"), Some(false)));
+        assert_eq!(m.category_of("timers"), None);
     }
 }

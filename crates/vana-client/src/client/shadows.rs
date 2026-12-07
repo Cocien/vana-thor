@@ -4,7 +4,7 @@
 use super::ground::Ground;
 use crate::render::shadow::MAX_CASTERS;
 use glam::Vec3;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What the actor loop gathers per drawn skinned actor: its drawn position, box corners (world), the farthest
 /// corner's view depth.
@@ -90,12 +90,24 @@ pub fn mode(c: &Ctx, id: u32, s: &Seen, eye: Vec3) -> Option<u8> {
         _ if id == me => (!(c.has)(me | ANIMAL)).then_some(1),
         // FUN_100cbde0: our chair a silhouette, others' chairs none.
         _ if id == me | ANIMAL || id == me | ROD || id == me | CHAIR => Some(1),
-        _ if id & (ROD | AURA | CHAIR) != 0 => None,
+        _ if id & (ROD | AURA | CHAIR) != 0 || matches!(id, super::area::RING | super::area::GEO) => None,
         _ if id & ANIMAL != 0 => blob(),
         // Others' riders have none.
         _ if (c.has)(id | ANIMAL) => None,
         _ => blob(),
     }
+}
+
+/// The actors whose shadow is a Dynamic one this frame (drawn into the characters' map or a lamp's), so they take no
+/// retail shadow, with each one's rider or mount added while that one is not drawn into the maps itself (`unmapped`:
+/// under half its alpha or its textures not yet in) (ours, not retail: retail has no Dynamic shadows). The mount fades
+/// in as the rider mounts and out as it gets off, and the retail silhouette it took then lay under the rider's Dynamic
+/// shadow, the two stacked. A partner left out for where it stands (the map's edge, a lamp, a lit area) keeps retail's.
+pub fn with_pairs(mut dynamic: HashSet<u32>, unmapped: impl Fn(u32) -> bool) -> HashSet<u32> {
+    use super::ride::ANIMAL;
+    let partners: Vec<u32> = dynamic.iter().map(|id| id ^ ANIMAL).filter(|p| unmapped(*p)).collect();
+    dynamic.extend(partners);
+    dynamic
 }
 
 /// This frame's casters among the drawn actors `seen`: (id, mode, what was seen), ours first then nearest, the
@@ -128,12 +140,14 @@ pub fn modes(c: &Ctx, seen: &HashMap<u32, Seen>, eye: Vec3) -> Vec<(u32, u8, See
     list
 }
 
-/// The casters to draw: `modes` of the actors drawn this frame (`actors`), their light slots and layers.
+/// The casters to draw: `modes` of the actors drawn this frame (`actors`), their light slots and layers. `down`: the
+/// actors whose class lights their shadow straight down (CXiMannequinActor's +0x404, FUN_100ab680).
 pub fn casters<'a>(
     slots: &mut Slots,
     ground: &Ground,
     modes: Vec<(u32, u8, Seen)>,
     actors: &HashMap<u32, &'a crate::render::ActorGpu>,
+    down: &dyn Fn(u32) -> bool,
 ) -> Vec<crate::render::shadow::Caster<'a>> {
     let list: Vec<(u32, u8, Seen)> = modes.into_iter().filter(|m| actors.contains_key(&m.0)).collect();
     let ids: Vec<u32> = list.iter().map(|l| l.0).collect();
@@ -155,6 +169,8 @@ pub fn casters<'a>(
                 lights: actors.get(&id).map_or([0; 4], |a| a.lights),
                 state,
                 fresh,
+                down: down(id),
+                area: actors.get(&id).map_or(0, |a| a.area),
                 cells: (m != 2).then(|| ground.decal_range(s.pos)).flatten(),
                 actor: if m == 1 { actors.get(&id).copied() } else { None },
                 layer,
@@ -178,6 +194,19 @@ pub fn kage_texture(index: &crate::dat::DatIndex) -> Option<crate::dat::zone::Te
 #[cfg(test)]
 mod tests {
     use super::Slots;
+
+    #[test]
+    fn rider_and_mount_go_together() {
+        use crate::client::ride::ANIMAL;
+        let set = |ids: &[u32]| ids.iter().copied().collect::<std::collections::HashSet<u32>>();
+        let fading = |id: u32| id == 7 | ANIMAL || id == 9;
+        // The rider in the map takes its fading mount with it, and the other way round.
+        assert_eq!(super::with_pairs(set(&[7]), fading), set(&[7, 7 | ANIMAL]));
+        assert_eq!(super::with_pairs(set(&[9 | ANIMAL]), fading), set(&[9, 9 | ANIMAL]));
+        // A partner drawn in full but left out for where it stands keeps retail's shadow; others stay as they are.
+        assert_eq!(super::with_pairs(set(&[11, 13 | ANIMAL]), fading), set(&[11, 13 | ANIMAL]));
+        assert!(super::with_pairs(set(&[]), fading).is_empty());
+    }
 
     #[test]
     fn slots_kept_and_freed() {

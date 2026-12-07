@@ -42,19 +42,24 @@ const SUB_COLOURS: usize = 2;
 pub(super) const DATS_HELP: &str = "DAT packs: textures and other game files laid over the game's. Installed: turn each on or off, order them (the higher wins), uninstall. Available: the packs found in the Downloads folder and in the catalogue.";
 
 /// A topic page's line: a small heading, retail's setting (its Config page and first control), ours (its row's
-/// label in client/settings.rs), or a button opening a page of SUBS.
+/// label in client/settings.rs), a button opening a page of SUBS, or a line of text shown only where the adapter can't
+/// run Enhanced Graphics.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Item {
     Head(&'static str),
     Retail(&'static str, u16),
     Ours(&'static str),
     Open(usize),
+    NoEnhanced,
 }
-use Item::{Head, Open, Ours, Retail};
+use Item::{Head, NoEnhanced, Open, Ours, Retail};
+
+/// Enhanced Graphics' group: the last pages of PAGES, left out where the adapter can't run it (crate::enhanced).
+const ENHANCED: &str = "Enhanced Graphics";
 
 /// The topic pages: (group, name, lines). Every retail setting of the old list and every row of ours has one place
 /// (the test `every_setting_has_a_page`).
-const PAGES: [(&str, &str, &[Item]); 14] = [
+const PAGES: [(&str, &str, &[Item]); 17] = [
     (
         "Game",
         "Gameplay",
@@ -108,6 +113,7 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
         "Graphics",
         "Display",
         &[
+            NoEnhanced,
             Head("Window"),
             Ours("Window Mode"),
             Ours("Resolution"),
@@ -135,32 +141,15 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Ours("Textures"),
             Ours("2-D Mapping"),
             Ours("Fonts"),
-            Ours("Material Maps"),
             Ours("MIP Mapping"),
             Ours("Anisotropic Filtering"),
-            Head("Edges & Stability"),
-            Ours("Anti-aliasing"),
+            Head("Scaling & Stability"),
             Ours("Upscaling"),
             Ours("Upscaling Sharpness"),
-            Ours("Neural Rendering"),
             Ours("Graphics Stabilization"),
         ],
     ),
-    (
-        "Graphics",
-        "Lighting & Shadows",
-        &[
-            Head("Lights"),
-            Ours("Lamp Lights"),
-            Ours("Light Shading"),
-            Ours("Bump Mapping"),
-            Head("Shadows"),
-            Ours("Character Shadows"),
-            Retail("conf3win", 6),
-            Ours("Shadow Quality"),
-            Ours("Ambient Occlusion"),
-        ],
-    ),
+    ("Graphics", "Lighting", &[Head("Lights"), Ours("Bump Mapping"), Head("Shadows"), Retail("conf3win", 6)]),
     (
         "Graphics",
         "Characters & World",
@@ -171,21 +160,13 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Retail("conf6win", 4),
             Retail("conf6win", 2),
             Head("World"),
-            Ours("Draw Distance"),
             Retail("conf6win", 1),
             Retail("conf3win", 9),
             Retail("conf12wi", 13),
-        ],
-    ),
-    (
-        "Graphics",
-        "Effects & Colour",
-        &[
-            Head("World"),
             Ours("Environment Animation"),
-            Ours("Colour Grading"),
             Head("Effects"),
             Retail("conf12wi", 1),
+            Ours("Calm Flashes"),
             Open(SUB_EFFECTS),
         ],
     ),
@@ -198,6 +179,10 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Retail("conf2win", 4),
             Ours("Music Volume"),
             Ours("Sound Effects Volume"),
+            Head("Mixer"),
+            Ours("World Effects Volume"),
+            Ours("Ambient Volume"),
+            Ours("Interface Volume"),
             Head("Output"),
             Ours("Sound"),
             Ours("Sound Effect Channels"),
@@ -250,10 +235,117 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Retail("conf4", 3),
             Head("Network"),
             Ours("Send Rate"),
+            Ours("Mod Automation on PlayOnline"),
         ],
     ),
     ("System", "Mods", &[]),
+    (
+        ENHANCED,
+        "Lighting & Shadows",
+        &[
+            Head("Quality"),
+            Ours("Graphics Quality"),
+            Head("Lights"),
+            Ours("Lighting"),
+            Ours("Indirect Light"),
+            Head("Shadows"),
+            Ours("Shadows"),
+            Ours("Night Shadows"),
+            Ours("Ambient Occlusion"),
+            Head("Surfaces"),
+            Ours("Reflections"),
+            Ours("Material Maps"),
+            Ours("PS2 Accuracy"),
+        ],
+    ),
+    (
+        ENHANCED,
+        "Effects",
+        &[
+            Head("Scene"),
+            Ours("Bloom"),
+            Ours("Fog"),
+            Ours("Volumetric Fog"),
+            Ours("Light Shafts"),
+            Ours("Depth of Field"),
+            Ours("Wet Ground"),
+            Head("Picture"),
+            Ours("Colour Grading"),
+            Ours("Tone Mapping"),
+            Ours("Exposure"),
+            Ours("White Point"),
+            Ours("Anti-aliasing"),
+            Ours("Neural Rendering"),
+            Head("World"),
+            Ours("Grass"),
+            Ours("Grass Height"),
+            Ours("Grass Width"),
+            Ours("Grass Range"),
+            Ours("Water"),
+            Ours("Draw Distance"),
+            Ours("Character Distance"),
+            Ours("Voyage Distance"),
+            Ours("Model Detail"),
+        ],
+    ),
+    (
+        ENHANCED,
+        "Weather",
+        &[
+            Head("Weather Particles"),
+            Ours("Weather Particles"),
+            Head("Kinds"),
+            Ours("Embers"),
+            Ours("Dust & Sand"),
+            Ours("Wind"),
+            Ours("Snow"),
+            Ours("Aurora Motes"),
+            Ours("Gloom Ash"),
+            Head("Sky"),
+            Ours("Sky"),
+            Ours("Cloud Amount"),
+            Ours("Cloud Speed"),
+            Ours("Cloud Shadows"),
+        ],
+    ),
+    (
+        ENHANCED,
+        "Grass Library",
+        &[
+            Head("Grass Plants"),
+            Ours("Blades"),
+            Ours("La Theine Grass"),
+            Ours("Sarutabaruta Grass"),
+            Ours("Sarutabaruta [S] Grass"),
+            Ours("Windurst Grass"),
+            Ours("Beadeaux Grass"),
+            Ours("Riverne Grass"),
+            Ours("Ghoyu's Straw"),
+            Ours("Promyvion Grass"),
+            Head("Tall Grass"),
+            Ours("Altepa Reeds"),
+            Ours("Yhoator Reeds"),
+            Ours("Aydeewa Reeds"),
+            Ours("Batallia [S] Barley"),
+            Ours("Ronfaure [S] Oats"),
+            Head("Leaves & Weeds"),
+            Ours("Yuhtunga Leaves"),
+            Ours("Giddeus Fronds"),
+            Ours("Giddeus Spears"),
+            Ours("Boyahda Sprouts"),
+            Ours("Caedarva Weeds"),
+            Ours("Teriggan Brush"),
+            Ours("Ronfaure Shoots"),
+        ],
+    ),
 ];
+
+/// How many of PAGES the list shows: Enhanced Graphics' only on an adapter that runs it (the open Settings' word, else
+/// the running device's).
+fn pages_shown(s: Option<&SettingsUi>) -> usize {
+    let enhanced = s.map_or_else(|| crate::enhanced::Caps::running().enhanced, |s| s.enhanced);
+    if enhanced { PAGES.len() } else { PAGES.iter().take_while(|p| p.0 != ENHANCED).count() }
+}
 
 /// The entry that opens the Controller window (modern/padwin.rs) rather than a page; its lines stay for the search.
 const CONTROLLER: &str = "Controller";
@@ -309,6 +401,7 @@ fn lines_of(items: &[Item], s: Option<&SettingsUi>) -> Vec<Line> {
                 Some(o) => Line { item, shape: None, ours: Some(o), retail: s.is_some_and(|s| s.retail(label)) },
                 None => continue,
             },
+            NoEnhanced if s.is_none_or(|s| s.enhanced) => continue,
             _ => Line { item, shape: None, ours: None, retail: matches!(item, Open(_)) },
         };
         if matches!(item, Head(_)) && out.last().is_some_and(|l| matches!(l.item, Head(_))) {
@@ -349,6 +442,18 @@ fn view(c: &ConfigUi, s: Option<&SettingsUi>) -> Vec<Line> {
     // Retail only keeps our rows that hold a retail setting.
     if c.m_retail {
         out.retain(|l| l.retail || !matches!(l.item, Ours(_)));
+        // A heading left with nothing under it goes too (the Sound page's Mixer is all ours).
+        let mut kept: Vec<Line> = Vec::with_capacity(out.len());
+        for l in out {
+            if matches!(l.item, Head(_)) && kept.last().is_some_and(|k| matches!(k.item, Head(_))) {
+                kept.pop();
+            }
+            kept.push(l);
+        }
+        if kept.last().is_some_and(|l| matches!(l.item, Head(_))) {
+            kept.pop();
+        }
+        out = kept;
     }
     out
 }
@@ -369,7 +474,7 @@ fn matches(q: &str, name: &str, help: &str) -> bool {
 /// heading that does. Retail's words need the game's layouts (`gu`; none offscreen).
 fn find_hits(gu: Option<&GameUi>, c: &ConfigUi, v: &Values, s: Option<&SettingsUi>, q: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
-    for (p, page) in PAGES.iter().enumerate() {
+    for (p, page) in PAGES.iter().enumerate().take(pages_shown(s)) {
         let mut head = false;
         for (i, &item) in page.2.iter().enumerate() {
             let hit = match item {
@@ -386,6 +491,7 @@ fn find_hits(gu: Option<&GameUi>, c: &ConfigUi, v: &Values, s: Option<&SettingsU
                 },
                 Ours(label) => s.and_then(|s| s.item(label)).is_some_and(|(_, help)| matches(q, label, &help)),
                 Open(sub) => matches(q, SUBS[sub].0, SUBS[sub].2),
+                NoEnhanced => continue,
             };
             if hit || head {
                 out.push((p, i));
@@ -415,7 +521,8 @@ pub fn finding(w: &World) -> bool {
 /// The search's typed text, Backspace, Escape and Ctrl+R (Retail only) while the Settings window shows a topic page.
 /// True when it took them (the game then sees none).
 pub fn find_events(w: &mut World, events: &[egui::Event]) -> bool {
-    if !find_open(w) {
+    // The Controller window opened over it takes the keys (its Escape closes its own dropdown or itself).
+    if !find_open(w) || super::padwin::takes_keys(w) {
         return false;
     }
     let Some(c) = w.config.as_mut() else { return false };
@@ -435,6 +542,12 @@ pub fn find_events(w: &mut World, events: &[egui::Event]) -> bool {
                     c.m_find = None;
                 }
                 c.m_row = 0;
+                took = true;
+            }
+            // An open dropdown's list closes first; the next Escape clears the search.
+            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }
+                if c.m_find.is_some() && kit::close_dropdown() =>
+            {
                 took = true;
             }
             egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } if c.m_find.is_some() => {
@@ -457,7 +570,7 @@ pub fn find_events(w: &mut World, events: &[egui::Event]) -> bool {
 
 /// The lines the cursor stops on (all but the headings).
 fn stop_lines(all: &[Line]) -> Vec<&Line> {
-    all.iter().filter(|l| !matches!(l.item, Head(_))).collect()
+    all.iter().filter(|l| !matches!(l.item, Head(_) | NoEnhanced)).collect()
 }
 
 /// A topic page's stops: retail's as its page had them, ours as our page, a button for a page opened from here.
@@ -471,11 +584,42 @@ fn topic_stops(c: &ConfigUi, v: &Values, all: &[Line], sw: f32) -> Vec<Stop> {
                     Stop::Value { n: bs.len(), at: bs.iter().position(|b| b.1).unwrap_or(0), slider: false, off: 0 }
                 }
                 settings::VCtl::Slider { n, at, .. } => Stop::Value { n: *n, at: *at, slider: true, off: 0 },
+                settings::VCtl::Choice { labels, at, drop, .. } => choice_stop(labels, *at, *drop),
                 settings::VCtl::Actions(bs) => Stop::Buttons { n: bs.len(), off: 0, pair: None },
             },
             _ => Stop::Buttons { n: 1, off: 0, pair: None },
         })
         .collect()
+}
+
+/// A choice of ours set by stop: Left / Right step it, round the ends for a picker, held at them for a dropdown (a
+/// long list, Resolution's say, is not walked round).
+fn choice_stop(labels: &[String], at: usize, drop: bool) -> Stop {
+    Stop::Value { n: labels.len(), at, slider: drop, off: 0 }
+}
+
+/// A row of ours that is a choice: its heading over a ◀ Value ▶ picker or a dropdown. The option taken and the
+/// block's rect.
+#[allow(clippy::too_many_arguments)]
+fn ours_choice(
+    ui: &mut Ui,
+    m: &super::Modern,
+    label: &str,
+    labels: &[String],
+    at: usize,
+    shown: &str,
+    drop: bool,
+    focus: bool,
+    follow: bool,
+) -> (Option<usize>, Rect) {
+    kit::setting(ui, m, label, focus, true, follow, |ui| {
+        if drop { kit::dropdown(ui, m, labels, shown, at) } else { kit::picker(ui, m, labels, at, 0, false) }
+    })
+}
+
+/// Buttons rows of ours as a picker's options: their captions and the one held.
+fn held(bs: &[(String, bool)]) -> (Vec<String>, usize) {
+    (bs.iter().map(|b| b.0.clone()).collect(), bs.iter().position(|b| b.1).unwrap_or(0))
 }
 
 /// What the mouse or a key did on a topic page: stop `k`'s option or slider stop `x` (`click`: by the pointer, so a
@@ -592,6 +736,11 @@ fn topic_page(
             group_head(ui, m, h, i == 0);
             continue;
         }
+        if l.item == NoEnhanced {
+            ui.label(egui::RichText::new(settings::NO_ENHANCED).size(m.theme.small).color(m.theme.color("muted")));
+            ui.add_space(4.0);
+            continue;
+        }
         let on = focus == Some(k);
         let r = match (&l.shape, &l.ours, l.item) {
             (Some(sh), ..) => {
@@ -608,18 +757,22 @@ fn topic_page(
             }
             (_, Some((row, _)), _) => match &row.ctl {
                 settings::VCtl::Buttons(bs) => {
-                    kit::setting(ui, m, &row.label, on, true, follow, |ui| {
-                        let labels: Vec<String> = bs.iter().map(|b| b.0.clone()).collect();
-                        if let Some(x) =
-                            kit::choice(ui, m, &labels, bs.iter().position(|b| b.1).unwrap_or(usize::MAX), 0)
-                        {
-                            *pick = Some(Pick::Set(k, x, false));
-                        }
-                    })
-                    .1
+                    let (labels, at) = held(bs);
+                    let (x, r) = ours_choice(ui, m, &row.label, &labels, at, "", false, on, follow);
+                    if let Some(x) = x {
+                        *pick = Some(Pick::Set(k, x, false));
+                    }
+                    r
                 }
                 settings::VCtl::Slider { n, at, shown } => {
                     let (x, r) = kit::slider_setting(ui, m, &row.label, on, follow, *n, *at, shown);
+                    if let Some(x) = x {
+                        *pick = Some(Pick::Set(k, x, true));
+                    }
+                    r
+                }
+                settings::VCtl::Choice { labels, at, shown, drop } => {
+                    let (x, r) = ours_choice(ui, m, &row.label, labels, *at, shown, *drop, on, follow);
                     if let Some(x) = x {
                         *pick = Some(Pick::Set(k, x, true));
                     }
@@ -693,6 +846,7 @@ fn topic_detail(gu: Option<&GameUi>, c: &ConfigUi, v: &Values, all: &[Line], k: 
     for l in all {
         match l.item {
             Head(h) => page = h,
+            NoEnhanced => {}
             _ if n == k => {
                 let retail = l.retail;
                 let name = match (&l.shape, &l.ours, l.item) {
@@ -1012,7 +1166,8 @@ fn native_stops(c: &ConfigUi, v: &Values, all: &[Shape], sw: f32) -> Vec<Stop> {
                 Stop::Value {
                     n: ((hi - lo) / step) as usize + 1,
                     at: ((v.get_i(id).clamp(lo, hi) - lo) / step) as usize,
-                    slider: true,
+                    // The aspect ratios are a picker of names (native_row): Enter steps them on, round the ends.
+                    slider: !aspect(id),
                     off: 0,
                 }
             }
@@ -1033,6 +1188,11 @@ fn native_stops(c: &ConfigUi, v: &Values, all: &[Shape], sw: f32) -> Vec<Stop> {
             _ => Stop::Buttons { n: 1, off: c.off(s.menu, s.ctls[0].0, sw) as u64, pair: None },
         })
         .collect()
+}
+
+/// Retail's 3D aspect sliders (Misc. 2 0x43, the title's 0xab): a list of named shapes, drawn as a picker.
+fn aspect(id: u16) -> bool {
+    matches!(id, 0x43 | 0xab)
 }
 
 /// A native setting's option `x` taken, or its slider set to stop `x`.
@@ -1108,6 +1268,7 @@ fn ours_stops(v: &settings::View, skip: usize) -> Vec<Stop> {
             Stop::Value { n: bs.len(), at: bs.iter().position(|b| b.1).unwrap_or(0), slider: false, off: 0 }
         }
         settings::VCtl::Slider { n, at, .. } => Stop::Value { n: *n, at: *at, slider: true, off: 0 },
+        settings::VCtl::Choice { labels, at, drop, .. } => choice_stop(labels, *at, *drop),
         settings::VCtl::Actions(bs) => Stop::Buttons { n: bs.len(), off: 0, pair: None },
     });
     tabs.into_iter().chain(rows).collect()
@@ -1179,9 +1340,11 @@ fn mods_stops(s: &SettingsUi, cat: &ModsCatalogue) -> Vec<Stop> {
     } else {
         out.push(Stop::Tabs { n: 2, at: s.m_dat_tab.min(1) });
         if s.m_dat_tab == 0 {
+            // The material pack's row (last) has no place in the packs' order: no up / down there, nor down onto it.
+            let mat = s.material_at();
             out.extend((0..n).map(|i| Stop::Buttons {
                 n: 4,
-                off: ((i == 0) as u64) << 1 | ((i + 1 == n) as u64) << 2,
+                off: ((i == 0 || mat == Some(i)) as u64) << 1 | ((i + 1 == n || mat == Some(i + 1)) as u64) << 2,
                 pair: Some(1),
             }));
         } else {
@@ -1358,7 +1521,7 @@ fn ours_act(s: &mut SettingsUi, v: &settings::View, act: kit::Act, at: At, skip:
             let row = r + 1 - first;
             match v.rows.get(row - 1).map(|r| &r.ctl) {
                 Some(settings::VCtl::Buttons(_)) => s.m_click(row, x),
-                Some(settings::VCtl::Slider { .. }) => s.m_slide(row, x, false),
+                Some(settings::VCtl::Slider { .. } | settings::VCtl::Choice { .. }) => s.m_slide(row, x, false),
                 Some(settings::VCtl::Actions(_)) | None => {}
             }
         }
@@ -1531,22 +1694,22 @@ fn native_row(
 ) -> (Option<Got>, Rect) {
     let mut got = None;
     let r = match (s.ctls[0].1, stop) {
+        // The aspect ratios: named shapes, not a range, so a picker of their names (retail's text under its slider).
+        (Ctl::Slider(id, ..), Stop::Value { at, .. }) if aspect(id) => {
+            let names: Vec<String> =
+                configui::ASPECTS.iter().map(|a| a.0.trim_matches(['(', ')']).to_string()).collect();
+            let (x, r) = kit::setting(ui, m, head, focus, true, follow, |ui| kit::picker(ui, m, &names, at, 0, false));
+            got = x.map(Got::Slide);
+            r
+        }
         (Ctl::Slider(id, ..), Stop::Value { n, at, .. }) => {
-            // The aspect ratios by name, as retail's text under the slider.
-            let val = v.get_i(id);
-            let shown = match id {
-                0x43 | 0xab => configui::ASPECTS
-                    .get(val.max(0) as usize)
-                    .map_or(String::new(), |a| a.0.trim_matches(['(', ')']).to_string()),
-                _ => val.to_string(),
-            };
-            let (x, r) = kit::slider_setting(ui, m, head, focus, follow, n, at, &shown);
+            let (x, r) = kit::slider_setting(ui, m, head, focus, follow, n, at, &v.get_i(id).to_string());
             got = x.map(Got::Slide);
             r
         }
         (_, Stop::Value { at, off, .. }) => {
             kit::setting(ui, m, head, focus, true, follow, |ui| {
-                got = kit::choice(ui, m, labels, at, off).map(Got::Opt);
+                got = kit::picker(ui, m, labels, at, off, false).map(Got::Opt);
                 // keylayou (Misc. 2's Compact 1): the functions the compact keyboard picture shows and their keys.
                 if s.menu == "conf6win" && s.ctls.iter().any(|(k, _)| *k == 6) && v.get(0x42) == 1 {
                     ui.add_space(4.0);
@@ -1783,13 +1946,19 @@ fn settings_page(
         let focus = open && v.row == row;
         let rect = match &r.ctl {
             settings::VCtl::Buttons(bs) => {
-                kit::setting(ui, m, &r.label, focus, true, follow, |ui| {
-                    let labels: Vec<String> = bs.iter().map(|b| b.0.clone()).collect();
-                    if let Some(c) = kit::choice(ui, m, &labels, bs.iter().position(|b| b.1).unwrap_or(usize::MAX), 0) {
-                        act.push(Do::Click(row, c));
-                    }
-                })
-                .1
+                let (labels, at) = held(bs);
+                let (c, rect) = ours_choice(ui, m, &r.label, &labels, at, "", false, focus, follow);
+                if let Some(c) = c {
+                    act.push(Do::Click(row, c));
+                }
+                rect
+            }
+            settings::VCtl::Choice { labels, at, shown, drop } => {
+                let (i, rect) = ours_choice(ui, m, &r.label, labels, *at, shown, *drop, focus, follow);
+                if let Some(i) = i {
+                    act.push(Do::Slide(row, i));
+                }
+                rect
             }
             settings::VCtl::Slider { n, at, shown } => {
                 let (i, rect) = kit::slider_setting(ui, m, &r.label, focus, follow, *n, *at, shown);
@@ -1936,7 +2105,11 @@ pub(super) fn mods_page(
     }
     if let Some((i, yes)) = s.m_remove {
         let name = s.mods_rows(false).0.get(i).map_or(String::new(), |p| p.0.clone());
-        let q = format!("Uninstall {name}? Its folder in the mods folder is deleted.");
+        let q = if s.material_at() == Some(i) {
+            format!("Uninstall {name}? The material pack is deleted.")
+        } else {
+            format!("Uninstall {name}? Its folder in the mods folder is deleted.")
+        };
         if let Some(a) = kit::yes_no(ui, m, &q, ["Yes", "No"], yes, m.theme.small) {
             act.push(ModDo::Remove(a));
         }
@@ -2043,7 +2216,9 @@ pub(super) fn mods_page(
                     Some(2) => Some(false),
                     _ => None,
                 };
-                if let Some(up) = kit::chevrons(ui, m, ("mod move", i), ch, i == 0, i + 1 == n) {
+                let mat = s.material_at();
+                let (no_up, no_down) = (i == 0 || mat == Some(i), i + 1 == n || mat == Some(i + 1));
+                if let Some(up) = kit::chevrons(ui, m, ("mod move", i), ch, no_up, no_down) {
                     act.push(ModDo::Press(st, if up { 1 } else { 2 }));
                 }
                 toggle(ui, *enabled, cur, act, st);
@@ -2389,6 +2564,9 @@ pub fn lobby_key(
     sw: f32,
 ) -> configui::Out {
     let mut out = configui::Out::default();
+    if key == egui::Key::Escape && kit::close_dropdown() {
+        return out;
+    }
     if !c.m_open {
         match entry_key(&mut c.m_entry, LOBBY.len(), key) {
             (_, true) => {
@@ -2465,7 +2643,8 @@ pub fn draw(p: &mut Panels, w: &mut World) {
         refresh_hits(Some(gu), c, &w.game, w.settings.as_ref());
     }
     let Some(c) = w.config.as_ref() else { return };
-    let entry = c.m_entry.min(PAGES.len() - 1);
+    let shown = pages_shown(w.settings.as_ref());
+    let entry = c.m_entry.min(shown - 1);
     let page = current(c);
     let m = p.m;
     let sw = w.ui_wh.0;
@@ -2507,7 +2686,7 @@ pub fn draw(p: &mut Panels, w: &mut World) {
     p.panel("window", Some(Title { icon: Some("icons/config"), text: "Settings", note: None, name: false }), NAV_W + 32.0 + page_w + 16.0 + DETAIL_W, |ui| {
         ui.horizontal_top(|ui| {
             // No page is lit while the hits of every page show.
-            nav_list(ui, m, if find.is_some() { usize::MAX } else { entry }, open && c.m_sub.is_none(), &mut click);
+            nav_list(ui, m, shown, if find.is_some() { usize::MAX } else { entry }, open && c.m_sub.is_none(), &mut click);
             ui.add_space(16.0);
             ui.vertical(|ui| {
             ui.set_width(page_w);
@@ -2701,8 +2880,13 @@ pub fn draw(p: &mut Panels, w: &mut World) {
 pub fn sample(p: &mut Panels, s: &SettingsUi) {
     let m = p.m;
     let (mut c, v) = (ConfigUi::default(), Values::default());
-    // FFXI_SHOT_FIND: another search; FFXI_SHOT_NR: Neural Rendering's row asking for NVIDIA's DLL.
+    // FFXI_SHOT_FIND: another search; FFXI_SHOT_PAGE: a page by name instead (Display, Effects); FFXI_SHOT_NR: Neural
+    // Rendering's row asking for NVIDIA's DLL.
     c.m_find = Some(std::env::var("FFXI_SHOT_FIND").unwrap_or_else(|_| "shadow".into()));
+    let shown = &PAGES[..pages_shown(Some(s))];
+    if let Some(k) = std::env::var("FFXI_SHOT_PAGE").ok().and_then(|n| shown.iter().position(|p| p.1 == n)) {
+        (c.m_find, c.m_entry) = (None, k);
+    }
     if std::env::var_os("FFXI_SHOT_NR").is_some() {
         let found = crate::client::neural::Found {
             path: "nvngx_dlssnr.dll".into(),
@@ -2719,7 +2903,8 @@ pub fn sample(p: &mut Panels, s: &SettingsUi) {
         NAV_W + 32.0 + PAGE_W + 16.0 + DETAIL_W,
         |ui| {
             ui.horizontal_top(|ui| {
-                nav_list(ui, m, usize::MAX, true, &mut None);
+                let entry = if c.m_find.is_some() { usize::MAX } else { c.m_entry };
+                nav_list(ui, m, pages_shown(Some(s)), entry, true, &mut None);
                 ui.add_space(16.0);
                 ui.vertical(|ui| {
                     ui.set_width(PAGE_W);
@@ -2759,11 +2944,11 @@ fn mods_summary(s: Option<&SettingsUi>) -> Vec<(&'static str, String)> {
 const NAV_W: f32 = 170.0;
 
 /// The pages down the left by group: the chosen one lit, a click choosing one.
-fn nav_list(ui: &mut Ui, m: &super::Modern, entry: usize, open: bool, click: &mut Option<Click>) {
+fn nav_list(ui: &mut Ui, m: &super::Modern, n: usize, entry: usize, open: bool, click: &mut Option<Click>) {
     ui.vertical(|ui| {
         ui.set_width(NAV_W);
         let mut group = "";
-        for (k, (g, label, _)) in PAGES.iter().enumerate() {
+        for (k, (g, label, _)) in PAGES.iter().enumerate().take(n) {
             if *g != group {
                 group_head(ui, m, g, k == 0);
                 group = g;
@@ -2870,6 +3055,8 @@ pub(super) fn mods_help(s: &SettingsUi, cat: &ModsCatalogue) -> String {
         st if st >= first && st - first < packs.len() && (lua || s.m_dat_tab == 0) => {
             if lua {
                 "Left / Right: ON / OFF, Settings, Uninstall. ON starts the mod at once, OFF stops it.".into()
+            } else if s.material_at() == Some(st - first) {
+                "The material pack: ON / OFF is the Material Maps setting (at the next zone load), or Uninstall.".into()
             } else {
                 "Left / Right: ON / OFF, the order (the higher pack wins), Uninstall. Takes effect on restart.".into()
             }
@@ -2910,9 +3097,13 @@ pub fn key(w: &mut World, key: egui::Key, shift: bool) -> bool {
     if !w.modern || !shown(w) {
         return false;
     }
+    // Escape closes an open dropdown's list, not the page.
+    if key == egui::Key::Escape && kit::close_dropdown() {
+        return true;
+    }
     let sw = w.ui_wh.0;
     let Some(c) = w.config.as_mut() else { return false };
-    let n = PAGES.len();
+    let n = pages_shown(w.settings.as_ref());
     if !c.m_open {
         match entry_key(&mut c.m_entry, n, key) {
             (_, true) => {
@@ -3074,19 +3265,33 @@ mod tests {
     /// The search finds settings by name, by a word of their help, and every setting under a heading it names, each
     /// under its page's name; Retail only leaves ours out.
     #[test]
+    fn retail_only_drops_the_mixer_heading() {
+        let mut s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        s.in_game = true;
+        let mut c = ConfigUi { m_entry: PAGES.iter().position(|p| p.1 == "Sound").unwrap(), ..Default::default() };
+        let has = |c: &ConfigUi, i: Item| view(c, Some(&s)).iter().any(|l| l.item == i);
+        assert!(has(&c, Head("Mixer")) && has(&c, Ours("World Effects Volume")));
+        c.m_retail = true;
+        assert!(!has(&c, Head("Mixer")) && !has(&c, Ours("Ambient Volume")));
+        assert!(has(&c, Head("Output")));
+    }
+
+    #[test]
     fn search_and_retail_only() {
         let s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
         let (mut c, v) = (ConfigUi::default(), Values::default());
         c.m_find = Some("shadow".into());
         refresh_hits(None, &mut c, &v, Some(&s));
         let items = view_items(&c);
-        assert_eq!(items[0], Head("Lighting & Shadows"));
-        for it in [Ours("Character Shadows"), Ours("Shadow Quality"), Ours("Ambient Occlusion"), Retail("conf3win", 6)]
-        {
+        assert_eq!(items[0], Head("Lighting"));
+        for it in [Retail("conf3win", 6), Head("Lighting & Shadows"), Ours("Shadows"), Ours("Ambient Occlusion")] {
             assert!(items.contains(&it), "{it:?}");
         }
         assert!(!items.contains(&Ours("Lamp Lights")));
-        // A word of the help: Lamp Lights says "lamplight", Gamma Base "brightness".
+        // A word of the help: Lighting says "lamplight", Gamma Base "brightness".
+        c.m_find = Some("lamplight".into());
+        refresh_hits(None, &mut c, &v, Some(&s));
+        assert!(view_items(&c).contains(&Ours("Lighting")));
         c.m_find = Some("brightness".into());
         refresh_hits(None, &mut c, &v, Some(&s));
         assert!(view_items(&c).contains(&Ours("Gamma Base")));
@@ -3105,13 +3310,12 @@ mod tests {
         );
         c.m_find = None;
         refresh_hits(None, &mut c, &v, Some(&s));
-        c.m_entry = PAGES.iter().position(|p| p.1 == "Lighting & Shadows").unwrap();
+        c.m_entry = PAGES.iter().position(|p| p.1 == "Lighting").unwrap();
         c.m_retail = true;
         let lines = view(&c, Some(&s));
         assert!(lines.iter().any(|l| l.item == Retail("conf3win", 6)));
-        // Of ours, only the rows that hold a retail setting stay (Lamp Lights does not).
+        // Of ours, only the rows that hold a retail setting stay.
         assert!(lines.iter().all(|l| !matches!(l.item, Ours(_)) || l.retail));
-        assert!(!lines.iter().any(|l| l.item == Ours("Lamp Lights")));
         c.m_entry = PAGES.iter().position(|p| p.1 == "Mouse & Cursor").unwrap();
         let lines = view(&c, Some(&s));
         assert!(
@@ -3170,5 +3374,31 @@ mod tests {
         assert!(matches!(all[0].item, Head("Targeting")));
         assert!(!matches!(all.last().unwrap().item, Head(_)));
         assert!(all.iter().all(|l| !matches!(l.item, Ours(_))));
+    }
+
+    /// Enhanced Graphics is the list's last group; where the adapter can't run it the list stops before it, its rows
+    /// leave the search, and the Display page says why in plain words.
+    #[test]
+    fn enhanced_group_by_adapter() {
+        let first = PAGES.iter().position(|p| p.0 == ENHANCED).unwrap();
+        assert!(PAGES[first..].iter().all(|p| p.0 == ENHANCED));
+        let display = PAGES.iter().position(|p| p.1 == "Display").unwrap();
+        let mut s = SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        assert_eq!(pages_shown(Some(&s)), PAGES.len());
+        assert!(!lines(display, Some(&s)).iter().any(|l| l.item == NoEnhanced));
+        let (mut c, v) = (ConfigUi::default(), Values::default());
+        c.m_find = Some("bloom".into());
+        refresh_hits(None, &mut c, &v, Some(&s));
+        assert!(view_items(&c).contains(&Ours("Bloom")));
+        s.enhanced = false;
+        assert_eq!(pages_shown(Some(&s)), first);
+        refresh_hits(None, &mut c, &v, Some(&s));
+        c.m_hits.0.clear();
+        refresh_hits(None, &mut c, &v, Some(&s));
+        assert!(view(&c, Some(&s)).is_empty(), "{:?}", view_items(&c));
+        let all = lines(display, Some(&s));
+        assert_eq!(all[0].item, NoEnhanced);
+        // The note is no stop: the cursor's first is still Window Mode.
+        assert_eq!(stop_lines(&all)[0].item, Ours("Window Mode"));
     }
 }

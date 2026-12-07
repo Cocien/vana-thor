@@ -867,7 +867,7 @@ mod tests {
         let mut cpu = Cloth::new(&ch.parts).unwrap();
         let mut gc = ClothGpu::new(&gpu);
         let mut st = ClothState::default();
-        // A pose region as pose_actor writes it: model matrix, two header vec4s, the bones, the identity, particles.
+        // A pose region as pose_actor writes it: model matrix, three header vec4s, the bones, the identity, particles.
         let region_len = POSE_HEAD + POSE_PER_BONE * (bones_n + 1) + 2 * MAX_CLOTH;
         let pose = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
@@ -892,7 +892,7 @@ mod tests {
             at += moved;
             let model = Mat4::from_rotation_translation(glam::Quat::from_rotation_y(0.3), at);
             let mut words: Vec<[f32; 4]> = model.to_cols_array_2d().to_vec();
-            words.extend([[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 1.0, 1.0]]);
+            words.extend([[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 1.0, 1.0], [0.0; 4]]);
             for i in 0..bones_n {
                 let b = bones.get(i).copied().unwrap_or(BoneXf::IDENTITY);
                 words.extend([b.q.to_array(), b.t.extend(0.0).to_array(), b.s.extend(0.0).to_array()]);

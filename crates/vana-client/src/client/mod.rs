@@ -1,6 +1,7 @@
 //! The windowed client: login and character select (in place of PlayOnline), then the world.
 
 mod actmotion;
+mod area;
 mod border;
 mod chair;
 mod charlnk;
@@ -45,6 +46,7 @@ mod augment;
 mod battlefield;
 mod buffs;
 mod bump;
+mod calmflash;
 mod camera;
 mod carrier;
 mod catalogue;
@@ -72,7 +74,7 @@ mod input;
 mod iteminfo;
 mod items;
 mod keepawake;
-mod lamps;
+pub mod lamps;
 mod lifts;
 mod listsearch;
 mod logwin;
@@ -85,18 +87,19 @@ pub mod neural;
 mod notes;
 mod padcfg;
 pub(crate) mod perf;
+mod photo;
 mod portrait;
 pub mod script;
 pub mod select;
 mod settings;
-mod shadows;
+pub(crate) mod shadows;
 mod ships;
 mod skillchain;
 mod subarea;
 mod suggest;
 mod swkbd;
 mod target;
-mod updater;
+pub(crate) mod updater;
 mod widescan;
 pub use lamps::Lamps;
 mod aepoints;
@@ -194,6 +197,7 @@ pub fn voyage_for_tests() -> voyage::Voyage {
 use crate::config::Config;
 use crate::dat::character::{Character as Model, Look};
 use crate::dat::{DatIndex, zone};
+use crate::lock::Locked;
 use crate::net::auth::{self, Command, Reply, Request};
 use crate::net::lobby::{Character, LEAVES_LOBBY, Lobby, MapLogin, NAME_REFUSALS, NewCharacter};
 use crate::render::{Camera, Gpu, ZoneRenderer, depth_view};
@@ -310,6 +314,11 @@ enum Task {
     Ship(Result<ships::Loaded>),
 }
 
+/// A head-look read-back key: bits 63 and 62, the actor, the attach point.
+fn look_key(id: u32, k: u16) -> u64 {
+    3 << 62 | (id as u64) << 16 | k as u64
+}
+
 /// A pick read-back key: bit 63, the actor, a bone or 0x8000 | attach point.
 fn pick_key(id: u32, k: u16) -> u64 {
     1 << 63 | (id as u64) << 16 | k as u64
@@ -388,6 +397,14 @@ fn typing_elsewhere(w: &World) -> bool {
 /// A window that has the focus or blocks targeting (FUN_101585f0's T+0x74 bit 0 / T+0x6a; ours the open windows).
 fn world_window_open(w: &World) -> bool {
     w.action_menu.is_some() || window_over_actions(w)
+}
+
+/// FUN_101585f0's window test (30261102_0: FUN_10159bc0) before the field command table: the sub-target prompt lets
+/// it run; else no window may hold the keys (the input lock count, DAT_1057876c +0x6a). The status icon list focused by
+/// key function 0x78 (Num+ / Ctrl+F, the pad's top button) holds them as any window does: there the d-pad's 0x27..0x2a
+/// move its cursor (buffs::key) and not the target (retail, as seen).
+fn field_table_open(prompt: bool, window: bool, buff_focus: bool) -> bool {
+    prompt || !(window || buff_focus)
 }
 
 /// FUN_101a33e0's tests, in its order.
@@ -507,9 +524,6 @@ fn jump(w: &mut World) {
     let _ = w.net.commands.send(NetCommand::Packet { id: 0x11D, body: b });
 }
 
-/// FUN_10096640 / FUN_100882d0: c2s 0x01A ActionID 0x14 once per zone load (LSB SendResRdy; in the Mog House it
-/// sends the moogle). Waits for the world (and our model), then outside the Mog House for SendCount KingFlag
-/// actors or 600 ticks from the zone load; in the Mog House for the room object's 20-frame count.
 /// Switches Lua mods set (client.set_option): retail's waits (on by default) and the cutscene speed.
 #[derive(Clone, Copy, Debug)]
 struct Opts {
@@ -562,27 +576,58 @@ impl Default for Opts {
     }
 }
 
+/// FUN_10096640's waits after a zone load, and what they hold back (30261102_0). The pass runs every frame; after
+/// FUN_10094190 (the load) and FUN_10093db0 (c2s 0x00C, `loaded`) it returns until DAT_104840f3 is set (`open`):
+/// outside the Mog House once the 0x00A's SendCount (u16 @0xac) is reached by the actors whose 0x00E had KingFlag
+/// (u32 @0x18 bit 16, counted once an actor: FUN_1009b550), or once DAT_10480cec, 600 ticks from the first pass, has
+/// run out (0x10096704); in the Mog House FUN_10094190 sets it with the room. Then, in the Mog House, it returns
+/// while the room object counts its 20 frames (+0x18, 0x1009676d). Past both (`pass`) come the zone-in event's
+/// start, FUN_100882d0's c2s 0x01A ActionID 0x14 (`sent`: once a zone load, when our model is up; LSB SendResRdy,
+/// which in the Mog House sends the moogle) and FUN_100983f0's c2s 0x015. The walk gate (FUN_100964f0) and the
+/// zone's fade in (FUN_1008abe0) read DAT_104840f3 alone.
 #[derive(Default)]
 struct ResRdy {
     pub sent: bool,
     send_count: u16,
     kings: HashSet<u32>,
     since: Option<Instant>,
+    loaded: bool,
+    open: bool,
+    pass: bool,
+}
+
+/// FUN_10096640 0x10096704: the wait's step for one frame with `ticks` gone since the first pass: the flag after it,
+/// and whether the pass goes on this frame. The frame the 600 ticks run out sets the flag and still returns short of
+/// the count (0x10096743).
+fn wait_step(open: bool, kings: usize, send_count: u16, ticks: f32) -> (bool, bool) {
+    if open {
+        return (true, true);
+    }
+    if kings < send_count as usize { (ticks > 600.0, false) } else { (true, true) }
 }
 
 fn res_rdy(w: &mut World) {
-    if w.res_rdy.sent || !event::zone_ready(w) {
+    if !event::zone_ready(w) {
         return;
+    }
+    // FUN_10093db0 (0x100966f7): the zone-in's c2s 0x00C, built once the zone is loaded; the net thread holds every
+    // send of ours behind it.
+    if !w.res_rdy.loaded {
+        w.res_rdy.loaded = true;
+        let _ = w.net.commands.send(NetCommand::ZoneLoaded);
     }
     let since = *w.res_rdy.since.get_or_insert_with(Instant::now);
     let ticks = since.elapsed().as_secs_f32() * 60.0;
+    let room = w.myroom.is_some();
+    let (open, on) = wait_step(w.res_rdy.open || room, w.res_rdy.kings.len(), w.res_rdy.send_count, ticks);
+    w.res_rdy.open = open;
     // Ticks of 1/60 s for the room's 20 frames (inferred).
-    let go = if w.myroom.is_some() {
-        ticks >= 20.0
-    } else {
-        w.res_rdy.kings.len() >= w.res_rdy.send_count as usize || ticks >= 600.0
-    };
-    if go {
+    if !on || room && ticks < 20.0 {
+        return;
+    }
+    w.res_rdy.pass = true;
+    // FUN_100882d0 (0x100882e2): only once our model is up (+0x120 bit 9), each frame until then.
+    if !w.res_rdy.sent && w.my_model_up() {
         w.res_rdy.sent = true;
         let body = net::action_body(w.my_id, w.my_index, 0x14);
         let _ = w.net.commands.send(NetCommand::Packet { id: 0x01A, body });
@@ -687,6 +732,10 @@ struct Entity {
     floor_noted: bool,
     /// +0x2a4: the master's ActIndex (s2c 0x067 kind 3 @0x0C; LSB sends it for our trusts), 0 none.
     master: u16,
+    /// +0x200 / +0x201 (s2c 0x067, FUN_1009cee0: kind 2 u32 @0x10 bits 21..24 / 25..28, kind 3 u8 @0x13 low nibble /
+    /// u32 @0x10 bits 28..31; 0 at the entity's start, FUN_1008a350): FUN_1009e370 keeps the battle lines and numbers
+    /// of two actors of one +0x200 group, both with +0x201 clear, from us when our +0x200 is another.
+    group: (u8, u8),
     /// +0x128 bit 29: the model's "init" ran (FUN_1008c480).
     init_done: bool,
     /// The idle / run / walk names ops 0x8c / 0xa4 / 0xa5 set (bases +0x190 / +0x19c / +0x198): a new model and a
@@ -695,9 +744,17 @@ struct Entity {
     reset_bases: bool,
     /// +0x138 bit 31 (event op 0xac sub 2 / 3): while its model is hidden its schedulers' sounds stay off.
     ev_reserved: bool,
-    /// Entity +0x145 = 0 after a despawn that came while an event held the actor (0x1009b90f / 0x10099c80): the next
-    /// update must be a full one, or the slot is reset and asked for again.
+    /// Entity +0x145 = 0 after any despawn (0x1009b90f / 0x10099c80): the next update must be a full one, or the slot
+    /// is reset and asked for again.
     awaiting_full: bool,
+    /// The despawn mark, +0x124 bit 12 (0x1009b8f6 / 0x10099c6a), which any later update for the slot clears
+    /// (0x1009b7de / 0x10099c07). The slot
+    /// stays, with its name, look and flags, until the zone changes (FUN_10093b70) or another id takes the index; the
+    /// frame pass (FUN_10096640) frees its model while no event holds it (`World::parked`).
+    despawned: bool,
+    /// A SubKind 5 / 6 / 7 despawn zeroes the look words (+0xf4, +0xfc..+0x11a, 0x1009b841..0x1009b87d): the model is not made
+    /// again from the old look, only from one an update brings.
+    look_gone: bool,
     /// +0x13c bit 0 (event op 0xac sub 4; only the entity reset clears it): 0x00E leaves its position alone, and an
     /// event end reseats it though it is reserved (FUN_100ae3f0).
     keep_event_pos: bool,
@@ -752,6 +809,10 @@ struct Entity {
     marks: net::Marks,
     female: bool,
     sub_kind: u8,
+    /// +0x1fa: a character's pet by ActIndex (0x00D @0x3c), 0 none; ours is `World::my_pet`.
+    pet: u16,
+    /// +0x2a0: a character's adventuring fellow by ActIndex (0x067 kind 2 @0x0c), 0 none; ours is `World::my_fellow`.
+    fellow: u16,
 }
 
 impl Entity {
@@ -871,7 +932,13 @@ fn lobby_text(lu: &mut GameUi, slots: &[crate::render::screens::TextSlot], help:
     for t in slots {
         match t.what {
             "help line" => lu.text(help, t.x, t.y, t.align, color),
-            w if w.starts_with("ver.") => lu.text(&format!("ver.{version}"), t.x, t.y, t.align, WHITE),
+            w if w.starts_with("ver.") => {
+                lu.text(&format!("ver.{version}"), t.x, t.y, t.align, WHITE);
+                // Ours: NVIDIA's credit where DLSS can run (render/upscale/dlss.rs), the line above.
+                if let Some(c) = crate::render::upscale::dlss::credit() {
+                    lu.text(c, t.x, t.y - 16.0, t.align, WHITE);
+                }
+            }
             _ => {}
         }
     }
@@ -1592,21 +1659,135 @@ fn first_update(known: Option<bool>, reserved: bool, complete: bool) -> FirstUpd
     }
 }
 
+/// A new slot (FUN_1008a120 / FUN_1008a350(0)) for an update's actor.
+fn new_entity(e: &net::EntityUpdate) -> Entity {
+    Entity {
+        name: String::new(),
+        pos: Vec3::ZERO,
+        kind: e.kind,
+        hpp: 100,
+        dir: 0,
+        target: Vec3::ZERO,
+        motion: e.motion,
+        ratio: 0.0,
+        last_pos: Vec3::ZERO,
+        drawn: None,
+        claim: 0,
+        mob: false,
+        index: e.index,
+        named: false,
+        plural: false,
+        slide: Vec3::ZERO,
+        remain: 0.0,
+        counter: e.counter,
+        yaw: event::rad_of(e.dir),
+        dir_seen: e.dir,
+        grounded: e.ground,
+        flags: e.status,
+        no_gauge: false,
+        no_plate: false,
+        gens_off: false,
+        mouth_off: false,
+        race: None,
+        steps_always: false,
+        steps_off: false,
+        quiet_status: false,
+        status_held: false,
+        area_frozen: None,
+        area_override: 0,
+        untargetable: false,
+        target_off: false,
+        listed_only: false,
+        unlisted: false,
+        invisible: false,
+        radar_off: false,
+        plate: net::PlateExtra::default(),
+        sync: 0,
+        monstrosity: 0,
+        mon_prefix: [0; 2],
+        mon_name: None,
+        mon_key: (0, [0; 2]),
+        sub: [0, 8, 0],
+        sub_prev: 8,
+        sub_flag: false,
+        mon_stat: 0,
+        ev_mon_stat: None,
+        idle_swap: 0.0,
+        server_y: 0.0,
+        raw_y: 0.0,
+        floor_noted: false,
+        master: 0,
+        group: (0, 0),
+        init_done: false,
+        motion_bases: Vec::new(),
+        reset_bases: false,
+        ev_reserved: false,
+        awaiting_full: false,
+        despawned: false,
+        look_gone: false,
+        keep_event_pos: false,
+        no_occlusion: false,
+        no_near_fade: false,
+        half_fade: false,
+        no_snap: e.no_snap.unwrap_or(false),
+        door: 0,
+        lift: None,
+        ship: None,
+        ship_rebuild: false,
+        active: 0.0,
+        no_bump: false,
+        model: 0,
+        appearance: None,
+        object: false,
+        face: 0,
+        spawn_fx: false,
+        shadowless: false,
+        ev_shadowless: false,
+        noblob: false,
+        hitbox: 0.0,
+        ride: Default::default(),
+        aura: Default::default(),
+        gate: 0,
+        name_ncol: 0x17,
+        marks: net::Marks::default(),
+        // FUN_1008a350: +0x124 = 0x880, bit 25 clear (female) until a mask-4 update.
+        female: true,
+        sub_kind: 0,
+        pet: 0,
+        fellow: 0,
+    }
+}
+
 /// A slot reset (FUN_1008ee30 / FUN_10092900 / FUN_1008a350(0)) as ours has it: the entity leaves any event and all it
 /// owns goes.
 fn reset_entity(w: &mut World, id: u32) {
     event::unbind(w, id);
-    drop_entity(w, id);
-}
-
-/// A despawn: the entity and all it owns go, but no event is told. Retail's despawn path (0x1009b7e4..0x1009b945)
-/// never calls FUN_1008ee30; it sets +0x124 bit 12, +0x145 = 0 and the +0x120 bit 14 hide, so an actor the VM drives
-/// that respawns mid-event is posed again.
-fn drop_entity(w: &mut World, id: u32) {
     w.forget_entity(id);
     w.actors.remove(&id);
     w.rests.remove(&id);
     w.effects.forget_actor(id);
+}
+
+/// A despawn (0x00E 0x1009b7e4..0x1009b945, 0x00D 0x10099c6a..0x10099cd2). The slot stays: the mark (+0x124 bit 12),
+/// +0x145 = 0 (`awaiting_full`) and, for an actor no event holds (+0x120 bit 8), the hide bit (+0x120 bit 14). No
+/// FUN_1008ee30, so an actor the VM drives keeps its place in the event. 0x00E also puts +0x124's sub-animation
+/// fields back to 0x880, and for SubKinds 5 / 6 / 7 clears +0x120 bit 0, +0xef with +0x12c bit 6 (`race`) and the look
+/// words. 0x00D clears +0x1fa, the player's pet index (`pet`). The model goes in the frame pass (`World::parked`).
+/// `kind`: the 0x00E's SubKind (u8 @0x30 & 7), None for an 0x00D.
+fn despawn(x: &mut Entity, kind: Option<u8>, held: bool) {
+    x.despawned = true;
+    x.awaiting_full = true;
+    if let Some(k) = kind {
+        (x.sub[0], x.sub[1], x.sub_prev) = (0, 8, 8);
+        if matches!(k, 5..=7) {
+            (x.race, x.appearance, x.look_gone) = (None, None, true);
+        }
+    } else {
+        x.pet = 0;
+    }
+    if !held {
+        x.flags |= Entity::HIDE;
+    }
 }
 
 /// FUN_10093430 from the 0x00D / 0x00E handlers: the packet's name, or for an 0x00E without one below index 0x700
@@ -1695,12 +1876,22 @@ fn ko_step(w: &mut World) {
         w.ko_open = true;
     }
     if w.homing && w.home_sent.is_none_or(|t| t.elapsed().as_secs_f32() >= 10.0) {
+        // FUN_10096c90 in Monstrosity: 600 ticks after a pick (sub 3 -> 0) mp_dead opens again while the deadline is
+        // ahead (its open hook clears +0x24, the cursor on Retry by registry flag 0x10000) and waits for a new pick;
+        // only past the deadline is the last answer sent again.
+        if w.home_sent.is_some() && !expired && monstrosity::active(w) {
+            (w.homing, w.home_sent, w.mon_dead_sel) = (false, None, 1);
+            close_for_ko(w);
+            w.ko_open = true;
+            return;
+        }
         w.home_sent = Some(Instant::now());
         let _ = w.net.commands.send(NetCommand::HomePoint(w.home_status));
     }
 }
 
-/// mp_dead's pick (+0x24 = the child): the K.O. state machine sends it at once and closes the window.
+/// mp_dead's pick (+0x24 = the child): the K.O. state machine sends it at once and closes the window *(inf: the
+/// handler FUN_101419d0 only sets +0x24)*; ko_step opens it again 10 s later if we are still down.
 fn mon_dead_pick(w: &mut World) {
     w.sounds.push(crate::audio::Ui::Select as u32);
     (w.homing, w.home_status, w.ko_open) = (true, if w.mon_dead_sel == 1 { 2 } else { 1 }, false);
@@ -1920,9 +2111,15 @@ fn push_chat_line(world: &mut World, line: String, mode: u8, kind: u8, gm: bool,
         // the tell's tone.
         let rumble = match flags {
             0 => true,
-            f if f & crate::dat::tables::CALL_NEAR != 0 => {
-                call_near(&line, (&world.name, world.pos), world.entities.values().map(|e| (e.name.as_str(), e.pos)))
-            }
+            f if f & crate::dat::tables::CALL_NEAR != 0 => call_near(
+                &line,
+                (&world.name, world.pos),
+                world
+                    .entities
+                    .iter()
+                    .filter(|(id, _)| !event::is_parked(world, **id))
+                    .map(|(_, e)| (e.name.as_str(), e.pos)),
+            ),
             _ => false,
         };
         // FUN_100380f0: one call task at a time (DAT_10463938); a call that comes while it runs makes no sound.
@@ -2027,22 +2224,70 @@ fn reply(world: &mut World) {
     world.typing = true;
 }
 
-/// Channel prefixes of key functions 0x3c, 0x38, 0x3a, 0x3e, 0xad, 0xae.
-fn chat_shortcut(k: egui::Key) -> Option<&'static str> {
-    Some(match k {
-        egui::Key::S => "/say ",
-        egui::Key::T => "/tell ",
-        egui::Key::P => "/party ",
-        egui::Key::L => "/linkshell ",
-        egui::Key::U => "/unity ",
-        egui::Key::X => "/linkshell2 ",
+/// The chat line's key functions in FUN_101af9b0's order: /say 0x3c, /linkshell 0x3e, /tell 0x38, /party 0x3a,
+/// /unity 0xad, /linkshell2 0xae, assist 0xb4. Each that fires writes the line, so the last one wins.
+const CHAT_KEYS: [u8; 7] = [0x3c, 0x3e, 0x38, 0x3a, 0xad, 0xae, 0xb4];
+
+/// A channel key function's text (FUN_101af710's table); 0xb4 has two (`assist_texts`).
+fn chat_text(id: u8) -> Option<&'static str> {
+    Some(match id {
+        0x3c => "/say ",
+        0x38 => "/tell ",
+        0x3a => "/party ",
+        0x3e => "/linkshell ",
+        0xad => "/unity ",
+        0xae => "/linkshell2 ",
         _ => return None,
     })
 }
 
+/// The channel key function `k` fires with Ctrl / Alt: its key as Key Assignment set it (World.chat_keys; S, L, T,
+/// P, U, X, Q by default), none while Key Assignment is open (flag 0x10).
+fn chat_key(w: &World, k: egui::Key) -> Option<u8> {
+    if w.config.as_ref().is_some_and(key_assigning) {
+        return None;
+    }
+    chat_key_of(w.chat_keys, input::egui_dik(k)?)
+}
+
+/// The channel key function a DIK code fires, given each one's key (CHAT_KEYS order): the last that matches.
+fn chat_key_of(keys: [u8; 7], dik: u8) -> Option<u8> {
+    CHAT_KEYS.iter().zip(keys).filter(|&(_, key)| key != 0 && key == dik).map(|(&id, _)| id).next_back()
+}
+
+/// A channel key function fired: its text before the line's body (FUN_101afb40), or the assist key's step.
+fn chat_key_fire(w: &mut World, id: u8) {
+    match chat_text(id) {
+        Some(p) => chat_prefix(w, p),
+        None => assist_key(w),
+    }
+}
+
+/// Key function 0xb4 (config 0x86, Q; entry +0x1ffc of FUN_101af710's table): two texts, "/assiste " then
+/// "/assistj " (Japanese the other way round; German and French as English only with the European flag, lang::files).
+fn assist_texts(l: crate::dat::items::Lang) -> [&'static str; 2] {
+    match l {
+        crate::dat::items::Lang::Ja => ["/assistj ", "/assiste "],
+        _ => ["/assiste ", "/assistj "],
+    }
+}
+
+/// FUN_101af4f0 with FUN_101af5b0: the text key function 0xb4 takes next. Typing in an assist mode (FUN_101b9c10:
+/// the line's mode 0xe / 0xf) steps to the other one, wrapping after the second; otherwise the last one stays.
+fn assist_step(last: u8, typing: bool, mode: u8) -> u8 {
+    if typing && matches!(mode, 0xe | 0xf) { (last + 1) % 2 } else { last }
+}
+
+/// Key function 0xb4: its text before the line's body, as FUN_101afb40 puts the other channel keys'.
+fn assist_key(world: &mut World) {
+    let mode = chatctrl::line_mode(&world.chat_input, world.chat_mode);
+    world.assist_key = assist_step(world.assist_key, world.typing, mode);
+    chat_prefix(world, assist_texts(crate::dat::lang::files())[world.assist_key as usize]);
+}
+
 fn swallow_shortcut_text(pending: &mut Option<egui::Key>, event: &egui::Event) -> bool {
     match event {
-        egui::Event::Text(text) => pending.take().is_some_and(|key| text.eq_ignore_ascii_case(key.name())),
+        egui::Event::Text(text) => pending.take().is_some_and(|key| text.eq_ignore_ascii_case(key.symbol_or_name())),
         egui::Event::Key { pressed: true, .. } => {
             *pending = None;
             false
@@ -2284,11 +2529,14 @@ fn self_entity(w: &World) -> Entity {
         raw_y: 0.0,
         floor_noted: false,
         master: 0,
+        group: (0, 0),
         init_done: false,
         motion_bases: Vec::new(),
         reset_bases: false,
         ev_reserved: false,
         awaiting_full: false,
+        despawned: false,
+        look_gone: false,
         keep_event_pos: false,
         no_occlusion: false,
         no_near_fade: false,
@@ -2316,6 +2564,8 @@ fn self_entity(w: &World) -> Entity {
         marks: net::Marks::default(),
         female: false,
         sub_kind: 0,
+        pet: 0,
+        fellow: 0,
     }
 }
 
@@ -2741,25 +2991,82 @@ fn world_hud(
     gu.set_ttf(world.opts.ttf_text);
     let (sw, sh) = (size[0] as f32, size[1] as f32);
     world.ui_wh = (sw, sh);
+    world.ptr_button = (input.pressed, input.down);
     world.battlefield.frame();
     world.lua.set_view_proj(view_proj);
     // The focused list's scroll bar and the wheel, before the windows see the press.
     // Game files from 30261102 on hold fe_main (client/celestite.rs).
     world.fe_menu = gu.layout(celestite::MAIN).is_some();
-    let taken = scrollbar::frame(gu, world, input);
-    let input = taken.as_ref().unwrap_or(input);
+    // The wheel over a mod window's open dropdown list is that list's alone: the game's lists see none of it.
+    let dropped;
+    let input = match input.pointer {
+        Some(p) if !world.modern && input.wheel != 0 && lua::wheel_classic(world, p, input.wheel) => {
+            dropped = UiInput { wheel: 0, events: input.events.clone(), ..*input };
+            &dropped
+        }
+        _ => input,
+    };
+    // A mod window over the game's windows owns the mouse there: the bars under it see neither the wheel nor the
+    // buttons. Not in cinema mode (none is drawn), not where a game window drawn over the mods is (the event choice,
+    // the main menu, comyn ...), nor while a bar already holds the mouse (its drag goes on).
+    let over_mod = !world.modern
+        && !event::cinema(world)
+        && gu.bar_hold.is_none()
+        && input.pointer.is_some_and(|p| lua::over_classic(world, p) && !world.above_mods.iter().any(|r| inside(r, p)));
+    let bar_input;
+    let for_bars = if over_mod {
+        bar_input = UiInput {
+            pointer: None,
+            clicked: false,
+            pressed: false,
+            released: false,
+            right_clicked: false,
+            wheel: 0,
+            events: input.events.clone(),
+            ..*input
+        };
+        &bar_input
+    } else {
+        input
+    };
+    jobpoints::track(world, gu, for_bars.pointer);
+    let taken = scrollbar::frame(gu, world, for_bars);
+    let input = if over_mod { input } else { taken.as_ref().unwrap_or(input) };
+    // Enter on itemctrl / moneyctr is message 5 on the cursor child the mouse left there (winhits::ctr_enter).
+    let ctr_keys;
+    let input = if !world.typing
+        && !world.modern
+        && input.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }))
+    {
+        let mut events = input.events.clone();
+        for e in &mut events {
+            if let egui::Event::Key { key, pressed: true, modifiers, .. } = e {
+                let k = winhits::ctr_enter(world, gu, *key);
+                // Message 5 whatever the modifiers: the step it re-sends is no Shift + arrow.
+                if k != *key {
+                    (*key, modifiers.shift) = (k, false);
+                }
+            }
+        }
+        ctr_keys = UiInput { events, ..*input };
+        &ctr_keys
+    } else {
+        input
+    };
     // A middle click is this frame's only: one made while the HUD is down (downloading, hidden) is dropped.
     let middle = std::mem::take(&mut world.middle_click);
     // FUN_1022eca0: keytops3 165 + (n >> 2) % 5 at (W - 234, H - 48 + 8 - min(2n, 8)), y scale min(n / 4, 1), n
     // the draws since the open (taken at 30 a second, inferred); the HUD windows are not drawn meanwhile.
     if let Some(t) = world.downloading {
         gu.clear();
+        gu.hide_frame();
         downloading(gu, (t.elapsed().as_secs_f32() * 30.0) as usize + 1, sw, sh);
         return Vec::new();
     }
     // Scroll Lock hid the UI: nothing draws; Esc shows it again (FUN_101202a0 consumes the key).
     if world.ui_hidden {
         gu.clear();
+        gu.hide_frame();
         if input.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. })) {
             world.ui_hidden = false;
         }
@@ -2957,7 +3264,7 @@ fn world_hud(
                 fep::insert(world, &t);
             }
             // egui turns Ctrl+C / Ctrl+X into Copy / Cut instead of key events. In the chat line they copy / cut the
-            // selection (ours; Ctrl+V pastes through egui-winit's clipboard), else /check and the /linkshell2 line.
+            // selection (ours; Ctrl+V pastes through egui-winit's clipboard), else /check and X's channel key.
             // The chat line's selection first, then the modern chat window's selected lines (chatsel.rs).
             egui::Event::Copy if world.typing && fep::selection(world).is_some() => {
                 world.copied = fep::selected_text(world)
@@ -2969,7 +3276,13 @@ fn world_hud(
                 world.copied = fep::selected_text(world);
                 fep::delete_selection(world);
             }
-            egui::Event::Cut if !event::cinema(world) => chat_prefix(world, "/linkshell2 "),
+            // Ctrl+X without a selection: whatever channel key X is assigned to (/linkshell2 by default).
+            egui::Event::Cut
+                if !event::cinema(world)
+                    && let Some(id) = chat_key(world, egui::Key::X) =>
+            {
+                chat_key_fire(world, id)
+            }
             egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => match key {
                 // Ours: an open modern right-click menu has its keys (modern/ctxmenu.rs reads them from egui), so they
                 // reach nothing under it (Enter would target the nearest, Escape the target, the chat line send).
@@ -3027,9 +3340,10 @@ fn world_hud(
                 k if (modifiers.ctrl || modifiers.alt)
                     && !opened
                     && !event::cinema(world)
-                    && let Some(p) = chat_shortcut(*k) =>
+                    && !numpad
+                    && let Some(id) = chat_key(world, *k) =>
                 {
-                    chat_prefix(world, p);
+                    chat_key_fire(world, id);
                     swallow_text = modifiers.alt.then_some(*k);
                     keys.clear();
                 }
@@ -3347,7 +3661,9 @@ fn world_hud(
                 _ if world.unity.is_some() => unity::key(world, gu, *key, modifiers.ctrl || modifiers.alt),
                 _ if world.pupequip.is_some() => equipwin::pup_key(world, gu, *key),
                 _ if world.merits_ui.is_some() => merits::key(world, gu, *key),
-                _ if world.jp_ui.is_some() => jobpoints::key(world, *key, modifiers.ctrl || modifiers.alt),
+                _ if world.jp_ui.is_some() => {
+                    jobpoints::key(world, *key, modifiers.ctrl || modifiers.alt, winhits::shown(gu))
+                }
                 _ if world.ae_ui.is_some() => aepoints::key(world, *key, modifiers.ctrl || modifiers.alt),
                 _ if world.cel_ui.is_some() => {
                     if celestite::event_key(*key) {
@@ -3589,13 +3905,15 @@ fn world_hud(
     }
     (world.key_shift, world.key_repeat) = (false, false);
     world.key_shift = false;
-    // Set again by the pointer handlers when the pointer moves onto a page arrow, and cleared by an arrow's click (it
-    // rebuilds the list, FUN_10221ce0). Ours also drops it when the pointer moves anywhere else.
+    // Set by the pointer handlers when the hover takes a page arrow (message 9 there), kept while the pointer moves on
+    // that arrow, and cleared by an arrow's click (it rebuilds the list, FUN_10221ce0). Ours also drops it when the
+    // pointer moves anywhere else.
+    world.list_arrow_keep = false;
     if input.moved {
-        world.list_arrow_hover = false;
+        world.list_arrow_keep = std::mem::take(&mut world.list_arrow_hover);
     }
 
-    // Mouse on the main menu: hover moves the cursor, a click picks; the arrows swap pages. Not while the group walk
+    // Mouse on the main menu: a row takes the cursor by winhits::takes, a click on the cursor's row picks it; the arrows swap pages. Not while the group walk
     // suspends it (a window over it, e.g. MacroPalette's).
     if let (Some(sel), Some(p), None, None, None, None) = (
         world.menu,
@@ -3608,11 +3926,17 @@ fn world_hud(
         && gu.want(crate::render::screens::menu_window(world.menu_page))
     {
         if let Some(k) = items.iter().position(|(_, r)| inside(r, p)) {
-            gu.hover.set(true);
-            if input.moved || input.clicked {
+            // A disabled row (state 5) shows no hand.
+            let (name, child) = (crate::render::screens::menu_window(world.menu_page), items[k].0 as u16 + 1);
+            let frame = winhits::in_frame(gu, name, sw, sh, p);
+            let takes = if menu_disabled(world).contains(&child) {
+                winhits::takes_no_hand(gu, name, child, frame)
+            } else {
+                winhits::takes(gu, name, child, frame)
+            };
+            if takes && k != sel {
                 world.menu = Some(k);
-            }
-            if input.clicked && k == sel {
+            } else if input.released && k == sel {
                 pick = Some(k);
             }
         }
@@ -3705,7 +4029,7 @@ fn world_hud(
                 c.mon = monstrosity::active(world);
                 c.cam_keys = world.cam_keys;
                 c.recall(world.cursor_recall(configui::CONFIGWI_MENU));
-                config_anon(Some(&mut c), world.self_flags);
+                config_anon(Some(&mut c), &world.conf_sys);
                 world.config = Some(c);
                 world.menu = None;
                 world.sounds.push(crate::audio::Ui::Select as u32);
@@ -3755,15 +4079,22 @@ fn world_hud(
         }
         world.sounds.extend(s.sounds.drain(..).map(|x| x as u32));
     }
-    // Mouse on the Lua mods' windows (the modern UI's panels take egui's). The cell under the pointer is forgotten
-    // first, so a pointer gone from the window (or the client) leaves no item showing.
+    // Mouse on the Lua mods' windows (the modern UI's panels take egui's). Where a game window drawn over them is, the
+    // pointer is nowhere for them (no control is hit, a popup still closes on the click outside it), unless a press or
+    // a drag on a mod window already holds it: that one keeps the real place until the button comes up. The cell under
+    // the pointer is forgotten first, so a pointer gone from the window (or the client) leaves no item showing.
     lua::clear_pointed(world);
+    world.lua.set_hud_covered(!world.modern && input.pointer.is_some_and(|p| lua::covers_hud(world, p)));
     if !world.modern
         && let Some(p) = input.pointer
         && lua::pointer_classic(
             world,
             gu,
-            p,
+            if world.above_mods.iter().any(|r| inside(r, p)) && !lua::holds_pointer(&world.lua) {
+                (-1.0e6, -1.0e6)
+            } else {
+                p
+            },
             input.moved,
             input.clicked,
             input.right_clicked,
@@ -3772,6 +4103,23 @@ fn world_hud(
     {
         gu.hover.set(true);
     }
+    // A mod window over the game's windows owns the mouse there: nothing under it sees the pointer or its buttons.
+    let mod_owned;
+    let input = if over_mod {
+        mod_owned = UiInput {
+            pointer: None,
+            clicked: false,
+            pressed: false,
+            released: false,
+            right_clicked: false,
+            wheel: 0,
+            events: input.events.clone(),
+            ..*input
+        };
+        &mod_owned
+    } else {
+        input
+    };
     if !world.modern
         && let Some(p) = input.pointer
         && voicechat::pointer_classic(
@@ -3790,17 +4138,16 @@ fn world_hud(
     if let (Some(c), Some(p), None, false) =
         (world.config.as_mut(), input.pointer, world.settings.as_ref(), modern_page)
     {
-        let out = c.pointer(gu, &mut world.game, p, input.moved, input.clicked, sw, sh);
+        let out = c.pointer(gu, &mut world.game, p, input.released, sw, sh);
         config_out(world, out);
     }
-    world.ptr_button = (input.pressed, input.down);
     // Mouse on an open window's item list (the modern layer's list takes it there).
     if world.win.is_some()
         && !(world.modern && items::modern_list(world))
         && world.maze.screen.is_none()
         && let Some(p) = input.pointer
     {
-        items::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        items::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| {
         world.linkshell.is_some()
@@ -3809,75 +4156,79 @@ fn world_hud(
             && world.confirm.is_none()
             && world.seacom_edit.is_none()
     }) {
-        linkshell::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        linkshell::pointer(world, gu, sw, sh, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| world.concierge_ui.is_some() && world.confirm.is_none()) {
-        concierge::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        concierge::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.arealist.is_some() && world.confirm.is_none())
         && !world.modern
     {
-        arealist::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        arealist::pointer(world, gu, sw, sh, p, input.released);
+    }
+    // The chat line's auto-translate list, every frame it is up (its cursor and step mark follow the pointer).
+    if world.typing && world.fep.is_some() {
+        fep::pointer(world, gu, input.pointer, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| world.blklist.is_some() && world.confirm.is_none()) {
-        blklist::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        blklist::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.loot.is_some() && world.confirm.is_none()) {
-        treasure::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        treasure::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.layout.is_some() && world.confirm.is_none()) {
-        layout::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        layout::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.garden.is_some() && world.confirm.is_none()) {
-        garden::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        garden::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| post::active(world) && world.confirm.is_none()) {
-        post::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        post::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.moogle.is_some() && world.confirm.is_none()) {
-        moogle::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        moogle::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.chatctrl.is_some() && world.confirm.is_none()) {
-        chatctrl::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        chatctrl::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.primer.is_some() && world.confirm.is_none()) {
-        primer::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked, input.page);
+        primer::pointer(world, gu, p, input.released, input.right_clicked, input.page);
     }
     if let Some(p) = input.pointer.filter(|_| helpdesk::focused(world)) {
-        helpdesk::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        helpdesk::pointer(world, gu, p, input.released, input.right_clicked);
     }
     // The software keyboard is on top of the windows it types for.
     if let Some(p) = input.pointer.filter(|_| world.swkbd.is_some()) {
-        swkbd::pointer(world, gu, p, input.moved, input.clicked);
+        swkbd::pointer(world, gu, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| world.inspect.up() && world.confirm.is_none()) {
-        inspect::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        inspect::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) =
         input.pointer.filter(|_| (world.region_menu.is_some() || world.cnq.is_some()) && world.confirm.is_none())
     {
-        region::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        region::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.auction.is_some() && world.confirm.is_none()) {
-        auction::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        auction::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| synth::active(world) && world.confirm.is_none()) {
-        synth::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        synth::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| shop::active(world) && world.confirm.is_none()) {
-        shop::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        shop::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.macroedit.is_some() && world.confirm.is_none()) {
-        macroedit::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        macroedit::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.remodel.is_some() && world.confirm.is_none()) {
-        remodel::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        remodel::pointer(world, gu, sw, sh, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| mannequin::active(world) && world.confirm.is_none()) {
-        mannequin::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        mannequin::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| trade::active(world) && world.confirm.is_none()) {
-        trade::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        trade::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if input.right_clicked && world.seacom_edit.is_some() && world.confirm.is_none() {
         seacom::right_click(world);
@@ -3889,45 +4240,45 @@ fn world_hud(
             && world.confirm.is_none()
     }) && !world.modern
     {
-        search::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        search::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| polmail::focused(world) && !world.modern) {
-        polmail::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        polmail::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     } else if let Some(p) =
         input.pointer.filter(|_| friendlist::focused(world) && !polmail::composing(world) && !world.modern)
     {
-        friendlist::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        friendlist::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.charlnk.is_some() && world.confirm.is_none() && !world.modern) {
-        charlnk::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        charlnk::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.linklist.is_some() && world.confirm.is_none()) {
-        linklist::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        linklist::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| !world.modern && searchmenu::focused(world)) {
-        searchmenu::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        searchmenu::pointer(world, gu, sw, sh, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| !world.modern && partymenu::focused(world)) {
-        partymenu::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        partymenu::pointer(world, gu, sw, sh, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| viewhouse::focused(world))
         && !world.modern
     {
-        viewhouse::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        viewhouse::pointer(world, gu, sw, sh, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| bazaar::focused(world))
         && !world.modern
     {
-        bazaar::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        bazaar::pointer(world, gu, sw, sh, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| !world.modern && world.keyitems.is_some() && world.confirm.is_none()) {
-        keyitems::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        keyitems::pointer(world, gu, sw, sh, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| !world.modern && world.quests.is_some() && world.confirm.is_none()) {
-        quests::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.page);
+        quests::pointer(world, gu, sw, sh, p, input.released, input.page);
     }
     if let Some(p) = input.pointer.filter(|_| !world.modern && world.missions.is_some() && world.confirm.is_none()) {
-        missions::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.page);
+        missions::pointer(world, gu, sw, sh, p, input.released, input.page);
     }
     // Taken before the sub-windows run: a right click closing one must not reach statcom2 the same frame.
     let status_pointer = input.pointer.filter(|_| {
@@ -3942,45 +4293,45 @@ fn world_hud(
             && world.confirm.is_none()
     });
     if let Some(p) = input.pointer.filter(|_| world.currencies.is_some() && world.confirm.is_none()) {
-        currencies::pointer(world, gu, sw, sh, p, input.moved);
+        currencies::pointer(world, gu, sw, sh, p);
     }
     if let Some(p) = input.pointer.filter(|_| world.merits_ui.is_some() && world.confirm.is_none()) {
-        merits::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        merits::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.jp_ui.is_some() && world.confirm.is_none()) {
-        jobpoints::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        jobpoints::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.ae_ui.is_some() && world.confirm.is_none()) {
-        aepoints::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        aepoints::pointer(world, gu, p, input.released, input.right_clicked);
     } else if let Some(p) = input.pointer.filter(|_| world.fe_main.is_some() && world.confirm.is_none()) {
-        celestite::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        celestite::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.unity.is_some() && world.confirm.is_none()) {
-        unity::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        unity::pointer(world, gu, p, input.released, input.right_clicked);
     }
     if let Some(p) = status_pointer.filter(|_| world.status.is_some()) {
-        status::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        status::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     if let Some(p) = input.pointer.filter(|_| world.pupset.is_some() && world.confirm.is_none()) {
-        pupset::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        pupset::pointer(world, gu, sw, sh, p, input.released);
     }
     if let Some(p) = input.pointer.filter(|_| world.maze.screen.is_some() && world.confirm.is_none()) {
-        maze::pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        maze::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     // Mouse on the magic / ability lists and their category windows, or the Set Spells screen over them.
     if let Some(p) = input.pointer.filter(|_| world.bluset.is_some() && world.confirm.is_none()) {
-        bluset::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        bluset::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     } else if let Some(p) = input.pointer.filter(|_| world.moncustom.is_some() && world.confirm.is_none()) {
-        moncustom::pointer(world, gu, p, input.moved, input.clicked, input.right_clicked);
+        moncustom::pointer(world, gu, p, input.released, input.right_clicked);
     } else if let Some(p) = input
         .pointer
         .filter(|_| !world.modern && (world.cats.is_some() || world.magic.is_some() || world.ability.is_some()))
     {
-        magic::pointer(world, gu, sw, sh, p, input.moved, input.clicked);
+        magic::pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     // The party cursor (<stpc>, a party menu pick): the mouse over the party windows' rows.
     if let Some(p) = input.pointer.filter(|_| world.party_cursor.is_some() && world.confirm.is_none()) {
-        target::party_cursor_pointer(world, gu, sw, sh, p, input.moved, input.clicked, input.right_clicked);
+        target::party_cursor_pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     // The GM prompt's rows: hovering moves the cursor, a click picks.
     if let Some(p) = input.pointer.filter(|_| gmtell::open(world) && !world.modern && world.confirm.is_none())
@@ -3990,11 +4341,15 @@ fn world_hud(
             .iter()
             .position(|c| inside(&[r[0] + c[0], r[1] + c[1], c[2].max(132.0), c[3].max(16.0)], p))
     {
-        gu.hover.set(true);
+        let takes = winhits::takes(gu, gmtell::WINDOW, k as u16 + 1, winhits::inside(r, p));
         let k = k + world.gmtell.open.as_ref().map_or(0, |o| o.scroll);
-        if input.moved || input.clicked {
-            gmtell::pointer(world, k, input.clicked);
-        }
+        gmtell::pointer(world, k, takes, input.released);
+    }
+    // The map's generic windows (map0, mapscan, mapv2); the modern layer takes map0's. A release that ends a drag
+    // (the map's pan) is no click: retail's drag from outside the focused window is mouse mode 5 (FUN_10126600,
+    // 0x41 px^2), whose release FUN_1015f420 ignores.
+    if let Some(p) = input.pointer.filter(|_| world.map.is_some() && !world.modern && world.confirm.is_none()) {
+        map::pointer(world, gu, p, input.released && !world.release_drag, input.right_clicked);
     }
     // Mouse in an event: a click on a choice row picks it, anywhere else advances a prompt.
     if input.clicked && world.event.is_some() {
@@ -4023,17 +4378,18 @@ fn world_hud(
     if let (Some(p), Some(m)) = (input.pointer, world.mogdoor.as_mut())
         && let Some(k) = door_rows.iter().position(|r| inside(r, p))
     {
-        gu.hover.set(true);
+        let takes = winhits::takes(gu, myroom::WINDOW, k as u16 + 1, winhits::in_frame(gu, myroom::WINDOW, sw, sh, p));
         let k = if m.list { k } else { myroom::ROWS.iter().position(|r| r.0 as usize == k + 1).unwrap_or(k) };
-        if input.moved || input.clicked {
+        let at = m.sel;
+        if takes {
             m.sel = k;
         }
-        if input.clicked {
+        if input.released && at == k {
             mogdoor_pick(world);
         }
     }
 
-    // Action menu rows: hover moves the cursor; on the focused menu the left release over the cursor row picks it
+    // Action menu rows: a row takes the cursor by winhits::takes; on the focused menu the left release over the cursor row picks it
     // (FUN_1015de50; on no row SE 0004), the button held 60 ticks on a row runs its Right function and starts again
     // (FUN_1012b4b0; a row change restarts it), and a right click is Escape (msg 6, FUN_1015def0; ours only over it).
     let action_rows = world.action_menu.as_ref().filter(|_| world.prompt.is_none() && !world.modern).and_then(|m| {
@@ -4051,8 +4407,8 @@ fn world_hud(
     if let (Some((r, rows)), Some(p), Some(m)) = (&action_rows, input.pointer, world.action_menu.as_mut()) {
         match rows.iter().position(|r| inside(r, p)) {
             Some(k) => {
-                gu.hover.set(true);
-                if (input.moved || input.pressed) && k != m.sel {
+                let name = combat::window_name(m.items.len());
+                if winhits::takes(gu, &name, k as u16 + 1, winhits::inside(*r, p)) && k != m.sel {
                     m.sel = k;
                     m.hold = input.down.then(Instant::now);
                 }
@@ -4434,6 +4790,7 @@ fn world_hud(
     skillchain::draw(gu, &mut world.skillchain, sw);
     // The mods' HUD and edge windows stand with the Timers' dock, under the HUD and every window (World::over_mod_hud).
     let mod_hud = if world.modern { Vec::new() } else { lua::draw_classic(gu, world, true) };
+    let mod_hud_from = gu.drawn_count();
     let slots = gu.hud(sw, sh, &st);
 
     // Target cursor (FUN_10149900): anc_l at the target's point, 6 frames of 4 ticks, tint 0xe0808080;
@@ -4638,6 +4995,19 @@ fn world_hud(
     let mut blockers: Vec<[f32; 4]> = [party.as_str()].iter().filter_map(|n| gu.window_rect(n, sw, sh)).collect();
     let mut sidebar_eases = None;
     winhits::clear(world);
+    // The map's windows were drawn above (MapWin::draw).
+    if let Some(m) = &world.map {
+        for (name, frame, kids, _) in m.drawn.borrow().iter() {
+            winhits::record_all(world, gu, name, *frame, kids);
+        }
+    }
+    gu.clear_disabled_parts();
+    // The map's disabled children (map0's Wide Scan, mapscan's Track, mapv2's View) are drawn by hand: no hand there.
+    if let Some(m) = &world.map {
+        for (name, _, _, off) in m.drawn.borrow().iter() {
+            gu.mark_disabled(name, off);
+        }
+    }
     for (k, n) in ["menu    raid1", "menu    raid2"].iter().enumerate() {
         if st.alliance[k].is_some() {
             blockers.extend(gu.window_rect(n, sw, sh));
@@ -4715,6 +5085,15 @@ fn world_hud(
             );
         }
         blockers.push(log.rect);
+    }
+    // The chat line is a window that takes the focus while up (FUN_101b5590 opens "menu    inline" with
+    // FUN_1015f920(.., 1, 0)), in both layers. Its auto-translate list joins the walk where it is drawn as retail's
+    // window (fep::draw_list); the modern layer's egui list, like its other egui panels, has no window parts for the
+    // focus to warp to, so the focus stays on the chat line there.
+    // Before the software keyboard: retail opens the line first (FUN_101b29c0: the line, then FUN_101b0100's
+    // keypad), so a keyboard opened with it sits over it and has the focus.
+    if world.typing {
+        gu.want(fep::INLINE);
     }
     // The software keyboard (FUN_101af440).
     if let Some(r) = swkbd::draw(gu, world, sw, sh) {
@@ -4819,7 +5198,9 @@ fn world_hud(
         world.ime_at.set(Some([caret_x, y + 3.0, 2.0, 16.0]));
         blockers.push([x, y, w, 22.0]);
         if let Some(f) = &world.fep {
-            blockers.push(fep::draw(gu, f, word_x - 8.0, y));
+            let r = fep::draw(gu, f, word_x - 8.0, y);
+            fep::record(world, gu, r);
+            blockers.push(r);
         } else if let Some(h) = cmdhint::hint(world) {
             blockers.push(cmdhint::draw(gu, &h, x, y));
         }
@@ -4989,6 +5370,8 @@ fn world_hud(
         blockers.extend(voicechat::draw_classic(gu, world, sw, sh));
         lua::draw_hud_top(gu, world);
     }
+    // The game's windows drawn from here on are over the mods' (World::above_mods).
+    let above_from = gu.drawn_count();
     // The map covers the screen (mapframe takes the mouse), as does cnqframe. Both draw under the mods' HUD layer,
     // so this one keeps the mouse off the world only (not off that layer).
     let map_at = (world.map.is_some() || world.cnq.is_some()).then(|| {
@@ -5093,12 +5476,11 @@ fn world_hud(
                 gu.text(line, fx + 4.0, fy + 4.0 + 16.0 * i as f32, 0, WHITE);
             }
             for (id, r) in win.children.iter().filter(|(id, _)| matches!(id, 1 | 2)) {
-                if input.pointer.is_some_and(|p| inside(r, p)) {
-                    gu.hover.set(true);
-                    if input.moved || input.clicked {
+                if let Some(p) = input.pointer.filter(|p| inside(r, *p)) {
+                    let cur = if on_yes { 1 } else { 2 };
+                    if winhits::takes(gu, layout, *id, winhits::inside(win.frame, p)) && *id != cur {
                         world.confirm = Some((kind, *id == 1));
-                    }
-                    if input.clicked {
+                    } else if input.released && *id == cur {
                         answer = Some(*id == 1);
                     }
                 }
@@ -5254,13 +5636,16 @@ fn world_hud(
         );
         let mut pick = false;
         for (id, r) in &win.children {
-            if world.confirm.is_none() && input.pointer.is_some_and(|p| inside(r, p)) {
-                gu.hover.set(true);
-                if (input.moved || input.clicked) && world.mon_dead_sel != *id {
+            if world.confirm.is_none()
+                && let Some(p) = input.pointer.filter(|p| inside(r, *p))
+            {
+                let cur = world.mon_dead_sel;
+                if winhits::takes(gu, "menu    mp_dead", *id, winhits::inside(win.frame, p)) && cur != *id {
                     world.mon_dead_sel = *id;
                     world.sounds.push(crate::audio::Ui::Cursor as u32);
+                } else if input.released && cur == *id {
+                    pick = true;
                 }
-                pick |= input.clicked;
             }
         }
         if pick {
@@ -5296,8 +5681,8 @@ fn world_hud(
         blockers.push(win.frame);
     }
     // The raise prompt "menu    resynus" (FUN_10210da0, registry flag 0x1000: stacked on the log like comyn).
-    // Stacked by lobby_window_off itself. The hover runs every frame (FUN_10125360: the cursor moves when the child
-    // under the pointer changes, SE 0001); the release confirms the cursor child (FUN_1015de50, SE 0002).
+    // Stacked by lobby_window_off itself. The cursor moves by winhits::takes (SE 0001); the release confirms the cursor
+    // child (FUN_1015de50, SE 0002).
     if dead && world.ko_offer == 2 && world.confirm.is_none() && !world.modern {
         // Ours (the user's call): the frame a little larger so the baked text does not touch its edges.
         if let Some(win) = gu.lobby_window_padded(
@@ -5309,27 +5694,20 @@ fn world_hud(
             [8.0, 4.0, 8.0, 4.0],
         ) {
             let hovered = input.pointer.and_then(|p| {
-                win.children.iter().find(|(id, r)| matches!(id, 1 | 2) && inside(r, p)).map(|(id, _)| *id)
+                win.children.iter().find(|(id, r)| matches!(id, 1 | 2) && inside(r, p)).map(|(id, _)| (*id, p))
             });
-            if hovered.is_some() {
-                gu.hover.set(true);
-            }
-            if let Some(id) = hovered.filter(|&id| Some(id) != world.raise_hover && (id == 1) != world.raise_yes) {
-                world.raise_yes = id == 1;
-                world.sounds.push(crate::audio::Ui::Cursor as u32);
-            }
-            world.raise_hover = hovered;
-            if input.clicked
-                && let Some(id) = hovered
-            {
-                world.raise_yes = id == 1;
-                answer_raise(world, id == 1);
-                world.sounds.push(crate::audio::Ui::Select as u32);
+            if let Some((id, p)) = hovered {
+                let on = (id == 1) == world.raise_yes;
+                if winhits::takes(gu, "menu    resynus", id, winhits::inside(win.frame, p)) && !on {
+                    world.raise_yes = id == 1;
+                    world.sounds.push(crate::audio::Ui::Cursor as u32);
+                } else if input.released && on {
+                    answer_raise(world, id == 1);
+                    world.sounds.push(crate::audio::Ui::Select as u32);
+                }
             }
             blockers.push(win.frame);
         }
-    } else {
-        world.raise_hover = None;
     }
     let answer = answer.or(world.confirm_click.take().filter(|_| world.confirm.is_some()));
     match (answer, world.confirm) {
@@ -5484,19 +5862,40 @@ fn world_hud(
         (Some(false), _) => world.confirm = None,
         _ => {}
     }
+    // The Timers window under every other window: its clicks only where none is over it.
+    let ours_from = blockers.len();
+    world.above_mods = gu.drawn_since(above_from);
     // All drawn after the mods' HUD layer (not the minimap nor the map, under it), then the layer itself under Timers'
     // clicks.
-    world.over_mod_hud = blockers
-        .iter()
-        .enumerate()
-        .filter(|(k, r)| world.minimap_rect != Some(**r) && map_at != Some(*k))
-        .map(|x| *x.1)
-        .collect();
+    let mut over = gu.drawn_since(mod_hud_from);
+    over.extend(
+        blockers
+            .iter()
+            .enumerate()
+            .filter(|(k, r)| world.minimap_rect != Some(**r) && map_at != Some(*k))
+            .map(|x| *x.1),
+    );
+    world.over_mod_hud = over;
     blockers.extend(mod_hud);
-    // The Timers window under every other window: its clicks only where none is over it.
     blockers.extend(timers::pointer(world, gu, input.pointer, input.clicked, &blockers));
     blockers.extend(regime::pointer(world, gu, input.pointer, input.clicked, &blockers));
     blockers.extend(skillchain::pointer(world, gu, input.pointer, input.clicked, &blockers));
+    // The left release over no child of the focused window (FUN_1015f420): SE 0004, unless rem4line / rem4li2 is
+    // open or the map's marker cursor is up (mouse +0x87). A release that ended a drag is the camera's; ours' own windows (a mod's, Timers and
+    // the like: the hand over them) are no miss.
+    let drag = std::mem::take(&mut world.release_drag);
+    let hold = event::message_ref(world).is_some() || world.map.as_ref().is_some_and(|m| m.placing());
+    if input.released
+        && !drag
+        && !hold
+        && !world.modern
+        && let Some(p) = input.pointer
+        && !gu.hover.get()
+        && !blockers[ours_from..].iter().any(|r| inside(r, p))
+        && winhits::release_off_child(world, gu, sw, sh, p)
+    {
+        world.sounds.push(crate::audio::Ui::Error as u32);
+    }
     // Cinema mode (FUN_101177d0 at 0x101177ee): no window draws but the event text box, mapframe and cnqframe; the
     // name plates are a 3D pass and stay. The windows' state still updates underneath (the log's included, which
     // retail freezes).
@@ -5545,6 +5944,15 @@ fn timers_foot(gu: &GameUi, world: &World, sw: f32, sh: f32) -> f32 {
     foot
 }
 
+/// The config block at a zone-in: FUN_100fa000 zero-fills the character data (+0x2cfd8 with it) and FUN_100fae40
+/// writes the 0x00A's first four bytes (the anonymous and seek-party bits among them); the rest stay 0 until a 0x0B4
+/// brings all twelve, so the zone-in walk's 0x0DB carries them as 0.
+fn zone_conf(conf: [u8; 4]) -> [u8; 12] {
+    let mut out = [0; 12];
+    out[..4].copy_from_slice(&conf);
+    out
+}
+
 /// What a lobycwin change needs from the app (FUN_10196390): title music 0xaf, volume 0xa8 / aspect 0xab.
 #[derive(Default)]
 struct LobbyApply {
@@ -5589,21 +5997,22 @@ fn config_out(world: &mut World, out: configui::Out) {
         textcmd::config_flag(world, 0, hide);
     }
     // The modern page has no conf3win window to close: its Show / Hide goes out when picked.
-    let flags = world.self_flags;
+    let conf = world.conf_sys;
     let modern = world.config.as_mut().filter(|c| c.anon_dirty && !c.stack.iter().any(|w| w.name == "conf3win"));
     if let Some(c) = modern {
         c.anon_dirty = false;
         let hide = c.anon;
         textcmd::config_flag(world, 0, hide);
     } else {
-        config_anon(world.config.as_mut(), flags);
+        config_anon(world.config.as_mut(), &conf);
     }
 }
 
-/// Show / Hide follows our anonymous flag (0x037 flags bit 5, FUN_100e47c0(0)) until one is picked.
-fn config_anon(c: Option<&mut configui::ConfigUi>, flags: u32) {
+/// Show / Hide follows our anonymous flag until one is picked: conf3win reads it from the s2c 0x0B4 config block
+/// (FUN_100e4830(0): +0x2cfd8 bit 2, `conf_sys[0]` bit 2), not from 0x037.
+fn config_anon(c: Option<&mut configui::ConfigUi>, conf: &[u8; 12]) {
     if let Some(c) = c.filter(|c| !c.anon_dirty) {
-        c.anon = flags & 1 << 5 != 0;
+        c.anon = conf[0] & 4 != 0;
     }
 }
 
@@ -6019,11 +6428,14 @@ fn place_mogdoor(w: &mut World) {
             raw_y: 0.0,
             floor_noted: false,
             master: 0,
+            group: (0, 0),
             init_done: false,
             motion_bases: Vec::new(),
             reset_bases: false,
             ev_reserved: false,
             awaiting_full: false,
+            despawned: false,
+            look_gone: false,
             keep_event_pos: false,
             no_occlusion: false,
             no_near_fade: false,
@@ -6053,6 +6465,8 @@ fn place_mogdoor(w: &mut World) {
             female: false,
             // +0xee 3 is SubKind 2 + 1 (MODLOG "0x00E SubKind 5 / 6"): a door, kind bit 0x20 (FUN_1008e290).
             sub_kind: 2,
+            pet: 0,
+            fellow: 0,
         },
     );
 }
@@ -6347,6 +6761,8 @@ struct Actor {
     scale: f32,
     /// Set once the rest-pose top is known.
     top_key: String,
+    /// The pose step has run for this actor (retail's model +0x30 bit 4); a look change keeps it.
+    posed_once: bool,
     /// Motion name lookups (actmotion::find) by name.
     find_cache: actmotion::FindCache,
     /// The model failed to load (the event actor wait takes it as loaded).
@@ -6372,6 +6788,9 @@ struct Actor {
     rate_scale: f32,
     /// The load fade (+0x59c): 0 for a new actor, up 1/32 a tick once its model (and a rider's animal) is in.
     appear: f32,
+    /// The blur effect's phase in degrees (blur object +8, skeleton +0x9c; render/blurfx.rs): FUN_10038e10 adds the
+    /// frame ticks each time it draws the actor.
+    blur_phase: f32,
     /// The face motion a spoken line plays (entity +0x168, FUN_100846b0: 'mou4', event op 0xae 3 'kut4').
     mouth_name: &'static str,
     /// The ground tilt state (client/tilt.rs) and this frame's tilted rotation (None: the plain Euler one).
@@ -6535,6 +6954,7 @@ impl Actor {
             anchor_at: [None; 2],
             scale: 1.0,
             top_key: String::new(),
+            posed_once: false,
             find_cache: Default::default(),
             failed: false,
             motion_names: None,
@@ -6547,6 +6967,7 @@ impl Actor {
             cloth: None,
             axes: None,
             appear: 0.0,
+            blur_phase: 0.0,
             mouth_name: "mou4",
             ground_tilt: Default::default(),
             feet: None,
@@ -6614,17 +7035,24 @@ fn near_fade_tail(f: f32, led: bool, fishing: Option<f32>, half: bool) -> f32 {
     if half { 0.5 } else { f.min(1.0) }
 }
 
-/// FUN_100cd040 with R 0.5 / r 0.2 (the 0x5e-chunk radii of a few large models are not kept): the eye's horizontal
-/// distance h from point `p`; 0 within 0.2, linear to 1 at 0.5; no fade with the eye more than 0.5 above the point.
-fn near_camera_fade(p: Vec3, eye: Vec3) -> f32 {
+/// FUN_100cd040's radii (R, r): (0.5, 0.2), or (size, size - 0.4) for a model with a kind 0x5e chunk (+0x85c, the
+/// blur effect's; config 0xc8 does not matter here) whose size, FUN_100aaef0 x 1.2, is above 0.5.
+fn near_fade_radii(a: &Actor, blur: bool) -> (f32, f32) {
+    let size = bump::radius(a) * 1.2;
+    if size > 0.5 && blur { (size, size - 0.4) } else { (0.5, 0.2) }
+}
+
+/// FUN_100cd040: the eye's horizontal distance h from point `p`; 0 within r, linear to 1 at R (`radii`); no fade with
+/// the eye more than 0.5 above the point.
+fn near_camera_fade(p: Vec3, eye: Vec3, (big, small): (f32, f32)) -> f32 {
     let dy = if p.y < eye.y { 0.0 } else { p.y - eye.y };
     let h = Vec3::new(p.x - eye.x, 0.0, p.z - eye.z).length();
-    if h >= 0.5 || dy > 0.5 {
+    if h >= big || dy > 0.5 {
         1.0
-    } else if h < 0.2 {
+    } else if h < small {
         0.0
     } else {
-        (h - 0.2) / 0.3
+        (h - small) / (big - small)
     }
 }
 
@@ -7000,6 +7428,10 @@ fn actor_place(w: &World, id: u32, my_dir: u8) -> Option<Place> {
             size: 0,
         });
     }
+    // FUN_100ca310 / FUN_100ca730: the area display's rings, at the pick and at the ground cursor.
+    if let Some((pos, forward)) = area::place_of(w, id) {
+        return Some(Place { pos, forward, tilt: [0.0; 2], status: 0, ratio: 0.0, size: 0 });
+    }
     // FUN_100c9c10: a border part on its arc.
     if let Some((pos, yaw)) = w.border.place_of(id) {
         return Some(Place {
@@ -7181,7 +7613,38 @@ fn rig_camera(w: &World) -> Option<Camera> {
     Some(Camera { jitter: glam::Vec2::ZERO, eye, target, up, fov_y: crate::dat::title::fov_y(focal) })
 }
 
+/// Attach point `k` of actor `id` in world space, as CXiSkeletonActor vt+0x1c4 (FUN_100d4560 -> FUN_1002c400 /
+/// FUN_1002a750) reads it: from the bones the actor was last drawn with, so a motion that lifts the body (a Moogle's or
+/// a tome's hover) lifts the point. An actor not posed on the CPU (see pose_actors) gives its rest pose.
 fn attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Option<Vec3> {
+    let bones = w.actors.get(&id).map(|a| if a.bones.is_empty() { &a.rest } else { &a.bones })?;
+    point_on(w, places, id, k, bones)
+}
+
+/// The point a head look aims at (FUN_100d5b10 / FUN_10087f00 through vt+0x1c4): attach point `k` of the pose
+/// actor `id` was last drawn with, its own head look included, read back from the GPU (look_drawn), plus the bone-0
+/// drop; attach_point until the first read-back comes.
+fn look_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Option<Vec3> {
+    let Some(off) = w.look_drawn.get(&(id, k)) else { return attach_point(w, places, id, k) };
+    let p = places.get(&id)?;
+    let a = w.actors.get(&id)?;
+    let bone = a.character.as_ref()?.skeleton.points.get(k as usize)?.0;
+    let drop = if bone == 0 { ride::bone0_drop(w, id, p.status) * a.scale } else { 0.0 };
+    Some(p.pos + *off + Vec3::new(0.0, drop, 0.0))
+}
+
+/// Attach point `k` of the rest pose (steady, for a camera framing the actor).
+fn rest_attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Option<Vec3> {
+    point_on(w, places, id, k, &w.actors.get(&id)?.rest)
+}
+
+fn point_on(
+    w: &World,
+    places: &HashMap<u32, Place>,
+    id: u32,
+    k: u16,
+    bones: &[crate::dat::character::BoneXf],
+) -> Option<Vec3> {
     let p = places.get(&id)?;
     let a = w.actors.get(&id)?;
     let ch = a.character.as_ref()?;
@@ -7191,7 +7654,7 @@ fn attach_point(w: &World, places: &HashMap<u32, Place>, id: u32, k: u16) -> Opt
         .skeleton
         .points
         .get(k as usize)
-        .and_then(|(bone, off)| a.rest.get(*bone as usize).map(|x| (*bone, x.at(*off))))
+        .and_then(|(bone, off)| bones.get(*bone as usize).map(|x| (*bone, x.at(*off))))
     {
         Some((bone, local)) => Some(model.transform_point3(local) + Vec3::new(0.0, drop(bone), 0.0)),
         None => Some(p.pos + Vec3::new(0.0, a.top * 1.2, 0.0)),
@@ -7215,10 +7678,17 @@ struct FxActors<'a> {
     places: &'a HashMap<u32, Place>,
     contacts: &'a HashMap<u32, (Vec3, Vec3)>,
     entities: &'a HashMap<u32, Entity>,
+    /// The entity that holds each ActIndex now (a reused index names its new owner).
+    entity_index: &'a HashMap<u16, u32>,
     me: u32,
     me_moving: bool,
     /// Our move's quarter (World::my_strafe, +0x598).
     me_strafe: u8,
+    /// Our InvisFlag (+0x128 bit 6) and applied status (+0x170).
+    me_invisible: bool,
+    me_status: u8,
+    /// Riders whose applied status a dismount holds at the riding one (ride::applied).
+    ride_held: HashMap<u32, u8>,
     pet: u16,
     /// Our party (roster mode 0, FUN_100e5dd0(0)): ourselves first; our ActIndex (we are not in `entities`).
     party: Vec<u32>,
@@ -7239,6 +7709,8 @@ struct FxActors<'a> {
     wades: &'a HashMap<u32, Vec3>,
     /// Door entities' parts in the world (XiDoorActor's attach points, FUN_100acab0 / FUN_100acb50).
     doors: &'a HashMap<u32, Vec<glam::Mat4>>,
+    /// What FUN_1009e090 reads for a record's number and line.
+    prints: combat::PrintView<'a>,
 }
 
 impl FxActors<'_> {
@@ -7261,6 +7733,53 @@ impl FxActors<'_> {
     fn ship(&self, id: u32) -> Option<&(u32, u32, glam::Mat4, Vec3, bool)> {
         self.ships.iter().find(|s| s.0 == id)
     }
+}
+
+#[cfg(test)]
+mod look_key_tests {
+    /// Head-look read-back keys keep apart from the riding (bits 63..62 = 1) and pick (bit 63) keys and from the
+    /// footsteps' small ones, and give back their actor and point.
+    #[test]
+    fn look_keys_apart() {
+        let k = super::look_key(0x0102_0304, 0x7f);
+        assert_eq!(k >> 62, 3);
+        assert!(!super::ride::is_key(k));
+        assert_eq!(((k >> 16) as u32, k as u16), (0x0102_0304, 0x7f));
+        assert_ne!(super::pick_key(0x0102_0304, 0x8000 | 3) >> 62, 3);
+        assert_ne!(super::footsteps::key(u32::MAX, 3) >> 62, 3);
+    }
+}
+
+#[cfg(test)]
+mod face_owner_tests {
+    use super::{HashMap, face_owner};
+
+    /// Our own index is us; a reused index names the entity that holds it now, not the one the table still lists.
+    #[test]
+    fn reused_index_names_its_new_owner() {
+        let held: HashMap<u32, u16> = [(0x0100_0010, 0x10), (0x0100_0020, 0x22)].into();
+        let of = |id: u32| held.get(&id).copied();
+        let index: HashMap<u16, u32> = [(0x10, 0x0100_0010), (0x21, 0x0100_0020)].into();
+        assert_eq!(face_owner(of, &index, (0x400, 7), 0x400), Some(7));
+        assert_eq!(face_owner(of, &index, (0x400, 7), 0x10), Some(0x0100_0010));
+        // The table's 0x21 points at an entity that now has 0x22.
+        assert_eq!(face_owner(of, &index, (0x400, 7), 0x21), None);
+        assert_eq!(face_owner(of, &index, (0x400, 7), 0x30), None);
+    }
+}
+
+/// The entity that holds ActIndex `f` now (table DAT_10480af0): ours, or the one `entity_index` names while that
+/// entity still has the index (a reused index names its new owner, never an old one).
+fn face_owner(
+    index_of: impl Fn(u32) -> Option<u16>,
+    entity_index: &HashMap<u16, u32>,
+    (my_index, me): (u16, u32),
+    f: u16,
+) -> Option<u32> {
+    if f == my_index {
+        return Some(me);
+    }
+    entity_index.get(&f).copied().filter(|&id| index_of(id) == Some(f))
 }
 
 impl crate::fx::Actors for FxActors<'_> {
@@ -7318,6 +7837,10 @@ impl crate::fx::Actors for FxActors<'_> {
 
     fn player(&self) -> Option<u32> {
         Some(self.me)
+    }
+
+    fn record_print(&self, a: &crate::net::action::Action, k: usize, which: u32) -> crate::fx::RecordPrint {
+        self.prints.record(a, k, which)
     }
 
     fn swings(&self, id: u32, moving: bool) -> Option<Vec<String>> {
@@ -7389,6 +7912,17 @@ impl crate::fx::Actors for FxActors<'_> {
         self.places.get(&id).map_or(0, |p| p.status)
     }
 
+    fn applied_status(&self, id: u32) -> u8 {
+        if let Some(&s) = self.ride_held.get(&id) {
+            return s;
+        }
+        if id == self.me { self.me_status } else { self.entities.get(&id).map_or(0, |e| e.motion.status) }
+    }
+
+    fn invisible(&self, id: u32) -> bool {
+        if id == self.me { self.me_invisible } else { self.entities.get(&id).is_some_and(|e| e.invisible) }
+    }
+
     fn decal_cell(&self, c: Vec3) -> Option<(usize, usize)> {
         self.ground?.decal_cell(c)
     }
@@ -7425,11 +7959,33 @@ impl crate::fx::Actors for FxActors<'_> {
         let Some(&[b0, b1, b2, b3, b4, b5]) = a.character.as_ref().and_then(|c| c.skeleton.boxes.first()) else {
             return [1.0; 3];
         };
-        [a.scale * (b2 - b3) / 1.7, a.scale * (b1 - b0) / 1.9, a.scale * (b4 - b5) / 1.9]
+        // Each axis its own scale where one is set (+0x1d8 / +0x1d7 / +0x1d6: chairs, the area rings), else +0x1d5.
+        let s = a.axes.unwrap_or(Vec3::splat(a.scale));
+        [s.x * (b2 - b3) / 1.7, s.y * (b1 - b0) / 1.9, s.z * (b4 - b5) / 1.9]
     }
 
     fn posed(&self, id: u32) -> bool {
         self.actors.get(&id).is_some_and(|a| !a.bones.is_empty())
+    }
+
+    /// We are not in `entities` (our own +0x1f8 comes only from a 0x00D about us, which is not kept).
+    fn face_target(&self, id: u32) -> Option<u32> {
+        let f = self.entities.get(&id).map(|e| e.face).filter(|f| *f != 0)?;
+        let t =
+            face_owner(|id| self.entities.get(&id).map(|e| e.index), self.entity_index, (self.my_index, self.me), f)?;
+        // FUN_10098360 takes the entity only with +0x120 bit 9 (its model up).
+        self.actors.get(&t).is_some_and(|a| a.character.is_some()).then_some(t)
+    }
+
+    /// The heading alone (vtable +0x1c0's y), without the ground tilt the frame carries.
+    fn yaw(&self, id: u32) -> Option<f32> {
+        let f = self.places.get(&id)?.forward;
+        let f = Vec3::new(f.x, 0.0, f.z).normalize_or(Vec3::X);
+        Some((-f.z).atan2(f.x))
+    }
+
+    fn never_posed(&self, id: u32) -> bool {
+        self.actors.get(&id).is_some_and(|a| !a.posed_once)
     }
 
     fn ready(&self, id: u32) -> Option<bool> {
@@ -7572,7 +8128,7 @@ fn box_depth(view: glam::Mat4, model: glam::Mat4, corners: &[Vec3; 8]) -> f32 {
 }
 
 /// A skeleton box's corners in FUN_100c63d0's order (b0 / b1 and b2 / b3 one apart when equal).
-fn box_corners(b: [f32; 6]) -> [Vec3; 8] {
+pub(crate) fn box_corners(b: [f32; 6]) -> [Vec3; 8] {
     let [mut b0, mut b1, mut b2, mut b3, b4, b5] = b;
     if b0 == b1 {
         (b0, b1) = (b0 - 1.0, b1 + 1.0);
@@ -7702,6 +8258,10 @@ struct AreaSwitch {
 
 struct World {
     net: NetHandle,
+    /// Tone Mapping (config `tone_mapping`, render/tonemap.rs) as the world was entered: the world draws into the
+    /// float target while it is on. Fixed for the session, as the effects' and the zones' pipelines are made for that
+    /// target; the row's change shows from the next log-in.
+    tone_mapping: u32,
     /// The zone number (NPC names, events, dialogue) and the scene drawn: its map number (the Mog House's in one,
     /// LAB_100facf0), and the scene loading.
     zone: Option<u16>,
@@ -7717,8 +8277,6 @@ struct World {
     /// The party / alliance roster (client/party.rs) and whether its names were asked for (c2s 0x076).
     party: party::Roster,
     party_asked: bool,
-    /// Our 0x037 flags word (u32 @0x28): bit 4 seeking a party, bit 5 anonymous (the /anon / /invite toggles).
-    self_flags: u32,
     /// The gauges' eased values (FUN_101cad00, a 30 Hz step): per party row (member id, HP, MP), the target's (id,
     /// HP), and the unstepped time.
     party_gauges: Vec<(u32, u8, u8)>,
@@ -7753,6 +8311,9 @@ struct World {
     /// The pointer is over a paged list's page arrows (children 9 / 10), which disables the list itself
     /// (FUN_10221cd0: window +0x62 = 0, list +0x5c bit 1): no hand, and the list ignores keys.
     list_arrow_hover: bool,
+    /// The flag as it was before this frame's pointer move: an arrow handler keeps it while the pointer is still on
+    /// the arrow.
+    list_arrow_keep: bool,
     /// Shift was held with the key being dispatched by world_hud's loop (Shift+Tab turns a modern window's tabs back;
     /// the pad's LB sends it); false anywhere else.
     key_shift: bool,
@@ -7806,6 +8367,8 @@ struct World {
     my_ride: net::Ride,
     /// Our Geomancer Indi aura (s2c 0x037 @0x58, client/indi.rs).
     my_aura: indi::Aura,
+    /// The area display (config 0xc0): our entity's fields and the two ring actors (client/area.rs).
+    aoe: area::Area,
     /// Our fenced-content gate (s2c 0x037 @0x5a high nibble, asm 0x1009d8d1).
     my_gate: u8,
     /// Our actor's "init" ran (+0x128 bit 29; again after each zone-in, as a new actor).
@@ -7876,6 +8439,9 @@ struct World {
     /// Actors drawn on screen this frame (actor +0xb2 bit 0 clear, FUN_100c63d0 / FUN_100cbde0): the target keys
     /// only take these.
     visible: HashSet<u32>,
+    /// Actors drawn past retail's draw distance (ours: Draw Distance or Character Distance farther than Retail): drawn,
+    /// but no target, as retail would not have drawn them.
+    past_reach: HashSet<u32>,
     /// Zone lines with a destination (tag + destination tag).
     zone_lines: Vec<zone::Region>,
     /// The zone's lift shafts and lift actors; whether our last step stood on one (+0x5e2), and our y then (the
@@ -7933,6 +8499,10 @@ struct World {
     hud_top: hudtop::HudTop,
     /// Who sent us tells, most recent first (Ctrl+R).
     tells: Vec<String>,
+    /// Key function 0xb4's text (its entry +0x104, FUN_101af4f0): 0 or 1 of `assist_texts`.
+    assist_key: u8,
+    /// The channel keys' Ctrl / Alt DIK codes (CHAT_KEYS order; Input::ctrl_key after Key Assignment), 0 for none.
+    chat_keys: [u8; 7],
     /// Battle message table, names and colours (loaded in the background).
     battle: Option<Arc<crate::dat::battle::BattleText>>,
     /// Melee results waiting for the attacker's hit.
@@ -7972,6 +8542,13 @@ struct World {
     /// Our plate's fields from 0x037 and our 0x067 @0x10.
     my_plate: net::SelfPlate,
     my_sync: u8,
+    /// Our +0x200 / +0x201 (Entity::group), from our s2c 0x067 kind 2.
+    my_group: (u8, u8),
+    /// Our +0x130 bit 25: a 0x00D about us, u8 @0x33 bit 0 (0x10099ae0; clear on our new entity). FUN_100ad950 reads
+    /// it with the zone's treasure pool flag (combat::PrintView::filter_relation).
+    my_pool_off: bool,
+    /// Our actor's +0x145: a full 0x00D about us has come in this zone (FUN_10099ae0 drops a partial one before it).
+    my_known: bool,
     /// FUN_101347b0's repeat guard: the last check's id and time (DAT_105781c4).
     last_check: Option<(u32, Instant)>,
     /// S+0x40daa: the index of the NPC we last talked to, tried first as the moogle actor (batch 6 item 17). Cleared
@@ -8012,6 +8589,14 @@ struct World {
     unlock_ticks: f32,
     /// The free camera's state (camera.rs), and our status last frame.
     camst: camera::State,
+    /// Photo mode (photo.rs, ours): a mod's free camera while it is on, and the local weather whose effects it set.
+    photo: Option<photo::Photo>,
+    photo_fx: Option<u16>,
+    /// The weather folder the effects loaded for it.
+    photo_fx_tag: Option<[u8; 4]>,
+    /// The wet ground as it was before photo mode's weather, and whether our animation was held last frame.
+    photo_wet: Option<(f32, f32)>,
+    photo_held: bool,
     last_status: u8,
     auto_lock: bool,
     /// The closest auto-target (config closest_auto_target) and its state.
@@ -8098,8 +8683,6 @@ struct World {
     /// offer waiting for an answer; after accepting a raise, nothing until (sub 4, 1200 ticks).
     ko_offer: u8,
     raise_yes: bool,
-    /// The prompt row under the pointer last frame (the hover moves the cursor only when it changes).
-    raise_hover: Option<u16>,
     /// The pointer's shift while the log moves a stacked window under it (UI px, y).
     ptr_dy: f32,
     ko_wait: Option<Instant>,
@@ -8122,6 +8705,9 @@ struct World {
     /// most, newest first; retail keeps them in acq.dat, ours for the session).
     chat_mode: u8,
     chat_prev: (u8, String),
+    /// A mod's line (commands.run, not on the player's input) is running: a channel it says something in does not become
+    /// the chat line's default, and a one-off Shout / Message mode stays set.
+    mod_line: bool,
     tell_name: Option<String>,
     tell_hist: Vec<String>,
     /// The chat mode window ("menu    chatctrl").
@@ -8257,6 +8843,8 @@ struct World {
     search_addr: (std::net::Ipv4Addr, u16),
     catalogue_keys: Vec<String>,
     searches: Vec<(std::sync::mpsc::Receiver<anyhow::Result<crate::net::search::Reply>>, search::Then)>,
+    /// The augment no-mark weapons (GameUi's augment tables), for the item rules outside drawing.
+    aug_no_mark: Option<Vec<u16>>,
     /// The search results window ("menu    scresult") and scoption over it.
     search: Option<search::Results>,
     /// FUN_10104f00's word lists, regions and zone flags (FFXiMain).
@@ -8268,11 +8856,23 @@ struct World {
     /// The chat line's history (kept on the App between logins).
     line_hist: linehist::LineHistory,
     weather: u16,
-    /// The weather objects, oldest first (FUN_1018a7a0 links the previous newest as the child): weather, when it came
-    /// and its blend time (0x057 @0x0a Vana minutes x 2.4 s; 0 for the base).
-    weather_chain: Vec<(u16, Instant, f32)>,
-    /// Scheduler op 0x7e's env (fx::EnvOp::Static), used where the zone has no env for the weather; a 0x7c or a
-    /// zone change drops it.
+    /// The weather objects, oldest first (FUN_1018bd70 links the previous newest as the child): the weather's tag,
+    /// when it came and its blend time (0x057 @0x0a Vana minutes x 2.4 s; 0 for the base).
+    weather_chain: Vec<([u8; 4], Instant, f32)>,
+    /// Scheduler op 0x7e deleted every weather object (FUN_1018c5e0 -> FUN_10189fe0) and none was made since: the
+    /// scene is lit by the static env alone.
+    weather_off: bool,
+    /// The ground's wetness in the rain (render/rain.rs), followed whether Wet Ground is on or not; a new login starts
+    /// it afresh.
+    wetness: crate::render::rain::Wetness,
+    /// The weather particles (render/weatherfx.rs), followed whether they are on or not.
+    air: crate::render::weatherfx::Air,
+    /// The sky's clouds (render/clouds.rs), followed every frame as `air` is.
+    clouds: crate::render::clouds::Sky,
+    /// The volumetric fog's mist and lamp halos (render/volfog.rs), followed while it is on or fading out.
+    vol: crate::render::volfog::Volume,
+    /// Scheduler op 0x7e's env (fx::EnvOp::Static), retail's static env DAT_1065dc10: what the scene is lit by with
+    /// no weather object (`weather_off`) or where the zone has no env for the weather. A zone change drops it.
     static_env: Option<crate::dat::weather::Env>,
     zone_weather: Option<crate::dat::weather::ZoneWeather>,
     /// FUN_10187720's eased lights: the zone's, each area's (by sub-area or zone, 4cc), and the time not yet stepped
@@ -8321,7 +8921,7 @@ struct World {
     stamp_all_lines: bool,
     /// The skillchain helper's resonances and seen skills (client/skillchain.rs).
     skillchain: skillchain::Tracker,
-    /// The lamps' lights (client/lamps.rs, Settings' Lamp Lights).
+    /// The lamps' lights (client/lamps.rs, Enhanced Graphics' Lighting).
     lamps: lamps::Lamps,
     /// The actor shadows' light-state slots (client/shadows.rs).
     shadow_slots: shadows::Slots,
@@ -8401,8 +9001,10 @@ struct World {
     cancelled_msgs: Vec<event::Msg>,
     /// Scheduler tasks, cutscene camera and screen fades (they outlive the event), and the camera drawn last.
     screen: event::Screen,
+    /// Calm Flashes' eased level of the effects' flash.
+    calm_flash: calmflash::CalmFlash,
     last_camera: Option<Camera>,
-    /// The real shadows' last logged state (log target "sunshadow").
+    /// The characters' shadows' last logged state (log target "sunshadow").
     sunshadow_diag: String,
     /// DAT_10346088 (event op 0x46): the free camera runs unless an event turned it off; reset at zone-in.
     cam_free: bool,
@@ -8428,13 +9030,18 @@ struct World {
     info_page: std::cell::Cell<(usize, u16, usize)>,
     /// Windows as drawn this frame (name, frame, children), for the mouse (winhits.rs).
     win_hits: std::cell::RefCell<Vec<(String, [f32; 4], Vec<(u16, [f32; 4])>)>>,
+    /// The left button this frame (pressed, held), for the windows' held buttons (winhits::takes, winhits::ctr).
+    ptr_button: (bool, bool),
+    /// The held button's count on the cursor's child (window +0xb0, FUN_1015f360; winhits::ctr).
+    ctr_hold: winhits::Held,
+    /// The last left release ended a drag (65 UI px^2 from the press, or a camera look, as retail's mode-5 entry
+    /// FUN_10126600): no window's release.
+    release_drag: bool,
+    /// The game's windows drawn over the mods' last frame (their frames): the mouse there is theirs, not a mod's.
+    above_mods: Vec<[f32; 4]>,
     /// The game's windows and the HUD drawn over the mods' HUD layer last frame (lua::hud_layer, drawn with the Timers'
     /// dock): the mouse there is theirs, not those windows'.
     over_mod_hud: Vec<[f32; 4]>,
-    /// The left button this frame (pressed, held), for the windows' held buttons (winhits::ctr).
-    ptr_button: (bool, bool),
-    /// itemctrl / moneyctr's - / + held under the pointer, and when it repeats next (winhits::ctr).
-    ctr_hold: Option<(u16, Instant)>,
     /// The ops' shared extdata buffer (DAT_104886bc).
     event_ext: [u8; 24],
     event_mem: crate::event_vm::Memory,
@@ -8470,6 +9077,9 @@ struct World {
     audio_cmds: Vec<(i32, f32, f32)>,
     /// DAT_104804c3: the per-zone sound-level reset has run, so the event end doesn't restore levels (batch 6 item 18).
     sound_reset: bool,
+    /// FUN_10096640's DAT_1048909e, inverted: the zone-in's camera placement on our model is still to come (our model
+    /// was not up when the zone settled).
+    zone_cam_owed: bool,
     /// Chat call sounds to play (FUN_100380f0, at the op 0x69 mask 0x10 level), the call's task, and what the audio
     /// says of it: the call level is on (DAT_10351710), the call's voice still plays.
     call_sounds: Vec<u32>,
@@ -8583,6 +9193,9 @@ struct World {
     /// read-back points (key: bone, or 0x8000 | attach point) relative to the actor root.
     pick_rect: HashSet<u32>,
     pick_points: HashMap<u32, HashMap<u16, Vec3>>,
+    /// Head-look targets' attach points as last drawn (vt+0x1c4), by (actor, point), relative to the actor root in
+    /// world axes; kept while something looks at that point (look_point).
+    look_drawn: HashMap<(u32, u16), Vec3>,
     /// Synthesis: tskill1, the request state, the result lines and the animations.
     synth: synth::State,
     /// Party join requests: the history (pec.dat) and the blacklist (client/partyreq.rs).
@@ -8601,6 +9214,8 @@ struct World {
     ah_index: auction::AhIndex,
     /// Signed in through PlayOnline: our additions that send what the original client never would stay off.
     playonline: bool,
+    /// Config `playonline_automation`, each frame: mods keep automation and packets.write on a PlayOnline login.
+    playonline_automation: bool,
     /// FUN_100fc3c0's last c2s 0x102 (one a second, shared by BLU and PUP).
     ext_job_sent: Option<Instant>,
     /// Monstrosity Customization (client/moncustom.rs).
@@ -8838,6 +9453,15 @@ impl World {
         self.zone == Some(self.pos_zone) && self.loading.is_none()
     }
 
+    /// Our own actor's +0x120 bit 9 and +0xa0: its model is made. FUN_10092900 clears both when FUN_10095900 frees
+    /// the model for an unload mark (`event::unload_models`: ours keeps its entry, so the mark says it), and
+    /// FUN_1008f740 sets them again the frame the mark is gone. A model that failed to load counts as made, as for
+    /// an event's actors (`event::has_model`). Addresses are 30261102_0.
+    fn my_model_up(&self) -> bool {
+        !self.unload_marks.contains(&self.my_id)
+            && self.actors.get(&self.my_id).is_some_and(|a| a.character.is_some() || a.failed)
+    }
+
     /// FUN_10118870: the cursor child a window opened by name starts on (the one it last had; 1 the first time).
     fn cursor_recall(&self, name: &str) -> u16 {
         self.cursor_mem.get(name).copied().unwrap_or(1)
@@ -8886,6 +9510,11 @@ impl World {
             kept.push((configui::CONFIGWI_MENU, w.cursor));
         }
         self.cursor_mem.extend(kept);
+    }
+
+    /// A PlayOnline login with Mod Automation on PlayOnline off: the mods that play for the player lose automation and packets.write.
+    fn retail_locked(&self) -> bool {
+        self.playonline && !self.playonline_automation
     }
 
     fn dead(&self) -> bool {
@@ -9025,6 +9654,8 @@ pub struct App {
     tasks: Receiver<Task>,
     keys: HashSet<KeyCode>,
     dragging: bool,
+    /// The left button's gesture since its press turned into a camera look (the release is no window's).
+    left_look: bool,
     left_down: bool,
     middle_down: bool,
     /// Where and when the middle button went down (a click is told from a look drag on release).
@@ -9083,6 +9714,8 @@ pub struct App {
     /// A mod's recording (client.record), and the mods' post-process passes (render.shader).
     recorder: Option<record::Recorder>,
     post_fx: Option<crate::render::postfx::PostFx>,
+    /// The scene effects turned on (render/scenefx.rs); None while all are off.
+    scene_fx: Option<crate::render::scenefx::SceneFx>,
     /// The Lua HUD's portrait targets (client/portrait.rs).
     portraits: portrait::Portraits,
     /// Frames per second, 0 = unlimited (config frame_limit), and the present mode must be picked again.
@@ -9183,6 +9816,8 @@ pub struct App {
     close_asked: bool,
     /// The pointer is over the window (edge panning).
     cursor_in: bool,
+    /// Where a map cursor-mode move hid the pointer (physical pixels): motion past 2 px from there shows it again.
+    cursor_hid_at: Option<(f64, f64)>,
     /// The game's mouse cursor (client/mousecur.rs).
     mouse: mousecur::MouseCursor,
     /// A lobby or login error (or the new account's notice) waiting in the OK window on the login screen.
@@ -9225,6 +9860,8 @@ pub struct App {
     ui_k: (f32, f32),
     /// The offscreen scene target and its scaling pass (background resolution other than the window's).
     scene_scale: Option<crate::render::scale::SceneScale>,
+    /// The format the world's passes (post_fx, scene_fx, the world's screen effects) were made for.
+    world_fmt: Option<wgpu::TextureFormat>,
     /// The temporal upscaler's frame state (config `upscaler`, render/upscale), and whether the device can run it.
     upscale: Option<crate::render::upscale::Upscale>,
     upscale_supported: Option<bool>,
@@ -9452,6 +10089,7 @@ impl App {
             tasks,
             keys: HashSet::new(),
             dragging: false,
+            left_look: false,
             left_down: false,
             middle_down: false,
             middle_press: None,
@@ -9485,6 +10123,7 @@ impl App {
             lobby_mods: Default::default(),
             recorder: None,
             post_fx: None,
+            scene_fx: None,
             portraits: Default::default(),
             frame_limit,
             present_dirty: false,
@@ -9550,9 +10189,11 @@ impl App {
             exit_requested: false,
             close_asked: false,
             scene_scale: None,
+            world_fmt: None,
             upscale: None,
             upscale_supported: None,
             cursor_in: false,
+            cursor_hid_at: None,
             login_error: None,
             backdrop: None,
             lobby_popup: None,
@@ -9590,6 +10231,10 @@ impl App {
     /// Puts changed settings into effect: window size and mode, frame limit, anisotropy (new samplers), volumes.
     /// The background resolution is read every frame.
     fn apply_settings(&mut self) {
+        // Scene effects all turned off: their targets go now, not at the next world frame (the lobby draws none).
+        if !crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(&self.cfg)).any() {
+            self.scene_fx = None;
+        }
         self.frame_limit = self.cfg.frame_limit();
         ground::set_move_rate(self.cfg.move_rate);
         self.present_dirty = true;
@@ -9608,7 +10253,7 @@ impl App {
             }
             self.applied_volumes = Some(sliders);
             a.set_volumes(m, e);
-            a.max_se = self.cfg.tool("0029").clamp(1, 20);
+            a.set_max_se(self.cfg.tool("0029"));
         }
         // 0007: sound off drops the device; on opens it again.
         if self.cfg.tool("0007") == 0 {
@@ -10025,11 +10670,18 @@ impl App {
             self.audio = crate::audio::Audio::open(self.cfg.main_ffxi_dir(), Some(&device), m, e);
             self.applied_volumes = Some(self.volume_sliders());
             if let Some(a) = self.audio.as_mut() {
-                a.max_se = self.cfg.tool("0029").clamp(1, 20);
+                a.set_max_se(self.cfg.tool("0029"));
             }
             self.music_scene = MusicScene::None;
         }
+        // Our mixer's shares (not retail) in game only, where its rows are: the title and lobby sound as retail does.
+        let mix = if matches!(self.phase, Phase::World(_)) {
+            crate::audio::Mix::of(&self.cfg)
+        } else {
+            crate::audio::Mix::default()
+        };
         let Some(a) = self.audio.as_mut() else { return };
+        a.set_mix(mix);
         let scene = match &self.phase {
             _ if self.opening.is_some() => MusicScene::Opening,
             Phase::Login { .. } => MusicScene::Title,
@@ -10089,7 +10741,9 @@ impl App {
             }
             w.music_changing = a.music_changing();
             w.music_state = a.music_playing() as i32;
-            a.max_se = if w.event_voices { 20 } else { self.cfg.tool("0029").clamp(1, 20) };
+            // Event op 0xd9: 20 voices during the event, or the setting's own when that is more (not retail past 20).
+            let channels = self.cfg.tool("0029");
+            a.set_max_se(if w.event_voices { channels.max(20) } else { channels });
             // Interface sounds (targeting, menus, prompts).
             for id in w.sounds.drain(..) {
                 a.play_ui_se(id);
@@ -10185,13 +10839,14 @@ impl App {
             self.knock_table = crate::dat::tables::knockback(&dll).ok();
             self.search_words =
                 crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            let blu_desc = crate::dat::msg::current_slot_file(&dll, 1, 0x1a);
+            let lang = crate::dat::lang::files() as u8;
+            let blu_desc = crate::dat::msg::current_slot_file(&dll, lang, 0x1a);
             self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc)));
             self.cnq_tables = crate::dat::tables::conquest(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
             self.point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
-                .map(|slot| crate::dat::msg::current_slot_file(&dll, 1, slot));
+                .map(|slot| crate::dat::msg::current_slot_file(&dll, lang, slot));
             self.msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
-                .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, 1, slot)).flatten());
+                .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, lang, slot)).flatten());
             self.input.load(&dll);
             // The DLL tables built outside the client (text commands, chat colours, Monstrosity) follow.
             crate::dat::use_ffxi_dir(&dir);
@@ -10223,18 +10878,37 @@ impl App {
         }
         // PlayOnline's game files are game_dir's.
         self.cfg.login_game_dir = None;
+        // The game's own build before anything goes to PlayOnline: one this client does not know is refused (in the
+        // sign-in's thread, after a look at develop's list), as its packet layouts have not been checked against this
+        // client's.
+        let (root, path) = (self.cfg.ffxi_dir(), crate::dat::ffximain(&self.cfg.ffxi_dir()));
+        let dll = std::fs::read(&path).unwrap_or_default();
+        let patched = crate::patch::ffximain_version(&root, &path, &dll);
+        let build = match crate::net::lobby::playonline_build(&dll, patched.as_deref()) {
+            Ok(b) => b,
+            Err(e) => {
+                self.login_error = Some(e.to_string());
+                return;
+            }
+        };
         let cfg = self.cfg.clone();
         if self.drive.login.is_none() {
             let _ = self.cfg.save();
         }
         // PlayOnline picked after start: the Viewer's row, for the update the check below may ask for.
-        if let Some(s) = self.updates.as_ref().filter(|s| s.lock().unwrap().viewer.is_none()) {
+        if let Some(s) = self.updates.as_ref().filter(|s| s.locked().viewer.is_none()) {
             updater::start_viewer(s);
         }
         let replies = self.start_entry_run();
         let watch = replies.clone();
         self.spawn(move || {
             let result = (|| {
+                // A build the lists don't have: develop's list first, then refused (the error's OK window).
+                let build = if build.known {
+                    build
+                } else {
+                    crate::net::lobby::known_playonline_build(&dll, patched.as_deref())?
+                };
                 // The Viewer's start-up check comes before its sign-in: no sign-in while it is out of date.
                 crate::net::pol::viewer_check(&crate::config::viewer_dir())?;
                 let creds = crate::net::pol::Credentials {
@@ -10245,14 +10919,13 @@ impl App {
                     otp: (!otp.is_empty()).then_some(otp),
                 };
                 let (session, pol) = crate::net::pol::sign_in(&creds)?;
-                let dll = std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir())).unwrap_or_default();
                 let mut lobby = Lobby::connect(
                     crate::net::pol::LOBBY_HOST,
                     crate::net::pol::LOBBY_PORT,
                     0,
                     session,
                     &dll,
-                    &cfg.client_version,
+                    &build.version,
                     5,
                     crate::dat::installed(&cfg.ffxi_dir()),
                     replies,
@@ -10697,6 +11370,7 @@ impl App {
                         // World starts a new registry, so the old session's cache would draw the wrong ones.
                         self.effects_gpu = None;
                         self.phase = Phase::World(Box::new(World {
+                            tone_mapping: crate::enhanced::Enhanced::of(&self.cfg).tone_mapping,
                             features,
                             net,
                             zone: None,
@@ -10718,6 +11392,7 @@ impl App {
                                 keys
                             },
                             searches: Vec::new(),
+                            aug_no_mark: None,
                             search: None,
                             search_words: self.search_words.clone(),
                             known_zones: None,
@@ -10736,6 +11411,7 @@ impl App {
                             entities: HashMap::new(),
                             entity_index: HashMap::new(),
                             visible: HashSet::new(),
+                            past_reach: HashSet::new(),
                             zone_lines: Vec::new(),
                             lifts: Default::default(),
                             ships: Default::default(),
@@ -10769,6 +11445,8 @@ impl App {
                             log2_up: false,
                             hud_top: Default::default(),
                             tells: Vec::new(),
+                            assist_key: 0,
+                            chat_keys: [0; 7],
                             battle: None,
                             pending: Vec::new(),
                             rounds: HashMap::new(),
@@ -10790,6 +11468,9 @@ impl App {
                             my_team: 0,
                             my_plate: net::SelfPlate::default(),
                             my_sync: 0,
+                            my_group: (0, 0),
+                            my_pool_off: false,
+                            my_known: false,
                             last_check: None,
                             talked_index: 0,
                             block_help: false,
@@ -10810,6 +11491,11 @@ impl App {
                             lock_posed: false,
                             unlock_ticks: 0.0,
                             camst: camera::State::new(),
+                            photo: None,
+                            photo_fx: None,
+                            photo_fx_tag: None,
+                            photo_wet: None,
+                            photo_held: false,
                             last_status: 0,
                             auto_lock: true,
                             closest: target::Closest::new(self.cfg.closest_auto_target),
@@ -10869,7 +11555,6 @@ impl App {
                             home_sent: None,
                             ko_offer: 0,
                             raise_yes: true,
-                            raise_hover: None,
                             ptr_dy: 0.0,
                             ko_wait: None,
                             clock: None,
@@ -10881,6 +11566,7 @@ impl App {
                             chat_prefix: "/say ".into(),
                             chat_mode: 2,
                             chat_prev: (2, "/say ".into()),
+                            mod_line: false,
                             tell_name: None,
                             tell_hist: Vec::new(),
                             chatctrl: None,
@@ -10966,6 +11652,11 @@ impl App {
                             client_version: self.cfg.client_version.clone(),
                             weather: 1,
                             weather_chain: Vec::new(),
+                            weather_off: false,
+                            wetness: Default::default(),
+                            air: Default::default(),
+                            clouds: Default::default(),
+                            vol: Default::default(),
                             static_env: None,
                             zone_weather: None,
                             light_ease: Default::default(),
@@ -10983,7 +11674,6 @@ impl App {
                             target_event: None,
                             gauge_acc: 0.0,
                             gauge_last: None,
-                            self_flags: 0,
                             party_asked: false,
                             macros: None,
                             palette: (0, 0, 0, [0, 0]),
@@ -10999,6 +11689,7 @@ impl App {
                             key_repeat: false,
                             macro_palette: (1, [0, 0]),
                             list_arrow_hover: false,
+                            list_arrow_keep: false,
                             my_face: None,
                             ui_hidden: false,
                             shot_request: None,
@@ -11023,6 +11714,7 @@ impl App {
                             rebuild_models: false,
                             my_ride: Default::default(),
                             my_aura: Default::default(),
+                            aoe: Default::default(),
                             my_gate: 0,
                             my_init_done: false,
                             my_motion_bases: Vec::new(),
@@ -11093,6 +11785,7 @@ impl App {
                             loose_msgs: Default::default(),
                             cancelled_msgs: Vec::new(),
                             screen: Default::default(),
+                            calm_flash: Default::default(),
                             last_camera: None,
                             sunshadow_diag: String::new(),
                             cam_free: true,
@@ -11107,9 +11800,11 @@ impl App {
                             info_win: None,
                             info_page: std::cell::Cell::new((0, 0, 1)),
                             win_hits: Default::default(),
-                            over_mod_hud: Vec::new(),
                             ptr_button: (false, false),
-                            ctr_hold: None,
+                            ctr_hold: Default::default(),
+                            release_drag: false,
+                            above_mods: Vec::new(),
+                            over_mod_hud: Vec::new(),
                             event_ext: [0; 24],
                             event_mem: Default::default(),
                             event_end_at: None,
@@ -11131,6 +11826,7 @@ impl App {
                             bid: Default::default(),
                             audio_cmds: Vec::new(),
                             sound_reset: false,
+                            zone_cam_owed: false,
                             call_sounds: Vec::new(),
                             call: None,
                             call_heard: (true, false),
@@ -11200,6 +11896,7 @@ impl App {
                             guild: Default::default(),
                             pick_rect: HashSet::new(),
                             pick_points: HashMap::new(),
+                            look_drawn: HashMap::new(),
                             synth: synth::State::default(),
                             partyreq: partyreq::State::default(),
                             ext_job: [[0; 0x9c]; 2],
@@ -11211,6 +11908,7 @@ impl App {
                             maze: Default::default(),
                             ah_index: Default::default(),
                             playonline: is_playonline(&self.cfg.server),
+                            playonline_automation: false,
                             ext_job_sent: None,
                             moncustom: None,
                             treasure: Default::default(),
@@ -11310,9 +12008,6 @@ impl App {
                                 w.index = Some(index.clone());
                             }
                             let dll = crate::dat::ffximain(&self.cfg.ffxi_dir());
-                            // The process's language, as retail's global, set once here: the dictionary loading
-                            // next reads it, and so do its blocks and German's quotes after.
-                            crate::dat::lang::set(self.cfg.client_language());
                             let tx = self.tasks_tx.clone();
                             let idx = index.clone();
                             std::thread::spawn(move || {
@@ -11328,7 +12023,7 @@ impl App {
                             });
                             let tx = self.tasks_tx.clone();
                             std::thread::spawn(move || {
-                                let n = crate::dat::names::Names::load(&index, crate::dat::items::Lang::En)
+                                let n = crate::dat::names::Names::load(&index, crate::dat::lang::files())
                                     .map(|n| (Arc::new(n), crate::dat::msgshift::MsgShift::bundled()));
                                 let _ = tx.send(Task::Names(n));
                             });
@@ -11455,7 +12150,9 @@ impl App {
                         world.lamps = Default::default();
                         if let Some(l) = fx {
                             world.effects.load_area(l);
-                            world.effects.set_weather(crate::dat::weather::weather_tag(event::weather(world)), 0.0);
+                            let tag = world.effects.weather_tag(photo::weather(world));
+                            world.effects.set_weather(tag, 0.0);
+                            event::weather_reloaded(world, tag);
                         }
                         if let Some(gfx) = &self.gfx {
                             world.effects.reg.light_keys = geometry.light_keys.clone();
@@ -11463,7 +12160,7 @@ impl App {
                                 &gfx.gpu,
                                 geometry,
                                 std::mem::take(&mut scene.textures),
-                                gfx.config.format.remove_srgb_suffix(),
+                                crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format),
                             ));
                         }
                         world.ground = Some(ground);
@@ -11670,7 +12367,7 @@ impl App {
                     &gfx.gpu,
                     geometry.clone(),
                     std::mem::take(&mut scene.textures),
-                    gfx.config.format.remove_srgb_suffix(),
+                    crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format),
                 );
                 log::info!("preload: zone {zone_id} loaded in {ms:.0} ms; streaming to the GPU");
                 p.ready = Some(preload::Ready { data: (scene, ground, weather, geometry, fx), gpu: (r, names) });
@@ -11728,7 +12425,8 @@ impl App {
                         world.effects.set_index(index);
                     }
                     world.effects.load_zone(z);
-                    world.effects.set_weather(crate::dat::weather::weather_tag(world.weather), 0.0);
+                    let tag = world.effects.weather_tag(world.weather);
+                    world.effects.set_weather(tag, 0.0);
                 }
                 world.lamps = Default::default();
                 world.zone_lines = scene
@@ -11748,7 +12446,7 @@ impl App {
                             &gfx.gpu,
                             geometry,
                             std::mem::take(&mut scene.textures),
-                            gfx.config.format.remove_srgb_suffix(),
+                            crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format),
                         ),
                     });
                     world.zone_uploading = Some(Instant::now());
@@ -11770,6 +12468,11 @@ impl App {
             }
             Err(e) => {
                 world.downloading = None;
+                // Ours (retail has no failed load): the zone-in's sends still go, so the server hears from us.
+                if !world.res_rdy.loaded {
+                    world.res_rdy.loaded = true;
+                    let _ = world.net.commands.send(NetCommand::ZoneLoaded);
+                }
                 self.status = format!("Loading zone {zone_id}: {e:#}");
             }
         }
@@ -11948,7 +12651,9 @@ impl App {
             w.area_ease.clear();
             if let Some(l) = fx {
                 w.effects.switch_zone(l, true);
-                w.effects.set_weather(crate::dat::weather::weather_tag(event::weather(w)), 0.0);
+                let tag = w.effects.weather_tag(photo::weather(w));
+                w.effects.set_weather(tag, 0.0);
+                event::weather_reloaded(w, tag);
             }
             if let Some(r) = &w.renderer {
                 w.effects.reg.light_keys = r.light_keys.clone();
@@ -11958,7 +12663,7 @@ impl App {
         }
         w.area.loading = true;
         // A background load like the select scene's: not through spawn, which marks the app busy.
-        let bump = self.cfg.tool("0017") != 0 && area != 182;
+        let bump = crate::render::bump_lighting(self.cfg.tool("0017"), area as u32);
         match self.game_data() {
             Ok((index, keys)) => {
                 let tx = self.tasks_tx.clone();
@@ -12006,6 +12711,7 @@ impl App {
         let Phase::World(world) = &mut self.phase else { return };
         world.net.stats.rate_ms.store(self.cfg.send_interval, std::sync::atomic::Ordering::Relaxed);
         world.net.stats.gm_window.store(self.cfg.gm_window, std::sync::atomic::Ordering::Relaxed);
+        world.playonline_automation = self.cfg.playonline_automation;
         let mut load = None;
         let mut looks: Vec<(u32, Source)> = Vec::new();
         // Lines that need the message tables wait for them (they load on a thread at world start), in order.
@@ -12087,6 +12793,7 @@ impl App {
                     monstrosity,
                     pol_return,
                     plate,
+                    conf,
                 } => {
                     world.gm.zoned();
                     // FUN_10094190: the new entity takes its flags from the 0x00A (net::zone_in_plate). The model
@@ -12094,6 +12801,20 @@ impl App {
                     // comes.
                     // The new entity's forced-follow index starts at 0 (0x1008a65c).
                     world.my_pull = 0;
+                    // 0x10094e12: the new entity's team byte (+0x1ff) starts at 0; 0x037 sets it.
+                    world.my_team = 0;
+                    // FUN_1008a350 zeroes the new entity's +0x200 / +0x201; our next 0x067 sets them.
+                    world.my_group = (0, 0);
+                    world.my_pool_off = false;
+                    // The new entity has seen no full update (+0x145) and its +0x124 is clear.
+                    world.my_known = false;
+                    // From here our state is this zone's: the model is not made yet (+0x120 bit 9), so no 0x015 until
+                    // the frame says otherwise.
+                    let mut me = world.net.me.locked();
+                    (me.modes, me.silent, me.arriving) = ((false, false), true, false);
+                    drop(me);
+                    world.conf_sys = zone_conf(conf);
+                    config_anon(world.config.as_mut(), &world.conf_sys);
                     // FUN_100fa000 (the map session's setup, run for every zone) zero-fills the whole character data
                     // block, the auction parcel store with it: the slots start empty in each zone and come back
                     // through the Sales Status LotChecks.
@@ -12156,7 +12877,8 @@ impl App {
                     world.conquest.zone_load();
                     world.battlefield.zone_load();
                     world.names_hidden = None;
-                    world.res_rdy = ResRdy { send_count, since: Some(Instant::now()), ..ResRdy::default() };
+                    // FUN_10093720: the waits start over; their ticks count from the first pass after the load.
+                    world.res_rdy = ResRdy { send_count, ..ResRdy::default() };
                     world.myroom = myroom;
                     (world.garden, world.garden_away, world.moogle_hidden) = (None, None, false);
                     world.room_flag = room_flag;
@@ -12210,6 +12932,7 @@ impl App {
                     // otherwise the status icons stay hidden for the whole next zone.
                     world.buffs_hidden = false;
                     world.screen = Default::default();
+                    world.calm_flash = Default::default();
                     world.self_lock = None;
                     world.rebuild_models = false;
                     world.map_open = None;
@@ -12227,8 +12950,9 @@ impl App {
                     event::cancel_queues(world);
                     world.hud_top.enter();
                     // The zone-in's sends in retail's order (captures, 30261102_0): FUN_10093db0's c2s 0x061 (after its
-                    // 0x00C, which the net thread sends), FUN_10095650's 0x118 / 0x11B, the lockstyle's 0x053, then
-                    // netstat's 0x0E0 / 0x00F and the handler walk (seacom::zone_in, zone_walk below).
+                    // 0x00C), FUN_10095650's 0x118 / 0x11B, the lockstyle's 0x053, then netstat's 0x0E0 / 0x00F and
+                    // the handler walk (seacom::zone_in, zone_walk below). Retail builds them in its first pass after
+                    // the load; the net thread holds ours until then, behind the 0x00C (NetCommand::ZoneLoaded).
                     let _ = world.net.commands.send(NetCommand::StatusRequest(0));
                     // FUN_10095650 at the world start: the Unity chat setting (config 0xb2) and the job master display
                     // (config 0x99 bit 8 clear) go to the server again.
@@ -12247,14 +12971,7 @@ impl App {
                     // bin on zoning, so slots kept from the last zone would go stale (retail's reset: inferred). The
                     // view stays (a sorted list stays sorted): a slot refilled with its item keeps its row, one with
                     // another item goes last (FUN_1021c210), and slots the resend leaves empty go at the settle.
-                    world.inv = items::Inventory {
-                        sizes: world.inv.sizes,
-                        sizes2: world.inv.sizes2,
-                        order: std::mem::take(&mut world.inv.order),
-                        viewed_ids: std::mem::take(&mut world.inv.viewed_ids),
-                        view_changed: world.inv.view_changed,
-                        ..Default::default()
-                    };
+                    world.inv.zone_reset();
                     // FUN_10093720: DAT_10487ef5 = 0.
                     world.weather_forced = false;
                     // The resend refills the emptied view: Auto-sort's free-slot count starts again once it settles.
@@ -12283,7 +13000,10 @@ impl App {
                         world.ko_deadline = (game_time as u64 + (dead_counter / 60) as u64).saturating_sub(360);
                     }
                     world.weather = weather;
-                    world.weather_chain = vec![(weather, Instant::now(), 0.0)];
+                    // The zone-in's scene load (FUN_1018c970) puts the tag table back to 0 first.
+                    let tag = crate::dat::generator::fourcc(crate::dat::weather::weather_tag(weather));
+                    world.weather_chain = vec![(tag, Instant::now(), 0.0)];
+                    world.weather_off = false;
                     world.static_env = None;
                     // The zone teardown closes the credits roll too.
                     world.credits = None;
@@ -12325,11 +13045,14 @@ impl App {
                     if let (Some(m), Some(dats)) = (world.msgshift.clone(), world.index.clone()) {
                         std::thread::spawn(move || m.installed(&dats, zone));
                     }
-                    // FUN_1018b500 -> FUN_1001e4f0: the view shake stops at a zone load.
+                    // FUN_1018b500 -> FUN_1001e4f0: the view shake stops at a zone load, and a camera path's roll
+                    // and focal go.
                     world.camst.shake = camera::Shake::default();
+                    camera::scene_reset(world);
                     // FUN_10093720: the zone load clears the once-a-zone sound reset; it runs when the player's model
                     // is up (below), or at an event end before that.
                     world.sound_reset = false;
+                    world.zone_cam_owed = true;
                     let f = forward_from_dir(dir);
                     camera::face(world, f.x.atan2(f.z));
                     world.my_id = char_id;
@@ -12371,6 +13094,13 @@ impl App {
                     } else if world.loading.is_none() && world.zone_uploading.is_none() {
                         world.downloading = None;
                     }
+                    if current {
+                        // The scene stays loaded here, but retail's zone-in loads it again (FUN_10094190 ->
+                        // FUN_1018c970): the tag table is back at 0, the weather objects are deleted and the
+                        // zone-in's weather is made.
+                        world.effects.reset_weather();
+                        world.effects.set_weather(crate::dat::weather::weather_tag(weather), 0.0);
+                    }
                 }
                 NetEvent::Entity(e) => {
                     charreq(world, &e);
@@ -12390,10 +13120,17 @@ impl App {
                         if let Some(f) = e.mon_form {
                             world.my_form = f;
                         }
+                        // FUN_10099ae0 on any 0x00D but a despawn: u8 @0x33 bit 0 -> +0x130 bit 25.
+                        if let Some(p) = e.plate {
+                            world.my_pool_off = p.bit0;
+                        }
                         // 0x100982f6: a full update about us ends the post-event wait (+0x1fa = 0).
                         if e.complete() && world.self_lock.take().is_some() {
                             log::info!("event: our full update came");
                         }
+                        let mut me = world.net.me.locked();
+                        (world.my_known, me.modes) = e.own_modes(world.my_known, me.modes);
+                        drop(me);
                         continue;
                     }
                     // The slot is the index's: another UniqueNo in it resets it, and the slot that held this id
@@ -12410,21 +13147,27 @@ impl App {
                     {
                         name_update(x, &e, &world.npc_names);
                     }
-                    // Any update lifts the despawn mark (+0x124 bit 12, 0x1009b7db / 0x10099c07).
-                    event::respawned(world, e.id);
+                    // Any update lifts the despawn mark (+0x124 bit 12, 0x1009b7db / 0x10099c07). A slot coming back
+                    // from it has no model: the update places it as a new one is placed.
+                    let parked = world
+                        .entities
+                        .get_mut(&e.id)
+                        .filter(|x| x.index == e.index)
+                        .is_some_and(|x| std::mem::replace(&mut x.despawned, false));
                     if e.despawn && !reserved {
-                        // 0x1009b90f: +0x145 = 0 always; the hide bit (+0x120 bit 14) only for an actor no event
-                        // holds (bit 8), so a participant stays until the event ends, and must be sent whole again.
-                        if event::holds(world, e.id) {
-                            if let Some(x) = world.entities.get_mut(&e.id) {
-                                x.awaiting_full = true;
-                                // 0x00E: +0x124 back to its 0x880, no sub-animation wanted or applied.
-                                if e.kind == EntityKind::Npc {
-                                    (x.sub[0], x.sub[1], x.sub_prev) = (0, 8, 8);
-                                }
-                            }
-                        } else {
-                            drop_entity(world, e.id);
+                        // Retail makes the slot if there is none (0x1009b57a / 0x10099b05) and keeps it.
+                        if !world.entities.contains_key(&e.id) {
+                            world.entity_index.insert(e.index, e.id);
+                            world.entities.insert(e.id, new_entity(&e));
+                        }
+                        let held = event::holds(world, e.id);
+                        if let Some(x) = world.entities.get_mut(&e.id) {
+                            despawn(x, (e.kind == EntityKind::Npc).then_some(e.look_kind), held);
+                        }
+                        // The status machines (FUN_1008e9a0 -> FUN_1008b460) skip a marked actor: its rest goes with
+                        // the model.
+                        if !held {
+                            world.rests.remove(&e.id);
                         }
                         continue;
                     }
@@ -12456,6 +13199,8 @@ impl App {
                         world.costumes.entry(e.id).or_default().set_id(c);
                     }
                     let fresh = !world.entities.contains_key(&e.id);
+                    // A new model's place: no slide from where the slot was.
+                    let placed = fresh || parked;
                     let raw_y = e.kind == EntityKind::Player && event::raw_pc_y(world, e.id);
                     let rising = e.hpp.is_some() && chair::rise(world, e.id, e.motion.status);
                     let held =
@@ -12464,96 +13209,10 @@ impl App {
                     if !world.entities.contains_key(&e.id) {
                         world.entity_index.insert(e.index, e.id);
                     }
-                    let entry = world.entities.entry(e.id).or_insert(Entity {
-                        name: String::new(),
-                        pos: Vec3::ZERO,
-                        kind: e.kind,
-                        hpp: 100,
-                        dir: 0,
-                        target: Vec3::ZERO,
-                        motion: e.motion,
-                        ratio: 0.0,
-                        last_pos: Vec3::ZERO,
-                        drawn: None,
-                        claim: 0,
-                        mob: false,
-                        index: e.index,
-                        named: false,
-                        plural: false,
-                        slide: Vec3::ZERO,
-                        remain: 0.0,
-                        counter: e.counter,
-                        yaw: event::rad_of(e.dir),
-                        dir_seen: e.dir,
-                        grounded: e.ground,
-                        flags: e.status,
-                        no_gauge: false,
-                        no_plate: false,
-                        gens_off: false,
-                        mouth_off: false,
-                        race: None,
-                        steps_always: false,
-                        steps_off: false,
-                        quiet_status: false,
-                        status_held: false,
-                        area_frozen: None,
-                        area_override: 0,
-                        untargetable: false,
-                        target_off: false,
-                        listed_only: false,
-                        unlisted: false,
-                        invisible: false,
-                        radar_off: false,
-                        plate: net::PlateExtra::default(),
-                        sync: 0,
-                        monstrosity: 0,
-                        mon_prefix: [0; 2],
-                        mon_name: None,
-                        mon_key: (0, [0; 2]),
-                        sub: [0, 8, 0],
-                        sub_prev: 8,
-                        sub_flag: false,
-                        mon_stat: 0,
-                        ev_mon_stat: None,
-                        idle_swap: 0.0,
-                        server_y: 0.0,
-                        raw_y: 0.0,
-                        floor_noted: false,
-                        master: 0,
-                        init_done: false,
-                        motion_bases: Vec::new(),
-                        reset_bases: false,
-                        ev_reserved: false,
-                        awaiting_full: false,
-                        keep_event_pos: false,
-                        no_occlusion: false,
-                        no_near_fade: false,
-                        half_fade: false,
-                        no_snap: e.no_snap.unwrap_or(false),
-                        door: 0,
-                        lift: None,
-                        ship: None,
-                        ship_rebuild: false,
-                        active: 0.0,
-                        no_bump: false,
-                        model: 0,
-                        appearance: None,
-                        object: false,
-                        face: 0,
-                        spawn_fx: false,
-                        shadowless: false,
-                        ev_shadowless: false,
-                        noblob: false,
-                        hitbox: 0.0,
-                        ride: Default::default(),
-                        aura: Default::default(),
-                        gate: 0,
-                        name_ncol: 0x17,
-                        marks: net::Marks::default(),
-                        // FUN_1008a350: +0x124 = 0x880, bit 25 clear (female) until a mask-4 update.
-                        female: true,
-                        sub_kind: 0,
-                    });
+                    let entry = world.entities.entry(e.id).or_insert_with(|| new_entity(&e));
+                    if let Some(p) = e.pet {
+                        entry.pet = p;
+                    }
                     if e.mask & 7 != 0 {
                         entry.flags = e.status;
                     }
@@ -12562,6 +13221,9 @@ impl App {
                     }
                     if let Some(crate::dat::npc::NpcLook::Equipped(l)) = &e.npc {
                         entry.appearance = Some(*l);
+                    }
+                    if e.look.is_some() || e.npc.is_some() {
+                        entry.look_gone = false;
                     }
                     // Falling dead plays the death motion once (the "dead" scheduler), then the corpse loop.
                     // Fields outside this update's mask bits are zero, not news.
@@ -12649,9 +13311,10 @@ impl App {
                         entry.server_y = p.y;
                         entry.grounded = e.ground;
                         entry.target = p;
-                        // FUN_10091220: a new actor stands on the floor under the server's position (not a player character
-                        // while op 0xab 0x0f holds the sent height, event::raw_pc_y).
-                        if fresh
+                        // FUN_10091220 (in the model maker FUN_1008f740): a new model stands on the floor under the
+                        // server's position (not a player character while op 0xab 0x0f holds the sent height,
+                        // event::raw_pc_y).
+                        if placed
                             && e.ground
                             && !raw_y
                             && let Some(y) = world
@@ -12677,7 +13340,7 @@ impl App {
                         }
                         entry.remain = dur as f32 + 8.0;
                         entry.counter = c;
-                        if fresh {
+                        if placed {
                             entry.pos = p;
                             entry.last_pos = p;
                             entry.slide = p;
@@ -12925,12 +13588,21 @@ impl App {
                     world.mount_recast = (s > 0).then(|| Instant::now() + std::time::Duration::from_secs(s as u64))
                 }
                 // LAB_1009b6xx: the entity at ActIndex `index` with server id `id` takes its master.
-                NetEvent::EntityMaster { index, id, master } => {
+                NetEvent::EntityMaster { index, id, master, group } => {
                     if let Some(e) = world.entities.get_mut(&id).filter(|e| e.index == index) {
                         e.master = master;
+                        e.group = group;
                     }
                 }
-                NetEvent::CharSync { id, owner, floors, open, level, sync, custom } => {
+                NetEvent::CharSync { id, owner, floors, open, level, sync, custom, fellow, group } => {
+                    // FUN_1009cee0: +0x2a0, the character's fellow; +0x200 / +0x201.
+                    if let Some(e) = world.entities.get_mut(&id) {
+                        e.fellow = fellow;
+                        e.group = group;
+                    }
+                    if id == world.my_id {
+                        world.my_group = group;
+                    }
                     if id == world.my_id {
                         world.my_ride.custom = custom;
                     }
@@ -12994,11 +13666,12 @@ impl App {
                         world.inv_flags |= 0x0020_0000;
                     }
                     // A slot newly filled (or refilled with another item) in a container kept sorted sorts it once
-                    // the burst is over.
+                    // the burst is over. Ours, so private servers only: a PlayOnline login sends only retail's sorts.
                     let fresh = world.inv.set(container, index, id, count);
                     // Retail's Auto-sort (config 0x9a) already sorts the inventory on a new row, the login load too.
                     let retail = container == items::INVENTORY && world.game.get(0x9a) != 0;
-                    if fresh && container < 32 && world.auto_sort >> container & 1 != 0 && !retail {
+                    if fresh && container < 32 && world.auto_sort >> container & 1 != 0 && !retail && !world.playonline
+                    {
                         world.sort_due = (world.sort_due.0 | 1 << container, items::SORT_DELAY);
                     }
                     if id != 0 {
@@ -13123,18 +13796,17 @@ impl App {
                     entry_name,
                 ),
                 NetEvent::Weather(w, minutes) => {
-                    // FUN_101874f0: a new weather object only for a new number; it blends from the current mix over
-                    // the change's time, at once with none (the chain goes).
+                    // FUN_1009f2f0 -> FUN_10188ac0: a new weather object only for a new tag (the number through the
+                    // tag table in force, FUN_1018d0e0); it blends from the current mix over the change's time, at
+                    // once with none (the chain goes). One Vana'diel minute is 2.4 s (u16 @0x0a x 3600 units).
                     let secs = minutes as f32 * 2.4;
-                    if world.weather_chain.last().is_none_or(|c| c.0 != w) {
-                        if secs <= 0.0 {
-                            world.weather_chain.clear();
-                        }
-                        world.weather_chain.push((w, Instant::now(), secs));
-                    }
+                    let tag = world.effects.weather_tag(w);
+                    event::weather_object(world, crate::dat::generator::fourcc(tag), secs);
                     world.weather = w;
-                    // One Vana'diel minute is 2.4 s (FUN_101804d0's duration is u16 @0x0a x 3600 units).
-                    world.effects.set_weather(crate::dat::weather::weather_tag(w), minutes as f32 * 2.4);
+                    // Photo mode's local weather keeps its effects; the server's come back when it ends.
+                    if world.photo_fx.is_none() {
+                        world.effects.set_weather(tag, secs);
+                    }
                 }
                 NetEvent::Assist { player, target: t } => target::assist(world, player, t),
                 // FUN_10098710: tables 0..7 only; the owned bits, then the seen bits (keyitems::Seen).
@@ -13154,7 +13826,6 @@ impl App {
                     hpp,
                     dead,
                     pet,
-                    flags,
                     icons,
                     team,
                     fellow,
@@ -13183,8 +13854,6 @@ impl App {
                     world.my_fellow = fellow;
                     world.my_pull = follow;
                     world.costume.set_id(costume);
-                    world.self_flags = flags;
-                    config_anon(world.config.as_mut(), flags);
                     // 0x1009d84a: our 0x037 clears entity +0x130 bit 18, the half-alpha draw.
                     if let Some(e) = world.entities.get_mut(&me) {
                         e.half_fade = false;
@@ -13200,11 +13869,10 @@ impl App {
                         world.ko_deadline = end.saturating_sub(360);
                     }
                     world.my_pet = pet;
-                    // Held mid-swing: applied when the hold ends (the disengage waits for the swing). Ours: our
-                    // engage is never held, so the draw comes before our first hits while a monster acts on us.
+                    // Held mid-swing or while a monster's action holds us (+0x11c): applied when the hold ends
+                    // (FUN_1008e9a0), our engage too.
                     let rising = chair::rise(world, world.my_id, status);
-                    let engage = status == 1 && world.my_motion.status == 0;
-                    let held = combat::held(world, world.my_id) && !engage;
+                    let held = combat::held(world, world.my_id);
                     if rising || held || fishrod::walking_hold(world, world.my_id, status) {
                         if world.my_motion.status != status {
                             log::info!(
@@ -13283,7 +13951,10 @@ impl App {
                         _ => world.ko_offer = 0,
                     }
                 }
-                NetEvent::ConfSys(c) => cfgapply::from_server(world, c),
+                NetEvent::ConfSys(c) => {
+                    cfgapply::from_server(world, c);
+                    config_anon(world.config.as_mut(), &c);
+                }
                 NetEvent::MissionLog { port, data } => world.journal.record(port, data),
                 NetEvent::RoeUnity { sparks, deeds, plaudits, rot } => {
                     (world.roe.sparks, world.roe.deeds, world.roe.plaudits, world.roe.rot) =
@@ -13529,7 +14200,7 @@ impl App {
         };
         if let Some((zone_id, map_no)) = want {
             let need_global = matches!(&self.phase, Phase::World(w) if !w.effects.has_global());
-            let bump = self.cfg.tool("0017") != 0 && map_no != 182;
+            let bump = crate::render::bump_lighting(self.cfg.tool("0017"), map_no as u32);
             if let Ok((index, keys)) = self.game_data() {
                 self.spawn(move || {
                     Task::ZonePreloaded(
@@ -13546,8 +14217,8 @@ impl App {
                 Phase::World(w) => !w.effects.has_global(),
                 _ => false,
             };
-            // Config 0017 (FUN_10171360 / FUN_101720a0): the zone's bump maps, never in zone 182 (Walk of Echoes).
-            let bump = self.cfg.tool("0017") != 0 && map_no != 182;
+            // Config 0017 (FUN_10171360 / FUN_101720a0): the zone's bump maps, never in zones 182, 723 and 742.
+            let bump = crate::render::bump_lighting(self.cfg.tool("0017"), map_no as u32);
             match self.game_data() {
                 Ok((index, keys)) => self.spawn(move || {
                     Task::ZoneLoaded(
@@ -13593,6 +14264,9 @@ impl App {
             me.target = target;
         }
         combat::tick(world);
+        if world.aug_no_mark.is_none() {
+            world.aug_no_mark = self.game_ui.as_ref().and_then(|g| g.aug_no_mark());
+        }
         combat::message_queue(world, dt);
         roe::new_challenge(world);
         // FUN_10096640 runs the K.O. machine (FUN_10096c90) only outside events.
@@ -13734,19 +14408,24 @@ impl App {
                 e.sub[1] = want;
             }
         }
+        // Ops 0x75 / 0xa3 set their hide bytes inside the op (FUN_100d5f10 / FUN_100d60e0): applied before this
+        // frame's glow refreshes read them.
+        wepfx::apply_ops(world);
         for id in readies {
             wepfx::refresh(world, id);
         }
         for (id, name) in stops {
             world.effects.stop_actor_scheduler(id, u32::from_le_bytes(name));
         }
+        // Both inside the entity loop (FUN_1008e9a0 -> FUN_1008c480; FUN_1008f740 -> FUN_1008ef60): the schedulers
+        // start at the loop's task in the walk (Effects::in_loop).
         for (id, sub) in inits {
             log::debug!(target: "motion", "actor {id:#x}: scheduler init (sub-animation {sub})");
-            world.effects.on_init(id, sub);
+            world.effects.in_loop(|fx| fx.on_init(id, sub));
         }
         for (id, name) in starts {
             log::debug!(target: "motion", "actor {id:#x}: scheduler {}", String::from_utf8_lossy(&name));
-            world.effects.on_scheduler(id, id, u32::from_le_bytes(name));
+            world.effects.in_loop(|fx| fx.on_scheduler(id, id, u32::from_le_bytes(name)));
         }
         for id in ins {
             wepfx::start_in(world, id);
@@ -13765,7 +14444,7 @@ impl App {
         for id in spops {
             world.effects.on_scheduler(id, id, u32::from_le_bytes(*b"spop"));
         }
-        search::poll(world);
+        search::poll(world, self.game_ui.as_ref());
         friends::poll(world);
         polmail::update(world);
         world.line_hist.track(world.typing);
@@ -13811,7 +14490,6 @@ impl App {
         for id in std::mem::take(&mut world.effects.releases) {
             combat::fx_release(world, id);
         }
-        wepfx::apply_ops(world);
         for (id, pick) in std::mem::take(&mut world.effects.death_picks) {
             if let Some(a) = world.actors.get_mut(&id) {
                 a.death_pick = pick;
@@ -13985,12 +14663,20 @@ impl App {
         for op in std::mem::take(&mut world.effects.env_ops) {
             event::env_op(world, op);
         }
-        for name in std::mem::take(&mut world.effects.event_path_stops) {
-            world.screen.stop_path(String::from_utf8_lossy(&name.to_le_bytes()).trim_end_matches('\0'));
-        }
         for c in std::mem::take(&mut world.effects.event_cameras) {
-            if let Some(index) = world.index.clone() {
-                world.screen.fx_camera(&index, c);
+            match c {
+                crate::fx::CameraOp::Start(c) => {
+                    if let Some(index) = world.index.clone() {
+                        world.screen.fx_camera(&index, c);
+                    }
+                }
+                crate::fx::CameraOp::Stop(name) => world.screen.fx_stop(name),
+            }
+        }
+        // FUN_1003c8a0 -> FUN_10085310: a camera op forces every actor's next pose (+0xa04).
+        if std::mem::take(&mut world.effects.camera_cuts) > 0 {
+            for a in world.actors.values_mut() {
+                a.anim_force = true;
             }
         }
         for (id, _, ticks) in std::mem::take(&mut world.effects.locks) {
@@ -14020,9 +14706,6 @@ impl App {
         for k in std::mem::take(&mut world.effects.knocks) {
             combat::knock(world, &k);
         }
-        for (a, k, which) in std::mem::take(&mut world.effects.action_prints) {
-            combat::print_record(world, &a, k, which);
-        }
         for (id, m) in std::mem::take(&mut world.effects.motions) {
             actmotion::play_op(world, id, m);
         }
@@ -14032,19 +14715,22 @@ impl App {
         rest::update(world);
         indi::update(world, dt);
         border::update(world);
+        area::update(world);
         racing::step(world, dt * 60.0);
         combat::run_map_schedulers(world);
         ride::dig_update(world);
         actmotion::update(world, dt * world.opts.anim_rate);
         // FUN_10096640: the lock goes with its target; inferred, after 10 s (a talk the server never answers).
-        // FUN_10096640 (0x10096bd7): the talked-to index is dropped once that actor is gone.
-        if world.talked_index != 0 && world.entity_at(world.talked_index).is_none() {
+        // FUN_10096640 (0x10096bd7): the talked-to index is dropped once that actor is gone: its slot is, or it is a
+        // talkable pet / trust (+0x12c bit 30) with the despawn mark (+0x124 bit 12), as a dismissed trust's slot stays.
+        let gone = |e: Option<&Entity>| e.is_none_or(|e| e.marks.npc_pet && e.despawned);
+        if world.talked_index != 0 && gone(world.entity_at(world.talked_index).map(|(_, e)| e)) {
             world.talked_index = 0;
         }
         if !event::active(world)
             && world
                 .control_lock
-                .is_some_and(|(t, id)| t.elapsed().as_secs_f32() > 10.0 || !world.entities.contains_key(&id))
+                .is_some_and(|(t, id)| t.elapsed().as_secs_f32() > 10.0 || gone(world.entities.get(&id)))
         {
             world.control_lock = None;
         }
@@ -14100,6 +14786,8 @@ impl App {
         if let Some(set) = carrier::rider_set(world.my_motion.status).filter(|_| !ev_bound.contains(&world.my_id)) {
             world.pos += world.carriers.step(set, world.my_index);
         }
+        // FUN_10096640 runs FUN_1008e9a0 (the move and the status machine) for no despawned slot an event lets go.
+        let parked = event::parked_set(world);
         let carriers = &world.carriers;
         let carry = |eid: &u32, e: &mut Entity| {
             if let Some(set) = carrier::rider_set(e.motion.status).filter(|_| !ev_bound.contains(eid)) {
@@ -14108,7 +14796,7 @@ impl App {
                 e.target = e.pos;
             }
         };
-        for (eid, e) in world.entities.iter_mut() {
+        for (eid, e) in world.entities.iter_mut().filter(|(id, _)| !parked.contains(id)) {
             // Moved by someone else since last frame (an event script): take that as the slide and drawn spot (the
             // place setters FUN_100ab830 / FUN_100c3ff0 go through FUN_100929a0, which snaps +0x5fc).
             if e.pos != e.last_pos {
@@ -14348,11 +15036,19 @@ impl App {
             world.lift_wait = None;
         }
         let lift_wait = world.lift_wait.is_some_and(|t| t.elapsed().as_secs_f32() < 10.0);
+        // FUN_1008abe0 state 1 (0x1008ad3c): the zone-in's fade in ('fdi0') starts only once our model is up (+0x120
+        // bit 9), so not while an unload mark keeps it freed (our hide or sleep bit with no event). The state is
+        // entered only without a zone-in event (FUN_10093db0), and left for good at that point (`sound_reset`).
+        let model_wait =
+            !world.sound_reset && world.event.is_none() && world.event_pending.is_none() && !world.my_model_up();
+        // FUN_1008abe0 runs past the zone load's wait only (0x10096750, `ResRdy`).
         let ready = world.zoning_since.is_none()
+            && world.res_rdy.open
             && world.in_scene()
             && world.renderer.is_some()
             && world.zone_uploading.is_none()
-            && !lift_wait;
+            && !lift_wait
+            && !model_wait;
         // A zone change's fade to black runs to the end before the new zone fades in.
         let target = if ready && !world.unsettled && world.zone_hold.is_none() { 0.0 } else { 1.0 };
         if target > world.fade {
@@ -14371,6 +15067,16 @@ impl App {
             // player, now that the zone collision is in (ours; retail places it once, FUN_10021680).
             let yaw = world.yaw;
             camera::face(world, yaw);
+            if world.my_model_up() {
+                world.zone_cam_owed = false;
+            }
+        }
+        // FUN_10096640 (0x10096676, once a zone: DAT_1048909e): the camera goes behind us the frame our model is up
+        // (+0x120 bit 9, FUN_10021680 on the model), so after an unload mark that held it at the zone-in is gone.
+        if world.zone_cam_owed && !world.unsettled && world.in_scene() && world.my_model_up() {
+            world.zone_cam_owed = false;
+            let yaw = world.yaw;
+            camera::face(world, yaw);
         }
         // FUN_1008abe0 (once a zone, DAT_104804c3), at the point the player's model is ready: the ambient to full at
         // once, the world and interface effects over 30 ticks. The stream is left alone. A zone-in cutscene already
@@ -14379,6 +15085,7 @@ impl App {
         if !world.unsettled
             && world.event.is_none()
             && world.event_pending.is_none()
+            && world.my_model_up()
             && !std::mem::replace(&mut world.sound_reset, true)
         {
             world.audio_cmds.push((4, 1.0, 0.0));
@@ -14394,11 +15101,14 @@ impl App {
         if self.keys.contains(&KeyCode::KeyW) || (self.left_down && self.dragging) {
             ay = -1.0;
         }
+        // Photo mode flies on the axes as given, before resting, a root or a move lock holds the character.
+        let photo_mv = (ax, ay);
         // FUN_10157fa0 (config 0x46, on by default): a push past 0.5 on a movement axis stands a resting character
         // up once per push: "/heal off" healing (which also ends a logout), "/sit off", "/sitchair off". The body
         // stays down until the server stands it.
         let resting = matches!(world.my_motion.status, 7 | 0x21 | 0x2f | 0x3f..=0x53);
-        if (ax.abs() > 0.5 || ay.abs() > 0.5) && !in_event {
+        // Not in photo mode: flying the photo camera must not stand a seated character up.
+        if (ax.abs() > 0.5 || ay.abs() > 0.5) && !in_event && world.photo.is_none() {
             if !self.stand_sent && resting && world.game.get(0x46) != 0 {
                 let cmd = match world.my_motion.status {
                     7 | 0x21 => "/heal off",
@@ -14413,9 +15123,13 @@ impl App {
         }
         // Scheduler op 0x2e: the effect of our action holds the walk input (FUN_100a5ec0 skips FUN_100a6240).
         // `res2` (rest.rs) holds the walk the same way, from the frame it starts.
+        // FUN_1008b3a0 (the walk gate's machine test): no walk while our ride ends, nor while we draw or sheathe.
+        // The battle states (the engage and sheathe lock) are the move_lock rule's too, as retail's nolock add-on lifts.
+        let machine_held =
+            ride::dismounting(world) || (world.opts.move_lock && actmotion::battle_walk_held(world, world.my_id));
         let move_locked = (world.opts.move_lock
             && (world.effects.rooted.contains(&world.my_id) || rest::rising(world)))
-            || ride::dismounting(world);
+            || machine_held;
         if resting || move_locked {
             (ax, ay) = (0.0, 0.0);
         }
@@ -14440,11 +15154,41 @@ impl App {
             }
             (ax, ay, cx, cy, px, py) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         }
+        // Photo mode (ours) takes the movement and camera inputs, Q / E (0xa9 / 0xaa: down / up), the wheel and
+        // Shift / B held (slow): the character stands, nothing carries it, and the game camera rests under the photo camera.
+        photo::sync_weather(world);
+        if world.photo.is_some() {
+            let (up, down, slow) = (
+                self.input.test(0xaa, input::mode::HELD),
+                self.input.test(0xa9, input::mode::HELD),
+                self.input.test(0x9c, input::mode::HELD),
+            );
+            let sense = |id: u16, ours: u8| match ours {
+                1 => 1.0,
+                2 => -1.0,
+                _ if world.game.get(id) == 1 => -1.0,
+                _ => 1.0,
+            };
+            let larger = |k: f32, ks: f32, p: f32, ps: f32| if k.abs() >= p.abs() { k * ks } else { p * ps };
+            let fly = photo::Fly {
+                mv: photo_mv,
+                look: (
+                    larger(cx, sense(0x8b, world.cam_keys[1]), px, sense(0x8b, 0)),
+                    larger(cy, sense(0x8c, world.cam_keys[0]), py, sense(0x8c, 0)),
+                ),
+                rise: up as i32 as f32 - down as i32 as f32,
+                wheel: std::mem::take(&mut self.wheel),
+                slow,
+            };
+            photo::step(world, &fly, dt);
+            (ax, ay, cx, cy, px, py) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            (world.autorun, world.follow) = (false, None);
+        }
         // Control type 2 (config 0x42, the default), free camera: Shift / B held is a strafe lock (0x9c, player +0xfb):
         // the camera keeps its offset, its keys and Q / E are off and the heading stays. Q / E turn the player (0xaa /
         // 0xa9, FUN_10253a60 / FUN_102539f0) while the camera axes are idle.
         let type2 = world.game.get(0x42) == 2 && !world.locked;
-        let face_cam = type2 && !world.camst.first && self.input.test(0x9c, input::mode::HELD);
+        let face_cam = type2 && !world.camst.first && world.photo.is_none() && self.input.test(0x9c, input::mode::HELD);
         // First person, free (FUN_100a6240 from 0x100a70ae, every control type): tank controls. Stick X turns the
         // heading 2 degrees a tick at full tilt, Y moves along it (back is the same speed, still facing forward); 0x9c
         // held with |X| > 0.01 (vt+0x344(1)) moves X sideways instead and the heading stays. Not with /follow, which
@@ -14464,7 +15208,15 @@ impl App {
             let f = Vec3::new(h.sin(), 0.0, h.cos());
             -f * ay + if fp_side { f.cross(Vec3::NEG_Y) * ax } else { Vec3::ZERO }
         };
-        let turn = if type2 && !face_cam && cx == 0.0 && cy == 0.0 && px == 0.0 && py == 0.0 && ax == 0.0 {
+        let turn = if type2
+            && world.photo.is_none()
+            && !face_cam
+            && cx == 0.0
+            && cy == 0.0
+            && px == 0.0
+            && py == 0.0
+            && ax == 0.0
+        {
             self.input.test(0xaa, input::mode::HELD) as i32 as f32
                 - self.input.test(0xa9, input::mode::HELD) as i32 as f32
         } else {
@@ -14474,7 +15226,7 @@ impl App {
         if !in_event && self.input.test(0x45, input::mode::PRESS) {
             world.walk = !world.walk;
         }
-        if !in_event && self.input.test(0x1c, input::mode::PRESS) {
+        if !in_event && world.photo.is_none() && self.input.test(0x1c, input::mode::PRESS) {
             world.autorun = !world.autorun;
             world.autorun_dir = Vec3::ZERO;
             world.mod_run = false;
@@ -14509,7 +15261,8 @@ impl App {
                 _ => world.autorun = false,
             }
         }
-        let held = effect_held(world);
+        // FUN_100964f0 refuses the walk too until the zone load's wait is over (DAT_104840f3, `ResRdy`).
+        let held = effect_held(world) || !world.res_rdy.open;
         // A mod's run to a point: steered as /follow, ended there.
         if let Some((x, z, within)) = world.run_to {
             let d = Vec3::new(x - world.pos.x, 0.0, z - world.pos.z);
@@ -14636,12 +15389,14 @@ impl App {
             step = Vec3::ZERO;
         }
         world.move_tier = tier;
-        // Q / E: player yaw += ticks x 0.01745 x 1.57075; the camera follows the turn (FUN_1001d4c0).
-        let turn_delta = if turn != 0.0 && !world.autorun && !in_event && !held && world.unlock_ticks <= 0.0 {
-            turn * ticks * 0.017452778 * 1.57075
-        } else {
-            0.0
-        };
+        // Q / E: player yaw += ticks x 0.01745 x 1.57075; the camera follows the turn (FUN_1001d4c0). Not while the
+        // walk gate refuses us (an effect, or the machine: FUN_100a6240 returns before the heading).
+        let turn_delta =
+            if turn != 0.0 && !world.autorun && !in_event && !held && !machine_held && world.unlock_ticks <= 0.0 {
+                turn * ticks * 0.017452778 * 1.57075
+            } else {
+                0.0
+            };
         world.yaw += turn_delta;
         // The turn (0x100a7381): heading += 2 x X x ticks x 0.01745, X normalised and tiered (FUN_100a78d0), wrapped;
         // the step goes along the new heading this frame. Autorun steers itself (the same 2 degrees a tick).
@@ -14690,16 +15445,20 @@ impl App {
             v7: if still { 0.0 } else { v7 },
             turn: turn_delta,
             face_cam,
-            zoom_in: self.input.test(0x4f, input::mode::HELD),
-            zoom_out: self.input.test(0x50, input::mode::HELD),
-            home: self.input.test(0x51, input::mode::HELD),
+            // Not in photo mode: the zoom and home keys would move the game camera unseen under it.
+            zoom_in: world.photo.is_none() && self.input.test(0x4f, input::mode::HELD),
+            zoom_out: world.photo.is_none() && self.input.test(0x50, input::mode::HELD),
+            home: world.photo.is_none() && self.input.test(0x51, input::mode::HELD),
             wheel: std::mem::take(&mut self.wheel),
             ..Default::default()
         };
         // First / third person (0x10: Num5, compact V; FUN_100a4580): SE 0014. The dead are third person.
-        if !in_event && !world.dead() && self.input.test(0x10, input::mode::PRESS) {
-            camera::toggle_first(world);
-            world.sounds.push(14);
+        if !in_event && !world.dead() && world.photo.is_none() && self.input.test(0x10, input::mode::PRESS) {
+            // Ours (a mod's view_reset): the controller's button swings the camera behind instead.
+            if !(self.input.device_press(0x10) && camera::view_reset(world)) {
+                camera::toggle_first(world);
+                world.sounds.push(14);
+            }
         }
         if world.dead() && world.camst.first {
             camera::toggle_first(world);
@@ -15025,6 +15784,7 @@ impl App {
             target::step_camera(world, ticks, turn, rise);
         }
         camera::step(world, dt, &cam_in);
+        event::game_camera(world);
         let in_event = event::active(world);
         // FUN_100adf70: the "Screen shaking" filter is off while the player is busy, not only in an event.
         world.effects.busy = textcmd::busy(world);
@@ -15068,7 +15828,12 @@ impl App {
             // bit 2) = HackMove | +0x120 bit 21 | GroundFlag, the bits FUN_10084640 reads.
             let bound = event::bound(world, world.my_id);
             let status = if bound { event::event_status(world, world.my_id) } else { world.my_motion.status };
-            me.silent = carrier::rider_set(status).is_some() || event::no_position(world);
+            // Nor before our model is made (+0x120 bit 9, 0x10098416), nor before FUN_10096640 gets as far as its
+            // call after a zone load (`ResRdy`).
+            me.silent = carrier::rider_set(status).is_some()
+                || event::no_position(world)
+                || !world.my_model_up()
+                || !world.res_rdy.pass;
             me.ground_mode = world.my_plate.no_snap
                 || world.event.as_ref().is_some_and(|l| l.no_ground(world.my_id, world.my_id))
                 || carrier::no_ground(status, bound);
@@ -15186,6 +15951,12 @@ impl App {
         });
         if let Phase::World(w) = &self.phase {
             self.input.assign(&w.game);
+        }
+        let chat_keys = CHAT_KEYS.map(|id| self.input.ctrl_key(id as usize));
+        if let Phase::World(w) = &mut self.phase {
+            w.chat_keys = chat_keys;
+        }
+        if let Phase::World(w) = &self.phase {
             self.input.context = key_context(w);
             // Not with the UI hidden: the search gets no events then. Ours: the Settings window's search opens the same way.
             f.typing = text_field_open(w)
@@ -15234,11 +16005,39 @@ impl App {
             .zip(self.last_cursor)
             .filter(|_| self.left_down && !(!world.modern && lua::holds_pointer(&world.lua)))
             .map(|(a, b)| ((b.0 - a.0) as f32 * k.0, (b.1 - a.1) as f32 * k.1));
-        if world.cnq.is_some() && !region::update(world, &mut self.input, dt * 60.0) {
+        // Cursor mode's mouse (FUN_101ef0a0): the pointer while shown (mouse +0x4e) and the window active. After a
+        // cursor move hid it, it shows again once it is more than 2 px from where it was hidden in all (CursorMoved
+        // only compares each event with the last, so slow motion would never show it).
+        if let (Some(a), Some(c)) = (self.cursor_hid_at, self.last_cursor) {
+            if self.mouse.visible {
+                self.cursor_hid_at = None;
+            } else if (c.0 - a.0).abs() > 2.0 || (c.1 - a.1).abs() > 2.0 {
+                (self.mouse.visible, self.cursor_hid_at) = (true, None);
+            }
+        }
+        let active = self.gfx.as_ref().is_some_and(|g| g.window.has_focus());
+        if !active {
+            // Motion over the inactive window is not the map cursor's: the next sample after the focus comes back
+            // starts the sprite cursor's count afresh (a hidden pointer after a warp keeps its anchor).
+            if let Some(m) = world.map.as_mut() {
+                m.forget_mouse();
+            }
+            if let Some(m) = world.cnq.as_mut() {
+                m.forget_mouse();
+            }
+        }
+        let mouse = self
+            .last_cursor
+            .filter(|_| active && self.mouse.visible && self.cursor_in && world.confirm.is_none())
+            .map(|(x, y)| map::CursorMouse {
+                at: (x as f32 * k.0, y as f32 * k.1),
+                hardware: self.cfg.tool("0021") != 0,
+            });
+        if world.cnq.is_some() && !region::update(world, &mut self.input, dt * 60.0, mouse) {
             world.cnq = None;
         }
         if let Some(m) = world.map.as_mut()
-            && !m.update(&mut self.input, dt * 60.0, drag)
+            && !m.update(&mut self.input, dt * 60.0, drag, mouse)
         {
             let (back, reopen, mode) = (m.return_menu, m.reopen, m.mode);
             let primer = m.primer_page().zip(m.primer_next);
@@ -15260,6 +16059,22 @@ impl App {
                 Some((zone, key)) => world.map_cmds.push(map::Cmd::Other { zone, key, return_menu: back }),
                 None if back.is_some() => world.menu = back,
                 None => {}
+            }
+        }
+        // After a cursor-mode move FUN_10124700 puts the pointer on the cursor point and FUN_101252f0(0) hides it.
+        let warp = world.cnq.as_mut().and_then(|m| m.warp.take()).or(world.map.as_mut().and_then(|m| m.warp.take()));
+        if let Some(at) = warp {
+            (self.mouse.visible, self.cursor_hid_at) = (false, self.last_cursor);
+            let phys = ((at.0 / k.0) as f64, (at.1 / k.1) as f64);
+            if let Some(g) = self.gfx.as_ref().filter(|g| g.window.has_focus() && self.cursor_in)
+                && g.window.set_cursor_position(winit::dpi::PhysicalPosition::new(phys.0, phys.1)).is_ok()
+            {
+                (self.last_cursor, self.cursor_hid_at) = (Some(phys), Some(phys));
+                if let Some(m) = world.cnq.as_mut() {
+                    m.warped(at);
+                } else if let Some(m) = world.map.as_mut() {
+                    m.warped(at);
+                }
             }
         }
         // Key function 0x18 also turns an RoE description's page (FUN_102326b0).
@@ -15302,6 +16117,9 @@ impl App {
         }
         if self.input.test(0x11, input::mode::PRESS) && treasure::active(world) {
             treasure::num_plus(world);
+        }
+        if self.input.test(0x11, input::mode::PRESS) && world.handover.is_none() && world.confirm.is_none() {
+            trade::num_plus(world);
         }
         if self.input.test(0x11, input::mode::PRESS) && world.macroedit.is_some() {
             macroedit::num_plus(world);
@@ -15549,7 +16367,7 @@ impl App {
             && !world.ko_open
             && world.ko_offer != 2
             && !locked_only
-            && (world.prompt.is_some() || !world_window_open(world))
+            && field_table_open(world.prompt.is_some(), world_window_open(world), world.log_focus == 2)
             && world.palette.0 == 0
         {
             let rep = |input: &mut input::Input, k: usize| input.test(k, input::mode::REPEAT);
@@ -15639,6 +16457,11 @@ impl App {
         match () {
             // The map's input context (0x26) has no camera functions; its drag scrolls the map.
             _ if world.map.is_some() || world.cnq.is_some() => {}
+            // Photo mode: the drag turns its camera, in the third-person camera's sense and turning speed.
+            _ if world.photo.is_some() => {
+                let (ix, iy) = (inv(world, 0x8b), inv(world, 0x8c));
+                photo::look(world, -(dx * 0.008 * ix) as f32, (dy * 0.005 * iy) as f32);
+            }
             // Mouse/Cam. 0x8b / 0x8c invert the third-person camera's X / Y (FUN_1001e030).
             // Down is positive as retail's mode-5 axis 7 (FUN_10122590, the pointer below the drag's start); with
             // 0x8c on, the default, down raises the eye as the camera keys do.
@@ -15781,9 +16604,20 @@ impl App {
                 if pressed {
                     self.press_at = self.last_cursor;
                     self.press_time = Some(Instant::now());
-                } else if let Some((b, drag)) =
-                    release(self.press_at.take().zip(self.press_time.take()), self.last_cursor, self.ui_k)
-                {
+                    self.left_look = false;
+                } else if let Some((b, drag)) = {
+                    let from = self.press_at.take().zip(self.press_time.take());
+                    // The windows' drag (retail's mode 5, FUN_10126600) is the distance alone (0x41 px^2), or a look
+                    // that turned the camera: a long still press is still a click on them.
+                    let moved = from.zip(self.last_cursor).is_some_and(|((a, _), c)| {
+                        let (dx, dy) = ((c.0 - a.0) as f32 * self.ui_k.0, (c.1 - a.1) as f32 * self.ui_k.1);
+                        looked || dx * dx + dy * dy >= 65.0
+                    });
+                    if let Phase::World(w) = &mut self.phase {
+                        w.release_drag = moved;
+                    }
+                    release(from, self.last_cursor, self.ui_k)
+                } {
                     self.swallow_click |= world_click(&mut self.phase, b, true, drag);
                 }
                 self.left_down = pressed;
@@ -15830,6 +16664,10 @@ impl App {
     }
 
     fn camera(world: &World) -> Camera {
+        // Photo mode's camera stands apart from the game's: no shake.
+        if let Some(c) = photo::camera(world) {
+            return c;
+        }
         let mut c = rig_camera(world).or_else(|| event::camera(world)).unwrap_or_else(|| camera::view(world));
         world.camst.shake.apply(&mut c);
         c
@@ -16006,7 +16844,8 @@ impl App {
             clicked: i.pointer.primary_clicked() && !swallow && mine,
             pressed: i.pointer.primary_pressed() && mine,
             down: i.pointer.primary_down() && mine,
-            released: i.pointer.primary_released() && !swallow && mine,
+            // A left drag that turned into a camera look is the camera's gesture: no window takes its release.
+            released: i.pointer.primary_released() && !swallow && mine && !self.left_look,
             right_clicked: i.pointer.secondary_clicked() && mine,
             page: i.modifiers.ctrl || i.modifiers.alt,
             events: i.events.clone(),
@@ -16015,6 +16854,10 @@ impl App {
             && let Some(gu) = &self.game_ui
         {
             gu.hover.set(false);
+        }
+        // The mouse routine's frame (FUN_101267f0) before any window takes the pointer.
+        if let Some(gu) = &self.game_ui {
+            winhits::frame(gu, input.down, self.mouse.visible);
         }
         let busy = self.busy || self.lobby_popup.is_some();
         let status = self.status.clone();
@@ -16207,7 +17050,7 @@ impl App {
                         .or_else(|| self.login_catalogue.as_ref().map(|c| c.help()))
                         .or_else(|| self.twofa.as_ref().map(|t| t.help()));
                     // Not retail: Update while something is out of date.
-                    let update = self.updates.as_ref().is_some_and(|s| s.lock().unwrap().any());
+                    let update = self.updates.as_ref().is_some_and(|s| s.locked().any());
                     let chosen = login_window(
                         lu,
                         shown,
@@ -16601,7 +17444,7 @@ impl App {
                     let viewer_behind = self
                         .updates
                         .as_ref()
-                        .is_some_and(|s| s.lock().unwrap().viewer.as_ref().is_some_and(updater::Game::offered));
+                        .is_some_and(|s| s.locked().viewer.as_ref().is_some_and(updater::Game::offered));
                     if viewer_behind
                         && !self.viewer_asked
                         && self.update_ui.is_none()
@@ -16692,7 +17535,7 @@ impl App {
                         // FUN_10235fa0: while lobycwin (or our settings screen) is up the title takes no input.
                         // The change notes an update left (or the start asked for) open first, over everything else on the
                         // title. An answer with none marks this version seen.
-                        if let Some(answer) = self.notes_fetch.as_ref().and_then(|f| f.lock().unwrap().take()) {
+                        if let Some(answer) = self.notes_fetch.as_ref().and_then(|f| f.locked().take()) {
                             self.notes_fetch = None;
                             match answer {
                                 Some(s) => self.whats_new = Some(s),
@@ -16747,16 +17590,50 @@ impl App {
                                 .enumerate()
                                 .map(|(i, r)| (CHILD[i], r))
                                 .collect();
-                            for (m, r) in &rects {
-                                if !config_open && input.pointer.is_some_and(|p| inside(r, p)) {
-                                    lu.hover.set(true);
-                                    if input.moved {
+                            // The shared window steps (winhits::takes); a click picks the cursor's button. Classic:
+                            // on loby2win's child boxes (FUN_1011a140, header offsets in) with the held step on its
+                            // frame (FUN_1011a0a0); modern: on the buttons as drawn.
+                            let title_win = (!self.cfg.modern_ui && !window_over).then(|| {
+                                let kids = lu.title_boxes(sw, sh, logos);
+                                let frame = lu.window_rect("menu    loby2win", sw, sh).unwrap_or_default();
+                                winhits::LobbyFocus::new(lu, "menu    loby2win", frame, &kids)
+                            });
+                            let hits: Vec<(usize, [f32; 4])> = match &title_win {
+                                Some(t) => t.children.iter().map(|&(id, r)| (CHILD[id as usize - 1], r)).collect(),
+                                None => rects.clone(),
+                            };
+                            // Classic: the first child whose box holds the pointer, both ends in (FUN_1011a140).
+                            let classic_hit = title_win
+                                .as_ref()
+                                .zip(input.pointer)
+                                .and_then(|(t, p)| t.child(p))
+                                .map(|id| CHILD[id as usize - 1]);
+                            for (m, r) in &hits {
+                                let on = match &title_win {
+                                    Some(_) => classic_hit == Some(*m),
+                                    None => input.pointer.is_some_and(|p| inside(r, p)),
+                                };
+                                if !config_open && on {
+                                    let at = *menu;
+                                    let frame = match (&title_win, input.pointer) {
+                                        (Some(t), Some(p)) => t.in_frame(p),
+                                        _ => true,
+                                    };
+                                    if winhits::takes(lu, "lobby title", *m as u16 + 1, frame) && at != *m {
                                         *menu = *m;
-                                    }
-                                    if input.clicked {
+                                    } else if input.released && at == *m {
                                         chosen = Some(*m);
                                     }
+                                    break;
                                 }
+                            }
+                            // The release over no button (FUN_1015f420 on loby2win, the focused window): SE 0004.
+                            if input.released
+                                && let Some(p) = input.pointer
+                                && winhits::lobby_release_off(lu, title_win.as_ref(), p)
+                                && let Some(a) = self.audio.as_mut()
+                            {
+                                a.ui(crate::audio::Ui::Error);
                             }
                             let child_enabled = CHILD.map(|k| enabled[k]);
                             let shown = CHILD[*menu];
@@ -16902,15 +17779,7 @@ impl App {
                                         if input.clicked {
                                             lu.press_at(p);
                                         }
-                                        outs.push(c.pointer(
-                                            lu,
-                                            &mut self.lobby_values,
-                                            p,
-                                            input.moved,
-                                            input.clicked,
-                                            sw,
-                                            sh,
-                                        ));
+                                        outs.push(c.pointer(lu, &mut self.lobby_values, p, input.released, sw, sh));
                                     }
                                     for out in outs {
                                         if let Some(a) = self.audio.as_mut() {
@@ -17098,9 +17967,14 @@ impl App {
                             }
                             _ => {}
                         }
-                        // Escape does not leave: the cursor goes to Back (0001).
+                        // Escape does not leave: the cursor goes to Back (0001). loby2win's handler (FUN_10241c00
+                        // message 6) sets its cursor child 4 and calls FUN_10126000, so the pointer goes onto Back
+                        // too, whether or not the cursor was already there.
                         if escape && !config_open {
                             *menu = 4;
+                            if let Some(lu) = self.game_ui.as_ref() {
+                                lu.warp_to_cursor("menu    loby2win", 4);
+                            }
                             if let Some(a) = self.audio.as_mut() {
                                 a.ui(crate::audio::Ui::Cursor);
                             }
@@ -17125,7 +17999,8 @@ impl App {
                             events: &input.events,
                             pointer: input.pointer,
                             moved: input.moved,
-                            clicked: input.clicked,
+                            // The windows act on the release (FUN_1015f420), not egui's click.
+                            clicked: input.released,
                             busy,
                             modern: modern_ui,
                         };
@@ -17358,7 +18233,7 @@ impl App {
                         let status_line = (!status.is_empty()).then_some(status.as_str());
                         // Modern: the panels draw the steps and prompts; their mouse acts as retail's below.
                         let modern_ui = self.cfg.modern_ui;
-                        let (rects, ptr) = if modern_ui {
+                        let ptr = if modern_ui {
                             creator::draw_modern(gu, &view, sw, sh);
                             let page = creator::Page {
                                 view: &view,
@@ -17369,18 +18244,11 @@ impl App {
                                 free: !busy,
                             };
                             let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
-                            (
-                                Vec::new(),
-                                m.creator_screen(
-                                    ctx,
-                                    gu,
-                                    [screen_size[0], screen_size[1]],
-                                    self.cfg.modern_scale,
-                                    &page,
-                                ),
-                            )
+                            m.creator_screen(ctx, gu, [screen_size[0], screen_size[1]], self.cfg.modern_scale, &page)
                         } else {
-                            (creator::draw_ui(gu, &view, sw, sh, status_line, None), creator::Pointer::default())
+                            // The classic mouse hits the focused window as laid out (winhits::LobbyFocus) below.
+                            creator::draw_ui(gu, &view, sw, sh, status_line, None);
+                            creator::Pointer::default()
                         };
                         let pointer = input.pointer.filter(|_| !busy);
                         let mut check = false;
@@ -17418,52 +18286,77 @@ impl App {
                                 }
                                 answer = answer.or(ptr.yes.1);
                             }
-                        } else if let Some((text, _)) = &self.creator_ok {
-                            if let Some(r) = gu.ok_window(text, sw, sh)
-                                && pointer.is_some_and(|p| inside(&r, p))
-                            {
-                                gu.hover.set(true);
-                                ok |= input.clicked;
-                            }
-                        } else if let Some(ws) = self.creator_world.as_mut().filter(|_| step == 5) {
-                            // worldsel's rows: hover moves the cursor (0001), a click is Enter (inf: the generic list).
-                            if let Some(p) = pointer
-                                && let Some(i) = rects.iter().position(|r| inside(r, p))
-                            {
-                                gu.hover.set(true);
-                                if (input.moved || input.clicked) && ws.hover(i) {
-                                    world_se.push(crate::audio::Ui::Cursor);
+                        } else {
+                            // The focused window (FUN_1015f920 opens each step's window with the focus): its hit
+                            // boxes take the shared window steps (winhits::takes), the held step inside its frame
+                            // (FUN_1011a0a0), and a release over none of its children buzzes (FUN_1015f420).
+                            let focus = if let Some((text, _)) = &self.creator_ok {
+                                gu.ok_win(text, sw, sh)
+                                    .map(|w| winhits::LobbyFocus::new(gu, "menu    ok", w.frame, &w.children))
+                            } else if let Some(ws) = self.creator_world.as_ref().filter(|_| step == 5) {
+                                // worldsel (menu_worldsel_fn), then chmkpass over it for the pass; both 8 down.
+                                let name = if ws.pass.is_some() { "menu    chmkpass" } else { "menu    worldsel" };
+                                winhits::LobbyFocus::layout_off(gu, name, sw, sh, (0.0, 8.0))
+                            } else if step < 7 {
+                                (!(step == 5 && name_hidden))
+                                    .then(|| winhits::LobbyFocus::layout(gu, STEPS[step].0, sw, sh))
+                                    .flatten()
+                            } else if step == 7 {
+                                gu.yes_no_win(&select::register_text(gu, new_name), self.creator_yes, true, sw, sh)
+                                    .map(|w| winhits::LobbyFocus::new(gu, "menu    ptc6yesn", w.frame, &w.children))
+                            } else {
+                                None
+                            };
+                            let hit =
+                                pointer.zip(focus.as_ref()).and_then(|(p, f)| f.child(p).map(|c| (c, f.in_frame(p))));
+                            if self.creator_ok.is_some() {
+                                if let Some((1, _)) = hit {
+                                    gu.hover.set(true);
+                                    ok |= input.released;
                                 }
-                                if input.clicked
-                                    && let creator::WorldAct::Sound(s) = ws.pick()
+                            } else if let Some(ws) = self.creator_world.as_mut().filter(|_| step == 5) {
+                                // worldsel's rows: a row takes the cursor by winhits::takes (0001), a click on the
+                                // cursor's row is Enter (inf: the generic list).
+                                if ws.pass.is_none()
+                                    && let Some((c, frame)) = hit
+                                    && ws.top + (c as usize) <= ws.rows.len()
                                 {
-                                    world_se.push(s);
+                                    let i = c as usize - 1;
+                                    let on = ws.top + i == ws.cursor;
+                                    if winhits::takes(gu, "creator worldsel", c, frame) && ws.hover(i) {
+                                        world_se.push(crate::audio::Ui::Cursor);
+                                    } else if input.released
+                                        && on
+                                        && let creator::WorldAct::Sound(s) = ws.pick()
+                                    {
+                                        world_se.push(s);
+                                    }
                                 }
-                            }
-                        } else if step < 7 {
-                            if let Some(p) = pointer
-                                && let Some(i) = rects.iter().position(|r| inside(r, p))
+                            } else if step < 7 {
+                                // The step's rows (children 1..n; its page arrows are hit but not taken here).
+                                if let Some((c, frame)) = hit.filter(|h| (h.0 as usize) <= n) {
+                                    let (i, at) = (c as usize - 1, sel);
+                                    if winhits::takes(gu, "creator step", c, frame) && at != i {
+                                        sel = i;
+                                    } else if input.released && at == i {
+                                        next = true;
+                                    }
+                                }
+                            } else if step == 7
+                                && let Some((id, frame)) = hit.filter(|h| h.0 <= 2)
                             {
-                                gu.hover.set(true);
-                                if input.moved || input.clicked {
-                                    sel = i;
-                                }
-                                if input.clicked {
-                                    next = true;
+                                let on = (id == 1) == self.creator_yes;
+                                if winhits::takes(gu, "creator yes no", id, frame) && !on {
+                                    self.creator_yes = id == 1;
+                                } else if input.released && on {
+                                    answer = Some(id == 1);
                                 }
                             }
-                        } else if step == 7
-                            && let Some(children) =
-                                gu.yes_no_window(&select::register_text(gu, new_name), self.creator_yes, true, sw, sh)
-                            && let Some(p) = pointer
-                            && let Some(&(id, _)) = children.iter().find(|(_, r)| inside(r, p))
-                        {
-                            gu.hover.set(true);
-                            if input.moved || input.clicked {
-                                self.creator_yes = id == 1;
-                            }
-                            if input.clicked {
-                                answer = Some(id == 1);
+                            if input.released
+                                && let Some(p) = pointer
+                                && winhits::lobby_release_off(gu, focus.as_ref(), p)
+                            {
+                                world_se.push(crate::audio::Ui::Error);
                             }
                         }
                         match step {
@@ -17762,6 +18655,7 @@ impl App {
                                             .extend(),
                                         );
                                     }
+                                    perf::graph(ui, &mut self.perf, self.gpu_time.as_ref().map(|t| &t.hist));
                                 },
                             );
                         });
@@ -17831,6 +18725,8 @@ impl App {
                     if let Some(gu) = self.game_ui.as_ref() {
                         gu.modern_order.borrow_mut().clear();
                     }
+                    // No party windows drawn this frame (the UI hidden, cinema): none for ui.native.party_rows either.
+                    world.lua.set_party_rows(Vec::new());
                 }
                 // What the Config windows and the settings screen hand to the app.
                 let keys = [world.cam_keys[1] as u32, world.cam_keys[0] as u32];
@@ -17958,6 +18854,14 @@ impl App {
                         s.s.mods = mm.s.s.mods.clone();
                         (s.lua_names, s.lua_info) = (mm.s.lua_names.clone(), mm.s.lua_info.clone());
                     }
+                    // The DATs page's material pack row: Material Maps as it switched it.
+                    if std::mem::take(&mut mm.s.material_changed) {
+                        self.cfg.material_maps = mm.s.s.material_maps;
+                        if let Some(s) = world.settings.as_mut() {
+                            s.s.material_maps = mm.s.s.material_maps;
+                        }
+                        apply = true;
+                    }
                     save = true;
                 }
                 if world.modmgr.as_ref().is_some_and(|m| !m.open) {
@@ -17967,6 +18871,11 @@ impl App {
                 if let Some(s) = world.settings.as_mut().filter(|s| s.dirty) {
                     s.dirty = false;
                     s.s.store(&mut self.cfg);
+                    // The Mods window's copy of Material Maps (its material pack row) follows.
+                    if let Some(mm) = world.modmgr.as_mut() {
+                        mm.s.s.material_maps = self.cfg.material_maps;
+                        mm.s.material_changed = false;
+                    }
                     apply = true;
                     // UI Setup's Reset: this character's saved places go; From: another setup copied in; the row reads As
                     // Moved again.
@@ -18427,6 +19336,7 @@ impl App {
             w.sounds.push(crate::audio::Ui::Select as u32);
         }
         let mut save = false;
+        let p = &mut w.padcfg;
         if let Some(on) = p.save_rumble.take() {
             cfg.gamepad_rumble = on;
         }
@@ -18570,28 +19480,8 @@ impl App {
             {
                 // Ring slot i holds list entry i (named characters only, FUN_102333b0).
                 let list = select::List::new(chars);
-                let looks: Vec<Option<(Look, u8)>> = (0..select::SLOTS)
-                    .map(|i| {
-                        list.get(chars, i).map(|c| {
-                            let l = &c.looks;
-                            (
-                                Look {
-                                    race: c.race as u8,
-                                    face: c.face,
-                                    head: l[1],
-                                    body: l[2],
-                                    hands: l[3],
-                                    legs: l[4],
-                                    feet: l[5],
-                                    main: l[6],
-                                    sub: l[7],
-                                    range: 0,
-                                },
-                                c.size,
-                            )
-                        })
-                    })
-                    .collect();
+                let looks: Vec<Option<(Look, u8)>> =
+                    (0..select::SLOTS).map(|i| list.get(chars, i).map(|c| (c.look(), c.size))).collect();
                 if let Ok((index, keys)) = self.game_data() {
                     self.select_state = LoadState::Loading;
                     let tx = self.tasks_tx.clone();
@@ -18702,18 +19592,28 @@ impl App {
     /// The frame's work before any drawing: finished loader tasks, the network, area switches, then the world's
     /// (or the lobby's) per-frame updates and the mods' frame.
     fn frame_updates(&mut self) {
+        // The lines of the records the last effects update printed (FUN_100ad660 inside FUN_1009e090): before any
+        // packet or load changes the actors its tests saw.
+        if let Phase::World(w) = &mut self.phase {
+            for (a, k, which, line, number) in std::mem::take(&mut w.effects.action_prints) {
+                combat::print_record(w, &a, k, which, line, number);
+            }
+        }
         // Material Maps: the pack follows the setting before any load starts, so the first zone's textures get maps.
-        crate::material::set_enabled(self.cfg.material_maps != 0);
+        crate::material::set_enabled(crate::enhanced::Enhanced::of(&self.cfg).material_maps != 0);
         while let Ok(t) = self.tasks.try_recv() {
             let name = t.name();
             perf::timed(|| format!("task {name}"), || self.handle_task(t));
+        }
+        // FUN_10096640's waits come before its event start and check (`event::ready`, run with the network's events).
+        if let Phase::World(w) = &mut self.phase {
+            res_rdy(w);
         }
         perf::timed(|| "network".into(), || self.poll_network());
         self.switch_area();
         self.update_sub_area();
         if let Phase::World(w) = &mut self.phase {
             place_mogdoor(w);
-            res_rdy(w);
             moogle::update(w);
             post::update(w);
             treasure::update(w);
@@ -19247,6 +20147,19 @@ impl App {
         } else {
             (bg, aspect)
         };
+        // FSR 1 (config `upscaler`, not retail): the world draws at the quality's render size and the scaling pass
+        // takes it up to the window (render/fsr1.rs); Background is not used then (it would only be upscaled to be
+        // shrunk again). The effects and screen passes size themselves by the scene target. FSR 3.1 (upscaler 1) falls
+        // back to it on a device that can't run FSR 3.1 (GL / GLES, small limits) or once FSR 3.1 has failed.
+        let fsr3_fallback =
+            self.cfg.upscaler == 1 && (!self.upscale_ready() || self.upscale.as_ref().is_some_and(|u| !u.usable(1)));
+        let fsr1 = matches!(self.phase, Phase::World(_))
+            && !lcd
+            && (self.cfg.upscaler == crate::render::fsr1::FSR1 || fsr3_fallback);
+        let bg = if fsr1 { crate::render::fsr1::render_size(size, self.cfg.upscale_quality.clamp(1, 4)) } else { bg };
+        if !fsr1 && let Some(s) = self.scene_scale.as_mut() {
+            s.drop_fsr1();
+        }
         // Within the device's texture size (4096 on some GLES parts), the aspect kept.
         let bg = crate::render::scale::fit(bg, gfx.gpu.max_texture_2d);
         if lcd {
@@ -19265,47 +20178,84 @@ impl App {
         // The world always draws offscreen: through the plain view, in gamma space.
         let world_phase = matches!(self.phase, Phase::World(_));
         // Anti-aliasing (not retail) runs in the scaling pass, so it sends the title and lobby scenes offscreen too.
+        // Enhanced Graphics as drawn (retail's values on an adapter that can't run it).
+        let eg = crate::enhanced::Enhanced::of(&self.cfg);
         let scaled = bg != size
             || gamma.iter().any(|g| (g - 1.0).abs() > 1e-3)
             || world_phase
             || lcd
-            || self.cfg.antialias != 0
-            || self.cfg.grading != 0;
+            || eg.antialias != 0
+            || eg.grading != 0
+            // Reflections read a copy of the scene, which the window's own surface may not allow.
+            || eg.reflections;
         // The upscaler (not retail): the world draws at the render size with a jitter and the upscaler takes it to the
         // window's size (a Background above it would only be upscaled to be shrunk again). The frame's bg is then the
         // render size: the effects and screen passes size themselves by the scene target.
         // Neural rendering (config `neural`) runs in the same frame, with Upscaling off too.
-        let neural = self.cfg.neural && crate::render::upscale::neural_status().is_ok();
+        // FSR 1 is not the temporal upscaler: neural rendering is left out with it.
+        let neural = eg.neural && !fsr1 && crate::render::upscale::neural_status().is_ok();
         let upscaling = world_phase
             && !lcd
-            && (self.cfg.upscaler != 0 || neural)
-            && self.upscale_ready(gfx)
-            && self.upscale.as_ref().is_none_or(|u| u.usable(self.cfg.upscaler));
-        if self.cfg.upscaler == 0 && !neural {
+            && !fsr1
+            && (crate::render::upscale::temporal(self.cfg.upscaler) || neural)
+            && self.upscale_ready()
+            && self.upscale.as_ref().is_none_or(|u| u.usable(self.cfg.upscaler))
+            // DLSS once NGX refused the GPU, or this window size and quality (dlss::usable): the world draws at full size.
+            && (self.cfg.upscaler != crate::render::upscale::dlss::DLSS
+                || crate::render::upscale::dlss::usable(size, self.cfg.upscale_quality));
+        if !crate::render::upscale::temporal(self.cfg.upscaler) && !neural {
             self.upscale = None;
+        } else if !neural && let Some(u) = self.upscale.as_mut() {
+            // Even on a frame it does not run (its upscaler failed to start).
+            u.drop_neural();
         }
+        // Tone Mapping (render/tonemap.rs): the world draws into the float target, as the world was entered with it on.
+        let hdr = match &self.phase {
+            Phase::World(w) => crate::render::tonemap::op(w.tone_mapping) > 0.0,
+            _ => false,
+        };
+        let world_fmt = if hdr { crate::render::tonemap::HDR_FORMAT } else { gfx.config.format };
         let (mut target_size, mut jitter, mut snaps, mut motion) = (bg, glam::Vec2::ZERO, None, None);
         if upscaling {
             let up = self.upscale.get_or_insert_with(|| crate::render::upscale::Upscale::new(&gfx.gpu));
-            (target_size, jitter) =
-                up.begin(&gfx.gpu, size, self.cfg.upscale_quality, gfx.config.format, self.cfg.upscaler != 0);
+            (target_size, jitter) = up.begin(
+                &gfx.gpu,
+                size,
+                self.cfg.upscale_quality,
+                world_fmt,
+                crate::render::upscale::temporal(self.cfg.upscaler),
+            );
             snaps = up.targets.as_ref().map(|t| [t.snap_opaque.clone(), t.snap_blend.clone(), t.snap_pre_fx.clone()]);
             motion = up.motion_target();
         }
-        // Below the window's size the textures take finer mips (AMD's FSR 3.1 notes: log2(render / display) - 1).
-        let below = upscaling && target_size[0] < size[0];
-        crate::render::set_lod_bias(if below { (target_size[0] as f32 / size[0] as f32).log2() - 1.0 } else { 0.0 });
+        // The texture LOD bias while an upscaler draws the world below the window's size (render::lod_bias).
+        crate::render::set_lod_bias(if fsr1 || (upscaling && crate::render::upscale::temporal(self.cfg.upscaler)) {
+            crate::render::upscale::lod_bias(target_size[0], size[0], !fsr1)
+        } else {
+            0.0
+        });
         let bg = target_size;
         let (scene_view, scene_depth, scene_tex) = if scaled {
             self.scene_scale
                 .get_or_insert_with(|| crate::render::scale::SceneScale::new(&gfx.gpu, gfx.config.format))
-                .target(&gfx.gpu, bg)
+                .target(&gfx.gpu, bg, hdr)
         } else {
             (view.clone(), gfx.depth.clone(), frame.texture.clone())
         };
         let scene_raw = if world_phase { self.scene_scale.as_ref().and_then(|s| s.raw_view()) } else { None }
             .unwrap_or_else(|| scene_view.clone());
-        let scene_fmt = gfx.config.format.remove_srgb_suffix();
+        let scene_fmt = world_fmt.remove_srgb_suffix();
+        // The world's passes are made for the scene's format: a new one (the world entered with Tone Mapping turned
+        // on or off) makes them anew.
+        if self.world_fmt != Some(scene_fmt) {
+            if self.world_fmt.is_some() {
+                self.post_fx = None;
+                self.scene_fx = None;
+                self.screen_fx_world = None;
+                self.screen_fx_zone = None;
+            }
+            self.world_fmt = Some(scene_fmt);
+        }
         let m_acquire = Instant::now();
         let m_actors = m_acquire;
         let counts = perf::Counts::default();
@@ -19319,6 +20269,7 @@ impl App {
             bg,
             aspect,
             lcd,
+            fsr1,
             gamma,
             scaled,
             scene_view,
@@ -19350,6 +20301,7 @@ impl App {
             screen_fx_zone: &mut self.screen_fx_zone,
             effects_gpu: &mut self.effects_gpu,
             post_fx: &mut self.post_fx,
+            scene_fx: &mut self.scene_fx,
             audio: &mut self.audio,
             fx_census: &mut self.fx_census,
         };
@@ -19400,7 +20352,8 @@ impl App {
                         fly.restart();
                     }
                     let alive = self.audio.as_ref().map(|a| a.alive());
-                    fly.draw_distance = self.cfg.draw_distance;
+                    fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
+                    fly.bump = self.cfg.tool("0017");
                     fly.render(
                         &gfx.gpu,
                         gfx.config.format,
@@ -19418,6 +20371,7 @@ impl App {
                 }
                 _ => {
                     let alive = self.audio.as_ref().map(|a| a.alive());
+                    cr.bump = self.cfg.tool("0017");
                     cr.render(
                         &gfx.gpu,
                         gfx.config.format,
@@ -19445,7 +20399,8 @@ impl App {
                 fly.restart();
             }
             let alive = self.audio.as_ref().map(|a| a.alive());
-            fly.draw_distance = self.cfg.draw_distance;
+            fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
+            fly.bump = self.cfg.tool("0017");
             fly.render(
                 &gfx.gpu,
                 gfx.config.format,
@@ -19466,6 +20421,7 @@ impl App {
             && let Some(sel) = &mut self.select
         {
             sel.advance(dt, self.select_ui.cursor);
+            sel.bump = self.cfg.tool("0017");
             let alive = self.audio.as_ref().map(|a| a.alive());
             sel.render(
                 &gfx.gpu,
@@ -19487,7 +20443,8 @@ impl App {
         {
             fly.advance(dt);
             let alive = self.audio.as_ref().map(|a| a.alive());
-            fly.draw_distance = self.cfg.draw_distance;
+            fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
+            fly.bump = self.cfg.tool("0017");
             g.drew_world = fly.render(
                 &gfx.gpu,
                 gfx.config.format,
@@ -19507,18 +20464,14 @@ impl App {
 
     /// The scene finished: the lobby's fade over it, then the scaling pass into the window (gamma, 3D LCD Mode,
     /// anti-aliasing, grading); the 2D layer's and the scene's levels.
-    /// Whether the device can run the upscaler (checked once; logged when not).
-    fn upscale_ready(&mut self, gfx: &Gfx) -> bool {
-        *self.upscale_supported.get_or_insert_with(|| match crate::render::upscale::supported(&gfx.gpu) {
-            Ok(()) => true,
-            Err(e) => {
-                log::warn!("upscaler unavailable: {e}");
-                false
-            }
-        })
+    /// Whether the device can run the upscaler (render::upscale::status, worked out when the device was made).
+    fn upscale_ready(&mut self) -> bool {
+        *self.upscale_supported.get_or_insert_with(|| crate::render::upscale::status(1).is_ok())
     }
 
     fn finish_scene(&mut self, gfx: &Gfx, g: &mut FrameGpu, size: [u32; 2]) -> (f32, f32) {
+        // Enhanced Graphics as drawn (retail's values on an adapter that can't run it).
+        let eg = crate::enhanced::Enhanced::of(&self.cfg);
         let (bg, gamma, lcd, scaled) = (g.bg, g.gamma, g.lcd, g.scaled);
         let (scene_view, view) = (g.scene_view.clone(), g.view.clone());
         let encoder = &mut g.encoder;
@@ -19558,7 +20511,7 @@ impl App {
                     self.cfg.upscaler,
                     self.cfg.upscale_sharpness,
                     self.cfg.upscale_debug,
-                    self.cfg.neural,
+                    eg.neural,
                 );
                 if let Some(t) = g.gpu_time.as_mut() {
                     t.mark(encoder, "upscale");
@@ -19566,6 +20519,16 @@ impl App {
                 out
             }
             _ => None,
+        };
+        // Tone Mapping's curve: the row as set now (Neutral and Filmic swap at once), on a world drawn into the float
+        // target; turned off since, the float scene is only clamped.
+        let tone = crate::render::tonemap::Tone {
+            curve: match &self.phase {
+                Phase::World(w) if crate::render::tonemap::op(w.tone_mapping) > 0.0 => eg.tone_mapping,
+                _ => 0,
+            },
+            exposure: eg.tone_exposure,
+            white: eg.tone_white,
         };
         if g.drew_world
             && scaled
@@ -19578,9 +20541,11 @@ impl App {
                 size,
                 gamma,
                 lcd.then_some((LCD_SHIFT, self.lcd_frame % 2 == 1)),
-                self.cfg.antialias != 0,
-                self.cfg.grading,
+                eg.antialias != 0,
+                eg.grading,
+                g.fsr1.then_some(self.cfg.upscale_sharpness),
                 upscaled.as_ref().map(|(v, s)| (v, *s)),
+                tone,
             );
         }
         (ui_level, scene_level)
@@ -19616,20 +20581,35 @@ impl App {
             use mousecur::{AUTOSCROLL, CAMERA_DRAG, MOVE_DRAG, SCROLL_DRAG};
             let dragging = matches!(self.mouse.kind, SCROLL_DRAG | MOVE_DRAG | CAMERA_DRAG | AUTOSCROLL)
                 || lu.bar_hold.as_ref().is_some_and(|h| h.dragging());
-            if let Some(at) = lu.take_focus_warp()
-                && !dragging
-            {
+            if let Some(mv) = lu.take_focus_warp() {
                 let k = self.ui_k;
                 let mouse = self.last_cursor.map(|(x, y)| (x as f32 * k.0, y as f32 * k.1 + dy));
-                let drawn = self.ptr_warp.map(|pw| pw.shifted(dy).drawn).or(mouse).unwrap_or(at);
-                match os_pointer_warp(&self.cfg, k, &gfx.window, at) {
-                    OsWarp::Skipped => self.ptr_warp = Some(ptrwarp::PtrWarp::new(at, drawn, dy)),
-                    OsWarp::Moved(phys) => {
-                        self.ptr_warp = Some(ptrwarp::PtrWarp::new(at, drawn, dy));
-                        self.last_cursor = Some(phys);
+                let cur = self.ptr_warp.map(|pw| pw.shifted(dy));
+                // +0x48: 18 when FUN_10126000 ran this frame, else what the last glide left.
+                let glide = if mv.glide { 18.0 } else { cur.map_or(0.0, |pw| pw.glide) };
+                let here = cur.map(|pw| pw.at).or(mouse);
+                let drawn = cur.map(|pw| pw.drawn).or(mouse);
+                match mv.at.filter(|_| !dragging) {
+                    Some(at) => {
+                        let pw = ptrwarp::PtrWarp::with_glide(at, drawn.unwrap_or(at), dy, glide);
+                        match os_pointer_warp(&self.cfg, k, &gfx.window, at) {
+                            OsWarp::Skipped => self.ptr_warp = Some(pw),
+                            OsWarp::Moved(phys) => {
+                                self.ptr_warp = Some(pw);
+                                self.last_cursor = Some(phys);
+                            }
+                            // The arrow stayed: so does the windows' pointer, which is where the arrow is.
+                            OsWarp::Refused => {}
+                        }
                     }
-                    // The arrow stayed: so does the windows' pointer, which is where the arrow is.
-                    OsWarp::Refused => {}
+                    // FUN_10126000 with no cursor to go to (or FUN_10125b90 refusing during a drag): only +0x48 = 18,
+                    // the pointer where it is.
+                    None if mv.glide => {
+                        if let Some(at) = here {
+                            self.ptr_warp = Some(ptrwarp::PtrWarp::new(at, drawn.unwrap_or(at), dy));
+                        }
+                    }
+                    None => {}
                 }
             }
             if let Some(pw) = &mut self.ptr_warp {
@@ -19825,7 +20805,7 @@ impl App {
             buf
         });
         if let Some(t) = gpu_time.as_mut() {
-            t.finish(&mut encoder);
+            t.finish(&mut encoder, self.perf.seq());
         }
         perf::timed(|| "submit".into(), || gfx.gpu.queue.submit(extra.into_iter().chain([encoder.finish()])));
         if let Some(t) = gpu_time.as_mut() {
@@ -19957,6 +20937,8 @@ struct FrameGpu {
     bg: [u32; 2],
     aspect: f32,
     lcd: bool,
+    /// FSR 1 upscales the world this frame (`bg` is its render size).
+    fsr1: bool,
     gamma: [f32; 3],
     scaled: bool,
     scene_view: wgpu::TextureView,
@@ -19990,6 +20972,7 @@ struct WorldDraw<'a> {
     screen_fx_zone: &'a mut Option<crate::render::screenfx::ScreenFx>,
     effects_gpu: &'a mut Option<crate::render::effects::EffectsGpu>,
     post_fx: &'a mut Option<crate::render::postfx::PostFx>,
+    scene_fx: &'a mut Option<crate::render::scenefx::SceneFx>,
     audio: &'a mut Option<crate::audio::Audio>,
     fx_census: &'a mut Option<Instant>,
 }
@@ -20045,6 +21028,8 @@ struct WorldFrame {
     look_points: HashMap<u32, Vec3>,
     face_points: HashMap<u32, Vec3>,
     fx_posed: HashSet<u32>,
+    /// The attach points other actors' heads look at this frame, by actor: read back from the GPU pose (look_drawn).
+    look_targets: HashMap<u32, Vec<u16>>,
     new_lamps: Option<Vec<lamps::Lamp>>,
     ev_clock: Option<event::HeldClock>,
     portrait_cams: Vec<(lua::hud::Wanted, crate::render::Camera)>,
@@ -20074,6 +21059,7 @@ impl WorldFrame {
             look_points,
             face_points,
             fx_posed,
+            look_targets,
             new_lamps,
             ev_clock,
             portrait_cams,
@@ -20095,6 +21081,7 @@ impl WorldFrame {
         look_points.clear();
         face_points.clear();
         fx_posed.clear();
+        look_targets.clear();
         portrait_cams.clear();
         visible.clear();
         shines.clear();
@@ -20119,6 +21106,7 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         look_points,
         face_points,
         fx_posed,
+        look_targets,
         portrait_cams,
         ..
     } = wf;
@@ -20170,8 +21158,27 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
             size: 0,
         });
     }
+    // Points that came back from earlier frames: head-look targets', riding points, the pick's, and the feet for the
+    // steps (FUN_100d2970).
+    if let Some(pts) = w.renderer.as_mut().map(|r| r.points.take()) {
+        let (looks, pts): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| k >> 62 == 3);
+        w.look_drawn.extend(looks.into_iter().map(|(k, p)| (((k >> 16) as u32, k as u16), p)));
+        let (rides, pts): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| ride::is_key(*k));
+        ride::points(w, rides);
+        let (pick, steps): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| k >> 63 != 0);
+        let mut fresh: HashMap<u32, HashMap<u16, Vec3>> = HashMap::new();
+        for (k, p) in pick {
+            fresh.entry((k >> 16) as u32).or_default().insert(k as u16, p);
+        }
+        w.pick_points.extend(fresh);
+        w.pick_points.retain(|id, _| w.pick_rect.contains(id));
+        footsteps::steps(w, places, steps);
+    }
     look_points.extend(w.actors.iter().filter_map(|(id, a)| match a.look.mode {
-        actmotion::LookMode::Actor(t, k) => attach_point(w, places, t, k).map(|p| (*id, p)),
+        actmotion::LookMode::Actor(t, k) => {
+            look_targets.entry(t).or_default().push(k);
+            look_point(w, places, t, k).map(|p| (*id, p))
+        }
         _ => None,
     }));
     // FUN_100d5b10: we look at our target, everyone else at its server face target, only in the statuses
@@ -20188,25 +21195,18 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         if t == *id || w.entities.get(&t).is_some_and(|e| e.door != 0) {
             return None;
         }
-        let mut q = attach_point(w, places, t, 3)?;
+        look_targets.entry(t).or_default().push(3);
+        let mut q = look_point(w, places, t, 3)?;
         if hidden.contains(&t) {
             q.y -= 1.2;
         }
         Some((*id, q))
     }));
-    // Foot points that came back from earlier frames: steps (FUN_100d2970).
-    if let Some(pts) = w.renderer.as_mut().map(|r| r.points.take()) {
-        let (rides, pts): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| ride::is_key(*k));
-        ride::points(w, rides);
-        let (pick, steps): (Vec<_>, Vec<_>) = pts.into_iter().partition(|(k, _)| k >> 63 != 0);
-        let mut fresh: HashMap<u32, HashMap<u16, Vec3>> = HashMap::new();
-        for (k, p) in pick {
-            fresh.entry((k >> 16) as u32).or_default().insert(k as u16, p);
-        }
-        w.pick_points.extend(fresh);
-        w.pick_points.retain(|id, _| w.pick_rect.contains(id));
-        footsteps::steps(w, places, steps);
+    for ks in look_targets.values_mut() {
+        ks.sort_unstable();
+        ks.dedup();
     }
+    w.look_drawn.retain(|(id, k), _| look_targets.get(id).is_some_and(|ks| ks.contains(k)));
     let eye = w.cam.eye;
     footsteps::wade(w, places, eye);
     // Door parts animate against the zone's tick clock; the frame's scheduler moves go in first.
@@ -20260,11 +21260,13 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         r.show_link999(&gfx.gpu, ceiling);
     }
     let new_lamps = if w.renderer.as_ref().is_some_and(|r| r.ready(&gfx.gpu)) {
-        w.lamps.update(&mut w.effects, w.ground.as_ref(), cx.cfg.lamp_lights)
+        // Enhanced Graphics' Lighting: Enhanced gives the lamps real light, Retail keeps the baked lamplight.
+        w.lamps.update(&mut w.effects, w.ground.as_ref(), crate::enhanced::Enhanced::of(cx.cfg).lighting != 0)
     } else {
         None
     };
-    let ev_clock = event::clock(w);
+    // Photo mode's local hour is drawn as an event's held clock is.
+    let ev_clock = event::clock(w).or_else(|| photo::clock(w));
     // The Lua HUD's portraits: each wanted actor's face camera (client/portrait.rs).
     portrait_cams.extend(
         w.lua
@@ -20310,39 +21312,42 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
     let zw = w.zone_weather.as_ref();
     if let (true, Some((t, at))) = (zw.is_some() || w.zone.is_some(), w.clock) {
         // Op 0x77 sets the hour and weather while an event runs.
-        let ev_weather = w.event.as_ref().and_then(|l| l.st.weather);
+        // Photo mode's local weather stands alone as op 0x77's does.
+        let ev_weather = w.event.as_ref().and_then(|l| l.st.weather).or(w.photo.as_ref().and_then(|p| p.weather));
         let clock = crate::dat::weather::vana_minute(t, at.elapsed().as_secs_f32());
-        let minute = ev_clock.map_or(clock, |c| c.minute as f32);
-        // An area's `@ini` op 0xc0 fixes its lighting's time (FUN_10182c40, online).
-        let minute = w.effects.zone_clock.map_or(minute, |v| (v % 5_184_000) as f32 / 3600.0);
+        // The zone's `@ini` (scheduler ops 0xc0 / 0xc3): a fixed sky time stands in for the clock in the light and the
+        // weather keys (W+0x1c8 in FUN_10187720 / FUN_10189c60), and the sun's path tilts.
+        let sky = w.effects.sky();
+        let minute = sky.minute(ev_clock.map_or(clock, |c| c.minute as f32));
         // thunk_FUN_1018ade0: each weather object blends its child chain's output into its env by
         // (total - left) / total; a finished one drops the chain before it. Op 0x77's weather stands alone.
         if let Some(k) = w.weather_chain.iter().rposition(|c| c.2 <= 0.0 || c.1.elapsed().as_secs_f32() >= c.2) {
             w.weather_chain.drain(..k);
         }
-        let chain: Vec<(&str, f32)> = match ev_weather {
-            Some(x) => vec![(crate::dat::weather::weather_tag(x), 1.0)],
-            None if w.weather_chain.is_empty() => vec![(crate::dat::weather::weather_tag(w.weather), 1.0)],
+        let tag_of = |t: &[u8; 4]| String::from_utf8_lossy(t).trim_end_matches('\0').to_string();
+        let chain: Vec<(String, f32)> = match ev_weather {
+            // No weather object since op 0x7e (FUN_10188a70 finds none at the zone object's +0x10): the env pointer
+            // stays on the static block.
+            _ if w.weather_off => Vec::new(),
+            Some(x) => vec![(w.effects.weather_tag(x).to_string(), 1.0)],
+            None if w.weather_chain.is_empty() => vec![(w.effects.weather_tag(w.weather).to_string(), 1.0)],
             None => w
                 .weather_chain
                 .iter()
-                .map(|c| {
-                    (
-                        crate::dat::weather::weather_tag(c.0),
-                        if c.2 <= 0.0 { 1.0 } else { (c.1.elapsed().as_secs_f32() / c.2).min(1.0) },
-                    )
-                })
+                .map(|c| (tag_of(&c.0), if c.2 <= 0.0 { 1.0 } else { (c.1.elapsed().as_secs_f32() / c.2).min(1.0) }))
                 .collect(),
         };
         let mix = |a: &dyn Fn(&str) -> Option<crate::dat::weather::Env>| -> Option<crate::dat::weather::Env> {
-            let mut env = a(chain[0].0)?;
-            for &(tag, t) in &chain[1..] {
+            let mut env = a(&chain.first()?.0)?;
+            for (tag, t) in chain.iter().skip(1) {
                 if let Some(e) = a(tag) {
-                    env = crate::dat::weather::Env::lerp(&env, &e, t);
+                    env = crate::dat::weather::Env::lerp(&env, &e, *t);
                 }
             }
             Some(env)
         };
+        // FUN_1018c5e0 (0x1018c65e) points every area object's env at the static block too.
+        let off = w.weather_off.then(|| crate::dat::weather::Env::scene(None, w.static_env));
         // FUN_10187720 once a 2-tick retail frame (stock 30 fps), held between them.
         w.light_acc += dt * 60.0;
         let mut steps = 0;
@@ -20355,11 +21360,12 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
         let (x, zone) = (crate::dat::weather::clipping_factor(w.game.get(0x3e)), w.zone.unwrap_or(0));
         let step = |ease: &mut crate::dat::weather::LightEase, e: &crate::dat::weather::Env| {
             for _ in 0..steps {
-                ease.step(e, minute);
+                ease.step(e, minute, sky.tilt);
             }
             crate::dat::weather::Lighting::from_env_eased(
                 e,
                 minute,
+                sky.tilt,
                 ease,
                 crate::dat::weather::clipping(e.draw_dist, x, zone).1,
             )
@@ -20367,28 +21373,23 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
         let static_env = w.static_env;
         let env = crate::dat::weather::Env::scene(zw.and_then(|zw| mix(&|t| zw.at(t, minute))), static_env);
         r.lighting = Some(step(&mut w.light_ease, &env));
-        // Op 0xc3's yaw turns the sun and moon about x (FUN_10180700: FUN_10026d50 then FUN_100273d0 on both).
-        let yaw = w.effects.zone_yaw;
-        if let Some(l) = r.lighting.as_mut().filter(|l| yaw != 0 && !l.fixed) {
-            let (s, c) = (yaw as f32).to_radians().sin_cos();
-            let turn = |v: Vec3| Vec3::new(v.x, v.y * c - v.z * s, v.y * s + v.z * c);
-            (l.dir, l.actor_dir, l.two[0], l.two[2]) = (turn(l.dir), turn(l.actor_dir), turn(l.two[0]), turn(l.two[2]));
-        }
-        // Real character shadows (render/sunshadow.rs): cast by the sun, or by the moon at night (fainter by its
-        // colour, softer), faded out around the change at 6:00 and 18:00. Indoors the room light keeps day's edges.
-        r.shadow_level = crate::render::sunshadow::twilight(minute);
-        r.shadow_soft = if r.lighting.is_some_and(|l| l.fixed) || crate::dat::weather::sun_moon(minute).0.y >= 0.0 {
-            1.0
-        } else {
-            2.0
-        };
-        // FUN_1018b8f0: 100 before the env is up. Settings' Draw Distance scales it, or lifts it (0).
+        // Dynamic shadows (render/worldshadow.rs): cast by the sun, or by the moon at night (fainter by its colour),
+        // faded out around the change at 6:00 and 18:00.
+        r.shadow_level = crate::render::worldshadow::twilight(minute);
+        r.night = crate::render::worldshadow::night(minute);
+        r.daylight = crate::render::probes::daylight(minute);
+        // FUN_1018b8f0: 100 before the env is up. Settings' Draw Distance scales it, or lifts it (0); on a
+        // voyage's route Voyage Distance in its place unless Same (ours).
         let (d, k) = crate::dat::weather::clipping(r.lighting.map_or(100.0, |l| l.draw_dist), x, zone);
-        let scale = cx.cfg.draw_distance as f32 / 100.0;
+        let eg = crate::enhanced::Enhanced::of(cx.cfg);
+        let voyage = w.voyage.path.is_some();
+        let scale = eg.scenery_distance(voyage) as f32 / 100.0;
         // Unlimited lifts the zone's distance only: a placement's distance still holds (Ru'Aun's 1-unit
         // helper strips), as far as at the largest step (3x).
         r.clip = if scale > 0.0 { [d * scale, k * scale * scale] } else { [0.0, k * 9.0] };
         r.retail_reach = d;
+        // FUN_100c63d0 culls characters at the scenery's D; Character Distance (ours) sets theirs apart unless Same.
+        r.actor_clip = d * eg.character_distance(voyage) as f32 / 100.0;
         if steps > 0 {
             log::debug!(target: "light", "{minute:.3}: bg dir {:.3} colour {:.4}", w.light_ease.bg.dir, w.light_ease.bg.color);
         }
@@ -20397,7 +21398,7 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
             .into_iter()
             .flat_map(|zw| zw.areas.iter())
             .chain(sub_areas)
-            .filter_map(|(&id, a)| Some((id, mix(&|t| a.at(t, minute))?.area_light())))
+            .filter_map(|(&id, a)| Some((id, off.or_else(|| mix(&|t| a.at(t, minute)))?.area_light())))
             .collect();
         // Scenery areas (FUN_101889c0 finds the area object by 4cc, the sub-area's after the zone's), each
         // with its eased light.
@@ -20405,7 +21406,9 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
         let mut lights = Vec::with_capacity(keys.len());
         for k in keys {
             let sub = w.sub.weather.as_ref().and_then(|s| s.areas.get(&k));
-            let e = sub.or_else(|| zw.and_then(|zw| zw.areas.get(&k))).and_then(|a| mix(&|t| a.at(t, minute)));
+            let e = sub
+                .or_else(|| zw.and_then(|zw| zw.areas.get(&k)))
+                .and_then(|a| off.or_else(|| mix(&|t| a.at(t, minute))));
             lights.push(e.map(|e| step(w.area_ease.entry((sub.is_some(), k)).or_default(), &e)));
         }
         r.set_area_lights(lights);
@@ -20452,6 +21455,16 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
                     fog,
                 );
             }
+            // The scene effects on it as on the frames around it, so they fade out with the shot.
+            let want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+            if want.any() || w.air.shows() || w.vol.shows() {
+                let sfx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
+                sfx.set_air(w.air);
+                sfx.set_volume(&w.vol);
+                sfx.prepare(&gfx.gpu, want, bg);
+                let frame = r.fx_frame(&cam, aspect);
+                sfx.draw(&gfx.gpu, &mut enc, target, &scene_depth, &frame);
+            }
             gfx.gpu.queue.submit([enc.finish()]);
         }
         if let Some(c) = &mut w.screen.cross {
@@ -20473,6 +21486,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         look_points,
         face_points,
         fx_posed,
+        look_targets,
         visible,
         shines,
         refracts,
@@ -20484,6 +21498,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         ..
     } = wf;
     r.begin_poses();
+    w.past_reach.clear();
     // FUN_10014d50: the frame count the animation frame rate keys on.
     w.anim_frame = w.anim_frame.wrapping_add(1);
     let (anim_cfg, anim_frame) = (w.game.get(0x40), w.anim_frame);
@@ -20502,6 +21517,14 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
     }
     let in_event = w.event.is_some() || w.event_pending.is_some();
+    // The gear highlight's cube (FUN_1002dc10): DAT 0's `cubemap spec`, looked for once DAT 0 is in.
+    if let Some(g) = w.effects.reg.global
+        && r.want_spec_cube()
+        && let Some(i) = w.effects.reg.libs[g].img_named("cubemap spec")
+        && let Some(t) = w.effects.reg.libs[g].texture_at(i)
+    {
+        r.set_spec_cube(&gfx.gpu, &w.effects.reg.libs[g].textures[t]);
+    }
     // Scheduler ops 0x40..0x47: shine images go up once; each actor's overlay this frame.
     for (id, (lib, node), u, v, tf) in w.effects.shines() {
         let key = (w.effects.reg.libs[lib].file_id, node);
@@ -20526,6 +21549,17 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     }
     // Ops 0x48 / 0x49: the refraction level per actor.
     refracts.extend(w.effects.refractions());
+    // PS2 Accuracy's disintegrate: the spheres effects mark on actors (render/disint.rs).
+    let mut dis: HashMap<u32, Vec<[f32; 4]>> = HashMap::new();
+    if r.ps2_accuracy {
+        for (id, s) in w.effects.dis_spheres() {
+            dis.entry(id).or_default().push(s);
+        }
+    }
+    // And the triangles they took, for the smoke.
+    for h in r.disint_hits().into_iter().filter(|_| r.ps2_accuracy) {
+        w.effects.dis_hits(h.id, h.n, h.at.iter().map(|&p| Vec3::from(p)).collect());
+    }
     let hold_now = Instant::now();
     // FUN_100cb400: each linked follower's leader frames, per region the leader's newest entry (its region 0 one
     // where it has none; last frame's: one frame behind at most).
@@ -20547,13 +21581,19 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     // FUN_10188a50: the gusts, every frame in retail (30 fps); ours on the cloth's 30 Hz clock.
     w.wind.advance(dt);
     let wind = (w.wind.tick, w.wind.dir, w.wind.strength);
-    // FUN_100cd040's fishing fade needs our drawobj (FUN_101cc4f0) and our place.
-    let (fish, my_pos) = (
-        fishing::any_fishing_status(w.my_motion.status)
-            && w.actors.get(&w.my_id).is_some_and(|a| a.character.is_some()),
-        w.pos,
-    );
+    // FUN_100cd040's fishing fade needs our model (0x100cd231: our +0xa0, none while an unload mark has freed it)
+    // and our place.
+    let (fish, my_pos) = (fishing::any_fishing_status(w.my_motion.status) && w.my_model_up(), w.pos);
     let put_away: HashSet<u32> = w.actors.keys().copied().filter(|id| fishrod::put_away(w, *id)).collect();
+    // Photo mode's held animation of our character: the queues at the hold and the scrub point.
+    let mut held_anim = w.photo.as_mut().filter(|p| p.anim.paused).map(|p| (p.anim.snap.take(), p.anim.at));
+    // Let go (or photo mode over): the status motion is picked again, as what the frame queued while held is gone.
+    if std::mem::replace(&mut w.photo_held, held_anim.is_some())
+        && held_anim.is_none()
+        && let Some(a) = w.actors.get_mut(&me)
+    {
+        a.status_blank();
+    }
     for (id, a) in w.actors.iter_mut() {
         // A changed look goes up in the background; the swap is one frame, the old model drawn till then.
         if let Some(nx) = a.next.clone()
@@ -20566,6 +21606,9 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         let Some(ch) = a.character.clone() else { continue };
         let Some(&Place { pos, forward, tilt, status, ratio, size }) = places.get(id) else { continue };
+        // Retail poses a model in its first actor update (model +0x30 bit 4); ours may wait a few frames for the GPU
+        // upload below, which is not that: the model counts as posed once it is here and placed.
+        a.posed_once = true;
         let (pick_status, pick_ratio) = actmotion::sdep_stand(status, ratio, sdep_ids.contains(id));
         if a.gpu.is_none() {
             // Not drawn until its model is on the GPU (a few new models a frame).
@@ -20774,6 +21817,11 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         // FUN_1001a3e0: the queues' fades and frames.
         a.q.tick(ticks);
+        if *id == me
+            && let Some((snap, at)) = held_anim.as_mut()
+        {
+            photo::hold_anim(snap, Arc::as_ptr(&ch) as usize, *at, &mut a.q);
+        }
         // FUN_100cb400: per region, a leader frame in (0, ours] becomes ours.
         if let Some(lf) = leads.get(id) {
             for (l, &f) in a.q.regions.iter_mut().zip(lf) {
@@ -20992,12 +22040,13 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
                 model.transform_point3(bones.get(b12 as usize).map_or(Vec3::ZERO, |x| x.at(off12)))
             };
             let rest = at(&a.rest);
-            if Vec3::new(rest.x - eye.x, 0.0, rest.z - eye.z).length() > 0.5 + 2.0 * a.scale {
+            let radii = near_fade_radii(a, ch.blur.is_some());
+            if Vec3::new(rest.x - eye.x, 0.0, rest.z - eye.z).length() > (0.5 + 2.0 * a.scale).max(radii.0) {
                 1.0
             } else if a.bones.is_empty() {
-                near_camera_fade(at(&pose_now()), eye)
+                near_camera_fade(at(&pose_now()), eye, radii)
             } else {
-                near_camera_fade(at(&a.bones), eye)
+                near_camera_fade(at(&a.bones), eye, radii)
             }
         };
         let cam_fade = if w.entities.get(id).is_some_and(|e| e.no_near_fade) {
@@ -21049,9 +22098,12 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             && !w.lua.look_hidden(*id);
         let bx = ch.skeleton.boxes.get(box_index(status)).or(ch.skeleton.boxes.first()).copied();
         // FUN_100c63d0: past the draw distance by its box's farthest corner, neither drawn nor a target.
-        if r.clip[0] > 0.0 && *id != w.my_id && bx.is_some_and(|b| box_depth(cview, model, &box_corners(b)) > r.clip[0])
-        {
+        let depth = bx.filter(|_| *id != w.my_id).map(|b| box_depth(cview, model, &box_corners(b)));
+        if r.actor_clip > 0.0 && depth.is_some_and(|d| d > r.actor_clip) {
             far_out.insert(*id);
+        } else if r.retail_reach > 0.0 && depth.is_some_and(|d| d > r.retail_reach) {
+            // Drawn only because a distance row reaches past Retail: no target (ours, targeting kept retail's).
+            w.past_reach.insert(*id);
         }
         // Invisible (InvisFlag, a GM's !hide): no shadow of any kind, as before the real shadows.
         if drawn
@@ -21102,7 +22154,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             g.tint = [g.tint[0] * t[0], g.tint[1] * t[1], g.tint[2] * t[2]];
         }
         g.hidden_weps = wepfx::mask(&a.wep_hide);
-        g.lamp_caster = *id == w.my_id || *id == w.my_id | ride::ANIMAL;
+        g.near_caster = *id == w.my_id || *id == w.my_id | ride::ANIMAL;
         g.shine = shines.get(id).copied();
         // FUN_100d6d30: TFACTOR alpha (0x80 - model colour alpha) & 0xff; an opaque model adds nothing.
         let r8 = crate::render::Refract::tf_alpha(a.alpha.clamp(0.0, 255.0) as u32);
@@ -21114,6 +22166,24 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         lamps::offer(&w.lamps.list, pos, &mut g.lights);
         g.area = actor_area(w.entities.get(id), w.ground.as_ref().and_then(|gr| gr.area(pos))).unwrap_or(0);
         g.bg_lit = a.bg_lit;
+        // The blur effect: FUN_10039410 hands out the model's kind 0x5e chunk only while config 0xc8 is on. FUN_100cb4e0
+        // then lights the actor by the fixed ambient 0x707070 (render), without the floor's point lights unless the
+        // chunk's byte 0 has bit 1; FUN_10038e10 draws the halo at the phase, then adds the frame ticks (whole, at least
+        // 1: retail's 1 or 2 a frame; ours stay fractional above 60 fps, so the halo turns at retail's 60 degrees a
+        // second).
+        g.blur = match ch.blur.as_ref().filter(|_| w.game.get(0xc8) != 0) {
+            Some(b) => {
+                if b.flags & 2 == 0 {
+                    g.lights = [0; 4];
+                }
+                let phase = a.blur_phase as i32;
+                if drawn && visible.contains(id) {
+                    a.blur_phase += dt * 60.0;
+                }
+                Some(crate::render::blurfx::BlurDraw { copies: b.copies.clone(), phase })
+            }
+            None => None,
+        };
         // The cloth (stepped on the GPU from the pose, render/cloth.rs; client/cloth.rs the reference): a step
         // on each tick of the 30 Hz clock, on screen simulated (FUN_10023290), off screen carried along
         // (FUN_100231f0). A frame Misc. 2's animation frame rate skips never reaches FUN_10023290, so the
@@ -21148,7 +22218,14 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         if drawn {
             r.pose_actor_gpu(g, &ch, &job, over, model, look, &held);
+            r.disint_actor(&gfx.gpu, *id, g, &ch, dis.get(id).map_or(&[], Vec::as_slice));
             fg.counts.posed += 1;
+            // vt+0x1c4 for the heads looking at this actor: its points on the pose drawn, head look included.
+            for &k in look_targets.get(id).into_iter().flatten() {
+                if let Some(&(bone, off)) = ch.skeleton.points.get(k as usize) {
+                    r.query_point(g, look_key(*id, k), bone, off);
+                }
+            }
             // FUN_100c9330: a mounted rider's point 0x6b and the mount's saddle point, for the offset.
             if let Some((key, k)) = ride::query(&w.rides, *id)
                 && let Some(&(bone, off)) = ch.skeleton.points.get(k)
@@ -21187,6 +22264,12 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
                     }
                 }
             }
+        } else {
+            // Not posed on the GPU this frame (first person's faded self, hidden): the look falls back to
+            // attach_point (the CPU pose where there is one) rather than keep a stale read-back.
+            for &k in look_targets.get(id).into_iter().flatten() {
+                w.look_drawn.remove(&(*id, k));
+            }
         }
         // After the pose: the step reads this frame's bones in the pose region.
         // The tick is the renderer's once taken; one it could not take comes again next frame.
@@ -21198,13 +22281,46 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
         }
         a.q_layers = layers;
     }
+    if let Some((snap, _)) = held_anim
+        && let Some(p) = w.photo.as_mut()
+    {
+        p.anim.snap = snap;
+    }
     // Test 6: the occlusion results, a frame or two late, drop actors hidden behind scenery.
     r.occl.results.retain(|id, _| visible.contains(id));
     visible.retain(|id| r.occl.results.get(id) != Some(&false));
     // This frame's set in, last frame's out to the scratch room.
     std::mem::swap(&mut w.visible, visible);
+    room_lights(w, r, seen, dt);
     r.upload_poses(&gfx.gpu, &mut fg.encoder);
     fg.mark("poses");
+}
+
+/// Indoors, the room lights the characters' map is cast by this frame, before the poses go up (each other character's
+/// shear goes into its pose region). Ours, from our floor, is the light the map falls along, as retail's silhouette;
+/// every other character casts along its own, from where it stands (retail keeps a light per silhouette), so one
+/// standing still keeps its shadow while ours turns. Our mount stands under us and casts with us; a rider, whose model
+/// sits up on the saddle, casts from where its mount stands, about the floor.
+fn room_lights(w: &World, r: &mut ZoneRenderer, seen: &HashMap<u32, shadows::Seen>, dt: f32) {
+    let lights = w.lamps.shadow_lights();
+    let own = w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref()).map_or([0; 4], |g| g.lights);
+    let at = seen.get(&w.my_id).map_or(w.pos, |s| s.pos);
+    r.step_room_light(&lights, own, at, Some(dt * 60.0));
+    let mine = |id: u32| id == w.my_id || id == w.my_id | ride::ANIMAL;
+    let others: Vec<(u32, [u8; 4], Vec3)> = seen
+        .iter()
+        .filter(|(id, _)| !mine(**id))
+        .filter_map(|(id, s)| {
+            let at = seen.get(&(*id | ride::ANIMAL)).map_or(s.pos, |m| m.pos);
+            Some((*id, w.actors.get(id)?.gpu.as_ref()?.lights, at))
+        })
+        .collect();
+    r.step_room_casters(&lights, &others, Some(dt * 60.0));
+    for (id, _, at) in &others {
+        if let Some(g) = w.actors.get(id).and_then(|a| a.gpu.as_ref()) {
+            r.set_room_shear(*id, g, at.y);
+        }
+    }
 }
 
 /// The real shadows (sun, lamps) and ambient occlusion for the frame; the retail shadow modes come back.
@@ -21217,50 +22333,79 @@ fn shadow_setup(
     wf: &mut WorldFrame,
 ) -> Vec<(u32, u8, shadows::Seen)> {
     let bg = fg.bg;
-    let WorldFrame { camera, seen, .. } = wf;
-    let has = |id: u32| w.actors.contains_key(&id);
-    let flags = |id: u32| w.actors.get(&id).map_or((false, false), |a| (a.shadow_off, a.noblob));
-    // Real character shadows (ours, render/sunshadow.rs), unless config 0x3a turns shadows off. The actors their
-    // map covers this frame take no retail shadow (nor its casters or layers).
-    r.prepare_sun_shadow(&gfx.gpu, cx.cfg.actor_shadows != 0 && w.game.get(0x3a) != 1, cx.cfg.shadow_map);
+    let WorldFrame { camera, seen, far_out, dt, .. } = wf;
+    let dt = *dt;
+    // Enhanced Graphics' Shadows (ours; Retail on an adapter that can't run them, crate::enhanced): above Retail,
+    // the Dynamic shadows (render/worldshadow.rs), outdoors and indoors. Characters cast unless config 0x3a turns
+    // shadows off. The actors a map covers this frame take no retail shadow (nor its casters or layers).
+    let eg = crate::enhanced::Enhanced::of(cx.cfg);
+    let actor_shadows = eg.shadows != 0 && w.game.get(0x3a) != 1;
+    r.char_shadows = w.game.get(0x3a) != 1;
     // Ambient occlusion on the scenery (ours, render/ssao.rs), at the scene's size.
-    r.prepare_ssao(&gfx.gpu, cx.cfg.ssao, bg);
-    // Lamp shadows (ours, render/lampshadow.rs): with Real shadows, the point lights nearest our character
-    // (the zone's data lights, and with Real lamp lights the lamps) are cut behind it, one shadow each.
-    // Only ours casts them (with our mount while riding); others keep their sun or retail shadow. The lights
-    // are those lighting our character this frame (its floor's data lights and the lamps offered it), the
-    // ones retail's shadow eases toward.
-    let casters = [w.my_id, w.my_id | ride::ANIMAL];
-    let my_feet = seen.get(&w.my_id).map(|s| s.pos);
-    let feet: Vec<Vec3> = casters.iter().filter_map(|id| seen.get(id).map(|s| s.pos)).collect();
-    let lit: [u8; 4] = w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref()).map_or([0; 4], |g| g.lights);
-    let lights: Vec<(Vec3, u32)> = w
-        .lamps
-        .list
-        .iter()
-        .map(|l| (l.pos, l.slot))
-        .chain(w.lamps.data.iter().copied())
-        .filter(|(_, s)| lit.contains(&((s + 1) as u8)))
-        .collect();
-    r.lamp_shadows = match my_feet {
-        Some(f) if cx.cfg.actor_shadows != 0 && w.game.get(0x3a) != 1 => {
-            crate::render::lampshadow::pick(&lights, &feet, f)
+    r.prepare_ssao(&gfx.gpu, eg.ssao, bg);
+    // The cloud shadows' far ground is blurred by a pixel's size (render/cloud_shadow.wgsl cloud_lod).
+    r.view_height = bg[1];
+    // Water reflections and Enhanced Graphics' Water (ours, render/reflect.rs); the rain on the water as the ground
+    // has it (render/rain.rs, last frame's).
+    r.water_rain = [w.wetness.fall, w.wetness.clock];
+    r.prepare_reflections(&gfx.gpu, eg.reflections, eg.water);
+    // Grass (ours, render/grass.rs), swaying unless Environment Animation (config 0011) is off.
+    if let Some((index, scene)) = w.index.clone().zip(w.area.shown.or(w.scene)) {
+        let sway = if cx.cfg.tool("0011") == 0 { 0.0 } else { 1.0 };
+        let shape = crate::render::grass::Shape::of(
+            eg.grass_height,
+            eg.grass_width,
+            sway,
+            crate::render::rain::grass_light(eg.wet_ground, w.wetness.wet),
+        );
+        let look =
+            crate::render::grass::Look { setting: eg.grass, range: eg.grass_range, shares: eg.grass_plants, shape };
+        let source = || crate::render::grass::Source::game(index, scene as u32);
+        r.prepare_grass(&gfx.gpu, &look, scene, camera.eye, false, source);
+    }
+    // Indirect Light (ours, render/probes.rs): probes around our character, baked from the ground's collision.
+    let ground = w.ground.as_ref();
+    let key = ground.map_or(0, |g| g.occluder_key());
+    let tris = || ground.map(|g| g.occluders()).unwrap_or_default();
+    r.update_probes(&gfx.gpu, eg.indirect_light && ground.is_some(), Some(w.pos), key, tris, false);
+    // Dynamic shadows (ours, render/worldshadow.rs): the scenery's cascades and the characters' map; in a fixed
+    // light's room the characters' map alone, from the room's light.
+    r.prepare_world_shadow(&gfx.gpu, eg.shadows);
+    // Lamp shadows (ours, render/lampshadow.rs): the characters drawn this frame cast from the point lights their floors
+    // take (the zone's data lights, and with Lighting Enhanced the lamps).
+    r.prepare_lamp_shadows(&gfx.gpu, eg.shadows);
+    let shadow_lights = w.lamps.shadow_lights();
+    // A fixed light's room has no lamp shadows: its map is the one shadow.
+    let lamps_fall = r.lamp_shadows_fall();
+    if let Some(ls) = &mut r.lamp_shadow {
+        let done = gfx.gpu.mips_done();
+        let caster = |(id, s): (&u32, &shadows::Seen)| {
+            let g = w.actors.get(id)?.gpu.as_ref().filter(|g| g.casts_shadow(done))?;
+            let drawn = (*id == w.my_id || w.visible.contains(id)) && !far_out.contains(id);
+            drawn.then(|| crate::render::lampshadow::Caster::new(*id, &s.corners, g.lights, g.pose_key))
+        };
+        let casters: Vec<_> =
+            if actor_shadows && lamps_fall { seen.iter().filter_map(caster).collect() } else { Vec::new() };
+        ls.atlas.update(&shadow_lights, &casters, camera.eye, camera.view_proj(fg.aspect), dt);
+        for (id, a) in &mut w.actors {
+            if let Some(g) = a.gpu.as_mut() {
+                g.lamp_mask = ls.atlas.mask(*id);
+            }
         }
-        _ => Vec::new(),
-    };
-    // The shadowed lights' positions: our character (or mount), casting from one, takes no retail shadow either.
-    let lamp_cast: Vec<(Vec3, glam::Mat4)> = r.lamp_shadows.iter().map(|(_, m, p)| (*p, *m)).collect();
-    // Which casters a lamp casts, from `seen` before the filters below take them out of it.
-    let lamp_lit = casters.map(|id| {
-        seen.get(&id).is_some_and(|s| lamp_cast.iter().any(|(l, m)| crate::render::lampshadow::casts(*l, *m, s.pos)))
-    });
+    }
 
-    // Diagnostics (log target "sunshadow"): the real shadows' state and ours on each change.
-    if cx.cfg.actor_shadows != 0 && log::log_enabled!(target: "sunshadow", log::Level::Debug) {
-        let light = r.sun_shadow_light(camera.target);
+    // Our character's near map (Dynamic shadows at Medium and High) frames it and its mount.
+    let own = [w.my_id, w.my_id | ride::ANIMAL];
+    r.near_focus = crate::render::worldshadow::focus(
+        own.iter().filter_map(|id| seen.get(id)).flat_map(|s| s.corners.iter().copied()),
+    );
+
+    // Diagnostics (log target "sunshadow"): the characters' shadows' state and ours on each change.
+    if actor_shadows && log::log_enabled!(target: "sunshadow", log::Level::Debug) {
+        let light = r.shadow_cover(camera.target);
         let mine = seen.get(&w.my_id).map(|s| {
-            light.is_some_and(|(m, _, _)| {
-                crate::render::sunshadow::covers(
+            light.is_some_and(|m| {
+                crate::render::worldshadow::covers(
                     m,
                     s.pos,
                     s.corners.iter().map(|c| c.distance(s.pos)).fold(0.0, f32::max),
@@ -21268,10 +22413,13 @@ fn shadow_setup(
             })
         });
         let state = format!(
-            "{}; ours seen {:?} (covered: {:?})",
-            r.sun_shadow_state(&gfx.gpu, camera.target, w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref())),
+            "{}; ours seen {:?} (covered: {:?}); lamp slots {}, ours in {:#b} (covered: {})",
+            r.char_shadow_state(&gfx.gpu, camera.target, w.actors.get(&w.my_id).and_then(|a| a.gpu.as_ref())),
             mine.is_some(),
-            mine
+            mine,
+            r.lamp_shadow.as_ref().map_or(0, |l| l.atlas.used()),
+            r.lamp_shadow.as_ref().map_or(0, |l| l.atlas.mask(w.my_id)),
+            r.lamp_shadow.as_ref().is_some_and(|l| l.atlas.covers(w.my_id))
         );
         if w.sunshadow_diag != state {
             log::debug!(target: "sunshadow", "{state}");
@@ -21279,28 +22427,42 @@ fn shadow_setup(
         }
     }
     // Only the actors drawn into the map lose retail's: the rest (fading, refracting, latched off) keep it.
-    if let Some((m, _, _)) = r.sun_shadow_light(camera.target) {
+    let mut dynamic_cast: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    if let Some(m) = r.shadow_cover(camera.target) {
         let done = gfx.gpu.mips_done();
-        let casts = |id: &u32| w.actors.get(id).and_then(|a| a.gpu.as_ref()).is_some_and(|g| g.casts_shadow(done));
-        seen.retain(|id, s| {
-            !casts(id)
-                || !crate::render::sunshadow::covers(
+        // Not those standing in an area with a light of its own (a shop in a town): the Dynamic shadows leave it.
+        let dynamic = r.char_shadow_light(camera.target).is_some();
+        let casts = |id: &u32| {
+            w.actors
+                .get(id)
+                .and_then(|a| a.gpu.as_ref())
+                .is_some_and(|g| g.casts_shadow(done) && !(dynamic && r.area_lit(g.area)))
+        };
+        dynamic_cast.extend(seen.iter().filter_map(|(id, s)| {
+            (casts(id)
+                && crate::render::worldshadow::covers(
                     m,
                     s.pos,
                     s.corners.iter().map(|c| c.distance(s.pos)).fold(0.0, f32::max),
-                )
-        });
+                ))
+            .then_some(*id)
+        }));
     }
-    if !lamp_cast.is_empty() {
-        let done = gfx.gpu.mips_done();
-        let casts = |id: &u32| w.actors.get(id).and_then(|a| a.gpu.as_ref()).is_some_and(|g| g.casts_shadow(done));
-        seen.retain(|id, s| {
-            !casters.contains(id)
-                || !casts(id)
-                || !lamp_cast.iter().any(|(l, m)| crate::render::lampshadow::casts(*l, *m, s.pos))
-        });
+    // Nor those whose shadow is a lamp's.
+    if let Some(ls) = &r.lamp_shadow {
+        dynamic_cast.extend(seen.keys().filter(|id| ls.atlas.covers(**id)));
     }
-    let shadow_modes = match w.ground.as_ref() {
+    // A rider and its mount go together: while the mount fades in or out (under half its alpha it is not drawn into
+    // the map) it took retail's silhouette under the rider's Dynamic shadow, the two stacked.
+    let done = gfx.gpu.mips_done();
+    let unmapped = |id: u32| {
+        seen.contains_key(&id) && w.actors.get(&id).and_then(|a| a.gpu.as_ref()).is_some_and(|g| !g.casts_shadow(done))
+    };
+    let dynamic_cast = shadows::with_pairs(dynamic_cast, unmapped);
+    seen.retain(|id, _| !dynamic_cast.contains(id));
+    let has = |id: u32| w.actors.contains_key(&id);
+    let flags = |id: u32| w.actors.get(&id).map_or((false, false), |a| (a.shadow_off, a.noblob));
+    match w.ground.as_ref() {
         Some(g) => shadows::modes(
             &shadows::Ctx {
                 ground: g,
@@ -21315,14 +22477,7 @@ fn shadow_setup(
             camera.eye,
         ),
         None => Vec::new(),
-    };
-    // A lamp casting ours takes over its main shadow: the sun's map leaves it out (back past the lamp's reach).
-    for (id, lit) in casters.into_iter().zip(lamp_lit) {
-        if let Some(g) = w.actors.get_mut(&id).and_then(|a| a.gpu.as_mut()) {
-            g.lamp_lit = lit;
-        }
     }
-    shadow_modes
 }
 
 /// The drawn actors, mips, the camera list and sway, then the scene, the portraits, ground shadows, refraction and
@@ -21377,15 +22532,23 @@ fn draw_scene(
     // FUN_10179390: the camera list under the eye (render/cull.rs); past Retail it holds within retail's
     // distance and the rest draws beyond it.
     let list = w.ground.as_ref().map_or(0, |g| g.camera_list(camera.eye));
-    let far = (cx.cfg.draw_distance != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
+    let eg = crate::enhanced::Enhanced::of(cx.cfg);
+    let far = (eg.scenery_distance(w.voyage.path.is_some()) != 100).then_some(r.retail_reach).filter(|d| *d > 0.0);
     r.set_camera_list(&gfx.gpu, list, far);
-    // Config 0017: bump mapping's lighting (one eased light, vertex fog) or the two-light model; never in 182.
-    r.bump_mode = cx.cfg.tool("0017") != 0 && w.zone != Some(182);
-    // Light Shading (ours): Smooth lights the scenery's lamps per pixel, Retail per vertex.
-    r.smooth_lights = cx.cfg.smooth_lights;
+    // Config 0017: bump mapping's lighting (one eased light, vertex fog) or the two-light model; never in maps
+    // 0xb6, 0x2d3 and 0x2e6 (render::bump_lighting takes the shown map's number, as the loads do).
+    r.bump_mode = crate::render::bump_lighting(cx.cfg.tool("0017"), w.area.shown.or(w.scene).map_or(0, |m| m as u32));
+    // Enhanced Graphics' Lighting: Enhanced lights the scenery's lamps per pixel, Retail per vertex.
+    r.smooth_lights = eg.lighting != 0;
+    // Model Detail (ours): how far the scenery keeps its detailed meshes.
+    r.detail = crate::render::cull::Detail::of(eg.model_detail);
+    // Night Shadows (ours): the moon's shadows fainter and filled by lamplight.
+    r.night_shadows = eg.night_shadows;
     // Material Maps (ours): the pack (App::frame_updates) gives maps to textures loaded while it is open.
-    r.material_maps = cx.cfg.material_maps != 0 && crate::material::available();
-    r.material_strength = cx.cfg.material_maps as f32;
+    r.material_maps = eg.material_maps != 0 && crate::material::available();
+    // PS2 Accuracy (ours): the gear shine as the PS2 draws it.
+    r.ps2_accuracy = eg.ps2_accuracy;
+    r.material_strength = eg.material_maps as f32;
     // Windowed (0034 != 0, no gamma ramp): lights boosted by the channels' ramps (render::light_boost),
     // gamma base 0028 + 1 + Gameplay R / G / B / 100 (FUN_101aa650).
     r.light_boost = if cx.cfg.window_mode() != 0 {
@@ -21404,8 +22567,28 @@ fn draw_scene(
     r.set_sway(
         dt * 60.0,
         steps,
-        crate::dat::zone::SWAY_TAGS.iter().position(|t| *t == crate::dat::weather::weather_tag(w.weather)),
+        crate::dat::zone::SWAY_TAGS.iter().position(|t| *t == crate::dat::weather::weather_tag(photo::weather(w))),
     );
+    // The sky's clouds (render/clouds.rs) ease with the weather (the tag table in force names it), the settings and
+    // the sky; retail's own cloud layers fade out as ours come in, and back as they go.
+    let mut sky_want = crate::render::clouds::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    sky_want.shadows &= r.sun_map_drawn();
+    let outdoors = r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed)
+        && !w.zone.is_some_and(crate::render::clouds::retail_sky_zone);
+    w.clouds.step(w.effects.weather_tag(photo::weather(w)), w.zone, sky_want, dt, outdoors);
+    // The clouds stay over the world as the camera walks under them (their shadows stay on the ground).
+    w.clouds.pan_step(camera.eye);
+    // The high wisps hush while the camera turns fast (their streaks would sweep past too often).
+    w.clouds.turn_step(camera.target - camera.eye);
+    w.effects.set_sky_keep(1.0 - w.clouds.cover_share());
+    // The sun's glow and the sun's and moon's lens flares (drawn over the clouds) dim by the cloud toward each: toward
+    // where the effects put them (a voyage turns them), else the zone's light.
+    // With no light (no sky) the veils ease off (toward below the horizon: no cloud there).
+    let [sun, moon] = w.effects.sky_dirs();
+    let two = r.lighting.as_ref().map_or([glam::Vec3::NEG_Y; 4], |l| l.two);
+    w.clouds.veil_step(sun.unwrap_or(-two[0]), moon.unwrap_or(-two[2]), dt);
+    w.effects.set_sky_veil(w.clouds.veil);
+    r.set_clouds(&gfx.gpu, w.clouds);
     // FUN_1001d240's helper target for faded actors (drawn opaque, then blended as one quad), composited after the
     // effects (draw_effects' end) as retail's sorted transparent list puts them over what is behind them.
     r.prepare_faded(&gfx.gpu, &scene_tex);
@@ -21430,7 +22613,8 @@ fn draw_scene(
         r.set_shadow_texture(&gfx.gpu, &t, scene_fmt);
     }
     if let Some(g) = w.ground.as_ref() {
-        let casters = shadows::casters(&mut w.shadow_slots, g, shadow_modes, &drawn_map);
+        let mannequin = |id: u32| w.furniture.mannequins.iter().any(|m| m.id == id);
+        let casters = shadows::casters(&mut w.shadow_slots, g, shadow_modes, &drawn_map, &mannequin);
         let sun = r.lighting.map_or([0.0; 4], |l| [l.actor_dir.x, l.actor_dir.y, l.actor_dir.z, 1.0]);
         perf::timed(
             || "shadows".into(),
@@ -21458,6 +22642,18 @@ fn draw_scene(
         .filter(|(_, a)| a.gpu.as_ref().is_some_and(|g| g.refract.is_some() && g.alpha >= 1e-4))
         .map(|(&id, _)| id)
         .collect();
+    // Water reflections (ours, render/reflect.rs): after the actors so they show in it, before the effects.
+    r.render_reflections(
+        &gfx.gpu,
+        &mut fg.encoder,
+        &scene_raw,
+        Some(&scene_tex),
+        &scene_depth,
+        camera,
+        aspect,
+        &actors,
+    );
+    fg.mark("reflections");
     r.occl.run(&gfx.gpu, &mut fg.encoder, &scene_depth);
     fg.mark("occlusion");
 }
@@ -21571,9 +22767,18 @@ fn draw_effects(
             places,
             contacts: &w.contacts,
             entities: &w.entities,
+            entity_index: &w.entity_index,
             me: w.my_id,
             me_moving: w.moving,
             me_strafe: w.my_strafe,
+            me_invisible: w.my_plate.invisible,
+            me_status: w.my_motion.status,
+            ride_held: w
+                .rides
+                .keys()
+                .filter_map(|&id| Some((id, ride::applied(w, id, 0xff))))
+                .filter(|x| x.1 != 0xff)
+                .collect(),
             pet: w.my_pet,
             party,
             my_index: w.my_index,
@@ -21586,6 +22791,19 @@ fn draw_effects(
             drops,
             wades: &w.wades,
             doors: &door_fx,
+            prints: combat::PrintView {
+                me: w.my_id,
+                my_pet: w.my_pet,
+                my_group: w.my_group.0,
+                zone_pool: w.my_plate.zone_pool,
+                pool_off: w.my_pool_off,
+                field: w.zoning_since.is_none() && w.loading.is_none(),
+                entities: &w.entities,
+                model: combat::model_test(&w.actors),
+                party: &w.party,
+                battle: w.battle.as_deref(),
+                game: &w.game,
+            },
         };
         if let Some(g) = &w.ground {
             w.effects.set_covered(g.covered(camera.eye));
@@ -21630,13 +22848,29 @@ fn draw_effects(
                 .as_ref()
                 .map(|l| (l.dir, crate::render::boosted(l.diffuse, b), crate::render::boosted(l.ambient, b))),
         );
+        // Bump mapping off: the sun and the moon as two lights, as the scenery (FUN_100467e0, zone +0x3949c == 0).
+        eg.light_two =
+            r.lighting.as_ref().filter(|_| !r.bump_mode).map(|l| {
+                [l.two[0], crate::render::boosted(l.two[1], b), l.two[2], crate::render::boosted(l.two[3], b)]
+            });
         eg.set_depth(Some((&scene_depth, camera.proj(aspect))));
+        eg.bump_mode = r.bump_mode;
         perf::timed(|| "effects upload".into(), || eg.update(&gfx.gpu, &mut fg.encoder, &mut w.effects, &f));
         fg.mark("fx update");
         let (fog_color, fog) =
             r.lighting.as_ref().map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
-        let keys: Vec<f32> = late.iter().map(|p| p.0).collect();
-        late_done = eg.draw_with_breaks(
+        // The Sky setting's clouds (render/clouds.rs, ours): retail's sky elements (the stars, the moon) drawn first
+        // and put under the clouds pixel by pixel at the first break, keyed SKY_BREAK (effects::sky_first), from the
+        // scene kept before them.
+        let veil = crate::render::effects::has_sky(&w.effects) && r.snap_sky(&gfx.gpu, &mut fg.encoder, &scene_tex);
+        let sky = usize::from(veil);
+        let keys: Vec<f32> =
+            veil.then_some(crate::render::effects::SKY_BREAK).into_iter().chain(late.iter().map(|p| p.0)).collect();
+        eg.sky_first = veil;
+        // Water reflections (ours, render/reflect.rs) on the zone's effect water, drawn by the effects draw.
+        eg.water = r.fx_water(&gfx.gpu, eg, &scene_depth);
+        eg.ps2_accuracy = r.ps2_accuracy;
+        let ran = eg.draw_with_breaks(
             &gfx.gpu,
             &mut fg.encoder,
             (&scene_raw, &scene_depth, bg),
@@ -21647,8 +22881,21 @@ fn draw_effects(
             fog_color,
             fog,
             &keys,
-            &mut |enc, i| late_one(&mut *r, enc, &late[i].1),
+            &mut |enc, i| {
+                if i < sky {
+                    r.draw_sky_veil(enc, &scene_raw);
+                } else {
+                    late_one(&mut *r, enc, &late[i - sky].1)
+                }
+            },
         );
+        // Nothing but the sky's drawn (or nothing at all): the veil after them.
+        if veil && ran == 0 {
+            r.draw_sky_veil(&mut fg.encoder, &scene_raw);
+        }
+        late_done = ran.saturating_sub(sky);
+        eg.water = None;
+        eg.sky_first = false;
         fg.mark("fx draw");
     }
     // Those nearer than every effect (or all of them, with no effects drawn).
@@ -21677,6 +22924,42 @@ fn world_overlays(
     let (bg, scene_fmt) = (fg.bg, fg.scene_fmt);
     let (scene_depth, scene_tex, scene_raw) = (fg.scene_depth.clone(), fg.scene_tex.clone(), fg.scene_raw.clone());
     let WorldFrame { camera, .. } = wf;
+    // The scene effects (ours, render/scenefx.rs) over the finished 3D scene, under the shapes, mods' passes and
+    // fades: only those turned on, and nothing made while all are off.
+    // The ground soaks while it rains on us (render/rain.rs) and dries off after; a new zone starts as its weather.
+    // Followed with the effect off too, so turning it on after a shower finds the ground as wet as it is.
+    w.wetness.step(crate::render::rain::rains(photo::weather(w)), wf.dt, w.zone);
+    let mut want = crate::render::scenefx::Want::of(&crate::enhanced::Enhanced::of(cx.cfg));
+    want.dof = photo::dof(w, want.dof);
+    // The weather particles (render/weatherfx.rs) ease in and out with the weather (the tag table in force names
+    // it), the settings and the sky; they stay drawn while they fade out after the setting is turned off.
+    let view = crate::render::weatherfx::View {
+        eye: camera.eye,
+        forward: camera.target - camera.eye,
+        outdoors: r.lighting.as_ref().is_some_and(|l| l.sky.is_some() && !l.fixed),
+    };
+    w.air.step(w.effects.weather_tag(photo::weather(w)), w.zone, want.air, wf.dt, view);
+    if let Some(l) = &r.lighting {
+        w.air.light = crate::render::weatherfx::light_of(l);
+    }
+    // The volumetric fog (render/volfog.rs): its mist eases with the weather, its halos with their lamps (the nearest,
+    // from the last scan), and all of it with the setting; drawn while it fades out after the setting goes off.
+    if want.vol != 0 || w.vol.shows() {
+        let tag = w.effects.weather_tag(photo::weather(w));
+        w.vol.step(tag, w.zone, want.vol, &w.lamps.halos, (camera.eye, camera.target - camera.eye), w.pos.y, wf.dt);
+    }
+    if want.any() || w.air.shows() || w.vol.shows() {
+        let fx = cx.scene_fx.get_or_insert_with(|| crate::render::scenefx::SceneFx::new(scene_fmt));
+        fx.set_air(w.air);
+        fx.set_volume(&w.vol);
+        fx.prepare(&gfx.gpu, want, bg);
+        fx.set_rain(w.wetness);
+        let frame = r.fx_frame(camera, fg.aspect);
+        fx.draw(&gfx.gpu, &mut fg.encoder, &scene_raw, &scene_depth, &frame);
+        fg.mark("scene fx");
+    } else {
+        *cx.scene_fx = None;
+    }
     // The Lua mods' world shapes, then layout mode's overlay over the finished scene.
     r.render_world_shapes(&mut fg.encoder, &scene_raw, &scene_depth);
     r.render_lines(&mut fg.encoder, &scene_raw);
@@ -21704,7 +22987,9 @@ fn world_overlays(
     // Event crossfade, the effect flash and feedback blur, and the fades over the scene, under the 2D layer;
     // the zoning fade as a multiply too.
     let (cross, m) = (w.screen.cross_alpha(), w.screen.multiply().map(|c| c * (1.0 - w.fade)));
-    let (flash, blur) = (w.screen.flash(w.effects.flash), w.screen.blur());
+    // Calm Flashes (ours): the effects' flash capped and eased (client/calmflash.rs).
+    let add = w.calm_flash.step(w.effects.flash, wf.dt, cx.cfg.calm_flashes);
+    let (flash, blur) = (w.screen.flash(add), w.screen.blur());
     if cross.is_some() || flash.is_some() || blur.is_some() || m.iter().any(|c| (c - 1.0).abs() > 0.005) {
         let fx = cx.screen_fx_world.get_or_insert_with(|| crate::render::screenfx::ScreenFx::new(&gfx.gpu, scene_fmt));
         fx.draw_all(&gfx.gpu, &mut fg.encoder, &scene_raw, Some(&scene_tex), bg, cross, flash, blur, m);
@@ -21856,7 +23141,13 @@ impl ApplicationHandler for App {
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default());
         // Zone, posing and mip pipelines are compiled now, off this thread.
-        gpu.warm(&[config.format]);
+        // Tone Mapping's float world (render/tonemap.rs) too while the row is on: its zone pipelines are not compiled on
+        // the first zone's frame.
+        if crate::enhanced::Enhanced::of(&self.cfg).tone_mapping != 0 {
+            gpu.warm(&[config.format, crate::render::tonemap::HDR_FORMAT]);
+        } else {
+            gpu.warm(&[config.format]);
+        }
         window.request_redraw();
         self.next_frame = Some(Instant::now());
         self.gfx = Some(Gfx { window, gpu, surface, config, depth, egui_ctx, egui_state, egui_renderer });
@@ -22063,6 +23354,10 @@ impl ApplicationHandler for App {
                     || (self.left_down
                         && self.press_at.is_some_and(|a| (a.0 - position.x).abs() + (a.1 - position.y).abs() >= 5.0));
                 if let (true, Some((x, y))) = (looking, self.last_cursor) {
+                    // Only a drag that turns the camera owns the release (no camera in the lobby, none while the map
+                    // takes the drag).
+                    self.left_look |=
+                        self.left_down && matches!(&self.phase, Phase::World(w) if w.map.is_none() && w.cnq.is_none());
                     if self.look_grab.is_none() {
                         self.grab_pointer();
                     }
@@ -22090,8 +23385,11 @@ impl ApplicationHandler for App {
                     if at.is_some_and(|p| minimap::wheel(world, p, d)) {
                         return;
                     }
-                    // A focused list takes the wheel (FUN_10125360: 0x16 / 0x17 to the focus window).
-                    if self.game_ui.as_ref().is_some_and(|g| g.wants_wheel()) {
+                    // A focused list takes the wheel (FUN_10125360: 0x16 / 0x17 to the focus window), and so does a mod
+                    // window's open dropdown list under the pointer.
+                    if self.game_ui.as_ref().is_some_and(|g| g.wants_wheel())
+                        || !world.modern && at.is_some_and(|p| lua::wheel_classic(world, p, 0))
+                    {
                         self.list_wheel += d;
                         return;
                     }
@@ -22502,6 +23800,24 @@ mod tests {
     /// The zone-in walk's sends as a retail capture has them after c2s 0x00F: 0x0DB kind 1, 0x112 kind 0, 0x05A; again
     /// at the next zone-in, within the conquest gate's 120 s and with no reply to either request.
     #[test]
+    fn zone_in_config_block() {
+        assert_eq!(super::zone_conf([4, 0x18, 0, 1]), [4, 0x18, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// FUN_10096640's wait after a zone load (0x10096704): through at once with no King NPC owed (LSB outside
+    /// cutscene zone-ins, retail's zones without one) or once they are all in (retail: about 5 s after c2s 0x00C);
+    /// else the frame after the 600 ticks run out.
+    #[test]
+    fn zone_load_wait() {
+        assert_eq!(super::wait_step(false, 0, 0, 0.0), (true, true));
+        assert_eq!(super::wait_step(false, 0, 1, 599.0), (false, false));
+        assert_eq!(super::wait_step(false, 1, 1, 10.0), (true, true));
+        assert_eq!(super::wait_step(false, 6, 7, 600.0), (false, false));
+        assert_eq!(super::wait_step(false, 6, 7, 600.5), (true, false));
+        assert_eq!(super::wait_step(true, 6, 7, 601.0), (true, true));
+    }
+
+    #[test]
     fn zone_walk_sends_in_retail_order() {
         let mut conquest = super::region::Data::new(None);
         let mut bf = super::battlefield::Battlefield::default();
@@ -22575,6 +23891,18 @@ mod tests {
             close(&mut s);
             assert!(!gate_open(s), "test {k}");
         }
+    }
+
+    /// With the status icons focused, the d-pad's Left / Right stepped the target as well as the icon cursor. The field command table now waits while the list holds the keys, as for any window; the sub-target
+    /// prompt still runs it.
+    #[test]
+    fn field_table_waits_while_buffs_focused() {
+        use super::field_table_open as open;
+        assert!(open(false, false, false));
+        assert!(!open(false, false, true), "status icons focused");
+        assert!(!open(false, true, false), "a window");
+        assert!(open(true, true, false), "the sub-target prompt over its list");
+        assert!(open(true, false, true));
     }
 
     #[test]
@@ -22702,7 +24030,8 @@ mod tests {
         ] {
             let mut pending = None;
             assert!(!swallow_shortcut_text(&mut pending, &shortcut_key(key, egui::Modifiers::ALT)));
-            let mut line = format!("{}{}", chat_shortcut(key).unwrap(), strip_channel(typed));
+            let id = if key == egui::Key::L { 0x3e } else { 0x3c };
+            let mut line = format!("{}{}", chat_text(id).unwrap(), strip_channel(typed));
             pending = Some(key);
             if !swallow_shortcut_text(&mut pending, &egui::Event::Text(text.into())) {
                 line.push_str(text);
@@ -22710,6 +24039,38 @@ mod tests {
             assert_eq!(line, expected);
             assert_eq!(pending, None);
         }
+    }
+
+    /// Key function 0xb4 (FUN_101af4f0 / FUN_101af5b0): English "/assiste " first, Japanese "/assistj "; pressed again
+    /// on an assist line the other one, then back; not typing (or on another channel) the last one stays.
+    #[test]
+    fn assist_key_texts() {
+        use crate::dat::items::Lang;
+        assert_eq!(assist_texts(Lang::En), ["/assiste ", "/assistj "]);
+        assert_eq!(assist_texts(Lang::Ja), ["/assistj ", "/assiste "]);
+        assert_eq!(assist_texts(Lang::De)[0], "/assiste ");
+        let mode = |l: &str| chatctrl::line_mode(l, 2);
+        assert_eq!(assist_step(0, false, mode("")), 0);
+        assert_eq!(assist_step(0, true, mode("/assiste hi")), 1);
+        assert_eq!(assist_step(1, true, mode("/assistj hi")), 0);
+        assert_eq!(assist_step(1, true, mode("/say hi")), 1);
+        assert_eq!(assist_step(1, false, mode("/assistj hi")), 1);
+        assert_eq!(strip_channel("/assiste hello"), "hello");
+    }
+
+    /// Channel keys by their assigned keys (CHAT_KEYS order): the defaults, a key moved to another channel, a cleared
+    /// one; an Alt + comma binding swallows its ",".
+    #[test]
+    fn chat_keys_by_binding() {
+        let defaults = [0x1f, 0x26, 0x14, 0x19, 0x16, 0x2d, 0x10];
+        assert_eq!(chat_key_of(defaults, 0x1f), Some(0x3c));
+        assert_eq!(chat_key_of(defaults, 0x10), Some(0xb4));
+        let moved = [0, 0x26, 0x14, 0x19, 0x16, 0x2d, 0x1f];
+        assert_eq!(chat_key_of(moved, 0x1f), Some(0xb4));
+        assert_eq!(chat_key_of(moved, 0x10), None);
+        assert_eq!(chat_key_of(moved, 0), None);
+        let mut pending = Some(egui::Key::Comma);
+        assert!(swallow_shortcut_text(&mut pending, &egui::Event::Text(",".into())));
     }
 
     #[test]
@@ -22868,6 +24229,36 @@ mod tests {
         assert_eq!(slot_resets(7, Some(5), true, false), [5, 7]);
     }
 
+    /// A despawn keeps the slot (row 171): marked, waiting for a full update, hidden unless an event holds it. The 0x00E
+    /// puts the sub-animation fields back and, for SubKinds 5 / 6 / 7 (the packet's), drops the race and the look;
+    /// the 0x00D does neither.
+    #[test]
+    fn despawn_keeps_the_slot() {
+        let u = net::test_entity(
+            0x00E,
+            0x48,
+            &[(4, &0x0100_0010u32.to_le_bytes()), (8, &0x10u16.to_le_bytes()), (10, &[0x20])],
+            EntityKind::Npc,
+        );
+        let fresh = || {
+            let mut e = new_entity(&u);
+            (e.race, e.sub, e.sub_prev, e.sub_kind) = (Some(3), [5, 2, 1], 2, 6);
+            e
+        };
+        let mut e = fresh();
+        despawn(&mut e, Some(0), false);
+        assert!(e.despawned && e.awaiting_full && e.flags & Entity::HIDE != 0);
+        assert_eq!((e.sub, e.sub_prev, e.race, e.look_gone), ([0, 8, 1], 8, Some(3), false));
+        let mut held = fresh();
+        despawn(&mut held, Some(6), true);
+        assert!(held.despawned && held.awaiting_full && held.flags & Entity::HIDE == 0);
+        assert!(held.race.is_none() && held.appearance.is_none() && held.look_gone);
+        let mut pc = fresh();
+        despawn(&mut pc, None, false);
+        assert!(pc.despawned && pc.flags & Entity::HIDE != 0);
+        assert_eq!((pc.sub, pc.race, pc.look_gone), ([5, 2, 1], Some(3), false));
+    }
+
     /// A mask-0 0x00E names an NPC: one ask until a full update; a full first update asks nothing.
     #[test]
     fn mask0_npc_asks() {
@@ -22936,13 +24327,18 @@ mod tests {
     #[test]
     fn near_camera_fade_cylinder() {
         let p = Vec3::new(0.0, -1.5, 0.0);
-        let at = |x: f32, y: f32| near_camera_fade(p, Vec3::new(x, y, 0.0));
+        let at = |x: f32, y: f32| near_camera_fade(p, Vec3::new(x, y, 0.0), (0.5, 0.2));
         assert_eq!(at(0.1, -1.5), 0.0);
         assert!((at(0.35, -1.5) - 0.5).abs() < 1e-5);
         assert_eq!(at(0.6, -1.5), 1.0);
         assert_eq!(at(0.1, -2.1), 1.0);
         assert_eq!(at(0.1, -1.9), 0.0);
         assert_eq!(at(0.1, 5.0), 0.0);
+        // A model with a kind 0x5e chunk and size 1.8: 0 within 1.4, linear to 1.8.
+        let big = |x: f32| near_camera_fade(p, Vec3::new(x, -1.5, 0.0), (1.8, 1.4));
+        assert_eq!(big(1.3), 0.0);
+        assert!((big(1.6) - 0.5).abs() < 1e-5);
+        assert_eq!(big(1.9), 1.0);
     }
 
     /// s2c 0x017 lines and modes (LAB_100e37a0): GM tag, yell zone, system header, dropped kinds.

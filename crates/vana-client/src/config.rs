@@ -402,8 +402,17 @@ pub struct Config {
     /// Colour grading of the 3D scene: 0 off (retail), 1 Vivid, 2 Warm, 3 Cool, 4 Film (render/scale.rs). Not a
     /// retail option.
     pub grading: u32,
-    /// The scene's temporal upscaler (render/upscale): 0 off (the scaling pass alone), 1 AMD FSR 3.1, 2 an external
-    /// engine fed the same inputs (the neural pass, through the raw Vulkan handles). Not a retail option.
+    /// HDR scene and tone mapping: 0 off (retail: the scene's 8-bit target clips at white), 1 Neutral, 2 Filmic
+    /// (render/tonemap.rs). Not a retail option.
+    pub tone_mapping: u32,
+    /// Tone Mapping's exposure in percent of the scene's light (100 as drawn; 50..200) and its white point, the scene
+    /// level that becomes white, in percent of retail's white (250 by default; 150..400). Not retail options.
+    pub tone_exposure: u32,
+    pub tone_white: u32,
+    /// The scene's upscaler: 0 off (the scaling pass alone), 1 AMD FSR 3.1 (render/upscale), 2 an external engine fed
+    /// the same inputs (the neural pass, through the raw Vulkan handles), 3 AMD FSR 1 (render/fsr1.rs: spatial, every
+    /// backend; FSR 3.1 falls back to it where the device can't run it), 4 NVIDIA DLSS (render/upscale/dlss.rs: the
+    /// `dlss` build, an NVIDIA RTX GPU on Vulkan with the runtime). Not a retail option.
     pub upscaler: u32,
     /// The upscaler's quality mode, the output-to-render ratio: 0 Native AA (1.0), 1 Quality (1.5), 2 Balanced (1.7),
     /// 3 Performance (2.0), 4 Ultra Performance (3.0).
@@ -418,11 +427,29 @@ pub struct Config {
     /// any Upscaling, Off included. Not a retail option.
     pub neural: bool,
     /// How far scenery, actors and effects draw, in percent of retail's distance (the zone's, scaled by the
-    /// Clipping setting); 0 = no limit. Not a retail option.
+    /// Clipping setting); 0 = no limit. Not a retail option: it starts at retail's (100), as every Enhanced Graphics
+    /// row does.
     pub draw_distance: u32,
+    /// How far characters (players, NPCs, monsters) draw, as `draw_distance` (percent of retail's, 0 no limit), or
+    /// 1 (enhanced::SAME_DISTANCE, the default) as far as the scenery. Not a retail option.
+    pub character_distance: u32,
+    /// The scenery's draw distance on a ship's or airship's route (a zone with a voyage path), as `draw_distance`, or
+    /// 1 (enhanced::SAME_DISTANCE, the default) the Draw Distance row's. Not a retail option.
+    pub voyage_distance: u32,
+    /// How far the scenery keeps its detailed meshes (render/cull.rs Detail): 0 Retail (each placement's own two
+    /// distances), 1 Far (twice them), 2 Very far (four times), 3 Max (the high mesh at any distance). Not a retail
+    /// option.
+    pub model_detail: u32,
+    /// Dynamic shadows by night (render/worldshadow.rs night_share, zone.wgsl lamp_fill): 0 As Day (the moon casts
+    /// as the sun does), 1 Moonlit (the moon's shadows fainter, and lamplight fills them). Not a retail option.
+    pub night_shadows: u32,
     /// Milliseconds between the datagrams sent to a private server's zone server (50..400; 400 is the game's, which a
     /// PlayOnline sign-in always keeps). The server answers each one, so its updates come sooner. Not a retail option.
     pub send_interval: u32,
+    /// Mod Automation on PlayOnline: the bundled mods that play for the player (lua::api::RETAIL_LOCKED_MODS) keep
+    /// automation and packets.write on a PlayOnline login. Off (the default), they act only on the player's input
+    /// there. Not a retail option.
+    pub playonline_automation: bool,
     /// Movement Rate: the retail frames a second our own character moves in, 30 (the game's, two ticks a frame) or 60
     /// (one tick a frame, as retail plays with an fps add-on): the drawn place and turn ease once per frame either way.
     /// Not a retail option.
@@ -433,25 +460,87 @@ pub struct Config {
     /// ("mod:<mod>:<window>") or a mod's HUD window ("hud:<mod>:<window>"). It wins over a mod's.
     #[serde(default)]
     pub window_opacity: std::collections::BTreeMap<String, f32>,
-    /// Not retail (Settings' Lamp Lights): real point lights at the zones' lamps in place of their baked lamplight
-    /// (client/lamps.rs).
-    pub lamp_lights: bool,
     /// Auto-target picks the closest monster fighting our side (in front first, else behind) and keeps us engaged;
-    /// not retail (the server picks in a front cone, or lets us go).
+    /// not retail (the server picks in a front cone, or lets us go), and never on a PlayOnline login, where it would
+    /// send target switches the game does not (client/target.rs `closest_on`).
     pub closest_auto_target: bool,
-    /// Not retail (Settings' Light Shading Smooth): the scenery's point lights per pixel with a soft edge, in place of
-    /// retail's per-vertex lights with a hard cut at the range.
-    pub smooth_lights: bool,
     /// Not retail (Settings' Material Maps): normal / roughness / metal maps from the material pack (material.rs); 0
-    /// off, 1..3 Low / Medium / High, their strength.
+    /// off, 1 on. An older config's 2 and 3 (Medium and High strengths, since dropped) load as 1 (`load`).
     pub material_maps: u32,
-    /// Character shadows: 0 retail's (blob / silhouette), 1 real (a shadow map from the sun, render/sunshadow.rs,
-    /// retail's where there is no sun). Not a retail option.
-    pub actor_shadows: u32,
-    /// The real shadows' map size in texels (1024, 2048 or 4096; render/sunshadow.rs). Not a retail option.
-    pub shadow_map: u32,
     /// Ambient occlusion on the scenery (render/ssao.rs). Not a retail option.
     pub ssao: bool,
+    /// Indirect Light: characters lose the part of their ambient the walls and roofs around them hide
+    /// (render/probes.rs). Not a retail option.
+    pub indirect_light: bool,
+    /// Grass on the ground around the camera (render/grass.rs): 0 Off, 1 Low, 2 Medium, 3 High. Not a retail option.
+    pub grass: u32,
+    /// With `grass`: the blades' height and width, percent (100 as made).
+    pub grass_height: u32,
+    pub grass_width: u32,
+    /// With `grass`: how far it reaches in yalms, 0 by `grass`.
+    pub grass_range: u32,
+    /// With `grass`: how much of it each plant is, 0..100 by its key (grasslib.rs); one left out keeps the default.
+    pub grass_plants: std::collections::BTreeMap<String, u32>,
+    /// Reflections on water (render/reflect.rs). Not a retail option.
+    pub reflections: bool,
+    /// The water's own surface (render/reflect.rs, ours): 0 Retail, 1 Enhanced (the sun's and moon's highlight,
+    /// refraction, clarity by depth, foam at the shore, rain rings), 2 High (Enhanced, and the scene mirrored in the
+    /// nearest water level). Not a retail option.
+    pub water: u32,
+    /// Bloom over the 3D scene (render/bloom.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub bloom: u32,
+    /// Height fog over the game's own fog (render/fog.rs): 0 retail's only, 1 Height, 2 Dense. Not a retail option.
+    pub height_fog: u32,
+    /// Light shafts from the sun through gaps in the scenery (render/godrays.rs): 0 off (retail), 1 Subtle, 2 Strong.
+    /// Not a retail option.
+    pub god_rays: u32,
+    /// Depth of field: the scenery behind what the camera looks at softened (render/dof.rs), how much in percent of
+    /// the most (how much of the blur goes over the sharp scene), 0 off (retail). Replaces the older `dof` (1 Subtle, 2 Strong; migrate_dof), whose
+    /// Subtle is 100. Not a retail option.
+    pub depth_of_field: u32,
+    /// Wet ground while it rains: the ground outdoors darkens and shines, with rain ripples and puddles
+    /// (render/rain.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub wet_ground: u32,
+    /// PS2 Accuracy (ours): draws what the PC version draws differently from the PS2 as the PS2 does (the gear shine at
+    /// the PS2's strength and mapping first). Off (retail) by default. Not a retail option.
+    pub ps2_accuracy: bool,
+    /// Calm Flashes (ours, accessibility): the effects' full-screen flash (thunder's lightning, some spells) capped
+    /// and eased so it cannot strobe (client/calmflash.rs). Off (retail) by default. Not a retail option.
+    pub calm_flashes: bool,
+    /// Weather particles around the camera (render/weatherfx.rs): embers, dust and sand, leaves and wind streaks,
+    /// snow, aurora motes and gloom ash by the zone's weather: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub weather_particles: u32,
+    /// Which kinds of weather particles show, bit n for render::weatherfx::LOOKS[n] (all by default).
+    pub weather_kinds: u32,
+    /// Volumetric fog (render/volfog.rs): halos in the air round lamps, and a low drifting mist, thicker in fog and
+    /// rain: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub volumetric_fog: u32,
+    /// Sky clouds (render/clouds.rs): a layer of clouds over retail's sky dome, shaped by the zone's weather and lit
+    /// by its sun or moon, retail's own cloud layers faded out under it: 0 Retail (the default), 1 Subtle, 2 Strong
+    /// (self-shaded). Not a retail option.
+    pub sky_clouds: u32,
+    /// Sky clouds' amount and wind speed in percent of the weather's own (100): 0..200 and 0..400.
+    pub sky_cloud_amount: u32,
+    pub sky_cloud_speed: u32,
+    /// Cloud shadows (render/clouds.rs Sky::shadow): the sky clouds' shadows on the ground, fixed to the world under
+    /// the clouds seen, with Shadows on: 0 Off (the default), 1 On. Not a retail option.
+    pub cloud_shadows: u32,
+    /// Enhanced Graphics' Shadows (ours, crate::enhanced): 0 Retail (retail's blob / silhouette shadows), 1 Low,
+    /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces the
+    /// older `actor_shadows`, `shadow_map` and `world_shadows` (migrate_enhanced). The renderer reads it through
+    /// enhanced::Enhanced::effective. Not a retail option.
+    pub shadows: u32,
+    /// Enhanced Graphics' Lighting (ours, crate::enhanced): 0 Retail, 1 Enhanced (real lamp lights and per-pixel
+    /// smooth lights). Replaces the older `lamp_lights` and `smooth_lights` (migrate_enhanced). Not a retail option.
+    pub lighting: u32,
+    /// `shadows` and `lighting` were set from the older keys (migrate_enhanced). Missing in a config written before
+    /// them (false: it migrates once); a new config has nothing to migrate.
+    #[serde(default)]
+    pub enhanced_migrated: bool,
+    /// Bump mapping (tool 0017) defaults to off, as FFXiMain's own default; a config written while ours was on keeps
+    /// it on (migrate_bump_default). Missing in such a config (false: it migrates once); a new config is true.
+    #[serde(default)]
+    pub bump_default_off: bool,
     /// The Game Master window (ours, client/gm.rs): its request (c2s 0x1F0) goes out at a zone-in only while this is
     /// on and only to a private server. No Settings row: only a server with its GM extension can use it, so it is set
     /// in config.json by hand.
@@ -507,6 +596,9 @@ pub struct Config {
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
     /// longer read (low_spec_defaults runs on a first start only), kept so those configs load. Not retail.
     pub software_gpu_seen: bool,
+    /// Set once a low-spec GPU (GL / GLES, no BC textures, software) was first seen and `low_spec_defaults` ran.
+    /// Not retail.
+    pub low_spec_seen: bool,
     /// No config file was there to load: the UI sizes are picked from the screen once its window opens
     /// (client/screen.rs).
     #[serde(skip)]
@@ -545,6 +637,11 @@ pub struct Config {
     pub modern_fav_strip: bool,
     /// How fast a mouse drag turns the camera, in % of the old fixed speed (ours; the controller is not touched).
     pub mouse_camera_speed: u32,
+    /// Our sound mixer (not retail; 100 = retail): world effects, the zone's ambient loop and interface sounds, each in
+    /// % of the game's Sound Effects volume (audio::Mix).
+    pub world_volume: u32,
+    pub ambient_volume: u32,
+    pub interface_volume: u32,
     /// Read a game controller (client/gamepad.rs; retail: padmode000's first flag).
     pub gamepad: bool,
     /// Stick travel ignored around the centre as a fraction of full: retail's 42 of 127 (ours round).
@@ -569,7 +666,8 @@ pub struct Config {
     pub gamepad_hat: Option<bool>,
     /// LAN voice chat (ours, hidden: Ctrl+Alt+Shift+V).
     pub voice: crate::voice::Settings,
-    /// Fields a newer client wrote, kept and saved back as they are: an older client drops nothing it doesn't know.
+    /// Fields a newer client wrote, kept and saved back as they are: an older client drops nothing it doesn't know. An
+    /// older client's keys since dropped land here too (migrate_enhanced reads them).
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
@@ -811,14 +909,14 @@ pub const TOOL_DEFAULTS: &[(&str, u32)] = &[
     ("0004", 0),    // background height (512 / 600)
     ("0007", 1),    // sound
     ("0011", 2),    // environment animation (FFXiMain 1)
-    ("0017", 1),    // bump mapping (FFXiMain 0)
+    ("0017", 0),    // bump mapping
     ("0018", 1),    // texture compression
     ("0019", 1),    // map compression
     ("0021", 0),    // hardware mouse
     ("0022", 1),    // opening movie
     ("0023", 0),    // simplified character creation
     ("0028", 0),    // gamma base 0.0
-    ("0029", 12),   // sound effect channels
+    ("0029", 12),   // sound effect channels (retail 12..20; ours to 100, not retail)
     ("0030", 0),    // 3D LCD mode
     ("0034", 1),    // window mode (FFXiMain 0 full screen)
     ("0035", 1),    // sound in the background (FFXiMain 0)
@@ -858,26 +956,56 @@ impl Default for Config {
             anisotropy: 16,
             antialias: 0,
             grading: 0,
+            tone_mapping: 0,
+            tone_exposure: 100,
+            tone_white: 250,
             upscaler: 0,
             upscale_quality: 1,
             upscale_sharpness: 50,
             upscale_debug: 0,
             neural: false,
-            draw_distance: 0,
+            draw_distance: 100,
+            character_distance: crate::enhanced::SAME_DISTANCE,
+            voyage_distance: crate::enhanced::SAME_DISTANCE,
+            model_detail: 0,
+            night_shadows: 0,
             send_interval: 400,
+            playonline_automation: false,
             move_rate: crate::client::ground::MOVE_RATE_GAME,
             party_tp: true,
             window_opacity: Default::default(),
             gm_window: false,
             language: "en".into(),
             notes_seen: env!("CARGO_PKG_VERSION").into(),
-            lamp_lights: true,
             closest_auto_target: true,
-            smooth_lights: false,
             material_maps: 0,
-            actor_shadows: 0,
-            shadow_map: 2048,
             ssao: false,
+            indirect_light: false,
+            grass: 0,
+            grass_height: 100,
+            grass_width: 100,
+            grass_range: 0,
+            grass_plants: Default::default(),
+            reflections: false,
+            water: 0,
+            bloom: 0,
+            height_fog: 0,
+            god_rays: 0,
+            depth_of_field: 0,
+            wet_ground: 0,
+            ps2_accuracy: false,
+            calm_flashes: false,
+            weather_particles: 0,
+            weather_kinds: crate::render::weatherfx::ALL,
+            volumetric_fog: 0,
+            sky_clouds: 0,
+            sky_cloud_amount: 100,
+            sky_cloud_speed: 100,
+            cloud_shadows: 0,
+            shadows: 0,
+            lighting: 0,
+            enhanced_migrated: true,
+            bump_default_off: true,
             timers_dock: 0,
             timers_out: true,
             timers_folded: 0,
@@ -909,6 +1037,9 @@ impl Default for Config {
             modern_favourites: Default::default(),
             modern_fav_strip: true,
             mouse_camera_speed: 100,
+            world_volume: 100,
+            ambient_volume: 100,
+            interface_volume: 100,
             gamepad: true,
             gamepad_deadzone: 0.33,
             gamepad_background: false,
@@ -926,6 +1057,7 @@ impl Default for Config {
             monitor: String::new(),
             gpu: String::new(),
             software_gpu_seen: false,
+            low_spec_seen: false,
             first_start: false,
             game: Default::default(),
         }
@@ -977,12 +1109,90 @@ impl Config {
             c.remember_login();
         }
         c.modern_modes.split_timers();
+        c.migrate_enhanced();
+        c.migrate_dof();
+        c.migrate_material_maps();
+        c.migrate_bump_default();
         c.follow_applied_version();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
         }
         c
+    }
+
+    /// Enhanced Graphics from the keys it replaces, once (a config written before it). What the older defaults left
+    /// starts at Retail; what the player chose stays. Lighting: Enhanced only if Light Shading Smooth was turned on
+    /// (Lamp Lights Real was on by default, so it says nothing). Draw Distance: the old default, no limit (0), becomes
+    /// Retail (100); 1.5x, 2x and 3x stay. Shadows: the nearest level to the Real character shadows (their map size:
+    /// 1024 Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher of the two. The older keys are no
+    /// longer fields: they are read from `unknown`, where they stay as they were. Whether any came out above Retail.
+    pub fn migrate_enhanced(&mut self) -> bool {
+        if self.enhanced_migrated {
+            return false;
+        }
+        self.enhanced_migrated = true;
+        self.lighting = u32::from(self.unknown.get("smooth_lights").and_then(|v| v.as_bool()).unwrap_or(false));
+        if self.draw_distance == 0 {
+            self.draw_distance = 100;
+        }
+        self.shadows = self.legacy_shadows();
+        log::info!(
+            "Enhanced Graphics from the older keys: Shadows {}, Lighting {}, Draw Distance {}",
+            self.shadows,
+            self.lighting,
+            self.draw_distance
+        );
+        self.shadows != 0 || self.lighting != 0 || self.draw_distance != 100
+    }
+
+    /// Depth of Field from the older `dof` key (0 off, 1 Subtle, 2 Strong), once: Subtle and Strong both become 100,
+    /// the most there is now (Subtle's blur; Strong's was dropped). An older key left with nothing set here moves over;
+    /// it is taken out of `unknown` so a later Off stays off. Whether it moved one.
+    pub fn migrate_dof(&mut self) -> bool {
+        // A hand-set value over the most is the most.
+        self.depth_of_field = self.depth_of_field.min(100);
+        let Some(old) = self.unknown.remove("dof") else { return false };
+        if self.depth_of_field == 0 && old.as_u64().is_some_and(|v| v > 0) {
+            self.depth_of_field = 100;
+            return true;
+        }
+        false
+    }
+
+    /// A config written while bump mapping defaulted to on and left at that default keeps it on (only new configs
+    /// start with FFXiMain's off).
+    pub fn migrate_bump_default(&mut self) {
+        if !self.bump_default_off {
+            if !self.tool.contains_key("0017") {
+                self.tool.insert("0017".into(), 1);
+            }
+            self.bump_default_off = true;
+        }
+    }
+
+    /// Material Maps from before its strengths were dropped: Medium (2) and High (3) are On (1), Low's strength.
+    pub fn migrate_material_maps(&mut self) {
+        self.material_maps = self.material_maps.min(1);
+    }
+
+    /// The Shadows level the older keys stand for: the nearest to the Real character shadows (`actor_shadows` on, by
+    /// their map size `shadow_map`: 1024 Low, 2048 Medium (its default), 4096 High) or World Shadows (`world_shadows`
+    /// 1 Low, 2 High), the higher of the two.
+    fn legacy_shadows(&self) -> u32 {
+        let old = |k: &str, default: u64| self.unknown.get(k).and_then(|v| v.as_u64()).unwrap_or(default);
+        let real = match (old("actor_shadows", 0), old("shadow_map", 2048)) {
+            (0, _) => 0,
+            (_, ..=1024) => 1,
+            (_, ..=2048) => 2,
+            _ => 3,
+        };
+        let world = match old("world_shadows", 0) {
+            0 => 0,
+            1 => 1,
+            _ => 3,
+        };
+        real.max(world)
     }
 
     /// `language` as the client's (an unknown value is English).
@@ -1151,7 +1361,6 @@ impl Config {
     /// The first start (no config file yet, so every setting is at its default) on a low-spec GPU
     /// (render::GpuClass): cheaper values, the changes as log lines. `window`: the window's size; `monitor`: its
     /// screen's, when known.
-    /// - bump mapping 0017 off: FFXiMain's own default; per-pixel lighting is the costliest fill on these GPUs.
     /// - anisotropy 1 (retail samples without it). The frame limit keeps its default (300).
     /// - Draw Distance Retail (100) rather than Unlimited.
     /// - the background (0003 / 0004): half the window on a software rasterizer, three quarters on a GPU with a
@@ -1168,10 +1377,11 @@ impl Config {
         if class == GpuClass::Capable {
             return out;
         }
-        self.set_tool("0017", 0);
         self.anisotropy = 1;
         self.draw_distance = 100;
-        out.extend(["bump mapping off", "anisotropic filtering 1x", "draw distance Retail"].map(String::from));
+        self.character_distance = crate::enhanced::SAME_DISTANCE;
+        self.voyage_distance = crate::enhanced::SAME_DISTANCE;
+        out.extend(["anisotropic filtering 1x", "draw distance Retail"].map(String::from));
         let mut window = window;
         // Already borderless: the scene's size is the screen's.
         if let Some(m) = monitor.filter(|_| self.window_mode() == 3) {
@@ -1238,6 +1448,27 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    /// New configs start with bump mapping off (FFXiMain's default); one written while ours was on keeps it on, and
+    /// a value saved either way stays.
+    #[test]
+    fn bump_mapping_default() {
+        assert_eq!(Config::default().tool("0017"), 0);
+        let old = |text: &str| {
+            let mut c: Config = serde_json::from_str(text).unwrap();
+            c.migrate_bump_default();
+            c
+        };
+        assert_eq!(old("{}").tool("0017"), 1);
+        assert_eq!(old(r#"{"tool": {"0017": 0}}"#).tool("0017"), 0);
+        let new = old(r#"{"bump_default_off": true}"#);
+        assert_eq!(new.tool("0017"), 0);
+        // Migrated once: a later off sticks.
+        let mut c = old("{}");
+        c.set_tool("0017", 0);
+        c.migrate_bump_default();
+        assert_eq!(c.tool("0017"), 0);
+    }
+
     use super::*;
 
     /// A capable GPU keeps every default; a low-spec one takes the cheaper values, a software rasterizer half the
@@ -1396,6 +1627,15 @@ mod tests {
         assert!(kept(&serde_json::from_str(text).unwrap(), &out), "{out}");
     }
 
+    /// `/updebug`'s view is for this run only: never written, and a saved one (from an older build) is not read.
+    #[test]
+    fn upscale_debug_not_saved() {
+        let c = Config { upscale_debug: 3, ..Config::default() };
+        assert!(written(&c).get("upscale_debug").is_none());
+        let c: Config = serde_json::from_str(r#"{"upscale_debug": 2}"#).unwrap();
+        assert_eq!(c.upscale_debug, 0);
+    }
+
     /// A server's game folder: named by any spelling of the server, used from its login on (not saved as in use), a
     /// folder without game files refused, and dropped with the server's last login.
     #[test]
@@ -1429,6 +1669,88 @@ mod tests {
         c.forget_login("CATSEYE.example", Some("u"));
         assert!(c.server_game_dirs.is_empty());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The older Depth of Field levels (Subtle, Strong) both become the most there is now, once; Off and a value set
+    /// since stay.
+    #[test]
+    fn dof_from_older_key() {
+        let load = |json: &str| {
+            let mut c: Config = serde_json::from_str(json).unwrap();
+            let moved = c.migrate_dof();
+            (c.depth_of_field, moved, c.unknown.contains_key("dof"))
+        };
+        assert_eq!(load("{}"), (0, false, false));
+        assert_eq!(load(r#"{"dof": 0}"#), (0, false, false));
+        assert_eq!(load(r#"{"dof": 1}"#), (100, true, false));
+        assert_eq!(load(r#"{"dof": 2}"#), (100, true, false));
+        assert_eq!(load(r#"{"dof": 2, "depth_of_field": 40}"#), (40, false, false));
+        assert_eq!(load(r#"{"depth_of_field": 250}"#), (100, false, false));
+        assert_eq!(load(r#"{"dof": "Strong"}"#), (0, false, false));
+        // Saved without the older key: an Off set since stays off at the next load.
+        let mut c: Config = serde_json::from_str(r#"{"dof": 1}"#).unwrap();
+        c.migrate_dof();
+        c.depth_of_field = 0;
+        let mut again: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(!again.migrate_dof());
+        assert_eq!(again.depth_of_field, 0);
+    }
+
+    /// An older config's Material Maps strengths load as On; its last-strength key is kept as it was.
+    #[test]
+    fn material_maps_from_older_strengths() {
+        for (old, now) in [(0, 0), (1, 1), (2, 1), (3, 1)] {
+            let mut c: Config =
+                serde_json::from_str(&format!(r#"{{"material_maps": {old}, "material_maps_last": 2}}"#)).unwrap();
+            c.migrate_material_maps();
+            assert_eq!(c.material_maps, now, "{old}");
+            assert_eq!(c.unknown.get("material_maps_last"), Some(&serde_json::json!(2)));
+        }
+    }
+
+    /// A config from before Enhanced Graphics takes Shadows and Lighting from the keys they replace, once; a new one
+    /// and one already moved keep theirs.
+    #[test]
+    fn enhanced_from_older_keys() {
+        let load = |json: &str| {
+            let mut c: Config = serde_json::from_str(json).unwrap();
+            c.migrate_enhanced();
+            (c.shadows, c.lighting, c.draw_distance, c.enhanced_migrated)
+        };
+        // What the older defaults left starts at Retail; what the player chose stays.
+        assert_eq!(load("{}"), (0, 0, 100, true));
+        assert_eq!(load(r#"{"lamp_lights": true, "smooth_lights": false, "draw_distance": 0}"#), (0, 0, 100, true));
+        assert_eq!(load(r#"{"smooth_lights": true}"#), (0, 1, 100, true));
+        assert_eq!(load(r#"{"draw_distance": 200}"#), (0, 0, 200, true));
+        for (map, level) in [(1024, 1), (2048, 2), (4096, 3)] {
+            let j = format!(r#"{{"actor_shadows": 1, "shadow_map": {map}}}"#);
+            assert_eq!(load(&j), (level, 0, 100, true));
+        }
+        assert_eq!(load(r#"{"actor_shadows": 0, "shadow_map": 4096}"#), (0, 0, 100, true));
+        assert_eq!(load(r#"{"world_shadows": 1}"#), (1, 0, 100, true));
+        assert_eq!(load(r#"{"world_shadows": 2}"#), (3, 0, 100, true));
+        // The higher of the two.
+        assert_eq!(load(r#"{"actor_shadows": 1, "shadow_map": 2048, "world_shadows": 1}"#), (2, 0, 100, true));
+        // Moved already: the keys keep what the player set since.
+        assert_eq!(
+            load(r#"{"enhanced_migrated": true, "world_shadows": 2, "shadows": 0, "lighting": 1, "draw_distance": 0}"#),
+            (0, 1, 0, true)
+        );
+        let mut fresh = Config::default();
+        assert!(!fresh.migrate_enhanced());
+        assert_eq!((fresh.shadows, fresh.lighting, fresh.draw_distance), (0, 0, 100));
+        // The older keys are no longer written by a new config; an old one's are saved back as they were.
+        let out = written(&fresh);
+        for k in ["lamp_lights", "smooth_lights", "actor_shadows", "shadow_map", "world_shadows"] {
+            assert!(out.get(k).is_none(), "{k}: {out}");
+        }
+        let mut old: Config = serde_json::from_str(r#"{"actor_shadows": 1, "world_shadows": 2}"#).unwrap();
+        old.migrate_enhanced();
+        let out = written(&old);
+        assert_eq!(
+            (out["actor_shadows"].as_u64(), out["world_shadows"].as_u64(), out["shadows"].as_u64()),
+            (Some(1), Some(2), Some(3))
+        );
     }
 
     /// The real config (when there is one) loses nothing through a load and a save (read only).

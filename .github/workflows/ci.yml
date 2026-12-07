@@ -88,3 +88,57 @@ jobs:
           for f in vana_nr_dispatch vana_nr_version vana_nr_model_status vana_nr_check_dll vana_nr_make_model; do
             nm -D --defined-only target/engine/upscale-engine.so | grep -qw "$f" || { echo "missing $f"; exit 1; }
           done
+
+  # The `dlss` feature (NVIDIA DLSS, render/upscale/dlss.rs) links NVIDIA's NGX static library, so it needs the DLSS
+  # SDK, which can't live in this repository: its headers and the Linux library (under 1 MB of the 1.6 GB repo) are
+  # fetched from NVIDIA's GitHub at the tag dlss_wgpu is made for. Clippy type-checks the feature; the upscaler's and
+  # the Upscaling setting's tests (filter "upscal") link it.
+  dlss:
+    name: ubuntu-24.04 (dlss feature)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Linux build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpipewire-0.3-dev libclang-dev clang libvulkan-dev libasound2-dev libudev-dev pkg-config
+      - name: DLSS SDK (headers and the Linux NGX library)
+        run: |
+          git clone --quiet --depth 1 --branch v310.9.1 --filter=blob:none --no-checkout https://github.com/NVIDIA/DLSS.git "$RUNNER_TEMP/dlss"
+          git -C "$RUNNER_TEMP/dlss" sparse-checkout set --no-cone /include/ /lib/Linux_x86_64/libnvsdk_ngx.a /LICENSE.txt
+          git -C "$RUNNER_TEMP/dlss" checkout --quiet
+          echo "DLSS_SDK=$RUNNER_TEMP/dlss" >> "$GITHUB_ENV"
+          echo "VULKAN_SDK=/usr" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dlss
+      - name: Clippy
+        run: cargo clippy --release --locked --all-targets --features dlss
+      - name: Test
+        run: cargo test --profile ci-test --locked --features dlss upscal
+
+  # release/build-dlss.sh as a player runs it on Windows: Git Bash, an empty SDK cache (the sparse fetch of the
+  # headers and the MSVC NGX libraries), the Vulkan headers from Khronos (the runner has no Vulkan SDK), MSVC and the
+  # runner's LLVM for bindgen; a build that links the NGX library.
+  dlss-windows:
+    name: windows-latest (dlss build script)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dlss-windows
+      - name: Vulkan headers
+        shell: bash
+        run: |
+          git clone -q --depth 1 --branch v1.4.357 https://github.com/KhronosGroup/Vulkan-Headers.git "$RUNNER_TEMP/vulkan-headers"
+          echo "VULKAN_SDK=$RUNNER_TEMP/vulkan-headers" >> "$GITHUB_ENV"
+      - name: release/build-dlss.sh
+        shell: bash
+        run: |
+          rm -rf target/dlss-sdk
+          release/build-dlss.sh --release --locked
+          test -f target/dlss-sdk/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib
+          test -f target/release/vana-client.exe

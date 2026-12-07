@@ -91,7 +91,7 @@ pub fn update(w: &mut World, dt: f32) {
     let doors: Vec<(u32, u32, u8, bool)> = w
         .entities
         .iter()
-        .filter(|(_, e)| e.door != 0)
+        .filter(|(id, e)| e.door != 0 && !super::event::is_parked(w, **id))
         .map(|(id, e)| {
             (
                 *id,
@@ -101,7 +101,10 @@ pub fn update(w: &mut World, dt: f32) {
             )
         })
         .collect();
-    w.doors.state.retain(|id, _| w.entities.contains_key(id));
+    // A despawned door's machine stops with its slot's pass (FUN_10096640 skips FUN_1008e9a0): it starts again as
+    // a new door.
+    let parked = super::event::parked_set(w);
+    w.doors.state.retain(|id, _| w.entities.contains_key(id) && !parked.contains(id));
     w.doors.swing.retain(|id, _| w.entities.contains_key(id));
     for (id, door, want, quiet) in doors {
         let grouped = w.renderer.as_ref().is_some_and(|r| r.door_parts.contains_key(&door));

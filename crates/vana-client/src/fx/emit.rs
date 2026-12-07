@@ -37,6 +37,8 @@ pub struct Parent {
     pub src: Option<Ref>,
     /// A point light parent's intensity +0x1a0 and range +0x19c (emission ops 0x7e / 0x7f).
     pub light: Option<[f32; 2]>,
+    /// That light as it lights, after its scales and fade (lamp shadows).
+    pub lit: [f32; 2],
     /// Its generator's first emission op 0x3e..0x40 (code) and the parent's S[k + code - 0x3e], S[k + 3] (ops
     /// 0x98..0x9a).
     pub slots: Option<(u8, [u32; 2])>,
@@ -180,6 +182,12 @@ fn emit_ops(
                 }
             },
             kind::D3A | 0x39 => match reg.resolve(lib, from, kind::D3A, name) {
+                // CMoD3aLightmapElem (D3a + 0x200000 without gen 0x20000000; no generator in the data): FUN_1003ee70
+                // draws the frame and its decal into the 256x256 target and never puts the back buffer back, so
+                // nothing of it reaches the screen.
+                Some(_) if remap(res_kind) == kind::D3A && flags & 0x20_0000 != 0 && inst.flags & 0x2000_0000 == 0 => {
+                    Draw::None
+                }
                 Some(r) => reg.sprite(r).map(Draw::Sprite).unwrap_or(Draw::None),
                 None => {
                     reg.miss(lib, from, name, res_kind);
@@ -200,6 +208,11 @@ fn emit_ops(
             _ => Draw::None,
         }
     };
+    // The decal blend +0x198 has no ctor default (FUN_10052e90 over an unzeroed heap block); every projection in the
+    // data sets it with one op 0x43. Ours starts from the commonest code, and an op's 0 stays 0 (ONE / ZERO).
+    if matches!(draw, Draw::GroundProj(_)) {
+        e.0[w::GP_BLEND] = 0x48;
+    }
     // Kind 1 (CMoSkeletonElem): a folder holding a whole model; none, no element.
     let model = if res_kind == kind::FOLDER {
         let r = reg.resolve(lib, from, kind::FOLDER, name);
@@ -950,8 +963,9 @@ fn emit_ops(
         (None, None) => inst.mslot,
     };
     e.0[w::PARENT] = frame;
-    if matches!(draw, Draw::GroundProj(_)) && e.0[w::GP_BLEND] == 0 {
-        e.0[w::GP_BLEND] = 0x48;
+    // FUN_100467e0 reads the code 0xffff as the element's own +0x16c.
+    if matches!(draw, Draw::GroundProj(_)) && e.0[w::GP_BLEND] == 0xffff {
+        e.0[w::GP_BLEND] = e.0[w::BLEND];
     }
     let cpu = ElemCpu {
         gp: matches!(draw, Draw::GroundProj(_)).then(|| crate::fx::GroundDecal {
@@ -965,6 +979,7 @@ fn emit_ops(
         serial: 0,
         born: 0,
         late: false,
+        rank: 0,
         life,
         max_life,
         flags,

@@ -28,6 +28,8 @@ pub struct EquipState {
 /// again when `show` (FUN_10061920).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WepTimer {
+    /// Its node in the task list (`tasklist::Node::Timer`).
+    pub id: u64,
     pub owner: u64,
     pub actor: u32,
     pub n: u8,
@@ -74,14 +76,26 @@ impl Effects {
     pub(super) fn run_equip(&mut self, actors: &dyn Actors) {
         let mut waiting: Vec<u32> = Vec::new();
         for (id, call) in std::mem::take(&mut self.equip_calls) {
-            if waiting.contains(&id) || self.equip_call(id, call, actors).is_err() {
+            if waiting.contains(&id) || self.equip_call(id, call, false, actors).is_err() {
                 waiting.push(id);
                 self.equip_calls.push((id, call));
             }
         }
     }
 
-    fn equip_call(&mut self, id: u32, call: EquipCall, actors: &dyn Actors) -> Result<(), ()> {
+    /// FUN_100d5f10 / FUN_100d60e0's glow from a scheduler's op 0x75 / 0xa3 (or op 0x75's timed hide, FUN_10061960):
+    /// the scheduler starts inside the op and runs its first update at once (FUN_100cef00 -> FUN_10056c70 ->
+    /// FUN_100748c0), so a task that update makes leaves the walk's next before the op's scheduler. Calls still waiting
+    /// on the actor's files go first; a file still loading queues it as the client's calls are.
+    pub(super) fn glow_in_op(&mut self, id: u32, n: u8, on: bool, actors: &dyn Actors) {
+        let call = EquipCall::Glow { n, on };
+        if self.equip_waiting(id) || self.equip_call(id, call, true, actors).is_err() {
+            self.equip_calls.push((id, call));
+        }
+    }
+
+    /// One call; `now`: a start runs its first update at once (inside an op).
+    fn equip_call(&mut self, id: u32, call: EquipCall, now: bool, actors: &dyn Actors) -> Result<(), ()> {
         let s = self.equip_state(id);
         match call {
             EquipCall::Glow { n, on } => {
@@ -91,17 +105,19 @@ impl Effects {
                 let bit = 1u16 << n;
                 if on {
                     // Config 0xbe 1 (Misc. 3 weapon effect Off): the bit clears without the scheduler.
-                    if s.glow_off & bit != 0 && (self.weapon_effect_off || self.start_part(id, &[on_name], actors)?) {
+                    if s.glow_off & bit != 0
+                        && (self.weapon_effect_off || self.start_part(id, &[on_name], now, actors)?)
+                    {
                         self.equip.entry(id).or_default().glow_off &= !bit;
                     }
-                } else if s.glow_off & bit == 0 && self.start_part(id, &[off_name], actors)? {
+                } else if s.glow_off & bit == 0 && self.start_part(id, &[off_name], now, actors)? {
                     self.equip.entry(id).or_default().glow_off |= bit;
                 }
             }
-            EquipCall::In { hidden: true } => self.equip_call(id, EquipCall::Kill, actors)?,
+            EquipCall::In { hidden: true } => self.equip_call(id, EquipCall::Kill, now, actors)?,
             EquipCall::In { hidden: false } => {
                 if !s.in_on {
-                    self.start_part(id, &[cc(b"!in1"), cc(b"!in2"), cc(b"!in3")], actors)?;
+                    self.start_part(id, &[cc(b"!in1"), cc(b"!in2"), cc(b"!in3")], now, actors)?;
                     self.equip.entry(id).or_default().in_on = true;
                 }
             }
@@ -124,11 +140,15 @@ impl Effects {
     }
 
     /// FUN_100cef00: the first of `names` found starts; Ok(false) when none is there, Err while a file loads.
-    fn start_part(&mut self, id: u32, names: &[u32], actors: &dyn Actors) -> Result<bool, ()> {
+    /// `now`: its first update runs at once (a start inside an op).
+    fn start_part(&mut self, id: u32, names: &[u32], now: bool, actors: &dyn Actors) -> Result<bool, ()> {
         for &name in names {
             if let Some(r) = self.part_scheduler(id, name, actors)? {
                 log::debug!("effects: {} on {id:#x}", String::from_utf8_lossy(&name.to_le_bytes()));
-                self.spawn_task(r, Who::Actor(id), Who::Actor(id), None, 1.0, None);
+                let i = self.spawn_task(r, Who::Actor(id), Who::Actor(id), None, 1.0, None);
+                if now {
+                    self.run_new(i, actors);
+                }
                 return Ok(true);
             }
         }
@@ -153,17 +173,54 @@ impl Effects {
         if waiting { Err(()) } else { Ok(None) }
     }
 
-    /// Timed hides end with their time or their scheduler (FUN_100619d0, FUN_10061920).
-    pub(super) fn step_wep_timers(&mut self, dt: f32, live: &[u64]) {
-        for mut t in std::mem::take(&mut self.wep_timers) {
-            t.left -= dt;
-            if t.left >= 0.0 && live.contains(&t.owner) {
-                self.wep_timers.push(t);
-            } else if t.show {
-                self.weapons.push(WeaponOp { actor: t.actor, n: t.n, byte: 0, hide: false });
-            }
+    /// A timed hide's update in the walk (FUN_100619d0): the frame's ticks off, and under 0.0 it deletes itself.
+    pub(super) fn walk_timer(&mut self, id: u64, f: &super::Frame, actors: &dyn Actors) {
+        let Some(k) = self.wep_timers.iter().position(|t| t.id == id) else { return };
+        self.wep_timers[k].left -= f.dt;
+        if self.wep_timers[k].left < 0.0 {
+            let t = self.wep_timers.remove(k);
+            self.end_wep_timer(t, actors);
         }
     }
+
+    /// The timers of task `owner`, deleted with it (its destructor deletes its children, FUN_10074890).
+    pub(super) fn end_timers_of(&mut self, owner: u64, actors: &dyn Actors) {
+        while let Some(k) = self.wep_timers.iter().position(|t| t.owner == owner) {
+            let t = self.wep_timers.remove(k);
+            self.end_wep_timer(t, actors);
+        }
+    }
+
+    /// Timers whose task went outside the walk (killed by the client or another task's op), before the walk with
+    /// none running.
+    pub(super) fn end_orphan_timers(&mut self, actors: &dyn Actors) {
+        let owners: Vec<u64> = self
+            .wep_timers
+            .iter()
+            .map(|t| t.owner)
+            .filter(|&o| !self.tasks.iter().flatten().any(|t| t.uid == o))
+            .collect();
+        for o in owners {
+            self.end_timers_of(o, actors);
+        }
+    }
+
+    /// FUN_10061920, the timer's destructor: with its hide argument 0 the weapon shows (FUN_100d5f10(n, 0)), whose
+    /// glow starts there and runs its first update at once, while the timer is still the running task; then the timer
+    /// is unlinked (FUN_100747c0).
+    fn end_wep_timer(&mut self, t: WepTimer, actors: &dyn Actors) {
+        if t.show {
+            self.weapons.push(WeaponOp { actor: t.actor, n: t.n, byte: 0, hide: false });
+            self.glow_in_op(t.actor, t.n, glow_on(t.actor, actors), actors);
+        }
+        self.list.unlink(super::tasklist::Node::Timer(t.id));
+    }
+}
+
+/// FUN_100d5f10's test: the glow goes on (FUN_100d5fe0) while the actor is engaged (FUN_10084390 == 1) and not
+/// invisible (+0x128 bit 6), else off (FUN_100d6180).
+pub(super) fn glow_on(id: u32, actors: &dyn Actors) -> bool {
+    actors.applied_status(id) == 1 && !actors.invisible(id)
 }
 
 /// `!w01` / `!w11` (on) and `!w02` / `!w12` (off); other N have none.
