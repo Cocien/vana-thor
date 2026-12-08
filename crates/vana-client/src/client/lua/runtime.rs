@@ -185,6 +185,13 @@ fn outside_fns(lua: &Lua, fs: &Table, mod_name: &str) -> mlua::Result<()> {
         "pick_folder",
         lua.create_function(|lua, (title, handler): (Option<String>, Function)| {
             super::api::need(lua, "files.outside")?;
+            #[cfg(target_os = "android")]
+            {
+                let _ = title;
+                return handler.call::<()>(Value::Nil);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
             // The answer comes back on the net channel; picking a folder is the player's leave to read it.
             let cb = lua.create_function(move |lua, r: Table| {
                 let body = r.get::<Option<mlua::LuaString>>("body")?;
@@ -225,6 +232,7 @@ fn outside_fns(lua: &Lua, fs: &Table, mod_name: &str) -> mlua::Result<()> {
                 })
                 .map_err(|e| mlua::Error::runtime(format!("fs.pick_folder: {e}")))?;
             Ok(())
+            }
         })?,
     )?;
     let name = mod_name.to_string();

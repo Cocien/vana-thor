@@ -1666,6 +1666,15 @@ impl GameUi {
         Some(win)
     }
 
+    /// ptc6yesn centred like [`Self::yes_no_win`], but only Yes / No child rects (for custom labels).
+    pub fn yes_no_window(&mut self, text: &str, yes: bool, icon: bool, w: f32, h: f32) -> Option<Vec<(u16, [f32; 4])>> {
+        let hide: &[u16] = if icon { &[] } else { &[3] };
+        let win = self.lobby_window("menu    ptc6yesn", w, h, true, Some(if yes { 1 } else { 2 }), true, hide)?;
+        let r = Self::clamp_rect(win.frame, w, h);
+        self.text_block(text, [r[0] + 48.0, r[1], r[2], r[3] - 28.0]);
+        Some(win.children.into_iter().filter(|(id, _)| *id <= 2).collect())
+    }
+
     /// Ours: the yes / no window's warning icon (ptc6yesn child 3's sprite) at (x, y), for a warning next to a label.
     /// Returns its width (0 when the layout is missing).
     pub fn warning_icon(&mut self, x: f32, y: f32) -> f32 {

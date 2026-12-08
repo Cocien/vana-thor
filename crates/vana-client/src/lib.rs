@@ -68,7 +68,7 @@ mod voice;
 mod entry;
 
 pub use entry::entry;
-pub(crate) use entry::load_zone_scene;
+pub(crate) use entry::{load_zone_scene, sway_steps};
 
 /// NativeActivity calls this once the process is up. The desktop binary calls [`entry`] directly.
 #[cfg(target_os = "android")]

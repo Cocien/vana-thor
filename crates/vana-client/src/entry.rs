@@ -1,3 +1,9 @@
+use crate::{
+    actorshot, audio, cabx, client, clothshot, combatshot, config, creatorshot, dat, dialogshot, enhanced, event_vm,
+    eventdump, flashshot, fx, gamecfg, grass, grasslib, grassmap, install, inventory, invitems, invshot, itemshot,
+    lock, material, modpack, motion, motionq, mpeg1, net, patch, poldic, render, secret, sounddump, texpack, uishot,
+    voice,
+};
 use crate::lock::Locked;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -1337,6 +1343,10 @@ pub fn entry() -> Result<()> {
     unsafe {
         windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
     }
+    // Android passes unpredictable argv; clap can exit the process before logging is ready.
+    #[cfg(target_os = "android")]
+    let cli = Cli { cmd: None };
+    #[cfg(not(target_os = "android"))]
     let cli = Cli::parse();
     // The client also logs to a file (the last run's kept as .prev), its effect lines included for now; Windows logs
     // every command (a GUI exe started without a console loses stderr). The offscreen tools leave the file alone.
@@ -1347,7 +1357,11 @@ pub fn entry() -> Result<()> {
         "info"
     }));
     log.format_timestamp_millis();
+    #[cfg(not(target_os = "android"))]
     let path = config::log_path();
+    #[cfg(target_os = "android")]
+    crate::android_log::init(client)?;
+    #[cfg(not(target_os = "android"))]
     if (client || cfg!(windows))
         && let Ok(file) = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| {
             let _ = std::fs::rename(&path, path.with_extension("prev.log"));
@@ -1355,13 +1369,17 @@ pub fn entry() -> Result<()> {
         })
     {
         log.target(env_logger::Target::Pipe(Box::new(Tee(file))));
+    }
+    if client || cfg!(windows) {
         let default = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             log::error!("{info}\n{}", std::backtrace::Backtrace::force_capture());
             default(info);
         }));
     }
+    #[cfg(not(target_os = "android"))]
     log.init();
+    log::info!("vana-client starting");
     // FFXI_MATERIAL_MAPS: the offscreen tools load the material pack (material.rs); play follows Settings.
     if std::env::var_os("FFXI_MATERIAL_MAPS").is_some() {
         material::set_enabled(true);
@@ -4206,7 +4224,7 @@ fn battle_dump(ids: &[u32]) -> Result<()> {
 }
 
 /// Config 0011's steps: Off 1 (static), Normal 16, Smooth 32 (FUN_10168eb0).
-fn sway_steps(v: u32) -> u32 {
+pub(crate) fn sway_steps(v: u32) -> u32 {
     match v {
         0 => 1,
         1 => 16,

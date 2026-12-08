@@ -116,6 +116,7 @@ impl TwoFa {
         self.picking = true;
         let start = PathBuf::from(self.folder.as_deref().unwrap_or(&self.default_folder));
         let out = self.picked.clone();
+        #[cfg(not(target_os = "android"))]
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title("This server's FINAL FANTASY XI folder");
             if let Some(dir) = start.ancestors().find(|d| d.is_dir()) {
@@ -123,6 +124,12 @@ impl TwoFa {
             }
             *out.locked() = Some(dialog.pick_folder());
         });
+        #[cfg(target_os = "android")]
+        {
+            self.picking = false;
+            let _ = start;
+            let _ = out;
+        }
     }
 
     /// The folder picked once the dialog closed (none: cancelled, or still open).

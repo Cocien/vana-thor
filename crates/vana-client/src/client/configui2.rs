@@ -797,6 +797,7 @@ pub fn pointer(
     gu: &GameUi,
     v: &mut Values,
     p: (f32, f32),
+    moved: bool,
     clicked: bool,
     sw: f32,
     sh: f32,
@@ -833,9 +834,10 @@ pub fn pointer(
         return true;
     };
     let id = *id;
+    gu.hover.set(true);
     let in_frame = gu.window_rect(&full, sw, sh).is_some_and(|r| super::winhits::inside(r, p));
     let at = w.cursor;
-    if super::winhits::takes(gu, &full, id, in_frame) && at != id {
+    if (moved || clicked) && super::winhits::takes(gu, &full, id, in_frame) && at != id {
         out.sounds.push(Se::Cursor);
         if let Some(w) = ui.stack.last_mut() {
             w.cursor = id;

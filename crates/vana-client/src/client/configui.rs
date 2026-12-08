@@ -745,10 +745,19 @@ impl ConfigUi {
 
     /// The pointer: a child takes the top window's cursor by winhits::takes, a click on the cursor's child is Enter;
     /// on a slider the click sets the value under the pointer (not retail: retail only steps with the keys).
-    pub fn pointer(&mut self, gu: &GameUi, v: &mut Values, p: (f32, f32), clicked: bool, sw: f32, sh: f32) -> Out {
+    pub fn pointer(
+        &mut self,
+        gu: &GameUi,
+        v: &mut Values,
+        p: (f32, f32),
+        moved: bool,
+        clicked: bool,
+        sw: f32,
+        sh: f32,
+    ) -> Out {
         let mut out = Out::default();
         self.narrow(v, &mut out, sw);
-        if super::configui2::pointer(self, gu, v, p, clicked, sw, sh, &mut out) {
+        if super::configui2::pointer(self, gu, v, p, moved, clicked, sw, sh, &mut out) {
             return out;
         }
         let Some(w) = self.stack.last() else { return out };
@@ -763,9 +772,10 @@ impl ConfigUi {
             && p.0 < r[0] + r[2]
             && p.1 < r[1] + r[3]
         {
+            gu.hover.set(true);
             let at = w.cursor;
             // Our Settings button is a frame of its own (settings_rect), the pointer already in it.
-            if super::winhits::takes(gu, &full, SETTINGS, true) && at != SETTINGS {
+            if (moved || clicked) && super::winhits::takes(gu, &full, SETTINGS, true) && at != SETTINGS {
                 out.sounds.push(Se::Cursor);
                 if let Some(w) = self.stack.last_mut() {
                     w.cursor = SETTINGS;

@@ -63,7 +63,7 @@ pub(crate) fn android_event_loop_running() -> bool {
     EVENT_LOOP_RUNNING.load(Ordering::SeqCst)
 }
 
-pub(super) fn event_loop() -> anyhow::Result<EventLoop<()>> {
+pub(crate) fn event_loop() -> anyhow::Result<EventLoop<()>> {
     use winit::platform::android::EventLoopBuilderExtAndroid;
     let app =
         APP.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("android_main did not hand over the activity"))?;
