@@ -9147,6 +9147,8 @@ struct World {
     /// target going, s2c 0x052, a zone change or 10 s (inf) do.
     control_lock: Option<(Instant, u32)>,
     lock_carry: bool,
+    /// Ours: (zone, instanced sub-area) last read from the NPC ids for event files (event::event_zone).
+    event_area: Option<(u16, u16)>,
     /// Mog House layout mode (client/layout.rs), and its view kept for the house visit (myroom +0x24).
     layout: Option<layout::Layout>,
     layout_view: u8,
@@ -12002,6 +12004,7 @@ impl App {
                             event_end_at: None,
                             control_lock: None,
                             lock_carry: false,
+                            event_area: None,
                             layout: None,
                             layout_view: 0,
                             garden: None,

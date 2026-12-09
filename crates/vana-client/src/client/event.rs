@@ -2652,8 +2652,9 @@ pub fn queue(w: &mut World, s: EventStart) {
         return;
     }
     log::info!(
-        "event start: zone {} event {:#x} target {:#x} index {} mode {:#x} params {:?}",
+        "event start: zone {} zone2 {} event {:#x} target {:#x} index {} mode {:#x} params {:?}",
         s.zone,
+        s.zone2,
         s.event,
         s.target,
         s.index,
@@ -2893,13 +2894,42 @@ fn actors_idle(w: &mut World, wt: &mut Waiting) -> bool {
     waiting.is_none()
 }
 
+/// Zone number of a server id (0x01000000 | zone << 12 | index); None for players and special ids.
+fn id_zone(id: u32) -> Option<u16> {
+    (id >> 24 == 1).then_some(((id >> 12) & 0xfff) as u16)
+}
+
+/// The current zone for `file_zone`. Ours, not retail's: retail's own zone number is 1000.. in the instanced
+/// sub-areas (Odyssey's Sheol: Gaol is 1025 / 1026, its scripts and dialogue file 2025 / 2026), but a server may
+/// zone us in by the parent zone (298) while its NPC ids still carry the sub-area. The most common sub-area among
+/// the NPCs present then stands in for it, and is kept for the zone: its battle areas hold only the parent zone's
+/// monsters.
+fn event_zone(w: &mut World, fallback: u16) -> u16 {
+    let zone = w.zone.unwrap_or(fallback);
+    if zone >= 1000 {
+        return zone;
+    }
+    let mut counts: HashMap<u16, usize> = HashMap::new();
+    for z in w.entities.keys().filter_map(|&id| id_zone(id)).filter(|z| (1000..=0x513).contains(z)) {
+        *counts.entry(z).or_default() += 1;
+    }
+    if let Some((area, _)) = counts.into_iter().max_by_key(|&(z, n)| (n, z)) {
+        w.event_area = Some((zone, area));
+        return area;
+    }
+    match w.event_area {
+        Some((z, area)) if z == zone => area,
+        _ => zone,
+    }
+}
+
 fn begin(w: &mut World, mut wt: Box<Waiting>, index: &DatIndex) {
     let s = wt.start.clone();
     let (cancel, event) = (wt.cancel, s.event);
     let (start_zone, start_actor) = (s.zone, s.target);
-    let fz = file_zone(&s, w.zone.unwrap_or(s.zone));
+    let fz = file_zone(&s, event_zone(w, s.zone));
     let blocks = wt.blocks.take().unwrap_or_default();
-    log::info!("event {:#x}: actors ready after {:.2} s", s.event, wt.since.elapsed().as_secs_f32());
+    log::info!("event {:#x}: actors ready after {:.2} s (file zone {fz})", s.event, wt.since.elapsed().as_secs_f32());
     let dialog = Dialog::load(index, fz).map_err(|e| log::warn!("dialogue of zone {fz}: {e:#}")).ok();
     let start = Start { zone: s.zone, event: s.event, target: s.target, params: s.params, strings: s.strings.clone() };
     let mut st = State::new(s);
@@ -2973,7 +3003,7 @@ pub fn ready(w: &mut World, dt: f32, queued: &HashSet<u32>) {
             w.event_pending = Some(wt);
         } else {
             if wt.blocks.is_none() {
-                let fz = file_zone(&wt.start, w.zone.unwrap_or(wt.start.zone));
+                let fz = file_zone(&wt.start, event_zone(w, wt.start.zone));
                 let blocks = crate::dat::event::load(&index, fz)
                     .map_err(|e| log::warn!("event file of zone {fz}: {e:#}"))
                     .unwrap_or_default();
@@ -3064,9 +3094,13 @@ pub fn update(w: &mut World, dt: f32) {
         p.since += ticks;
     }
     if !live.rt.done() && live.rt.idle() && live.st.msg.is_none() && live.st.choice.is_none() {
-        // Every thread ended without 0x21: the server ends these (0x052); then the client cancels.
+        // Every thread ended without 0x21. Packet-started events (0x032 / 0x033 / 0x034, Mode 0x2000) wait
+        // for the server (0x052); retail does not time them out with a client-side 0x05B. The 10 s path remains
+        // for events we start locally without that bit (login and similar).
         let since = *live.st.idle_since.get_or_insert_with(Instant::now);
-        if live.st.released || since.elapsed().as_secs_f32() > 10.0 {
+        let packet = live.st.start.mode as u32 & mode::PACKET_START != 0;
+        let timeout = since.elapsed().as_secs_f32() > 10.0;
+        if live.st.released || (!packet && timeout) {
             let s = &live.st.start;
             let _ = w.net.commands.send(NetCommand::EventEnd {
                 target: s.target,
@@ -5509,6 +5543,11 @@ mod tests {
         assert_eq!(file_zone(&s, 230), 1012);
         let s = EventStart { zone: 50, zone2: 0, ..Default::default() };
         assert_eq!(file_zone(&s, 50), 1000);
+        // Sheol: Gaol's conflux (0x1401064) names sub-area 1025, whose scripts are file 2025.
+        assert_eq!(id_zone(0x0140_1064), Some(1025));
+        assert_eq!(id_zone(0x156), None);
+        let s = EventStart { zone: 298, zone2: 298, event: 0x3e9, ..Default::default() };
+        assert_eq!(file_zone(&s, 1025), 2025);
         assert_eq!(dir_of(rad_of(200)), 200);
     }
 
