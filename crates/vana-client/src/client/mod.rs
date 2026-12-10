@@ -1056,6 +1056,9 @@ pub(crate) struct LoginField<'a> {
 /// The most rows a combo field's list shows.
 const COMBO_ROWS: usize = 8;
 
+/// The Anisotropy setting's cap: mobile GPUs pay a lot for 16x.
+const MAX_ANISOTROPY: u16 = if cfg!(target_os = "android") { 4 } else { 16 };
+
 /// The server key of PlayOnline logins (Server Type PlayOnline): they sign in through net/pol.
 pub(crate) fn is_playonline(server: &str) -> bool {
     server.trim().eq_ignore_ascii_case(PLAYONLINE)
@@ -10186,7 +10189,7 @@ impl App {
         }
         let frame_limit = cfg.frame_limit();
         ground::set_move_rate(cfg.move_rate);
-        crate::render::ANISOTROPY.store(cfg.anisotropy.clamp(1, 16), std::sync::atomic::Ordering::Relaxed);
+        crate::render::ANISOTROPY.store(cfg.anisotropy.clamp(1, MAX_ANISOTROPY), std::sync::atomic::Ordering::Relaxed);
         crate::render::MIPMAPS.store(cfg.tool("0000") != 0, std::sync::atomic::Ordering::Relaxed);
         crate::render::set_uncompressed(cfg.tool("0018") >= 2);
         crate::render::MAP_COMPRESSED.store(cfg.tool("0019") == 0, std::sync::atomic::Ordering::Relaxed);
@@ -10382,7 +10385,8 @@ impl App {
         self.frame_limit = self.cfg.frame_limit();
         ground::set_move_rate(self.cfg.move_rate);
         self.present_dirty = true;
-        crate::render::ANISOTROPY.store(self.cfg.anisotropy.clamp(1, 16), std::sync::atomic::Ordering::Relaxed);
+        crate::render::ANISOTROPY
+            .store(self.cfg.anisotropy.clamp(1, MAX_ANISOTROPY), std::sync::atomic::Ordering::Relaxed);
         crate::render::MIPMAPS.store(self.cfg.tool("0000") != 0, std::sync::atomic::Ordering::Relaxed);
         crate::render::set_uncompressed(self.cfg.tool("0018") >= 2);
         crate::render::MAP_COMPRESSED.store(self.cfg.tool("0019") == 0, std::sync::atomic::Ordering::Relaxed);
@@ -16772,14 +16776,16 @@ impl App {
         // A release is a drag past 65 square UI pixels or 25 ticks held, or when mouse look turned the camera more than
         // 4 pixels meanwhile (the look holds the pointer, so it barely moves): a camera drag that starts on an actor
         // opens no menu and makes no double click.
-        let looked = self.look_travel > 4.0;
+        // Android: a finger tap jitters, so the drag threshold is wider there and the look travel is not read.
+        let looked = self.look_travel > 4.0 && !cfg!(target_os = "android");
+        let drag = if cfg!(target_os = "android") { 400.0 } else { 65.0 };
         let release = |from: Option<((f64, f64), Instant)>,
                        at: Option<(f64, f64)>,
                        k: (f32, f32)|
          -> Option<((f64, f64), bool)> {
             let ((a, t), b) = (from?, at?);
             let (dx, dy) = ((b.0 - a.0) as f32 * k.0, (b.1 - a.1) as f32 * k.1);
-            Some((b, looked || dx * dx + dy * dy >= 65.0 || t.elapsed().as_secs_f32() * 60.0 >= 25.0))
+            Some((b, looked || dx * dx + dy * dy >= drag || t.elapsed().as_secs_f32() * 60.0 >= 25.0))
         };
         let size = self.window_size;
         let (k, retail_aspect) = (self.ui_k, self.cfg.retail_aspect);
@@ -17722,36 +17728,107 @@ impl App {
                             None => e.clone(),
                         };
                         let (sw, sh) = (size[0] as f32, size[1] as f32);
-                        let key = input.events.iter().any(|ev| {
-                            matches!(
-                                ev,
-                                egui::Event::Key { key: egui::Key::Enter | egui::Key::Escape, pressed: true, .. }
-                            )
-                        });
-                        let click = if modern_ui {
-                            let r = lu.popup_rects("menu    ok", sw, sh);
-                            let frame = r.as_ref().map_or([0.0; 4], |r| lift(r.frame));
-                            let ok = r
-                                .as_ref()
-                                .and_then(|r| r.children.first().map(|c| place(r.frame, c.1)))
-                                .unwrap_or(frame);
-                            self.modern.get_or_insert_with(|| modern::Modern::new(ctx)).ok_popup(
-                                ctx,
-                                window,
-                                self.cfg.modern_scale,
-                                self.ui_k,
-                                frame,
-                                ok,
-                                &text,
-                            )
-                        } else {
-                            let ok = lu.ok_window(&text, sw, sh);
-                            input.clicked && ok.is_some_and(|r| input.pointer.is_some_and(|p| inside(&r, p)))
-                        };
-                        if key || click {
-                            self.login_error = None;
-                            if let Some(a) = self.audio.as_mut() {
-                                a.ui(crate::audio::Ui::Select);
+                        #[cfg(not(target_os = "android"))]
+                        let login_err_ok = false;
+                        #[cfg(target_os = "android")]
+                        let mut login_err_ok = false;
+                        #[cfg(target_os = "android")]
+                        if android::tls_pin_mismatch_message(&text) {
+                            login_err_ok = true;
+                            let ack = if modern_ui {
+                                let r = lu.popup_rects("menu    ok", sw, sh);
+                                let frame = r.as_ref().map_or([0.0; 4], |r| lift(r.frame));
+                                self.modern.get_or_insert_with(|| modern::Modern::new(ctx)).ok_trust_popup(
+                                    ctx,
+                                    window,
+                                    self.cfg.modern_scale,
+                                    self.ui_k,
+                                    frame,
+                                    &text,
+                                )
+                            } else {
+                                match android::cert_trust_dialog(lu, &text, &input, sw, sh) {
+                                    android::CertTrustAction::Trust => modern::LoginErrorAck::Trust,
+                                    android::CertTrustAction::Dismiss => modern::LoginErrorAck::Ok,
+                                    _ => modern::LoginErrorAck::None,
+                                }
+                            };
+                            let key_dismiss = input.events.iter().any(|ev| {
+                                matches!(
+                                    ev,
+                                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Escape, pressed: true, .. }
+                                )
+                            });
+                            let ack = if key_dismiss && ack == modern::LoginErrorAck::None {
+                                modern::LoginErrorAck::Ok
+                            } else {
+                                ack
+                            };
+                            match ack {
+                                modern::LoginErrorAck::Trust => {
+                                    let host = self.cfg.server.clone();
+                                    let port = android::tls_trust_port(&text, self.cfg.auth_port);
+                                    match android::forget_server_tls_pins(&host, port) {
+                                        Ok(lines) => {
+                                            let forgot = lines.iter().any(|l| l.contains("forgotten"));
+                                            let kept = lines.iter().any(|l| l.contains("kept (a fixed fingerprint"));
+                                            let summary = lines.join("\n");
+                                            if kept && !forgot {
+                                                self.login_error = Some(summary);
+                                            } else {
+                                                self.login_error = None;
+                                                self.status = summary;
+                                            }
+                                        }
+                                        Err(err) => {
+                                            self.login_error = Some(format!("Could not trust the server: {err:#}"));
+                                        }
+                                    }
+                                    if let Some(a) = self.audio.as_mut() {
+                                        a.ui(crate::audio::Ui::Select);
+                                    }
+                                }
+                                modern::LoginErrorAck::Ok => {
+                                    self.login_error = None;
+                                    if let Some(a) = self.audio.as_mut() {
+                                        a.ui(crate::audio::Ui::Select);
+                                    }
+                                }
+                                modern::LoginErrorAck::None => {}
+                            }
+                        }
+                        if !login_err_ok {
+                            let key = input.events.iter().any(|ev| {
+                                matches!(
+                                    ev,
+                                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Escape, pressed: true, .. }
+                                )
+                            });
+                            let click = if modern_ui {
+                                let r = lu.popup_rects("menu    ok", sw, sh);
+                                let frame = r.as_ref().map_or([0.0; 4], |r| lift(r.frame));
+                                let ok = r
+                                    .as_ref()
+                                    .and_then(|r| r.children.first().map(|c| place(r.frame, c.1)))
+                                    .unwrap_or(frame);
+                                self.modern.get_or_insert_with(|| modern::Modern::new(ctx)).ok_popup(
+                                    ctx,
+                                    window,
+                                    self.cfg.modern_scale,
+                                    self.ui_k,
+                                    frame,
+                                    ok,
+                                    &text,
+                                )
+                            } else {
+                                let ok = lu.ok_window(&text, sw, sh);
+                                input.clicked && ok.is_some_and(|r| input.pointer.is_some_and(|p| inside(&r, p)))
+                            };
+                            if key || click {
+                                self.login_error = None;
+                                if let Some(a) = self.audio.as_mut() {
+                                    a.ui(crate::audio::Ui::Select);
+                                }
                             }
                         }
                     }
@@ -17993,6 +18070,8 @@ impl App {
                                 (Some(s), _) => s.help(),
                                 (None, Some(c)) => match c.focus() {
                                     Some((_, configui::SETTINGS)) => configui::SETTINGS_HELP.to_string(),
+                                    #[cfg(target_os = "android")]
+                                    Some((_, configui::GAME_DATA)) => configui::GAME_DATA_HELP.to_string(),
                                     // lobyhelp ids 0x24.. (FUN_10236b40) -> group 8 0xf5..0x101 by child.
                                     Some((_, child)) => {
                                         let id = match child {
@@ -19696,48 +19775,57 @@ impl App {
         }
         let size = [gfx.config.width, gfx.config.height];
         let movie = self.movie.get_or_insert_with(|| crate::render::movie::Movie::new(&gfx.gpu, gfx.config.format));
-        if let Some(o) = self.opening.as_mut()
-            && let wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) =
-                gfx.surface.as_ref().expect("surface").get_current_texture()
-        {
-            if let Some(f) = o.fresh.take() {
-                movie.upload(&gfx.gpu, &f);
-            }
-            let view = frame.texture.create_view(&Default::default());
-            let mut encoder = gfx.gpu.device.create_command_encoder(&Default::default());
-            movie.draw(&gfx.gpu, &mut encoder, &view, size, opening::picture_rect(size, o.rows), o.showing());
-            let row = (size[0] * 4).div_ceil(256) * 256;
-            let capture = shot.filter(|_| gfx.config.usage.contains(wgpu::TextureUsages::COPY_SRC)).map(|path| {
-                let buf = gfx.gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("screenshot"),
-                    size: (row * size[1]) as u64,
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                encoder.copy_texture_to_buffer(
-                    frame.texture.as_image_copy(),
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &buf,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(row),
-                            rows_per_image: Some(size[1]),
-                        },
-                    },
-                    wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
-                );
-                (buf, path)
-            });
-            gfx.gpu.queue.submit([encoder.finish()]);
-            if let Some((buf, path)) = capture {
-                match save_capture(&gfx.gpu, &buf, size, row, gfx.config.format, &path, None, None) {
-                    Err(e) => log::error!("screenshot failed: {e:#}"),
-                    Ok(()) => log::info!("screenshot written to {}", path.display()),
+        // As 0.3.10: a timeout (the last movie frame still on the GPU, common on GLES) waits a frame instead of
+        // configuring the surface on this thread.
+        match gfx.surface.as_ref().expect("surface").get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+                let Some(o) = self.opening.as_mut() else {
+                    drop(frame);
+                    self.gfx = Some(gfx);
+                    return;
+                };
+                if let Some(f) = o.fresh.take() {
+                    movie.upload(&gfx.gpu, &f);
                 }
+                let view = frame.texture.create_view(&Default::default());
+                let mut encoder = gfx.gpu.device.create_command_encoder(&Default::default());
+                movie.draw(&gfx.gpu, &mut encoder, &view, size, opening::picture_rect(size, o.rows), o.showing());
+                let row = (size[0] * 4).div_ceil(256) * 256;
+                let capture = shot.filter(|_| gfx.config.usage.contains(wgpu::TextureUsages::COPY_SRC)).map(|path| {
+                    let buf = gfx.gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("screenshot"),
+                        size: (row * size[1]) as u64,
+                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                        mapped_at_creation: false,
+                    });
+                    encoder.copy_texture_to_buffer(
+                        frame.texture.as_image_copy(),
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &buf,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(row),
+                                rows_per_image: Some(size[1]),
+                            },
+                        },
+                        wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                    );
+                    (buf, path)
+                });
+                gfx.gpu.queue.submit([encoder.finish()]);
+                if let Some((buf, path)) = capture {
+                    match save_capture(&gfx.gpu, &buf, size, row, gfx.config.format, &path, None, None) {
+                        Err(e) => log::error!("screenshot failed: {e:#}"),
+                        Ok(()) => log::info!("screenshot written to {}", path.display()),
+                    }
+                }
+                gfx.gpu.queue.present(frame);
             }
-            gfx.gpu.queue.present(frame);
-        } else {
-            gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
+            }
+            // Timeout while the last movie frame is still on the GPU: configuring here waits it out on this thread.
+            _ => self.next_frame = Some(Instant::now() + std::time::Duration::from_millis(16)),
         }
         self.gfx = Some(gfx);
     }
@@ -19863,13 +19951,13 @@ impl App {
                 }
             }
         }
-        if std::mem::take(&mut self.present_dirty) {
-            gfx.config.present_mode = present_mode(
-                &gfx.surface.as_ref().expect("surface").get_capabilities(&gfx.gpu.adapter),
-                self.frame_limit,
-                &gfx.window,
-            );
-            gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
+        // Android drops the surface while the activity is paused: nothing to configure then.
+        if std::mem::take(&mut self.present_dirty)
+            && let Some(surface) = &gfx.surface
+        {
+            gfx.config.present_mode =
+                present_mode(&surface.get_capabilities(&gfx.gpu.adapter), self.frame_limit, &gfx.window);
+            surface.configure(&gfx.gpu.device, &gfx.config);
         }
         self.perf.limit = format!(
             "limit {}  present {:?}",
@@ -20080,14 +20168,38 @@ impl App {
 
     /// Whether this frame draws the game: not while the opening movie plays, nor before the title can draw.
     fn frame_shown(&mut self) -> bool {
-        // Config 0022: the opening movie before the title, which loads behind it.
+        // Config 0022: the opening movie before the title, which loads behind it (not during install / recovery).
         if self.opening.is_some() {
-            self.draw_opening();
-            return false;
+            if self.first_run.is_some() {
+                log::info!("opening: skipped for first-start / recovery");
+                (self.opening, self.movie) = (None, None);
+            } else {
+                self.draw_opening();
+                return false;
+            }
+        }
+        // Android: with the top surface gone (the activity paused) nothing is drawn here and `shown` is left alone,
+        // so about_to_wait keeps taking the hidden-window path and the companion keeps drawing and taking touches.
+        #[cfg(target_os = "android")]
+        {
+            if self.gfx.as_ref().is_some_and(|g| g.surface.is_some()) {
+                return true;
+            }
+            if self.gfx.is_some() {
+                self.next_frame = None;
+                return false;
+            }
         }
         // Nothing is shown until the title can draw.
         if !self.shown {
             if !self.title_ready() {
+                #[cfg(target_os = "android")]
+                if self.game_ui_state == LoadState::Failed && self.first_run.is_none() {
+                    log::warn!(
+                        "title blocked: lobby UI failed to load (game files at {} may be incomplete)",
+                        self.cfg.ffxi_dir().display()
+                    );
+                }
                 self.next_frame = Some(Instant::now() + std::time::Duration::from_millis(16));
                 return false;
             }
@@ -21845,7 +21957,15 @@ fn world_uploads(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRender
     // This frame's copies: a zone going up (more while its indicator hides the world), then the models
     // actors are waiting for.
     use crate::render::upload::{FRAME_MS, LOADING_MS};
+    #[cfg(not(target_os = "android"))]
     gfx.gpu.begin_uploads(if w.downloading.is_some() { LOADING_MS } else { FRAME_MS });
+    // GLES copies are slow: at the desktop's budget only the sky is up for a long time.
+    #[cfg(target_os = "android")]
+    gfx.gpu.begin_uploads(if w.zone_uploading.is_some() || w.downloading.is_some() {
+        LOADING_MS * 15.0
+    } else {
+        FRAME_MS * 8.0
+    });
     perf::timed(|| "uploads".into(), || r.upload_step(&gfx.gpu, &mut fg.encoder));
     // A preloaded zone streams in whatever room is left (client/preload.rs).
     if let Some(p) = w.preload.as_mut().and_then(|p| p.ready.as_mut()) {
@@ -23674,7 +23794,15 @@ impl ApplicationHandler for App {
             let attrs = WindowAttributesExtWayland::with_name(attrs, "vana-client", "vana-client");
             WindowAttributesExtX11::with_name(attrs, "vana-client", "vana-client")
         };
-        let window = Arc::new(event_loop.create_window(attrs).expect("creating the window"));
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            // Android's native window may not be up yet: about_to_wait tries again.
+            Err(e) if cfg!(target_os = "android") => {
+                log::warn!("creating the window: {e}");
+                return;
+            }
+            Err(e) => panic!("creating the window: {e:?}"),
+        };
         #[cfg(windows)]
         windpi::keep_size(&window);
         // A first start (no config yet): Menu Size and Interface Size from the screen's size (client/screen.rs).
@@ -24164,9 +24292,11 @@ fn monitor_list(all: impl Iterator<Item = winit::monitor::MonitorHandle>) -> Vec
 
 /// The swapchain and depth buffer at a new window size.
 fn resize_surface(gfx: &mut Gfx, size: winit::dpi::PhysicalSize<u32>) {
+    // Android: the surface is gone while the activity is paused; the size is taken when it comes back.
+    let Some(surface) = &gfx.surface else { return };
     gfx.config.width = size.width.max(1);
     gfx.config.height = size.height.max(1);
-    gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
+    surface.configure(&gfx.gpu.device, &gfx.config);
     gfx.depth = depth_view(&gfx.gpu.device, gfx.config.width, gfx.config.height);
 }
 

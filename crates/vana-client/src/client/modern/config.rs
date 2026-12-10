@@ -2599,6 +2599,11 @@ pub fn lobby_key(
             (kit::Act::Press(..), _) => {
                 (c.m_open, c.m_row) = (true, 0);
                 out.sounds.push(Se::Select);
+                // The Game data entry opens the folder window, as a tap on it does.
+                #[cfg(target_os = "android")]
+                if c.m_entry == 2 {
+                    (out.open_game_data, out.closed) = (true, true);
+                }
             }
             (a, _) => out.sounds.extend(a.sound()),
         }
