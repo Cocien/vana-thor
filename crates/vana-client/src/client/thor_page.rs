@@ -13,6 +13,8 @@ pub enum Ask {
     GotoId,
     Spawn,
     Zone,
+    /// A typed zone id while Spawn or Goto id is choosing its zone. Sets that list's zone. It does not send `!zone`.
+    ZoneForMob,
     /// Every zone by name. `Model::zone_for_mob` means the tap chooses the monster list's zone.
     Zones,
     /// Monsters in `Model::mob_zone`. `spawn` sends `!spawnmob`, otherwise `!gotoid`.
@@ -364,7 +366,7 @@ pub fn parse_id(text: &str) -> Option<u32> {
 }
 
 pub fn id_ask(ask: Ask) -> bool {
-    matches!(ask, Ask::GotoId | Ask::Spawn | Ask::Zone)
+    matches!(ask, Ask::GotoId | Ask::Spawn | Ask::Zone | Ask::ZoneForMob)
 }
 
 /// The searchable list, as opposed to the typed id or name fallback.
@@ -372,9 +374,11 @@ pub fn picker_ask(ask: Ask) -> bool {
     matches!(ask, Ask::Zones | Ask::Mobs { .. } | Ask::Names { .. })
 }
 
-/// The small typed field under a picker.
-pub fn picker_fallback(ask: Ask) -> Option<Ask> {
+/// The small typed field under a picker. `zone_for_mob` is the monster list's zone sub-picker:
+/// the typed id chooses that zone and stays in the monster flow.
+pub fn picker_fallback(ask: Ask, zone_for_mob: bool) -> Option<Ask> {
     match ask {
+        Ask::Zones if zone_for_mob => Some(Ask::ZoneForMob),
         Ask::Zones => Some(Ask::Zone),
         Ask::Mobs { spawn: true } => Some(Ask::Spawn),
         Ask::Mobs { spawn: false } => Some(Ask::GotoId),
@@ -420,7 +424,7 @@ pub fn ask_label(ask: Ask) -> &'static str {
         Ask::Bring => "Bring: ",
         Ask::GotoId => "Mob or NPC id: ",
         Ask::Spawn => "Spawn id: ",
-        Ask::Zone => "Zone id: ",
+        Ask::Zone | Ask::ZoneForMob => "Zone id: ",
         Ask::Zones => "Zone: ",
         Ask::Mobs { .. } => "Monster: ",
         Ask::Names { .. } => "Name: ",
@@ -497,11 +501,19 @@ pub struct AskDone {
     pub listen: bool,
     /// Page to show after: `GM_TAB` or `CAMPS_TAB`.
     pub tab: u8,
+    /// A typed zone id for the monster list. Not a `!zone`.
+    pub mob_zone: Option<u16>,
 }
 
 pub fn finish_ask(ask: Ask, text: &str) -> AskDone {
-    let mut done =
-        AskDone { line: None, pending: None, camp_name: None, listen: false, tab: super::thor_logic::GM_TAB };
+    let mut done = AskDone {
+        line: None,
+        pending: None,
+        camp_name: None,
+        listen: false,
+        tab: super::thor_logic::GM_TAB,
+        mob_zone: None,
+    };
     match ask {
         Ask::CampName => {
             done.camp_name = Some(clean_camp_name(text));
@@ -533,6 +545,11 @@ pub fn finish_ask(ask: Ask, text: &str) -> AskDone {
         Ask::Zone => {
             if let Some(id) = parse_id(text) {
                 done.pending = Some(Pending::Zone(id.to_string()));
+            }
+        }
+        Ask::ZoneForMob => {
+            if let Some(id) = parse_id(text).filter(|n| *n <= u16::MAX as u32) {
+                done.mob_zone = Some(id as u16);
             }
         }
         Ask::Zones | Ask::Mobs { .. } | Ask::Names { .. } => {}
@@ -783,8 +800,8 @@ pub fn on_say(line: &str, listen: bool, tries: u8, said: Said) -> SayStep {
     }
 }
 
-/// The op of a `!botcamp` command other than the list itself (`add`, `on`, `off`, `radius`,
-/// `remove`). The server tags its replies with that op. Sending one arms a single later refresh.
+/// The op of a camp command other than the list itself (`add`, `on`, `off`, `radius`, `remove`).
+/// The server tags its replies with that op. Sending one arms a single later refresh.
 pub fn camp_action(line: &str) -> Option<String> {
     #[cfg(not(feature = "dev-tools"))]
     {
@@ -1573,8 +1590,12 @@ mod tests {
         assert_eq!(press_gm(3, None, 50, 0).line.as_deref(), Some("!godmode"));
         assert_eq!(press_gm(4, None, 50, 0).ask, Some(Ask::Names { bring: false }));
         assert_eq!(press_gm(6, None, 50, 0).ask, Some(Ask::Mobs { spawn: false }));
-        assert_eq!(picker_fallback(Ask::Mobs { spawn: false }), Some(Ask::GotoId));
-        assert_eq!(picker_fallback(Ask::Zones), Some(Ask::Zone));
+        assert_eq!(picker_fallback(Ask::Mobs { spawn: false }, false), Some(Ask::GotoId));
+        assert_eq!(picker_fallback(Ask::Zones, false), Some(Ask::Zone));
+        assert_eq!(picker_fallback(Ask::Zones, true), Some(Ask::ZoneForMob));
+        assert_eq!(finish_ask(Ask::ZoneForMob, "100").mob_zone, Some(100));
+        assert!(finish_ask(Ask::ZoneForMob, "100").line.is_none());
+        assert!(finish_ask(Ask::ZoneForMob, "100").pending.is_none());
         assert_eq!(zone_command(230), "!zone 230");
         assert_eq!(gotoid_command(12345), "!gotoid 12345");
         assert_eq!(spawn_command(99), "!spawnmob 99");

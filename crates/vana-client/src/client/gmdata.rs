@@ -2,10 +2,13 @@
 //!
 //! `tools/gen_gmdata.py` reads a LandSandBoat checkout and writes `gm-data.txt`. That file is server
 //! data, so it is not committed. The client reads it from its data folder (and, on Android, from
-//! Download) the first time a picker opens. Without it the pickers say so and the id fields stay.
+//! Download). A missing file is tried again later: adding one is picked up without a restart.
+//! Without it the pickers say so and the id fields stay.
 
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Zone {
@@ -61,8 +64,9 @@ pub fn filter_names(names: &[String], query: &str) -> Vec<String> {
 }
 
 /// `lo-hi` with an ASCII hyphen. The companion font has no en dash, which used to draw as `?`.
+/// `0-0` is a spawn whose level the generator did not know.
 pub fn level_span(lo: u16, hi: u16) -> String {
-    format!("{lo}-{hi}")
+    if lo == 0 && hi == 0 { "?".to_string() } else { format!("{lo}-{hi}") }
 }
 
 fn hit(name: &str, query: &str) -> bool {
@@ -70,76 +74,83 @@ fn hit(name: &str, query: &str) -> bool {
     q.is_empty() || name.to_ascii_lowercase().contains(&q.to_ascii_lowercase())
 }
 
+/// A level column. `?` is an unknown range (stored as 0). Anything else that is not a `u16` is a bad line.
+fn level_col(text: &str) -> Option<u16> {
+    if text == "?" {
+        return Some(0);
+    }
+    text.parse().ok()
+}
+
+/// One data row. A malformed line is `None` and the caller skips it.
+fn parse_row(line: &str) -> Option<Result<Zone, Mob>> {
+    let mut cols = line.split('\t');
+    match cols.next() {
+        Some("Z") => {
+            let id: u16 = cols.next()?.parse().ok()?;
+            let name = cols.next()?;
+            if cols.next().is_some() || name.is_empty() {
+                return None;
+            }
+            Some(Ok(Zone { id, name: name.to_string() }))
+        }
+        Some("M") => {
+            let zone: u16 = cols.next()?.parse().ok()?;
+            let nm = match cols.next() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => return None,
+            };
+            let lo = level_col(cols.next()?)?;
+            let hi = level_col(cols.next()?)?;
+            if lo > hi || (lo == 0) != (hi == 0) {
+                return None;
+            }
+            let ids_raw = cols.next()?;
+            let name = cols.next()?;
+            if cols.next().is_some() || name.is_empty() || ids_raw.is_empty() {
+                return None;
+            }
+            let mut ids = Vec::new();
+            for part in ids_raw.split(',') {
+                let id: u32 = part.parse().ok()?;
+                if id == 0 {
+                    return None;
+                }
+                ids.push(id);
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            if ids.is_empty() {
+                return None;
+            }
+            Some(Err(Mob { zone, nm, lo, hi, ids, name: name.to_string() }))
+        }
+        _ => None,
+    }
+}
+
 pub fn parse(text: &str) -> Result<Catalog, String> {
     let mut zones = Vec::new();
     let mut mobs = Vec::new();
     let mut saw_version = false;
-    for (n, raw) in text.lines().enumerate() {
+    for raw in text.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let row = n + 1;
         if !saw_version {
             if line != "V1" {
-                return Err(format!("line {row}: expected V1"));
+                return Err("expected V1".into());
             }
             saw_version = true;
             continue;
         }
-        let mut cols = line.split('\t');
-        match cols.next() {
-            Some("Z") => {
-                let id = cols.next().ok_or_else(|| format!("line {row}: zone id"))?;
-                let name = cols.next().ok_or_else(|| format!("line {row}: zone name"))?;
-                if cols.next().is_some() || name.is_empty() {
-                    return Err(format!("line {row}: zone"));
-                }
-                let id: u16 = id.parse().map_err(|_| format!("line {row}: zone id"))?;
-                zones.push(Zone { id, name: name.to_string() });
-            }
-            Some("M") => {
-                let zone: u16 = cols
-                    .next()
-                    .ok_or_else(|| format!("line {row}: mob zone"))?
-                    .parse()
-                    .map_err(|_| format!("line {row}: mob zone"))?;
-                let nm = match cols.next() {
-                    Some("1") => true,
-                    Some("0") => false,
-                    _ => return Err(format!("line {row}: nm flag")),
-                };
-                let lo: u16 = cols
-                    .next()
-                    .ok_or_else(|| format!("line {row}: level"))?
-                    .parse()
-                    .map_err(|_| format!("line {row}: level"))?;
-                let hi: u16 = cols
-                    .next()
-                    .ok_or_else(|| format!("line {row}: level"))?
-                    .parse()
-                    .map_err(|_| format!("line {row}: level"))?;
-                let ids_raw = cols.next().ok_or_else(|| format!("line {row}: ids"))?;
-                let name = cols.next().ok_or_else(|| format!("line {row}: name"))?;
-                if cols.next().is_some() || name.is_empty() || ids_raw.is_empty() {
-                    return Err(format!("line {row}: mob"));
-                }
-                let mut ids = Vec::new();
-                for part in ids_raw.split(',') {
-                    let id: u32 = part.parse().map_err(|_| format!("line {row}: id"))?;
-                    if id == 0 {
-                        return Err(format!("line {row}: id"));
-                    }
-                    ids.push(id);
-                }
-                ids.sort_unstable();
-                ids.dedup();
-                if ids.is_empty() {
-                    return Err(format!("line {row}: ids"));
-                }
-                mobs.push(Mob { zone, nm, lo, hi, ids, name: name.to_string() });
-            }
-            _ => return Err(format!("line {row}: unknown row")),
+        // A bad line is skipped. The rest of the file still loads.
+        match parse_row(line) {
+            Some(Ok(zone)) => zones.push(zone),
+            Some(Err(mob)) => mobs.push(mob),
+            None => {}
         }
     }
     if !saw_version {
@@ -148,6 +159,12 @@ pub fn parse(text: &str) -> Result<Catalog, String> {
     zones.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()).then(a.id.cmp(&b.id)));
     Ok(Catalog { zones, mobs })
 }
+
+/// A few megabytes. Larger than a full zone and monster list, small enough that a planted file
+/// cannot allocate without bound on the thread that opens a picker.
+const MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// How often a picker looks again to see whether `gm-data.txt` was added or replaced.
+const RECHECK: Duration = Duration::from_secs(60);
 
 fn data_paths() -> Vec<PathBuf> {
     #[cfg(target_os = "android")]
@@ -164,21 +181,98 @@ fn data_paths() -> Vec<PathBuf> {
     }
 }
 
-/// The file from the first place that has one. A missing or unreadable file is remembered until the
-/// process starts again: the GM tab then keeps the id fields.
-pub fn catalog() -> Option<&'static Catalog> {
-    static CACHE: OnceLock<Option<Catalog>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            for path in data_paths() {
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                if let Ok(cat) = parse(&text) {
-                    return Some(cat);
-                }
-            }
+/// A regular file no larger than `max` bytes. A directory, a pipe, or a bigger file is skipped.
+fn read_bounded(path: &Path, max: u64) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(max + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+struct Source {
+    path: PathBuf,
+    modified: SystemTime,
+    len: u64,
+}
+
+fn source_of(path: &Path) -> Option<Source> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_BYTES {
+        return None;
+    }
+    Some(Source {
+        path: path.to_path_buf(),
+        modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+        len: meta.len(),
+    })
+}
+
+fn same_source(a: &Source, b: &Source) -> bool {
+    a.path == b.path && a.modified == b.modified && a.len == b.len
+}
+
+/// The first path that is a regular file under the cap and parses. A bad line inside it is skipped
+/// by `parse`; a file that is not gm-data at all is not this one.
+fn load_first(paths: &[PathBuf]) -> Option<(Source, Catalog)> {
+    for path in paths {
+        let Some(source) = source_of(path) else { continue };
+        let Some(text) = read_bounded(path, MAX_BYTES) else { continue };
+        if let Ok(cat) = parse(&text) {
+            return Some((source, cat));
+        }
+    }
+    None
+}
+
+struct Cache {
+    checked: Instant,
+    source: Option<Source>,
+    catalog: Option<Arc<Catalog>>,
+}
+
+fn refresh(cache: &mut Cache, now: Instant, paths: &[PathBuf]) -> Option<Arc<Catalog>> {
+    if now.saturating_duration_since(cache.checked) < RECHECK {
+        return cache.catalog.clone();
+    }
+    cache.checked = now;
+    match load_first(paths) {
+        Some((source, _)) if cache.source.as_ref().is_some_and(|prev| same_source(prev, &source)) => {
+            cache.catalog.clone()
+        }
+        Some((source, cat)) => {
+            let cat = Arc::new(cat);
+            cache.source = Some(source);
+            cache.catalog = Some(cat.clone());
+            Some(cat)
+        }
+        None => {
+            cache.source = None;
+            cache.catalog = None;
             None
-        })
-        .as_ref()
+        }
+    }
+}
+
+/// The file from the first place that has one. Looked up again at most once a minute, and re-read
+/// when that file's modified time or size changed, so copying it in later does not need a restart.
+pub fn catalog() -> Option<Arc<Catalog>> {
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    if guard.is_none() {
+        let mut cache = Cache { checked: now - RECHECK, source: None, catalog: None };
+        let cat = refresh(&mut cache, now, &data_paths());
+        *guard = Some(cache);
+        return cat;
+    }
+    refresh(guard.as_mut().unwrap(), now, &data_paths())
 }
 
 pub const MISSING: &str = "Pickers need gm-data, see README.";
@@ -210,9 +304,14 @@ M\t101\t1\t8\t10\t20\tFungus Beetle
         let rabbit = cat.mobs_in(100, "rabbit");
         assert_eq!(rabbit.len(), 1);
         assert_eq!(rabbit[0].ids, vec![1, 2]);
-        assert_eq!(parse("nope").unwrap_err(), "line 1: expected V1");
+        assert_eq!(parse("nope").unwrap_err(), "expected V1");
         assert!(parse("").is_err());
-        assert!(parse("V1\nM\t1\t2\t1\t1\t3\tX\n").is_err());
+        // A malformed line is skipped. The rabbit on the next line still loads.
+        let skipped = parse("V1\nM\tbad line\nM\t100\t0\t2\t4\t2\tWild Rabbit\n").unwrap();
+        assert_eq!(skipped.mobs_in(100, "rabbit").len(), 1);
+        assert!(skipped.mobs_in(100, "bad").is_empty());
+        let unknown = parse("V1\nM\t100\t0\t?\t?\t4\tGhost\n").unwrap();
+        assert_eq!(level_span(unknown.mobs_in(100, "")[0].lo, unknown.mobs_in(100, "")[0].hi), "?");
     }
 
     #[test]
@@ -226,6 +325,33 @@ M\t101\t1\t8\t10\t20\tFungus Beetle
         assert_eq!(cat.zones_matching("ron").len(), 2);
         assert_eq!(cat.zones_matching("east").len(), 1);
         assert_eq!(level_span(37, 41), "37-41");
+        assert_eq!(level_span(0, 0), "?");
+    }
+
+    #[test]
+    fn a_huge_or_non_file_is_not_read_and_a_new_file_waits_out_the_minute() {
+        let dir = std::env::temp_dir().join(format!("gmdata-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gm-data.txt");
+        assert!(read_bounded(&path, 16).is_none(), "a missing file");
+        std::fs::write(&path, "V1\n").unwrap();
+        assert_eq!(read_bounded(&path, 16).as_deref(), Some("V1\n"));
+        assert!(read_bounded(&path, 1).is_none(), "over the cap");
+        assert!(read_bounded(&dir, 16).is_none(), "a directory");
+
+        let paths = vec![path.clone()];
+        let mut cache = Cache { checked: Instant::now() - RECHECK, source: None, catalog: None };
+        let now = Instant::now();
+        let first = refresh(&mut cache, now, &paths).expect("the file loads");
+        assert!(first.zones_matching("").is_empty());
+        std::fs::write(&path, "V1\nZ\t1\tAdded\n").unwrap();
+        // Inside the minute the replacement is not read.
+        let held = refresh(&mut cache, now + Duration::from_secs(30), &paths).unwrap();
+        assert!(held.zone_name(1).is_none());
+        let later = refresh(&mut cache, now + RECHECK, &paths).unwrap();
+        assert_eq!(later.zone_name(1), Some("Added"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

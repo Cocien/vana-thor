@@ -686,6 +686,9 @@ fn state_hash(
     h ^= WIKI_EXTERNAL.load(Ordering::Relaxed) as u64;
     h ^= density.to_bits() as u64;
     let Phase::World(w) = phase else { return h ^ 0x9e37 };
+    // A server menu covers every tab. Its open, cursor, and text have to wake the panel, or the
+    // bottom screen stays on the page underneath while the top screen has already hidden its window.
+    h = hash_gmtell(h, w);
     match model.tab {
         0 => hash_map(h, w, span, region, screen, density),
         1 => hash_gear(h, w),
@@ -836,6 +839,26 @@ fn hash_items(mut h: u64, w: &super::World, bag: u8) -> u64 {
         h = mix(h, (n as u64) << 8 ^ *i as u64);
     }
     mix(h, acc)
+}
+
+#[cfg(target_os = "android")]
+fn hash_gmtell(mut h: u64, w: &super::World) -> u64 {
+    let Some(prompt) = w.gmtell.open.as_ref() else {
+        return mix(h, 0);
+    };
+    h = mix(h, 1);
+    h = mix(h, prompt.cursor as u64);
+    h = mix(h, prompt.options.len() as u64);
+    for b in prompt.question.bytes().take(80) {
+        h = mix(h, b as u64);
+    }
+    for opt in prompt.options.iter().take(8) {
+        h = mix(h, opt.len() as u64);
+        for b in opt.bytes().take(40) {
+            h = mix(h, b as u64);
+        }
+    }
+    h
 }
 
 #[cfg(target_os = "android")]

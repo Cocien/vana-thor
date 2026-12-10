@@ -54,24 +54,65 @@ def as_int(value) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
-        return value
+        return value if value >= 0 else None
     if isinstance(value, str) and value.strip().isdigit():
         return int(value.strip())
     return None
 
 
-def levels(value) -> tuple[int, int]:
+# Present, but not a usable range (negative, blank, not a number). Not the same as a missing level.
+INVALID_LEVEL = object()
+
+
+def levels(value) -> tuple[int, int] | None | object:
+    """A spawn's level range. None means the spawn did not give one (unknown, not 0)."""
+    if value is None:
+        return None
     if isinstance(value, list):
-        nums = [as_int(item) for item in value]
-        if nums and all(n is not None for n in nums):
-            if len(nums) == 1:
-                return nums[0], nums[0]
-            return nums[0], nums[1]
-        return 0, 0
+        if not value:
+            return None
+        nums = []
+        for item in value:
+            n = as_int(item)
+            if n is None:
+                return INVALID_LEVEL
+            nums.append(n)
+        lo, hi = (nums[0], nums[0]) if len(nums) == 1 else (nums[0], nums[1])
+        if lo > hi:
+            lo, hi = hi, lo
+        return lo, hi
     one = as_int(value)
     if one is None:
-        return 0, 0
+        return INVALID_LEVEL
     return one, one
+
+
+def merge_levels(cur: tuple[int, int] | None, new: tuple[int, int] | None) -> tuple[int, int] | None:
+    if new is None:
+        return cur
+    if cur is None:
+        return new
+    lo, hi = min(cur[0], new[0]), max(cur[1], new[1])
+    if lo > hi:
+        lo, hi = hi, lo
+    return lo, hi
+
+
+def zone_ok(zone_id: int, name: str) -> bool:
+    return 0 <= zone_id <= 65535 and bool(clean(name))
+
+
+def level_ok(span: tuple[int, int] | None | object) -> bool:
+    if span is None:
+        return True
+    if span is INVALID_LEVEL or not isinstance(span, tuple):
+        return False
+    lo, hi = span
+    return 0 <= lo <= hi <= 65535
+
+
+def mob_ok(mob_id: int) -> bool:
+    return 1 <= mob_id <= 0xFFFFFFFF
 
 
 def load_yaml(path: Path):
@@ -135,6 +176,10 @@ def build(data: Path) -> str:
             print(f"{folder.name}: no zone id", file=sys.stderr)
             continue
         zone_id, zone_name = ident
+        zone_name = clean(zone_name)
+        if not zone_ok(zone_id, zone_name):
+            print(f"{folder.name}: zone {zone_id} {zone_name!r} is out of range", file=sys.stderr)
+            continue
         by_id[zone_id] = zone_name
         mobs_path = folder / "mobs.yaml"
         if not mobs_path.is_file():
@@ -162,20 +207,33 @@ def build(data: Path) -> str:
             if not isinstance(template, str) or template not in named:
                 continue
             mob_id = as_int(key)
-            if mob_id is None or mob_id < 1:
+            if mob_id is None or not mob_ok(mob_id):
                 continue
             name = named[template]
-            lo, hi = levels(body.get("level"))
-            slot = groups.setdefault((zone_id, name), [False, lo, hi, []])
+            if not name:
+                continue
+            span = levels(body.get("level"))
+            if not level_ok(span):
+                print(f"{folder.name}: spawn {mob_id} level is out of range", file=sys.stderr)
+                continue
+            slot = groups.setdefault((zone_id, name), [False, None, []])
             slot[0] = slot[0] or template in notorious
-            slot[1] = min(slot[1], lo)
-            slot[2] = max(slot[2], hi)
-            slot[3].append(mob_id)
+            slot[1] = merge_levels(slot[1], span)
+            slot[2].append(mob_id)
     lines = ["# vana-thor gm-data 1", "V1"]
     for zone_id, name in sorted(by_id.items(), key=lambda z: (z[1].lower(), z[0])):
-        lines.append(f"Z\t{zone_id}\t{clean(name)}")
-    for (zone_id, name), (nm, lo, hi, ids) in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1].lower())):
-        uniq = sorted(set(ids))
+        if zone_ok(zone_id, name):
+            lines.append(f"Z\t{zone_id}\t{clean(name)}")
+    for (zone_id, name), (nm, span, ids) in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1].lower())):
+        if not zone_ok(zone_id, name) or not level_ok(span) or not ids:
+            continue
+        uniq = sorted(set(i for i in ids if mob_ok(i)))
+        if not uniq:
+            continue
+        if span is None:
+            lo, hi = "?", "?"
+        else:
+            lo, hi = span
         flag = 1 if nm else 0
         lines.append(f"M\t{zone_id}\t{flag}\t{lo}\t{hi}\t{','.join(str(i) for i in uniq)}\t{name}")
     return "\n".join(lines) + "\n"
@@ -187,7 +245,8 @@ def self_check() -> None:
         data = root / "data"
         (data / "enums").mkdir(parents=True)
         (data / "enums" / "zone.yaml").write_text(
-            "values:\n  west_ronfaure: 100\n  east_ronfaure: 101\n", encoding="utf-8"
+            "values:\n  west_ronfaure: 100\n  east_ronfaure: 101\n  nowhere: 70000\n  negative: -1\n",
+            encoding="utf-8",
         )
         west = data / "zones" / "west_ronfaure"
         west.mkdir(parents=True)
@@ -198,6 +257,8 @@ templates:
   Jaggedy-Eared_Jack:
     type: [notorious]
   Wild_Rabbit:
+    type: normal
+  Shade:
     type: normal
   Macro_Test:
     type: normal
@@ -211,6 +272,13 @@ spawns:
   1:
     template: Wild_Rabbit
     level: [1, 4]
+  8:
+    template: Wild_Rabbit
+  7:
+    template: Shade
+  99:
+    template: Wild_Rabbit
+    level: [-3, 9]
   3:
     template: Macro_Test
     level: 1
@@ -222,7 +290,14 @@ spawns:
     assert "Z\t101\tEast Ronfaure\n" in text
     assert "Z\t100\tWest Ronfaure\n" in text
     assert "M\t100\t1\t3\t5\t9\tJaggedy-Eared Jack\n" in text
-    assert "M\t100\t0\t1\t4\t1,2\tWild Rabbit\n" in text
+    # The spawn with no level does not drag the range to 0. The negative level is left out.
+    assert "M\t100\t0\t1\t4\t1,2,8\tWild Rabbit\n" in text
+    assert "M\t100\t0\t?\t?\t7\tShade\n" in text
+    assert "\t0\t4\t" not in text
+    assert "\t0\t0\t" not in text
+    assert "99" not in text
+    assert "70000" not in text
+    assert "Nowhere" not in text
     assert "Macro" not in text
     print("gen_gmdata: ok")
 

@@ -165,8 +165,11 @@ file, not committed (it is that server's data):
 python3 tools/gen_gmdata.py /path/to/land-sandboat --out gm-data.txt
 ```
 
-Put `gm-data.txt` in the client's data folder. On Android it is also read from `Download/gm-data.txt`. Without
-it the pickers say so and the id fields remain. After a dependency change, run
+Put `gm-data.txt` in the client's data folder. That folder is tried first. On Android it is also read from
+`Download/gm-data.txt` and `vana-thor/gm-data.txt`, which use the same All files access the game files already
+need. The file is read again at most once a minute, and only when its modified time or size changed, so adding
+or replacing it does not need a restart. A file over 8 MB is ignored. A malformed line is skipped. Without the
+file the pickers say so and the id fields remain. After a dependency change, run
 `tools/gen_crate_licenses.py` to refresh the crate licence list and texts.
 
 ## Testing on the device

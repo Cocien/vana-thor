@@ -60,11 +60,6 @@ pub enum Wid {
     Wiki(u8),
     Quest(u8),
     Web,
-    Mode(u8),
-    Pad,
-    Undo,
-    Clear,
-    Cand(u8),
     Close,
     Page(u8),
     /// A swipe suggestion on the preview line.
@@ -83,6 +78,14 @@ pub enum Wid {
     Spot(u8, u8),
     /// A recent name on the GM page.
     Pick(u8),
+    /// One row of a GM picker. The index is into the list that was drawn.
+    GmRow(u16),
+    /// The monster picker's zone button.
+    GmZone,
+    /// Leave the picker, or return from the zone list to the monsters.
+    GmBack,
+    /// "Type an id" or "Type a name" under a picker.
+    GmFallback,
     /// One row of a server menu (`!menu`, `!quest`, `!mission`) drawn over the companion.
     Prompt(u8),
     /// That menu's Back, which cancels.
@@ -145,8 +148,6 @@ pub struct FocusIn {
     /// More than one page shows the < and > buttons. The row count only sizes the card.
     pub help_pages: usize,
     pub search: bool,
-    pub write: bool,
-    pub ink: bool,
     /// Config Keyboard -> Android: the Keyboard tab shows the Android page (channels and Java's box), not keys.
     pub android: bool,
     pub sym: bool,
@@ -158,7 +159,6 @@ pub struct FocusIn {
     /// Recent names drawn on the GM page, at most 6.
     pub names: usize,
     pub quests: usize,
-    pub cands: usize,
     /// Swipe suggestions drawn on the preview line.
     pub swipes: usize,
     pub menu_scroll: f32,
@@ -182,6 +182,8 @@ pub struct FocusIn {
     pub picker: bool,
     /// The monster picker shows a zone button above the list.
     pub picker_zone: bool,
+    /// Rows in the picker list. The pad steps the ones on screen.
+    pub picker_rows: usize,
     /// Options in the server menu covering this page. Zero means the page's own controls.
     pub prompt: usize,
     /// Scroll of that menu, in layout px.
@@ -197,8 +199,6 @@ impl Default for FocusIn {
             help_rows: 4,
             help_pages: 1,
             search: false,
-            write: false,
-            ink: false,
             android: false,
             sym: false,
             external: false,
@@ -208,7 +208,6 @@ impl Default for FocusIn {
             chips: 4,
             names: 0,
             quests: 3,
-            cands: 0,
             swipes: 0,
             menu_scroll: 0.0,
             gear_scroll: 0.0,
@@ -226,6 +225,7 @@ impl Default for FocusIn {
             gm_tab: true,
             picker: false,
             picker_zone: false,
+            picker_rows: 0,
             prompt: 0,
             prompt_scroll: 0.0,
         }
@@ -603,7 +603,6 @@ pub fn commands(
     hold: &mut Hold,
     tab: u8,
     channel: u8,
-    write: bool,
     web: bool,
     dt_ms: u32,
 ) -> Vec<Cmd> {
@@ -666,7 +665,7 @@ pub fn commands(
     if edge(3) {
         out.push(Cmd::Activate);
     }
-    if tab == 4 && !write {
+    if tab == 4 {
         if edge(1) {
             out.push(Cmd::Backspace);
         }
@@ -676,8 +675,6 @@ pub fn commands(
         if edge(14) {
             out.push(Cmd::Send);
         }
-    } else if tab == 4 && edge(14) {
-        out.push(Cmd::Send);
     }
     let dir = if down(6) {
         Some(Dir::Up)
@@ -1050,37 +1047,35 @@ fn item_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
     }
 }
 
-fn key_area(layout: &ScreenLayout, page: &FocusIn) -> [f32; 4] {
-    if !page.ink {
-        return layout.body;
-    }
-    let (_, _, rest) = thor_logic::key_mode_row(layout);
-    rest
-}
-
 fn key_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
-    if page.ink {
-        let (keys, write, _) = thor_logic::key_mode_row(layout);
-        push(out, Wid::Mode(0), keys);
-        push(out, Wid::Mode(1), write);
-    }
     let area = if page.picker {
-        thor_logic::picker_split(key_area(layout, page), layout.target, layout.gap, page.picker_zone).keys
-    } else {
-        key_area(layout, page)
-    };
-    if page.write && page.ink {
-        let preview = thor_logic::keys_layout(layout, area, false, false, 0).preview;
-        let below = [area[0], preview[1] + preview[3], area[2], (area[1] + area[3] - preview[1] - preview[3]).max(1.0)];
-        let w = thor_logic::write_layout(below, layout.target, layout.gap, page.cands);
-        push(out, Wid::Pad, w.pad);
-        push(out, Wid::Undo, w.undo);
-        push(out, Wid::Clear, w.clear);
-        for (i, r) in w.cands.iter().enumerate() {
-            push(out, Wid::Cand(i as u8), *r);
+        let split = thor_logic::picker_split(layout.body, layout.target, layout.gap, page.picker_zone);
+        if split.zone[3] > 1.0 {
+            push(out, Wid::GmZone, split.zone);
         }
-        return;
-    }
+        let row_h = layout.target.max(1.0);
+        let scroll = page.list_scroll.max(0.0);
+        let mut y = split.list[1] - (scroll % row_h);
+        let bottom = split.list[1] + split.list[3];
+        for i in (scroll / row_h).floor() as usize..page.picker_rows {
+            if y >= bottom {
+                break;
+            }
+            let top = y.max(split.list[1]);
+            let h = (y + row_h - 1.0).min(bottom) - top;
+            if h > 1.0
+                && let Ok(id) = u16::try_from(i)
+            {
+                push(out, Wid::GmRow(id), [split.list[0], top, split.list[2], h]);
+            }
+            y += row_h;
+        }
+        push(out, Wid::GmBack, split.back);
+        push(out, Wid::GmFallback, split.fallback);
+        split.keys
+    } else {
+        layout.body
+    };
     if page.android {
         // The Android page: its channel buttons only. The box is Java's `EditText`; the companion keys and
         // chips are not drawn, so neither the pad nor a tap may reach them.
@@ -1271,30 +1266,19 @@ mod tests {
             for px in sizes() {
                 let layout = thor_logic::screen_layout(px, density);
                 for tab in 0..thor_logic::TAB_COUNT as u8 {
-                    let mut page = FocusIn { tab, ink: true, ..FocusIn::default() };
-                    if tab == 4 {
-                        page.write = false;
-                    }
+                    let mut page = FocusIn { tab, ..FocusIn::default() };
                     let ws = widgets(&layout, &page);
                     assert!(!ws.is_empty(), "no widgets tab {tab} {px:?} d={density}");
                     assert!(connected(&ws), "focus graph tab {tab} {px:?} d={density} n={}", ws.len());
                     assert_moves_forward(&ws, &format!("tab {tab} {px:?} d={density}"));
                     if tab == 4 {
-                        page.write = true;
-                        page.cands = 4;
-                        let ws = widgets(&layout, &page);
-                        assert!(connected(&ws), "write graph {px:?} d={density}");
-                        assert_moves_forward(&ws, &format!("write {px:?} d={density}"));
-                        // Config Keyboard -> Android: Keys / Write and the Android page's channels only.
-                        for ink in [true, false] {
-                            let android = FocusIn { tab, ink, android: true, ..FocusIn::default() };
-                            let ws = widgets(&layout, &android);
-                            assert!(!ws.iter().any(|w| matches!(w.id, Wid::Key(_) | Wid::Chip(_) | Wid::Swipe(_))));
-                            assert_eq!(ws.iter().filter(|w| matches!(w.id, Wid::Channel(_))).count(), 6);
-                            assert_eq!(ws.iter().any(|w| w.id == Wid::Mode(0)), ink);
-                            assert!(connected(&ws), "android graph {px:?} d={density} ink={ink}");
-                            assert_moves_forward(&ws, &format!("android {px:?} d={density} ink={ink}"));
-                        }
+                        // Config Keyboard -> Android: the Android page's channels only.
+                        let android = FocusIn { tab, android: true, ..FocusIn::default() };
+                        let ws = widgets(&layout, &android);
+                        assert!(!ws.iter().any(|w| matches!(w.id, Wid::Key(_) | Wid::Chip(_) | Wid::Swipe(_))));
+                        assert_eq!(ws.iter().filter(|w| matches!(w.id, Wid::Channel(_))).count(), 6);
+                        assert!(connected(&ws), "android graph {px:?} d={density}");
+                        assert_moves_forward(&ws, &format!("android {px:?} d={density}"));
                     }
                     if tab == thor_logic::CHAT_TAB {
                         page.chat_reply = true;
@@ -1336,42 +1320,22 @@ mod tests {
     fn chat_shoulders_leave_from_the_end_channels() {
         let axes = [0.0; 6];
         let mut hold = Hold::fresh();
-        let l1 = commands(&[8], &[], axes, &mut hold, thor_logic::CHAT_TAB, 0, false, false, 16);
+        let l1 = commands(&[8], &[], axes, &mut hold, thor_logic::CHAT_TAB, 0, false, 16);
         assert!(l1.contains(&Cmd::Tab(-1)), "{l1:?}");
         assert!(!l1.iter().any(|c| matches!(c, Cmd::Channel(_))));
         let mut hold = Hold::fresh();
-        let r1 = commands(
-            &[11],
-            &[],
-            axes,
-            &mut hold,
-            thor_logic::CHAT_TAB,
-            crate::client::thor_chat::BATTLE,
-            false,
-            false,
-            16,
-        );
+        let r1 =
+            commands(&[11], &[], axes, &mut hold, thor_logic::CHAT_TAB, crate::client::thor_chat::BATTLE, false, 16);
         assert!(r1.contains(&Cmd::Tab(1)), "{r1:?}");
         assert!(!r1.iter().any(|c| matches!(c, Cmd::Channel(_))));
         let mut hold = Hold::fresh();
-        let mid = commands(
-            &[11],
-            &[],
-            axes,
-            &mut hold,
-            thor_logic::CHAT_TAB,
-            crate::client::thor_chat::SAY,
-            false,
-            false,
-            16,
-        );
+        let mid = commands(&[11], &[], axes, &mut hold, thor_logic::CHAT_TAB, crate::client::thor_chat::SAY, false, 16);
         assert!(mid.contains(&Cmd::Channel(1)), "{mid:?}");
         let mut hold = Hold::fresh();
-        let back =
-            commands(&[8], &[], axes, &mut hold, thor_logic::CHAT_TAB, crate::client::thor_chat::SAY, false, false, 16);
+        let back = commands(&[8], &[], axes, &mut hold, thor_logic::CHAT_TAB, crate::client::thor_chat::SAY, false, 16);
         assert!(back.contains(&Cmd::Channel(-1)), "{back:?}");
         let mut hold = Hold::fresh();
-        let other = commands(&[11], &[], axes, &mut hold, 4, 0, false, false, 16);
+        let other = commands(&[11], &[], axes, &mut hold, 4, 0, false, 16);
         assert!(other.contains(&Cmd::Tab(1)), "{other:?}");
     }
 
@@ -1385,6 +1349,20 @@ mod tests {
         assert!(ws.iter().all(|w| matches!(w.id, Wid::Prompt(_) | Wid::PromptBack)));
         let at = |id| ws.iter().position(|w| w.id == id).unwrap();
         assert_eq!(ws[step(&ws, at(Wid::Prompt(0)), Dir::Down).unwrap()].id, Wid::Prompt(1));
+    }
+
+    #[test]
+    fn a_picker_row_zone_back_and_fallback_take_the_pad() {
+        let layout = thor_logic::screen_layout([1920, 1080], 2.5);
+        let page = FocusIn { tab: 4, picker: true, picker_zone: true, picker_rows: 6, ..FocusIn::default() };
+        let ws = widgets(&layout, &page);
+        assert!(ws.iter().any(|w| w.id == Wid::GmZone));
+        assert!(ws.iter().any(|w| w.id == Wid::GmRow(0)));
+        assert!(ws.iter().any(|w| w.id == Wid::GmBack));
+        assert!(ws.iter().any(|w| w.id == Wid::GmFallback));
+        assert!(connected(&ws), "picker graph");
+        let at = |id| ws.iter().position(|w| w.id == id).unwrap();
+        assert_eq!(ws[step(&ws, at(Wid::GmRow(0)), Dir::Down).unwrap()].id, Wid::GmRow(1));
     }
 
     #[test]

@@ -144,11 +144,6 @@ enum Kind {
     /// The Map tab's Auto Wide Scan button (Off / 15 s / 20 s).
     AutoScan,
     Status,
-    Pad,
-    Mode(u8),
-    Undo,
-    Clear,
-    Cand(u8),
     /// One of the three swipe suggestions.
     Swipe(u8),
     ChatTab(u8),
@@ -274,7 +269,7 @@ pub struct Model {
     chip_status_until: Option<std::time::Instant>,
     /// Layout size from the last frame, so the action row stays on the companion.
     layout_size: [f32; 2],
-    /// The line a chip tap just queued behind Enter. That Enter sends it without handwriting.
+    /// The line a chip tap just queued behind Enter. That Enter sends the command.
     /// Cleared once a game frame has drained `swkbd_out`, or when the line is edited.
     bare_line: Option<String>,
     /// How many times a game frame has drained `swkbd_out`, and that count when `bare_line` was set.
@@ -347,9 +342,6 @@ pub struct Model {
     pub(super) hand: bool,
     focus: Option<super::thor_focus::Wid>,
     web_focus: bool,
-    write: bool,
-    /// Config `thor_handwriting`. Off skips every ink path.
-    pub(super) handwriting: bool,
     /// Config `thor_gm_tab`. Off, the GM tab is not in the row.
     gm_tab: bool,
     /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
@@ -372,8 +364,7 @@ pub struct Model {
     under: Option<Kind>,
     /// Pointer id that owns `trail`. A different pointer cancels the swipe.
     swipe_ptr: i32,
-    /// Swipes kept while a handwriting word is still pending, in the order they were drawn.
-    /// Each one is inserted after that word commits. A later swipe does not replace an earlier one.
+    /// Swipes that could not be placed yet. A send drops them so they do not land on the next line.
     swipe_hold: Vec<Vec<String>>,
     /// The text last inserted for a swipe, including the trailing space.
     swipe_word: String,
@@ -382,34 +373,7 @@ pub struct Model {
     swipe_p: [f32; 2],
     swipe_a: [f32; 2],
     swipe_key: f32,
-    /// On the handwriting on->off edge. The Android frame calls `inkPause` and clears it.
-    pub(super) ink_pause: bool,
-    /// 0 unknown, 1 no Play services, 2 needs the model, 3 waiting for a network, 4 downloading, 5 ready.
-    pub(super) ink_state: u8,
-    /// Config `thor_ink_wifi`. State 3 is Wi-Fi when this is set, and any validated network when it is not.
-    ink_wifi: bool,
-    /// The one pending word. Committed whole, or left here.
-    ink_text: String,
-    /// Bytes of `ink_text` kept from a word that could not be committed. The rest is the live recognition.
-    live_from: usize,
-    cands: Vec<String>,
-    strokes: Vec<Vec<[f32; 2]>>,
-    live: Vec<[f32; 2]>,
-    inking: bool,
-    pad_rect: [f32; 4],
-    pub(super) recognize: bool,
-    pub(super) ink_want: bool,
-    /// One-shot: cancel the recognition that is in flight.
-    pub(super) ink_drop: bool,
-    /// Stays set after that cancel until the next finished stroke, so a late result cannot return.
-    pub(super) ink_hold: bool,
-    /// The current strokes have been sent for recognition and the result is not back yet.
-    ink_wait: bool,
-    /// Shown when a key is not applied because the word is still pending.
-    ink_note: &'static str,
-    /// A finished word that belongs to the chat line while a GM or camp prompt is open.
-    chat_word: String,
-    /// The companion screen is up. A pending word is not written into chat while it is down.
+    /// The companion screen is up.
     companion_up: bool,
     pub(super) wiki_key: Option<i32>,
     pub(super) wiki_scroll: [i32; 2],
@@ -437,6 +401,8 @@ pub struct Model {
     speed: i32,
     weather: i32,
     pending: Option<super::thor_page::Pending>,
+    /// Zone or monster name on the confirm button, when the pending id was picked from a list.
+    confirm_label: String,
     ask: Option<super::thor_page::Ask>,
     ask_text: String,
     /// Zone the monster picker lists. Set from the zone you are in when Spawn or Goto id opens.
@@ -445,6 +411,8 @@ pub struct Model {
     mob_spawn: bool,
     /// The zone list is choosing `mob_zone`, not sending `!zone`.
     zone_for_mob: bool,
+    /// The rows last drawn. A tap resolves against this list, not a fresh read of who is in the zone.
+    pick_rows: Vec<PickChoice>,
     /// The tab the open prompt was asked from (a prompt over a prompt keeps the first one's).
     ask_from: u8,
     page_max: f32,
@@ -471,78 +439,17 @@ pub struct Model {
     reclaim_n: u32,
 }
 
-/// What a commit of the pending word did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InkCommit {
-    /// The word is in the line, or there was nothing to add.
-    Done,
-    /// The word does not fit, or recognition is still running. Do not send. Nothing was cleared.
-    Hold,
-    /// Search, tell, no world, or the companion is off. The word stays. The typed line may still send.
-    Skip,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Decide {
-    Done,
-    Hold,
-    Skip,
-    Insert,
-}
-
-/// The same filtering a chat-line text event applies before `fep::insert`.
-fn filter_ink(text: &str, fep_open: bool, space_open: bool) -> String {
-    let t = if space_open { text.strip_prefix(' ').unwrap_or(text) } else { text };
-    t.chars().filter(|c| !c.is_control() && !(fep_open && *c == ' ')).collect()
-}
-
-/// Events before the first pressed Enter, and that Enter plus everything after it.
-/// The game's Enter must not apply characters that were queued after it.
-fn split_before_enter(queued: Vec<egui::Event>) -> (Vec<egui::Event>, Vec<egui::Event>) {
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    let mut seen = false;
-    for ev in queued {
-        let enter = matches!(ev, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. });
-        if seen || enter {
-            seen = true;
-            after.push(ev);
-        } else {
-            before.push(ev);
-        }
-    }
-    (before, after)
-}
-
-/// Events appended after `already` were pushed behind a queue that may already hold Enter.
-/// They belong in front of that queue, as `insert_pending` places a handwriting word.
-fn insert_ahead_of_enter(queued: &mut Vec<egui::Event>, already: usize) {
-    if already == 0 || already >= queued.len() {
-        return;
-    }
-    let appended = queued.split_off(already);
-    let rest = std::mem::take(queued);
-    queued.extend(appended);
-    queued.extend(rest);
-}
-
-/// Whether `fep::insert` would take `text` whole. The line is put back either way.
-fn line_fits(world: &mut super::World, text: &str) -> bool {
-    let snap = (world.chat_input.clone(), world.chat_caret, world.chat_anchor, world.space_open);
-    let ok = super::fep::insert(world, text);
-    (world.chat_input, world.chat_caret, world.chat_anchor, world.space_open) = snap;
-    ok
-}
-
 /// Camps/GM status while a queued say waits for the player to finish their chat line.
 const WAIT_TYPING: &str = "Waiting: chat line open";
 
+#[derive(Clone)]
 enum PickAct {
     Zone(u16),
     Mob { spawn: bool, id: u32 },
     Name { bring: bool, name: String },
 }
 
+#[derive(Clone)]
 struct PickChoice {
     label: String,
     nm: bool,
@@ -634,8 +541,6 @@ impl Model {
             hand: false,
             focus: None,
             web_focus: false,
-            write: false,
-            handwriting: false,
             gm_tab: false,
             swipe: true,
             android_kb: false,
@@ -655,23 +560,6 @@ impl Model {
             swipe_p: [0.0; 2],
             swipe_a: [0.0; 2],
             swipe_key: 16.0,
-            ink_pause: false,
-            ink_state: 0,
-            ink_wifi: true,
-            ink_text: String::new(),
-            live_from: 0,
-            cands: Vec::new(),
-            strokes: Vec::new(),
-            live: Vec::new(),
-            inking: false,
-            pad_rect: [0.0; 4],
-            recognize: false,
-            ink_want: false,
-            ink_drop: false,
-            ink_hold: false,
-            ink_wait: false,
-            ink_note: "",
-            chat_word: String::new(),
             companion_up: false,
             wiki_key: None,
             wiki_scroll: [0; 2],
@@ -695,11 +583,13 @@ impl Model {
             speed: 0,
             weather: 0,
             pending: None,
+            confirm_label: String::new(),
             ask: None,
             ask_text: String::new(),
             mob_zone: 0,
             mob_spawn: false,
             zone_for_mob: false,
+            pick_rows: Vec::new(),
             ask_from: super::thor_logic::GM_TAB,
             page_max: 0.0,
             server_menu: false,
@@ -740,25 +630,12 @@ impl Model {
         h ^= (self.gear_scroll as u32) as u64 ^ ((self.bag_scroll as u32) as u64) << 8;
         h ^= (self.status_scroll as u32) as u64;
         h ^= (self.menu_scroll as u32) as u64 ^ (self.key_scroll as u32 as u64) << 8;
-        h ^= (self.write as u64) << 21 ^ (self.web_focus as u64) << 22 ^ self.ink_state as u64;
-        h ^= (self.ink_wifi as u64) << 24;
+        h ^= (self.web_focus as u64) << 22;
         h ^= (self.android_kb as u64) << 25;
         h ^= (self.ime_note.len() as u64) << 26 ^ (self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64) << 34;
-        h ^= (self.handwriting as u64) << 23 ^ self.ink_note.len() as u64;
         h ^= (self.gm_tab as u64) << 33;
-        h ^= self.ink_text.len() as u64
-            ^ (self.cands.len() as u64) << 8
-            ^ self.strokes.len() as u64
-            ^ self.live.len() as u64;
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
-        if self.ink_state == 4 {
-            let phase = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() / 200)
-                .unwrap_or(0);
-            h ^= phase as u64;
-        }
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
         h ^= self.chat.bits();
         h ^= self.camp.spots.len() as u64 ^ (self.camp.status.len() as u64) << 8;
@@ -767,6 +644,10 @@ impl Model {
         h ^= self.ask_text.len() as u64 ^ self.camp_name.len() as u64;
         h ^= self.camp_lo as u64 ^ (self.camp_hi as u64) << 8;
         h ^= (self.pending.is_some() as u64) ^ (self.ask.is_some() as u64) << 1;
+        h ^= (self.server_menu as u64) << 41;
+        h ^= self.gm_menu_n as u64;
+        h ^= self.gm_menu_scroll.to_bits() as u64;
+        h ^= self.gm_menu_cursor as u64;
         h ^= self.mob_zone as u64 ^ (self.zone_for_mob as u64) << 20 ^ (self.mob_spawn as u64) << 21;
         h ^= match self.ask {
             Some(super::thor_page::Ask::Zones) => 3,
@@ -1080,9 +961,6 @@ impl Model {
         // Ink and the swipe trail see the sample. A pinch that starts on it is not also a drag.
         if is_primary && click && self.pinch.is_none() {
             let p = thor_logic::to_layout(pos, screen, layout);
-            if self.inking {
-                self.push_live(p);
-            }
             if self.swiping {
                 self.push_trail_point(p, now);
                 self.under = self.hit(p);
@@ -1125,13 +1003,6 @@ impl Model {
             None
         };
         let Some(prev) = prev else {
-            // A stroke left open with no contact (the finger was already gone) still closes.
-            if self.inking && self.primary.is_none() {
-                self.push_live(thor_logic::to_layout(pos, screen, layout));
-                self.close_live_stroke();
-                self.inking = false;
-                self.press = None;
-            }
             self.end_pinch_if_broken();
             return;
         };
@@ -1177,17 +1048,11 @@ impl Model {
 
     fn on_cancel(&mut self) {
         self.stop_fling();
-        if self.inking {
-            self.close_live_stroke();
-        }
-        self.inking = false;
         self.clear_pointer();
     }
 
-    /// The surface is dropped and rebuilt, and the finger is still down. Drop the partial stroke.
+    /// The surface is dropped and rebuilt, and the finger is still down.
     pub(super) fn abandon(&mut self) {
-        self.live.clear();
-        self.inking = false;
         self.clear_pointer();
     }
 
@@ -1211,8 +1076,6 @@ impl Model {
 
     /// The pen replaces every finger. The finger's stroke is dropped, not recognised.
     fn stylus_takes_over(&mut self) {
-        self.live.clear();
-        self.inking = false;
         self.press = None;
         self.swiping = false;
         self.clear_trail();
@@ -1240,8 +1103,6 @@ impl Model {
         let palms: Vec<i32> = self.contacts.iter().filter(|(_, c)| !is_stylus(c.tool)).map(|(id, _)| *id).collect();
         for id in palms {
             if self.primary == Some(id) {
-                self.live.clear();
-                self.inking = false;
                 self.press = None;
                 self.primary = None;
                 self.down_at = None;
@@ -1257,7 +1118,7 @@ impl Model {
         &mut self,
         id: i32,
         pos: [f32; 2],
-        tool: u8,
+        _tool: u8,
         layout: [u32; 2],
         screen: [u32; 2],
         now: std::time::Instant,
@@ -1275,25 +1136,9 @@ impl Model {
         self.chip_status_until = None;
         let p = thor_logic::to_layout(pos, screen, layout);
         // Inventory is here, so an item row is the slot and not an empty press.
-        let resolved = self.resolve(p, screen, w);
-        // After a tab or Write in this batch, the pad rectangle from the last paint is the old page.
-        let on_pad = if self.hits_stale {
-            resolved == Some(Kind::Pad)
-        } else {
-            self.handwriting && self.write && self.tab == 4 && in_rect(p, self.pad_rect)
-        };
-        let palm = on_pad && self.stylus_held() && !is_stylus(tool);
-        if on_pad && !palm {
-            self.press = Some(Kind::Pad);
-            self.inking = true;
-            self.live = vec![p];
-        } else if palm {
-            self.press = Some(Kind::Pad);
-        } else {
-            self.press = resolved;
-            self.swipe_ptr = id;
-            self.arm_swipe(p, now);
-        }
+        self.press = self.resolve(p, screen, w);
+        self.swipe_ptr = id;
+        self.arm_swipe(p, now);
         self.chip_cmd = match self.press {
             Some(kind @ (Kind::Recent(_) | Kind::Pin(_))) => {
                 self.painted_cmd(kind).or_else(|| self.chip_text(Some(kind)))
@@ -1317,11 +1162,7 @@ impl Model {
         cfg: &mut crate::config::Config,
     ) {
         let key = self.press.is_some_and(keyboard_key);
-        if self.inking {
-            self.close_live_stroke();
-            self.inking = false;
-            self.press = None;
-        } else if self.held_chip().is_some() {
+        if self.held_chip().is_some() {
             // A second finger is not this chip's lift. Sending here would run the command under a palm.
             self.swiping = false;
             self.clear_trail();
@@ -1359,13 +1200,6 @@ impl Model {
         cfg: &mut crate::config::Config,
     ) {
         let p = thor_logic::to_layout(pos, screen, layout);
-        if self.inking {
-            self.push_live(p);
-            self.close_live_stroke();
-            self.inking = false;
-            self.press = None;
-            return;
-        }
         if self.swiping {
             self.push_trail_point(p, now);
             if self.finish_swipe(true, moved, w.as_deref_mut()) {
@@ -1437,22 +1271,6 @@ impl Model {
         let kind = self.press.take().or_else(|| self.resolve(p, screen, w.as_deref()));
         if let Some(kind) = kind {
             self.act(kind, w, span);
-        }
-    }
-
-    fn close_live_stroke(&mut self) {
-        if self.live.len() == 1 {
-            let p = self.live[0];
-            self.live.push([p[0] + 0.5, p[1]]);
-        }
-        if self.live.len() >= 2 {
-            if self.strokes.len() >= 32 {
-                self.strokes.remove(0);
-            }
-            self.strokes.push(std::mem::take(&mut self.live));
-            self.arm_recognize();
-        } else {
-            self.live.clear();
         }
     }
 
@@ -1533,10 +1351,6 @@ impl Model {
     }
 
     fn stop_for_pinch(&mut self) {
-        if self.inking {
-            self.close_live_stroke();
-            self.inking = false;
-        }
         self.swiping = false;
         self.clear_trail();
         self.press = None;
@@ -1629,7 +1443,6 @@ impl Model {
             &mut self.hold,
             self.tab,
             self.chat.tab,
-            self.write,
             self.web_focus,
             dt_ms,
         );
@@ -1717,8 +1530,8 @@ impl Model {
             self.search_on = false;
             return false;
         }
-        if self.write {
-            self.write = false;
+        if self.picker_open() || matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)) {
+            self.picker_back();
             return false;
         }
         if self.menu_open {
@@ -1827,8 +1640,6 @@ impl Model {
         } else if self.tab == 5 && self.search_on {
             let wiki = thor_logic::wiki_layout(layout, self.links.len(), true, false);
             (wiki.keys.unwrap_or(layout.body), true)
-        } else if self.ink_on() {
-            (thor_logic::key_mode_row(layout).2, false)
         } else {
             (layout.body, false)
         };
@@ -1841,12 +1652,6 @@ impl Model {
         let placed = thor_logic::keys_layout(layout, area, search, self.sym, chips);
         let (id, _) = placed.keys.get(index as usize)?;
         Some(key_kind(*id, self.shift || self.caps))
-    }
-
-    fn push_live(&mut self, p: [f32; 2]) {
-        if self.live.last().is_none_or(|q| (q[0] - p[0]).abs() > 0.2 || (q[1] - p[1]).abs() > 0.2) {
-            self.live.push(p);
-        }
     }
 
     /// A finger drag. Lists, the keyboard, and the map all read it. The picture is drawn at
@@ -1863,7 +1668,8 @@ impl Model {
         if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
-            } else if self.picker_open() && matches!(self.press, Some(Kind::List)) {
+            } else if self.picker_open() && matches!(self.press, Some(Kind::List | Kind::GmRow(_))) {
+                // A drag that started on a row scrolls the list. The lift is a tap only when it did not move.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
             } else if matches!(self.tab, super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB)
                 && matches!(self.press, None | Some(Kind::List))
@@ -2310,7 +2116,6 @@ impl Model {
             self.forget_bare();
         }
         let Some(world) = w.as_deref_mut() else { return };
-        self.drop_ink();
         self.tell = None;
         // The command replaces the line. An open auto-translate list would eat Enter, and keys
         // already queued would land on the command before it is sent.
@@ -2321,7 +2126,6 @@ impl Model {
         world.chat_anchor = None;
         world.typing = true;
         if send {
-            // Enter on Android folds in a pending handwriting word. This line is the command alone.
             self.key(Some(world), egui::Key::Enter);
         }
     }
@@ -2361,9 +2165,6 @@ impl Model {
         self.chat.find = false;
         self.web_focus = false;
         self.map_pan = [0.0; 2];
-        if t != 4 {
-            self.write = false;
-        }
         if t != 5 {
             self.wiki_url = None;
         }
@@ -2434,14 +2235,8 @@ impl Model {
             }
             Kind::Channel(c) => {
                 self.hits_stale = true;
-                if self.ask.is_some() {
-                    self.ink_text.clear();
-                    self.live_from = 0;
-                    self.clear_pad();
-                }
                 self.ask = None;
                 self.ask_text.clear();
-                self.restore_chat_word();
                 self.discard_swipe();
                 self.channel = c;
                 self.sym = false;
@@ -2547,20 +2342,6 @@ impl Model {
                     self.scan_note = Some(std::time::Instant::now() + ms);
                 }
             }
-            Kind::Mode(1) => {
-                self.hits_stale = true;
-                // No model probe and no download until Write is opened, and only while the beta is on.
-                self.write = self.handwriting && self.ink_state != 1;
-                if self.write && self.ink_state != 5 {
-                    self.ink_want = true;
-                }
-            }
-            Kind::Mode(0) => {
-                self.hits_stale = true;
-                self.write = false;
-            }
-            Kind::Undo => self.undo_stroke(),
-            Kind::Clear => self.clear_ink(),
             Kind::Swipe(i) => self.replace_swipe(w, i),
             Kind::Gm(id) => self.press_gm(w, id),
             Kind::GmRow(i) => {
@@ -2576,11 +2357,13 @@ impl Model {
                         super::gmtell::choose(world, Some(i as usize));
                     }
                 }
+                self.clear_menu_touch();
             }
             Kind::MenuBack => {
                 if let Some(world) = w.as_deref_mut() {
                     super::gmtell::choose(world, None);
                 }
+                self.clear_menu_touch();
             }
             Kind::Camp(id) => {
                 #[cfg(feature = "dev-tools")]
@@ -2595,29 +2378,8 @@ impl Model {
                 let _ = (i, action, &mut w);
             }
             Kind::Pick(i) => self.pick_name(i),
-            Kind::Cand(i) => {
-                if let Some(t) = self.cands.get(i as usize).cloned() {
-                    self.ink_text.truncate(self.live_from);
-                    self.ink_text.push_str(&t);
-                    self.ink_drop = true;
-                    self.ink_wait = false;
-                    match self.commit_ink(w, true) {
-                        // A swipe flushed after the handwriting word keeps the chips it just set.
-                        // `insert_pending` already dropped the offer that belonged to the old line.
-                        InkCommit::Done => {}
-                        // The line cannot take the word. Strokes stay, so it can be tried again.
-                        InkCommit::Hold => self.ink_hold = true,
-                        // Search, tell, no world, or the companion is off. The word stays, and the next
-                        // stroke's recognition is appended to it. The chat line did not change.
-                        InkCommit::Skip => {
-                            self.live_from = self.ink_text.len();
-                            self.clear_pad();
-                        }
-                    }
-                }
-            }
             Kind::ChipEdit | Kind::ChipPinToggle | Kind::ChipDismiss | Kind::ChipUndoPin => {}
-            Kind::List | Kind::Zoom(_) | Kind::Status | Kind::Pad | Kind::Mode(_) => {}
+            Kind::List | Kind::Zoom(_) | Kind::Status => {}
         }
     }
 
@@ -2639,7 +2401,7 @@ impl Model {
         self.swiping = false;
         self.clear_trail();
         // A keyboard that scrolls keeps the drag for scrolling: no swipe there.
-        if !self.swipe || self.sym || self.keys_overflow || (self.write && self.ink_on()) {
+        if !self.swipe || self.sym || self.keys_overflow {
             return;
         }
         let Some(Kind::Char(ch)) = self.press else { return };
@@ -2658,15 +2420,13 @@ impl Model {
         self.swipe_word.clear();
     }
 
-    /// The game is sending the line and handwriting is not part of it. Chips and a swipe still
-    /// waiting would otherwise show up on the next line.
+    /// The game is sending the line. Chips and a swipe still waiting would show up on the next line.
     pub(super) fn drop_swipe_for_send(&mut self) {
         self.clear_swipe_offer();
         self.swipe_hold.clear();
     }
 
-    /// Game Enter never reaches `commit_pending` when handwriting is off. Search and a tell name
-    /// are not that send, so they keep the swipe the same way `commit_pending` does.
+    /// Game Enter is sending the chat line. Search and a tell name are not that send, so they keep the swipe.
     pub(super) fn drop_swipe_for_game_enter(&mut self) {
         if self.tell.is_none() && !self.typing_search() {
             self.drop_swipe_for_send();
@@ -2709,7 +2469,7 @@ impl Model {
         true
     }
 
-    fn insert_swipe(&mut self, mut w: Option<&mut super::World>, words: Vec<String>) {
+    fn insert_swipe(&mut self, w: Option<&mut super::World>, words: Vec<String>) {
         if self.ask.is_some() {
             self.discard_swipe();
             return;
@@ -2717,63 +2477,7 @@ impl Model {
         if words.is_empty() {
             return;
         }
-        // Recognition is still running. Keep the words and insert them once that word commits.
-        if self.swipe_waits_for_ink() {
-            self.swipe_hold.push(words);
-            self.ink_note = self.hold_note();
-            return;
-        }
-        // A key commits the pending word first, or waits. A swipe is the same kind of key.
-        // A word that does not fit is the same wait: the decoded words stay until it commits.
-        if !self.prepare_line_key(w.as_deref_mut()) {
-            self.swipe_hold.push(words);
-            return;
-        }
         self.place_swipe(w, words);
-    }
-
-    /// Handwriting is on a chat line and the word cannot be committed yet.
-    fn swipe_waits_for_ink(&self) -> bool {
-        if !self.handwriting || self.typing_search() || self.finding() || self.tell.is_some() {
-            return false;
-        }
-        matches!(self.decide(true), Decide::Hold)
-    }
-
-    fn flush_swipe_hold(&mut self, w: Option<&mut super::World>, own: bool) {
-        if self.swipe_hold.is_empty() {
-            return;
-        }
-        let queued = std::mem::take(&mut self.swipe_hold);
-        // The handwriting word is already in the line. The game's Enter sends `chat_input` before this
-        // frame's queue is read again, so each swipe has to be in the line now, not only queued behind it.
-        match w {
-            Some(world) => {
-                let chat = !self.typing_search() && self.tell.is_none();
-                for words in queued {
-                    // Apply what is already ahead of a leftover Enter, then put this swipe in
-                    // front of that Enter. Appending would land the word on the next line.
-                    if chat {
-                        self.flush_queued(world);
-                    }
-                    let already = world.swkbd_out.len();
-                    self.place_swipe(Some(world), words);
-                    if chat {
-                        insert_ahead_of_enter(&mut world.swkbd_out, already);
-                        self.flush_queued(world);
-                    }
-                }
-                // Game Enter closed the line before this commit. Putting the swipe in must not open it again.
-                if chat && !own {
-                    world.typing = false;
-                }
-            }
-            None => {
-                for words in queued {
-                    self.place_swipe(None, words);
-                }
-            }
-        }
     }
 
     fn clear_trail(&mut self) {
@@ -2848,24 +2552,8 @@ impl Model {
         }
     }
 
-    fn replace_swipe(&mut self, mut w: Option<&mut super::World>, i: u8) {
-        // A chip is a key. Search, tell, and handwriting off do not take the pending word.
-        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
-            self.apply_swipe_alt(w, i);
-            return;
-        }
-        // Recognition still running, or the word does not fit: the chip is not applied.
-        if self.line_key_waits(w.as_deref_mut()) {
-            self.ink_note = self.hold_note();
-            return;
-        }
-        // Swap while the swipe word is still the suffix. Committing first appends the handwriting
-        // word, the line no longer ends with the swipe, and the alternate never lands.
-        self.apply_swipe_alt(w.as_deref_mut(), i);
-        match self.commit_ink(w, true) {
-            InkCommit::Hold => self.ink_note = self.hold_note(),
-            _ => self.ink_note = "",
-        }
+    fn replace_swipe(&mut self, w: Option<&mut super::World>, i: u8) {
+        self.apply_swipe_alt(w, i);
     }
 
     fn apply_swipe_alt(&mut self, w: Option<&mut super::World>, i: u8) {
@@ -3086,16 +2774,12 @@ impl Model {
         }
     }
 
-    /// A key or a space. The pending word goes into the line first. A word that is not ready is left,
-    /// and this key is not applied.
-    fn type_user_char(&mut self, mut w: Option<&mut super::World>, ch: char) {
+    /// A key or a space.
+    fn type_user_char(&mut self, w: Option<&mut super::World>, ch: char) {
         if self.ask.is_some() {
             self.push_ask(ch);
             // One-shot Shift. Leaving it down would capitalise the rest of the name.
             self.shift = false;
-            return;
-        }
-        if !self.prepare_line_key(w.as_deref_mut()) {
             return;
         }
         self.type_char(w, ch);
@@ -3140,7 +2824,7 @@ impl Model {
         self.shift = false;
     }
 
-    fn backspace(&mut self, mut w: Option<&mut super::World>) {
+    fn backspace(&mut self, w: Option<&mut super::World>) {
         self.forget_bare();
         if self.ask.is_some() {
             self.ask_text.pop();
@@ -3164,325 +2848,31 @@ impl Model {
             self.clear_swipe_offer();
             return;
         }
-        if !self.prepare_line_key(w.as_deref_mut()) {
-            return;
-        }
         self.clear_swipe_offer();
         self.key(w, egui::Key::Backspace);
-    }
-
-    /// True when `prepare_line_key` would hold: the word is still being recognised, or it does not fit.
-    /// This does not commit. A chip uses it so the swipe word can be rewritten before the insert.
-    fn line_key_waits(&self, w: Option<&mut super::World>) -> bool {
-        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
-            return false;
-        }
-        let Some(world) = w else { return false };
-        match self.decide(true) {
-            Decide::Hold => true,
-            Decide::Insert => {
-                let text = filter_ink(&self.ink_text, world.fep.is_some(), world.space_open);
-                !text.is_empty() && !line_fits(world, &text)
-            }
-            _ => false,
-        }
-    }
-
-    /// Commits a pending word before a key, space or backspace. False: the key is not applied.
-    fn prepare_line_key(&mut self, w: Option<&mut super::World>) -> bool {
-        if self.typing_search() || self.finding() || self.tell.is_some() || !self.handwriting {
-            return true;
-        }
-        match self.commit_ink(w, true) {
-            InkCommit::Hold => {
-                self.ink_note = self.hold_note();
-                false
-            }
-            _ => {
-                self.ink_note = "";
-                true
-            }
-        }
-    }
-
-    fn hold_note(&self) -> &'static str {
-        if !self.dispatch_ready() && (self.inking || !self.strokes.is_empty()) && !self.ink_wait {
-            "Model not ready."
-        } else if self.ink_wait || self.inking {
-            "Wait for the word."
-        } else {
-            "That word does not fit."
-        }
-    }
-
-    fn download_note(&self) -> &'static str {
-        match self.ink_state {
-            3 if self.ink_wifi => "Waiting for Wi-Fi to download handwriting.",
-            3 => "Waiting for a network to download handwriting.",
-            4 => "Downloading handwriting model…",
-            0 | 2 => "Handwriting model downloads on first use.",
-            _ => "",
-        }
-    }
-
-    /// Puts the pending word into the chat line. `own` is a companion commit (a candidate, a key, Enter on
-    /// the pad): that opens the line. The game's Enter passes false and does not change `typing`.
-    fn commit_ink(&mut self, mut w: Option<&mut super::World>, own: bool) -> InkCommit {
-        // A Goto / Bring / id / camp-name prompt is open. The word belongs in that field.
-        // A stroke still being recognised stays on the pad: dropping it here would also let the
-        // game's Enter send the chat line while the word is still in flight.
-        if self.ask.is_some() {
-            if self.ask_ink_pending() {
-                return InkCommit::Hold;
-            }
-            self.take_ink_for_ask();
-            return InkCommit::Skip;
-        }
-        let has_world = w.is_some();
-        let inserted = match w.as_deref_mut() {
-            Some(world) if matches!(self.decide(true), Decide::Insert) => self.insert_pending(world, own),
-            _ => false,
-        };
-        let result = self.finish_commit(has_world, inserted);
-        // The handwriting word is in the line (or there was nothing to add). The parked swipe follows it.
-        if result == InkCommit::Done {
-            self.flush_swipe_hold(w, own);
-        }
-        result
-    }
-
-    /// Nothing to add, recognition still running, not chat-write, or the word is ready to insert.
-    fn decide(&self, has_world: bool) -> Decide {
-        // The beta is off: ink is not part of the line, and it does not hold Enter.
-        if !self.handwriting {
-            return Decide::Done;
-        }
-        // Search, tell, no world, and a companion that is off never take the word. Recognition
-        // still running is not a reason to hold the send in those states: the word is not part of the line.
-        if !has_world || !self.companion_up || self.typing_search() || self.finding() || self.tell.is_some() {
-            return if self.ink_text.is_empty() && !self.ink_wait && !self.inking && self.strokes.is_empty() {
-                Decide::Done
-            } else {
-                Decide::Skip
-            };
-        }
-        // Strokes drawn before the model can take them stay on this line. They are not recognised
-        // into whatever the player types next.
-        if !self.dispatch_ready() && (self.inking || !self.strokes.is_empty()) && !self.ink_wait {
-            return Decide::Hold;
-        }
-        if self.ink_wait || self.inking {
-            return Decide::Hold;
-        }
-        if self.ink_text.is_empty() {
-            return Decide::Done;
-        }
-        Decide::Insert
-    }
-
-    /// `fits` is `fep::insert`'s result for the whole word. A false result clears nothing.
-    fn finish_commit(&mut self, has_world: bool, fits: bool) -> InkCommit {
-        match self.decide(has_world) {
-            Decide::Done => InkCommit::Done,
-            Decide::Hold => InkCommit::Hold,
-            Decide::Skip => InkCommit::Skip,
-            Decide::Insert if fits => {
-                self.accept_clear();
-                InkCommit::Done
-            }
-            Decide::Insert => InkCommit::Hold,
-        }
-    }
-
-    /// The chat line's text path: drop a leading space just after the line opens, and spaces while the
-    /// candidate list is open. Characters already in `swkbd_out` are applied first. The word then goes
-    /// through that same queue and is applied before this returns, so Enter still sees it, and it cannot
-    /// land ahead of a character that was already waiting. `own` opens the line. The game's Enter does not.
-    fn insert_pending(&mut self, world: &mut super::World, own: bool) -> bool {
-        // The chat line's own queue only. A companion commit while the line is closed leaves a window
-        // field's characters queued. The game's Enter just cleared `typing`; flush then, unless some
-        // other field is open and those characters belong to it.
-        let flush = world.typing || (!own && !super::text_field_open(world));
-        if flush {
-            self.flush_queued(world);
-        }
-        let text = filter_ink(&self.ink_text, world.fep.is_some(), world.space_open);
-        if text.is_empty() {
-            world.space_open = false;
-            return true;
-        }
-        if !line_fits(world, &text) {
-            return false;
-        }
-        // The word is about to join the line, so chips for the previous suffix no longer match.
-        self.clear_swipe_offer();
-        // `text` is already filtered, including one leading space. The apply below must not strip another.
-        world.space_open = false;
-        if flush {
-            // The word goes through the same queue, ahead of a leftover Enter, and is applied before return
-            // so this Enter still sees it.
-            let rest = std::mem::take(&mut world.swkbd_out);
-            world.swkbd_out.push(egui::Event::Text(text));
-            world.swkbd_out.extend(rest);
-            self.flush_queued(world);
-        } else {
-            self.apply_queued_text(world, &text);
-        }
-        if own {
-            world.typing = true;
-        }
-        true
-    }
-
-    /// Typed characters and backspaces waiting in `swkbd_out`, through the same filter as the chat line.
-    /// Anything else (Enter) stays queued, after the text this applies.
-    fn flush_queued(&mut self, world: &mut super::World) {
-        let queued = std::mem::take(&mut world.swkbd_out);
-        let (before, after) = split_before_enter(queued);
-        let mut kept = Vec::new();
-        for ev in before {
-            match ev {
-                egui::Event::Text(t) | egui::Event::Paste(t) => self.apply_queued_text(world, &t),
-                egui::Event::Key { key: egui::Key::Backspace, pressed: true, .. } => self.erase_queued(world, true),
-                egui::Event::Key { key: egui::Key::Delete, pressed: true, .. } => self.erase_queued(world, false),
-                egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: false, .. } => {}
-                other => kept.push(other),
-            }
-        }
-        kept.extend(after);
-        world.swkbd_out = kept;
-    }
-
-    /// Backspace and Delete. The open auto-translate list takes them; they do not delete a chat character then.
-    fn erase_queued(&mut self, world: &mut super::World, back: bool) {
-        let key = if back { egui::Key::Backspace } else { egui::Key::Delete };
-        if world.fep.is_some() && super::fep::key(world, key, false) {
-            return;
-        }
-        world.line_hist.edited();
-        super::fep::erase(world, back);
-    }
-
-    fn apply_queued_text(&mut self, world: &mut super::World, raw: &str) {
-        let t = filter_ink(raw, world.fep.is_some(), std::mem::take(&mut world.space_open));
-        if t.is_empty() {
-            return;
-        }
-        if super::fep::insert(world, &t) {
-            world.line_hist.edited();
-        }
-    }
-
-    fn accept_clear(&mut self) {
-        self.ink_text.clear();
-        self.live_from = 0;
-        self.ink_wait = false;
-        self.clear_pad();
-    }
-
-    fn clear_pad(&mut self) {
-        self.strokes.clear();
-        self.live.clear();
-        self.inking = false;
-        self.cands.clear();
-        self.ink_drop = true;
-        self.ink_hold = true;
-    }
-
-    fn drop_ink(&mut self) {
-        let _ = self.take_pending_ink();
-    }
-
-    /// Drops the pending word on purpose (a chip replaces the line). A recognition still running is cancelled.
-    pub(super) fn take_pending_ink(&mut self) -> String {
-        // A swipe waiting on this word goes with it. Left queued, the next commit flushes it
-        // into a later line. This includes the early return below, when the pad is already empty.
-        self.swipe_hold.clear();
-        let text = std::mem::take(&mut self.ink_text);
-        self.live_from = 0;
-        self.ink_wait = false;
-        if text.is_empty() && self.strokes.is_empty() && self.cands.is_empty() && self.live.is_empty() && !self.inking {
-            return text;
-        }
-        self.clear_pad();
-        text
-    }
-
-    /// The game's Enter. False keeps the line open: the word does not fit, or recognition is still running.
-    /// Search, tell, no world, and a companion that is off leave the word and still let the typed line send.
-    pub(super) fn commit_pending(&mut self, w: Option<&mut super::World>) -> bool {
-        match self.commit_ink(w, false) {
-            InkCommit::Hold => {
-                self.ink_note = self.hold_note();
-                false
-            }
-            InkCommit::Done | InkCommit::Skip => {
-                self.ink_note = "";
-                // The game's Enter is about to send the line and clear it. Chips for that line go with it.
-                // A swipe that was still waiting (Skip) must not land on the next line.
-                // A tell name is not this send. Search is not the chat line either.
-                if self.tell.is_none() && !self.typing_search() {
-                    self.clear_swipe_offer();
-                    self.swipe_hold.clear();
-                }
-                true
-            }
-        }
     }
 
     pub(super) fn note_screen(&mut self, up: bool) {
         self.companion_up = up;
     }
 
-    fn undo_stroke(&mut self) {
-        self.live.clear();
-        self.inking = false;
-        self.strokes.pop();
-        if self.strokes.is_empty() {
-            self.ink_text.truncate(self.live_from);
-            self.cands.clear();
-            self.ink_drop = true;
-            self.ink_hold = true;
-            self.ink_wait = false;
-            self.recognize = false;
-        } else {
-            // A new recognition, same as a new stroke: a held candidate must not swallow this result.
-            self.arm_recognize();
-        }
-    }
-
-    fn clear_ink(&mut self) {
-        self.strokes.clear();
-        self.live.clear();
-        self.inking = false;
-        self.ink_text.clear();
-        self.live_from = 0;
-        self.cands.clear();
-        self.ink_drop = true;
-        self.ink_hold = true;
-        self.ink_wait = false;
-    }
-
     fn enter(&mut self, mut w: Option<&mut super::World>) {
         if self.ask.is_some_and(super::thor_page::picker_ask) {
-            if self.ask_ink_pending() {
-                self.ink_note = self.hold_note();
-                return;
-            }
-            self.take_ink_for_ask();
-            let _ = self.choose_pick(w, 0);
+            // The keyboard is filtering the list. Enter does not take row 0, and it does not send.
             return;
-        }
-        if self.ask.is_some() {
-            if self.ask_ink_pending() {
-                self.ink_note = self.hold_note();
-                return;
-            }
-            self.take_ink_for_ask();
         }
         if let Some(ask) = self.ask.take() {
             let text = std::mem::take(&mut self.ask_text);
             let done = super::thor_page::finish_ask(ask, &text);
+            if let Some(zone) = done.mob_zone {
+                self.mob_zone = zone;
+                self.zone_for_mob = false;
+                self.ask = Some(super::thor_page::Ask::Mobs { spawn: self.mob_spawn });
+                self.scroll = 0.0;
+                self.hits_stale = true;
+                self.pick_rows.clear();
+                return;
+            }
             if let Some(name) = done.camp_name {
                 self.camp_name = name;
             }
@@ -3494,7 +2884,7 @@ impl Model {
                 self.note_sent_name(&line);
                 self.send_lines(w.as_deref_mut(), &[line], done.listen);
             }
-            self.pending = done.pending;
+            self.put_pending(done.pending);
             if done.tab == self.ask_from {
                 self.tab = done.tab;
             } else {
@@ -3506,7 +2896,6 @@ impl Model {
             self.close_chip_menu();
             // The page changes: later taps in this batch must not hit the keyboard's old keys.
             self.hits_stale = true;
-            self.restore_chat_word();
             self.discard_swipe();
             return;
         }
@@ -3540,22 +2929,9 @@ impl Model {
             self.clear_swipe_offer();
             return;
         }
-        let commit = self.commit_ink(w.as_deref_mut(), true);
-        self.finish_enter(w, commit);
-    }
-
-    /// Chips stay while Enter is held for the handwriting word. They go when the line is actually sent.
-    fn finish_enter(&mut self, w: Option<&mut super::World>, commit: InkCommit) -> bool {
-        if commit == InkCommit::Hold {
-            self.ink_note = self.hold_note();
-            return false;
-        }
-        self.ink_note = "";
         self.clear_swipe_offer();
-        // Done already flushed the queue into this line. Skip did not: the line is leaving without it.
         self.swipe_hold.clear();
         self.key(w, egui::Key::Enter);
-        true
     }
 
     fn key(&mut self, w: Option<&mut super::World>, key: egui::Key) {
@@ -3595,7 +2971,7 @@ impl Model {
 
     /// The Keyboard tab is showing the Android page (not Write, not a Help card over it).
     fn ime_page_up(&self) -> bool {
-        self.tab == 4 && self.android_kb && self.ask.is_none() && !(self.write && self.ink_on()) && self.help.is_none()
+        self.tab == 4 && self.android_kb && self.ask.is_none() && self.help.is_none()
     }
 
     /// Android keyboard on the Tell channel with no name yet: the next line's first word is the name.
@@ -3612,8 +2988,7 @@ impl Model {
     /// A line from Android's keyboard; `enter` then sends it through the companion's Enter. The selected
     /// channel applies to each line (a line starting with `/` is a command and goes as typed). On Tell, the
     /// line is the message; with no name yet, its first word is the name, and a line of just a name sets it.
-    /// False: the line was not taken and stays in the box (no chat line, a bad name, or a handwriting word
-    /// still being recognised). Nothing has changed then.
+    /// False: the line was not taken and stays in the box (no chat line, or a bad name). Nothing has changed then.
     pub(super) fn ime_input(&mut self, w: Option<&mut super::World>, text: &str, enter: bool) -> bool {
         // Touches in this batch may have left the Android page (Chat's Find, the wiki search, Help): the line
         // would land in that page's text. Refused, Java keeps it in the box.
@@ -3636,22 +3011,9 @@ impl Model {
             ImeLine::Send { name, msg } => (name, msg),
         };
         let just_name = name.is_some() && msg.trim().is_empty();
-        // Check before changing anything: a held handwriting word refuses the whole line. The tell buffer is
-        // out of the way for the check, and put back if the line is refused.
-        let saved = self.tell.take();
-        if !just_name && !msg.is_empty() {
-            if self.line_key_waits(Some(&mut *world)) {
-                self.tell = saved;
-                self.ink_note = self.hold_note();
-                return false;
-            }
-            if !self.prepare_line_key(Some(&mut *world)) {
-                self.tell = saved;
-                return false;
-            }
-        }
-        // Taken. The buffer stays cleared: this line brought the name, or it is a command, which goes to the
-        // chat line and not into the name (the name is still asked for after it).
+        // Taken. A leftover tell buffer is cleared: this line brought the name, or it is a command, which
+        // goes to the chat line and not into the name (the name is still asked for after a command).
+        self.tell = None;
         self.ime_note = "";
         self.ime_take_line(name);
         if just_name {
@@ -3819,8 +3181,6 @@ impl Model {
             help_rows: self.help_rows.max(1),
             help_pages: self.help_pages,
             search: self.search_on,
-            write: self.write,
-            ink: self.ink_on(),
             android: self.android_kb && self.ask.is_none(),
             sym: self.sym,
             external: self.wiki_external,
@@ -3830,7 +3190,6 @@ impl Model {
             chips: self.pins.len() + self.recent.len(),
             names: self.gm_names.len().min(6),
             quests: self.links.len(),
-            cands: self.cands.len().min(4),
             swipes: if self.swipe && !self.sym { self.swipe_alts.len().min(3) } else { 0 },
             menu_scroll: self.menu_scroll,
             gear_scroll: self.gear_scroll,
@@ -3848,147 +3207,31 @@ impl Model {
             gm_tab: self.gm_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
+            picker_rows: if self.picker_open() { self.pick_rows.len() } else { 0 },
             prompt: if self.server_menu { self.gm_menu_n } else { 0 },
             prompt_scroll: self.gm_menu_scroll,
         }
     }
 
-    fn ink_on(&self) -> bool {
-        // Handwriting was removed. Write is never offered.
-        let _ = self;
-        false
-    }
-
-    /// The model can take a stroke. `ink_wait` is set only then, when a recognition is actually sent.
-    fn dispatch_ready(&self) -> bool {
-        self.handwriting && self.ink_state == 5
-    }
-
-    fn arm_recognize(&mut self) {
-        self.ink_hold = false;
-        if self.dispatch_ready() {
-            self.recognize = true;
-            self.ink_wait = true;
-        } else {
-            self.recognize = false;
-            self.ink_wait = false;
-            // The stroke ended and nothing was sent. A note from Enter during the stroke is stale.
-            self.ink_note = "";
-        }
-    }
-
-    /// Config `thor_gm_tab`. Turning it off while that page is showing goes back to the map.
+    /// Config `thor_gm_tab`. Turning it off while that page or one of its pickers is showing goes back to the map.
     fn note_gm_tab(&mut self, on: bool) {
         if self.gm_tab == on {
             return;
         }
         self.gm_tab = on;
         self.hits_stale = true;
-        if !on && self.tab == super::thor_logic::GM_TAB {
+        if on {
+            return;
+        }
+        if self.ask.is_some() && self.ask_from == super::thor_logic::GM_TAB {
+            self.close_picker();
+            self.ask_from = 0;
+            return;
+        }
+        if self.tab == super::thor_logic::GM_TAB {
             self.tab = 0;
             self.scroll = 0.0;
         }
-    }
-
-    /// Config `thor_handwriting`. Turning it off drops pending ink and does not leave a recognition running.
-    pub(super) fn note_handwriting(&mut self, on: bool) {
-        if self.handwriting == on {
-            return;
-        }
-        self.handwriting = on;
-        if !on {
-            self.write = false;
-            self.ink_want = false;
-            self.ink_note = "";
-            // A swipe parked behind the pending word must not flush into a later line.
-            self.swipe_hold.clear();
-            let _ = self.take_pending_ink();
-            self.recognize = false;
-            self.ink_wait = false;
-            // 3 and 4 are a download in flight. 1 (no recognizer) and 5 (model ready) stay,
-            // and so does 2 (the model is still needed). Java reports 1 and 5 unchanged.
-            if matches!(self.ink_state, 3 | 4) {
-                self.ink_state = 0;
-            }
-            self.ink_pause = true;
-        } else {
-            self.ink_pause = false;
-        }
-    }
-
-    /// The Android frame calls `inkPause` when this is true, then clears it.
-    pub(super) fn take_ink_pause(&mut self) -> bool {
-        if self.handwriting {
-            self.ink_pause = false;
-            false
-        } else {
-            std::mem::take(&mut self.ink_pause)
-        }
-    }
-
-    pub(super) fn note_ink(&mut self, state: u8) {
-        if !self.handwriting {
-            return;
-        }
-        let was = self.ink_state;
-        self.ink_state = state;
-        if state == 1 {
-            self.write = false;
-        }
-        // Failed or unavailable. Strokes from before a model existed must not be recognised later.
-        if state == 1 || state == 2 {
-            self.strokes.clear();
-            self.live.clear();
-            self.inking = false;
-            self.recognize = false;
-            self.ink_wait = false;
-        }
-        // Strokes drawn while the model was still downloading are recognised once it is ready.
-        // Enter stays held from the moment they were drawn, so the word cannot land in a later line.
-        if state == 5 && was != 5 && !self.strokes.is_empty() {
-            self.arm_recognize();
-        }
-    }
-
-    pub(super) fn note_ink_text(&mut self, cands: Vec<String>) {
-        // ink_drop is taken once to send the cancel. ink_hold stays until the next stroke or an undo
-        // that asks again, so a result that arrives after that send is still dropped. The wait ends
-        // with it: a dropped result must not leave Enter blocked.
-        if self.ink_drop || self.ink_hold {
-            self.ink_wait = false;
-            return;
-        }
-        // A recognition that failed, or returned nothing, drops the live word. A prefix kept
-        // because the pad was not in chat-write stays.
-        let best = cands.iter().find(|s| !s.is_empty()).cloned().unwrap_or_default();
-        self.ink_text.truncate(self.live_from);
-        if best.is_empty() {
-            self.cands.clear();
-            self.ink_wait = false;
-            self.recognize = false;
-            self.ink_note = "";
-            return;
-        }
-        self.ink_text.push_str(&best);
-        self.cands = cands.into_iter().filter(|s| !s.is_empty()).take(4).collect();
-        self.ink_wait = false;
-        self.recognize = false;
-        self.ink_note = "";
-    }
-
-    /// Stroke points in layout units, strokes split by a NaN pair.
-    pub(super) fn ink_xy(&self) -> Vec<f32> {
-        let mut v = Vec::new();
-        for s in &self.strokes {
-            if !v.is_empty() {
-                v.extend([f32::NAN, f32::NAN]);
-            }
-            for p in s {
-                v.push(p[0]);
-                v.push(p[1]);
-            }
-        }
-        v
     }
 
     fn draw_hand(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
@@ -4498,16 +3741,8 @@ impl Model {
 
     fn keyboard_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         self.ime_rect = [0.0; 4];
-        let mut area = layout.body;
-        if self.ink_on() {
-            let (keys, write, rest) = thor_logic::key_mode_row(layout);
-            self.key_face(gu, keys, "Keys", Kind::Mode(0), if self.write { WHITE } else { YELLOW });
-            self.key_face(gu, write, "Write", Kind::Mode(1), if self.write { YELLOW } else { WHITE });
-            area = rest;
-        }
-        if self.write && self.ink_on() {
-            self.write_page(gu, w, layout, area);
-        } else if self.picker_open() {
+        let area = layout.body;
+        if self.picker_open() {
             let split = thor_logic::picker_split(area, layout.target, layout.gap, self.show_zone_button());
             self.paint_picker(gu, w, layout, &split);
             self.keys_page(gu, w, layout, split.keys, true);
@@ -4558,69 +3793,16 @@ impl Model {
 
     /// The preview line in Android mode: the channel lines will go to, and the line so far.
     fn ime_preview(&self, w: Option<&super::World>) -> String {
-        let note = [self.ime_note, self.ink_note].into_iter().find(|n| !n.is_empty()).unwrap_or("");
-        let note = if note.is_empty() { String::new() } else { format!("  {note}") };
+        let note = if self.ime_note.is_empty() { String::new() } else { format!("  {}", self.ime_note) };
         if self.ime_asks_name() {
             return format!("Tell: who to?{note}");
         }
         let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
-        let ink = if self.handwriting { self.ink_text.as_str() } else { "" };
         let channel = match (self.channel, self.ime_tell_to.as_deref()) {
             (5, Some(n)) => format!("Tell {n}"),
             (c, _) => CHANNELS.get(c as usize).copied().unwrap_or("Say").to_string(),
         };
-        format!("{channel}: {body}{ink}{note}")
-    }
-
-    fn write_page(
-        &mut self,
-        gu: &mut GameUi,
-        w: Option<&super::World>,
-        layout: &thor_logic::ScreenLayout,
-        area: [f32; 4],
-    ) {
-        let placed = thor_logic::keys_layout(layout, area, false, false, 0);
-        let preview = self.preview_line(w, false);
-        gu.plain_frame(placed.preview[0], placed.preview[1], placed.preview[2], placed.preview[3]);
-        let shown = tail(gu, &preview, placed.preview[2] - 12.0);
-        let py = placed.preview[1] + (placed.preview[3] - 16.0) / 2.0;
-        gu.companion_text(&shown, placed.preview[0] + 4.0, py, 0, WHITE);
-        let below = [
-            area[0],
-            placed.preview[1] + placed.preview[3],
-            area[2],
-            (area[1] + area[3] - placed.preview[1] - placed.preview[3]).max(1.0),
-        ];
-        let pad = thor_logic::write_layout(below, layout.target, layout.gap, self.cands.len().min(4));
-        self.pad_rect = pad.pad;
-        gu.plain_frame(pad.pad[0], pad.pad[1], pad.pad[2], pad.pad[3]);
-        let note = if !self.ink_note.is_empty() { self.ink_note } else { self.download_note() };
-        if !note.is_empty() && self.strokes.is_empty() && self.live.is_empty() {
-            gu.companion_text(note, pad.pad[0] + 6.0, pad.pad[1] + 6.0, 0, GREY);
-        }
-        if self.ink_state == 4 {
-            let phase = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| (d.as_millis() / 200) % 8)
-                .unwrap_or(0) as f32;
-            let bw = (pad.pad[2] * (phase + 1.0) / 8.0).max(4.0);
-            gu.rect(
-                pad.pad[0] + 4.0,
-                pad.pad[1] + pad.pad[3] - 8.0,
-                bw.min(pad.pad[2] - 8.0),
-                4.0,
-                [0.85, 0.7, 0.3, 1.0],
-            );
-        }
-        self.draw_ink(gu, &self.strokes);
-        let live = self.live.clone();
-        self.draw_ink(gu, &[live]);
-        self.button(gu, pad.undo, "Undo", Kind::Undo);
-        self.button(gu, pad.clear, "Clear", Kind::Clear);
-        for (i, r) in pad.cands.iter().enumerate() {
-            let label = self.cands.get(i).map(|s| fit_label(gu, s, r[2] - 6.0)).unwrap_or_default();
-            self.key_face(gu, *r, &label, Kind::Cand(i as u8), YELLOW);
-        }
+        format!("{channel}: {body}{note}")
     }
 
     fn draw_trail(&self, gu: &mut GameUi) {
@@ -4653,14 +3835,6 @@ impl Model {
             let c = color(age_of(self.trail.len() - 1));
             if c[3] > 0.04 {
                 gu.rect(p[0] - WIDE / 2.0, p[1] - WIDE / 2.0, WIDE, WIDE, c);
-            }
-        }
-    }
-
-    fn draw_ink(&self, gu: &mut GameUi, strokes: &[Vec<[f32; 2]>]) {
-        for stroke in strokes {
-            for p in stroke {
-                gu.rect(p[0] - 1.5, p[1] - 1.5, 3.0, 3.0, [0.95, 0.9, 0.75, 1.0]);
             }
         }
     }
@@ -4866,9 +4040,7 @@ impl Model {
 
     fn preview_line(&self, w: Option<&super::World>, search: bool) -> String {
         if let Some(ask) = self.ask {
-            // The word on the pad is part of this prompt. Show it before Enter submits it.
-            let ink = if self.handwriting { self.ink_text.as_str() } else { "" };
-            return format!("{}{}{ink}", super::thor_page::ask_label(ask), self.ask_text);
+            return format!("{}{}", super::thor_page::ask_label(ask), self.ask_text);
         }
         if let Some(name) = self.tell.as_deref() {
             return format!("Tell: {name}");
@@ -4881,9 +4053,7 @@ impl Model {
         }
         let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
         let channel = CHANNELS.get(self.channel as usize).copied().unwrap_or("Say");
-        let ink = if self.handwriting { self.ink_text.as_str() } else { "" };
-        let note = if self.ink_note.is_empty() { String::new() } else { format!("  {}", self.ink_note) };
-        format!("{channel}: {body}{ink}{note}")
+        format!("{channel}: {body}")
     }
 
     fn wiki_page(
@@ -5099,33 +4269,17 @@ impl Model {
         w.and_then(target_name).unwrap_or_default()
     }
 
-    fn open_ask(&mut self, w: Option<&mut super::World>, ask: super::thor_page::Ask, prefill: String) {
-        // A prompt already open: the word handwritten for it goes on into this one (below), and this one returns
-        // to the page the first was opened from.
-        let over = self.ask.is_some();
-        let carried = if over { self.ink_text.trim().to_string() } else { String::new() };
-        if !over {
+    fn open_ask(&mut self, _w: Option<&mut super::World>, ask: super::thor_page::Ask, prefill: String) {
+        // A prompt already open returns to the page the first one was opened from.
+        if self.ask.is_none() {
             self.ask_from = self.tab;
         }
-        // A finished word belongs to the chat line. Commit it before the prompt can take the pad.
-        self.keep_chat_word(w);
         self.close_chip_menu();
         self.ask = Some(ask);
         self.ask_text = prefill;
         if super::thor_page::picker_ask(ask) {
             self.scroll = 0.0;
         }
-        if !carried.is_empty() {
-            // In place of the prefill, as far as this prompt takes it (an id prompt keeps digits only).
-            let prefill = std::mem::take(&mut self.ask_text);
-            for ch in carried.chars() {
-                self.push_ask(ch);
-            }
-            if self.ask_text.is_empty() {
-                self.ask_text = prefill;
-            }
-        }
-        self.write = false;
         self.search_on = false;
         self.tell = None;
         self.discard_swipe();
@@ -5134,86 +4288,12 @@ impl Model {
         self.hits_stale = true;
     }
 
-    /// Puts a recognised word on the chat line. A stroke that has not finished is cancelled, so it
-    /// cannot fall into the prompt. A word the line cannot take yet is kept until the prompt closes.
-    /// With a prompt already up the word was written for that prompt, and goes there.
-    fn keep_chat_word(&mut self, w: Option<&mut super::World>) {
-        if !self.ink_text.is_empty() {
-            if self.ask.is_some() {
-                self.take_ink_for_ask();
-                return;
-            }
-            let placed = matches!(self.commit_ink(w, false), InkCommit::Done) && self.ink_text.is_empty();
-            if !placed {
-                let word = std::mem::take(&mut self.ink_text);
-                park_word(&mut self.chat_word, &word);
-                self.live_from = 0;
-                self.clear_pad();
-            }
-            return;
-        }
-        // No finished word. A stroke still being recognised is not the prompt's text.
-        self.clear_ink();
-    }
-
-    /// The prompt is gone. The word that was waiting for the chat line is back on the pad, ahead of
-    /// anything written since.
-    fn restore_chat_word(&mut self) {
-        if self.chat_word.is_empty() {
-            return;
-        }
-        let later = std::mem::take(&mut self.ink_text);
-        self.ink_text = std::mem::take(&mut self.chat_word);
-        park_word(&mut self.ink_text, &later);
-        self.live_from = 0;
-        self.ink_wait = false;
-        // ink_drop / ink_hold stay: a result for the strokes cancelled at open must not replace the word.
-    }
-
-    /// A stroke is still on its way into a word. Enter waits, the same as it does for chat.
-    fn ask_ink_pending(&self) -> bool {
-        if !self.handwriting {
-            return false;
-        }
-        self.ink_wait || self.inking || (!self.strokes.is_empty() && self.ink_text.is_empty() && !self.ink_drop)
-    }
-
-    /// A recognised word joins the open prompt. It does not stay around to land in chat later.
-    fn take_ink_for_ask(&mut self) {
-        if self.ask.is_none() {
-            return;
-        }
-        let text = std::mem::take(&mut self.ink_text);
-        for ch in text.chars() {
-            self.push_ask(ch);
-        }
-        self.live_from = 0;
-        self.ink_wait = false;
-        self.clear_pad();
-        self.swipe_hold.clear();
-        self.clear_swipe_offer();
-    }
-
     fn keep_ask(&mut self) {
-        if self.ask.is_some() {
-            if self.ask_ink_pending() {
-                // The stroke never finished. Drop it so a later chat commit cannot take it.
-                self.ink_text.clear();
-                self.live_from = 0;
-                self.clear_pad();
-            } else {
-                self.take_ink_for_ask();
-            }
-        }
-        let Some(ask) = self.ask.take() else {
-            self.restore_chat_word();
-            return;
-        };
+        let Some(ask) = self.ask.take() else { return };
         let text = std::mem::take(&mut self.ask_text);
         if ask == super::thor_page::Ask::CampName {
             self.camp_name = text.split_whitespace().collect::<Vec<_>>().join(" ");
         }
-        self.restore_chat_word();
     }
 
     fn push_ask(&mut self, ch: char) {
@@ -5230,6 +4310,7 @@ impl Model {
         self.ask_text.push(ch);
         if self.ask.is_some_and(super::thor_page::picker_ask) {
             self.scroll = 0.0;
+            self.hits_stale = true;
         }
     }
 
@@ -5322,11 +4403,14 @@ impl Model {
             self.gm_lines.clear();
             super::thor_page::arm_gm_listen();
         }
+        #[cfg(feature = "dev-tools")]
         if step.sent
             && let Some(op) = super::thor_page::camp_action(line)
         {
             self.refresh_wait = Some(super::thor_page::arm_refresh(now, op));
         }
+        #[cfg(not(feature = "dev-tools"))]
+        let _ = (step.sent, line, now);
     }
 
     /// Queues the one list refresh when its BC reply has arrived, or when the wait has run out.
@@ -5352,7 +4436,7 @@ impl Model {
 
     fn press_gm(&mut self, w: Option<&mut super::World>, id: u8) {
         let out = super::thor_page::press_gm(id, self.pending.clone(), self.speed, self.weather);
-        self.pending = out.pending;
+        self.put_pending(out.pending);
         self.speed = out.speed;
         self.weather = out.weather;
         if let Some(ask) = out.ask {
@@ -5385,7 +4469,7 @@ impl Model {
         let out = super::thor_page::press_camp(id, self.pending.clone(), self.camp_lo, self.camp_hi, &self.camp_name);
         self.camp_lo = out.lo;
         self.camp_hi = out.hi;
-        self.pending = out.pending;
+        self.put_pending(out.pending);
         if out.ask {
             self.open_ask(w, super::thor_page::Ask::CampName, self.camp_name.clone());
             return;
@@ -5477,7 +4561,7 @@ impl Model {
             return;
         }
         let out = super::thor_page::press_spot(action, &spot, self.pending.clone());
-        self.pending = out.pending;
+        self.put_pending(out.pending);
         if !out.lines.is_empty() {
             self.send_lines(w, &out.lines, false);
         }
@@ -5487,7 +4571,7 @@ impl Model {
         let Some(name) = self.gm_names.get(i as usize).cloned() else { return };
         self.picked = name.clone();
         if matches!(self.pending, Some(super::thor_page::Pending::Bring(_))) {
-            self.pending = Some(super::thor_page::Pending::Bring(name));
+            self.put_pending(Some(super::thor_page::Pending::Bring(name)));
         }
     }
 
@@ -5500,7 +4584,20 @@ impl Model {
             (14, Some(super::thor_page::Pending::Weather(n))) if *n == self.weather => true,
             _ => false,
         };
-        if hot { format!("Confirm {plain}") } else { plain.to_string() }
+        if hot {
+            if matches!(id, 7 | 8) && !self.confirm_label.is_empty() {
+                format!("Confirm {}", self.confirm_label)
+            } else {
+                format!("Confirm {plain}")
+            }
+        } else {
+            plain.to_string()
+        }
+    }
+
+    fn put_pending(&mut self, pending: Option<super::thor_page::Pending>) {
+        self.pending = pending;
+        self.confirm_label.clear();
     }
 
     fn picker_open(&self) -> bool {
@@ -5547,11 +4644,10 @@ impl Model {
     }
 
     fn choose_pick(&mut self, mut w: Option<&mut super::World>, index: usize) -> bool {
-        let choices = self.pick_choices(w.as_deref());
-        let Some(choice) = choices.get(index) else { return false };
-        match &choice.act {
+        // The row is the one that was drawn. Rebuilding the list here would follow someone who walked in since.
+        let Some(choice) = self.pick_rows.get(index).cloned() else { return false };
+        match choice.act {
             PickAct::Zone(id) => {
-                let id = *id;
                 if self.zone_for_mob {
                     self.mob_zone = id;
                     self.zone_for_mob = false;
@@ -5559,24 +4655,31 @@ impl Model {
                     self.ask_text.clear();
                     self.scroll = 0.0;
                     self.hits_stale = true;
+                    self.pick_rows.clear();
                 } else {
-                    let line = super::thor_page::zone_command(id);
+                    let label = choice.label;
+                    self.put_pending(Some(super::thor_page::Pending::Zone(id.to_string())));
+                    self.confirm_label = label;
+                    self.close_picker();
+                }
+            }
+            PickAct::Mob { spawn, id } => {
+                if spawn {
+                    let label = choice.label;
+                    self.put_pending(Some(super::thor_page::Pending::Spawn(id.to_string())));
+                    self.confirm_label = label;
+                    self.close_picker();
+                } else {
+                    let line = super::thor_page::gotoid_command(id);
                     self.close_picker();
                     self.send_lines(w.as_deref_mut(), &[line], true);
                 }
             }
-            PickAct::Mob { spawn, id } => {
-                let line =
-                    if *spawn { super::thor_page::spawn_command(*id) } else { super::thor_page::gotoid_command(*id) };
-                self.close_picker();
-                self.send_lines(w.as_deref_mut(), &[line], true);
-            }
             PickAct::Name { bring, name } => {
-                let name = name.clone();
-                if *bring {
+                if bring {
                     super::thor_page::remember_name(&mut self.gm_names, &name);
                     self.picked = name.clone();
-                    self.pending = Some(super::thor_page::Pending::Bring(name));
+                    self.put_pending(Some(super::thor_page::Pending::Bring(name)));
                     self.close_picker();
                 } else {
                     let line = super::thor_page::goto_command(&name);
@@ -5590,23 +4693,35 @@ impl Model {
     }
 
     fn close_picker(&mut self) {
+        let from = self.ask_from;
         self.ask = None;
         self.ask_text.clear();
         self.zone_for_mob = false;
-        self.tab = self.ask_from;
+        self.pick_rows.clear();
+        // The GM tab may have been turned off while this picker was up.
+        self.tab = if from == super::thor_logic::GM_TAB && !self.gm_tab { 0 } else { from };
         self.scroll = 0.0;
         self.hits_stale = true;
-        self.restore_chat_word();
         self.discard_swipe();
     }
 
     fn picker_back(&mut self) {
+        if matches!(self.ask, Some(super::thor_page::Ask::ZoneForMob)) {
+            self.ask = Some(super::thor_page::Ask::Zones);
+            self.zone_for_mob = true;
+            self.ask_text.clear();
+            self.scroll = 0.0;
+            self.hits_stale = true;
+            self.pick_rows.clear();
+            return;
+        }
         if self.zone_for_mob {
             self.zone_for_mob = false;
             self.ask = Some(super::thor_page::Ask::Mobs { spawn: self.mob_spawn });
             self.ask_text.clear();
             self.scroll = 0.0;
             self.hits_stale = true;
+            self.pick_rows.clear();
             return;
         }
         self.close_picker();
@@ -5622,12 +4737,15 @@ impl Model {
 
     fn picker_fallback(&mut self) {
         let Some(ask) = self.ask else { return };
-        let Some(next) = super::thor_page::picker_fallback(ask) else { return };
-        self.zone_for_mob = false;
+        let Some(next) = super::thor_page::picker_fallback(ask, self.zone_for_mob) else { return };
+        if !matches!(next, super::thor_page::Ask::ZoneForMob) {
+            self.zone_for_mob = false;
+        }
         self.ask = Some(next);
         self.ask_text.clear();
         self.scroll = 0.0;
         self.hits_stale = true;
+        self.pick_rows.clear();
     }
 
     fn picker_touch(
@@ -5636,7 +4754,7 @@ impl Model {
         layout: &thor_logic::ScreenLayout,
         w: Option<&super::World>,
     ) -> Option<Kind> {
-        let area = if self.ink_on() { thor_logic::key_mode_row(layout).2 } else { layout.body };
+        let area = layout.body;
         let split = thor_logic::picker_split(area, layout.target, layout.gap, self.show_zone_button());
         if split.zone[3] > 1.0 && in_rect(p, split.zone) {
             return Some(Kind::GmZone);
@@ -5648,11 +4766,16 @@ impl Model {
             return Some(Kind::GmFallback);
         }
         if in_rect(p, split.list) {
-            let choices = self.pick_choices(w);
+            // A list change in this batch (a filter key, the zone button) rebuilds before the hit.
+            // A plain tap keeps the rows that were painted, so a player walking in cannot retarget it.
+            if self.hits_stale && !matches!(self.press, Some(Kind::GmRow(_))) {
+                self.pick_rows = self.pick_choices(w);
+            }
+            let n = self.pick_rows.len();
             let row_h = layout.target.max(1.0);
             let start = (self.scroll / row_h).floor() as usize;
             let mut y = split.list[1] - (self.scroll % row_h);
-            for i in start..choices.len() {
+            for i in start..n {
                 let r = [split.list[0], y, split.list[2], row_h - 1.0];
                 if in_rect(p, r) {
                     return u16::try_from(i).ok().map(Kind::GmRow);
@@ -5683,9 +4806,13 @@ impl Model {
         layout: &thor_logic::ScreenLayout,
         split: &thor_logic::PickerSplit,
     ) {
-        let choices = self.pick_choices(w);
+        if !matches!(self.press, Some(Kind::GmRow(_))) {
+            self.pick_rows = self.pick_choices(w);
+        }
+        let choices = self.pick_rows.clone();
         if split.zone[3] > 1.0 {
-            let name = super::gmdata::catalog().and_then(|c| c.zone_name(self.mob_zone)).unwrap_or("this zone");
+            let cat = super::gmdata::catalog();
+            let name = cat.as_ref().and_then(|c| c.zone_name(self.mob_zone)).unwrap_or("this zone");
             let label = format!("Zone  {name}");
             self.button(gu, split.zone, &fit_label(gu, &label, split.zone[2] - 8.0), Kind::GmZone);
         }
@@ -5801,6 +4928,16 @@ impl Model {
         }
         gu.parts().0.set_clip(None);
         self.button(gu, split.back, "Back", Kind::MenuBack);
+    }
+
+    /// A touch answered the menu. Drop its scroll and the old hit rects before the next prompt arrives.
+    fn clear_menu_touch(&mut self) {
+        self.server_menu = false;
+        self.gm_menu_n = 0;
+        self.gm_menu_scroll = 0.0;
+        self.gm_menu_max = 0.0;
+        self.gm_menu_cursor = usize::MAX;
+        self.hits_stale = true;
     }
 
     /// The companion is showing a server menu. A drag scrolls it; closing the prompt drops the scroll.
@@ -6147,18 +5284,6 @@ impl Model {
     }
 }
 
-/// Adds a word to a parked one (space between), so a word already waiting is never replaced.
-fn park_word(parked: &mut String, word: &str) {
-    let word = word.trim();
-    if word.is_empty() {
-        return;
-    }
-    if !parked.is_empty() {
-        parked.push(' ');
-    }
-    parked.push_str(word);
-}
-
 /// `textcmd::run` for a queued say, keeping what it decided: a mod's command (`lua.takes`), the typed
 /// filters (`lua::filter_typed`), then `run_unfiltered` with the chat gate's answer from textcmd's
 /// hook. Same steps and order as `run` in Typed mode. An open chat line (text, caret, typing) is
@@ -6472,11 +5597,6 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Wiki(i) => 16 << 16 | i as u64,
         Wid::Quest(i) => 17 << 16 | i as u64,
         Wid::Web => 18 << 16,
-        Wid::Mode(i) => 19 << 16 | i as u64,
-        Wid::Pad => 20 << 16,
-        Wid::Undo => 21 << 16,
-        Wid::Clear => 22 << 16,
-        Wid::Cand(i) => 23 << 16 | i as u64,
         Wid::Close => 24 << 16,
         Wid::Page(i) => 25 << 16 | i as u64,
         Wid::Swipe(i) => 26 << 16 | i as u64,
@@ -6490,6 +5610,10 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Pick(i) => 39 << 16 | i as u64,
         Wid::Prompt(i) => 40 << 16 | i as u64,
         Wid::PromptBack => 41 << 16,
+        Wid::GmRow(i) => 42 << 16 | i as u64,
+        Wid::GmZone => 43 << 16,
+        Wid::GmBack => 44 << 16,
+        Wid::GmFallback => 45 << 16,
     }
 }
 
@@ -6521,11 +5645,6 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Status => Kind::Status,
         Wid::List => Kind::List,
         Wid::Party(_) => Kind::List,
-        Wid::Pad => Kind::Pad,
-        Wid::Mode(m) => Kind::Mode(m),
-        Wid::Undo => Kind::Undo,
-        Wid::Clear => Kind::Clear,
-        Wid::Cand(i) => Kind::Cand(i),
         Wid::Swipe(i) => Kind::Swipe(i),
         Wid::Gm(i) => Kind::Gm(i),
         Wid::Camp(i) => Kind::Camp(i),
@@ -6539,6 +5658,10 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::ChatJump => Kind::ChatJump,
         Wid::Prompt(i) => Kind::MenuPick(i),
         Wid::PromptBack => Kind::MenuBack,
+        Wid::GmRow(i) => Kind::GmRow(i),
+        Wid::GmZone => Kind::GmZone,
+        Wid::GmBack => Kind::GmBack,
+        Wid::GmFallback => Kind::GmFallback,
         _ => return None,
     })
 }
@@ -6693,7 +5816,7 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 mod tests {
     use super::super::thor_page;
     use super::thor_logic;
-    use super::{Decide, ImeLine, InkCommit, Kind, Mark, Model, Touch, YELLOW, dot_shown, filter_ink, nm_ink};
+    use super::{ImeLine, Kind, Mark, Model, PickAct, PickChoice, Touch, YELLOW, dot_shown, nm_ink};
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
 
@@ -6789,324 +5912,6 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_stroke_is_kept_when_the_pad_is_full() {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ink_state = 5;
-        m.inking = true;
-        m.live = vec![[9.0, 9.0], [8.0, 8.0]];
-        m.strokes = (0..32).map(|i| vec![[i as f32, 0.0], [i as f32, 1.0]]).collect();
-        let mut cfg = crate::config::Config::default();
-        cfg.thor_handwriting = true;
-        let mut span = 1.0;
-        m.apply(None, &mut cfg, &[Touch::Up { id: 0, pos: [9.0, 9.0] }], [100, 100], [100, 100], &mut span);
-        assert_eq!(m.strokes.len(), 32);
-        assert_eq!(m.strokes[0][0][0], 1.0, "the oldest stroke is the one that goes");
-        assert_eq!(m.strokes[31][0], [9.0, 9.0]);
-        assert!(m.recognize);
-        assert!(m.live.is_empty());
-    }
-
-    #[test]
-    fn keys_do_not_drop_pending_ink_without_a_world() {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ink_text = "yo".into();
-        m.cands = vec!["yo".into()];
-        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
-        let mut span = 1.0;
-        m.act(Kind::Char('!'), None, &mut span);
-        m.act(Kind::Space, None, &mut span);
-        m.act(Kind::Back, None, &mut span);
-        m.act(Kind::Enter, None, &mut span);
-        assert_eq!(m.ink_text, "yo");
-        assert_eq!(m.strokes.len(), 1);
-        assert_eq!(m.cands, vec!["yo".to_string()]);
-        m.tab = 5;
-        m.search_on = true;
-        m.search = "a".into();
-        m.act(Kind::Char('b'), None, &mut span);
-        assert_eq!(m.search, "ab");
-        assert_eq!(m.ink_text, "yo", "a search key does not eat the pending word");
-    }
-
-    #[test]
-    fn choosing_a_candidate_keeps_the_word_and_clears_the_pad_without_a_world() {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ink_text = "he".into();
-        m.cands = vec!["he".into(), "hello".into()];
-        m.strokes = vec![vec![[0.0, 0.0], [1.0, 1.0]]];
-        m.live = vec![[2.0, 2.0]];
-        m.inking = true;
-        let mut span = 1.0;
-        m.act(Kind::Cand(1), None, &mut span);
-        assert_eq!(m.ink_text, "hello");
-        assert!(m.strokes.is_empty());
-        assert!(m.cands.is_empty());
-        assert!(m.live.is_empty());
-        assert!(!m.inking);
-        assert!(m.ink_drop);
-    }
-
-    #[test]
-    fn a_chip_does_not_drop_pending_ink_without_a_world() {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ink_text = "yo".into();
-        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
-        m.recent = vec!["/echo hi".into()];
-        m.pins = vec!["/echo pin".into()];
-        let mut span = 1.0;
-        m.act(Kind::Recent(0), None, &mut span);
-        m.act(Kind::Pin(0), None, &mut span);
-        assert_eq!(m.ink_text, "yo");
-        assert_eq!(m.strokes.len(), 1);
-    }
-
-    #[test]
-    fn take_pending_ink_returns_the_word_and_clears_the_pad() {
-        let mut m = Model::new();
-        m.ink_text = "yo".into();
-        m.cands = vec!["yo".into()];
-        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
-        assert_eq!(m.take_pending_ink(), "yo");
-        assert!(m.ink_text.is_empty());
-        assert!(m.strokes.is_empty());
-        assert!(m.cands.is_empty());
-        assert!(m.ink_drop);
-        assert!(m.take_pending_ink().is_empty());
-        assert!(m.ink_drop);
-    }
-
-    #[test]
-    fn a_cleared_pad_ignores_a_late_result() {
-        let mut m = Model::new();
-        m.ink_text = "yo".into();
-        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
-        assert_eq!(m.take_pending_ink(), "yo");
-        // The cancel is one shot. The hold stays, so the result is still ignored.
-        m.ink_drop = false;
-        m.note_ink_text(vec!["late".into()]);
-        assert!(m.ink_text.is_empty());
-        assert!(m.cands.is_empty());
-        assert!(m.ink_hold);
-        m.inking = true;
-        m.live = vec![[1.0, 1.0], [2.0, 2.0]];
-        let mut cfg = crate::config::Config::default();
-        let mut span = 1.0;
-        m.apply(None, &mut cfg, &[Touch::Up { id: 0, pos: [9.0, 9.0] }], [100, 100], [100, 100], &mut span);
-        assert!(!m.ink_hold);
-        m.note_ink_text(vec!["hi".into(), "ho".into()]);
-        assert_eq!(m.ink_text, "hi");
-        assert_eq!(m.cands, vec!["hi".to_string(), "ho".to_string()]);
-    }
-
-    fn ready(word: &str) -> Model {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ink_state = 5;
-        m.companion_up = true;
-        m.tab = 4;
-        m.write = true;
-        m.ink_text = word.into();
-        m.cands = vec![word.into()];
-        m.strokes = vec![vec![[0.0, 0.0], [1.0, 0.0]]];
-        m
-    }
-
-    #[test]
-    fn a_word_that_does_not_fit_stays_on_the_pad() {
-        let mut m = ready("hello");
-        assert_eq!(m.decide(true), Decide::Insert);
-        // fep::insert returns false for the whole word. Nothing is cleared first.
-        assert_eq!(m.finish_commit(true, false), InkCommit::Hold);
-        assert_eq!(m.ink_text, "hello");
-        assert_eq!(m.strokes.len(), 1);
-        assert_eq!(m.cands, vec!["hello".to_string()]);
-        assert_eq!(m.finish_commit(true, true), InkCommit::Done);
-        assert!(m.ink_text.is_empty());
-        assert!(m.strokes.is_empty());
-        assert!(m.cands.is_empty());
-    }
-
-    #[test]
-    fn game_enter_does_not_commit_outside_chat_write() {
-        let mut m = ready("goblin");
-        m.tab = 5;
-        m.search_on = true;
-        m.search = "gob".into();
-        assert_eq!(m.decide(true), Decide::Skip);
-        assert_eq!(m.finish_commit(true, true), InkCommit::Skip);
-        assert_eq!(m.ink_text, "goblin");
-        assert_eq!(m.strokes.len(), 1);
-
-        let mut m = ready("goblin");
-        m.tell = Some("player".into());
-        assert_eq!(m.finish_commit(true, true), InkCommit::Skip);
-        assert_eq!(m.ink_text, "goblin");
-
-        let mut m = ready("goblin");
-        assert_eq!(m.finish_commit(false, true), InkCommit::Skip);
-        assert_eq!(m.ink_text, "goblin");
-
-        let mut m = ready("goblin");
-        m.companion_up = false;
-        assert_eq!(m.decide(true), Decide::Skip);
-        assert_eq!(m.finish_commit(true, true), InkCommit::Skip);
-        assert_eq!(m.ink_text, "goblin", "a closed companion does not drop the word");
-    }
-
-    #[test]
-    fn a_kept_candidate_is_not_replaced_by_the_next_stroke() {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ink_text = "he".into();
-        m.cands = vec!["he".into(), "hello".into()];
-        m.strokes = vec![vec![[0.0, 0.0], [1.0, 1.0]]];
-        let mut span = 1.0;
-        m.act(Kind::Cand(1), None, &mut span);
-        assert_eq!(m.ink_text, "hello");
-        assert!(m.strokes.is_empty());
-        assert_eq!(m.live_from, "hello".len());
-        // The cancel was already sent. The next stroke's result is the one that counts.
-        m.ink_drop = false;
-        m.ink_hold = false;
-        m.note_ink_text(vec!["a".into()]);
-        assert_eq!(m.ink_text, "helloa");
-        assert_eq!(m.cands, vec!["a".to_string()]);
-    }
-
-    #[test]
-    fn enter_waits_while_recognition_is_in_flight() {
-        let mut m = ready("");
-        m.ink_text.clear();
-        m.cands.clear();
-        m.ink_wait = true;
-        assert_eq!(m.decide(true), Decide::Hold);
-        assert_eq!(m.finish_commit(true, true), InkCommit::Hold);
-        assert_eq!(m.strokes.len(), 1, "the strokes stay until the result arrives");
-        // Game Enter always has a world. With none, this is not a chat line, so the send is not held
-        // and the strokes are still not cleared.
-        assert!(m.commit_pending(None));
-        assert_eq!(m.strokes.len(), 1);
-
-        m.ink_wait = false;
-        m.inking = true;
-        assert_eq!(m.decide(true), Decide::Hold);
-        m.inking = false;
-        m.note_ink_text(vec!["hi".into()]);
-        assert_eq!(m.ink_text, "hi");
-        assert!(!m.ink_wait);
-        assert_eq!(m.finish_commit(true, true), InkCommit::Done);
-        assert!(m.ink_text.is_empty());
-
-        m.ink_text = "he".into();
-        m.live_from = 0;
-        m.cands = vec!["he".into()];
-        m.ink_wait = true;
-        m.ink_hold = false;
-        m.ink_drop = false;
-        m.note_ink_text(Vec::new());
-        assert!(m.ink_text.is_empty(), "a failed recognition drops the live word");
-        assert!(m.cands.is_empty());
-        assert!(!m.ink_wait);
-
-        m.ink_text = "helloX".into();
-        m.live_from = "hello".len();
-        m.cands = vec!["X".into()];
-        m.ink_wait = true;
-        m.note_ink_text(vec![String::new()]);
-        assert_eq!(m.ink_text, "hello", "a kept prefix stays when the live recognition fails");
-        assert!(m.cands.is_empty());
-        assert!(!m.ink_wait);
-    }
-
-    #[test]
-    fn handwriting_off_skips_ink() {
-        let mut m = ready("hi");
-        m.ink_wait = true;
-        m.note_handwriting(false);
-        assert!(!m.handwriting);
-        assert!(!m.ink_on());
-        assert!(m.ink_text.is_empty());
-        assert!(m.strokes.is_empty());
-        assert!(!m.ink_wait);
-        assert_eq!(m.ink_state, 5, "a ready model stays ready");
-        assert!(m.ink_pause, "the Android frame is asked to stop the download");
-        m.note_handwriting(true);
-        assert_eq!(m.ink_state, 5, "turning handwriting back on does not forget the model");
-        assert_eq!(m.download_note(), "");
-        m.note_handwriting(false);
-        assert_eq!(m.decide(true), Decide::Done);
-        assert!(m.commit_pending(None));
-        let mut span = 1.0;
-        m.ink_text = "hi".into();
-        m.ink_wait = true;
-        m.act(Kind::Char('!'), None, &mut span);
-        assert_eq!(m.ink_text, "hi", "a key does not touch ink while the beta is off");
-        assert_eq!(m.decide(true), Decide::Done);
-    }
-
-    #[test]
-    fn a_stroke_does_not_block_enter_until_recognition_is_sent() {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.companion_up = true;
-        m.ink_state = 3;
-        m.inking = true;
-        m.live = vec![[0.0, 0.0], [1.0, 1.0]];
-        let mut cfg = crate::config::Config::default();
-        cfg.thor_handwriting = true;
-        let mut span = 1.0;
-        m.apply(None, &mut cfg, &[Touch::Up { id: 0, pos: [9.0, 9.0] }], [100, 100], [100, 100], &mut span);
-        assert!(!m.ink_wait, "the model is not ready, so nothing was sent");
-        assert!(!m.recognize);
-        assert_eq!(m.strokes.len(), 1);
-        assert_eq!(m.decide(true), Decide::Hold);
-        assert_eq!(m.hold_note(), "Model not ready.");
-
-        m.ink_state = 5;
-        m.inking = true;
-        m.live = vec![[2.0, 2.0], [3.0, 3.0]];
-        m.apply(None, &mut cfg, &[Touch::Up { id: 0, pos: [9.0, 9.0] }], [100, 100], [100, 100], &mut span);
-        assert!(m.ink_wait);
-        assert!(m.recognize);
-        assert_eq!(m.decide(true), Decide::Hold);
-        assert_eq!(m.hold_note(), "Wait for the word.");
-        // No world is not chat-write, so the key is not held. With a world, decide is Hold and the key is not applied.
-        assert!(m.prepare_line_key(None));
-        assert!(matches!(m.decide(true), Decide::Hold));
-
-        // A model that never arrives must not keep those strokes for a later line.
-        m.ink_wait = false;
-        m.recognize = false;
-        m.ink_state = 3;
-        m.note_ink(2);
-        assert!(m.strokes.is_empty());
-        assert_eq!(m.decide(true), Decide::Done);
-    }
-
-    #[test]
-    fn an_enter_does_not_take_text_queued_after_it() {
-        let enter = egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: Some(egui::Key::Enter),
-            pressed: true,
-            repeat: false,
-            modifiers: Default::default(),
-        };
-        let (before, after) =
-            super::split_before_enter(vec![egui::Event::Text("ab".into()), enter, egui::Event::Text("cd".into())]);
-        assert!(matches!(before.as_slice(), [egui::Event::Text(t)] if t == "ab"));
-        assert_eq!(after.len(), 2);
-        assert!(matches!(&after[1], egui::Event::Text(t) if t == "cd"));
-        let (all, none) = super::split_before_enter(vec![egui::Event::Text("hi".into())]);
-        assert_eq!(all.len(), 1);
-        assert!(none.is_empty());
-    }
-
-    #[test]
     fn a_short_tap_is_not_a_swipe_and_a_drag_inserts_the_word() {
         let mut m = Model::new();
         m.tab = 5;
@@ -7166,124 +5971,6 @@ mod tests {
         assert!(m.swiping);
         m.apply(None, &mut cfg, &[Touch::Move { id: 1, pos: [30.0, 10.0] }], box_, box_, &mut span);
         assert_eq!(m.trail.last().copied(), Some([30.0, 10.0]));
-    }
-
-    #[test]
-    fn waiting_for_a_network_is_not_called_wi_fi() {
-        let mut m = Model::new();
-        m.ink_state = 3;
-        m.ink_wifi = true;
-        assert_eq!(m.download_note(), "Waiting for Wi-Fi to download handwriting.");
-        m.ink_wifi = false;
-        assert_eq!(m.download_note(), "Waiting for a network to download handwriting.");
-    }
-
-    #[test]
-    fn undo_asks_again_and_accepts_the_result() {
-        let mut m = ready("hello");
-        m.ink_hold = true;
-        m.ink_wait = true;
-        m.strokes.push(vec![[2.0, 0.0], [3.0, 0.0]]);
-        let mut span = 1.0;
-        m.act(Kind::Undo, None, &mut span);
-        assert!(!m.ink_hold);
-        assert!(m.recognize);
-        assert!(m.ink_wait);
-        assert_eq!(m.strokes.len(), 1);
-        m.note_ink_text(vec!["hell".into()]);
-        assert_eq!(m.ink_text, "hell");
-        assert!(!m.ink_wait);
-        assert_eq!(m.hold_note(), "That word does not fit.");
-    }
-
-    #[test]
-    fn ink_text_uses_the_chat_lines_filters() {
-        assert_eq!(filter_ink("hello", false, false), "hello");
-        assert_eq!(filter_ink(" hello", false, true), "hello");
-        assert_eq!(filter_ink("hello world", true, false), "helloworld");
-        assert_eq!(filter_ink("a\nb", false, false), "ab");
-        assert_eq!(filter_ink("  x", true, true), "x");
-    }
-
-    #[test]
-    fn a_swipe_does_not_jump_ahead_of_a_pending_ink_word() {
-        let mut m = ready("hello");
-        m.ink_wait = true;
-        m.ink_note = "stale";
-        assert_eq!(m.decide(true), Decide::Hold);
-        assert_eq!(m.hold_note(), "Wait for the word.");
-        m.insert_swipe(None, vec!["cure".into(), "cute".into()]);
-        // The handwriting word is still being recognised. The swipe is kept, not dropped and not
-        // written ahead of it. No chat world in this harness, so the later commit cannot land on a line.
-        assert_eq!(m.ink_text, "hello");
-        assert_eq!(m.strokes.len(), 1);
-        assert_eq!(m.ink_note, "Wait for the word.");
-        assert!(m.swipe_word.is_empty(), "the swipe waits until the handwriting word commits");
-        assert_eq!(m.swipe_hold, vec![vec!["cure".to_string(), "cute".to_string()]]);
-        m.insert_swipe(None, vec!["haste".into()]);
-        assert_eq!(
-            m.swipe_hold,
-            vec![vec!["cure".to_string(), "cute".to_string()], vec!["haste".to_string()]],
-            "a second swipe is kept behind the first"
-        );
-        let shown = m.preview_line(None, false);
-        assert!(shown.contains("hello"), "{shown}");
-        assert!(!shown.contains("cure"), "{shown}");
-        assert_eq!(m.decide(true), Decide::Hold);
-        // Skip is not a commit. The decoded words stay parked.
-        assert_eq!(m.commit_ink(None, true), InkCommit::Skip);
-        assert_eq!(m.swipe_hold.len(), 2);
-        assert!(m.swipe_word.is_empty());
-        // The word has been taken off the pad. The next commit inserts the swipes after that.
-        // The last one is the chip; both were kept until then.
-        m.ink_wait = false;
-        m.accept_clear();
-        assert!(m.ink_text.is_empty());
-        assert_eq!(m.commit_ink(None, true), InkCommit::Done);
-        assert_eq!(m.swipe_word, "haste ");
-        assert!(m.swipe_hold.is_empty());
-
-        // A chip asks before it rewrites. With no chat line the hold does not apply, and there is
-        // nothing to swap, so the offer stays. Search and tell are not the chat line: the chip
-        // rewrites while the handwriting word is still held.
-        let mut m = ready("hello");
-        m.ink_wait = true;
-        m.swipe_word = "cure ".into();
-        m.swipe_alts = vec!["cute".into()];
-        m.ink_note = "stale";
-        m.replace_swipe(None, 0);
-        assert!(m.ink_note.is_empty());
-        assert_eq!(m.ink_text, "hello");
-        assert_eq!(m.swipe_word, "cure ");
-
-        let mut m = ready("hello");
-        m.ink_wait = true;
-        m.tab = 5;
-        m.search_on = true;
-        m.search = "cure ".into();
-        m.swipe_word = "cure ".into();
-        m.swipe_alts = vec!["cute".into()];
-        m.replace_swipe(None, 0);
-        assert_eq!(m.search, "cute ");
-        assert_eq!(m.ink_text, "hello");
-        assert!(m.ink_wait);
-
-        let mut m = ready("hello");
-        m.ink_wait = true;
-        m.tell = Some("bob".into());
-        m.swipe_word = "bob".into();
-        m.swipe_alts = vec!["ann".into()];
-        m.replace_swipe(None, 0);
-        assert_eq!(m.tell.as_deref(), Some("ann"));
-        assert_eq!(m.ink_text, "hello");
-        assert!(m.ink_wait);
-
-        // Ready to commit, but there is no line to put it on. The swipe must not throw it away.
-        let mut m = ready("hello");
-        assert_eq!(m.decide(true), Decide::Insert);
-        m.insert_swipe(None, vec!["cure".into()]);
-        assert_eq!(m.ink_text, "hello");
-        assert_eq!(m.swipe_word, "cure ");
     }
 
     #[test]
@@ -7485,16 +6172,6 @@ mod tests {
         m.links = vec!["A Quest".into()];
         m.act(Kind::Quest(0), None, &mut span);
         assert!(m.swipe_word.is_empty() && m.swipe_alts.is_empty());
-
-        // A candidate with no chat line does not change the line, so the chips stay.
-        // A commit that does insert clears them in `insert_pending` before the handwriting word,
-        // and a swipe flushed after that word keeps the chips it just set.
-        let mut m = ready("hello");
-        m.swipe_word = "cure ".into();
-        m.swipe_alts = vec!["cute".into()];
-        m.act(Kind::Cand(0), None, &mut span);
-        assert_eq!(m.swipe_word, "cure ");
-        assert_eq!(m.swipe_alts, vec!["cute".to_string()]);
     }
 
     #[test]
@@ -7666,129 +6343,6 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_takes_the_handwritten_word() {
-        let mut span = 48.0;
-        let mut m = Model::new();
-        m.ask = Some(thor_page::Ask::Goto);
-        m.ask_text = "Al".into();
-        m.handwriting = true;
-        m.companion_up = true;
-        m.ink_text = "xx".into();
-        m.cands = vec!["ice".into()];
-        m.act(Kind::Cand(0), None, &mut span);
-        assert_eq!(m.ask_text, "Alice");
-        assert!(m.ink_text.is_empty(), "the word must not stay queued for the chat line");
-        assert!(m.ask == Some(thor_page::Ask::Goto));
-
-        let mut m = Model::new();
-        m.ask = Some(thor_page::Ask::Zone);
-        m.cands = vec!["zone 230".into()];
-        m.act(Kind::Cand(0), None, &mut span);
-        assert_eq!(m.ask_text, "230", "an id prompt keeps digits only");
-        assert!(m.ink_text.is_empty());
-
-        let mut m = Model::new();
-        m.ask = Some(thor_page::Ask::CampName);
-        m.cands = vec!["creek bed".into()];
-        m.act(Kind::Cand(0), None, &mut span);
-        assert_eq!(m.ask_text, "creek bed");
-
-        // Enter on the prompt takes the word that was recognised but not tapped, and leaves nothing for chat.
-        let mut m = Model::new();
-        m.ask = Some(thor_page::Ask::Goto);
-        m.ink_text = "Alice".into();
-        m.enter(None);
-        assert!(m.ask.is_none());
-        assert!(m.ink_text.is_empty());
-        assert_eq!(m.picked, "Alice");
-
-        // A word left on the pad belongs to the chat line. The prompt does not take it or throw it away.
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.companion_up = true;
-        m.ink_text = "hello".into();
-        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
-        assert!(m.ink_text.is_empty(), "the prompt must not keep the word on the pad");
-        assert_eq!(m.chat_word, "hello");
-        assert_eq!(m.ask_text, "Alice");
-        assert_eq!(m.preview_line(None, false), "Goto: Alice");
-        m.enter(None);
-        assert_eq!(m.picked, "Alice");
-        assert_eq!(m.ink_text, "hello", "the word is back on the chat line once the prompt closes");
-        assert!(m.chat_word.is_empty());
-        assert_eq!(m.preview_line(None, false), "Say: hello");
-
-        // A word written while a prompt is up was for that prompt. A second prompt opened over it
-        // hands the word to the first prompt (which closes), not to the chat line.
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.companion_up = true;
-        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
-        m.ink_text = "hey".into();
-        m.ask_text.clear();
-        m.open_ask(None, thor_page::Ask::CampName, String::new());
-        assert!(m.chat_word.is_empty(), "the prompt's word does not end up in chat");
-        // And it is carried into the new prompt, not lost with the first one.
-        assert_eq!(m.ask_text, "hey");
-        assert!(m.ink_text.is_empty());
-
-        // A word recognised during the prompt is on the prompt line, then submitted with it.
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ask = Some(thor_page::Ask::Goto);
-        m.ask_text = "Al".into();
-        m.ink_text = "ice".into();
-        assert_eq!(m.preview_line(None, false), "Goto: Alice");
-        m.enter(None);
-        assert_eq!(m.picked, "Alice");
-        assert!(m.ink_text.is_empty());
-
-        // Enter waits while the stroke is still being recognised, and does not send the prefill alone.
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ask = Some(thor_page::Ask::Goto);
-        m.ask_text = "Alice".into();
-        m.ink_wait = true;
-        m.enter(None);
-        assert_eq!(m.ask, Some(thor_page::Ask::Goto));
-        assert_eq!(m.ask_text, "Alice");
-    }
-
-    #[test]
-    fn a_second_prompt_keeps_the_first_prompts_word() {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.companion_up = true;
-        m.tab = thor_logic::GM_TAB;
-        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
-        m.ink_text = "Bob".into();
-        // Bring opened over Goto: 'Bob' replaces Bring's prefill.
-        m.open_ask(None, thor_page::Ask::Bring, "Alice".into());
-        assert_eq!((m.ask, m.ask_text.as_str()), (Some(thor_page::Ask::Bring), "Bob"));
-        assert!(m.ink_text.is_empty() && m.chat_word.is_empty());
-        m.enter(None);
-        assert_eq!(m.pending, Some(thor_page::Pending::Bring("Bob".into())));
-        // An id prompt takes only what it can: digits; a word with none leaves its prefill.
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.open_ask(None, thor_page::Ask::Goto, String::new());
-        m.ink_text = "17a3".into();
-        m.open_ask(None, thor_page::Ask::GotoId, String::new());
-        assert_eq!(m.ask_text, "173");
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.open_ask(None, thor_page::Ask::Goto, String::new());
-        m.ink_text = "Bob".into();
-        m.open_ask(None, thor_page::Ask::Spawn, "5".into());
-        assert_eq!(m.ask_text, "5");
-        // Nothing written for the first prompt: the new one gets its own prefill.
-        let mut m = Model::new();
-        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
-        m.open_ask(None, thor_page::Ask::CampName, "creek".into());
-        assert_eq!(m.ask_text, "creek");
-    }
-
-    #[test]
     fn a_camp_name_asked_on_gm_lands_on_camps_as_a_tab_change() {
         // Asked on GM: Camps opens as a tab change does, at its top and refreshed.
         let mut m = Model::new();
@@ -7954,38 +6508,6 @@ mod tests {
     }
 
     #[test]
-    fn a_parked_chat_word_is_never_overwritten() {
-        // 'hello' is parked by Goto. 'Bob' written for that prompt goes to the prompt when a second
-        // GM button opens another one, not over 'hello'.
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.companion_up = true;
-        m.ink_text = "hello".into();
-        m.open_ask(None, thor_page::Ask::Goto, String::new());
-        assert_eq!(m.chat_word, "hello");
-        m.ink_text = "Bob".into();
-        m.open_ask(None, thor_page::Ask::Bring, String::new());
-        assert_eq!(m.chat_word, "hello", "the parked word survives a second prompt");
-        assert!(m.ink_text.is_empty());
-        m.enter(None);
-        assert_eq!(m.ink_text, "hello", "the chat line gets its own word back, not the prompt's");
-
-        // A second word that the line cannot take joins the first instead of replacing it.
-        let mut m = Model::new();
-        m.chat_word = "hello".into();
-        m.ink_text = "there".into();
-        m.keep_chat_word(None);
-        assert_eq!(m.chat_word, "hello there");
-        // A word on the pad when the prompt closes does not keep the parked one away.
-        let mut m = Model::new();
-        m.chat_word = "hello".into();
-        m.ink_text = "again".into();
-        m.restore_chat_word();
-        assert_eq!(m.ink_text, "hello again");
-        assert!(m.chat_word.is_empty());
-    }
-
-    #[test]
     fn an_overflowing_keyboard_does_not_arm_a_swipe() {
         let mut m = Model::new();
         m.swipe = true;
@@ -8058,97 +6580,6 @@ mod tests {
     }
 
     #[test]
-    fn enter_keeps_the_swipe_offer_when_the_send_is_held() {
-        let mut m = ready("hello");
-        m.ink_wait = true;
-        m.swipe_word = "cure ".into();
-        m.swipe_alts = vec!["cute".into()];
-        assert!(!m.finish_enter(None, InkCommit::Hold));
-        assert_eq!(m.swipe_word, "cure ");
-        assert_eq!(m.swipe_alts, vec!["cute".to_string()]);
-        assert_eq!(m.ink_note, "Wait for the word.");
-        assert!(m.finish_enter(None, InkCommit::Done));
-        assert!(m.swipe_word.is_empty() && m.swipe_alts.is_empty());
-    }
-
-    #[test]
-    fn handwriting_off_keeps_a_missing_recognizer_and_a_ready_model() {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.ink_state = 1;
-        m.note_handwriting(false);
-        assert_eq!(m.ink_state, 1);
-        m.note_handwriting(true);
-        assert_eq!(m.ink_state, 1);
-        assert!(!m.ink_on(), "state 1 stays unavailable, so Write does not come back");
-
-        m.ink_state = 5;
-        m.note_handwriting(false);
-        assert_eq!(m.ink_state, 5);
-        m.note_handwriting(true);
-        assert!(m.dispatch_ready());
-        assert_eq!(m.download_note(), "");
-
-        m.ink_state = 3;
-        m.note_handwriting(false);
-        assert_eq!(m.ink_state, 0, "a download that was waiting is forgotten");
-        m.handwriting = true;
-        m.ink_state = 4;
-        m.note_handwriting(false);
-        assert_eq!(m.ink_state, 0, "a download that was running is forgotten");
-        m.handwriting = true;
-        m.ink_state = 2;
-        m.note_handwriting(false);
-        assert_eq!(m.ink_state, 2, "needs-the-model stays needs-the-model");
-    }
-
-    #[test]
-    fn turning_handwriting_off_drops_a_parked_swipe() {
-        let mut m = ready("hello");
-        m.ink_wait = true;
-        m.insert_swipe(None, vec!["cure".into(), "cute".into()]);
-        assert_eq!(m.swipe_hold.len(), 1);
-        m.note_handwriting(false);
-        assert!(m.swipe_hold.is_empty());
-        assert_eq!(m.commit_ink(None, true), InkCommit::Done);
-        assert!(m.swipe_word.is_empty(), "a parked swipe must not land on a later line");
-
-        // The pad can already be empty. The early return still drops the swipe that was waiting.
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.swipe_hold = vec![vec!["haste".into()]];
-        assert!(m.take_pending_ink().is_empty());
-        assert!(m.swipe_hold.is_empty());
-        assert_eq!(m.commit_ink(None, true), InkCommit::Done);
-        assert!(m.swipe_word.is_empty(), "the swipe is not flushed after the word was dropped");
-    }
-
-    #[test]
-    fn a_parked_swipe_is_inserted_ahead_of_a_leftover_enter() {
-        let enter = egui::Event::Key {
-            key: egui::Key::Enter,
-            physical_key: Some(egui::Key::Enter),
-            pressed: true,
-            repeat: false,
-            modifiers: Default::default(),
-        };
-        // What `flush_swipe_hold` sees after it has applied everything already ahead of Enter:
-        // the Enter is still queued, and `place_swipe` has appended the word behind it.
-        let mut queued = vec![enter.clone()];
-        let already = queued.len();
-        queued.push(egui::Event::Text("cure ".into()));
-        super::insert_ahead_of_enter(&mut queued, already);
-        let (before, after) = super::split_before_enter(queued);
-        assert!(matches!(before.as_slice(), [egui::Event::Text(t)] if t == "cure "));
-        assert!(matches!(after.as_slice(), [egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }]));
-
-        // Nothing was waiting. The appended word stays at the end.
-        let mut queued = vec![egui::Event::Text("cure ".into())];
-        super::insert_ahead_of_enter(&mut queued, 0);
-        assert!(matches!(queued.as_slice(), [egui::Event::Text(t)] if t == "cure "));
-    }
-
-    #[test]
     fn a_tap_and_a_new_press_in_one_frame_types_each_key_once() {
         let mut m = Model::new();
         m.tab = 5;
@@ -8176,19 +6607,15 @@ mod tests {
     }
 
     #[test]
-    fn game_enter_with_handwriting_off_drops_the_swipe() {
+    fn game_enter_drops_the_swipe() {
         let mut m = Model::new();
-        assert!(!m.handwriting);
         m.swipe_word = "cure ".into();
         m.swipe_alts = vec!["cute".into()];
         m.swipe_hold = vec![vec!["haste".into()]];
-        // The game's Enter returns before `commit_pending` when handwriting is off.
         m.drop_swipe_for_game_enter();
         assert!(m.swipe_word.is_empty() && m.swipe_alts.is_empty() && m.swipe_hold.is_empty());
-        assert_eq!(m.commit_ink(None, false), InkCommit::Done);
-        assert!(m.swipe_word.is_empty(), "the parked swipe is not flushed into the line");
 
-        // Search is not that send. The swipe stays, as `commit_pending` already keeps it.
+        // Search is not that send. The swipe stays.
         let mut m = Model::new();
         m.tab = 5;
         m.search_on = true;
@@ -8399,129 +6826,6 @@ mod tests {
         assert!(m.swipe_word.is_empty(), "jitter is not a word: {}", m.swipe_word);
     }
 
-    fn ink_ready() -> (Model, crate::config::Config) {
-        let mut m = Model::new();
-        m.handwriting = true;
-        m.write = true;
-        m.tab = 4;
-        m.ink_state = 5;
-        m.pad_rect = [0.0, 0.0, 100.0, 100.0];
-        let mut cfg = crate::config::Config::default();
-        cfg.thor_handwriting = true;
-        (m, cfg)
-    }
-
-    #[test]
-    fn a_new_down_keeps_the_last_ink_sample_and_closes_the_stroke() {
-        let (mut m, mut cfg) = ink_ready();
-        let mut span = 1.0;
-        let box_ = [100u32, 100];
-        let stylus = |id, x, y| Touch::Down { id, pos: [x, y], tool: 2 };
-        m.apply(None, &mut cfg, &[stylus(1, 5.0, 5.0)], box_, box_, &mut span);
-        m.apply(
-            None,
-            &mut cfg,
-            &[Touch::Move { id: 1, pos: [40.0, 8.0] }, Touch::Up { id: 1, pos: [40.0, 8.0] }, stylus(2, 10.0, 70.0)],
-            box_,
-            box_,
-            &mut span,
-        );
-        assert_eq!(m.strokes.len(), 1, "the stroke closes when the next finger lands");
-        assert!(
-            m.strokes[0].iter().any(|p| (p[0] - 40.0).abs() < 0.5 && (p[1] - 8.0).abs() < 0.5),
-            "the lift is the last sample: {:?}",
-            m.strokes[0]
-        );
-        assert!(m.strokes[0].iter().any(|p| (p[0] - 5.0).abs() < 0.5), "the down is kept: {:?}", m.strokes[0]);
-        assert!(m.inking, "the new down starts the next stroke");
-        assert_eq!(m.live, vec![[10.0, 70.0]]);
-    }
-
-    #[test]
-    fn a_new_stroke_that_also_lifts_keeps_its_own_sample() {
-        let (mut m, mut cfg) = ink_ready();
-        let mut span = 1.0;
-        let box_ = [100u32, 100];
-        m.apply(
-            None,
-            &mut cfg,
-            &[
-                Touch::Down { id: 1, pos: [5.0, 5.0], tool: 2 },
-                Touch::Move { id: 1, pos: [40.0, 8.0] },
-                Touch::Up { id: 1, pos: [40.0, 8.0] },
-                Touch::Down { id: 2, pos: [10.0, 70.0], tool: 2 },
-                Touch::Up { id: 2, pos: [18.0, 74.0] },
-            ],
-            box_,
-            box_,
-            &mut span,
-        );
-        assert_eq!(m.strokes.len(), 2, "both strokes close: {:?}", m.strokes);
-        assert!(
-            m.strokes[0].iter().any(|p| (p[0] - 40.0).abs() < 0.5 && (p[1] - 8.0).abs() < 0.5),
-            "the first stroke keeps its own lift: {:?}",
-            m.strokes[0]
-        );
-        assert!(
-            m.strokes[0].iter().all(|p| (p[0] - 18.0).abs() > 0.5 || (p[1] - 74.0).abs() > 0.5),
-            "the new lift stays off the first stroke: {:?}",
-            m.strokes[0]
-        );
-        assert!(
-            m.strokes[1].iter().any(|p| (p[0] - 18.0).abs() < 0.5 && (p[1] - 74.0).abs() < 0.5),
-            "the second stroke keeps its lift: {:?}",
-            m.strokes[1]
-        );
-        assert!(
-            m.strokes[1].iter().any(|p| (p[0] - 10.0).abs() < 0.5 && (p[1] - 70.0).abs() < 0.5),
-            "the second stroke keeps its down: {:?}",
-            m.strokes[1]
-        );
-        assert!(!m.inking);
-        assert!(m.live.is_empty());
-    }
-
-    #[test]
-    fn an_up_off_the_last_move_stays_on_the_stroke_that_closed() {
-        let (mut m, mut cfg) = ink_ready();
-        let mut span = 1.0;
-        let box_ = [100u32, 100];
-        m.apply(
-            None,
-            &mut cfg,
-            &[
-                Touch::Down { id: 1, pos: [5.0, 5.0], tool: 2 },
-                Touch::Move { id: 1, pos: [40.0, 8.0] },
-                Touch::Up { id: 1, pos: [40.0, 30.0] },
-                Touch::Down { id: 2, pos: [10.0, 70.0], tool: 2 },
-                Touch::Up { id: 2, pos: [18.0, 74.0] },
-            ],
-            box_,
-            box_,
-            &mut span,
-        );
-        assert!(
-            m.strokes[0].iter().any(|p| (p[0] - 40.0).abs() < 0.5 && (p[1] - 8.0).abs() < 0.5),
-            "the move stays on the stroke: {:?}",
-            m.strokes[0]
-        );
-        assert!(
-            m.strokes[0].iter().any(|p| (p[0] - 40.0).abs() < 0.5 && (p[1] - 30.0).abs() < 0.5),
-            "the closed stroke keeps the up: {:?}",
-            m.strokes[0]
-        );
-        assert!(
-            m.strokes[0].iter().all(|p| (p[0] - 18.0).abs() > 0.5 || (p[1] - 74.0).abs() > 0.5),
-            "the new lift stays off the first stroke: {:?}",
-            m.strokes[0]
-        );
-        assert!(
-            m.strokes[1].iter().any(|p| (p[0] - 18.0).abs() < 0.5 && (p[1] - 74.0).abs() < 0.5),
-            "the second stroke keeps its own up: {:?}",
-            m.strokes[1]
-        );
-    }
-
     #[test]
     fn a_back_tap_deletes_when_the_next_finger_slides() {
         use super::super::thor::{TouchEv, gesture_from_batch};
@@ -8623,43 +6927,6 @@ mod tests {
     }
 
     #[test]
-    fn a_cancel_drops_the_finger_and_the_next_down_is_new() {
-        let mut m = Model::new();
-        m.tab = 5;
-        m.search_on = true;
-        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Char('a')));
-        m.hits.push(([40.0, 0.0, 20.0, 20.0], Kind::Char('b')));
-        let mut cfg = crate::config::Config::default();
-        let mut span = 1.0;
-        let box_ = [100u32, 100];
-        m.apply(
-            None,
-            &mut cfg,
-            &[
-                Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 },
-                Touch::Cancel,
-                Touch::Down { id: 2, pos: [50.0, 10.0], tool: 1 },
-                Touch::Up { id: 2, pos: [50.0, 10.0] },
-            ],
-            box_,
-            box_,
-            &mut span,
-        );
-        assert_eq!(m.search, "b", "the cancelled finger is not a key");
-        assert!(m.press.is_none());
-        assert!(!m.finger_down());
-
-        // A cancel closes the stroke that was already on the pad.
-        let (mut m, mut cfg) = ink_ready();
-        m.apply(None, &mut cfg, &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 2 }], box_, box_, &mut span);
-        m.apply(None, &mut cfg, &[Touch::Cancel], box_, box_, &mut span);
-        assert!(!m.inking);
-        assert!(m.live.is_empty());
-        assert_eq!(m.strokes.len(), 1);
-        assert!(!m.finger_down());
-    }
-
-    #[test]
     fn a_swipe_start_and_end_in_one_batch_decodes() {
         let mut m = Model::new();
         m.tab = 5;
@@ -8685,50 +6952,6 @@ mod tests {
         assert!(m.search.contains("cure"), "one batch decodes the word: {}", m.search);
         assert!(m.press.is_none());
         assert!(!m.swiping);
-    }
-
-    #[test]
-    fn a_palm_does_not_cancel_a_stylus_and_an_eraser_is_a_stylus() {
-        let (mut m, mut cfg) = ink_ready();
-        let mut span = 1.0;
-        let box_ = [100u32, 100];
-        m.apply(None, &mut cfg, &[Touch::Down { id: 7, pos: [10.0, 10.0], tool: 2 }], box_, box_, &mut span);
-        assert!(m.inking);
-        m.apply(
-            None,
-            &mut cfg,
-            &[
-                Touch::Move { id: 7, pos: [48.0, 14.0] },
-                Touch::Move { id: 3, pos: [12.0, 90.0] },
-                Touch::Down { id: 4, pos: [18.0, 96.0], tool: 1 },
-            ],
-            box_,
-            box_,
-            &mut span,
-        );
-        assert!(m.inking, "a palm does not take the stroke");
-        assert!(m.live.iter().all(|p| p[1] < 40.0), "the palm is not a sample: {:?}", m.live);
-        assert!(m.finger_down());
-
-        // The eraser is a stylus. A finger beside it is still a palm.
-        let (mut m, mut cfg) = ink_ready();
-        m.apply(None, &mut cfg, &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 4 }], box_, box_, &mut span);
-        assert!(m.inking);
-        m.apply(None, &mut cfg, &[Touch::Down { id: 2, pos: [40.0, 80.0], tool: 1 }], box_, box_, &mut span);
-        assert!(m.inking, "a finger beside the eraser is a palm");
-        assert_eq!(m.live, vec![[10.0, 10.0]]);
-
-        // Unknown (Java's 0) is a palm too. A second stylus is a real contact.
-        let (mut m, mut cfg) = ink_ready();
-        m.apply(None, &mut cfg, &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 2 }], box_, box_, &mut span);
-        m.apply(None, &mut cfg, &[Touch::Down { id: 3, pos: [12.0, 90.0], tool: 0 }], box_, box_, &mut span);
-        assert!(m.inking);
-        assert_eq!(m.live, vec![[10.0, 10.0]]);
-        // The eraser lands before the first stylus has slid, so the first dot is committed and the eraser draws.
-        m.apply(None, &mut cfg, &[Touch::Down { id: 2, pos: [20.0, 20.0], tool: 4 }], box_, box_, &mut span);
-        assert!(m.inking, "the eraser becomes the pen");
-        assert_eq!(m.live, vec![[20.0, 20.0]]);
-        assert!(!m.strokes.is_empty(), "the first stylus's dot was closed, not dropped");
     }
 
     #[test]
@@ -8889,24 +7112,11 @@ mod tests {
         assert_eq!(m.search, "his");
         assert!(m.contacts.contains_key(&1), "H is still down");
         assert!(!m.finger_down());
-
-        // A stylus beside that leftover finger still becomes the pen.
-        let (mut pen, mut cfg) = ink_ready();
-        pen.apply(None, &mut cfg, &[Touch::Down { id: 1, pos: [10.0, 10.0], tool: 1 }], box_, box_, &mut span);
-        pen.apply(None, &mut cfg, &[Touch::Down { id: 2, pos: [30.0, 30.0], tool: 1 }], box_, box_, &mut span);
-        pen.apply(None, &mut cfg, &[Touch::Up { id: 2, pos: [30.0, 30.0] }], box_, box_, &mut span);
-        assert!(pen.contacts.contains_key(&1));
-        assert!(pen.primary.is_none());
-        pen.apply(None, &mut cfg, &[Touch::Down { id: 3, pos: [12.0, 12.0], tool: 2 }], box_, box_, &mut span);
-        assert!(pen.inking, "the stylus is the pen, not a palm dropped beside the leftover finger");
-        assert_eq!(pen.primary, Some(3));
     }
 
     #[test]
-    fn abandon_drops_the_partial_stroke_and_the_finger() {
+    fn abandon_drops_the_finger() {
         let mut m = Model::new();
-        m.inking = true;
-        m.live = vec![[1.0, 1.0], [2.0, 2.0]];
         m.primary = Some(0);
         m.down_at = Some(std::time::Instant::now());
         m.contacts.insert(
@@ -8922,9 +7132,6 @@ mod tests {
             },
         );
         m.abandon();
-        assert!(m.strokes.is_empty(), "a paint failure does not recognise a half stroke");
-        assert!(m.live.is_empty());
-        assert!(!m.recognize);
         assert!(m.contacts.is_empty());
         assert!(!m.finger_down());
     }
@@ -9923,25 +8130,7 @@ mod tests {
             note_touch(&mut finger, TouchEv { action: 2, id: 1, x: p[0], y: p[1], tool: 1, at: None });
         }
         assert_eq!(finger.len(), curve.len());
-
-        let (mut m, mut cfg) = ink_ready();
-        m.pad_rect = [0.0, 0.0, 400.0, 400.0];
-        let mut span = 1.0;
-        let ev = gesture_from_batch(q, false);
-        m.apply(None, &mut cfg, &ev, [400, 400], [400, 400], &mut span);
-        assert_eq!(m.strokes.len(), 1);
-        for p in curve {
-            assert!(
-                m.strokes[0].iter().any(|s| (s[0] - p[0]).abs() < 0.5 && (s[1] - p[1]).abs() < 0.5),
-                "sample {p:?} is on the stroke: {:?}",
-                m.strokes[0]
-            );
-        }
-        assert!(
-            m.strokes[0].iter().any(|s| (s[0] - 130.0).abs() < 0.5 && (s[1] - 120.0).abs() < 0.5),
-            "the up is on the stroke: {:?}",
-            m.strokes[0]
-        );
+        let _ = (q, gesture_from_batch);
     }
 
     fn chat_log(n: usize) -> (crate::client::combat::ChatLog, usize) {
@@ -10008,6 +8197,122 @@ mod tests {
         assert!(!ws.iter().any(|w| w.id == Wid::ChatLine(0)));
         m.chat_move(thor_focus::Dir::Right, &ws);
         assert_eq!(m.focus, Some(Wid::ChatLine(cursor as u16)));
+    }
+
+    fn row(label: &str, act: PickAct) -> PickChoice {
+        PickChoice { label: label.to_string(), nm: false, act }
+    }
+
+    #[test]
+    fn a_picked_zone_or_spawn_waits_for_a_second_tap_and_enter_does_not_take_row_0() {
+        let mut m = Model::new();
+        m.gm_tab = true;
+        m.ask_from = thor_logic::GM_TAB;
+        m.tab = 4;
+        m.ask = Some(thor_page::Ask::Zones);
+        m.pick_rows = vec![row("East Ronfaure", PickAct::Zone(101))];
+        m.enter(None);
+        assert!(m.picker_open(), "Enter does not take the first zone");
+        assert!(m.pending.is_none());
+        assert!(m.gm_lines.is_empty());
+
+        assert!(m.choose_pick(None, 0));
+        assert_eq!(m.pending, Some(thor_page::Pending::Zone("101".into())));
+        assert!(m.gm_label(8, "Zone").contains("East Ronfaure"));
+        assert!(m.gm_lines.is_empty(), "the row arms the confirm and does not send");
+        assert!(!m.picker_open());
+
+        m.ask = Some(thor_page::Ask::Mobs { spawn: true });
+        m.tab = 4;
+        m.pick_rows = vec![row("NM  Jack  3-5", PickAct::Mob { spawn: true, id: 9 })];
+        assert!(m.choose_pick(None, 0));
+        assert_eq!(m.pending, Some(thor_page::Pending::Spawn("9".into())));
+        assert!(m.gm_lines.is_empty());
+
+        m.put_pending(None);
+        m.ask = Some(thor_page::Ask::Mobs { spawn: false });
+        m.tab = 4;
+        m.pick_rows = vec![row("Hare", PickAct::Mob { spawn: false, id: 4 })];
+        assert!(m.choose_pick(None, 0));
+        assert!(m.pending.is_none(), "goto id still sends on one tap");
+        assert!(!m.gm_lines.is_empty());
+    }
+
+    #[test]
+    fn a_name_tap_uses_the_list_that_was_shown() {
+        let mut m = Model::new();
+        m.ask = Some(thor_page::Ask::Names { bring: false });
+        m.ask_from = thor_logic::GM_TAB;
+        m.tab = 4;
+        m.pick_rows = vec![row("Alice", PickAct::Name { bring: false, name: "Alice".into() })];
+        assert!(m.choose_pick(None, 0));
+        assert_eq!(m.picked, "Alice");
+    }
+
+    #[test]
+    fn a_drag_on_a_picker_row_scrolls() {
+        let mut m = Model::new();
+        m.tab = 4;
+        m.ask = Some(thor_page::Ask::Zones);
+        m.pick_rows = (0..40).map(|i| row(&format!("Zone {i}"), PickAct::Zone(i))).collect();
+        m.press = Some(Kind::GmRow(3));
+        m.page_max = 800.0;
+        m.scroll_by([0.0, -50.0], [200, 200], [200, 200]);
+        assert!(m.scroll > 0.0, "a row drag scrolls");
+        assert!(m.pending.is_none());
+        assert!(m.picker_open());
+    }
+
+    #[test]
+    fn the_monster_zone_id_stays_in_the_monster_flow_and_gm_off_returns_to_the_map() {
+        let mut m = Model::new();
+        m.gm_tab = true;
+        m.mob_spawn = true;
+        m.zone_for_mob = true;
+        m.ask_from = thor_logic::GM_TAB;
+        m.tab = 4;
+        m.ask = Some(thor_page::Ask::Zones);
+        m.picker_fallback();
+        assert_eq!(m.ask, Some(thor_page::Ask::ZoneForMob));
+        m.ask_text = "230".into();
+        m.enter(None);
+        assert_eq!(m.mob_zone, 230);
+        assert_eq!(m.ask, Some(thor_page::Ask::Mobs { spawn: true }));
+        assert!(m.pending.is_none());
+        assert_eq!(m.tab, 4);
+
+        m.note_gm_tab(false);
+        assert!(!m.gm_tab);
+        assert!(m.ask.is_none());
+        assert_eq!(m.tab, 0);
+        assert_eq!(m.ask_from, 0);
+    }
+
+    #[test]
+    fn answering_a_menu_by_touch_resets_its_scroll() {
+        let mut m = Model::new();
+        m.server_menu = true;
+        m.gm_menu_n = 8;
+        m.gm_menu_scroll = 40.0;
+        m.gm_menu_cursor = 0;
+        let mut span = 1.0;
+        m.act(Kind::MenuBack, None, &mut span);
+        assert!(!m.server_menu);
+        assert_eq!(m.gm_menu_scroll, 0.0);
+        assert_eq!(m.gm_menu_n, 0);
+        assert!(m.hits_stale);
+        let before = m.stamp();
+        m.server_menu = true;
+        m.gm_menu_scroll = 12.0;
+        assert_ne!(m.stamp(), before);
+    }
+
+    #[test]
+    fn a_second_prompt_keeps_its_own_prefill() {
+        let mut m = Model::new();
+        m.open_ask(None, thor_page::Ask::Goto, "Alice".into());
+        m.open_ask(None, thor_page::Ask::CampName, "creek".into());
+        assert_eq!(m.ask_text, "creek");
     }
 
     fn shoulder(tab: u8, button: u8) -> u8 {

@@ -710,45 +710,6 @@ fn external_banner(search: [f32; 4], web: &mut [f32; 4], keys: Option<[f32; 4]>)
     None
 }
 
-/// Keys / Write, above the keyboard page, and the rectangle left under them.
-pub fn key_mode_row(layout: &ScreenLayout) -> ([f32; 4], [f32; 4], [f32; 4]) {
-    let b = layout.body;
-    let h = layout.target.min(b[3]).max(1.0);
-    let keys = [b[0], b[1], b[2] * 0.5, h];
-    let write = [b[0] + b[2] * 0.5, b[1], b[2] - keys[2], h];
-    let rest = [b[0], b[1] + h, b[2], (b[3] - h).max(1.0)];
-    (keys, write, rest)
-}
-
-/// The handwriting pad and its buttons, inside the rectangle under the Keys / Write row.
-pub struct WriteLayout {
-    pub pad: [f32; 4],
-    pub undo: [f32; 4],
-    pub clear: [f32; 4],
-    pub cands: Vec<[f32; 4]>,
-}
-
-pub fn write_layout(area: [f32; 4], target: f32, gap: f32, cands: usize) -> WriteLayout {
-    let cands = cands.min(4);
-    let tools = target.min(area[3]).max(1.0);
-    let y = (area[1] + area[3] - tools).max(area[1]);
-    let pad_h = (y - area[1] - gap).max(1.0);
-    let pad = [area[0], area[1], area[2].max(1.0), pad_h.min((area[3] - tools).max(1.0))];
-    let bw = target.max(area[2] * 0.18).min(area[2] * 0.34).max(1.0);
-    let undo = [area[0], y, bw, tools];
-    let clear = [undo[0] + undo[2] + gap, y, bw, tools];
-    let mut row = Vec::new();
-    let x0 = clear[0] + clear[2] + gap;
-    let room = area[0] + area[2] - x0;
-    if cands > 0 && room > 8.0 {
-        let w = ((room - gap * (cands.saturating_sub(1) as f32)) / cands as f32).max(1.0);
-        for i in 0..cands {
-            row.push([x0 + i as f32 * (w + gap), y, w, tools]);
-        }
-    }
-    WriteLayout { pad, undo, clear, cands: row }
-}
-
 /// Preview, channel chips, keys and shortcut chips for one keyboard page.
 pub struct KeysLayout {
     pub preview: [f32; 4],
@@ -1946,6 +1907,7 @@ pub fn scan_fresh(age: std::time::Duration) -> bool {
 pub const SCAN_GRACE_SECS: u64 = 6; // Covers a slow mobile round trip plus a late IDLE frame
 
 /// The GM picker's list, its footer, and the search keyboard under them.
+#[derive(Debug)]
 pub struct PickerSplit {
     /// Height 0 when the monster list is not showing a zone button.
     pub zone: [f32; 4],
@@ -1957,22 +1919,31 @@ pub struct PickerSplit {
 
 pub fn picker_split(body: [f32; 4], target: f32, gap: f32, zone_button: bool) -> PickerSplit {
     let t = target.max(1.0);
-    let zone_h = if zone_button { t } else { 0.0 };
-    let zone_gap = if zone_button { gap } else { 0.0 };
-    let min_keys = t * 3.0;
-    let chrome = zone_h + zone_gap + t + gap + t;
-    let keys_h = (body[3] * 0.46).clamp(min_keys, (body[3] - chrome).max(min_keys)).min(body[3].max(1.0));
+    let gap = gap.max(0.0);
+    // Zone (optional), one list row, the Back / fallback row, and the keyboard. A short page
+    // shrinks that stack together so the footer never sits on the keys or the zone button.
+    let gaps = if zone_button { 3.0 } else { 2.0 };
+    let rows = if zone_button { 4.0 } else { 3.0 };
+    let stack = t * rows + gap * gaps;
+    let fit = if body[3] + 0.01 >= stack || stack <= 0.0 { 1.0 } else { (body[3] / stack).max(0.0) };
+    let row = t * fit;
+    let g = gap * fit;
+    let zone_h = if zone_button { row } else { 0.0 };
+    let zone_gap = if zone_button { g } else { 0.0 };
+    let fixed = zone_h + zone_gap + row + g + row + g;
+    let leftover = (body[3] - fixed).max(0.0);
+    let keys_h = (body[3] * 0.46).clamp(0.0, leftover);
     let keys = [body[0], body[1] + body[3] - keys_h, body[2], keys_h];
     let zone = [body[0], body[1], body[2], zone_h];
-    let foot_y = (keys[1] - gap - t).max(body[1]);
+    let foot_y = keys[1] - g - row;
     let list_y = body[1] + zone_h + zone_gap;
-    let list_h = (foot_y - gap - list_y).max(1.0);
+    let list_h = (foot_y - g - list_y).max(0.0);
     let half = ((body[2] - gap) / 2.0).max(1.0);
     PickerSplit {
         zone,
         list: [body[0], list_y, body[2], list_h],
-        back: [body[0], foot_y, half, t],
-        fallback: [body[0] + half + gap, foot_y, half, t],
+        back: [body[0], foot_y, half, row.max(1.0).min(body[3].max(1.0))],
+        fallback: [body[0] + half + gap, foot_y, half, row.max(1.0).min(body[3].max(1.0))],
         keys,
     }
 }
@@ -2122,6 +2093,41 @@ mod tests {
         assert!(tall.portrait && !tall.rails && !tall.menu, "{tall:?}");
         let phone = screen_layout([800, 480], 3.0);
         assert!(phone.menu, "a short panel uses the menu {phone:?}");
+        for density in [2.0_f32, 2.5, 3.0] {
+            for px in sizes {
+                let l = screen_layout(px, density);
+                for zone in [false, true] {
+                    let split = picker_split(l.body, l.target, l.gap, zone);
+                    let mut parts = vec![split.list, split.back, split.fallback];
+                    if split.zone[3] > 1.0 {
+                        parts.push(split.zone);
+                    }
+                    if split.keys[3] > 1.0 {
+                        parts.push(split.keys);
+                    }
+                    for r in &parts {
+                        assert!(
+                            r[0] >= l.body[0] - 0.6
+                                && r[1] >= l.body[1] - 0.6
+                                && r[0] + r[2] <= l.body[0] + l.body[2] + 0.6
+                                && r[1] + r[3] <= l.body[1] + l.body[3] + 0.6,
+                            "picker part {r:?} outside body {:?} {px:?} d={density} zone={zone}",
+                            l.body
+                        );
+                    }
+                    no_overlap(&parts);
+                    let rows = if zone { 4.0 } else { 3.0 };
+                    let gaps = if zone { 3.0 } else { 2.0 };
+                    let need = l.target * rows + l.gap * gaps;
+                    if l.body[3] + 0.5 >= need {
+                        assert!(split.list[3] + 0.6 >= l.target, "list keeps a row {split:?} {px:?} d={density}");
+                        assert!(split.keys[3] > 1.0, "keys stay on the page {split:?}");
+                        assert!(split.back[3] + 0.6 >= l.target, "footer {split:?}");
+                        assert!(split.back[1] + split.back[3] <= split.keys[1] + 0.6, "footer over keys");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
