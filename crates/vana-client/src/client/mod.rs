@@ -187,6 +187,7 @@ mod synth;
 mod textcmd;
 mod thor;
 mod thor_chat;
+mod thor_map;
 mod thor_focus;
 pub(crate) mod thor_logic;
 mod thor_page;

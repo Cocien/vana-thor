@@ -378,6 +378,11 @@ pub struct Model {
     pub(super) wiki_key: Option<i32>,
     pub(super) wiki_scroll: [i32; 2],
     map_pan: [f32; 2],
+    /// The corner square last drawn, so a redraw does not build the string again while the cell holds.
+    grid_key: super::thor_map::Square,
+    grid_text: String,
+    /// Axis labels for the open map. Cleared and refilled from static letter and number strings.
+    axis: Vec<super::thor_map::AxisLabel>,
     party_n: usize,
     bag_n: usize,
     bag_ids: Vec<u8>,
@@ -564,6 +569,9 @@ impl Model {
             wiki_key: None,
             wiki_scroll: [0; 2],
             map_pan: [0.0; 2],
+            grid_key: super::thor_map::Square::Hidden,
+            grid_text: String::new(),
+            axis: Vec::new(),
             party_n: 0,
             bag_n: 1,
             bag_ids: Vec::new(),
@@ -637,6 +645,16 @@ impl Model {
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
+        h ^= match self.grid_key {
+            super::thor_map::Square::Hidden => 1,
+            super::thor_map::Square::Unknown => 2,
+            super::thor_map::Square::At { col, row, ox, oy } => {
+                col as u32 as u64
+                    ^ ((row as u32 as u64) << 12)
+                    ^ ((ox as u16 as u64) << 28)
+                    ^ ((oy as u16 as u64) << 44)
+            }
+        };
         h ^= self.chat.bits();
         h ^= self.camp.spots.len() as u64 ^ (self.camp.status.len() as u64) << 8;
         h ^= self.gm_lines.len() as u64 ^ (self.gm_names.len() as u64) << 4 ^ self.picked.len() as u64;
@@ -3300,15 +3318,12 @@ impl Model {
             b.set_clip(Some(area));
             b.push_rect(area[0], area[1], area[2], area[3], [0.09, 0.08, 0.06, 1.0]);
         }
-        let z = area[2] / span.max(1.0);
-        let s = super::minimap::px_per_unit(&map.region);
+        let xf = super::thor_map::xform(&map.region, area, span, self.map_pan, map.pos);
+        let z = xf.z;
         let (cx, cy) = (area[0] + area[2] / 2.0, area[1] + area[3] / 2.0);
-        let (px, py) = (map.pos.0 * s, -map.pos.1 * s);
-        let origin_x = cx + (map.region.ox as f32 - px) * z - self.map_pan[0];
-        let origin_y = cy + (map.region.oy as f32 - py) * z - self.map_pan[1];
         // `modern_image` is the sharpest source the overlay has (an HD pack replaces the DAT). Nearest
         // sampling keeps a 512 map from smearing when the panel shows it larger than a texel.
-        gu.image_rect_sharp(map.name, origin_x, origin_y, 512.0 * z, 512.0 * z, [1.0; 4]);
+        gu.image_rect_sharp(map.name, xf.origin[0], xf.origin[1], 512.0 * z, 512.0 * z, [1.0; 4]);
         // Camp circles sit under the dots and the NM names, so a label is never covered by a radius.
         if let Some(world) = w {
             self.draw_camp_circles(gu, world.pos_zone, map.pos, &map.region, area, span);
@@ -3332,7 +3347,7 @@ impl Model {
             if !dot_shown(d.kind, d.nm.is_some(), self.filters) {
                 continue;
             }
-            let at = [cx + (d.x * s - px) * z - self.map_pan[0], cy + (-d.z * s - py) * z - self.map_pan[1]];
+            let at = xf.world(d.x, d.z);
             if at[0] < area[0] - 8.0
                 || at[1] < area[1] - 8.0
                 || at[0] > area[0] + area[2] + 8.0
@@ -3361,11 +3376,59 @@ impl Model {
                 gu.companion_text(text, x, y, 0, nm_ink(*scan));
             }
         }
+        self.draw_grid(gu, w, &map.region, &xf, area);
         {
             let (b, _, _, _) = gu.parts();
             b.set_clip(None);
         }
         self.zoom_controls(gu, &placed, span, true);
+    }
+
+    /// Column letters on the top edge, row numbers on the left, and the current square in the top-right.
+    /// The cell is `Region::grid`'s. The strings are the static letters and a cached square.
+    fn draw_grid(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        shown: &super::map::Region,
+        xf: &super::thor_map::Xform,
+        area: [f32; 4],
+    ) {
+        super::thor_map::place_axes(shown, xf, area, &mut self.axis);
+        const PAPER: [f32; 4] = [0.93, 0.86, 0.68, 0.88];
+        const INK: [u8; 4] = [0x18, 0x12, 0x0c, 0x80];
+        for label in &self.axis {
+            let w = gu.text_width(label.text);
+            let (x, y) = if label.column {
+                (label.at[0] - w * 0.5, label.at[1])
+            } else {
+                (label.at[0], label.at[1] - 8.0)
+            };
+            gu.rect(x - 1.0, y - 1.0, w + 2.0, 15.0, PAPER);
+            gu.companion_text(label.text, x, y, 0, INK);
+        }
+        let key = match w {
+            Some(world) => {
+                let show = world.ground.is_some() && !world.room_flag;
+                let exact = world.ground.as_ref().and_then(|g| {
+                    super::map::Region::find_key(&world.map_regions, world.pos_zone, g.map_key(world.pos))
+                        .filter(|r| r.need() != super::map::Need::Nothing)
+                });
+                super::thor_map::square(show, exact, world.pos.x, world.pos.z)
+            }
+            None => super::thor_map::Square::Hidden,
+        };
+        if key != self.grid_key {
+            self.grid_text = key.text();
+            self.grid_key = key;
+        }
+        if self.grid_text.is_empty() {
+            return;
+        }
+        let tw = gu.text_width(&self.grid_text);
+        let at = super::thor_map::square_at(area, tw);
+        gu.rect(at[0] - 3.0, at[1] - 1.0, tw + 6.0, 16.0, [0.12, 0.09, 0.06, 0.82]);
+        gu.companion_text(&self.grid_text, at[0], at[1], 0, YELLOW);
     }
 
     fn zoom_controls(&mut self, gu: &mut GameUi, placed: &thor_logic::MapLayout, span: f32, show_label: bool) {
