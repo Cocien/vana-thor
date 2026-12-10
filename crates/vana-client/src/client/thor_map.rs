@@ -140,6 +140,108 @@ pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], out: &mut Vec<Axi
     }
 }
 
+/// How many kind-names the map labels. The nearest kind wins a slot; the rest wait.
+pub const KIND_CAP: usize = 8;
+
+/// Colours that stay apart on the parchment map. Index is [`colour_index`], stable for a name.
+pub const PALETTE: [[f32; 4]; 12] = [
+    [0.12, 0.28, 0.72, 1.0],
+    [0.05, 0.42, 0.22, 1.0],
+    [0.62, 0.12, 0.12, 1.0],
+    [0.38, 0.12, 0.58, 1.0],
+    [0.05, 0.40, 0.48, 1.0],
+    [0.58, 0.28, 0.05, 1.0],
+    [0.15, 0.18, 0.48, 1.0],
+    [0.55, 0.10, 0.32, 1.0],
+    [0.22, 0.32, 0.08, 1.0],
+    [0.42, 0.18, 0.08, 1.0],
+    [0.10, 0.55, 0.62, 1.0],
+    [0.48, 0.22, 0.42, 1.0],
+];
+
+/// FNV-1a over the name's bytes. The same name is the same colour in every session.
+pub fn colour_index(name: &str) -> usize {
+    let mut h = 0x811c9dc5u32;
+    for b in name.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x01000193);
+    }
+    h as usize % PALETTE.len()
+}
+
+pub fn dot_rgba(name: &str) -> [f32; 4] {
+    PALETTE[colour_index(name)]
+}
+
+/// Companion font ink (0x80 is full) for a kind's colour.
+pub fn label_ink(name: &str) -> [u8; 4] {
+    let c = dot_rgba(name);
+    [(c[0] * 128.0).round() as u8, (c[1] * 128.0).round() as u8, (c[2] * 128.0).round() as u8, 0x80]
+}
+
+/// A dot the map can label or tap. `live` is cleared at the start of a paint and set when the dot is still there,
+/// so a name string is kept while the monster stays and dropped when it leaves.
+#[derive(Clone, Debug)]
+pub struct DotSeen {
+    pub id: u32,
+    pub name: String,
+    pub dist: f32,
+    pub at: [f32; 2],
+    /// Living monster, not an NM. Those share a colour and compete for the eight labels.
+    pub monster: bool,
+    pub nm: bool,
+    pub live: bool,
+}
+
+/// One kind's label, on the nearest dot of that name.
+#[derive(Clone, Debug)]
+pub struct KindSlot {
+    pub name: String,
+    pub dist: f32,
+    pub at: [f32; 2],
+}
+
+/// The indices in `dots` to label: one per monster name, nearest dot of that name, at most `cap`, closest kinds first.
+/// `order` is scratch. NMs and empty names are skipped (`monster` is false for those).
+pub fn nearest_monsters(dots: &[DotSeen], cap: usize, order: &mut Vec<usize>, out: &mut Vec<usize>) {
+    order.clear();
+    for (i, d) in dots.iter().enumerate() {
+        if d.monster && !d.nm && !d.name.is_empty() {
+            order.push(i);
+        }
+    }
+    order.sort_by(|&a, &b| dots[a].dist.total_cmp(&dots[b].dist).then(a.cmp(&b)));
+    out.clear();
+    for i in order.iter().copied() {
+        let name = dots[i].name.as_str();
+        if out.iter().any(|&j| dots[j].name == name) {
+            continue;
+        }
+        out.push(i);
+        if out.len() == cap {
+            break;
+        }
+    }
+}
+
+/// Copies the chosen dots into `slots`. The strings are replaced only when the set of names changes.
+pub fn assign_kinds(dots: &[DotSeen], picked: &[usize], slots: &mut Vec<KindSlot>) {
+    let same = slots.len() == picked.len()
+        && picked.iter().zip(slots.iter()).all(|(i, s)| dots[*i].name == s.name);
+    if same {
+        for (slot, i) in slots.iter_mut().zip(picked) {
+            slot.dist = dots[*i].dist;
+            slot.at = dots[*i].at;
+        }
+        return;
+    }
+    slots.clear();
+    for i in picked {
+        let d = &dots[*i];
+        slots.push(KindSlot { name: d.name.clone(), dist: d.dist, at: d.at });
+    }
+}
+
 /// Where the current-square text sits: the top-right of the map, clear of the zoom factor at the top-left.
 pub fn square_at(area: [f32; 4], text_w: f32) -> [f32; 2] {
     [(area[0] + area[2] - text_w - 6.0).max(area[0] + 2.0), area[1] + 2.0]
@@ -227,5 +329,70 @@ mod tests {
             h - g
         };
         assert!((gap(&near) - 2.0 * gap(&still)).abs() < 0.05, "zoom spreads the cells");
+    }
+
+    #[test]
+    fn a_name_keeps_its_colour_and_the_palette_is_distinct() {
+        assert_eq!(colour_index("Goblin"), colour_index("Goblin"));
+        assert_eq!(dot_rgba("Leech"), dot_rgba("Leech"));
+        let mut seen = std::collections::BTreeSet::new();
+        for name in [
+            "Goblin", "Leech", "Crab", "Bee", "Bat", "Rabbit", "Sheep", "Worm", "Funguar", "Sapling", "Orc",
+            "Yagudo", "Quadav", "Antica", "Gigas", "Mandragora",
+        ] {
+            seen.insert(colour_index(name));
+            assert_eq!(colour_index(name), colour_index(&name.to_string()));
+        }
+        assert!(seen.len() >= 8, "the names spread across the palette, got {}", seen.len());
+        for i in 0..PALETTE.len() {
+            for j in i + 1..PALETTE.len() {
+                let d = (0..3)
+                    .map(|c| (PALETTE[i][c] - PALETTE[j][c]).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(d >= 0.12, "palette {i} and {j} are too close ({d})");
+            }
+        }
+    }
+
+    fn seen(name: &str, dist: f32) -> DotSeen {
+        DotSeen {
+            id: 0,
+            name: name.into(),
+            dist,
+            at: [dist, 0.0],
+            monster: true,
+            nm: false,
+            live: true,
+        }
+    }
+
+    #[test]
+    fn labels_cap_at_eight_nearest_kinds_on_the_closest_dot() {
+        let mut dots = Vec::new();
+        // Two of kind A: the farther one must not take the label.
+        dots.push(seen("A", 9.0));
+        dots.push(seen("A", 1.0));
+        for (n, name) in ["B", "C", "D", "E", "F", "G", "H", "I", "J"].iter().enumerate() {
+            dots.push(seen(name, 2.0 + n as f32));
+        }
+        let mut order = Vec::new();
+        let mut out = Vec::new();
+        nearest_monsters(&dots, KIND_CAP, &mut order, &mut out);
+        assert_eq!(out.len(), KIND_CAP);
+        assert_eq!(dots[out[0]].name, "A");
+        assert_eq!(dots[out[0]].dist, 1.0, "the label sits on the nearer A");
+        let names: Vec<_> = out.iter().map(|&i| dots[i].name.as_str()).collect();
+        assert!(!names.contains(&"J"), "the farthest kind is past the cap: {names:?}");
+        assert!(names.contains(&"B") && names.contains(&"H"));
+        // An NM is not one of the eight.
+        dots.push(DotSeen { nm: true, name: "Leaping Lizzy".into(), dist: 0.1, ..seen("x", 0.1) });
+        nearest_monsters(&dots, KIND_CAP, &mut order, &mut out);
+        assert!(out.iter().all(|&i| dots[i].name != "Leaping Lizzy"));
+        let mut slots = Vec::new();
+        assign_kinds(&dots, &out, &mut slots);
+        let again = slots.clone();
+        assign_kinds(&dots, &out, &mut slots);
+        assert_eq!(slots.len(), again.len());
+        assert!(slots.iter().zip(&again).all(|(a, b)| a.name == b.name));
     }
 }

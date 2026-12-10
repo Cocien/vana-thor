@@ -47,6 +47,7 @@ pub enum Mark {
 
 #[derive(Clone, Copy)]
 pub struct Dot {
+    pub id: u32,
     pub x: f32,
     pub z: f32,
     pub kind: Mark,
@@ -143,6 +144,8 @@ enum Kind {
     Filter(u8),
     /// The Map tab's Auto Wide Scan button (Off / 15 s / 20 s).
     AutoScan,
+    /// The Map tab's names button, beside the filters.
+    MapNames,
     Status,
     /// One of the three swipe suggestions.
     Swipe(u8),
@@ -221,6 +224,13 @@ pub struct WikiCmd {
     pub forward: bool,
     pub home: bool,
     pub rect: [i32; 4],
+}
+
+/// A dot's card. Both lines are built when the dot is tapped.
+struct MapPopup {
+    name: String,
+    extra: String,
+    at: [f32; 2],
 }
 
 pub struct Model {
@@ -383,6 +393,16 @@ pub struct Model {
     grid_text: String,
     /// Axis labels for the open map. Cleared and refilled from static letter and number strings.
     axis: Vec<super::thor_map::AxisLabel>,
+    /// Config `thor_map_names`. On shows one name per monster kind, and notable-monster names.
+    show_names: bool,
+    names_tapped: bool,
+    /// Dots from the last paint, so a tap can name one without building the list again.
+    seen: Vec<super::thor_map::DotSeen>,
+    kind_order: Vec<usize>,
+    kind_pick: Vec<usize>,
+    kinds: Vec<super::thor_map::KindSlot>,
+    /// A tap on a dot: its name, and a level line when gm-data has one.
+    popup: Option<MapPopup>,
     party_n: usize,
     bag_n: usize,
     bag_ids: Vec<u8>,
@@ -572,6 +592,13 @@ impl Model {
             grid_key: super::thor_map::Square::Hidden,
             grid_text: String::new(),
             axis: Vec::new(),
+            show_names: true,
+            names_tapped: false,
+            seen: Vec::new(),
+            kind_order: Vec::new(),
+            kind_pick: Vec::new(),
+            kinds: Vec::new(),
+            popup: None,
             party_n: 0,
             bag_n: 1,
             bag_ids: Vec::new(),
@@ -645,6 +672,8 @@ impl Model {
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
+        h ^= self.show_names as u64;
+        h ^= self.kinds.len() as u64 ^ (self.popup.as_ref().map(|p| p.name.len() as u64).unwrap_or(0) << 4);
         h ^= match self.grid_key {
             super::thor_map::Square::Hidden => 1,
             super::thor_map::Square::Unknown => 2,
@@ -814,6 +843,9 @@ impl Model {
         if !self.auto_scan_tapped {
             self.auto_scan = super::thor_logic::auto_scan_setting(cfg.thor_auto_scan);
         }
+        if !self.names_tapped {
+            self.show_names = cfg.thor_map_names;
+        }
         for (i, ev) in events.iter().enumerate() {
             self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
             match *ev {
@@ -839,7 +871,22 @@ impl Model {
             self.retain_trail(now);
         }
         self.persist_auto_scan(cfg);
+        self.persist_names(cfg);
         self.tick_hold(now, w.as_deref_mut(), cfg)
+    }
+
+    /// Writes a tapped names setting. Tests skip the file so they cannot replace the player's config.
+    fn persist_names(&mut self, cfg: &mut crate::config::Config) {
+        if !std::mem::take(&mut self.names_tapped) {
+            return;
+        }
+        cfg.thor_map_names = self.show_names;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving map names: {e:#}");
+        }
     }
 
     /// Writes a tapped Auto Wide Scan setting. Tests skip the file so they cannot replace the player's config.
@@ -1287,6 +1334,9 @@ impl Model {
         let p = thor_logic::to_layout(pos, screen, layout);
         // The down already chose the control. A roll inside the slop must not switch to the key under the lift.
         let kind = self.press.take().or_else(|| self.resolve(p, screen, w.as_deref()));
+        if kind.is_none() && self.tab == 0 && self.help.is_none() && !self.menu_open {
+            self.tap_map(p, w.as_deref());
+        }
         if let Some(kind) = kind {
             self.act(kind, w, span);
         }
@@ -2166,6 +2216,7 @@ impl Model {
         }
         self.discard_swipe();
         self.close_chip_menu();
+        self.popup = None;
         self.tab = t;
         self.stop_fling();
         self.menu_open = false;
@@ -2348,6 +2399,10 @@ impl Model {
                 self.hits_stale = true;
             }
             Kind::Filter(i) => self.filters ^= 1 << i,
+            Kind::MapNames => {
+                self.show_names = !self.show_names;
+                self.names_tapped = true;
+            }
             Kind::AutoScan => {
                 let was_on = thor_logic::auto_scan_every(self.auto_scan).is_some();
                 self.auto_scan = thor_logic::auto_scan_next(self.auto_scan);
@@ -3343,6 +3398,9 @@ impl Model {
             b.push_corners([tip, left, right, right], [orange; 4]);
         }
         let mut labels = Vec::new();
+        for s in &mut self.seen {
+            s.live = false;
+        }
         for d in map.dots {
             if !dot_shown(d.kind, d.nm.is_some(), self.filters) {
                 continue;
@@ -3355,17 +3413,34 @@ impl Model {
             {
                 continue;
             }
+            let name = dot_name(w, d);
+            let dist = (d.x - map.pos.0).hypot(d.z - map.pos.1);
+            let monster = matches!(d.kind, Mark::Mob | Mark::Ours | Mark::Other | Mark::Aggro);
+            let nm = d.nm.is_some();
+            let tint = (monster && !nm && !name.is_empty()).then(|| super::thor_map::dot_rgba(name));
             if d.scan {
                 draw_scan_mark(gu, at);
             } else {
-                draw_mark(gu, at, d.kind, d.target, d.nm.is_some());
+                draw_mark(gu, at, d.kind, d.target, nm, tint);
             }
-            if let Some(name) = d.nm {
+            self.note_seen(d.id, name, dist, at, monster, nm);
+            if self.show_names && let Some(nm_name) = d.nm {
                 // Wide Scan's distance: flat (x / z), whole yalms, from where we stand now.
-                let dist = (d.x - map.pos.0).hypot(d.z - map.pos.1);
-                let text = thor_logic::nm_label(name, dist);
+                let text = thor_logic::nm_label(nm_name, dist);
                 labels.push((at[0], at[1], dist, gu.text_width(&text), text, d.scan));
             }
+        }
+        self.seen.retain(|s| s.live);
+        if self.show_names {
+            super::thor_map::nearest_monsters(
+                &self.seen,
+                super::thor_map::KIND_CAP,
+                &mut self.kind_order,
+                &mut self.kind_pick,
+            );
+            super::thor_map::assign_kinds(&self.seen, &self.kind_pick, &mut self.kinds);
+        } else {
+            self.kinds.clear();
         }
         let label_at = thor_logic::place_labels(
             &labels.iter().map(|(x, y, dist, w, _, _)| (*x, *y, *dist, *w)).collect::<Vec<_>>(),
@@ -3376,12 +3451,91 @@ impl Model {
                 gu.companion_text(text, x, y, 0, nm_ink(*scan));
             }
         }
+        if self.show_names {
+            for slot in &self.kinds {
+                let ink = super::thor_map::label_ink(&slot.name);
+                let tw = gu.text_width(&slot.name);
+                let x = slot.at[0] + 8.0;
+                let y = slot.at[1] - 14.0;
+                gu.rect(x - 1.0, y - 1.0, tw + 2.0, 15.0, [0.93, 0.86, 0.68, 0.9]);
+                gu.companion_text(&slot.name, x, y, 0, ink);
+            }
+        }
         self.draw_grid(gu, w, &map.region, &xf, area);
         {
             let (b, _, _, _) = gu.parts();
             b.set_clip(None);
         }
+        self.draw_popup(gu, area);
         self.zoom_controls(gu, &placed, span, true);
+    }
+
+    /// Keeps the name string for a dot that is still on screen. A new id allocates once.
+    fn note_seen(&mut self, id: u32, name: &str, dist: f32, at: [f32; 2], monster: bool, nm: bool) {
+        if name.is_empty() {
+            return;
+        }
+        if let Some(s) = self.seen.iter_mut().find(|s| s.id == id && s.nm == nm) {
+            s.live = true;
+            s.dist = dist;
+            s.at = at;
+            s.monster = monster;
+            if s.name != name {
+                s.name = name.to_string();
+            }
+            return;
+        }
+        self.seen.push(super::thor_map::DotSeen {
+            id,
+            name: name.to_string(),
+            dist,
+            at,
+            monster,
+            nm,
+            live: true,
+        });
+    }
+
+    /// A short tap on the map picture, not on a button. The nearest dot within a finger's width opens its card.
+    fn tap_map(&mut self, p: [f32; 2], w: Option<&super::World>) {
+        // The last paint's dots are in layout pixels, which is what `p` is.
+        const REACH: f32 = 22.0;
+        let best = self
+            .seen
+            .iter()
+            .filter(|s| (s.at[0] - p[0]).hypot(s.at[1] - p[1]) <= REACH)
+            .min_by(|a, b| {
+                (a.at[0] - p[0]).hypot(a.at[1] - p[1]).total_cmp(&(b.at[0] - p[0]).hypot(b.at[1] - p[1]))
+            })
+            .map(|s| (s.name.clone(), s.at));
+        let Some((name, at)) = best else {
+            self.popup = None;
+            return;
+        };
+        let extra = w
+            .and_then(|world| super::gmdata::catalog().and_then(|c| c.levels(world.pos_zone, &name)))
+            .map(|(lo, hi)| format!("Lv {}", super::gmdata::level_span(lo, hi)))
+            .unwrap_or_default();
+        self.popup = Some(MapPopup { name, extra, at });
+    }
+
+    fn draw_popup(&self, gu: &mut GameUi, area: [f32; 4]) {
+        let Some(pop) = &self.popup else { return };
+        let tw = gu.text_width(&pop.name).max(if pop.extra.is_empty() { 0.0 } else { gu.text_width(&pop.extra) });
+        let w = tw + 10.0;
+        let h = if pop.extra.is_empty() { 18.0 } else { 34.0 };
+        let mut x = pop.at[0] + 10.0;
+        let mut y = pop.at[1] - h - 4.0;
+        if x + w > area[0] + area[2] {
+            x = pop.at[0] - w - 6.0;
+        }
+        x = x.clamp(area[0] + 2.0, (area[0] + area[2] - w - 2.0).max(area[0] + 2.0));
+        y = y.clamp(area[1] + 2.0, (area[1] + area[3] - h - 2.0).max(area[1] + 2.0));
+        gu.rect(x, y, w, h, [0.10, 0.08, 0.05, 0.92]);
+        gu.companion_text(&pop.name, x + 4.0, y + 1.0, 0, WHITE);
+        if !pop.extra.is_empty() {
+            gu.companion_text(&pop.extra, x + 4.0, y + 16.0, 0, YELLOW);
+        }
     }
 
     /// Column letters on the top edge, row numbers on the left, and the current square in the top-right.
@@ -3445,6 +3599,7 @@ impl Model {
             let on = self.filters & (1 << i) != 0;
             self.key_face(gu, *r, FILTERS[i], Kind::Filter(i as u8), if on { YELLOW } else { GREY });
         }
+        self.key_face(gu, placed.names, "Names", Kind::MapNames, if self.show_names { YELLOW } else { GREY });
         let on = thor_logic::auto_scan_every(self.auto_scan).is_some();
         let label = thor_logic::auto_scan_label(self.auto_scan);
         self.key_face(gu, placed.scan, &label, Kind::AutoScan, if on { YELLOW } else { GREY });
@@ -5451,7 +5606,14 @@ fn ring(gu: &mut GameUi, c: [f32; 2], rad: f32, width: f32, rgba: [f32; 4]) {
     }
 }
 
-fn draw_mark(gu: &mut GameUi, at: [f32; 2], kind: Mark, target: bool, nm: bool) {
+fn dot_name<'a>(w: Option<&'a super::World>, d: &'a Dot) -> &'a str {
+    if let Some(n) = d.nm {
+        return n;
+    }
+    w.and_then(|world| world.entities.get(&d.id)).map(|e| e.name.as_str()).filter(|n| !n.is_empty()).unwrap_or("")
+}
+
+fn draw_mark(gu: &mut GameUi, at: [f32; 2], kind: Mark, target: bool, nm: bool, tint: Option<[f32; 4]>) {
     let [x, y] = at;
     let k = if nm { 1.45 } else { 1.0 };
     let edge = [0.05, 0.04, 0.02, 0.95];
@@ -5469,11 +5631,21 @@ fn draw_mark(gu: &mut GameUi, at: [f32; 2], kind: Mark, target: bool, nm: bool) 
         }
         Mark::Pc => diamond(gu, x, y, 3.0 * k, [0.95, 0.95, 0.95, 1.0], edge),
         Mark::Npc => triangle(gu, x, y, 4.2 * k, [0.25, 0.82, 0.32, 1.0], edge),
-        Mark::Mob => square(gu, x, y, 2.4 * k, [0.93, 0.88, 0.4, 1.0], edge),
-        Mark::Ours => square(gu, x, y, 3.2 * k, [0.9, 0.18, 0.14, 1.0], edge),
-        Mark::Other => square(gu, x, y, 3.2 * k, [0.82, 0.28, 0.75, 1.0], edge),
-        Mark::Aggro => triangle(gu, x, y, 5.0 * k, [1.0, 0.52, 0.12, 1.0], edge),
+        Mark::Mob => square(gu, x, y, 2.4 * k, tint.unwrap_or([0.93, 0.88, 0.4, 1.0]), edge),
+        Mark::Ours => square(gu, x, y, 3.2 * k, tint.unwrap_or([0.9, 0.18, 0.14, 1.0]), edge),
+        Mark::Other => square(gu, x, y, 3.2 * k, tint.unwrap_or([0.82, 0.28, 0.75, 1.0]), edge),
+        Mark::Aggro => triangle(gu, x, y, 5.0 * k, tint.unwrap_or([1.0, 0.52, 0.12, 1.0]), edge),
         Mark::Dead => square(gu, x, y, 1.6, [0.4, 0.4, 0.4, 1.0], edge),
+    }
+    // A claimed or calling monster keeps a small mark in the claim colour, so the kind colour does not hide it.
+    let claim = match kind {
+        Mark::Ours => Some([0.9, 0.18, 0.14, 1.0]),
+        Mark::Other => Some([0.82, 0.28, 0.75, 1.0]),
+        Mark::Aggro => Some([1.0, 0.52, 0.12, 1.0]),
+        _ => None,
+    };
+    if tint.is_some() && let Some(c) = claim {
+        gu.rect(x + 1.0, y - 7.0 * k, 5.0, 2.2, c);
     }
 }
 
@@ -5644,6 +5816,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Zoom(i) => 2 << 16 | i as u64,
         Wid::Filter(i) => 3 << 16 | i as u64,
         Wid::AutoScan => 32 << 16,
+        Wid::MapNames => 33 << 16,
         Wid::Map => 4 << 16,
         Wid::Gear(s) => 5 << 16 | s as u64,
         Wid::Status => 6 << 16,
@@ -5688,6 +5861,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Zoom(i) => Kind::Zoom(if i == 0 { -1 } else { 1 }),
         Wid::Filter(i) => Kind::Filter(i),
         Wid::AutoScan => Kind::AutoScan,
+        Wid::MapNames => Kind::MapNames,
         Wid::Gear(s) => Kind::Gear(s),
         Wid::Sort => Kind::Sort,
         Wid::Pack => Kind::Pack,

@@ -71,6 +71,8 @@ pub struct Settings {
     pub second_screen: bool,
     /// The companion's GM tab (config `thor_gm_tab`). Off by default.
     pub thor_gm_tab: bool,
+    /// Names on the companion's map (config `thor_map_names`). On by default.
+    pub thor_map_names: bool,
     /// 0 Select+R3, 1 Select held (config `thor_focus_combo`).
     pub thor_focus_combo: u8,
     /// Swipe to type on the companion keyboard (config `thor_swipe`). On by default.
@@ -169,6 +171,7 @@ impl Settings {
             monitor: c.monitor.clone(),
             second_screen: c.second_screen,
             thor_gm_tab: c.thor_gm_tab,
+            thor_map_names: c.thor_map_names,
             thor_focus_combo: c.thor_focus_combo,
             thor_swipe: c.thor_swipe,
             thor_android_keyboard: c.thor_android_keyboard,
@@ -198,6 +201,7 @@ impl Settings {
         c.monitor = self.monitor.clone();
         c.second_screen = self.second_screen;
         c.thor_gm_tab = self.thor_gm_tab;
+        c.thor_map_names = self.thor_map_names;
         c.thor_focus_combo = self.thor_focus_combo;
         c.thor_swipe = self.thor_swipe;
         c.thor_android_keyboard = self.thor_android_keyboard;
@@ -424,6 +428,8 @@ enum Val {
     SecondScreen,
     /// The companion's GM tab (config `thor_gm_tab`).
     GmTab,
+    /// Names on the companion's map (config `thor_map_names`).
+    MapNames,
     /// Select+R3, or Select held, moves the pad to the companion.
     FocusCombo,
     /// Swipe to type on the companion keyboard (config `thor_swipe`).
@@ -938,6 +944,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "GM tab",
             "Shows the GM tab on the companion. Off, that tab is not in the row. The commands only work for a character with GM rights on the server.",
             GmTab,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Map names",
+            "Names on the companion's map. On shows one name for each kind of monster, on the nearest of its dots, and keeps notable-monster names. Off leaves the dots. A tap on a dot still shows its name.",
+            MapNames,
             OFF_ON,
             Now,
         ),
@@ -2083,6 +2097,7 @@ impl SettingsUi {
             Val::KeysHideCursor => self.s.keys_hide_cursor as u32,
             Val::SecondScreen => self.s.second_screen as u32,
             Val::GmTab => self.s.thor_gm_tab as u32,
+            Val::MapNames => self.s.thor_map_names as u32,
             Val::FocusCombo => self.s.thor_focus_combo as u32,
             Val::Swipe => self.s.thor_swipe as u32,
             Val::AndroidKeyboard => self.s.thor_android_keyboard as u32,
@@ -2219,6 +2234,7 @@ impl SettingsUi {
             Val::KeysHideCursor => self.s.keys_hide_cursor = x != 0,
             Val::SecondScreen => self.s.second_screen = x != 0,
             Val::GmTab => self.s.thor_gm_tab = x != 0,
+            Val::MapNames => self.s.thor_map_names = x != 0,
             Val::FocusCombo => self.s.thor_focus_combo = if x == 0 { 0 } else { 1 },
             Val::Swipe => self.s.thor_swipe = x != 0,
             Val::AndroidKeyboard => self.s.thor_android_keyboard = x != 0,

@@ -248,6 +248,8 @@ pub fn bars_with(layout: &ScreenLayout, gm: bool) -> Bars {
 pub struct MapLayout {
     pub zoom: [[f32; 4]; 2],
     pub filters: [[f32; 4]; 4],
+    /// Names on or off, beside the filters.
+    pub names: [f32; 4],
     /// Auto Wide Scan (Off / 15 s / 20 s, cycling): two targets wide, after the filters.
     pub scan: [f32; 4],
     pub map: [f32; 4],
@@ -258,7 +260,8 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     let g = layout.gap;
     let body = layout.body;
     let rail_w = t * 2.0 + g;
-    let controls_h = t + g + 3.0 * (t + g);
+    // Zoom, two filter rows, the Names button, then Wide Scan.
+    let controls_h = t + g + 4.0 * (t + g);
     if layout.rails && body[2] >= rail_w + t * 4.0 && body[3] >= controls_h {
         let rail = [body[0], body[1], rail_w, body[3]];
         let zoom = [[rail[0], rail[1], t, t], [rail[0] + t + g, rail[1], t, t]];
@@ -268,9 +271,10 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
             let row = i / 2;
             filters[i] = [rail[0] + col as f32 * (t + g), rail[1] + t + g + row as f32 * (t + g), t, t];
         }
-        let scan = [rail[0], rail[1] + 3.0 * (t + g), rail_w, t];
+        let names = [rail[0], rail[1] + 3.0 * (t + g), t, t];
+        let scan = [rail[0], rail[1] + 4.0 * (t + g), rail_w, t];
         let map = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
-        return MapLayout { zoom, filters, scan, map };
+        return MapLayout { zoom, filters, names, scan, map };
     }
     let mut zoom = [[body[0], body[1], t, t], [body[0] + t + g, body[1], t, t]];
     let mut filters = [[0.0; 4]; 4];
@@ -286,6 +290,13 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
         filters[i] = [x, y, t, t];
         x += t + g;
     }
+    if x + t > body[0] + body[2] && x > body[0] {
+        x = body[0];
+        y += t + g;
+        rows += 1;
+    }
+    let names = [x, y, t, t];
+    x += t + g;
     let scan_w = t * 2.0 + g;
     if x + scan_w > body[0] + body[2] && x > body[0] {
         x = body[0];
@@ -302,7 +313,7 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     let map_y = body[1] + used;
     let map_h = (body[1] + body[3] - map_y).max(0.0);
     let map = [body[0], map_y.min(body[1] + body[3]), body[2], map_h];
-    MapLayout { zoom, filters, scan, map }
+    MapLayout { zoom, filters, names, scan, map }
 }
 
 /// Never an auto Wide Scan more often than this (seconds), whatever the setting says.
@@ -2179,7 +2190,9 @@ mod tests {
                     match tab {
                         0 => {
                             let m = map_layout(&l);
-                            for r in m.zoom.iter().chain(m.filters.iter()).chain(std::iter::once(&m.scan)) {
+                            for r in m.zoom.iter().chain(m.filters.iter()).chain(std::iter::once(&m.names)).chain(
+                                std::iter::once(&m.scan),
+                            ) {
                                 assert!(big(*r, t) && inside_panel(*r, &l), "map control {r:?}");
                                 rects.push(*r);
                             }

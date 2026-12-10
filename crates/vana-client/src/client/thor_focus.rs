@@ -43,6 +43,8 @@ pub enum Wid {
     Filter(u8),
     /// The Map tab's Auto Wide Scan button.
     AutoScan,
+    /// The Map tab's names button, beside the filters.
+    MapNames,
     Map,
     Gear(u8),
     Status,
@@ -989,6 +991,7 @@ fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
     for (i, r) in m.filters.iter().enumerate() {
         push(out, Wid::Filter(i as u8), *r);
     }
+    push(out, Wid::MapNames, m.names);
     push(out, Wid::AutoScan, m.scan);
     push(out, Wid::Map, m.map);
 }

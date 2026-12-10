@@ -974,7 +974,7 @@ fn facing_of(phase: &Phase) -> f32 {
 /// One map dot. The notable-monster name is the catalog entry for the full server id.
 #[cfg(any(test, target_os = "android"))]
 fn dot_of(id: u32, x: f32, z: f32, kind: super::thor_ui::Mark, target: bool) -> super::thor_ui::Dot {
-    super::thor_ui::Dot { x, z, kind, target, nm: super::nmcat::name(id), scan: false }
+    super::thor_ui::Dot { id, x, z, kind, target, nm: super::nmcat::name(id), scan: false }
 }
 
 /// NMs from the last Wide Scan list (s2c 0x0F4) that no live dot already shows: monsters only, at the scan's
@@ -1004,6 +1004,7 @@ fn scan_nm_dots<'a>(
             continue;
         }
         out.push(super::thor_ui::Dot {
+            id,
             x,
             z,
             kind: super::thor_ui::Mark::Mob,

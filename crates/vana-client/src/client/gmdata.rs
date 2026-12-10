@@ -41,6 +41,12 @@ impl Catalog {
         self.zones.iter().find(|z| z.id == id).map(|z| z.name.as_str())
     }
 
+    /// Level range for a monster name in this zone. `None` when the file has no row, or the range is unknown (`?`).
+    pub fn levels(&self, zone: u16, name: &str) -> Option<(u16, u16)> {
+        let mob = self.mobs.iter().find(|m| m.zone == zone && m.name.eq_ignore_ascii_case(name))?;
+        (mob.lo != 0).then_some((mob.lo, mob.hi))
+    }
+
     /// NMs first, then name. Several spawn ids of one name are already one row.
     pub fn mobs_in(&self, zone: u16, query: &str) -> Vec<&Mob> {
         let mut rows: Vec<&Mob> = self.mobs.iter().filter(|m| m.zone == zone && hit(&m.name, query)).collect();
@@ -312,6 +318,8 @@ M\t101\t1\t8\t10\t20\tFungus Beetle
         assert!(skipped.mobs_in(100, "bad").is_empty());
         let unknown = parse("V1\nM\t100\t0\t?\t?\t4\tGhost\n").unwrap();
         assert_eq!(level_span(unknown.mobs_in(100, "")[0].lo, unknown.mobs_in(100, "")[0].hi), "?");
+        assert_eq!(cat.levels(100, "wild rabbit"), Some((2, 4)));
+        assert_eq!(unknown.levels(100, "Ghost"), None);
     }
 
     #[test]
