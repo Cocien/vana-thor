@@ -895,9 +895,7 @@ impl Model {
             self.chip_status_until = None;
         }
         self.expire_chip_undo(now);
-        self.note_handwriting(cfg.thor_handwriting);
         self.note_gm_tab(cfg.thor_gm_tab);
-        self.ink_wifi = cfg.thor_ink_wifi;
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
         if !self.auto_scan_tapped {
@@ -3817,8 +3815,9 @@ impl Model {
     }
 
     fn ink_on(&self) -> bool {
-        // Off, or unavailable (state 1): no Write toggle. 0 is "not asked yet", so opening Write can download.
-        self.handwriting && self.ink_state != 1
+        // Handwriting was removed. Write is never offered.
+        let _ = self;
+        false
     }
 
     /// The model can take a stroke. `ink_wait` is set only then, when a recognition is actually sent.
@@ -8970,16 +8969,6 @@ mod tests {
         // The channel buttons, and the box is a no-op.
         assert!(matches!(m.fresh_hit(centre(placed.channels[1]), screen, None), Some(Kind::Channel(1))));
         assert!(matches!(m.fresh_hit(centre(placed.field), screen, None), None));
-        // With the Write toggle, Keys / Write are there too.
-        m.handwriting = true;
-        m.ink_state = 5;
-        let ws = thor_focus::widgets(&sl, &m.focus_in());
-        assert!(ws.iter().any(|w| w.id == Wid::Mode(0)) && ws.iter().any(|w| w.id == Wid::Mode(1)));
-        assert!(!ws.iter().any(|w| matches!(w.id, Wid::Key(_) | Wid::Chip(_))));
-        let (keys, _, rest) = thor_logic::key_mode_row(&sl);
-        assert!(matches!(m.fresh_hit(centre(keys), screen, None), Some(Kind::Mode(0))));
-        let placed = thor_logic::ime_page(&sl, rest);
-        assert!(matches!(m.fresh_hit(centre(placed.channels[4]), screen, None), Some(Kind::Channel(4))));
     }
 
     #[test]

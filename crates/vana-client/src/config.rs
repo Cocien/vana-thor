@@ -677,13 +677,12 @@ pub struct Config {
     /// person on its own. 1 is Select held for about 600 ms.
     #[serde(default)]
     pub thor_focus_combo: u8,
-    /// Handwriting on the companion (beta). Off: no Write control, no model download, no ink in the
-    /// chat line. Default off, including configs saved before this field existed.
+    /// Unused. Handwriting was removed. Kept so a config that still has this key loads, and a save
+    /// writes it back. Nothing reads it.
     #[serde(default)]
     pub thor_handwriting: bool,
-    /// Handwriting is recognised on this device. Your ink is not uploaded. The recognizer's model is
-    /// downloaded from Google once; Google Play services may report anonymous usage. On waits for Wi-Fi.
-    /// Used only while Handwriting is on.
+    /// Unused. The handwriting model's Wi-Fi wait. Kept so a config that still has this key loads.
+    /// Nothing reads it.
     #[serde(default = "default_on")]
     pub thor_ink_wifi: bool,
     /// Drag across the companion keyboard to enter a word. A short tap still types one letter.
@@ -2014,6 +2013,16 @@ mod tests {
         assert!(on.thor_gm_tab);
         let back: Config = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
         assert!(back.thor_gm_tab);
+    }
+
+    /// A config saved when handwriting existed still loads. The keys are not acted on.
+    #[test]
+    fn old_handwriting_keys_still_load() {
+        let c: Config = serde_json::from_str(r#"{"thor_handwriting":true,"thor_ink_wifi":false}"#).unwrap();
+        assert!(c.thor_handwriting);
+        assert!(!c.thor_ink_wifi);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.thor_handwriting && !back.thor_ink_wifi);
     }
 
     /// A server's own game folder is keyed by the server's address in lower case: the export blanks the key.

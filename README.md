@@ -25,7 +25,7 @@ The bottom screen has these tabs:
 | **Gear** | Equipped slots as icons in the retail 4×4 grid; tap a slot for the item's description. Beside it, the status panel: jobs, HP/MP, attributes, attack, defence and elemental resistances, and the matching equipment set's name. |
 | **Party** | Your target, and every party member's HP, MP and TP on retail gauges. Members in another zone are dimmed. |
 | **Items** | Each unlocked bag (inventory, mog safe, storage, locker, satchel, sack, case, wardrobes) with used/max, a gil total and the item list; tap an item for its description. A Sort button uses the client's own sort. |
-| **Keyboard** | An on-screen keyboard that types into the chat line on the top screen: say, party, linkshell, shout and tell channels, swipe typing with word guesses, quick-command chips (`/sea all`, `/pcmd leave`, …) you can edit and pin, and recent commands. Optional handwriting input (beta, off by default). It can also show a text box for Android's own keyboard (Gboard etc.). |
+| **Keyboard** | An on-screen keyboard that types into the chat line on the top screen: say, party, linkshell, shout and tell channels, swipe typing with word guesses, quick-command chips (`/sea all`, `/pcmd leave`, …) you can edit and pin, and recent commands. It can also show a text box for Android's own keyboard (Gboard etc.). |
 | **Chat** | The chat log with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts, a find filter and Reply. |
 | **Wiki** | [BG-Wiki](https://www.bg-wiki.com/) in a page on this screen, with the quests and missions from your log as quick links. Ads and trackers are filtered out. BG-Wiki describes retail; your server can differ. |
 | **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. The tab is off until Companion settings → GM tab is on, including on an install that already used it. Zone, Spawn and Goto id pick by name when `gm-data.txt` is in the data folder (see Building); without it they still take an id. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. A server menu (`!menu`, `!quest`, `!mission`) opens on this screen while the companion is up. |
@@ -113,7 +113,7 @@ earlier vana-thor release, but not over a build signed with another key.
 
 ## Privacy
 
-vana-thor adds three features that use the network beyond the game server (the client's own network use is
+vana-thor adds two features that use the network beyond the game server (the client's own network use is
 described in the upstream README):
 
 - The **update check** (on by default; Config → Screen → Update check): at most once a day, one request to GitHub's
@@ -123,9 +123,6 @@ described in the upstream README):
   can be turned off before anything is sent. A check that fails is tried again an hour later, a few times.
 - The **Wiki** tab loads BG-Wiki live (www.bg-wiki.com and the sites its pages load from), only while the tab is
   open; the page is paused when you leave the tab or switch the second screen off.
-- **Handwriting** (beta, off by default): when it is on and you first open Write, the recognition model is downloaded
-  from Google (ML Kit), on Wi-Fi only unless you change that. Ink is recognised on the device and not uploaded;
-  Google Play services may report anonymous usage.
 
 ## Building
 
@@ -213,7 +210,7 @@ the bottom screen is drawing.
   files are distributed under vana-thor's MIT licence.
 - The English swipe words come from [SCOWL](http://wordlist.aspell.net/) by Kevin Atkinson and the lists it draws
   on; its full notice is in [tools/SCOWL-COPYRIGHT](tools/SCOWL-COPYRIGHT).
-- Fonts, Android libraries (AndroidX, Google ML Kit) and Rust crates keep their own licences: see
+- Fonts, Android libraries (AndroidX) and Rust crates keep their own licences: see
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Release APKs carry those notices and the full licence texts
   under `assets/licenses/`.
 

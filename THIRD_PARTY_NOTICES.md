@@ -7,7 +7,7 @@ licence.
 
 The parts below come from other people and keep their own licences. Release APKs carry the full texts under
 `assets/licenses/`: this file, `LICENSE`, `SCOWL-COPYRIGHT`, the three font OFL texts, the SMAA, FidelityFX and
-UnRAR licences, `Apache-2.0.txt` (AndroidX, winit), `ML-KIT.txt` (ML Kit's terms), and the Rust crates' list
+UnRAR licences, `Apache-2.0.txt` (AndroidX, winit), and the Rust crates' list
 (`THIRD_PARTY_CRATES.md`) with every crate's licence text (`RUST-CRATES.txt`). The same files are in this repository
 (most under `licenses/`).
 
@@ -343,14 +343,6 @@ The in-game text is drawn with the game's own font, read from your FFXI files at
 - **AndroidX Core** (`androidx.core:core`): Apache License 2.0, Copyright The Android Open Source Project.
   <https://developer.android.com/jetpack/androidx>; the licence text is
   [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt).
-- **Google ML Kit Digital Ink Recognition** (`com.google.mlkit:digital-ink-recognition`) and the Google Play
-  services libraries it brings in: used under the [ML Kit Terms of Service](https://developers.google.com/ml-kit/terms)
-  and the Google APIs Terms of Service ([licenses/ML-KIT.txt](licenses/ML-KIT.txt)). It powers the optional Handwriting (beta) input, which is off by default.
-  When it is turned on and Write is first opened, the recognition model is downloaded from Google; ink is
-  recognised on the device. ML Kit's start-up provider and its usage-upload backend are removed from the
-  app's manifest; Google Play services may still report anonymous usage.
-- These libraries bring in further dependencies (the Kotlin standard library, under Apache-2.0, and Google Play
-  services libraries, under Google's terms above).
 
 ## Rust crates
 

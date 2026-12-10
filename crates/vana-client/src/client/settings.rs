@@ -73,10 +73,6 @@ pub struct Settings {
     pub thor_gm_tab: bool,
     /// 0 Select+R3, 1 Select held (config `thor_focus_combo`).
     pub thor_focus_combo: u8,
-    /// Handwriting on the companion (config `thor_handwriting`). Off by default.
-    pub thor_handwriting: bool,
-    /// Handwriting model download waits for Wi-Fi (config `thor_ink_wifi`).
-    pub thor_ink_wifi: bool,
     /// Swipe to type on the companion keyboard (config `thor_swipe`). On by default.
     pub thor_swipe: bool,
     /// The Keyboard tab uses Android's keyboard (config `thor_android_keyboard`). Off by default.
@@ -174,8 +170,6 @@ impl Settings {
             second_screen: c.second_screen,
             thor_gm_tab: c.thor_gm_tab,
             thor_focus_combo: c.thor_focus_combo,
-            thor_handwriting: c.thor_handwriting,
-            thor_ink_wifi: c.thor_ink_wifi,
             thor_swipe: c.thor_swipe,
             thor_android_keyboard: c.thor_android_keyboard,
             thor_update_check: c.thor_update_check,
@@ -205,8 +199,6 @@ impl Settings {
         c.second_screen = self.second_screen;
         c.thor_gm_tab = self.thor_gm_tab;
         c.thor_focus_combo = self.thor_focus_combo;
-        c.thor_handwriting = self.thor_handwriting;
-        c.thor_ink_wifi = self.thor_ink_wifi;
         c.thor_swipe = self.thor_swipe;
         c.thor_android_keyboard = self.thor_android_keyboard;
         c.thor_update_check = self.thor_update_check;
@@ -434,10 +426,6 @@ enum Val {
     GmTab,
     /// Select+R3, or Select held, moves the pad to the companion.
     FocusCombo,
-    /// Handwriting on the companion keyboard (config `thor_handwriting`).
-    Handwriting,
-    /// Handwriting model download waits for Wi-Fi.
-    InkWifi,
     /// Swipe to type on the companion keyboard (config `thor_swipe`).
     Swipe,
     /// The Keyboard tab: the companion's keys or Android's keyboard (config `thor_android_keyboard`).
@@ -959,22 +947,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Select+R3 moves the controller between the game and the companion. Select is held back for a moment so that chord can form; releasing it sooner still hides windows. Select held does the same after a longer moment. R3 is first person on its own. B on the companion's top level comes back.",
             FocusCombo,
             &[(0, "Select+R3"), (1, "Select held")],
-            Now,
-        ),
-        #[cfg(target_os = "android")]
-        row(
-            "Handwriting (beta)",
-            "Off leaves the keyboard and the game's Enter as they are. On adds Write on the companion. Ink is recognised on this device and is not uploaded. The model downloads from Google once; Google Play services may report anonymous usage.",
-            Handwriting,
-            OFF_ON,
-            Now,
-        ),
-        #[cfg(target_os = "android")]
-        row(
-            "Handwriting Wi-Fi",
-            "On waits for Wi-Fi before the model downloads. Used when Handwriting is on. The recognizer's model is downloaded from Google once; Google Play services may report anonymous usage.",
-            InkWifi,
-            OFF_ON,
             Now,
         ),
         #[cfg(target_os = "android")]
@@ -2112,8 +2084,6 @@ impl SettingsUi {
             Val::SecondScreen => self.s.second_screen as u32,
             Val::GmTab => self.s.thor_gm_tab as u32,
             Val::FocusCombo => self.s.thor_focus_combo as u32,
-            Val::Handwriting => self.s.thor_handwriting as u32,
-            Val::InkWifi => self.s.thor_ink_wifi as u32,
             Val::Swipe => self.s.thor_swipe as u32,
             Val::AndroidKeyboard => self.s.thor_android_keyboard as u32,
             Val::UpdateCheck => self.s.thor_update_check as u32,
@@ -2250,8 +2220,6 @@ impl SettingsUi {
             Val::SecondScreen => self.s.second_screen = x != 0,
             Val::GmTab => self.s.thor_gm_tab = x != 0,
             Val::FocusCombo => self.s.thor_focus_combo = if x == 0 { 0 } else { 1 },
-            Val::Handwriting => self.s.thor_handwriting = x != 0,
-            Val::InkWifi => self.s.thor_ink_wifi = x != 0,
             Val::Swipe => self.s.thor_swipe = x != 0,
             Val::AndroidKeyboard => self.s.thor_android_keyboard = x != 0,
             Val::UpdateCheck => self.s.thor_update_check = x != 0,

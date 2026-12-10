@@ -3429,11 +3429,9 @@ fn world_hud(
                 }
                 egui::Key::Enter if world.typing => {
                     world.typing = false;
-                    // Handwriting still on the companion is part of this line, when the pad is in
-                    // chat-write and the companion is up. A word that does not fit, or a recognition
-                    // still running, stays on the pad and this Enter does not send.
+                    // A swipe still waiting on the companion is dropped with this send.
                     #[cfg(target_os = "android")]
-                    let send = thor::append_pending_ink(world);
+                    let send = thor::finish_game_enter(world);
                     #[cfg(not(target_os = "android"))]
                     let send = true;
                     if send {

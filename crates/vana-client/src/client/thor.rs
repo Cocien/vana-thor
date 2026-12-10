@@ -247,10 +247,7 @@ pub(super) fn after_frame(
     }
     if !cfg.second_screen {
         let mut g = shared();
-        g.model.note_handwriting(cfg.thor_handwriting);
-        stop_ink(&mut g.model);
         g.model.note_screen(false);
-        park_ink(&mut g.model);
         push_wiki(&super::thor_ui::WikiCmd {
             show: false,
             url: String::new(),
@@ -265,11 +262,8 @@ pub(super) fn after_frame(
         return None;
     }
     let mut g = shared();
-    g.model.note_handwriting(cfg.thor_handwriting);
-    stop_ink(&mut g.model);
     if g.window == 0 || g.width == 0 || g.height == 0 {
         g.model.note_screen(false);
-        park_ink(&mut g.model);
         drop(g);
         refuse_ime_input();
         return None;
@@ -308,16 +302,6 @@ pub(super) fn after_frame(
         }
     }
     let now = Instant::now();
-    let (ink_state, ink_text) = take_ink();
-    if g.model.handwriting && (ink_state.is_some() || ink_text.is_some()) {
-        if let Some(s) = ink_state {
-            g.model.note_ink(s);
-        }
-        if let Some(t) = ink_text {
-            g.model.note_ink_text(t);
-        }
-        g.hot_until = Some(now + Duration::from_millis(400));
-    }
     if let Phase::World(w) = phase {
         g.model.ensure_band(Some(&*w));
         if g.model.flush_camp(Some(w), now) {
@@ -405,13 +389,6 @@ pub(super) fn after_frame(
             let tell = !taken && g.model.ime_tell_line(&text);
             ime_answers.push((seq, taken, tell));
         }
-    }
-    // Stylus ink is recognised even when the gamepad is on the game. The call only posts to the UI thread.
-    let ink = take_ink_job(&mut g.model, [width, height], layout.size);
-    let handwriting = g.model.handwriting;
-    if send_ink(&ink, cfg.thor_ink_wifi, handwriting) {
-        // The call never reached Java, so no callback will clear the wait.
-        g.model.note_ink_text(Vec::new());
     }
     if g.model.tab != tab0 {
         g.hot_until = Some(now + Duration::from_millis(400));
@@ -1534,17 +1511,6 @@ pub(super) fn on_pad(
         return false;
     }
     g.model.note_screen(true);
-    g.model.note_handwriting(cfg.thor_handwriting);
-    stop_ink(&mut g.model);
-    let (ink_state, ink_text) = take_ink();
-    if g.model.handwriting {
-        if let Some(s) = ink_state {
-            g.model.note_ink(s);
-        }
-        if let Some(t) = ink_text {
-            g.model.note_ink_text(t);
-        }
-    }
     let layout = super::thor_logic::screen_layout([g.width, g.height], g.density);
     let stored = stored_span(phase, cfg);
     let outside = !span_in_range(stored);
@@ -1576,10 +1542,6 @@ pub(super) fn on_pad(
     }
     let key = g.model.wiki_key.take();
     let scroll = std::mem::take(&mut g.model.wiki_scroll);
-    let screen = [g.width, g.height];
-    let ink = take_ink_job(&mut g.model, screen, layout.size);
-    let wifi = cfg.thor_ink_wifi;
-    let handwriting = g.model.handwriting;
     drop(g);
     if let Some(k) = key {
         let _ = call_activity("wikiKey", "(I)V", &[jni::objects::JValue::from(k)]);
@@ -1591,111 +1553,17 @@ pub(super) fn on_pad(
             &[jni::objects::JValue::from(scroll[0]), jni::objects::JValue::from(scroll[1])],
         );
     }
-    if send_ink(&ink, wifi, handwriting) {
-        shared().model.note_ink_text(Vec::new());
-    }
     release
 }
 
+/// The game's own Enter. A swipe still waiting on the companion is dropped with the send.
+/// Search and a tell name are not that send.
 #[cfg(target_os = "android")]
-struct InkJob {
-    want: bool,
-    drop: bool,
-    xy: Vec<f32>,
-}
-
-/// Layout points become device pixels with the same ratio `to_layout` used on the way in.
-#[cfg(target_os = "android")]
-fn take_ink_job(model: &mut super::thor_ui::Model, screen: [u32; 2], layout: [u32; 2]) -> InkJob {
-    let want = std::mem::take(&mut model.ink_want);
-    let drop = std::mem::take(&mut model.ink_drop);
-    let recognize = std::mem::take(&mut model.recognize);
-    let mut xy = if recognize { model.ink_xy() } else { Vec::new() };
-    if recognize {
-        let sx = screen[0] as f32 / layout[0].max(1) as f32;
-        let sy = screen[1] as f32 / layout[1].max(1) as f32;
-        let mut i = 0;
-        while i + 1 < xy.len() {
-            if xy[i].is_finite() && xy[i + 1].is_finite() {
-                xy[i] *= sx;
-                xy[i + 1] *= sy;
-            }
-            i += 2;
-        }
-    }
-    InkJob { want, drop, xy }
-}
-
-/// True when a recognition was asked for and the call did not reach Java. The caller answers with an empty result.
-#[cfg(target_os = "android")]
-fn send_ink(job: &InkJob, wifi: bool, handwriting: bool) -> bool {
-    if job.drop {
-        let _ = call_activity("inkCancel", "()V", &[]);
-    }
-    // Off: no download, no model probe, no recognizer.
-    if !handwriting {
-        return false;
-    }
-    if job.want {
-        let _ = call_activity("inkDownload", "(Z)V", &[jni::objects::JValue::from(wifi)]);
-    }
-    if job.xy.is_empty() {
-        return false;
-    }
-    ink_recognize(&job.xy).is_err()
-}
-
-/// Handwriting just turned off. `pauseInk` stops a download and a route watch still running in Java.
-#[cfg(target_os = "android")]
-fn stop_ink(model: &mut super::thor_ui::Model) {
-    if model.take_ink_pause() {
-        let _ = call_activity("inkPause", "()V", &[]);
-    }
-}
-
-/// The beta is off and this frame will not send ink. Drop a late result and cancel one that is still running.
-#[cfg(target_os = "android")]
-fn park_ink(model: &mut super::thor_ui::Model) {
-    if model.handwriting {
-        return;
-    }
-    let _ = take_ink();
-    model.ink_want = false;
-    model.recognize = false;
-    if std::mem::take(&mut model.ink_drop) {
-        let _ = call_activity("inkCancel", "()V", &[]);
-    }
-}
-
-/// The game's own Enter. The pending word is inserted only in chat-write with the companion up,
-/// and only when the whole word fits. False leaves the line open: recognition is still running, or the word does not fit.
-#[cfg(target_os = "android")]
-pub(super) fn append_pending_ink(world: &mut super::World) -> bool {
+pub(super) fn finish_game_enter(world: &mut super::World) -> bool {
     let mut g = shared();
-    // A chip tap already replaced the line and queued this Enter. Handwriting is not part of it.
-    if g.model.bare_chip_send(&world.chat_input) {
-        let _ = take_ink();
-        g.model.drop_swipe_for_game_enter();
-        return true;
-    }
-    if !g.model.handwriting {
-        // A late result must not sit until the beta is turned on.
-        let _ = take_ink();
-        // Chips and a swipe still waiting would otherwise survive onto the next line.
-        // `commit_pending` is not reached, and calling it would flush the swipe into this send.
-        // Search and tell use that function's guard: they are not this send.
-        g.model.drop_swipe_for_game_enter();
-        return true;
-    }
-    // A result that finished since the last companion frame is part of this line.
-    let (state, lines) = take_ink();
-    if let Some(s) = state {
-        g.model.note_ink(s);
-    }
-    if let Some(lines) = lines {
-        g.model.note_ink_text(lines);
-    }
-    g.model.commit_pending(Some(world))
+    let _ = g.model.bare_chip_send(&world.chat_input);
+    g.model.drop_swipe_for_game_enter();
+    true
 }
 
 #[cfg(target_os = "android")]
@@ -1704,28 +1572,6 @@ fn call_activity(name: &str, sig: &str, args: &[jni::objects::JValue<'_, '_>]) -
         env.call_method(activity, name, sig, args)?;
         Ok(())
     })
-}
-
-#[cfg(target_os = "android")]
-fn ink_recognize(xy: &[f32]) -> anyhow::Result<()> {
-    crate::android_fs::with_activity(|env, activity| {
-        let arr = env.new_float_array(xy.len() as i32)?;
-        env.set_float_array_region(&arr, 0, xy)?;
-        env.call_method(activity, "inkRecognize", "([F)V", &[jni::objects::JValue::from(&arr)])?;
-        Ok(())
-    })
-}
-
-#[cfg(target_os = "android")]
-static INK_STATE: Mutex<Option<u8>> = Mutex::new(None);
-#[cfg(target_os = "android")]
-static INK_TEXT: Mutex<Option<Vec<String>>> = Mutex::new(None);
-
-#[cfg(target_os = "android")]
-fn take_ink() -> (Option<u8>, Option<Vec<String>>) {
-    let state = INK_STATE.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let text = INK_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take();
-    (state, text)
 }
 
 #[cfg(target_os = "android")]
@@ -1807,39 +1653,6 @@ pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeWikiExternal(
 ) {
     WIKI_EXTERNAL.store(external != 0, Ordering::Relaxed);
     super::android::wake_loop();
-}
-
-#[cfg(target_os = "android")]
-#[allow(non_snake_case)]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeInkState(
-    _env: jni::JNIEnv<'_>,
-    _class: jni::objects::JClass<'_>,
-    state: i32,
-) {
-    jni_guard(|| {
-        *INK_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clamp(0, 5) as u8);
-        super::android::wake_loop();
-    });
-}
-
-#[cfg(target_os = "android")]
-#[allow(non_snake_case)]
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_org_vanaclient_ThorScreen_nativeInkText(
-    mut env: jni::JNIEnv<'_>,
-    _class: jni::objects::JClass<'_>,
-    text: jni::objects::JString<'_>,
-) {
-    let owned = env.get_string(&text).ok().map(|raw| raw.to_string_lossy().into_owned());
-    jni_guard(|| {
-        let Some(raw) = owned else {
-            return;
-        };
-        let lines: Vec<String> = raw.lines().map(|s| s.to_string()).collect();
-        *INK_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(lines);
-        super::android::wake_loop();
-    });
 }
 
 /// Lines from Android's keyboard (Config Keyboard → Android): Java's sequence number, the text, and whether

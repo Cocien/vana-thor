@@ -101,7 +101,6 @@ def vanaNoticeFiles = [
     "THIRD_PARTY_CRATES.md"      : "docs/THIRD_PARTY_CRATES.md",
     "RUST-CRATES.txt"            : "licenses/RUST-CRATES.txt",
     "Apache-2.0.txt"             : "licenses/Apache-2.0.txt",
-    "ML-KIT.txt"                 : "licenses/ML-KIT.txt",
     "OFL-FiraSans.txt"           : "crates/vana-client/assets/fonts/OFL-FiraSans.txt",
     "OFL-Inter.txt"              : "crates/vana-client/assets/fonts/OFL-Inter.txt",
     "OFL-JetBrainsMono.txt"      : "crates/vana-client/assets/fonts/OFL-JetBrainsMono.txt",
@@ -124,10 +123,4 @@ androidComponents {
 
 dependencies {
     implementation "androidx.core:core:1.13.1"
-    // On-device handwriting. The language model is downloaded on first use, not packed into the APK.
-    // kotlin-stdlib 1.8 already contains the jdk7/jdk8 extensions, so the older split jars collide.
-    implementation("com.google.mlkit:digital-ink-recognition:18.1.0") {
-        exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-jdk7"
-        exclude group: "org.jetbrains.kotlin", module: "kotlin-stdlib-jdk8"
-    }
 }

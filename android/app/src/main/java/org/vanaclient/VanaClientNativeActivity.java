@@ -174,26 +174,6 @@ public class VanaClientNativeActivity extends NativeActivity {
         ThorScreen.wikiScroll(this, dx, dy);
     }
 
-    /** Download the handwriting model. Safe from the game thread. Called when the player opens Write. */
-    public void inkDownload(boolean wifiOnly) {
-        ThorScreen.inkDownload(this, wifiOnly);
-    }
-
-    /** Recognise a stroke. Safe from the game thread. Ink stays on the device. */
-    public void inkRecognize(float[] xy) {
-        ThorScreen.inkRecognize(this, xy);
-    }
-
-    /** Ignore a recognition that is still running. Safe from the game thread. */
-    public void inkCancel() {
-        ThorScreen.inkCancel(this);
-    }
-
-    /** Handwriting was turned off. Stops a model download and its network watch. Safe from the game thread. */
-    public void inkPause() {
-        ThorScreen.inkPause(this);
-    }
-
     /** Opens the system installer for an APK the client downloaded. */
     public void installApk(String path) {
         runOnUiThread(() -> {
