@@ -34,6 +34,45 @@ The bottom screen has these tabs:
 The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen, and are drawn
 like the game's own menus. Taps on the bottom screen stay there: they never move your character or reach the game.
 
+### Pictures
+
+The top screen is the game; the bottom screen is the companion. These are from a Thor running 0.3.10.
+
+The **GM** and **Camps** tabs are always shown today. That will change: **Camps** is a development tool and will be
+left out of public releases, and the **GM** tab will be behind a toggle.
+
+<p align="center"><img src="docs/screenshots/thor/top.jpg" alt="Top screen: the game, with the character standing in Konschtat Highlands" width="70%"><br><sub>Top screen: the game itself, unchanged</sub></p>
+
+<table>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/map.png" alt="Map tab: zone map with zoom and filter buttons" width="100%"><br><sub><b>Map</b>: the zone map, centred on you, with zoom and the PC / NPC / Mob / NM filters</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/gear.png" alt="Gear tab: equipment grid beside jobs, HP, MP, attributes and resistances" width="100%"><br><sub><b>Gear</b>: equipped slots and the status panel</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/gear-detail.png" alt="Gear tab with an item description open for the main weapon" width="100%"><br><sub><b>Gear</b>: tap a slot for the item's description</sub></td>
+</tr>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/items.png" alt="Items tab: inventory list with bag buttons and a Sort button" width="100%"><br><sub><b>Items</b>: every bag, the gil total and Sort</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/items-detail.png" alt="Items tab with an item description open" width="100%"><br><sub><b>Items</b>: tap an item for its description</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/party.png" alt="Party tab showing one member's HP, MP and TP" width="100%"><br><sub><b>Party</b>: your target and each member's HP, MP and TP</sub></td>
+</tr>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/keyboard.png" alt="Keyboard tab: channel buttons and a text box" width="100%"><br><sub><b>Keyboard</b>: types into the chat line on the top screen, by channel</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/chat.png" alt="Chat tab: channel filters down the left and the chat log" width="100%"><br><sub><b>Chat</b>: the log with channel tabs and Find (server messages blurred)</sub></td>
+<td align="center" width="33%"><img src="docs/screenshots/thor/wiki.png" alt="Wiki tab: a wiki page with back, forward, Home and Search" width="100%"><br><sub><b>Wiki</b>: the wiki in a page on the bottom screen</sub></td>
+</tr>
+<tr>
+<td align="center" width="33%"><img src="docs/screenshots/thor/gm.png" alt="GM tab: command buttons such as Pos, Goto, Bring, Zone and Weather" width="100%"><br><sub><b>GM</b>: buttons for standard LandSandBoat GM commands</sub></td>
+<td></td>
+<td></td>
+</tr>
+</table>
+
+<table>
+<tr>
+<td align="center" width="50%"><img src="docs/screenshots/thor/map-nm.gif" alt="Map tab: the map follows the player toward a notorious monster labelled with its name and distance" width="100%"><br><sub><b>Map</b>: follows you as you move; a notorious monster is labelled with its name and distance</sub></td>
+<td align="center" width="50%"><img src="docs/screenshots/thor/items-scroll.gif" alt="Items tab: the inventory list scrolling down and back up" width="100%"><br><sub><b>Items</b>: the list scrolls with a swipe</sub></td>
+</tr>
+</table>
+
 Also:
 
 - **Controller control of the bottom screen**: Select + R3 (by default) moves a hand cursor over the companion; the
