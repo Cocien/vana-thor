@@ -690,7 +690,31 @@ fn state_hash(
     // bottom screen stays on the page underneath while the top screen has already hidden its window.
     h = hash_gmtell(h, w);
     match model.tab {
-        0 => hash_map(h, w, span, region, screen, density),
+        0 => {
+            let mut h = hash_map(h, w, span, region, screen, density);
+            // A tracked monster can leave the map window. Its position still has to wake the panel,
+            // or the edge arrow freezes until something else on screen moves.
+            if let Some((how, id, name)) = model.track_wake() {
+                h = mix(h, how as u64 ^ id as u64);
+                let step = |h: u64, x: f32, z: f32| {
+                    mix(mix(h, (x * 10.0) as i32 as u64), (z * 10.0) as i32 as u64)
+                };
+                h = match how {
+                    1 => w.entities.get(&id).map(|e| step(h, e.pos.x, e.pos.z)).unwrap_or(h),
+                    2 | 3 => {
+                        let mut acc = h;
+                        for e in w.entities.values().filter(|e| e.name == name) {
+                            acc = step(acc, e.pos.x, e.pos.z);
+                        }
+                        mix(acc, w.scan.generation)
+                    }
+                    _ => h,
+                };
+                h
+            } else {
+                h
+            }
+        }
         1 => hash_gear(h, w),
         2 => hash_party(h, w),
         3 => hash_items(h, w, model.bag),

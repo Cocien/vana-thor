@@ -196,6 +196,9 @@ pub struct DotSeen {
     pub name: String,
     pub dist: f32,
     pub at: [f32; 2],
+    /// World position, so a tap can track the dot without another lookup.
+    pub x: f32,
+    pub z: f32,
     /// Living monster, not an NM. Those share a colour and compete for the eight labels.
     pub monster: bool,
     pub nm: bool,
@@ -424,16 +427,84 @@ pub fn pin_argb(colour: u8) -> u32 {
     0x8000_0000 | ch(c[0]) << 16 | ch(c[1]) << 8 | ch(c[2])
 }
 
-pub fn publish_pins(zone: u16, pins: &[Pin]) {
-    let dots = pins.iter().take(PIN_CAP).map(|p| (p.x, p.z, pin_argb(p.colour), false)).collect();
+pub fn mini_pins(zone: u16) -> Vec<(f32, f32, u32, bool)> {
+    MINI_PINS.lock().ok().filter(|g| g.zone == zone).map(|g| g.dots.clone()).unwrap_or_default()
+}
+
+/// Flat distance in yalms, the same (x, z) distance Wide Scan prints.
+pub fn yalms(from: (f32, f32), to: (f32, f32)) -> f32 {
+    (to.0 - from.0).hypot(to.1 - from.1)
+}
+
+/// A tracked point on the picture. `at` when it is on the map, `edge` when the arrow sits on the border.
+#[derive(Clone, Copy, Debug)]
+pub struct TrackSpot {
+    pub dist: f32,
+    pub at: Option<[f32; 2]>,
+    pub edge: Option<[f32; 2]>,
+    pub dir: [f32; 2],
+}
+
+/// `from` is the player arrow, `to` is the target, both in layout pixels. `dist` is the yalms already measured.
+pub fn track_spot(from: [f32; 2], to: [f32; 2], area: [f32; 4], dist: f32) -> TrackSpot {
+    let dx = to[0] - from[0];
+    let dy = to[1] - from[1];
+    let dir = {
+        let len = dx.hypot(dy).max(0.001);
+        [dx / len, dy / len]
+    };
+    let inside = to[0] >= area[0] + 4.0
+        && to[1] >= area[1] + 4.0
+        && to[0] <= area[0] + area[2] - 4.0
+        && to[1] <= area[1] + area[3] - 4.0;
+    if inside {
+        return TrackSpot { dist, at: Some(to), edge: None, dir };
+    }
+    let inset = 12.0;
+    let (left, top) = (area[0] + inset, area[1] + inset);
+    let (right, bottom) = (area[0] + area[2] - inset, area[1] + area[3] - inset);
+    let mut t_hit = f32::MAX;
+    if dx.abs() > 1e-4 {
+        for edge_x in [left, right] {
+            let t = (edge_x - from[0]) / dx;
+            if t > 0.0 {
+                let y = from[1] + t * dy;
+                if y >= top && y <= bottom {
+                    t_hit = t_hit.min(t);
+                }
+            }
+        }
+    }
+    if dy.abs() > 1e-4 {
+        for edge_y in [top, bottom] {
+            let t = (edge_y - from[1]) / dy;
+            if t > 0.0 {
+                let x = from[0] + t * dx;
+                if x >= left && x <= right {
+                    t_hit = t_hit.min(t);
+                }
+            }
+        }
+    }
+    let edge = if t_hit.is_finite() {
+        Some([from[0] + t_hit * dx, from[1] + t_hit * dy])
+    } else {
+        Some([to[0].clamp(left, right.max(left)), to[1].clamp(top, bottom.max(top))])
+    };
+    TrackSpot { dist, at: None, edge, dir }
+}
+
+/// Pins, and the tracked point drawn larger (`target`).
+pub fn publish_marks(zone: u16, pins: &[Pin], track: Option<(f32, f32)>) {
+    let mut dots: Vec<(f32, f32, u32, bool)> =
+        pins.iter().take(PIN_CAP).map(|p| (p.x, p.z, pin_argb(p.colour), false)).collect();
+    if let Some((x, z)) = track {
+        dots.push((x, z, 0x80e0_4040, true));
+    }
     if let Ok(mut g) = MINI_PINS.lock() {
         g.zone = zone;
         g.dots = dots;
     }
-}
-
-pub fn mini_pins(zone: u16) -> Vec<(f32, f32, u32, bool)> {
-    MINI_PINS.lock().ok().filter(|g| g.zone == zone).map(|g| g.dots.clone()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -543,6 +614,8 @@ mod tests {
             name: name.into(),
             dist,
             at: [dist, 0.0],
+            x: 0.0,
+            z: 0.0,
             monster: true,
             nm: false,
             live: true,
@@ -577,6 +650,20 @@ mod tests {
         assign_kinds(&dots, &out, &mut slots);
         assert_eq!(slots.len(), again.len());
         assert!(slots.iter().zip(&again).all(|(a, b)| a.name == b.name));
+    }
+
+    #[test]
+    fn a_track_ring_reports_flat_distance_and_an_edge_arrow() {
+        assert!((yalms((0.0, 0.0), (3.0, 4.0)) - 5.0).abs() < 0.001);
+        let area = [0.0, 0.0, 200.0, 100.0];
+        let on = track_spot([100.0, 50.0], [120.0, 60.0], area, 5.0);
+        assert!(on.at == Some([120.0, 60.0]) && on.edge.is_none());
+        assert!((on.dist - 5.0).abs() < 0.001);
+        let off = track_spot([100.0, 50.0], [400.0, 50.0], area, 80.0);
+        let edge = off.edge.expect("an arrow on the edge");
+        assert!(off.at.is_none());
+        assert!((edge[0] - 188.0).abs() < 0.5 && (edge[1] - 50.0).abs() < 0.5, "{edge:?}");
+        assert!(off.dir[0] > 0.9, "the arrow points toward the target");
     }
 
     fn scratch() -> std::path::PathBuf {

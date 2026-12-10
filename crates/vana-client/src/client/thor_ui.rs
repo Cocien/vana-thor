@@ -158,6 +158,8 @@ enum Kind {
     MapPinList,
     /// Keeps the name typed for a pin.
     MapPinDone,
+    /// 0 track this dot, 1 track its kind, 2 stop tracking.
+    MapTrack(u8),
     Status,
     /// One of the three swipe suggestions.
     Swipe(u8),
@@ -238,11 +240,26 @@ pub struct WikiCmd {
     pub rect: [i32; 4],
 }
 
-/// A dot's card. Both lines are built when the dot is tapped.
+/// A dot's card. Both lines are built when the dot is tapped. The flags choose Track / Kind.
 struct MapPopup {
     name: String,
     extra: String,
     at: [f32; 2],
+    id: u32,
+    monster: bool,
+    nm: bool,
+    x: f32,
+    z: f32,
+}
+
+/// What the map is following. `how`: 1 one monster, 2 a kind, 3 an NM, 4 a point (a pin or a gathering dot).
+pub(super) struct Tracked {
+    how: u8,
+    id: u32,
+    name: String,
+    x: f32,
+    z: f32,
+    known: bool,
 }
 
 pub struct Model {
@@ -437,6 +454,12 @@ pub struct Model {
     finger: [f32; 2],
     map_note: String,
     map_note_until: Option<std::time::Instant>,
+    pub(super) track: Option<Tracked>,
+    /// Whole yalms last written into `track_label`, so the label is not built every frame.
+    track_dist: i32,
+    track_label: String,
+    /// Wide Scan generation already checked for the tracked NM.
+    track_gen: u64,
     party_n: usize,
     bag_n: usize,
     bag_ids: Vec<u8>,
@@ -652,6 +675,10 @@ impl Model {
             finger: [0.0; 2],
             map_note: String::new(),
             map_note_until: None,
+            track: None,
+            track_dist: -1,
+            track_label: String::new(),
+            track_gen: u64::MAX,
             party_n: 0,
             bag_n: 1,
             bag_ids: Vec::new(),
@@ -730,6 +757,11 @@ impl Model {
         h ^= self.map_pins.len() as u64 ^ (self.strokes.len() as u64) << 8 ^ (self.stroke_n as u64) << 16;
         h ^= (self.draw_on as u64) << 1 ^ (self.pins_open as u64) << 2 ^ (self.pin_edit.is_some() as u64) << 3;
         h ^= self.pin_name.len() as u64 ^ (self.map_note.len() as u64) << 8 ^ (self.pins_scroll as u32 as u64) << 20;
+        if let Some(t) = &self.track {
+            h ^= t.how as u64 ^ (t.id as u64) << 8 ^ (t.known as u64) << 4;
+            h ^= (t.x * 10.0) as i32 as u64 ^ ((t.z * 10.0) as i32 as u64) << 20;
+        }
+        h ^= self.track_dist as u64 ^ (self.track_label.len() as u64) << 12;
         h ^= match self.grid_key {
             super::thor_map::Square::Hidden => 1,
             super::thor_map::Square::Unknown => 2,
@@ -2548,6 +2580,9 @@ impl Model {
                 }
             }
             Kind::MapPin(_, _) | Kind::MapPinList => {}
+            Kind::MapTrack(0) => self.arm_track(false),
+            Kind::MapTrack(1) => self.arm_track(true),
+            Kind::MapTrack(_) => self.stop_track(),
             Kind::AutoScan => {
                 let was_on = thor_logic::auto_scan_every(self.auto_scan).is_some();
                 self.auto_scan = thor_logic::auto_scan_next(self.auto_scan);
@@ -3548,18 +3583,18 @@ impl Model {
         if cfg!(test) {
             self.map_pins.clear();
             self.strokes.clear();
-            super::thor_map::publish_pins(zone, &[]);
+            self.publish_mini();
             return;
         }
         let dir = super::thor_map::marks_dir();
         self.map_pins = super::thor_map::load_pins(&dir, zone);
         self.strokes = super::thor_map::load_strokes(&dir, zone);
-        super::thor_map::publish_pins(zone, &self.map_pins);
+        self.publish_mini();
     }
 
     fn store_marks(&mut self) {
         self.stroke_n = self.stroke_n.wrapping_add(1);
-        super::thor_map::publish_pins(self.pins_zone, &self.map_pins);
+        self.publish_mini();
         if cfg!(test) {
             return;
         }
@@ -3863,7 +3898,7 @@ impl Model {
             } else {
                 draw_mark(gu, at, d.kind, d.target, nm, tint);
             }
-            self.note_seen(d.id, name, dist, at, monster, nm);
+            self.note_seen(d.id, name, dist, at, d.x, d.z, monster, nm);
             if self.show_names && let Some(nm_name) = d.nm {
                 // Wide Scan's distance: flat (x / z), whole yalms, from where we stand now.
                 let text = thor_logic::nm_label(nm_name, dist);
@@ -3902,6 +3937,8 @@ impl Model {
             }
         }
         self.draw_map_pins(gu, &xf);
+        self.refresh_track(w, map.pos);
+        self.draw_track(gu, &xf, area, map.pos);
         self.draw_grid(gu, w, &map.region, &xf, area);
         {
             let (b, _, _, _) = gu.parts();
@@ -3914,7 +3951,7 @@ impl Model {
     }
 
     /// Keeps the name string for a dot that is still on screen. A new id allocates once.
-    fn note_seen(&mut self, id: u32, name: &str, dist: f32, at: [f32; 2], monster: bool, nm: bool) {
+    fn note_seen(&mut self, id: u32, name: &str, dist: f32, at: [f32; 2], x: f32, z: f32, monster: bool, nm: bool) {
         if name.is_empty() {
             return;
         }
@@ -3922,6 +3959,8 @@ impl Model {
             s.live = true;
             s.dist = dist;
             s.at = at;
+            s.x = x;
+            s.z = z;
             s.monster = monster;
             if s.name != name {
                 s.name = name.to_string();
@@ -3933,6 +3972,8 @@ impl Model {
             name: name.to_string(),
             dist,
             at,
+            x,
+            z,
             monster,
             nm,
             live: true,
@@ -3950,23 +3991,45 @@ impl Model {
             .min_by(|a, b| {
                 (a.at[0] - p[0]).hypot(a.at[1] - p[1]).total_cmp(&(b.at[0] - p[0]).hypot(b.at[1] - p[1]))
             })
-            .map(|s| (s.name.clone(), s.at));
-        let Some((name, at)) = best else {
-            self.popup = None;
+            .map(|s| (s.name.clone(), s.at, s.id, s.monster, s.nm, s.x, s.z));
+        let Some((name, at, id, monster, nm, x, z)) = best else {
+            self.popup = self.pin_popup(p);
             return;
         };
         let extra = w
             .and_then(|world| super::gmdata::catalog().and_then(|c| c.levels(world.pos_zone, &name)))
             .map(|(lo, hi)| format!("Lv {}", super::gmdata::level_span(lo, hi)))
             .unwrap_or_default();
-        self.popup = Some(MapPopup { name, extra, at });
+        self.popup = Some(MapPopup { name, extra, at, id, monster, nm, x, z });
     }
 
-    fn draw_popup(&self, gu: &mut GameUi, area: [f32; 4]) {
+    /// A pin under the finger, when no monster dot was closer.
+    fn pin_popup(&self, p: [f32; 2]) -> Option<MapPopup> {
+        let xf = self.map_xf?;
+        const REACH: f32 = 22.0;
+        let (name, at, x, z) = self
+            .map_pins
+            .iter()
+            .filter_map(|pin| {
+                let at = xf.world(pin.x, pin.z);
+                let d = (at[0] - p[0]).hypot(at[1] - p[1]);
+                (d <= REACH).then_some((d, pin.name.clone(), at, pin.x, pin.z))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, name, at, x, z)| (name, at, x, z))?;
+        Some(MapPopup { name, extra: String::new(), at, id: 0, monster: false, nm: false, x, z })
+    }
+
+    fn draw_popup(&mut self, gu: &mut GameUi, area: [f32; 4]) {
         let Some(pop) = &self.popup else { return };
-        let tw = gu.text_width(&pop.name).max(if pop.extra.is_empty() { 0.0 } else { gu.text_width(&pop.extra) });
+        let kind_ok = pop.monster && !pop.nm;
+        let tw = gu
+            .text_width(&pop.name)
+            .max(if pop.extra.is_empty() { 0.0 } else { gu.text_width(&pop.extra) })
+            .max(if kind_ok { 96.0 } else { 52.0 });
+        let text_h = if pop.extra.is_empty() { 18.0 } else { 34.0 };
+        let h = text_h + 22.0;
         let w = tw + 10.0;
-        let h = if pop.extra.is_empty() { 18.0 } else { 34.0 };
         let mut x = pop.at[0] + 10.0;
         let mut y = pop.at[1] - h - 4.0;
         if x + w > area[0] + area[2] {
@@ -3978,6 +4041,171 @@ impl Model {
         gu.companion_text(&pop.name, x + 4.0, y + 1.0, 0, WHITE);
         if !pop.extra.is_empty() {
             gu.companion_text(&pop.extra, x + 4.0, y + 16.0, 0, YELLOW);
+        }
+        let by = y + text_h;
+        let bw = if kind_ok { (w - 8.0) / 2.0 } else { w - 8.0 };
+        self.hits.push(([x + 4.0, by, bw, 20.0], Kind::MapTrack(0)));
+        gu.companion_text("Track", x + 6.0, by, 0, YELLOW);
+        if kind_ok {
+            self.hits.push(([x + 6.0 + bw, by, bw, 20.0], Kind::MapTrack(1)));
+            gu.companion_text("Kind", x + 8.0 + bw, by, 0, YELLOW);
+        }
+        if self.track.is_some() {
+            let stop = [x + w - 36.0, y + 1.0, 32.0, 16.0];
+            self.hits.push((stop, Kind::MapTrack(2)));
+            gu.companion_text("Stop", stop[0], stop[1], 0, GREY);
+        }
+    }
+
+    /// What is tracked, so an off-screen monster still dirties the map.
+    pub(super) fn track_wake(&self) -> Option<(u8, u32, &str)> {
+        self.track.as_ref().map(|t| (t.how, t.id, t.name.as_str()))
+    }
+
+    fn publish_mini(&self) {
+        super::thor_map::publish_marks(self.pins_zone, &self.map_pins, self.track_world());
+    }
+
+    fn track_world(&self) -> Option<(f32, f32)> {
+        self.track.as_ref().filter(|t| t.known).map(|t| (t.x, t.z))
+    }
+
+    /// Where the tracked thing stands, from the dots on screen.
+    fn located(&self) -> Option<(f32, f32)> {
+        let t = self.track.as_ref()?;
+        match t.how {
+            1 => self.seen.iter().find(|s| !s.nm && s.id == t.id).map(|s| (s.x, s.z)),
+            2 => self
+                .seen
+                .iter()
+                .filter(|s| s.monster && !s.nm && s.name == t.name)
+                .min_by(|a, b| a.dist.total_cmp(&b.dist))
+                .map(|s| (s.x, s.z)),
+            3 => self.seen.iter().find(|s| s.nm && s.name == t.name).map(|s| (s.x, s.z)),
+            4 => t.known.then_some((t.x, t.z)),
+            _ => None,
+        }
+    }
+
+    /// The entity list still has a monster the map window has panned off.
+    fn entity_at(&self, w: Option<&super::World>, me: (f32, f32)) -> Option<(f32, f32)> {
+        let (world, t) = (w?, self.track.as_ref()?);
+        match t.how {
+            1 => world.entities.get(&t.id).map(|e| (e.pos.x, e.pos.z)),
+            2 | 3 => world
+                .entities
+                .values()
+                .filter(|e| e.name == t.name)
+                .min_by(|a, b| {
+                    let da = (a.pos.x - me.0).hypot(a.pos.z - me.1);
+                    let db = (b.pos.x - me.0).hypot(b.pos.z - me.1);
+                    da.total_cmp(&db)
+                })
+                .map(|e| (e.pos.x, e.pos.z)),
+            _ => None,
+        }
+    }
+
+    fn refresh_track(&mut self, w: Option<&super::World>, me: (f32, f32)) {
+        let found = self.located().or_else(|| self.entity_at(w, me)).or_else(|| self.scan_at(w));
+        let moved = if let Some((x, z)) = found {
+            let Some(t) = self.track.as_mut() else { return };
+            let moved = !t.known || (t.x - x).hypot(t.z - z) > 0.4;
+            t.x = x;
+            t.z = z;
+            t.known = true;
+            moved
+        } else {
+            false
+        };
+        if moved {
+            self.publish_mini();
+        }
+        self.notice_nm(w);
+    }
+
+    fn scan_at(&self, w: Option<&super::World>) -> Option<(f32, f32)> {
+        let world = w?;
+        let t = self.track.as_ref().filter(|t| t.how == 3)?;
+        world.scan.entries.values().find(|e| e.name.eq_ignore_ascii_case(&t.name)).map(|e| {
+            (world.scan.origin.0 + e.dx as f32, world.scan.origin.1 + e.dz as f32)
+        })
+    }
+
+    fn notice_nm(&mut self, w: Option<&super::World>) {
+        let Some(world) = w else { return };
+        let Some(t) = self.track.as_ref() else { return };
+        if t.how != 3 || self.track_gen == world.scan.generation {
+            return;
+        }
+        let name = t.name.clone();
+        self.track_gen = world.scan.generation;
+        if world.scan.entries.values().any(|e| e.name.eq_ignore_ascii_case(&name)) {
+            self.map_note = format!("{name} is on Wide Scan.");
+            self.map_note_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+        }
+    }
+
+    fn arm_track(&mut self, kind: bool) {
+        let Some(pop) = self.popup.as_ref() else { return };
+        let how = if kind && pop.monster && !pop.nm {
+            2
+        } else if pop.nm {
+            3
+        } else if pop.monster {
+            1
+        } else {
+            4
+        };
+        self.track = Some(Tracked {
+            how,
+            id: pop.id,
+            name: pop.name.clone(),
+            x: pop.x,
+            z: pop.z,
+            known: true,
+        });
+        self.track_dist = -1;
+        self.track_gen = u64::MAX;
+        self.publish_mini();
+    }
+
+    fn stop_track(&mut self) {
+        self.track = None;
+        self.track_label.clear();
+        self.track_dist = -1;
+        self.publish_mini();
+    }
+
+    fn draw_track(&mut self, gu: &mut GameUi, xf: &super::thor_map::Xform, area: [f32; 4], me: (f32, f32)) {
+        let (x, z, known) = {
+            let Some(t) = self.track.as_ref() else { return };
+            (t.x, t.z, t.known)
+        };
+        if !known {
+            return;
+        }
+        let dist = super::thor_map::yalms(me, (x, z));
+        let whole = dist.round() as i32;
+        if whole != self.track_dist {
+            self.track_dist = whole;
+            self.track_label = format!("{whole}");
+        }
+        let to = xf.world(x, z);
+        let from = [area[0] + area[2] * 0.5 - self.map_pan[0], area[1] + area[3] * 0.5 - self.map_pan[1]];
+        let spot = super::thor_map::track_spot(from, to, area, dist);
+        let gold = [0.95, 0.78, 0.25, 1.0];
+        if let Some(at) = spot.at {
+            ring(gu, at, 11.0, 1.6, gold);
+            gu.companion_text(&self.track_label, at[0] + 12.0, at[1] - 16.0, 0, YELLOW);
+        }
+        if let Some(edge) = spot.edge {
+            let dir = spot.dir;
+            let tip = [edge[0] + dir[0] * 9.0, edge[1] + dir[1] * 9.0];
+            let left = [edge[0] - dir[0] * 4.0 + dir[1] * 5.0, edge[1] - dir[1] * 4.0 - dir[0] * 5.0];
+            let right = [edge[0] - dir[0] * 4.0 - dir[1] * 5.0, edge[1] - dir[1] * 4.0 + dir[0] * 5.0];
+            gu.quad([tip, left, right, right], [gold; 4]);
+            gu.companion_text(&self.track_label, edge[0] + 8.0, edge[1] - 14.0, 0, YELLOW);
         }
     }
 
