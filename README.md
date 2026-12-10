@@ -67,15 +67,22 @@ install; check your server's rules before you turn it on. An existing setting is
    an existing install. See [android/README.md](android/README.md).
 5. Connect to a LandSandBoat server you have an account on (Server Type: Private).
 
-**Updates are manual.** The in-app updater is off in this build. Download the newer release and install it over the
-old one; settings are kept. Releases are signed with vana-thor's own key, so an update installs over an earlier
-vana-thor release, but not over a build signed with another key.
+**Updates are installed by you.** Once a day the app asks GitHub whether a newer vana-thor release is out; when one
+is, the title screen shows **Update**, and the window names the version and its title. Update there opens the
+release page in your browser: the app itself downloads and installs nothing. Download the APK from that page and
+install it over the old one; settings are kept. Config → Screen → **Update check** turns the check off, and **Test
+builds** also offers pre-releases. Releases are signed with vana-thor's own key, so an update installs over an
+earlier vana-thor release, but not over a build signed with another key.
 
 ## Privacy
 
-The companion adds two features that use the network beyond the game server (the client's own network use is
+vana-thor adds three features that use the network beyond the game server (the client's own network use is
 described in the upstream README):
 
+- The **update check** (on by default; Config → Screen → Update check): at most once a day, one request to GitHub's
+  public API for this repository's release list (`api.github.com/repos/Cocien/vana-thor/releases`). It carries no
+  account, token or device detail, only what any web request shows (your IP address and the client's user agent,
+  `vana-client/<version>`). If it fails, nothing happens.
 - The **Wiki** tab loads BG-Wiki live (www.bg-wiki.com and the sites its pages load from), only while the tab is
   open; the page is paused when you leave the tab or switch the second screen off.
 - **Handwriting** (beta, off by default): when it is on and you first open Write, the recognition model is downloaded
@@ -144,7 +151,7 @@ the bottom screen is drawing.
   or you're touching it, 5 fps when idle. It reuses the client's map, equipment sets, inventory and party roster.
   The pages are in `thor_ui.rs`, `thor_logic.rs`, `thor_chat.rs`, `thor_focus.rs` and `thor_page.rs`.
 - The hooks into the client are small: `mod.rs` (calls after each frame), `android.rs` (wakes and surface
-  lifecycle), `config.rs` (the companion's settings), the settings rows and `updater.rs` (no upstream APKs).
+  lifecycle), `config.rs` (the companion's settings), the settings rows, `updater.rs` (no upstream APKs) and `thor_update.rs` (the check for a newer vana-thor release).
 
 ## Credits and licence
 

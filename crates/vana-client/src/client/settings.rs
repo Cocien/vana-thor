@@ -79,6 +79,10 @@ pub struct Settings {
     pub thor_swipe: bool,
     /// The Keyboard tab uses Android's keyboard (config `thor_android_keyboard`). Off by default.
     pub thor_android_keyboard: bool,
+    /// vana-thor's daily check for a newer release (config `thor_update_check`). On by default.
+    pub thor_update_check: bool,
+    /// The check also offers pre-releases (config `thor_update_prerelease`). Off by default.
+    pub thor_update_prerelease: bool,
     pub gpu: String,
     pub cursor_size: u32,
     pub keys_hide_cursor: bool,
@@ -171,6 +175,8 @@ impl Settings {
             thor_ink_wifi: c.thor_ink_wifi,
             thor_swipe: c.thor_swipe,
             thor_android_keyboard: c.thor_android_keyboard,
+            thor_update_check: c.thor_update_check,
+            thor_update_prerelease: c.thor_update_prerelease,
             gpu: c.gpu.clone(),
             cursor_size: c.cursor_size,
             keys_hide_cursor: c.keys_hide_cursor,
@@ -199,6 +205,8 @@ impl Settings {
         c.thor_ink_wifi = self.thor_ink_wifi;
         c.thor_swipe = self.thor_swipe;
         c.thor_android_keyboard = self.thor_android_keyboard;
+        c.thor_update_check = self.thor_update_check;
+        c.thor_update_prerelease = self.thor_update_prerelease;
         c.gpu = self.gpu.clone();
         c.tool = self.tool.clone();
         c.frame_limit = self.frame_limit;
@@ -428,6 +436,10 @@ enum Val {
     Swipe,
     /// The Keyboard tab: the companion's keys or Android's keyboard (config `thor_android_keyboard`).
     AndroidKeyboard,
+    /// vana-thor's daily check for a newer release (config `thor_update_check`).
+    UpdateCheck,
+    /// The check also offers pre-releases (config `thor_update_prerelease`).
+    UpdatePre,
     /// Android: write a redacted diagnostics or config file. Not stored. 1 diagnostics, 2 config.
     Export,
     /// The graphics adapter ("Default" then the app's list).
@@ -965,6 +977,22 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "The companion's Keyboard tab. Companion draws its own keys. Android shows a text box for the phone's keyboard (Gboard or another); Enter on that keyboard sends the line. Android's keyboard opens on the bottom screen only after a one-time setup on the device; otherwise it opens on the top screen.",
             AndroidKeyboard,
             &[(0, "Companion"), (1, "Android")],
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Update check",
+            "On asks GitHub once a day whether a newer vana-thor release is out (github.com/Cocien/vana-thor) and shows it under Update on the title screen. Update there opens the release page in the browser; nothing is downloaded or installed by the app. No account or device detail is sent. Off asks nothing.",
+            UpdateCheck,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Test builds",
+            "On also offers pre-releases (test builds) in the update check. A build that is itself a test build is offered them either way. Used when Update check is on.",
+            UpdatePre,
+            OFF_ON,
             Now,
         ),
         #[cfg(target_os = "android")]
@@ -2073,6 +2101,8 @@ impl SettingsUi {
             Val::InkWifi => self.s.thor_ink_wifi as u32,
             Val::Swipe => self.s.thor_swipe as u32,
             Val::AndroidKeyboard => self.s.thor_android_keyboard as u32,
+            Val::UpdateCheck => self.s.thor_update_check as u32,
+            Val::UpdatePre => self.s.thor_update_prerelease as u32,
             Val::Export => 0,
             Val::Mod(i) => self.mod_page().and_then(|p| p.rows.get(i)).map_or(0, |r| r.at as u32),
             Val::Tabbed(i) => self.tab_rows.get(i).map_or(0, |r| r.1.at as u32),
@@ -2208,6 +2238,8 @@ impl SettingsUi {
             Val::InkWifi => self.s.thor_ink_wifi = x != 0,
             Val::Swipe => self.s.thor_swipe = x != 0,
             Val::AndroidKeyboard => self.s.thor_android_keyboard = x != 0,
+            Val::UpdateCheck => self.s.thor_update_check = x != 0,
+            Val::UpdatePre => self.s.thor_update_prerelease = x != 0,
             Val::Export => {
                 self.export_diag = x == 1;
                 self.export_config = x == 2;
@@ -4553,6 +4585,30 @@ mod tests {
         assert_eq!(ui.mods_rows(false).0.iter().map(|r| r.0.as_str()).collect::<String>(), "bc");
         assert!(ui.mod_move(0, false));
         assert_eq!(names(&ui), "cab");
+    }
+
+    /// The update check's two switches are stored: Update check off, Test builds on.
+    #[test]
+    fn update_check_switches_are_stored() {
+        let mut c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        assert!(ui.s.thor_update_check && !ui.s.thor_update_prerelease);
+        #[cfg(target_os = "android")]
+        {
+            // The buttons read ON, OFF.
+            ui.item_set("Update check", 1, true);
+            ui.item_set("Test builds", 0, true);
+            assert!(ui.dirty);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            ui.s.thor_update_check = false;
+            ui.s.thor_update_prerelease = true;
+        }
+        assert!(!ui.s.thor_update_check && ui.s.thor_update_prerelease);
+        ui.s.store(&mut c);
+        assert!(!c.thor_update_check && c.thor_update_prerelease);
+        assert_eq!(Settings::of(&c), ui.s);
     }
 
     /// Off is stored, written, and read back. A flattened `second_screen: true` must not outrank the field,

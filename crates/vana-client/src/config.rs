@@ -695,6 +695,22 @@ pub struct Config {
     /// config keeps the value it holds.
     #[serde(default)]
     pub thor_auto_scan: u16,
+    /// vana-thor asks GitHub once a day whether a newer vana-thor release is out (client/thor_update.rs) and shows it
+    /// in the Update window. Nothing is downloaded. Default on, including configs saved before this field existed.
+    #[serde(default = "default_on")]
+    pub thor_update_check: bool,
+    /// The update check also offers pre-releases (test builds). A build that is itself a pre-release is offered
+    /// them either way. Default off.
+    #[serde(default)]
+    pub thor_update_prerelease: bool,
+    /// When the update check last asked (Unix seconds; 0 never).
+    #[serde(default)]
+    pub thor_update_last: u64,
+    /// The newer release the last check found (its tag and title; empty: none), shown until it is installed.
+    #[serde(default)]
+    pub thor_update_tag: String,
+    #[serde(default)]
+    pub thor_update_title: String,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -1180,6 +1196,11 @@ impl Default for Config {
             thor_swipe: true,
             thor_android_keyboard: false,
             thor_auto_scan: 0,
+            thor_update_check: true,
+            thor_update_prerelease: false,
+            thor_update_last: 0,
+            thor_update_tag: String::new(),
+            thor_update_title: String::new(),
             gpu: String::new(),
             software_gpu_seen: false,
             low_spec_seen: false,
@@ -1925,6 +1946,21 @@ mod tests {
             v.as_object().unwrap().keys().filter(|k| k.contains("notes") || k.contains("edge")).collect();
         assert!(unknown_keys.iter().any(|k| k.contains("[redacted]")));
         assert!(unknown_keys.iter().all(|k| !k.contains("Keeper") && !k.contains("10.9.8.7")));
+    }
+
+    /// vana-thor's update check is on unless it was turned off, also for a config saved before it existed; test
+    /// builds are off unless asked for.
+    #[test]
+    fn update_check_defaults() {
+        let c = Config::default();
+        assert!(c.thor_update_check && !c.thor_update_prerelease && c.thor_update_last == 0);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_update_check && !old.thor_update_prerelease && old.thor_update_tag.is_empty());
+        let off: Config =
+            serde_json::from_str(r#"{"thor_update_check": false, "thor_update_prerelease": true}"#).unwrap();
+        assert!(!off.thor_update_check && off.thor_update_prerelease);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert!(!back.thor_update_check && back.thor_update_prerelease);
     }
 
     /// A server's own game folder is keyed by the server's address in lower case: the export blanks the key.

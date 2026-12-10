@@ -84,6 +84,9 @@ pub struct Release {
     pub size: u64,
     /// "<asset>.sig" beside it: the release key's Ed25519 signature of [`signed_text`].
     pub sig_url: Option<String>,
+    /// vana-thor (client/thor_update.rs): a release that is only pointed at. `url` is its web page, this its title;
+    /// Update opens the page in the browser and nothing is downloaded.
+    pub page: Option<String>,
 }
 
 pub enum Client {
@@ -192,7 +195,8 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
     let c = s.clone();
     std::thread::spawn(move || {
         // vana-thor installs beside vana-client (`org.vanaclient.thor`). An upstream APK is a different app
-        // and must not be offered here. Game-file checks above are unchanged.
+        // and must not be offered here. Game-file checks above are unchanged. vana-thor's own releases are
+        // looked up by client/thor_update.rs, which fills this row when one is newer.
         #[cfg(target_os = "android")]
         {
             log::info!("update check: vana-thor does not install upstream APKs");
@@ -246,7 +250,7 @@ fn release_from_json(v: &serde_json::Value) -> Option<Release> {
     let url = |a: &serde_json::Value| a["browser_download_url"].as_str().unwrap_or_default().to_string();
     let asset = asset_name();
     let sig_url = find(&format!("{asset}.sig")).map(url);
-    find(asset).map(|a| Release { tag, url: url(a), size: a["size"].as_u64().unwrap_or(0), sig_url })
+    find(asset).map(|a| Release { tag, url: url(a), size: a["size"].as_u64().unwrap_or(0), sig_url, page: None })
 }
 
 /// Android prereleases (`android-v1.0.14-rc4`); desktop `/releases/latest` only.
@@ -591,8 +595,17 @@ impl UpdateUi {
                     lines.push(format!("PlayOnline Viewer updated to {version} ({total_files} files)."));
                 }
                 if let Some(r) = release {
+                    // vana-thor: its release page in the browser. The app downloads and installs nothing.
                     #[cfg(target_os = "android")]
-                    {
+                    if r.page.is_some() {
+                        crate::android_fs::open_url(&r.url);
+                        lines.push(format!(
+                            "The vana-thor {} page is opening in the browser. Install the APK from there.",
+                            r.tag
+                        ));
+                    }
+                    #[cfg(target_os = "android")]
+                    if r.page.is_none() {
                         let dest = crate::android_fs::update_apk_path()?;
                         download(&r.url, &dest, &|d, t| {
                             set(Progress {
@@ -769,7 +782,9 @@ impl UpdateUi {
         match self.cursor {
             0 => "The game's data files, from the PlayOnline patch server.".into(),
             1 => "The PlayOnline Viewer's files, which a PlayOnline log-in needs current (kept, never run).".into(),
-            2 if cfg!(target_os = "android") => "The Android APK from its latest release.".into(),
+            2 if cfg!(target_os = "android") => {
+                "vana-thor's newest release. Update opens its page in the browser; the app downloads nothing.".into()
+            }
             2 => "vana-client itself, from its latest release.".into(),
             UPDATE => "Download and install what is checked.".into(),
             _ => "Close this window.".into(),
@@ -837,8 +852,11 @@ impl UpdateUi {
                         offered(&s, 1),
                     ),
                     (
-                        "vana-client",
+                        if cfg!(target_os = "android") { "vana-thor" } else { "vana-client" },
                         match &s.client {
+                            Client::Available(Release { tag, page: Some(title), .. }) => {
+                                format!("{} to {tag}: {title}", running_client_version())
+                            }
                             Client::Available(r) => {
                                 format!("{} to {} ({:.1} MB)", running_client_version(), r.tag, r.size as f64 / 1e6)
                             }

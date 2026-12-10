@@ -11,6 +11,10 @@ Wiki, GM and Camps tabs. It is for [LandSandBoat](https://github.com/LandSandBoa
   changes. Among them: Modern UI themes, more Enhanced Graphics settings (grass, volumetric fog, night shadows), a
   sound mixer and a server's own game folder (Account > Game files). The client itself is described in the upstream
   README, kept as [docs/vana-client-README.md](../docs/vana-client-README.md).
+- **Update check**: once a day the app asks GitHub whether a newer vana-thor release is out. When one is, the title
+  screen shows **Update** with the version and its title, and Update opens the release page in your browser. The
+  app downloads and installs nothing by itself. Config → Screen → **Update check** turns it off; **Test builds**
+  also offers pre-releases.
 - The companion (bottom screen) keeps every tab and setting from 0.3.10. Settings and logins carry over when 0.4.0
   is installed over 0.3.x.
 - The config export (Config → Export diagnostics → Config) also blanks the server names that upstream's new
@@ -84,7 +88,8 @@ starts the game on the top screen when a launcher on the bottom one opens it.
 
 vana-thor installs as its own app (`org.vanaclient.thor`) beside vana-client, with separate settings and logins.
 
-**Updates are manual**: the in-app updater is off. Install a newer release over this one; settings are kept.
+**Updates are installed by you**: the app only tells you a newer release is out and opens its page. Install the
+newer release over this one; settings are kept.
 
 ## Verify the signature
 
@@ -100,6 +105,8 @@ same key, so they install over this one.
 
 ## Privacy
 
+- The **update check** (on by default, Config → Screen → Update check): at most once a day, one request to GitHub's
+  public API for this repository's releases. No account, token or device detail is sent.
 - The **Wiki** tab loads [BG-Wiki](https://www.bg-wiki.com/) live, only while the tab is open.
 - **Handwriting** (off by default): when you turn it on and first open Write, the recognition model is downloaded
   from Google (ML Kit), on Wi-Fi by default. Ink is recognised on the device; Google Play services may report

@@ -190,6 +190,7 @@ mod thor_focus;
 pub(crate) mod thor_logic;
 mod thor_page;
 mod thor_ui;
+mod thor_update;
 mod tilt;
 mod timers;
 mod trade;
@@ -21424,6 +21425,7 @@ impl App {
             let Some(gfx) = gfx.as_mut() else { return };
             thor::after_frame(phase, cfg, gfx, game_ui.as_mut(), main_up)
         };
+        thor_update::tick(&mut self.cfg, self.updates.as_ref());
         if !main_up && let Some(due) = due {
             self.next_frame = Some(due);
         }

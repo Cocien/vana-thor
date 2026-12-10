@@ -119,6 +119,10 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             #[cfg(target_os = "android")]
             Ours("Second screen"),
             #[cfg(target_os = "android")]
+            Ours("Update check"),
+            #[cfg(target_os = "android")]
+            Ours("Test builds"),
+            #[cfg(target_os = "android")]
             Ours("Export diagnostics"),
             #[cfg(not(target_os = "android"))]
             Ours("Window Mode"),
