@@ -1,6 +1,7 @@
 //! The Time tab. Vana'diel time, the day's element, the moon and the zone weather come from the
 //! clock and the zone packet. The client is not sent a boat, airship or guild timetable, so the
-//! departures and guild hours below are the fixed retail times (numbers only).
+//! departures and guild hours below are the fixed times (numbers only). Airship minutes are the
+//! clock minute when LandSandBoat starts that run's departing phase.
 
 use crate::dat::msgfmt::VanaParts;
 
@@ -61,24 +62,63 @@ const WEATHERS: [&str; 20] = [
 
 const DAY_MIN: u16 = 24 * 60;
 
+/// The minute `VanaParts` shows at `earth` seconds past a Vana'diel midnight.
+/// One Vana hour is 144 Earth seconds. The minute truncates, as `(t % 144) * 60 / 144`.
+const fn clock_minute(earth: u32) -> u16 {
+    let sec = earth % 3456;
+    let hour = (sec / 144) as u16;
+    let minute = ((sec % 144) * 60 / 144) as u16;
+    hour * 60 + minute
+}
+
+/// Four departures, one every six Vana hours, from the first clock minute.
+const fn every_six(earth: u32) -> [u16; 4] {
+    let first = clock_minute(earth);
+    [first, (first + 360) % DAY_MIN, (first + 720) % DAY_MIN, (first + 1080) % DAY_MIN]
+}
+
+/// Earth seconds from the Vana'diel epoch to the start of a run's departing phase:
+/// `offset + arriving + docked + closing` in that zone's transport schedule. The cycle is 864 s
+/// (six Vana hours) and the day is 3456 s, so the same minute repeats four times.
+/// Jeuno to San d'Oria: port_jeuno `jeuno_sandoria_airship` 2 + 26 + 151 + 3.
+const JEUNO_SANDORIA: [u16; 4] = every_six(182);
+/// San d'Oria to Jeuno: port_san_doria `sandoria_jeuno_airship` 434 + 23 + 151 + 4.
+const SANDORIA_JEUNO: [u16; 4] = every_six(612);
+/// Jeuno to Bastok: port_jeuno `jeuno_bastok_airship` 434 + 26 + 152 + 2.
+const JEUNO_BASTOK: [u16; 4] = every_six(614);
+/// Bastok to Jeuno: port_bastok `bastok_jeuno_airship` 2 + 29 + 143 + 4.
+const BASTOK_JEUNO: [u16; 4] = every_six(178);
+/// Jeuno to Windurst: port_jeuno `jeuno_windurst_airship` 218 + 26 + 152 + 2.
+const JEUNO_WINDURST: [u16; 4] = every_six(398);
+/// Windurst to Jeuno: port_windurst `windurst_jeuno_airship` 650 + 40 + 139 + 4.
+const WINDURST_JEUNO: [u16; 4] = every_six(833);
+/// Jeuno to Kazham: port_jeuno `jeuno_kazham_airship` 650 + 45 + 118 + 3.
+const JEUNO_KAZHAM: [u16; 4] = every_six(816);
+/// Kazham to Jeuno: kazham `kazham_jeuno_airship` 218 + 40 + 131 + 4.
+const KAZHAM_JEUNO: [u16; 4] = every_six(393);
+
 /// One route's departure minutes, past midnight in Vana'diel time.
 pub struct Route {
     pub name: &'static str,
     pub at: &'static [u16],
 }
 
-/// Ferries leave both ends together. Airships do too, every six hours from midnight.
-/// Manaclipper times are the departure minute at that dock.
+/// Ferries leave both ends together. Each airship is one ship, so the two docks leave at different
+/// minutes and each direction is its own row. Manaclipper times are the departure minute at that dock.
 pub const ROUTES: &[Route] = &[
-    Route { name: "Selbina–Mhaura ferry", at: &[0, 480, 960] },
-    Route { name: "Mhaura–Whitegate ferry", at: &[240, 720, 1200] },
-    Route { name: "Whitegate–Nashmau ferry", at: &[0, 480, 960] },
+    Route { name: "Selbina-Mhaura ferry", at: &[0, 480, 960] },
+    Route { name: "Mhaura-Whitegate ferry", at: &[240, 720, 1200] },
+    Route { name: "Whitegate-Nashmau ferry", at: &[0, 480, 960] },
     Route { name: "Manaclipper, Bibiki Bay", at: &[50, 330, 770, 1050] },
     Route { name: "Manaclipper, Purgonorgo Isle", at: &[555, 1275] },
-    Route { name: "San d'Oria airship", at: &[0, 360, 720, 1080] },
-    Route { name: "Bastok airship", at: &[0, 360, 720, 1080] },
-    Route { name: "Windurst airship", at: &[0, 360, 720, 1080] },
-    Route { name: "Kazham airship", at: &[0, 360, 720, 1080] },
+    Route { name: "Jeuno → San d'Oria", at: &JEUNO_SANDORIA },
+    Route { name: "San d'Oria → Jeuno", at: &SANDORIA_JEUNO },
+    Route { name: "Jeuno → Bastok", at: &JEUNO_BASTOK },
+    Route { name: "Bastok → Jeuno", at: &BASTOK_JEUNO },
+    Route { name: "Jeuno → Windurst", at: &JEUNO_WINDURST },
+    Route { name: "Windurst → Jeuno", at: &WINDURST_JEUNO },
+    Route { name: "Jeuno → Kazham", at: &JEUNO_KAZHAM },
+    Route { name: "Kazham → Jeuno", at: &KAZHAM_JEUNO },
 ];
 
 /// A guild shop. `open` is included, `shut` is not, and `holiday` is the weekday it stays closed.
@@ -335,7 +375,6 @@ mod tests {
 
     #[test]
     fn next_departure_wraps_the_day() {
-        // 3:50 is 230 minutes. The airship leaves at 0, 6, 12 and 18.
         assert_eq!(next_wait(230, &[0, 360, 720, 1080]), Some(130));
         assert_eq!(next_wait(230, &[0, 480, 960]), Some(250));
         assert_eq!(next_wait(480, &[0, 480, 960]), Some(0));
@@ -345,8 +384,36 @@ mod tests {
         assert_eq!(wait_text(130), "in 2 h 10 min");
         assert_eq!(wait_text(40), "in 40 min");
         let rows = lines(&Now { vana: Some(782_991_912), local_hour: 0, local_minute: 0, weather: 0 });
-        assert!(rows.iter().any(|l| l.text == "San d'Oria airship   in 2 h 10 min"));
-        assert!(rows.iter().any(|l| l.text == "Selbina–Mhaura ferry   in 4 h 10 min"));
+        assert!(rows.iter().any(|l| l.text == "Selbina-Mhaura ferry   in 4 h 10 min"));
+    }
+
+    /// Departing-phase earth seconds from the zone transport schedules, shown as the client's clock minute.
+    #[test]
+    fn airships_leave_when_the_departing_phase_starts() {
+        assert_eq!(clock_minute(182), 75, "Jeuno to San d'Oria is 1:15");
+        assert_eq!(clock_minute(612), 255, "San d'Oria to Jeuno is 4:15");
+        assert_eq!(clock_minute(614), 255, "Jeuno to Bastok is 4:15");
+        assert_eq!(clock_minute(178), 74, "Bastok to Jeuno is 1:14");
+        assert_eq!(clock_minute(398), 165, "Jeuno to Windurst is 2:45");
+        assert_eq!(clock_minute(833), 347, "Windurst to Jeuno is 5:47");
+        assert_eq!(clock_minute(816), 340, "Jeuno to Kazham is 5:40");
+        assert_eq!(clock_minute(393), 163, "Kazham to Jeuno is 2:43");
+        assert_eq!(JEUNO_SANDORIA, [75, 435, 795, 1155]);
+        assert_eq!(SANDORIA_JEUNO, [255, 615, 975, 1335]);
+        assert_eq!(JEUNO_BASTOK, [255, 615, 975, 1335]);
+        assert_eq!(BASTOK_JEUNO, [74, 434, 794, 1154]);
+        assert_eq!(JEUNO_WINDURST, [165, 525, 885, 1245]);
+        assert_eq!(WINDURST_JEUNO, [347, 707, 1067, 1427]);
+        assert_eq!(JEUNO_KAZHAM, [340, 700, 1060, 1420]);
+        assert_eq!(KAZHAM_JEUNO, [163, 523, 883, 1243]);
+        // The known timestamp is 3:50. San d'Oria's ship to Jeuno leaves at 4:15.
+        assert_eq!(next_wait(230, &SANDORIA_JEUNO), Some(25));
+        let rows = lines(&Now { vana: Some(782_991_912), local_hour: 0, local_minute: 0, weather: 0 });
+        assert!(rows.iter().any(|l| l.text == "San d'Oria → Jeuno   in 25 min"));
+        assert!(rows.iter().any(|l| l.text == "Jeuno → Bastok   in 25 min"));
+        assert!(rows.iter().any(|l| l.text == "Windurst → Jeuno   in 1 h 57 min"));
+        let marks = crate::dat::font::encode_sjis("→");
+        assert!(!marks.contains(&b'?'), "the route arrow is in the game font");
     }
 
     #[test]
