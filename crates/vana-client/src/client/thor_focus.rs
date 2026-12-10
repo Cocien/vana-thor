@@ -83,6 +83,10 @@ pub enum Wid {
     Spot(u8, u8),
     /// A recent name on the GM page.
     Pick(u8),
+    /// One row of a server menu (`!menu`, `!quest`, `!mission`) drawn over the companion.
+    Prompt(u8),
+    /// That menu's Back, which cancels.
+    PromptBack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,6 +182,10 @@ pub struct FocusIn {
     pub picker: bool,
     /// The monster picker shows a zone button above the list.
     pub picker_zone: bool,
+    /// Options in the server menu covering this page. Zero means the page's own controls.
+    pub prompt: usize,
+    /// Scroll of that menu, in layout px.
+    pub prompt_scroll: f32,
 }
 
 impl Default for FocusIn {
@@ -218,6 +226,8 @@ impl Default for FocusIn {
             gm_tab: true,
             picker: false,
             picker_zone: false,
+            prompt: 0,
+            prompt_scroll: 0.0,
         }
     }
 }
@@ -893,6 +903,16 @@ pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
 /// `spots` carries each camp button's stable slot. An empty slice draws the header only.
 pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_page::SpotHit]) -> Vec<Widget> {
     let mut out = Vec::new();
+    // The server menu covers the page. The pad stays on its rows and Back, not on the tab underneath.
+    if page.prompt > 0 {
+        let split = thor_logic::menu_split(layout.body, layout.target, layout.gap, page.prompt);
+        for (i, r) in split.rows.iter().enumerate() {
+            let Some(id) = u8::try_from(i).ok() else { continue };
+            push(&mut out, Wid::Prompt(id), [r[0], r[1] - page.prompt_scroll, r[2], r[3]]);
+        }
+        push(&mut out, Wid::PromptBack, split.back);
+        return out;
+    }
     let frame = thor_logic::bars_with(layout, page.gm_tab);
     if let Some(r) = frame.menu_button {
         push(&mut out, Wid::Menu, r);
@@ -1353,6 +1373,18 @@ mod tests {
         let mut hold = Hold::fresh();
         let other = commands(&[11], &[], axes, &mut hold, 4, 0, false, false, 16);
         assert!(other.contains(&Cmd::Tab(1)), "{other:?}");
+    }
+
+    #[test]
+    fn a_server_menu_takes_the_pad_from_the_page() {
+        let layout = thor_logic::screen_layout([1920, 1080], 3.0);
+        let page = FocusIn { prompt: 8, ..FocusIn::default() };
+        let ws = widgets(&layout, &page);
+        assert!(ws.iter().any(|w| w.id == Wid::Prompt(7)), "the eighth choice is focusable");
+        assert!(ws.iter().any(|w| w.id == Wid::PromptBack));
+        assert!(ws.iter().all(|w| matches!(w.id, Wid::Prompt(_) | Wid::PromptBack)));
+        let at = |id| ws.iter().position(|w| w.id == id).unwrap();
+        assert_eq!(ws[step(&ws, at(Wid::Prompt(0)), Dir::Down).unwrap()].id, Wid::Prompt(1));
     }
 
     #[test]

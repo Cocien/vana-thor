@@ -3551,7 +3551,8 @@ fn world_hud(
                 _ if event::active(world) => event::key(world, *key),
                 // An s2c 0x03B line waiting for a key outside an event: Enter pages it (FUN_10126840).
                 egui::Key::Enter if event::loose_waits(world) => event::loose_key(world),
-                _ if gmtell::open(world) && gmtell::top_draws(thor::companion_showing()) => gmtell::key(world, *key),
+                // The companion draws the list, and this still answers it: arrows, Enter, and Escape.
+                _ if gmtell::open(world) => gmtell::key(world, *key),
                 // charlnk over the full log, and the prompts it opens (the comyn arm below).
                 _ if world.charlnk.is_some() && world.confirm.is_none() => charlnk::key(world, *key),
                 egui::Key::ArrowUp

@@ -1978,8 +1978,12 @@ pub fn picker_split(body: [f32; 4], target: f32, gap: f32, zone_button: bool) ->
 }
 
 /// A server custom menu on the companion: a title, one row per option, and Back.
+///
+/// `rows` is every option, in content coordinates (not scrolled). A short page scrolls `list`; it does not drop
+/// a choice. A GM prompt carries up to eight answers.
 pub struct MenuSplit {
     pub title: [f32; 4],
+    pub list: [f32; 4],
     pub rows: Vec<[f32; 4]>,
     pub back: [f32; 4],
 }
@@ -1990,16 +1994,14 @@ pub fn menu_split(body: [f32; 4], target: f32, gap: f32, options: usize) -> Menu
     let title = [body[0], body[1], body[2], t.min(body[3]).max(1.0)];
     let list_y = title[1] + title[3] + gap;
     let list_h = (back[1] - gap - list_y).max(0.0);
+    let list = [body[0], list_y, body[2], list_h];
     let mut rows = Vec::new();
     let mut y = list_y;
     for _ in 0..options {
-        if y + t > list_y + list_h + 0.4 {
-            break;
-        }
         rows.push([body[0], y, body[2], (t - 1.0).max(1.0)]);
         y += t + gap;
     }
-    MenuSplit { title, rows, back }
+    MenuSplit { title, list, rows, back }
 }
 
 #[cfg(test)]
@@ -2080,6 +2082,11 @@ mod tests {
         assert_eq!(menu.rows.len(), 3);
         assert!(menu.back[3] >= 40.0);
         assert!(menu.rows[0][1] >= menu.title[1] + menu.title[3]);
+        // Eight answers on a short page: every row is still there, and the last one sits past the clip.
+        let short = menu_split([0.0, 0.0, 400.0, 160.0], 40.0, 4.0, 8);
+        assert_eq!(short.rows.len(), 8, "a short page scrolls the menu instead of dropping choices");
+        let last = short.rows[7];
+        assert!(last[1] + last[3] > short.list[1] + short.list[3]);
         let split = picker_split([0.0, 0.0, 400.0, 800.0], 40.0, 4.0, true);
         assert!(split.zone[3] >= 40.0);
         assert!(split.list[3] > 40.0);

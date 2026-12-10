@@ -448,6 +448,14 @@ pub struct Model {
     /// The tab the open prompt was asked from (a prompt over a prompt keeps the first one's).
     ask_from: u8,
     page_max: f32,
+    /// A server custom menu is covering the page (the companion is up and `gmtell` is open).
+    server_menu: bool,
+    /// How many options that menu has. The pad's focus list is these rows plus Back.
+    gm_menu_n: usize,
+    gm_menu_scroll: f32,
+    gm_menu_max: f32,
+    /// Last cursor this menu revealed. `usize::MAX` until the first paint, so a new prompt scrolls to its row.
+    gm_menu_cursor: usize,
     /// `/say` lines waiting on the one-second chat gate. A refresh stays last.
     queued: Vec<super::thor_page::PendingSay>,
     /// A refused say is not tried again until this instant.
@@ -694,6 +702,11 @@ impl Model {
             zone_for_mob: false,
             ask_from: super::thor_logic::GM_TAB,
             page_max: 0.0,
+            server_menu: false,
+            gm_menu_n: 0,
+            gm_menu_scroll: 0.0,
+            gm_menu_max: 0.0,
+            gm_menu_cursor: usize::MAX,
             queued: Vec::new(),
             say_hold: None,
             refresh_wait: None,
@@ -896,6 +909,7 @@ impl Model {
         }
         self.expire_chip_undo(now);
         self.note_gm_tab(cfg.thor_gm_tab);
+        self.note_server_menu(w.as_deref());
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
         if !self.auto_scan_tapped {
@@ -1603,6 +1617,11 @@ impl Model {
             return false;
         }
         let dt_ms = (dt.max(0.0) * 1000.0).min(250.0) as u32;
+        self.note_server_menu(w.as_deref());
+        if self.server_menu {
+            // The wiki page had the pad inside the WebView. The menu is what the arrows move now.
+            self.web_focus = false;
+        }
         let cmds = super::thor_focus::commands(
             buttons,
             &self.prev_pad,
@@ -1615,6 +1634,12 @@ impl Model {
             dt_ms,
         );
         self.prev_pad = buttons.to_vec();
+        if self.server_menu {
+            for c in cmds {
+                self.menu_pad(c, w.as_deref_mut(), dt);
+            }
+            return false;
+        }
         let spots = self.spot_hits();
         let ws = super::thor_focus::widgets_at(layout, &self.focus_in(), &spots);
         let mut release = false;
@@ -1829,6 +1854,12 @@ impl Model {
     fn scroll_by(&mut self, delta: [f32; 2], layout: [u32; 2], screen: [u32; 2]) {
         let dy = delta[1] * layout[1] as f32 / screen[1].max(1) as f32;
         let dx = delta[0] * layout[0] as f32 / screen[0].max(1) as f32;
+        if self.server_menu {
+            if matches!(self.press, Some(Kind::List | Kind::MenuPick(_))) {
+                self.gm_menu_scroll = (self.gm_menu_scroll - dy).clamp(0.0, self.gm_menu_max);
+            }
+            return;
+        }
         if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
@@ -3700,7 +3731,12 @@ impl Model {
             self.menu_open = false;
         }
         // A WebView under one unit tall is a stray strip over the keys: detach it instead.
-        let show = self.tab == 5 && !(self.menu_open && menu) && self.help.is_none() && self.web[3] >= 1.0;
+        // A server menu is drawn in this body. The Wiki WebView would cover it, so the page stays hidden.
+        let show = self.tab == 5
+            && !(self.menu_open && menu)
+            && self.help.is_none()
+            && !self.server_menu
+            && self.web[3] >= 1.0;
         let url = self.wiki_url.take().unwrap_or_default();
         let cmd = WikiCmd {
             show,
@@ -3728,6 +3764,7 @@ impl Model {
         external: bool,
     ) {
         self.wiki_external = external;
+        self.note_server_menu(w);
         self.hits.clear();
         self.hits_stale = false;
         self.chip_paint.clear();
@@ -3811,6 +3848,8 @@ impl Model {
             gm_tab: self.gm_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
+            prompt: if self.server_menu { self.gm_menu_n } else { 0 },
+            prompt_scroll: self.gm_menu_scroll,
         }
     }
 
@@ -5704,7 +5743,8 @@ impl Model {
             return Some(Kind::MenuBack);
         }
         for (i, r) in split.rows.iter().enumerate() {
-            if in_rect(p, *r) {
+            let Some(hit) = menu_hit(split.list, menu_shown(*r, self.gm_menu_scroll)) else { continue };
+            if in_rect(p, hit) {
                 return u8::try_from(i).ok().map(Kind::MenuPick);
             }
         }
@@ -5719,7 +5759,27 @@ impl Model {
         let Some(prompt) = world.gmtell.open.as_ref() else { return };
         let title = prompt.question.clone();
         let options = prompt.options.clone();
+        let cursor = prompt.cursor.min(options.len().saturating_sub(1));
         let split = thor_logic::menu_split(layout.body, layout.target, layout.gap, options.len());
+        let content_bottom = split.rows.last().map(|r| r[1] + r[3]).unwrap_or(split.list[1]);
+        let max = (content_bottom - (split.list[1] + split.list[3])).max(0.0);
+        self.gm_menu_max = max;
+        if self.gm_menu_cursor != cursor {
+            self.gm_menu_cursor = cursor;
+            if let Some(row) = split.rows.get(cursor) {
+                let top = row[1] - split.list[1];
+                let bot = top + row[3];
+                if top < self.gm_menu_scroll {
+                    self.gm_menu_scroll = top;
+                } else if bot > self.gm_menu_scroll + split.list[3] {
+                    self.gm_menu_scroll = bot - split.list[3];
+                }
+            }
+        }
+        self.gm_menu_scroll = self.gm_menu_scroll.clamp(0.0, max);
+        if let Ok(id) = u8::try_from(cursor) {
+            self.focus = Some(super::thor_focus::Wid::Prompt(id));
+        }
         gu.rect(layout.body[0], layout.body[1], layout.body[2], layout.body[3], [0.05, 0.04, 0.03, 0.92]);
         gu.companion_text(
             &fit_label(gu, &title, split.title[2] - 8.0),
@@ -5728,12 +5788,74 @@ impl Model {
             0,
             YELLOW,
         );
+        gu.parts().0.set_clip(Some(split.list));
         for (i, (r, label)) in split.rows.iter().zip(options.iter()).enumerate() {
+            let shown = menu_shown(*r, self.gm_menu_scroll);
+            if menu_hit(split.list, shown).is_none() {
+                continue;
+            }
             if let Ok(id) = u8::try_from(i) {
-                self.button(gu, *r, &fit_label(gu, label, r[2] - 8.0), Kind::MenuPick(id));
+                let ink = if i == cursor { YELLOW } else { WHITE };
+                self.key_face(gu, shown, &fit_label(gu, label, shown[2] - 8.0), Kind::MenuPick(id), ink);
             }
         }
+        gu.parts().0.set_clip(None);
         self.button(gu, split.back, "Back", Kind::MenuBack);
+    }
+
+    /// The companion is showing a server menu. A drag scrolls it; closing the prompt drops the scroll.
+    fn note_server_menu(&mut self, w: Option<&super::World>) {
+        let n = w.and_then(|world| world.gmtell.open.as_ref().map(|p| p.options.len())).unwrap_or(0);
+        let up = self.companion_up && n > 0;
+        if !up {
+            self.server_menu = false;
+            self.gm_menu_n = 0;
+            self.gm_menu_scroll = 0.0;
+            self.gm_menu_max = 0.0;
+            self.gm_menu_cursor = usize::MAX;
+            return;
+        }
+        if self.gm_menu_n != n {
+            self.gm_menu_scroll = 0.0;
+            self.gm_menu_cursor = usize::MAX;
+            self.gm_menu_n = n;
+        }
+        self.server_menu = true;
+        self.web_focus = false;
+    }
+
+    /// Pad edges while the server menu covers the page. The same answers as the top-screen window.
+    fn menu_pad(&mut self, c: super::thor_focus::Cmd, w: Option<&mut super::World>, dt: f32) {
+        use super::thor_focus::{Cmd, Dir};
+        match c {
+            Cmd::Move(Dir::Up) => self.menu_key(w, egui::Key::ArrowUp),
+            Cmd::Move(Dir::Down) => self.menu_key(w, egui::Key::ArrowDown),
+            Cmd::Activate | Cmd::Send => self.menu_key(w, egui::Key::Enter),
+            Cmd::Back => self.menu_key(w, egui::Key::Escape),
+            Cmd::Scroll(_, ry) => {
+                let dy = -ry * 180.0 * dt;
+                self.gm_menu_scroll = (self.gm_menu_scroll + dy).clamp(0.0, self.gm_menu_max);
+            }
+            _ => {}
+        }
+    }
+
+    fn menu_key(&mut self, w: Option<&mut super::World>, key: egui::Key) {
+        let Some(world) = w else { return };
+        super::gmtell::key(world, key);
+        if let Some(p) = world.gmtell.open.as_ref() {
+            self.server_menu = true;
+            self.gm_menu_n = p.options.len();
+            if let Ok(id) = u8::try_from(p.cursor) {
+                self.focus = Some(super::thor_focus::Wid::Prompt(id));
+            }
+        } else {
+            self.server_menu = false;
+            self.gm_menu_n = 0;
+            self.gm_menu_scroll = 0.0;
+            self.gm_menu_max = 0.0;
+            self.gm_menu_cursor = usize::MAX;
+        }
     }
 
     fn gm_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
@@ -6312,6 +6434,20 @@ fn in_rect(p: [f32; 2], r: [f32; 4]) -> bool {
     p[0] >= r[0] && p[1] >= r[1] && p[0] < r[0] + r[2] && p[1] < r[1] + r[3]
 }
 
+/// A menu row in content coordinates, shifted by the list's scroll.
+fn menu_shown(row: [f32; 4], scroll: f32) -> [f32; 4] {
+    [row[0], row[1] - scroll, row[2], row[3]]
+}
+
+/// The part of a scrolled row that lies inside the clip. None when the row is off the list.
+fn menu_hit(list: [f32; 4], row: [f32; 4]) -> Option<[f32; 4]> {
+    let x0 = row[0].max(list[0]);
+    let y0 = row[1].max(list[1]);
+    let x1 = (row[0] + row[2]).min(list[0] + list[2]);
+    let y1 = (row[1] + row[3]).min(list[1] + list[3]);
+    (x1 - x0 > 0.5 && y1 - y0 > 0.5).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
 fn wid_bits(id: super::thor_focus::Wid) -> u64 {
     use super::thor_focus::Wid;
     match id {
@@ -6352,6 +6488,8 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Camp(i) => 37 << 16 | i as u64,
         Wid::Spot(i, a) => 38 << 16 | (i as u64) << 8 | a as u64,
         Wid::Pick(i) => 39 << 16 | i as u64,
+        Wid::Prompt(i) => 40 << 16 | i as u64,
+        Wid::PromptBack => 41 << 16,
     }
 }
 
@@ -6399,6 +6537,8 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::ChatLine(i) => Kind::ChatLine(i),
         Wid::ChatReply => Kind::ChatReply,
         Wid::ChatJump => Kind::ChatJump,
+        Wid::Prompt(i) => Kind::MenuPick(i),
+        Wid::PromptBack => Kind::MenuBack,
         _ => return None,
     })
 }
@@ -6574,6 +6714,9 @@ mod tests {
         m.menu_open = false;
         m.help = Some((1, 0, 0, false));
         assert!(!m.take_wiki([100, 100], [100, 100], false).show);
+        m.help = None;
+        m.server_menu = true;
+        assert!(!m.take_wiki([100, 100], [100, 100], false).show, "a server menu hides the wiki page");
     }
 
     #[test]
