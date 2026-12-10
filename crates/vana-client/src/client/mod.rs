@@ -189,6 +189,7 @@ mod thor;
 mod thor_chat;
 mod thor_map;
 mod thor_focus;
+mod thor_time;
 pub(crate) mod thor_logic;
 mod thor_page;
 mod thor_ui;

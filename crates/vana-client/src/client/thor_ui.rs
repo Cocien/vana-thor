@@ -21,7 +21,7 @@ const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
 const CAMP_TAB_LABEL: &str = "Camps";
 #[cfg(not(feature = "dev-tools"))]
 const CAMP_TAB_LABEL: &str = "";
-const TABS: [&str; 9] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", CAMP_TAB_LABEL];
+const TABS: [&str; 10] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", CAMP_TAB_LABEL, "Time"];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -397,6 +397,12 @@ pub struct Model {
     web_focus: bool,
     /// Config `thor_gm_tab`. Off, the GM tab is not in the row.
     gm_tab: bool,
+    /// Config `thor_time_tab`. Off, the Time tab is not in the row.
+    time_tab: bool,
+    /// The minute the cached Time lines were built for. Not part of [`Self::stamp`]: other tabs must not
+    /// redraw when the clock ticks.
+    time_key: u64,
+    time_lines: Vec<super::thor_time::Line>,
     /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
     swipe: bool,
     /// Config `thor_android_keyboard`. The Keyboard tab shows Android's text box instead of the keys.
@@ -690,6 +696,9 @@ impl Model {
             focus: None,
             web_focus: false,
             gm_tab: false,
+            time_tab: true,
+            time_key: 0,
+            time_lines: Vec::new(),
             swipe: true,
             android_kb: false,
             ime_rect: [0.0; 4],
@@ -845,6 +854,7 @@ impl Model {
         h ^= (self.android_kb as u64) << 25;
         h ^= (self.ime_note.len() as u64) << 26 ^ (self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64) << 34;
         h ^= (self.gm_tab as u64) << 33;
+        h ^= (self.time_tab as u64) << 35;
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -1052,6 +1062,7 @@ impl Model {
         }
         self.expire_chip_undo(now);
         self.note_gm_tab(cfg.thor_gm_tab);
+        self.note_time_tab(cfg.thor_time_tab);
         self.note_server_menu(w.as_deref());
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
@@ -1876,7 +1887,7 @@ impl Model {
     }
 
     fn shift_tab(&mut self, d: i8, w: Option<&mut super::World>, span: &mut f32) {
-        let n = super::thor_logic::step_frame(self.tab, d, self.gm_tab);
+        let n = super::thor_logic::step_shown(self.tab, d, self.shown());
         self.act(Kind::Tab(n), w, span);
     }
 
@@ -2035,8 +2046,10 @@ impl Model {
             } else if self.picker_open() && matches!(self.press, Some(Kind::List | Kind::GmRow(_))) {
                 // A drag that started on a row scrolls the list. The lift is a tap only when it did not move.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
-            } else if matches!(self.tab, super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB)
-                && matches!(self.press, None | Some(Kind::List))
+            } else if matches!(
+                self.tab,
+                super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB | super::thor_logic::TIME_TAB
+            ) && matches!(self.press, None | Some(Kind::List))
             {
                 // GM and Camps scroll in pixels. The item list below counts rows.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
@@ -2173,7 +2186,7 @@ impl Model {
             }
             4 => self.key_scroll = (self.key_scroll + dy).clamp(0.0, self.key_max),
             5 if self.search_on => self.key_scroll = (self.key_scroll + dy).clamp(0.0, self.key_max),
-            super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB => {
+            super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB | super::thor_logic::TIME_TAB => {
                 self.scroll = (self.scroll + dy).clamp(0.0, self.page_max)
             }
             5 => {
@@ -2508,6 +2521,9 @@ impl Model {
     /// A tab change: every page's transient state reset, the prompt kept. Opening Camps does not send a list.
     fn change_tab(&mut self, t: u8, w: Option<&mut super::World>) {
         if t == super::thor_logic::GM_TAB && !self.gm_tab {
+            return;
+        }
+        if t == super::thor_logic::TIME_TAB && !self.time_tab {
             return;
         }
         self.hits_stale = true;
@@ -3595,7 +3611,7 @@ impl Model {
             self.layout_chip_buttons();
         }
         gu.plain_frame(0.0, 0.0, lw, lh);
-        let frame = thor_logic::bars_with(layout, self.gm_tab);
+        let frame = thor_logic::bars_shown(layout, self.shown());
         self.draw_bars(gu, &frame);
         match self.tab {
             0 => self.map_page(gu, w, layout, span, map),
@@ -3610,6 +3626,7 @@ impl Model {
                 #[cfg(feature = "dev-tools")]
                 self.camps_page(gu, w, layout);
             }
+            super::thor_logic::TIME_TAB => self.time_page(gu, w, layout),
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -3662,6 +3679,7 @@ impl Model {
             chat_tab_scroll: self.chat.tab_scroll,
             camp_note_row: self.camp_note_row,
             gm_tab: self.gm_tab,
+            time_tab: self.time_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
             picker_rows: if self.picker_open() { self.pick_rows.len() } else { 0 },
@@ -3689,6 +3707,50 @@ impl Model {
             self.tab = 0;
             self.scroll = 0.0;
         }
+    }
+
+    fn shown(&self) -> thor_logic::Shown {
+        thor_logic::Shown { gm: self.gm_tab, time: self.time_tab }
+    }
+
+    /// Config `thor_time_tab`. Turning it off while that page is showing goes back to the map.
+    fn note_time_tab(&mut self, on: bool) {
+        if self.time_tab == on {
+            return;
+        }
+        self.time_tab = on;
+        self.hits_stale = true;
+        if !on && self.tab == super::thor_logic::TIME_TAB {
+            self.tab = 0;
+            self.scroll = 0.0;
+        }
+    }
+
+    /// Vana'diel time, weather and the fixed hours. The lines are rebuilt when the minute changes.
+    fn time_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let body = layout.body;
+        let t = layout.target;
+        self.hits.push((body, Kind::List));
+        let now = time_now(w);
+        let key = super::thor_time::minute_key(&now);
+        if self.time_lines.is_empty() || self.time_key != key {
+            self.time_key = key;
+            self.time_lines = super::thor_time::lines(&now);
+        }
+        gu.parts().0.set_clip(Some(body));
+        let scroll = self.scroll;
+        let row = (t * 0.72).max(16.0);
+        let mut cy = 0.0_f32;
+        for line in &self.time_lines {
+            if row_in(body, cy, row, scroll) {
+                let y = body[1] + cy - scroll + (row - 16.0).max(0.0) / 2.0;
+                gu.companion_text(&line.text, body[0] + 4.0, y, 0, line.ink);
+            }
+            cy += row;
+        }
+        gu.parts().0.set_clip(None);
+        self.page_max = (cy - body[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
     fn draw_hand(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
@@ -6861,6 +6923,19 @@ fn chat_ready(w: &super::World, now: std::time::Instant) -> bool {
         w.call_gate.get(&super::net::C2S_CHAT).is_none_or(|t| now.saturating_duration_since(*t).as_millis() > 1000);
     let waiting = w.net.stats.waiting.load(std::sync::atomic::Ordering::Relaxed) as usize;
     time_ok && waiting < 21
+}
+
+fn time_now(w: Option<&super::World>) -> super::thor_time::Now {
+    let (local_hour, local_minute) = super::thor_time::local_hm();
+    let Some(w) = w else {
+        return super::thor_time::Now { vana: None, local_hour, local_minute, weather: 0 };
+    };
+    super::thor_time::Now {
+        vana: w.clock.map(|_| super::vana_now(w)),
+        local_hour,
+        local_minute,
+        weather: w.weather,
+    }
 }
 
 fn row_in(view: [f32; 4], cy: f32, h: f32, scroll: f32) -> bool {
@@ -10055,14 +10130,14 @@ mod tests {
         assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, -1, false), 4);
         #[cfg(feature = "dev-tools")]
         {
-            assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), 0, "Camps R1 wraps to Map");
-            assert_eq!(shoulder(0, 8), thor_logic::CAMPS_TAB, "Map L1 is Camps");
+            assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), thor_logic::TIME_TAB, "Camps R1 is Time");
+            assert_eq!(shoulder(0, 8), thor_logic::TIME_TAB, "Map L1 is Time");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::CAMPS_TAB, "GM R1 is Camps when the tab is on");
         }
         #[cfg(not(feature = "dev-tools"))]
         {
-            assert_eq!(shoulder(0, 8), 5, "Map L1 is Wiki");
-            assert_eq!(thor_logic::step_frame(6, 1, true), 0, "GM is the last tab");
+            assert_eq!(shoulder(0, 8), thor_logic::TIME_TAB, "Map L1 is Time");
+            assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::TIME_TAB, "GM R1 is Time");
         }
         let mut m = Model::new();
         m.tab = thor_logic::CHAT_TAB;

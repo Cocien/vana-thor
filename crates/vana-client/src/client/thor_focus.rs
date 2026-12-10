@@ -184,6 +184,8 @@ pub struct FocusIn {
     pub camp_note_row: bool,
     /// The GM tab is in the row. Tests that build a page with `..default()` keep it on.
     pub gm_tab: bool,
+    /// The Time tab is in the row. Tests that build a page with `..default()` keep it on.
+    pub time_tab: bool,
     /// A GM picker is using the keyboard page: keys sit under the list.
     pub picker: bool,
     /// The monster picker shows a zone button above the list.
@@ -229,6 +231,7 @@ impl Default for FocusIn {
             chat_tab_scroll: 0.0,
             camp_note_row: false,
             gm_tab: true,
+            time_tab: true,
             picker: false,
             picker_zone: false,
             picker_rows: 0,
@@ -916,7 +919,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push(&mut out, Wid::PromptBack, split.back);
         return out;
     }
-    let frame = thor_logic::bars_with(layout, page.gm_tab);
+    let frame = thor_logic::bars_shown(layout, thor_logic::Shown { gm: page.gm_tab, time: page.time_tab });
     if let Some(r) = frame.menu_button {
         push(&mut out, Wid::Menu, r);
     }
@@ -955,6 +958,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::CHAT_TAB => chat_widgets(&mut out, layout, page),
         thor_logic::GM_TAB => gm_widgets(&mut out, layout, page),
         thor_logic::CAMPS_TAB => camp_widgets(&mut out, layout, page, spots),
+        thor_logic::TIME_TAB => push(&mut out, Wid::List, layout.body),
         _ => {}
     }
     out

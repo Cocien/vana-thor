@@ -732,6 +732,16 @@ fn state_hash(
             mix(h, s.finish())
         }
         // The GM page shows the target's name as the prefill.
+        super::thor_logic::TIME_TAB => {
+            let (local_hour, local_minute) = super::thor_time::local_hm();
+            let now = super::thor_time::Now {
+                vana: w.clock.map(|_| super::vana_now(w)),
+                local_hour,
+                local_minute,
+                weather: w.weather,
+            };
+            mix(h, super::thor_time::minute_key(&now))
+        }
         super::thor_logic::GM_TAB => {
             let mut h = h;
             if let Some(name) = w.target.and_then(|id| w.entities.get(&id)).map(|e| e.name.as_str()) {

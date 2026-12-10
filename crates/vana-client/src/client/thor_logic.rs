@@ -4,13 +4,15 @@
 const TEXT_MM: f32 = 2.6;
 /// Smallest control, in millimetres. 7 mm is about 48 dp.
 const MIN_MM: f32 = 7.0;
-pub const TAB_COUNT: u32 = 9;
+pub const TAB_COUNT: u32 = 10;
 /// Chat sits on the bottom edge, next to Keyboard.
 pub const CHAT_TAB: u8 = 7;
 /// GM commands, in the bottom row's old "GM" slot.
 pub const GM_TAB: u8 = 6;
-/// Camp spots, last on the bottom row.
+/// Camp spots, on the bottom row. A dev-tools tab.
 pub const CAMPS_TAB: u8 = 8;
+/// Vana'diel clock, weather and the fixed departure and guild hours.
+pub const TIME_TAB: u8 = 9;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
@@ -27,12 +29,28 @@ pub fn chip_slop_px(density: f32) -> f32 {
     8.0 * d
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
-pub const BOTTOM_TABS: [u8; 5] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB];
+pub const BOTTOM_TABS: [u8; 6] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB];
 
-fn tab_shown(id: u8, gm: bool) -> bool {
-    if id == GM_TAB && !gm {
+/// Which optional tabs are in the row. Time is on unless its setting hides it.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown {
+    pub gm: bool,
+    pub time: bool,
+}
+
+impl Shown {
+    pub fn with_gm(gm: bool) -> Self {
+        Self { gm, time: true }
+    }
+}
+
+fn tab_shown(id: u8, shown: Shown) -> bool {
+    if id == GM_TAB && !shown.gm {
+        return false;
+    }
+    if id == TIME_TAB && !shown.time {
         return false;
     }
     #[cfg(not(feature = "dev-tools"))]
@@ -43,21 +61,34 @@ fn tab_shown(id: u8, gm: bool) -> bool {
 }
 
 /// Bottom-row tabs. The GM tab is absent while its setting is off. Camps is a dev-tools tab.
+/// Time is on unless [`Shown::time`] says otherwise. `bottom_tabs` keeps Time on.
 pub fn bottom_tabs(gm: bool) -> Vec<u8> {
-    BOTTOM_TABS.iter().copied().filter(|&id| tab_shown(id, gm)).collect()
+    bottom_shown(Shown::with_gm(gm))
+}
+
+pub fn bottom_shown(shown: Shown) -> Vec<u8> {
+    BOTTOM_TABS.iter().copied().filter(|&id| tab_shown(id, shown)).collect()
 }
 
 /// Menu order is the tab index order, without a hidden tab.
 pub fn menu_ids(gm: bool) -> Vec<u8> {
-    (0..TAB_COUNT as u8).filter(|&id| tab_shown(id, gm)).collect()
+    menu_shown(Shown::with_gm(gm))
+}
+
+pub fn menu_shown(shown: Shown) -> Vec<u8> {
+    (0..TAB_COUNT as u8).filter(|&id| tab_shown(id, shown)).collect()
 }
 
 /// L1/R1 steps along the bars: top row left to right, then the bottom row. A tab that is not in the
-/// row (the GM tab while it is off) steps to Map.
+/// row (the GM tab while it is off) steps to Map. Time stays in the row.
 pub fn step_frame(tab: u8, delta: i8, gm: bool) -> u8 {
+    step_shown(tab, delta, Shown::with_gm(gm))
+}
+
+pub fn step_shown(tab: u8, delta: i8, shown: Shown) -> u8 {
     let mut order = Vec::with_capacity(TOP_TABS.len() + BOTTOM_TABS.len());
     order.extend_from_slice(&TOP_TABS);
-    order.extend(bottom_tabs(gm));
+    order.extend(bottom_shown(shown));
     let Some(i) = order.iter().position(|&t| t == tab) else {
         return order[0];
     };
@@ -125,7 +156,7 @@ pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
     let (lw, lh) = (size[0] as f32, size[1] as f32);
     let portrait = ph > pw + 1.0;
     // Two bars of `target` leave a page only when the panel is at least four targets tall, and the
-    // tabs of the fuller bar (five on the bottom: Keyboard, Chat, Wiki, GM, Camps) are each at least a
+    // tabs of the fuller bar (six on the bottom: Keyboard, Chat, Wiki, GM, Camps, Time) are each at least a
     // target wide. Otherwise one Menu button, and the list fits in the page.
     let per_bar = TOP_TABS.len().max(BOTTOM_TABS.len()) as f32;
     let menu = lh < target * 4.0 || lw < target * per_bar;
@@ -201,14 +232,19 @@ fn fully_inside(r: [f32; 4], clip: [f32; 4]) -> bool {
 }
 
 pub fn bars(layout: &ScreenLayout) -> Bars {
-    bars_with(layout, true)
+    bars_shown(layout, Shown { gm: true, time: true })
 }
 
-/// Tab buttons for this layout. `gm` false leaves the GM tab out of the row and the menu.
+/// Tab buttons for this layout. `gm` false leaves the GM tab out of the row and the menu. Time stays.
 pub fn bars_with(layout: &ScreenLayout, gm: bool) -> Bars {
+    bars_shown(layout, Shown::with_gm(gm))
+}
+
+/// Tab buttons. A hidden GM or Time tab is left out of the row and the menu.
+pub fn bars_shown(layout: &ScreenLayout, shown: Shown) -> Bars {
     let t = layout.target;
     let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
-    let bottom = bottom_tabs(gm);
+    let bottom = bottom_shown(shown);
     if !layout.menu {
         let mut tabs = Vec::with_capacity(TOP_TABS.len() + bottom.len());
         let top_w = lw / TOP_TABS.len() as f32;
@@ -222,7 +258,7 @@ pub fn bars_with(layout: &ScreenLayout, gm: bool) -> Bars {
         }
         return Bars { tabs, menu_button: None, menu: Vec::new(), menu_clip: layout.body, menu_max: 0.0 };
     }
-    let ids = menu_ids(gm);
+    let ids = menu_shown(shown);
     let n = ids.len() as u32;
     let button = [0.0, 0.0, (t * 4.0).min(lw), t];
     let body = layout.body;
@@ -2060,11 +2096,13 @@ mod tests {
         assert_eq!(step_frame(GM_TAB, 1, false), 0);
         #[cfg(feature = "dev-tools")]
         assert_eq!(step_frame(GM_TAB, 1, true), CAMPS_TAB);
+        assert!(bottom_tabs(false).contains(&TIME_TAB));
         #[cfg(not(feature = "dev-tools"))]
         {
-            assert_eq!(step_frame(GM_TAB, 1, true), 0);
+            assert_eq!(step_frame(GM_TAB, 1, true), TIME_TAB);
             assert!(!bottom_tabs(true).contains(&CAMPS_TAB));
             assert!(!menu_ids(true).contains(&CAMPS_TAB));
+            assert_eq!(step_shown(GM_TAB, 1, Shown { gm: true, time: false }), 0);
         }
         let wide = screen_layout([1920, 1080], 2.5);
         let row = bars_with(&wide, false);
