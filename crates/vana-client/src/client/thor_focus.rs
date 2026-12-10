@@ -1409,10 +1409,12 @@ mod tests {
         #[cfg(feature = "dev-tools")]
         {
             assert_eq!(ws[step(&ws, at(Wid::Tab(6)), Dir::Right).unwrap()].id, Wid::Tab(8));
-            assert!(step(&ws, at(Wid::Tab(8)), Dir::Right).is_none(), "the last bottom tab does not wrap");
+            assert_eq!(ws[step(&ws, at(Wid::Tab(8)), Dir::Right).unwrap()].id, Wid::Tab(9));
         }
         #[cfg(not(feature = "dev-tools"))]
-        assert!(step(&ws, at(Wid::Tab(6)), Dir::Right).is_none(), "the last bottom tab does not wrap");
+        assert_eq!(ws[step(&ws, at(Wid::Tab(6)), Dir::Right).unwrap()].id, Wid::Tab(9));
+        assert_eq!(ws[step(&ws, at(Wid::Tab(9)), Dir::Right).unwrap()].id, Wid::Tab(10));
+        assert!(step(&ws, at(Wid::Tab(10)), Dir::Right).is_none(), "the last bottom tab does not wrap");
     }
 
     #[test]
