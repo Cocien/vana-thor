@@ -250,6 +250,11 @@ pub struct MapLayout {
     pub filters: [[f32; 4]; 4],
     /// Names on or off, beside the filters.
     pub names: [f32; 4],
+    /// The pins list, beside Names.
+    pub pins: [f32; 4],
+    /// Freehand lines on or off, and the button that clears them.
+    pub draw: [f32; 4],
+    pub clear: [f32; 4],
     /// Auto Wide Scan (Off / 15 s / 20 s, cycling): two targets wide, after the filters.
     pub scan: [f32; 4],
     pub map: [f32; 4],
@@ -260,8 +265,8 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
     let g = layout.gap;
     let body = layout.body;
     let rail_w = t * 2.0 + g;
-    // Zoom, two filter rows, the Names button, then Wide Scan.
-    let controls_h = t + g + 4.0 * (t + g);
+    // Zoom, two filter rows, Names and Pins, Draw and Clear, then Wide Scan.
+    let controls_h = t + g + 5.0 * (t + g);
     if layout.rails && body[2] >= rail_w + t * 4.0 && body[3] >= controls_h {
         let rail = [body[0], body[1], rail_w, body[3]];
         let zoom = [[rail[0], rail[1], t, t], [rail[0] + t + g, rail[1], t, t]];
@@ -272,9 +277,12 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
             filters[i] = [rail[0] + col as f32 * (t + g), rail[1] + t + g + row as f32 * (t + g), t, t];
         }
         let names = [rail[0], rail[1] + 3.0 * (t + g), t, t];
-        let scan = [rail[0], rail[1] + 4.0 * (t + g), rail_w, t];
+        let pins = [rail[0] + t + g, rail[1] + 3.0 * (t + g), t, t];
+        let draw = [rail[0], rail[1] + 4.0 * (t + g), t, t];
+        let clear = [rail[0] + t + g, rail[1] + 4.0 * (t + g), t, t];
+        let scan = [rail[0], rail[1] + 5.0 * (t + g), rail_w, t];
         let map = [body[0] + rail_w, body[1], (body[2] - rail_w).max(1.0), body[3]];
-        return MapLayout { zoom, filters, names, scan, map };
+        return MapLayout { zoom, filters, names, pins, draw, clear, scan, map };
     }
     let mut zoom = [[body[0], body[1], t, t], [body[0] + t + g, body[1], t, t]];
     let mut filters = [[0.0; 4]; 4];
@@ -310,10 +318,21 @@ pub fn map_layout(layout: &ScreenLayout) -> MapLayout {
         zoom[0][1] = body[1];
         zoom[1][1] = body[1];
     }
-    let map_y = body[1] + used;
+    // The gap between the zoom pair and the first filter is one target wide. Pins sits there, so a short
+    // page does not grow a row and push the picture off the panel.
+    let pins = [body[0] + (t + g) * 2.0, body[1], t, t];
+    // Draw and Clear take the next row only while the picture keeps a sliver. Otherwise the pins list has them.
+    let mut draw = [0.0; 4];
+    let mut clear = [0.0; 4];
+    let mut map_y = body[1] + used;
+    if map_y + t + 8.0 <= body[1] + body[3] {
+        draw = [body[0], map_y, t, t];
+        clear = [body[0] + t + g, map_y, t, t];
+        map_y += t + g;
+    }
     let map_h = (body[1] + body[3] - map_y).max(0.0);
     let map = [body[0], map_y.min(body[1] + body[3]), body[2], map_h];
-    MapLayout { zoom, filters, names, scan, map }
+    MapLayout { zoom, filters, names, pins, draw, clear, scan, map }
 }
 
 /// Never an auto Wide Scan more often than this (seconds), whatever the setting says.
@@ -2190,9 +2209,12 @@ mod tests {
                     match tab {
                         0 => {
                             let m = map_layout(&l);
-                            for r in m.zoom.iter().chain(m.filters.iter()).chain(std::iter::once(&m.names)).chain(
-                                std::iter::once(&m.scan),
-                            ) {
+                            for r in m.zoom.iter().chain(m.filters.iter()).chain([&m.names, &m.pins, &m.draw, &m.clear, &m.scan])
+                            {
+                                // Draw and Clear are absent when a short page cannot spare a row. The pins list has them.
+                                if r[2] < 1.0 {
+                                    continue;
+                                }
                                 assert!(big(*r, t) && inside_panel(*r, &l), "map control {r:?}");
                                 rects.push(*r);
                             }

@@ -146,6 +146,18 @@ enum Kind {
     AutoScan,
     /// The Map tab's names button, beside the filters.
     MapNames,
+    /// Opens the pins list.
+    MapPins,
+    /// Freehand lines on the map.
+    MapDraw,
+    /// Clears this zone's freehand lines.
+    MapClear,
+    /// One pin in the list. The second value is 0 rename, 1 recolour, 2 delete.
+    MapPin(u8, u8),
+    /// The pins list, off a row. A drag scrolls it.
+    MapPinList,
+    /// Keeps the name typed for a pin.
+    MapPinDone,
     Status,
     /// One of the three swipe suggestions.
     Swipe(u8),
@@ -403,6 +415,28 @@ pub struct Model {
     kinds: Vec<super::thor_map::KindSlot>,
     /// A tap on a dot: its name, and a level line when gm-data has one.
     popup: Option<MapPopup>,
+    /// Pins and freehand lines for `pins_zone`, loaded when that zone changes.
+    pins_zone: u16,
+    marks_loaded: bool,
+    map_pins: Vec<super::thor_map::Pin>,
+    strokes: Vec<super::thor_map::Stroke>,
+    stroke_open: bool,
+    /// Bumps when a pin or a stroke point changes, so a still player still redraws the line.
+    stroke_n: u32,
+    draw_on: bool,
+    draw_ink: u8,
+    pins_open: bool,
+    pins_scroll: f32,
+    pins_max: f32,
+    pins_panel: [f32; 4],
+    pin_edit: Option<u8>,
+    pin_name: String,
+    map_area: [f32; 4],
+    map_xf: Option<super::thor_map::Xform>,
+    /// The primary finger, in layout pixels.
+    finger: [f32; 2],
+    map_note: String,
+    map_note_until: Option<std::time::Instant>,
     party_n: usize,
     bag_n: usize,
     bag_ids: Vec<u8>,
@@ -599,6 +633,25 @@ impl Model {
             kind_pick: Vec::new(),
             kinds: Vec::new(),
             popup: None,
+            pins_zone: u16::MAX,
+            marks_loaded: false,
+            map_pins: Vec::new(),
+            strokes: Vec::new(),
+            stroke_open: false,
+            stroke_n: 0,
+            draw_on: false,
+            draw_ink: 2,
+            pins_open: false,
+            pins_scroll: 0.0,
+            pins_max: 0.0,
+            pins_panel: [0.0; 4],
+            pin_edit: None,
+            pin_name: String::new(),
+            map_area: [0.0; 4],
+            map_xf: None,
+            finger: [0.0; 2],
+            map_note: String::new(),
+            map_note_until: None,
             party_n: 0,
             bag_n: 1,
             bag_ids: Vec::new(),
@@ -674,6 +727,9 @@ impl Model {
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
         h ^= self.show_names as u64;
         h ^= self.kinds.len() as u64 ^ (self.popup.as_ref().map(|p| p.name.len() as u64).unwrap_or(0) << 4);
+        h ^= self.map_pins.len() as u64 ^ (self.strokes.len() as u64) << 8 ^ (self.stroke_n as u64) << 16;
+        h ^= (self.draw_on as u64) << 1 ^ (self.pins_open as u64) << 2 ^ (self.pin_edit.is_some() as u64) << 3;
+        h ^= self.pin_name.len() as u64 ^ (self.map_note.len() as u64) << 8 ^ (self.pins_scroll as u32 as u64) << 20;
         h ^= match self.grid_key {
             super::thor_map::Square::Hidden => 1,
             super::thor_map::Square::Unknown => 2,
@@ -1032,9 +1088,16 @@ impl Model {
             }
         }
         self.note_pinch(span);
+        if is_primary {
+            self.finger = thor_logic::to_layout(pos, screen, layout);
+        }
         if is_primary && click && self.pinch.is_none() && moved {
-            self.scroll_by(delta, layout, screen);
-            self.track_fling(delta, layout, screen, now);
+            if self.inking() {
+                self.stroke_to(self.finger);
+            } else {
+                self.scroll_by(delta, layout, screen);
+                self.track_fling(delta, layout, screen, now);
+            }
         }
     }
 
@@ -1083,18 +1146,26 @@ impl Model {
         if was_primary && dist2(pos, contact.origin) > self.chip_slop() {
             self.chip_drift = true;
         }
+        let drawing = was_primary && self.inking();
         if was_primary && click && self.pinch.is_none() && moved {
-            let delta = [pos[0] - prev[0], pos[1] - prev[1]];
-            if delta[0].abs() > 0.01 || delta[1].abs() > 0.01 {
-                self.scroll_by(delta, layout, screen);
-            }
-            self.track_fling(delta, layout, screen, now);
-            if self.fling_on != 0 {
-                let t = self.ev_at.unwrap_or(now);
-                if !self.fling.release(t) {
-                    self.fling_on = 0;
+            if drawing {
+                self.stroke_to(thor_logic::to_layout(pos, screen, layout));
+            } else {
+                let delta = [pos[0] - prev[0], pos[1] - prev[1]];
+                if delta[0].abs() > 0.01 || delta[1].abs() > 0.01 {
+                    self.scroll_by(delta, layout, screen);
+                }
+                self.track_fling(delta, layout, screen, now);
+                if self.fling_on != 0 {
+                    let t = self.ev_at.unwrap_or(now);
+                    if !self.fling.release(t) {
+                        self.fling_on = 0;
+                    }
                 }
             }
+        }
+        if drawing {
+            self.finish_stroke();
         }
         if was_primary {
             if click && self.pinch.is_none() {
@@ -1200,6 +1271,7 @@ impl Model {
         self.chip_status.clear();
         self.chip_status_until = None;
         let p = thor_logic::to_layout(pos, screen, layout);
+        self.finger = p;
         // Inventory is here, so an item row is the slot and not an empty press.
         self.press = self.resolve(p, screen, w);
         self.swipe_ptr = id;
@@ -1474,6 +1546,7 @@ impl Model {
                 self.back_at = Some(now);
             }
         }
+        self.maybe_pin(now);
         false
     }
 
@@ -1751,6 +1824,8 @@ impl Model {
             } else if self.tab == 0 && self.press.is_none() {
                 self.map_pan[0] = (self.map_pan[0] - dx).clamp(-400.0, 400.0);
                 self.map_pan[1] = (self.map_pan[1] - dy).clamp(-400.0, 400.0);
+            } else if self.pins_open && matches!(self.press, Some(Kind::MapPin(_, _) | Kind::MapPinList)) {
+                self.pins_scroll = (self.pins_scroll - dy).clamp(0.0, self.pins_max);
             }
         }
         match self.press {
@@ -2217,6 +2292,10 @@ impl Model {
         self.discard_swipe();
         self.close_chip_menu();
         self.popup = None;
+        self.finish_stroke();
+        self.pins_open = false;
+        self.pin_edit = None;
+        self.draw_on = false;
         self.tab = t;
         self.stop_fling();
         self.menu_open = false;
@@ -2244,6 +2323,27 @@ impl Model {
         // The row is only its own buttons. A key, a chip tap, or a pad confirm dismisses it.
         if !is_chip_button(kind) {
             self.close_chip_menu();
+        }
+        if self.pin_edit.is_some() {
+            match kind {
+                Kind::Char(ch) => {
+                    self.push_pin_char(ch);
+                    return;
+                }
+                Kind::Space => {
+                    self.push_pin_char(' ');
+                    return;
+                }
+                Kind::Back => {
+                    self.pin_name.pop();
+                    return;
+                }
+                Kind::Enter | Kind::MapPinDone => {
+                    self.commit_pin_name();
+                    return;
+                }
+                _ => {}
+            }
         }
         match kind {
             Kind::Menu => {
@@ -2403,6 +2503,51 @@ impl Model {
                 self.show_names = !self.show_names;
                 self.names_tapped = true;
             }
+            Kind::MapPins => {
+                self.pins_open = !self.pins_open;
+                if !self.pins_open {
+                    self.commit_pin_name();
+                }
+            }
+            Kind::MapDraw => {
+                if self.draw_on {
+                    self.finish_stroke();
+                }
+                self.draw_on = !self.draw_on;
+            }
+            Kind::MapClear => {
+                self.finish_stroke();
+                self.strokes.clear();
+                self.store_marks();
+            }
+            Kind::MapPin(i, 0) => {
+                self.commit_pin_name();
+                if let Some(p) = self.map_pins.get(i as usize) {
+                    self.pin_name = p.name.clone();
+                    self.pin_edit = Some(i);
+                }
+            }
+            Kind::MapPin(i, 1) => {
+                if let Some(p) = self.map_pins.get_mut(i as usize) {
+                    p.colour = (p.colour as usize + 1) as u8 % super::thor_map::PALETTE.len() as u8;
+                    self.store_marks();
+                }
+            }
+            Kind::MapPin(i, 2) => {
+                let i = i as usize;
+                if i < self.map_pins.len() {
+                    self.map_pins.remove(i);
+                    if self.pin_edit == Some(i as u8) {
+                        self.pin_edit = None;
+                    } else if let Some(edit) = self.pin_edit
+                        && edit as usize > i
+                    {
+                        self.pin_edit = Some(edit - 1);
+                    }
+                    self.store_marks();
+                }
+            }
+            Kind::MapPin(_, _) | Kind::MapPinList => {}
             Kind::AutoScan => {
                 let was_on = thor_logic::auto_scan_every(self.auto_scan).is_some();
                 self.auto_scan = thor_logic::auto_scan_next(self.auto_scan);
@@ -2452,7 +2597,7 @@ impl Model {
             }
             Kind::Pick(i) => self.pick_name(i),
             Kind::ChipEdit | Kind::ChipPinToggle | Kind::ChipDismiss | Kind::ChipUndoPin => {}
-            Kind::List | Kind::Zoom(_) | Kind::Status => {}
+            Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
 
@@ -3342,6 +3487,295 @@ impl Model {
         }
     }
 
+    /// Draw mode, and the finger is on the map rather than a button.
+    fn inking(&self) -> bool {
+        self.draw_on && self.tab == 0 && self.press.is_none() && self.pinch.is_none()
+    }
+
+    fn in_map(&self, p: [f32; 2]) -> bool {
+        let a = self.map_area;
+        a[2] > 1.0 && p[0] >= a[0] && p[1] >= a[1] && p[0] < a[0] + a[2] && p[1] < a[1] + a[3]
+    }
+
+    fn in_pins(&self, p: [f32; 2]) -> bool {
+        self.pins_open && in_rect(p, self.pins_panel)
+    }
+
+    /// A still finger on the map for half a second drops a pin. A drag stays a pan.
+    fn maybe_pin(&mut self, now: std::time::Instant) {
+        if self.long_armed || self.draw_on || self.tab != 0 || self.press.is_some() || self.help.is_some() || self.menu_open
+        {
+            return;
+        }
+        let Some(id) = self.primary else { return };
+        if self.contacts.get(&id).is_some_and(|c| c.moved) || !self.in_map(self.finger) || self.in_pins(self.finger) {
+            return;
+        }
+        let Some(start) = self.down_at else { return };
+        if now.saturating_duration_since(start) < std::time::Duration::from_millis(thor_logic::CHIP_HOLD_MS) {
+            return;
+        }
+        let Some(xf) = self.map_xf else { return };
+        let (x, z) = xf.ground(self.finger);
+        self.drop_pin(x, z);
+        self.long_armed = true;
+        self.long_sent = true;
+    }
+
+    fn drop_pin(&mut self, x: f32, z: f32) {
+        if self.map_pins.len() >= super::thor_map::PIN_CAP {
+            self.map_note = "The pin list is full.".into();
+            self.map_note_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(2));
+            return;
+        }
+        let n = self.map_pins.len() + 1;
+        let colour = (n % super::thor_map::PALETTE.len()) as u8;
+        self.map_pins.push(super::thor_map::Pin { x, z, colour, name: format!("Pin {n}") });
+        self.store_marks();
+    }
+
+    fn ensure_marks(&mut self, zone: u16) {
+        if self.marks_loaded && self.pins_zone == zone {
+            return;
+        }
+        if self.stroke_open {
+            self.finish_stroke();
+        }
+        self.pin_edit = None;
+        self.pins_zone = zone;
+        self.marks_loaded = true;
+        // Tests must not read or write the owner's config folder.
+        if cfg!(test) {
+            self.map_pins.clear();
+            self.strokes.clear();
+            super::thor_map::publish_pins(zone, &[]);
+            return;
+        }
+        let dir = super::thor_map::marks_dir();
+        self.map_pins = super::thor_map::load_pins(&dir, zone);
+        self.strokes = super::thor_map::load_strokes(&dir, zone);
+        super::thor_map::publish_pins(zone, &self.map_pins);
+    }
+
+    fn store_marks(&mut self) {
+        self.stroke_n = self.stroke_n.wrapping_add(1);
+        super::thor_map::publish_pins(self.pins_zone, &self.map_pins);
+        if cfg!(test) {
+            return;
+        }
+        let dir = super::thor_map::marks_dir();
+        if !super::thor_map::save_pins(&dir, self.pins_zone, &self.map_pins)
+            || !super::thor_map::save_strokes(&dir, self.pins_zone, &self.strokes)
+        {
+            log::warn!("thor map: could not save pins or lines");
+        }
+    }
+
+    fn stroke_to(&mut self, at: [f32; 2]) {
+        if !self.in_map(at) || self.in_pins(at) {
+            return;
+        }
+        let Some(xf) = self.map_xf else { return };
+        let (x, z) = xf.ground(at);
+        if !self.stroke_open {
+            if self.strokes.len() >= super::thor_map::STROKE_CAP {
+                self.strokes.remove(0);
+            }
+            self.strokes.push(super::thor_map::Stroke { colour: self.draw_ink, pts: Vec::new() });
+            self.stroke_open = true;
+            self.draw_ink = (self.draw_ink as usize + 1) as u8 % super::thor_map::PALETTE.len() as u8;
+        }
+        let total: usize = self.strokes.iter().map(|s| s.pts.len()).sum();
+        if total >= super::thor_map::POINT_CAP {
+            return;
+        }
+        let Some(stroke) = self.strokes.last_mut() else { return };
+        if let Some(prev) = stroke.pts.last()
+            && (prev[0] - x).hypot(prev[1] - z) < 0.4
+        {
+            return;
+        }
+        stroke.pts.push([x, z]);
+        self.stroke_n = self.stroke_n.wrapping_add(1);
+    }
+
+    fn finish_stroke(&mut self) {
+        if !self.stroke_open {
+            return;
+        }
+        self.stroke_open = false;
+        if self.strokes.last().is_some_and(|s| s.pts.len() < 2) {
+            self.strokes.pop();
+        }
+        self.store_marks();
+    }
+
+    fn push_pin_char(&mut self, ch: char) {
+        if ch.is_control() || self.pin_name.chars().count() >= super::thor_map::PIN_NAME {
+            return;
+        }
+        self.pin_name.push(ch);
+    }
+
+    fn commit_pin_name(&mut self) {
+        let Some(i) = self.pin_edit.take() else { return };
+        if let Some(p) = self.map_pins.get_mut(i as usize) {
+            p.name = super::thor_map::pin_name(&self.pin_name);
+            self.store_marks();
+        }
+    }
+
+    fn draw_strokes(&self, gu: &mut GameUi, xf: &super::thor_map::Xform) {
+        for s in &self.strokes {
+            let rgba = super::thor_map::PALETTE[s.colour as usize % super::thor_map::PALETTE.len()];
+            let mut prev = None;
+            for p in &s.pts {
+                let at = xf.world(p[0], p[1]);
+                if let Some(a) = prev {
+                    trail_segment(gu, a, at, rgba, rgba, 2.4);
+                }
+                prev = Some(at);
+            }
+        }
+    }
+
+    fn draw_map_pins(&self, gu: &mut GameUi, xf: &super::thor_map::Xform) {
+        let area = self.map_area;
+        for p in &self.map_pins {
+            let at = xf.world(p.x, p.z);
+            if at[0] < area[0] - 8.0
+                || at[1] < area[1] - 8.0
+                || at[0] > area[0] + area[2] + 8.0
+                || at[1] > area[1] + area[3] + 8.0
+            {
+                continue;
+            }
+            let rgba = super::thor_map::PALETTE[p.colour as usize % super::thor_map::PALETTE.len()];
+            diamond(gu, at[0], at[1], 6.0, rgba, [0.05, 0.04, 0.03, 1.0]);
+            let x = at[0] + 8.0;
+            let y = at[1] - 14.0;
+            let tw = gu.text_width(&p.name);
+            let ink = [
+                (rgba[0] * 128.0).round() as u8,
+                (rgba[1] * 128.0).round() as u8,
+                (rgba[2] * 128.0).round() as u8,
+                0x80,
+            ];
+            gu.rect(x - 1.0, y - 1.0, tw + 2.0, 15.0, [0.93, 0.86, 0.68, 0.9]);
+            gu.companion_text(&p.name, x, y, 0, ink);
+        }
+    }
+
+    /// The list over the map: rename, recolour, delete. Rename types into `pin_name` with the letters below.
+    fn draw_pin_panel(&mut self, gu: &mut GameUi, area: [f32; 4]) {
+        if !self.pins_open {
+            self.pins_panel = [0.0; 4];
+            return;
+        }
+        let w = area[2].min(300.0).max(40.0);
+        let h = (area[3] * 0.7).clamp(36.0, area[3] - 4.0);
+        let panel = [area[0] + 2.0, area[1] + 18.0, w, h.max(1.0)];
+        self.pins_panel = panel;
+        gu.rect(panel[0], panel[1], panel[2], panel[3], [0.10, 0.08, 0.05, 0.94]);
+        self.hits.push((panel, Kind::MapPinList));
+        let editing = self.pin_edit.is_some();
+        let keys_h = if editing { 88.0 } else { 0.0 };
+        // Draw and Clear live here as well as on the rail, so a short page that has no room for those
+        // buttons can still reach them.
+        let half = (panel[2] - 6.0) / 2.0;
+        self.key_face(
+            gu,
+            [panel[0] + 2.0, panel[1] + 2.0, half, 20.0],
+            "Draw",
+            Kind::MapDraw,
+            if self.draw_on { YELLOW } else { WHITE },
+        );
+        self.key_face(
+            gu,
+            [panel[0] + 4.0 + half, panel[1] + 2.0, half, 20.0],
+            "Clear",
+            Kind::MapClear,
+            WHITE,
+        );
+        let list_top = panel[1] + 24.0;
+        let list_h = (panel[3] - keys_h - 26.0).max(1.0);
+        let row_h = 22.0;
+        let n = self.map_pins.len();
+        self.pins_max = (n as f32 * row_h - list_h).max(0.0);
+        self.pins_scroll = self.pins_scroll.clamp(0.0, self.pins_max);
+        if n == 0 {
+            gu.companion_text("Long-press the map to drop a pin.", panel[0] + 4.0, list_top, 0, WHITE);
+        }
+        gu.parts().0.set_clip(Some([panel[0], list_top, panel[2], list_h]));
+        for (i, p) in self.map_pins.iter().enumerate() {
+            let y = list_top + i as f32 * row_h - self.pins_scroll;
+            if y + row_h < list_top || y > list_top + list_h {
+                continue;
+            }
+            let del = [panel[0] + panel[2] - 40.0, y, 36.0, 20.0];
+            let swatch = [del[0] - 24.0, y, 20.0, 20.0];
+            let name_w = (swatch[0] - panel[0] - 8.0).max(8.0);
+            let name_r = [panel[0] + 2.0, y, name_w, 20.0];
+            gu.companion_text(&p.name, name_r[0], name_r[1], 0, WHITE);
+            let rgba = super::thor_map::PALETTE[p.colour as usize % super::thor_map::PALETTE.len()];
+            gu.rect(swatch[0], swatch[1] + 2.0, swatch[2], swatch[3] - 4.0, rgba);
+            gu.companion_text("Del", del[0], del[1], 0, WHITE);
+            if let Some(i) = u8::try_from(i).ok() {
+                self.hits.push((name_r, Kind::MapPin(i, 0)));
+                self.hits.push((swatch, Kind::MapPin(i, 1)));
+                self.hits.push((del, Kind::MapPin(i, 2)));
+            }
+        }
+        if let Some(i) = self.pin_edit {
+            let y = list_top + i as f32 * row_h - self.pins_scroll;
+            if y + row_h >= list_top && y <= list_top + list_h {
+                gu.rect(panel[0] + 2.0, y, (panel[2] - 70.0).max(8.0), 20.0, [0.10, 0.08, 0.05, 1.0]);
+                gu.companion_text(&self.pin_name, panel[0] + 2.0, y, 0, YELLOW);
+            }
+        }
+        gu.parts().0.set_clip(None);
+        if editing {
+            self.draw_pin_keys(gu, [panel[0], panel[1] + panel[3] - keys_h, panel[2], keys_h]);
+        }
+    }
+
+    fn draw_pin_keys(&mut self, gu: &mut GameUi, band: [f32; 4]) {
+        const ABC: [&str; 26] = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u",
+            "v", "w", "x", "y", "z",
+        ];
+        let cols = 9.0;
+        let cw = band[2] / cols;
+        let rh = 22.0;
+        for (i, label) in ABC.iter().enumerate() {
+            let col = i % 9;
+            let row = i / 9;
+            let r = [band[0] + col as f32 * cw, band[1] + row as f32 * rh, cw - 1.0, rh - 1.0];
+            let ch = label.chars().next().unwrap_or('a');
+            self.key_face(gu, r, label, Kind::Char(ch), WHITE);
+        }
+        let y = band[1] + 3.0 * rh;
+        let third = band[2] / 3.0;
+        self.key_face(gu, [band[0], y, third - 1.0, rh - 1.0], "Space", Kind::Space, WHITE);
+        self.key_face(gu, [band[0] + third, y, third - 1.0, rh - 1.0], "Back", Kind::Back, WHITE);
+        self.key_face(gu, [band[0] + third * 2.0, y, third - 1.0, rh - 1.0], "OK", Kind::MapPinDone, YELLOW);
+    }
+
+    fn draw_map_note(&mut self, gu: &mut GameUi, area: [f32; 4]) {
+        let Some(until) = self.map_note_until else { return };
+        if std::time::Instant::now() >= until {
+            self.map_note_until = None;
+            self.map_note.clear();
+            return;
+        }
+        if self.map_note.is_empty() {
+            return;
+        }
+        let y = area[1] + area[3] - 18.0;
+        gu.rect(area[0], y - 2.0, area[2], 20.0, [0.0, 0.0, 0.0, 0.7]);
+        gu.companion_text(&self.map_note, area[0] + 4.0, y, 0, YELLOW);
+    }
+
     fn map_page(
         &mut self,
         gu: &mut GameUi,
@@ -3374,6 +3808,11 @@ impl Model {
             b.push_rect(area[0], area[1], area[2], area[3], [0.09, 0.08, 0.06, 1.0]);
         }
         let xf = super::thor_map::xform(&map.region, area, span, self.map_pan, map.pos);
+        self.map_area = area;
+        self.map_xf = Some(xf);
+        if let Some(world) = w {
+            self.ensure_marks(world.pos_zone);
+        }
         let z = xf.z;
         let (cx, cy) = (area[0] + area[2] / 2.0, area[1] + area[3] / 2.0);
         // `modern_image` is the sharpest source the overlay has (an HD pack replaces the DAT). Nearest
@@ -3383,6 +3822,7 @@ impl Model {
         if let Some(world) = w {
             self.draw_camp_circles(gu, world.pos_zone, map.pos, &map.region, area, span);
         }
+        self.draw_strokes(gu, &xf);
         // The arrow is under the dots. Standing on a mob used to paint the arrow over her mark and the
         // start of her name, so a fight on top of an NM looked like she was not on the map.
         let (fx, fz) = (map.facing.cos(), -map.facing.sin());
@@ -3461,6 +3901,7 @@ impl Model {
                 gu.companion_text(&slot.name, x, y, 0, ink);
             }
         }
+        self.draw_map_pins(gu, &xf);
         self.draw_grid(gu, w, &map.region, &xf, area);
         {
             let (b, _, _, _) = gu.parts();
@@ -3468,6 +3909,8 @@ impl Model {
         }
         self.draw_popup(gu, area);
         self.zoom_controls(gu, &placed, span, true);
+        self.draw_pin_panel(gu, area);
+        self.draw_map_note(gu, area);
     }
 
     /// Keeps the name string for a dot that is still on screen. A new id allocates once.
@@ -3600,6 +4043,13 @@ impl Model {
             self.key_face(gu, *r, FILTERS[i], Kind::Filter(i as u8), if on { YELLOW } else { GREY });
         }
         self.key_face(gu, placed.names, "Names", Kind::MapNames, if self.show_names { YELLOW } else { GREY });
+        self.key_face(gu, placed.pins, "Pins", Kind::MapPins, if self.pins_open { YELLOW } else { GREY });
+        if placed.draw[2] >= 1.0 {
+            self.key_face(gu, placed.draw, "Draw", Kind::MapDraw, if self.draw_on { YELLOW } else { GREY });
+        }
+        if placed.clear[2] >= 1.0 {
+            self.key_face(gu, placed.clear, "Clear", Kind::MapClear, WHITE);
+        }
         let on = thor_logic::auto_scan_every(self.auto_scan).is_some();
         let label = thor_logic::auto_scan_label(self.auto_scan);
         self.key_face(gu, placed.scan, &label, Kind::AutoScan, if on { YELLOW } else { GREY });
@@ -5817,6 +6267,9 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Filter(i) => 3 << 16 | i as u64,
         Wid::AutoScan => 32 << 16,
         Wid::MapNames => 33 << 16,
+        Wid::MapPins => 46 << 16,
+        Wid::MapDraw => 47 << 16,
+        Wid::MapClear => 48 << 16,
         Wid::Map => 4 << 16,
         Wid::Gear(s) => 5 << 16 | s as u64,
         Wid::Status => 6 << 16,
@@ -5862,6 +6315,9 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Filter(i) => Kind::Filter(i),
         Wid::AutoScan => Kind::AutoScan,
         Wid::MapNames => Kind::MapNames,
+        Wid::MapPins => Kind::MapPins,
+        Wid::MapDraw => Kind::MapDraw,
+        Wid::MapClear => Kind::MapClear,
         Wid::Gear(s) => Kind::Gear(s),
         Wid::Sort => Kind::Sort,
         Wid::Pack => Kind::Pack,

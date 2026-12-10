@@ -45,6 +45,10 @@ pub enum Wid {
     AutoScan,
     /// The Map tab's names button, beside the filters.
     MapNames,
+    /// The pins list, freehand drawing, and clearing those lines.
+    MapPins,
+    MapDraw,
+    MapClear,
     Map,
     Gear(u8),
     Status,
@@ -992,6 +996,13 @@ fn map_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout) {
         push(out, Wid::Filter(i as u8), *r);
     }
     push(out, Wid::MapNames, m.names);
+    push(out, Wid::MapPins, m.pins);
+    if m.draw[2] >= 1.0 {
+        push(out, Wid::MapDraw, m.draw);
+    }
+    if m.clear[2] >= 1.0 {
+        push(out, Wid::MapClear, m.clear);
+    }
     push(out, Wid::AutoScan, m.scan);
     push(out, Wid::Map, m.map);
 }

@@ -69,7 +69,7 @@ pub fn prepare(gu: &GameUi, w: &mut World, sw: f32) {
     let column = [menu, gu.edge_column(sw, 50.0, 50.0 + side)].into_iter().flatten().reduce(f32::min);
     let rect = place(w.minimap_dock, w.minimap_size, sw, icons, column);
     let facing = w.net.me.lock().map_or(0.0, |m| event::rad_of(m.dir));
-    let (dots, tips) = w
+    let (mut dots, mut tips): (Vec<(f32, f32, u32, bool)>, Vec<String>) = w
         .lua
         .edge_panel("minimap")
         .and_then(|win| {
@@ -85,6 +85,12 @@ pub fn prepare(gu: &GameUi, w: &mut World, sw: f32) {
             ((d.x, d.z, 0x8000_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32, d.target), d.tip)
         })
         .unzip();
+    // Companion pins for this zone. A handful of dots on the list this frame already builds.
+    // Freehand lines are not dots, so they stay on the bottom screen.
+    for d in super::thor_map::mini_pins(w.pos_zone) {
+        dots.push(d);
+        tips.push(String::new());
+    }
     w.minimap_rect = Some(rect);
     w.minimap_frame = Some(Frame {
         rect,

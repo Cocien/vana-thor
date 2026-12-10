@@ -90,6 +90,15 @@ impl Xform {
     pub fn world(&self, x: f32, z: f32) -> [f32; 2] {
         self.screen(x * self.s, -z * self.s)
     }
+
+    /// The world point under a layout pixel. The inverse of [`Self::world`].
+    pub fn ground(&self, at: [f32; 2]) -> (f32, f32) {
+        let z = if self.z.abs() < 1e-4 { 1e-4 } else { self.z };
+        let s = if self.s.abs() < 1e-4 { 1e-4 } else { self.s };
+        let mpx = self.ox + (at[0] - self.origin[0]) / z;
+        let mpy = self.oy + (at[1] - self.origin[1]) / z;
+        (mpx / s, -mpy / s)
+    }
 }
 
 /// One axis label. `text` is static (`"A"` .. `"Z"`, `"1"` .. `"32"`). `at` is the top-left of the glyphs,
@@ -253,6 +262,180 @@ pub fn cell_centre(region: &Region, index: i32, column: bool) -> i32 {
     origin as i32 + 16 + index * 32 + 16
 }
 
+/// Pins kept for one zone. A long-press drops one; the list renames, recolours and deletes.
+pub const PIN_CAP: usize = 48;
+/// Glyphs in a pin name. The game's own marker name is 15; this is a little longer and still one line.
+pub const PIN_NAME: usize = 24;
+/// Freehand strokes in one zone, and points across all of them.
+pub const STROKE_CAP: usize = 32;
+pub const POINT_CAP: usize = 512;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pin {
+    pub x: f32,
+    pub z: f32,
+    pub colour: u8,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stroke {
+    pub colour: u8,
+    pub pts: Vec<[f32; 2]>,
+}
+
+/// Beside `config.json`, not inside it. A missing directory is created on save.
+pub fn marks_dir() -> std::path::PathBuf {
+    crate::config::config_path()
+        .parent()
+        .map(|p| p.join("thor-map"))
+        .unwrap_or_else(|| std::path::PathBuf::from("thor-map"))
+}
+
+fn zone_file(dir: &std::path::Path, zone: u16, kind: &str) -> std::path::PathBuf {
+    dir.join(format!("z{zone:04}-{kind}.txt"))
+}
+
+pub fn pin_name(raw: &str) -> String {
+    let mut s: String = raw.chars().filter(|c| !c.is_control()).take(PIN_NAME).collect();
+    s = s.trim().to_string();
+    if s.is_empty() { "Pin".into() } else { s }
+}
+
+/// A missing file, a non-UTF8 file, or a file of junk is an empty list. A bad line is skipped.
+pub fn load_pins(dir: &std::path::Path, zone: u16) -> Vec<Pin> {
+    let Ok(text) = std::fs::read(zone_file(dir, zone, "pins")).and_then(|b| {
+        String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if out.len() >= PIN_CAP {
+            break;
+        }
+        let mut parts = line.splitn(4, ' ');
+        let (Some(xs), Some(zs), Some(cs), Some(name)) = (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let (Ok(x), Ok(z), Ok(colour)) = (xs.parse::<f32>(), zs.parse::<f32>(), cs.parse::<u16>()) else {
+            continue;
+        };
+        if !x.is_finite() || !z.is_finite() {
+            continue;
+        }
+        out.push(Pin { x, z, colour: (colour as usize % PALETTE.len()) as u8, name: pin_name(name) });
+    }
+    out
+}
+
+pub fn save_pins(dir: &std::path::Path, zone: u16, pins: &[Pin]) -> bool {
+    let mut text = String::new();
+    for p in pins.iter().take(PIN_CAP) {
+        text.push_str(&format!(
+            "{} {} {} {}\n",
+            p.x,
+            p.z,
+            p.colour as usize % PALETTE.len(),
+            pin_name(&p.name)
+        ));
+    }
+    write_text(&zone_file(dir, zone, "pins"), &text)
+}
+
+/// `S <colour>` starts a stroke. Following `x z` lines are its points. Junk lines are skipped.
+pub fn load_strokes(dir: &std::path::Path, zone: u16) -> Vec<Stroke> {
+    let Ok(text) = std::fs::read(zone_file(dir, zone, "draw")).and_then(|b| {
+        String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut points = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("S ") {
+            if out.len() >= STROKE_CAP || points >= POINT_CAP {
+                break;
+            }
+            let colour = rest.trim().parse::<u16>().unwrap_or(0);
+            out.push(Stroke { colour: (colour as usize % PALETTE.len()) as u8, pts: Vec::new() });
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(xs), Some(zs)) = (parts.next(), parts.next()) else { continue };
+        let (Ok(x), Ok(z)) = (xs.parse::<f32>(), zs.parse::<f32>()) else { continue };
+        if !x.is_finite() || !z.is_finite() || points >= POINT_CAP {
+            continue;
+        }
+        if let Some(s) = out.last_mut() {
+            s.pts.push([x, z]);
+            points += 1;
+        }
+    }
+    out.retain(|s| s.pts.len() >= 2);
+    out
+}
+
+pub fn save_strokes(dir: &std::path::Path, zone: u16, strokes: &[Stroke]) -> bool {
+    let mut text = String::new();
+    let mut points = 0usize;
+    for s in strokes.iter().take(STROKE_CAP) {
+        if points >= POINT_CAP {
+            break;
+        }
+        text.push_str(&format!("S {}\n", s.colour as usize % PALETTE.len()));
+        for p in &s.pts {
+            if points >= POINT_CAP {
+                break;
+            }
+            text.push_str(&format!("{} {}\n", p[0], p[1]));
+            points += 1;
+        }
+    }
+    write_text(&zone_file(dir, zone, "draw"), &text)
+}
+
+fn write_text(path: &std::path::Path, text: &str) -> bool {
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    std::fs::write(path, text).is_ok()
+}
+
+/// The minimap already builds a dot list each frame. Pins are a few more entries on that list.
+/// Drawings are polylines, which that list cannot hold, so they stay on the bottom screen.
+struct MiniPins {
+    zone: u16,
+    dots: Vec<(f32, f32, u32, bool)>,
+}
+
+static MINI_PINS: std::sync::Mutex<MiniPins> = std::sync::Mutex::new(MiniPins { zone: u16::MAX, dots: Vec::new() });
+
+pub fn pin_argb(colour: u8) -> u32 {
+    let c = PALETTE[colour as usize % PALETTE.len()];
+    let ch = |f: f32| (f.clamp(0.0, 1.0) * 255.0).round() as u32;
+    0x8000_0000 | ch(c[0]) << 16 | ch(c[1]) << 8 | ch(c[2])
+}
+
+pub fn publish_pins(zone: u16, pins: &[Pin]) {
+    let dots = pins.iter().take(PIN_CAP).map(|p| (p.x, p.z, pin_argb(p.colour), false)).collect();
+    if let Ok(mut g) = MINI_PINS.lock() {
+        g.zone = zone;
+        g.dots = dots;
+    }
+}
+
+pub fn mini_pins(zone: u16) -> Vec<(f32, f32, u32, bool)> {
+    MINI_PINS.lock().ok().filter(|g| g.zone == zone).map(|g| g.dots.clone()).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +577,57 @@ mod tests {
         assign_kinds(&dots, &out, &mut slots);
         assert_eq!(slots.len(), again.len());
         assert!(slots.iter().zip(&again).all(|(a, b)| a.name == b.name));
+    }
+
+    fn scratch() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "thor-map-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_point_on_the_picture_comes_back_as_the_same_world_point() {
+        let r = jugner();
+        let xf = xform(&r, [0.0, 0.0, 400.0, 300.0], 512.0, [12.0, -8.0], (-200.0, -1050.0));
+        let at = xf.world(40.0, -80.0);
+        let (x, z) = xf.ground(at);
+        assert!((x - 40.0).abs() < 0.02 && (z + 80.0).abs() < 0.02, "{x} {z}");
+    }
+
+    #[test]
+    fn pins_and_strokes_round_trip_and_a_bad_file_is_empty() {
+        let dir = scratch();
+        let pins = vec![
+            Pin { x: -12.5, z: 40.0, colour: 3, name: "Camp".into() },
+            Pin { x: 1.0, z: -2.0, colour: 99, name: "  Gate\n".into() },
+        ];
+        assert!(save_pins(&dir, 104, &pins));
+        let back = load_pins(&dir, 104);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].name, "Camp");
+        assert_eq!(back[1].name, "Gate");
+        assert_eq!(back[1].colour, (99 % PALETTE.len()) as u8);
+        assert!(load_pins(&dir, 999).is_empty(), "a missing file is an empty list");
+        std::fs::write(dir.join("z0104-pins.txt"), [0xff, 0xfe]).unwrap();
+        assert!(load_pins(&dir, 104).is_empty(), "a non-UTF8 file is empty");
+        std::fs::write(dir.join("z0104-pins.txt"), b"not a pin\n1.5 2.5 1 Spring\n???\n").unwrap();
+        let kept = load_pins(&dir, 104);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].name, "Spring");
+
+        let strokes = vec![Stroke { colour: 2, pts: vec![[0.0, 0.0], [1.0, 2.0], [3.0, 4.0]] }];
+        assert!(save_strokes(&dir, 104, &strokes));
+        assert_eq!(load_strokes(&dir, 104), strokes);
+        std::fs::write(dir.join("z0104-draw.txt"), b"S 1\n0 0\nbad\n1 1\nS no\n2 2\n3 3\n").unwrap();
+        let drawn = load_strokes(&dir, 104);
+        assert_eq!(drawn.len(), 2, "a junk point is skipped, both strokes remain: {drawn:?}");
+        assert_eq!(drawn[0].pts.len(), 2);
+        std::fs::write(dir.join("z0104-draw.txt"), b"\xff").unwrap();
+        assert!(load_strokes(&dir, 104).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
