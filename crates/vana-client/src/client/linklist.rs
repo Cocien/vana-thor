@@ -187,12 +187,14 @@ pub fn key(w: &mut World, gu: &GameUi, key: egui::Key) {
             close(w);
         }
         K::Enter => match l.rows.get(cursor) {
-            Some((_, theirs)) if !l.busy => {
-                let name = acts_for(l.rank, *theirs);
+            Some((r, theirs)) if !l.busy => {
+                let (name, r) = (acts_for(l.rank, *theirs), r.clone());
                 w.sounds.push(Ui::Select as u32);
                 if let Some(l) = w.linklist.as_mut() {
                     l.acts = Some((name, 1));
                 }
+                // FUN_101e4d10 then fetches the member's comment as scresult does (FUN_1020b3e0), silent when busy.
+                super::search::fetch_comment(w, &r);
             }
             _ => w.sounds.push(Ui::Error as u32),
         },
@@ -208,7 +210,7 @@ pub(super) fn bar(w: &mut World, m: super::scrollbar::Msg) -> bool {
 
 /// The mouse (winhits.rs): a member window as the generic window, else link12's rows (hover moves the cursor, a click
 /// on it is Enter, a right click Escape).
-pub fn pointer(w: &mut World, gu: &GameUi, p: (f32, f32), moved: bool, clicked: bool, right: bool) {
+pub fn pointer(w: &mut World, gu: &GameUi, p: (f32, f32), clicked: bool, right: bool) {
     use super::winhits::generic;
     // The modern layer draws the list and takes its mouse.
     let Some(l) = w.linklist.as_ref().filter(|_| !w.modern) else { return };
@@ -221,7 +223,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, p: (f32, f32), moved: bool, clicked: 
             sel,
             1..=4,
             p,
-            moved,
             clicked,
             right,
             |w, id| {
@@ -241,7 +242,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, p: (f32, f32), moved: bool, clicked: 
         (cursor.saturating_sub(top) + 1) as u16,
         1..=ROWS as u16,
         p,
-        moved,
         clicked,
         right,
         |w, id| {

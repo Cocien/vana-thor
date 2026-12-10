@@ -8,7 +8,7 @@ use super::net::NetCommand;
 use super::scrollbar::{Msg, Owner, rows};
 use crate::audio::Ui;
 use crate::dat::items::Item;
-use crate::inventory::{ItemInfo, ItemList, Persona, ROW_PITCH, Slot, Stats, VISIBLE_ROWS, build_rows};
+use crate::inventory::{ItemInfo, ItemList, Persona, Slot, Stats, VISIBLE_ROWS, build_rows};
 use crate::render::invwin::{icon_texture, push_inventory, push_item_list};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -67,8 +67,11 @@ pub struct Inventory {
     pub sizes: [u8; 18],
     /// 0x01C ItemNum2 (u16 @0x24): the Locker's is 0 without a lease (FUN_101cc470).
     pub sizes2: [u16; 18],
-    /// (container, index) -> (item id, count).
+    /// (container, index) -> (item id, count). Changed only through `set` and `count`, which renew `slots_gen`.
     pub slots: BTreeMap<(u8, u8), (u16, u32)>,
+    /// Renewed (to a value never given before) by each change to `slots`: the mods' item events copy the bags only
+    /// when it moved.
+    pub slots_gen: u64,
     /// Equipment slot -> (container, index).
     pub equip: [Option<(u8, u8)>; 16],
     /// (container, index) -> LockFlg (s2c 0x01F / 0x020).
@@ -86,11 +89,21 @@ pub struct Inventory {
     /// Containers whose view added or dropped a row since Auto-sort last looked (bit = container): FUN_1021c5b0 and
     /// FUN_1021c680 set the view record's +8 to 0x52 (0x1021c654 / 0x1021c764), above any free-slot count.
     pub view_changed: u32,
+    /// View 3 per container, the plain one gardening and layout mode list from: FUN_1021c7e0(mask 0, 3, ..) rebuilds
+    /// it in slot order when those lists open; in between the same upkeep as `order` keeps it.
+    pub view3: BTreeMap<u8, Vec<u8>>,
+}
+
+/// A `slots_gen` no inventory had before (a fresh Inventory is 0).
+fn next_gen() -> u64 {
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Inventory {
     /// Returns true when the slot's row was (re)appended to the view: a new slot, or one whose item changed.
     pub fn set(&mut self, container: u8, index: u8, id: u16, count: u32) -> bool {
+        self.slots_gen = next_gen();
         if id == 0 {
             self.slots.remove(&(container, index));
             self.ext.remove(&(container, index));
@@ -103,10 +116,15 @@ impl Inventory {
         if self.viewed_ids.get(&(container, index)) == Some(&id)
             && self.order.get(&container).is_some_and(|o| o.contains(&index))
         {
+            let v3 = self.view3.entry(container).or_default();
+            if !v3.contains(&index) {
+                v3.push(index);
+            }
             return false;
         }
         self.unlist(container, index);
         self.order.entry(container).or_default().push(index);
+        self.view3.entry(container).or_default().push(index);
         self.viewed_ids.insert((container, index), id);
         self.mark_changed(container);
         true
@@ -129,6 +147,9 @@ impl Inventory {
     /// FUN_1021c680: drops the slot's row.
     fn unlist(&mut self, container: u8, index: u8) {
         self.viewed_ids.remove(&(container, index));
+        if let Some(o) = self.view3.get_mut(&container) {
+            o.retain(|&i| i != index);
+        }
         if let Some(o) = self.order.get_mut(&container)
             && let Some(p) = o.iter().position(|&i| i == index)
         {
@@ -141,6 +162,32 @@ impl Inventory {
         if container < 32 {
             self.view_changed |= 1 << container;
         }
+    }
+
+    /// Zone-in: the slots go (the server resends every container), the bag sizes and the views stay.
+    pub fn zone_reset(&mut self) {
+        *self = Self {
+            sizes: self.sizes,
+            sizes2: self.sizes2,
+            order: std::mem::take(&mut self.order),
+            viewed_ids: std::mem::take(&mut self.viewed_ids),
+            view3: std::mem::take(&mut self.view3),
+            view_changed: self.view_changed,
+            ..Default::default()
+        };
+    }
+
+    /// FUN_1021c7e0(0, 3, 0x12, 0): view 3 rebuilt from slots 1..80 in slot order.
+    pub fn rebuild_view3(&mut self, container: u8) {
+        let v = self.slots.range((container, 1)..=(container, 80)).map(|(&(_, i), _)| i).collect();
+        self.view3.insert(container, v);
+    }
+
+    /// The occupied slots in view 3's order.
+    pub fn viewed3(&self, container: u8) -> Vec<Slot> {
+        let slots = self.slots_of(container);
+        let o = self.view3.get(&container).map(Vec::as_slice).unwrap_or_default();
+        o.iter().filter_map(|i| slots.iter().find(|s| s.index == *i).cloned()).collect()
     }
 
     /// The item id in a slot.
@@ -157,6 +204,7 @@ impl Inventory {
     }
 
     pub fn count(&mut self, container: u8, index: u8, count: u32) {
+        self.slots_gen = next_gen();
         if count == 0 {
             self.slots.remove(&(container, index));
             self.unlist(container, index);
@@ -220,6 +268,11 @@ impl ItemCache {
 
     /// The record; retail's record cache (the auto-translate Items group's source) counts the lookup. No lock while
     /// the id surely still holds its slot.
+    /// The names' language.
+    pub fn lang(&self) -> crate::dat::items::Lang {
+        self.names.lang
+    }
+
     pub fn item(&self, id: u16) -> Option<Arc<Item>> {
         let items = &self.names.items;
         let mut cache = self.cache.borrow_mut();
@@ -330,6 +383,13 @@ pub enum Win {
 pub struct SortWin {
     pub cursor: u16,
     pub ask: Option<bool>,
+}
+
+/// itmsort2 / itmsortw's frame hook (vtable +0x28 FUN_101f4ca0, every frame): Manual (child 2) in state 5 while the
+/// item list's cursor entry (FUN_101f26f0) is in the temporary items (container 3, FUN_100eb630), back to state 0xb on
+/// another container; with no entry under the cursor (0x12) the state stays (ours: enabled).
+pub(super) fn manual_off(shown: &[(u8, Slot)], at: usize) -> bool {
+    shown.get(at).is_some_and(|(c, _)| *c == TEMP)
 }
 
 /// The storage view (FUN_101dc880 / FUN_101dc700): "menu    bank" on a container at (16, 48) beside the inventory list
@@ -636,6 +696,8 @@ pub fn key(w: &mut World, key: egui::Key, page: bool, alt: bool, shift: bool) ->
     }
     let mut close = false;
     let mut open_recycle = false;
+    let manual_disabled =
+        matches!(&w.win, Some(Win::Items { scroll, cursor, .. }) if manual_off(&shown, *scroll + *cursor));
     match &mut w.win {
         None => return false,
         // iuse (FUN_101f33a0): Up / Down between Use and Drop, Enter on a disabled child SE 0004, Escape back to the
@@ -723,6 +785,8 @@ pub fn key(w: &mut World, key: egui::Key, page: bool, alt: bool, shift: bool) ->
                     s.ask = Some(false);
                     w.sounds.push(Ui::Select as u32);
                 }
+                // Manual in state 5: the window's handler plays SE 0004 (+0x86) and passes nothing on.
+                (None, egui::Key::Enter) if s.cursor == 2 && manual_disabled => w.sounds.push(Ui::Error as u32),
                 (None, egui::Key::Enter) if s.cursor == 2 => {
                     // keep_sorted off, by field (w.win is borrowed).
                     if w.auto_sort & 1 << INVENTORY != 0 {
@@ -992,6 +1056,7 @@ fn draw_iuse(gu: &mut GameUi, w: &World, s: Sub, sw: f32, sh: f32) -> Vec<[f32; 
     let off: Vec<u16> = (1..=2).filter(|&c| !on[c as usize - 1]).collect();
     let mut rects = Vec::new();
     if let Some(win) = gu.lobby_window_off("menu    iuse", sw, sh, (0.0, 0.0), child, child.is_some(), &off) {
+        super::winhits::record_all(w, gu, "menu    iuse", win.frame, &win.children);
         let [x, y, ..] = win.frame;
         gu.disabled_children("menu    iuse", x, y, &off, child);
         rects.push(win.frame);
@@ -1000,6 +1065,7 @@ fn draw_iuse(gu: &mut GameUi, w: &World, s: Sub, sw: f32, sh: f32) -> Vec<[f32; 
         && let Some(win) =
             gu.lobby_window_off("menu    sortyn", sw, sh, (0.0, 0.0), Some(if yes { 1 } else { 2 }), true, &[])
     {
+        super::winhits::record(w, "menu    sortyn", &win);
         rects.push(win.frame);
     }
     rects
@@ -1040,14 +1106,18 @@ fn use_entry(w: &mut World, c: u8, index: u8, id: u16) {
                 && gate_line(w, 0x77).is_none();
             if garden || status_gate(w, 0x7f) {
                 let targets = it.map_or(0x7f, |i| i.targets as u32);
-                super::target::open_sub(
+                if super::target::open_sub(
                     w,
                     targets,
                     super::target::SubThen::Item { container: c, index },
-                    None,
+                    Default::default(),
                     String::new(),
                     4,
-                );
+                ) && let Some(id) = w.inv.item(c, index)
+                {
+                    // FUN_101f4870 -> FUN_101f4b40: the item's area display.
+                    super::area::register(w, super::area::Of::Item(id));
+                }
             }
         }
     }
@@ -1107,7 +1177,7 @@ pub(super) fn free_slots(w: &World, c: u8) -> u32 {
 }
 
 /// LSB drops a 0x03A within 1 s of the last one and logs the player out at the 4th dropped (LIGHTLUGGAGE_BLOCK), so
-/// Auto-sort's sends wait out the second (ours: retail sends at once).
+/// on a private server Auto-sort's sends wait out the second (ours). A PlayOnline login sends at once, as retail.
 const SORT_GAP: f32 = 1.0;
 
 /// FUN_1021c5b0 / FUN_1021c680's reset of the view record's last free-slot count (+8).
@@ -1135,7 +1205,7 @@ pub(super) fn retail_auto_sort(w: &mut World, dt: f32) {
     }
     if w.game.get(0x9a) != 0 {
         if now < last && !w.sort_hold {
-            if w.sort_wait >= SORT_GAP {
+            if w.playonline || w.sort_wait >= SORT_GAP {
                 log::info!("items: Auto-sort, {last} -> {now} free");
                 auto_sort(w);
             } else {
@@ -1199,6 +1269,12 @@ pub(super) const SORT_SPACING: std::time::Duration = std::time::Duration::from_m
 /// 0x03A a second over every container), where retail drops it, so sorting several containers merges each; a
 /// container sorted again within SORT_SPACING sorts once that has passed (sort_due). Ours: retail sends every one.
 fn send_sort(w: &mut World, c: u8) {
+    // A PlayOnline login: no LSB spacing, but held for the gate (one 0x03A a second) like the private-server path, so a
+    // merged pane's containers (the modern view sorts each) all merge, one a second as retail's gate allows.
+    if w.playonline {
+        let _ = w.net.commands.send(NetCommand::PacketHeld { id: 0x03A, body: (c as u32).to_le_bytes().to_vec() });
+        return;
+    }
     let now = std::time::Instant::now();
     let Some(last) = w.sort_sent.get_mut(c as usize) else { return };
     if let Some(left) = last.and_then(|t| SORT_SPACING.checked_sub(now.duration_since(t))).filter(|d| !d.is_zero()) {
@@ -1302,6 +1378,7 @@ pub fn use_slot(w: &mut World, container: u8, index: u8, target: u32) {
     b[8..10].copy_from_slice(&tindex.to_le_bytes());
     b[10] = index;
     b[12..16].copy_from_slice(&(container as u32).to_le_bytes());
+    super::pending::on_out_item(w, u32::from(id), target);
     send(w, 0x037, b);
 }
 
@@ -1364,26 +1441,37 @@ pub fn draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> {
                 gu.bar_site(Owner::Items, x, y, h, list.rows.len(), VISIBLE_ROWS, list.scroll);
             }
             rects.extend(gu.window_rect("menu    inventor", sw, sh));
-            // itmsort2 beside the list (FUN_101f0600), focused or not; iuse sits on top of it.
+            if open
+                && let (Some(at), Some(r)) =
+                    (gu.window_xy("menu    inventor", sw, sh), gu.window_rect("menu    inventor", sw, sh))
+            {
+                super::winhits::record_layout(w, gu, "menu    inventor", at, r);
+            }
+            // itmsort2 beside the list (FUN_101f0600), focused or not; iuse sits on top of it. Manual in state 5 on a
+            // temporary item (manual_off) takes its state-4 sprite.
             if !*direct && sub.is_none() {
                 let sel = sort.map(|s| s.cursor);
-                rects.extend(
-                    gu.lobby_window_off("menu    itmsort2", sw, sh, (0.0, 0.0), sel, sel.is_some(), &[])
-                        .map(|w| w.frame),
-                );
-                if let Some(yes) = sort.and_then(|s| s.ask) {
-                    rects.extend(
-                        gu.lobby_window_off(
-                            "menu    sortyn",
-                            sw,
-                            sh,
-                            (0.0, 0.0),
-                            Some(if yes { 1 } else { 2 }),
-                            true,
-                            &[],
-                        )
-                        .map(|w| w.frame),
-                    );
+                let off: &[u16] = if manual_off(&shown, *scroll + *cursor) { &[2] } else { &[] };
+                if let Some(win) = gu.lobby_window_off("menu    itmsort2", sw, sh, (0.0, 0.0), sel, sel.is_some(), off)
+                {
+                    let [x, y, ..] = win.frame;
+                    gu.disabled_children("menu    itmsort2", x, y, off, sel);
+                    super::winhits::record_all(w, gu, "menu    itmsort2", win.frame, &win.children);
+                    rects.push(win.frame);
+                }
+                if let Some(yes) = sort.and_then(|s| s.ask)
+                    && let Some(win) = gu.lobby_window_off(
+                        "menu    sortyn",
+                        sw,
+                        sh,
+                        (0.0, 0.0),
+                        Some(if yes { 1 } else { 2 }),
+                        true,
+                        &[],
+                    )
+                {
+                    super::winhits::record(w, "menu    sortyn", &win);
+                    rects.push(win.frame);
                 }
             }
             if let Some(s) = sub {
@@ -1757,7 +1845,9 @@ fn store_key(w: &mut World, info: &ItemCache, key: egui::Key, page: bool, alt: b
                 w.sounds.push(Ui::Cursor as u32);
             }
             K::Enter if off.contains(&row) => w.sounds.push(Ui::Error as u32),
+            // The window's handler plays SE 0002 (+0x86) before menu_itmstora_fn_2 switches.
             K::Enter => {
+                w.sounds.push(Ui::Select as u32);
                 let c = stora_container(row);
                 if sw.bank_side {
                     (b.bank, b.scroll, b.cursor) = (c, 0, 0);
@@ -2102,6 +2192,11 @@ fn draw_storage(
             gu.bar_site(Owner::Bank, x, y, h, list.rows.len(), VISIBLE_ROWS, list.scroll);
         }
         rects.extend(gu.window_rect("menu    inventor", sw, sh));
+        if let (Some(at), Some(r)) =
+            (gu.window_xy("menu    inventor", sw, sh), gu.window_rect("menu    inventor", sw, sh))
+        {
+            super::winhits::record_layout(w, gu, "menu    inventor", at, r);
+        }
         return rects;
     }
     let inv = store_rows(w, b.side);
@@ -2174,9 +2269,16 @@ fn draw_storage(
         }
     }
     rects.extend(gu.window_rect("menu    bank", sw, sh));
+    if let (Some(at), Some(r)) = (gu.window_xy("menu    bank", sw, sh), gu.window_rect("menu    bank", sw, sh)) {
+        super::winhits::record_layout(w, gu, "menu    bank", at, r);
+    }
     if let Some(mut r) = gu.window_rect("menu    inventor", sw, sh) {
-        r[0] += BIN_LIST_X as f32 - gu.window_rect_x("menu    inventor");
+        let dx = BIN_LIST_X as f32 - gu.window_rect_x("menu    inventor");
+        r[0] += dx;
         rects.push(r);
+        if let Some((x, y)) = gu.window_xy("menu    inventor", sw, sh) {
+            super::winhits::record_layout(w, gu, "menu    inventor", (x + dx, y), r);
+        }
     }
     if b.bank != BIN {
         // itmsortw hides while itmstora is up (FUN_1015e6e0); itmstora's disabled rows take their dim sprites (kind 4).
@@ -2185,23 +2287,34 @@ fn draw_storage(
             if let Some(win) = gu.lobby_window_off("menu    itmstora", sw, sh, (0.0, 0.0), Some(row), true, &off) {
                 let [x, y, ..] = win.frame;
                 gu.disabled_children("menu    itmstora", x, y, &off, Some(row));
+                super::winhits::record_all(w, gu, "menu    itmstora", win.frame, &win.children);
                 rects.push(win.frame);
             }
         } else {
             let sel = b.sortw.map(|s| s.cursor);
-            rects.extend(
-                gu.lobby_window_off("menu    itmsortw", sw, sh, (0.0, 0.0), sel, sel.is_some(), &[]).map(|x| x.frame),
-            );
-            if let Some(yes) = b.sortw.and_then(|s| s.ask) {
-                rects.extend(
+            if let Some(win) = gu.lobby_window_off("menu    itmsortw", sw, sh, (0.0, 0.0), sel, sel.is_some(), &[]) {
+                super::winhits::record(w, "menu    itmsortw", &win);
+                rects.push(win.frame);
+            }
+            if let Some(yes) = b.sortw.and_then(|s| s.ask)
+                && let Some(win) =
                     gu.lobby_window_off("menu    sortyn", sw, sh, (0.0, 0.0), Some(if yes { 1 } else { 2 }), true, &[])
-                        .map(|x| x.frame),
-                );
+            {
+                super::winhits::record(w, "menu    sortyn", &win);
+                rects.push(win.frame);
             }
         }
     }
     if let Some(q) = b.qty
-        && let Some(win) = gu.lobby_window_off("menu    itemctrl", sw, sh, (0.0, 0.0), Some(1), true, &[])
+        && let Some(win) = gu.lobby_window_off(
+            "menu    itemctrl",
+            sw,
+            sh,
+            (0.0, 0.0),
+            Some(super::winhits::ctr_cursor(w, gu, "menu    itemctrl")),
+            true,
+            &[],
+        )
     {
         super::winhits::record(w, "menu    itemctrl", &win);
         rects.push(win.frame);
@@ -2241,46 +2354,146 @@ fn draw_count(gu: &mut GameUi, n: usize, size: u8, sw: f32, sh: f32) {
     gu.shape_text(&(size.saturating_sub(1)).to_string(), x1 - 1.0, y1 - 16.0, white, true);
 }
 
-/// Mouse on the item list: hover moves the cursor, a click on the highlighted row acts as Enter.
-pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), moved: bool, clicked: bool, right: bool) {
+/// Mouse on the item windows. Only the focused window takes it (FUN_101267f0 hit-tests the active window alone): the
+/// item list and the storage view's lists by the list base (winhits::list), the windows over them (iuse, sortyn,
+/// itmsort2, itmsortw, itmstora) as generic windows, itemctrl by winhits::ctr.
+pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
+    // The yes / no prompt (comyn) over the list has the focus, so the mouse (FUN_101267f0 tests the focused window only).
+    if w.confirm.is_some() {
+        return;
+    }
     if matches!(w.win, Some(Win::Equip(_))) {
-        super::equipwin::pointer(w, gu, sw, sh, p, moved, clicked);
+        super::equipwin::pointer(w, gu, sw, sh, p, clicked);
         return;
     }
-    // The bin view's count (itemctrl) by winhits::ctr.
-    if matches!(&w.win, Some(Win::Items { store: Some(b), .. }) if b.qty.is_some()) {
-        super::winhits::ctr(w, gu, "menu    itemctrl", p, clicked, right, |w, _, k| {
-            key(w, k, false, false, false);
-        });
-        return;
-    }
-    // The bin view moves the list; its mouse handling (hover messages 3 / 4) is not done.
-    if matches!(w.win, Some(Win::Items { store: Some(_), .. })) {
-        return;
-    }
-    let Some(r) = gu.window_rect("menu    inventor", sw, sh) else { return };
-    let row = ((p.1 - r[1] - 4.0) / ROW_PITCH).floor();
-    let inside = p.0 >= r[0]
-        && p.0 < r[0] + r[2]
-        && p.1 >= r[1]
-        && p.1 < r[1] + r[3]
-        && row >= 0.0
-        && (row as usize) < VISIBLE_ROWS;
-    if inside && matches!(w.win, Some(Win::Items { .. })) {
-        gu.hover.set(true);
-    }
-    if !inside || !(moved || clicked) {
-        return;
-    }
-    let row = row as usize;
-    let (cur, enter) = match &mut w.win {
-        Some(Win::Items { cursor, .. }) => (cursor, true),
-        _ => return,
+    let keys = |w: &mut World, _: &GameUi, k: egui::Key| {
+        key(w, k, false, false, false);
     };
-    let same = *cur == row;
-    *cur = row;
-    if clicked && same && enter {
-        key(w, egui::Key::Enter, false, false, false);
+    if let Some(Win::Items { store: Some(b), scroll, cursor, .. }) = &w.win {
+        let (b, scroll, cursor) = (*b, *scroll, *cursor);
+        store_pointer(w, gu, b, (scroll, cursor), p, clicked, right);
+        return;
+    }
+    // The windows over the list have the mouse, the list none: iuse (FUN_101f4970: messages 5 / 6 only), sortyn
+    // (FUN_10223ec0: Enter on child 1 Yes, 2 No; Escape No) and itmsort2 (FUN_101f5020: message 5 on 1 Auto, 2 Manual,
+    // 3 the bin; 6 / 8 close) as generic windows.
+    match &w.win {
+        Some(Win::Items { sub: Some(Sub::Use { child, .. }), .. }) => {
+            let set = |w: &mut World, id: u16| {
+                if let Some(Win::Items { sub: Some(Sub::Use { child, .. }), .. }) = &mut w.win {
+                    *child = id;
+                }
+            };
+            super::winhits::generic(w, gu, "menu    iuse", *child, 1..=2, p, clicked, right, set, keys);
+            return;
+        }
+        Some(Win::Items { sub: Some(Sub::Drop { yes, .. }), .. }) => {
+            let set = |w: &mut World, id: u16| {
+                if let Some(Win::Items { sub: Some(Sub::Drop { yes, .. }), .. }) = &mut w.win {
+                    *yes = id == 1;
+                }
+            };
+            super::winhits::generic(w, gu, "menu    sortyn", 2 - *yes as u16, 1..=2, p, clicked, right, set, keys);
+            return;
+        }
+        Some(Win::Items { sort: Some(SortWin { ask: Some(yes), .. }), .. }) => {
+            let set = |w: &mut World, id: u16| {
+                if let Some(Win::Items { sort: Some(s), .. }) = &mut w.win {
+                    s.ask = Some(id == 1);
+                }
+            };
+            super::winhits::generic(w, gu, "menu    sortyn", 2 - *yes as u16, 1..=2, p, clicked, right, set, keys);
+            return;
+        }
+        Some(Win::Items { sort: Some(SortWin { cursor, .. }), .. }) => {
+            let set = |w: &mut World, id: u16| {
+                if let Some(Win::Items { sort: Some(s), .. }) = &mut w.win {
+                    s.cursor = id;
+                }
+            };
+            super::winhits::generic(w, gu, "menu    itmsort2", *cursor, 1..=3, p, clicked, right, set, keys);
+            return;
+        }
+        _ => {}
+    }
+    let Some(Win::Items { scroll, cursor, direct, .. }) = &w.win else { return };
+    let (count, top, child) = (listed(w, *direct).len(), *scroll, *cursor as u16 + 1);
+    let set = |w: &mut World, id: u16| {
+        if let Some(Win::Items { cursor, .. }) = &mut w.win {
+            *cursor = id as usize - 1;
+        }
+    };
+    let rows = 1..=VISIBLE_ROWS as u16;
+    super::winhits::list(w, gu, "menu    inventor", child, (count, top), rows, p, clicked, right, set, keys);
+}
+
+/// The mouse on the storage view's focused window: itemctrl (winhits::ctr), sortyn, itmstora and itmsortw (generic
+/// windows; itmstora's rows in state 5 take the cursor too, without the hand), or the focused list, "menu    bank" or
+/// the inventory side's "menu    inventor" (the list base; win_bank_v58 0x101de150 / FUN_101f4180 pass message 9 to
+/// the view's handlers FUN_101dcc60 / FUN_101dd4a0, which do nothing with it).
+fn store_pointer(
+    w: &mut World,
+    gu: &GameUi,
+    b: Storage,
+    (scroll, cursor): (usize, usize),
+    p: (f32, f32),
+    clicked: bool,
+    right: bool,
+) {
+    let keys = |w: &mut World, _: &GameUi, k: egui::Key| {
+        key(w, k, false, false, false);
+    };
+    let with = |f: fn(&mut Storage, u16)| {
+        move |w: &mut World, id: u16| {
+            if let Some(Win::Items { store: Some(b), .. }) = &mut w.win {
+                f(b, id);
+            }
+        }
+    };
+    if b.qty.is_some() {
+        super::winhits::ctr(w, gu, "menu    itemctrl", p, clicked, right, keys);
+        return;
+    }
+    if let Some(row) = b.stora {
+        let set = with(|b, id| b.stora = Some(id));
+        super::winhits::generic(w, gu, "menu    itmstora", row, 1..=16, p, clicked, right, set, keys);
+        return;
+    }
+    if let Some(sw) = b.sortw {
+        if let Some(yes) = sw.ask {
+            let set = with(|b, id| {
+                if let Some(s) = b.sortw.as_mut() {
+                    s.ask = Some(id == 1);
+                }
+            });
+            super::winhits::generic(w, gu, "menu    sortyn", 2 - yes as u16, 1..=2, p, clicked, right, set, keys);
+        } else {
+            let set = with(|b, id| {
+                if let Some(s) = b.sortw.as_mut() {
+                    s.cursor = id;
+                }
+            });
+            super::winhits::generic(w, gu, "menu    itmsortw", sw.cursor, 1..=3, p, clicked, right, set, keys);
+        }
+        return;
+    }
+    let rows = 1..=VISIBLE_ROWS as u16;
+    if b.on_bank || b.read_only {
+        // The container's side ("menu    bank"; read-only, the container alone in the item list).
+        let name = if b.read_only { "menu    inventor" } else { "menu    bank" };
+        let count = store_rows(w, b.bank).len();
+        let set = with(|b, id| b.cursor = id as usize - 1);
+        let at = (count, b.scroll);
+        super::winhits::list(w, gu, name, b.cursor as u16 + 1, at, rows, p, clicked, right, set, keys);
+    } else {
+        let count = store_rows(w, b.side).len();
+        let set = |w: &mut World, id: u16| {
+            if let Some(Win::Items { cursor, .. }) = &mut w.win {
+                *cursor = id as usize - 1;
+            }
+        };
+        let at = (count, scroll);
+        super::winhits::list(w, gu, "menu    inventor", cursor as u16 + 1, at, rows, p, clicked, right, set, keys);
     }
 }
 
@@ -2368,6 +2581,29 @@ mod charged_tests {
 }
 
 #[cfg(test)]
+mod view_tests {
+    /// FUN_1021c210's upkeep: new and replaced slots go to the end of every view, a count change stays, an emptied slot
+    /// leaves; FUN_1021c7e0(0, 3, ..) puts view 3 back in slot order.
+    #[test]
+    fn upkeep_appends_and_rebuild_restores_slot_order() {
+        let mut inv = super::Inventory::default();
+        for (i, id) in [(1, 572), (2, 573), (3, 4096)] {
+            inv.set(9, i, id, 1);
+        }
+        inv.set(9, 1, 2235, 1);
+        inv.set(9, 2, 573, 5);
+        inv.set(9, 5, 574, 1);
+        inv.set(9, 3, 0, 0);
+        let order = |inv: &super::Inventory| inv.viewed3(9).iter().map(|s| s.index).collect::<Vec<_>>();
+        assert_eq!(order(&inv), [2, 1, 5]);
+        assert_eq!(inv.order[&9], [2, 1, 5]);
+        inv.rebuild_view3(9);
+        assert_eq!(order(&inv), [1, 2, 5]);
+        assert_eq!(inv.order[&9], [2, 1, 5]);
+    }
+}
+
+#[cfg(test)]
 mod order_tests {
     use super::Inventory;
 
@@ -2434,5 +2670,27 @@ mod order_tests {
         assert!(sorts(40, 40, true));
         assert!(!sorts(40, 40, false));
         assert!(!sorts(40, 41, false));
+    }
+
+    /// Zone-in keeps view 3 with the main view: an unchanged slot resent out of order keeps its row, a replaced one
+    /// goes last, and a slot the resend leaves empty goes at the settle.
+    #[test]
+    fn view3_survives_the_zone_resend() {
+        let mut inv = Inventory::default();
+        for (i, id) in [(3u8, 4096u16), (8, 4097), (5, 4098)] {
+            inv.set(2, i, id, 1);
+        }
+        inv.rebuild_view3(2);
+        // Slot 3 replaced: it goes last.
+        inv.set(2, 3, 4099, 1);
+        assert_eq!(inv.view3[&2], [5, 8, 3]);
+        // The zone reset carries the views; the resend comes in slot order, slot 5 left empty.
+        inv.zone_reset();
+        assert!(inv.slots.is_empty());
+        inv.set(2, 3, 4099, 1);
+        inv.set(2, 8, 4097, 1);
+        assert_eq!(inv.view3[&2], [5, 8, 3]);
+        inv.prune_order(1 << 2);
+        assert_eq!(inv.view3[&2], [8, 3]);
     }
 }

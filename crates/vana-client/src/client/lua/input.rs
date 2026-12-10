@@ -329,14 +329,21 @@ pub(super) struct State {
     hud_press: Option<HudPress>,
     /// The pointer is over a window or panel (egui's, last frame): HUD elements under it take no press or hover.
     pub over_ui: bool,
+    /// A game window or a classic mod window drawn over the HUD under the pointer (last frame): a HUD drag released
+    /// there drops on nothing under it.
+    pub hud_covered: bool,
     /// The HUD element under the pointer (one with a handler or a tip) and since when.
     pub hud_hover: Option<(String, String, std::time::Instant)>,
     /// The game controller: buttons held (bits by PAD_BUTTONS' order), those a mod took, sticks and triggers
-    /// (lx, ly, rx, ry -1..1 up positive, lt, rt 0..1), and whether one plays.
+    /// (lx, ly, rx, ry -1..1 up positive, lt, rt 0..1), and whether one plays; the sticks as the button settings map
+    /// them (movement X / Y, camera X / Y, the game's sense: down positive) and the buttons of the confirm, cancel
+    /// and menu slots (client/gamepad.rs Frame::mapped, slots).
     pad: u32,
     pad_taken: u32,
     pad_axes: [f32; 6],
     pad_on: bool,
+    pad_mapped: [f32; 4],
+    pad_slots: [Option<u8>; 3],
 }
 
 /// The pad's buttons by the gamepad module's numbers (client/gamepad.rs VIRTUAL): the names mods see.
@@ -557,7 +564,9 @@ pub(super) fn hud_release(host: &mut super::Host, button: MouseButton) {
         return;
     }
     let canvas = host.drag_release(&m, &id, at.0, at.1, None);
-    let over = if canvas.is_none() { super::hud::drop_target(host, &m, &id, at.0, at.1) } else { None };
+    // A window over the HUD there (a modern panel, a game window, another mod's window) hides the elements under it.
+    let hidden = st.borrow().over_ui || st.borrow().hud_covered;
+    let over = if canvas.is_none() && !hidden { super::hud::drop_target(host, &m, &id, at.0, at.1) } else { None };
     let mut e = hud_event("drag_end", button, at, start);
     e["over"] = over.clone().into();
     host.hud_events.push((m.clone(), id.clone(), e));
@@ -675,8 +684,14 @@ fn filter_list(w: &mut World, kind: Filters, mut e: serde_json::Value, taken: bo
 
 /// The game controller this frame, before the game reads it (client/gamepad.rs): `buttons` held (its numbers), the
 /// sticks and triggers. Each button's press and release goes through the mods' pad filters; the buttons a mod took
-/// on their press are returned, for the game not to see until they come up.
-pub(in crate::client) fn pad_filter(w: &mut World, buttons: &[u8], axes: [f32; 6], on: bool) -> Vec<u8> {
+/// on their press are returned, for the game not to see until they come up, with the sticks mods took
+/// (input.take_sticks).
+pub(in crate::client) fn pad_filter(
+    w: &mut World,
+    buttons: &[u8],
+    axes: [f32; 6],
+    on: bool,
+) -> super::super::gamepad::Taken {
     let st = w.lua.input.clone();
     let now = buttons.iter().filter(|&&b| (b as usize) < PAD_BUTTONS.len()).fold(0u32, |m, &b| m | 1 << b);
     let (prev, mut taken) = {
@@ -706,7 +721,26 @@ pub(in crate::client) fn pad_filter(w: &mut World, buttons: &[u8], axes: [f32; 6
     }
     taken &= now;
     st.borrow_mut().pad_taken = taken;
-    (0..PAD_BUTTONS.len() as u8).filter(|&b| taken & 1 << b != 0).collect()
+    let mut sticks = [false; 2];
+    if on {
+        for vm in w.lua.vms.iter().filter(|v| v.suspended.is_none()) {
+            let st = vm.st.borrow();
+            if st.granted.iter().any(|g| g == "input.capture") {
+                sticks = [sticks[0] || st.sticks_taken[0], sticks[1] || st.sticks_taken[1]];
+            }
+        }
+    }
+    super::super::gamepad::Taken {
+        buttons: (0..PAD_BUTTONS.len() as u8).filter(|&b| taken & 1 << b != 0).collect(),
+        sticks,
+    }
+}
+
+/// The frame's sticks as the button settings map them and the buttons of the confirm, cancel and menu slots
+/// (client/gamepad.rs Frame), for input.pad.
+pub(in crate::client) fn pad_mapped(w: &mut World, mapped: [f32; 4], slots: [Option<u8>; 3]) {
+    let mut s = w.lua.input.borrow_mut();
+    (s.pad_mapped, s.pad_slots) = (mapped, slots);
 }
 
 /// The first running mod's bind for this key edge (load order): queued for the mod phase.
@@ -825,7 +859,26 @@ pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
             for (k, name) in ["lx", "ly", "rx", "ry", "lt", "rt"].iter().enumerate() {
                 out.set(*name, s.pad_axes[k])?;
             }
+            // The game's Y is down positive: up positive here, as lx .. ry.
+            for (k, name) in ["move_x", "move_y", "cam_x", "cam_y"].iter().enumerate() {
+                out.set(*name, if k % 2 == 1 { -s.pad_mapped[k] } else { s.pad_mapped[k] })?;
+            }
+            let map = lua.create_table()?;
+            for (k, name) in ["confirm", "cancel", "menu"].iter().enumerate() {
+                if let Some(b) = s.pad_slots[k].and_then(|b| PAD_BUTTONS.get(b as usize)) {
+                    map.set(*name, *b)?;
+                }
+            }
+            out.set("map", map)?;
             Ok(out)
+        })?,
+    )?;
+    t.set(
+        "take_sticks",
+        lua.create_function(|lua, (movement, camera): (bool, bool)| {
+            need(lua, "input.capture")?;
+            super::api::state(lua).borrow_mut().sticks_taken = [movement, camera];
+            Ok(())
         })?,
     )?;
     t.set(
@@ -976,6 +1029,60 @@ pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
             Ok(out)
         })?,
     )?;
+    // binds.users(key): what else takes the combination: the game's key functions, other mods' binds, the client's.
+    binds.set(
+        "users",
+        lua.create_function(|lua, key: String| {
+            let Some(c) = Combo::parse(&key) else {
+                return Err(mlua::Error::runtime(format!("{key:?} is not a key combination")));
+            };
+            let me = super::api::mod_id(lua)?;
+            let info = lua
+                .app_data_ref::<std::rc::Rc<std::cell::RefCell<super::state::FrameInfo>>>()
+                .map(|i| i.clone())
+                .unwrap_or_default();
+            let out = lua.create_table()?;
+            let push = |kind: &str, name: String| -> mlua::Result<()> {
+                let t = lua.create_table()?;
+                t.set("kind", kind)?;
+                t.set("name", name)?;
+                out.push(t)
+            };
+            let f = info.borrow();
+            if let Some(dik) = super::super::input::dik(c.key) {
+                let mut names: Vec<String> = Vec::new();
+                // Only the field's functions: what else the key does in windows and lists is not a clash.
+                for id in super::super::input::functions_on(&f.game_keys, dik, c.ctrl, c.alt, c.shift) {
+                    if let Some(n) = super::super::input::function_name(id)
+                        && !names.contains(&n)
+                    {
+                        names.push(n);
+                    }
+                }
+                for n in names {
+                    push("game", n)?;
+                }
+            }
+            let mut mods: Vec<&str> = Vec::new();
+            for (m, b) in &f.all_binds {
+                if *m != me && *b == c && !mods.contains(&m.as_str()) {
+                    mods.push(m);
+                }
+            }
+            for m in mods {
+                push("mod", m.to_string())?;
+            }
+            // The client's own keys.
+            let plain = !c.ctrl && !c.alt && !c.shift && !c.win;
+            if plain && c.key == K::F12 {
+                push("client", "the debug overlay (F12)".into())?;
+            }
+            if c.ctrl && c.alt && c.shift && c.key == K::KeyV {
+                push("client", "LAN voice chat".into())?;
+            }
+            Ok(out)
+        })?,
+    )?;
     g.set("binds", binds)?;
 
     let chat: mlua::Table = g.get("chat")?;
@@ -985,7 +1092,7 @@ pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
             let w = super::api::world(lua)?;
             let out = lua.create_table()?;
             out.set("open", w.typing)?;
-            out.set("text", if w.typing { w.chat_input.as_str() } else { "" })?;
+            out.set("text", if w.typing { crate::dat::font::latin_text(&w.chat_input) } else { String::new() })?;
             Ok(out)
         })?,
     )?;

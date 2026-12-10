@@ -1,15 +1,16 @@
+use crate::lock::Locked;
+use crate::{
+    actorshot, audio, cabx, client, clothshot, combatshot, config, creatorshot, dat, dialogshot, enhanced, event_vm,
+    eventdump, flashshot, fx, gamecfg, grass, grasslib, grassmap, install, inventory, invitems, invshot, itemshot,
+    lock, material, modpack, motion, motionq, mpeg1, net, patch, poldic, render, secret, sounddump, texpack, uishot,
+    voice,
+};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-
-use crate::{
-    audio, cabx, client, clothshot, combatshot, config, creatorshot, dat, dialogshot, event_vm, eventdump, flashshot,
-    fx, gamecfg, install, invshot, itemshot, modpack, motion, motionq, mpeg1, net, patch, poldic, render, secret,
-    sounddump, texpack, uishot, voice,
-};
 
 #[derive(Parser)]
 #[command(version, about = "Native FINAL FANTASY XI installer and client")]
@@ -84,6 +85,17 @@ enum Cmd {
         file: Option<String>,
         #[arg(long)]
         to: Option<PathBuf>,
+    },
+    /// The retail FFXiMain.dll's checksum and version (the PlayOnline lobby's 0x26), and whether this client knows the
+    /// build (assets/known-builds.txt). The current one from the patch server, or --dll's (then --version names it).
+    /// With --write FILE a new build is added to that known-builds file.
+    KnownBuild {
+        #[arg(long)]
+        dll: Option<PathBuf>,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        write: Option<PathBuf>,
     },
     /// Trust a server's new TLS certificate: forget what is pinned for HOST (every port, or --port), so the next
     /// connection pins the certificate it is sent. With --fingerprint and --port, pin that key's SHA-256 instead.
@@ -298,6 +310,20 @@ enum Cmd {
         #[arg(long)]
         redo: Option<PathBuf>,
     },
+    /// The material pack (material.rs) from generated normal / roughness / metal maps for tex-export's images.
+    MatPack {
+        /// The tex-export folder (its manifest.tsv).
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The maps: `<key>.n.png`, `<key>.r.png`, `<key>.m.png`.
+        #[arg(long)]
+        maps: PathBuf,
+        /// A tex-pack folder whose copies are indexed too.
+        #[arg(long)]
+        hd: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Install a pack archive into `root` as Settings > Mods does, to check a pack before publishing it.
     ModInstall {
         #[arg(long)]
@@ -412,6 +438,20 @@ enum Cmd {
         #[arg(long, default_value_t = 720)]
         height: u32,
     },
+    /// Where Enhanced Graphics' grass would grow in zones (grass.rs), from above: grass-ZONE.png in --out-dir.
+    GrassMap {
+        /// Scene numbers (as zone-shot's).
+        #[arg(required = true)]
+        zones: Vec<u32>,
+        /// The share of the places shown, 0 to 1.
+        #[arg(long, default_value_t = 0.5)]
+        density: f32,
+        /// Dry grass counts too, whatever the zone.
+        #[arg(long)]
+        dry: bool,
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
     /// A GPU-skinned Hume in a zone at an hour with the target flash at k 0 / 0.5 / 1 (flash_k*.png in --out-dir).
     FlashShot {
         #[arg(long, default_value_t = 101)]
@@ -441,6 +481,61 @@ enum Cmd {
         steps: u32,
         #[arg(long)]
         out_dir: PathBuf,
+    },
+    /// A posed character in a zone at an hour from camera presets, one PNG each (actorshot.rs): the Enhanced
+    /// Graphics before / after renders. FFXI_EG_<KEY>=N sets a value (FFXI_EG_SHADOWS=2), gated by the adapter as in
+    /// the client; FFXI_EG_GATED gates any adapter. Files are CASE_PLACE_HHMM_CAMERA.png (HHMMSS for the whole run
+    /// when any hour lies between whole minutes, -N on hours that would share a name).
+    ActorShot {
+        /// Cases, comma separated: hume-hat, galka-sword, mithra-hair, all, or model-N (an NPC / monster model id).
+        #[arg(long, value_delimiter = ',', default_value = "all")]
+        case: Vec<String>,
+        /// markets (Bastok Markets) or mog (Bastok's Mog House).
+        #[arg(long, default_value = "markets")]
+        place: String,
+        /// The scene (zone number) in place of the place's; needs --pos. Files are named zoneN in place of the place.
+        #[arg(long)]
+        zone: Option<u32>,
+        /// Vana'diel hours, comma separated (default: the place's: markets 9, 12, 16.5).
+        #[arg(long, value_delimiter = ',')]
+        hour: Vec<f32>,
+        /// Cameras, comma separated: front, side, back, close, high, wide, far, or all.
+        #[arg(long, value_delimiter = ',', default_value = "all")]
+        camera: Vec<String>,
+        /// The feet in place of the place's (world x, y, z; settled onto the floor).
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        pos: Option<Vec<f32>>,
+        /// Facing in degrees about y in place of the place's.
+        #[arg(long, allow_hyphen_values = true)]
+        yaw: Option<f32>,
+        #[arg(long, default_value = "suny")]
+        weather: String,
+        /// A lamp, forward,right,up of the feet in yalms (repeat for more).
+        #[arg(long, allow_hyphen_values = true)]
+        lamp: Vec<String>,
+        /// The other cases stand around the one drawn.
+        #[arg(long)]
+        group: bool,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 1600)]
+        width: u32,
+        #[arg(long, default_value_t = 900)]
+        height: u32,
+        /// Run the zone's effects this many ticks first: its data lights light the scene and cast lamp shadows.
+        #[arg(long)]
+        effects: Option<u32>,
+        /// Walk from x0,z0 to x1,z1 (world) over --frames frames at --fps, the camera following; one PNG a frame. With
+        /// --group the others stand still around the start.
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        walk: Option<Vec<f32>>,
+        /// A prop: an NPC / monster model standing still, id,x,z[,yaw degrees] (world; repeat for more).
+        #[arg(long, allow_hyphen_values = true)]
+        prop: Vec<String>,
+        #[arg(long, default_value_t = 120)]
+        frames: u32,
+        #[arg(long, default_value_t = 60.0)]
+        fps: f32,
     },
     /// Replay LSB-built 0x028 / 0x029 / 0x02D packets into the chat log, with the action menu, to a PNG.
     CombatShot {
@@ -600,6 +695,12 @@ enum Cmd {
         /// The panels, the menu and an edge window in a border style: pack, hairline, gilt, corners, shadow.
         #[arg(long)]
         borders: Option<String>,
+        /// A theme by name (Bronze, Neon, or one in the themes folder).
+        #[arg(long)]
+        theme: Option<String>,
+        /// The layout editor over the panels.
+        #[arg(long)]
+        edit: bool,
         /// The windows' background opacity (config modern_opacity).
         #[arg(long, default_value_t = 0.85)]
         opacity: f32,
@@ -609,7 +710,8 @@ enum Cmd {
         /// The UI Modes editor (the mode presets).
         #[arg(long)]
         modes: bool,
-        /// The Settings window searching "shadow" (our settings; retail's need the game's layouts).
+        /// The Settings window searching "shadow" (our settings; retail's need the game's layouts). FFXI_SHOT_PAGE=<name>
+        /// shows a page instead; FFXI_EG_GATED as on an adapter without Enhanced Graphics.
         #[arg(long)]
         settings: bool,
         /// Ours: the GM window with a level 5 GM's sample commands.
@@ -633,6 +735,9 @@ enum Cmd {
         /// Title rows with long notes: the Commands window on long target names, a target with a long name.
         #[arg(long)]
         titles: bool,
+        /// Edge windows held by the top edge under the top bar: one open, one folded.
+        #[arg(long)]
+        top_edge: bool,
     },
     /// Disassemble a zone's event scripts (event DAT), with dialogue text inlined.
     EventDump {
@@ -1231,6 +1336,9 @@ impl std::io::Write for Tee {
 }
 
 pub fn entry() -> Result<()> {
+    // A `dlss` build: where NGX looks for the downloaded DLSS runtime (render/upscale/dlss.rs), set while the process
+    // has one thread.
+    render::upscale::dlss::point_ngx_at_data();
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Console::AttachConsole(windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS);
@@ -1272,6 +1380,13 @@ pub fn entry() -> Result<()> {
     #[cfg(not(target_os = "android"))]
     log.init();
     log::info!("vana-client starting");
+    // FFXI_MATERIAL_MAPS: the offscreen tools load the material pack (material.rs); play follows Settings.
+    if std::env::var_os("FFXI_MATERIAL_MAPS").is_some() {
+        material::set_enabled(true);
+    }
+    // The process's language, as retail's global DAT_10457bd8 +8 that PlayOnline fills before the game starts: every
+    // language file, menu library and per-language rule reads it from here on.
+    dat::lang::set(config::Config::load().client_language());
     let Some(cmd) = cli.cmd else {
         return client::run(config::Config::load(), client::Drive::default());
     };
@@ -1312,6 +1427,39 @@ pub fn entry() -> Result<()> {
                 ..Default::default()
             };
             client::run(config::Config::load(), drive)
+        }
+        Cmd::KnownBuild { dll, version, write } => {
+            let (bytes, version) = match dll {
+                Some(p) => {
+                    let v = version.ok_or_else(|| anyhow::anyhow!("--dll needs --version"))?;
+                    (std::fs::read(&p)?, v)
+                }
+                None => {
+                    // In memory: nothing on disk is written or replaced. The version is the release the patch
+                    // server is on (what PlayOnline sign-in sends with this DLL), not the DLL's own stamp.
+                    let f = patch::fetch_current("FFXiMain.dll")?;
+                    (f.data, version.unwrap_or(f.release))
+                }
+            };
+            if patch::version_key(&version).is_none() {
+                anyhow::bail!("version {version:?} is not DATE_N");
+            }
+            let sum = net::lobby::ffximain_checksum(&bytes);
+            let known = net::lobby::known_builds().iter().any(|b| b.0 == sum);
+            println!("{sum:08X} {version} {}", if known { "known" } else { "new" });
+            if let Some(path) = write {
+                let text = std::fs::read_to_string(&path)?;
+                if !net::lobby::parse_known_builds(&text)?.iter().any(|b| b.0 == sum) {
+                    let mut text = text;
+                    if !text.is_empty() && !text.ends_with('\n') {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("{sum:08X} {version}\n"));
+                    std::fs::write(&path, text)?;
+                    println!("added to {}", path.display());
+                }
+            }
+            Ok(())
         }
         Cmd::Update { dry_run, data_only, full, connections, file, to } => {
             if let Some(f) = file {
@@ -1460,11 +1608,11 @@ pub fn entry() -> Result<()> {
             let (s, c) = yaw.to_radians().sin_cos();
             let eye = centre + glam::Vec3::new(s, 0.0, c) * size * 1.6;
             let camera = render::Camera {
+                jitter: glam::Vec2::ZERO,
                 eye,
                 target: centre,
                 up: glam::Vec3::NEG_Y,
                 fov_y: 40f32.to_radians(),
-                ..Default::default()
             };
             render::character::render_png(&ch, &mesh, &camera, 600, 800, &out)?;
             println!("bounds {} .. {}; wrote {}", mesh.min, mesh.max, out.display());
@@ -1481,6 +1629,8 @@ pub fn entry() -> Result<()> {
             font_strong,
             rows,
             borders,
+            theme,
+            edit,
             opacity,
             kit,
             alliance,
@@ -1488,6 +1638,7 @@ pub fn entry() -> Result<()> {
             favs,
             modes,
             titles,
+            top_edge,
             settings,
             gm,
             controller,
@@ -1506,6 +1657,8 @@ pub fn entry() -> Result<()> {
                     list,
                     rows,
                     borders,
+                    theme,
+                    edit,
                     opacity,
                     kit,
                     alliance,
@@ -1513,6 +1666,7 @@ pub fn entry() -> Result<()> {
                     favs,
                     modes,
                     titles,
+                    top_edge,
                     settings,
                     gm,
                     controller,
@@ -1660,22 +1814,25 @@ pub fn entry() -> Result<()> {
             let keys = dat::zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir()))?)?;
             let file = index.read(dat::zone::file_id(zone))?;
             let mut scene = dat::zone::load_scene(&keys, &file)?;
-            // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zone 182.
-            let bump = cfg.tool("0017") != 0 && zone != 182;
+            // Config 0017 (FUN_10171360 / FUN_101720a0): the bump maps, never in zones 182, 723 and 742.
+            let bump = render::bump_lighting(cfg.tool("0017"), zone as u32);
             if bump {
                 scene.bumps = dat::bump::parse(&index.read(dat::bump::file_id(zone)).unwrap_or_default());
                 println!("{} bump maps", scene.bumps.len());
             }
+            let sky = dat::weather::Sky::of_zone_file(&file);
             let lighting = match hour {
                 Some(h) => {
+                    // The zone's `@ini` may fix the sky time or tilt the sun (Escha, Reisenjima).
+                    let m = sky.minute(h * 60.0);
                     // A scene with no weather data takes retail's default env (as the client).
                     let w = dat::weather::ZoneWeather::parse(&file)
                         .ok()
-                        .filter(|w| w.at(&weather, h * 60.0).is_some())
+                        .filter(|w| w.at(&weather, m).is_some())
                         .unwrap_or_else(dat::weather::ZoneWeather::retail_default);
-                    let env = w.at(&weather, h * 60.0).ok_or_else(|| anyhow::anyhow!("zone {zone} has no env"))?;
-                    println!("weather {weather} at {h:.2} h: {env:?}");
-                    Some(dat::weather::Lighting::from_env(&env, h * 60.0))
+                    let env = w.at(&weather, m).ok_or_else(|| anyhow::anyhow!("zone {zone} has no env"))?;
+                    println!("weather {weather} at {:.2} h, tilt {}: {env:?}", m / 60.0, sky.tilt);
+                    Some(dat::weather::Lighting::from_env_k(&env, m, sky.tilt, 1.0))
                 }
                 None => None,
             };
@@ -1703,7 +1860,7 @@ pub fn entry() -> Result<()> {
                 (Some(e), Some(t)) => (v3(e), v3(t), Vec3::NEG_Y),
                 _ => (centre + Vec3::new(0.0, -(hi - lo).max_element() * 0.9, 0.01), centre, Vec3::Z),
             };
-            let camera = render::Camera { eye, target, up, fov_y: 60f32.to_radians(), ..Default::default() };
+            let camera = render::Camera { jitter: glam::Vec2::ZERO, eye, target, up, fov_y: 60f32.to_radians() };
             let sub_file = sub.map(|id| index.read(dat::zone::file_id(id)).map(|f| (id, f))).transpose()?;
             let sub_scene =
                 sub_file.as_ref().map(|(id, f)| dat::zone::load_scene(&keys, f).map(|s| (*id, s))).transpose()?;
@@ -1730,8 +1887,10 @@ pub fn entry() -> Result<()> {
                     dat::zone::SWAY_TAGS.iter().position(|t| *t == weather),
                 );
                 r.bump_mode = bump;
-                // FFXI_SMOOTH_LIGHTS: Settings' Light Shading Smooth (ours) in place of retail's per-vertex lights.
+                // FFXI_SMOOTH_LIGHTS: Enhanced Graphics' per-pixel lights (Lighting Enhanced, ours) in place of retail's per-vertex lights.
                 r.smooth_lights = std::env::var_os("FFXI_SMOOTH_LIGHTS").is_some();
+                r.material_maps = crate::material::available();
+                r.material_strength = crate::material::env_strength();
                 if let Some(v) = voyage_v {
                     r.voyage = v;
                 }
@@ -1751,6 +1910,38 @@ pub fn entry() -> Result<()> {
                     );
                     r.set_camera_list(gpu, list, unlimited.then_some(d));
                 }
+                // FFXI_EG_GRASS=1..3: Enhanced Graphics' Grass, all in reach built first.
+                let caps = enhanced::Caps::detect(&gpu.adapter.get_info());
+                let eg = enhanced::Enhanced::from_env().map(|e| e.gated(caps)).unwrap_or(enhanced::Enhanced::RETAIL);
+                // FFXI_EG_MODEL_DETAIL=1..3: Enhanced Graphics' Model Detail.
+                r.detail = render::cull::Detail::of(eg.model_detail);
+                // FFXI_EG_NIGHT_SHADOWS=1: Night Shadows Moonlit, at --hour's night.
+                r.night_shadows = eg.night_shadows;
+                r.night = hour.is_some_and(|h| render::worldshadow::night(sky.minute(h * 60.0)));
+                if eg.grass != 0 {
+                    // As the client: still with Environment Animation off; FFXI_SWAY_TICKS is its clock too, and
+                    // FFXI_WET_GROUND's frames are soaked.
+                    let sway = if cfg.tool("0011") == 0 { 0.0 } else { 1.0 };
+                    r.now = sway_t;
+                    let wet = render::rain::grass_light(render::scenefx::Want::from_env().wet, 1.0);
+                    let shape = render::grass::Shape::of(eg.grass_height, eg.grass_width, sway, wet);
+                    let look = render::grass::Look {
+                        setting: eg.grass,
+                        range: eg.grass_range,
+                        shares: eg.grass_plants,
+                        shape,
+                    };
+                    let field = grass::Field::build(&scene, grass::colours_of(zone));
+                    let source = || render::grass::Source {
+                        field: Box::new(move || Ok(field)),
+                        plant: {
+                            let dir = cfg.ffxi_dir();
+                            Box::new(move |i| grasslib::read(&dat::DatIndex::open(&dir)?, i))
+                        },
+                    };
+                    r.prepare_grass(gpu, &look, zone as u16, camera.eye, true, source);
+                    println!("grass: squares, tufts held, tufts drawn {:?}", r.grass_stats(&camera, 16.0 / 9.0));
+                }
                 if let Some((id, s)) = &sub_scene {
                     let mut all = scene.light_keys.clone();
                     all.extend(s.light_keys.iter().filter(|k| **k != 0 && !scene.light_keys.contains(k)));
@@ -1760,12 +1951,12 @@ pub fn entry() -> Result<()> {
                 }
                 // Area lighting at the same hour and weather, the sub-area's areas first.
                 if let Some(h) = hour.filter(|_| std::env::var_os("FFXI_NO_AREAS").is_none()) {
-                    let env =
-                        |k: &u32| weathers.iter().find_map(|w| w.areas.get(k)).and_then(|a| a.at(&weather, h * 60.0));
+                    let m = sky.minute(h * 60.0);
+                    let env = |k: &u32| weathers.iter().find_map(|w| w.areas.get(k)).and_then(|a| a.at(&weather, m));
                     let lights = r
                         .area_keys()
                         .iter()
-                        .map(|k| env(k).map(|e| dat::weather::Lighting::from_env(&e, h * 60.0)))
+                        .map(|k| env(k).map(|e| dat::weather::Lighting::from_env_k(&e, m, sky.tilt, 1.0)))
                         .collect();
                     println!(
                         "areas {:?}",
@@ -1907,11 +2098,12 @@ pub fn entry() -> Result<()> {
                                     zr: &mut render::ZoneRenderer|
                      -> anyhow::Result<()> {
                         if eg_keep.is_none() {
-                            eg_keep = Some(render::effects::EffectsGpu::new(gpu, wgpu::TextureFormat::Rgba8Unorm)?);
+                            eg_keep = Some(render::effects::EffectsGpu::new(gpu, color_tex.format())?);
                         }
                         let Some(eg) = eg_keep.as_mut() else { unreachable!() };
                         eg.set_lights(&zr.lights);
                         eg.set_light(l.map(|l| (l.dir, l.diffuse, l.ambient)));
+                        eg.light_two = l.filter(|_| !bump).map(|l| l.two);
                         fx.reg.light_keys = zr.light_keys.clone();
                         let view = cam.view();
                         let mut view_rot = view;
@@ -1929,11 +2121,22 @@ pub fn entry() -> Result<()> {
                             moon_phase: moon,
                             weekday: 0,
                         };
+                        // FFXI_SKY_CLOUDS: the sky's clouds (render/clouds.rs) in place of the weather's own layers.
+                        if std::env::var("FFXI_SKY_CLOUDS").is_ok_and(|v| v != "0") {
+                            fx.set_sky_keep(0.0);
+                        }
                         for k in 0..ticks {
                             if let (Some(t0), Some(t1)) = (voyage_from, voyage_t)
                                 && let Some(v) = voyage_at(t0 + (t1 - t0) * (k + 1) as f32 / ticks as f32)
                             {
                                 fx.voyage = v;
+                            }
+                            // The sky veil (FFXI_SKY_CLOUDS) at once, toward where the effects put the sun and moon.
+                            if let Some(l) = l {
+                                let [s, m] = fx.sky_dirs();
+                                let v = zr.cloud_sky().veil_now(s.unwrap_or(-l.two[0]), m.unwrap_or(-l.two[2]));
+                                fx.set_sky_veil(v);
+                                zr.set_cloud_veil(v);
                             }
                             fx.tick(&f, &fx::NoActors);
                             let mut e = gpu.device.create_command_encoder(&Default::default());
@@ -1944,6 +2147,18 @@ pub fn entry() -> Result<()> {
                             eg.after_submit(gpu, &mut fx);
                         }
                         println!("effects: {} live elements after {ticks} ticks", fx.live_count());
+                        let layers: Vec<String> = fx
+                            .insts
+                            .iter()
+                            .flatten()
+                            .filter(|x| x.sky_layer)
+                            .map(|x| String::from_utf8_lossy(&x.name).into_owned())
+                            .collect();
+                        println!("sky layers: {layers:?}");
+                        // The Sky setting's veil on the sun's and moon's glow and flares (fx sky_veil_kind).
+                        if std::env::var("FFXI_SKY_CLOUDS").is_ok_and(|v| v != "0") {
+                            println!("sky veil {:?}: {:?}", fx.sky_veil(), fx.veil_report());
+                        }
                         // FFXI_FX_DESCRIBE: every live element, as F12's list.
                         if std::env::var_os("FFXI_FX_DESCRIBE").is_some() {
                             for l in fx.describe() {
@@ -1977,10 +2192,9 @@ pub fn entry() -> Result<()> {
                         }
                         let on = std::env::var_os("FFXI_NO_LAMPS").is_none();
                         // FFXI_LAMPS_DARK: the shells hidden but no lamp lights (to see what the lights add).
-                        if let Some(l) = lamps
-                            .update(&mut fx, ground.as_ref(), on)
-                            .filter(|_| std::env::var_os("FFXI_LAMPS_DARK").is_none())
-                        {
+                        let new_lamps = lamps.update(&mut fx, ground.as_ref(), on);
+                        zr.halo_sources = lamps.halos.clone();
+                        if let Some(l) = new_lamps.filter(|_| std::env::var_os("FFXI_LAMPS_DARK").is_none()) {
                             println!("lamps: {:?}", l);
                             zr.set_lamps(gpu, &l.iter().map(|l| (l.pos, l.slot)).collect::<Vec<_>>());
                             eg.set_lamps(
@@ -2072,19 +2286,48 @@ pub fn entry() -> Result<()> {
                                 }
                             }
                         }
+                        // FFXI_REFLECTIONS=1: water reflections, as the client draws them (after the actors, then on
+                        // the effect water in the effects draw). FFXI_EG_WATER=1: Enhanced Graphics' Water, with or
+                        // without them; FFXI_WET_GROUND's frames rain on it.
+                        let refl = std::env::var("FFXI_REFLECTIONS").ok().and_then(|v| v.parse::<u32>().ok());
+                        let caps = enhanced::Caps::detect(&gpu.adapter.get_info());
+                        let water = enhanced::Enhanced::from_env().map_or(0, |e| e.gated(caps).water);
+                        if refl.is_some_and(|k| k > 0) || water > 0 {
+                            let k = refl.unwrap_or(0);
+                            if render::scenefx::Want::from_env().wet > 0 {
+                                zr.water_rain = [1.0, 1.3];
+                            }
+                            zr.prepare_reflections(gpu, k > 0, water);
+                            if water > 0 {
+                                zr.build_shore();
+                            }
+                            zr.render_reflections(gpu, enc, color, Some(color_tex), depth, cam, 1600.0 / 900.0, &[]);
+                            eg.water = zr.fx_water(gpu, eg, depth);
+                        }
                         let (fog_color, fog) =
                             l.map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
-                        eg.draw(
+                        eg.ps2_accuracy = enhanced::Enhanced::from_env().is_ok_and(|e| e.gated(caps).ps2_accuracy);
+                        // Retail's sky elements under the Sky setting's clouds, as the client draws them.
+                        let veil = render::effects::has_sky(&fx) && zr.snap_sky(gpu, enc, color_tex);
+                        eg.sky_first = veil;
+                        let ran = eg.draw_with_breaks(
                             gpu,
                             enc,
-                            (color, depth, [1600, 900]),
+                            (color, depth, [color_tex.width(), color_tex.height()]),
                             Some(color_tex),
                             &fx,
                             (cam.proj(1600.0 / 900.0), cam.view(), cam.eye),
                             [crate::render::NEAR, crate::render::FAR],
                             fog_color,
                             fog,
+                            if veil { &[render::effects::SKY_BREAK] } else { &[] },
+                            &mut |enc, _| zr.draw_sky_veil(enc, color),
                         );
+                        if veil && ran == 0 {
+                            zr.draw_sky_veil(enc, color);
+                        }
+                        eg.water = None;
+                        eg.sky_first = false;
                         Ok(())
                     };
                     // Twice: the effects write the point lights the scenery reads on the next frame.
@@ -2374,6 +2617,7 @@ pub fn entry() -> Result<()> {
         }
         Cmd::TexPack { manifest, upscaled, out, redo } => texpack::pack(&manifest, &upscaled, &out, redo.as_deref()),
         Cmd::TexSlim { pack, out } => texpack::slim(&pack, &out),
+        Cmd::MatPack { manifest, maps, hd, out } => texpack::mat_pack(&manifest, &maps, hd.as_deref(), &out),
         Cmd::ModInstall { archive, root } => {
             let pack = modpack::pack_of(&archive)?;
             let n = modpack::install(&pack, &root, &std::sync::atomic::AtomicU32::new(0))?;
@@ -2422,6 +2666,75 @@ pub fn entry() -> Result<()> {
             let v: Vec<f32> = pos.split(',').filter_map(|s| s.trim().parse().ok()).collect();
             anyhow::ensure!(v.len() == 3, "--pos wants x,y,z");
             clothshot::run(file, zone, hour, [v[0], v[1], v[2]], steps, &out_dir)
+        }
+        Cmd::GrassMap { zones, density, dry, out_dir } => grassmap::run(&zones, density, dry, &out_dir),
+        Cmd::ActorShot {
+            case,
+            place,
+            zone,
+            hour,
+            camera,
+            pos,
+            yaw,
+            weather,
+            lamp,
+            group,
+            out_dir,
+            width,
+            height,
+            effects,
+            walk,
+            frames,
+            fps,
+            prop,
+        } => {
+            let props = prop
+                .iter()
+                .map(|p| {
+                    let v: Vec<f32> = p.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                    anyhow::ensure!(v.len() == 3 || v.len() == 4, "--prop wants id,x,z[,yaw]");
+                    Ok((v[0] as u16, [v[1], v[2]], v.get(3).copied().unwrap_or(0.0)))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let walk = match walk {
+                Some(v) => Some(<[f32; 4]>::try_from(v).map_err(|_| anyhow::anyhow!("--walk wants x0,z0,x1,z1"))?),
+                None => None,
+            };
+            let lamps = lamp
+                .iter()
+                .map(|l| {
+                    let v: Vec<f32> = l.split(',').map(str::parse).collect::<Result<_, _>>()?;
+                    <[f32; 3]>::try_from(v).map_err(|_| anyhow::anyhow!("--lamp wants forward,right,up"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let feet = match pos {
+                Some(v) => {
+                    anyhow::ensure!(v.len() == 3, "--pos wants x,y,z");
+                    Some([v[0], v[1], v[2]])
+                }
+                None => None,
+            };
+            anyhow::ensure!(zone.is_none() || feet.is_some(), "--zone wants --pos");
+            actorshot::run(&actorshot::Args {
+                cases: case,
+                place,
+                zone,
+                hours: hour,
+                cameras: camera,
+                feet,
+                yaw,
+                weather,
+                lamps,
+                group,
+                out_dir,
+                width,
+                height,
+                effects,
+                walk,
+                frames,
+                fps,
+                props,
+            })
         }
         Cmd::CombatShot { out, mob, layout, width, height } => {
             combatshot::combat_shot(&out, &mob, layout, width, height)
@@ -2475,8 +2788,8 @@ pub fn entry() -> Result<()> {
             let cfg = config::Config::load();
             let index = dat::DatIndex::open(&cfg.ffxi_dir())?;
             let dll = std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir()))?;
-            let file =
-                dat::msg::group_file(&dll, 1, group).ok_or_else(|| anyhow::anyhow!("no file for group {group:#x}"))?;
+            let file = dat::msg::group_file(&dll, dat::lang::files() as u8, group)
+                .ok_or_else(|| anyhow::anyhow!("no file for group {group:#x}"))?;
             let m = dat::msg::Messages::load(&index, file)?;
             println!("group {group:#x}: file {file}");
             let ids = if ids.is_empty() { (0..4096).take_while(|&i| m.raw(i).is_some()).collect() } else { ids };
@@ -2493,7 +2806,7 @@ pub fn entry() -> Result<()> {
             let file = if slot >= 0x1000 {
                 slot
             } else {
-                dat::msg::current_slot_file(&dll, 1, slot as usize)
+                dat::msg::current_slot_file(&dll, dat::lang::files() as u8, slot as usize)
                     .ok_or_else(|| anyhow::anyhow!("no file for slot {slot:#x}"))?
             };
             // Message tables in the event text format (FUN_10095430's slots) print their readable text.
@@ -2687,8 +3000,13 @@ fn npc_shot(
     let size = (mesh.max - mesh.min).max_element();
     let (s, c) = yaw.to_radians().sin_cos();
     let eye = centre + glam::Vec3::new(s, 0.0, c) * size * 1.6;
-    let camera =
-        render::Camera { eye, target: centre, up: glam::Vec3::NEG_Y, fov_y: 40f32.to_radians(), ..Default::default() };
+    let camera = render::Camera {
+        jitter: glam::Vec2::ZERO,
+        eye,
+        target: centre,
+        up: glam::Vec3::NEG_Y,
+        fov_y: 40f32.to_radians(),
+    };
     render::character::render_png(&ch, &mesh, &camera, 600, 800, out)?;
     println!("bounds {} .. {}; wrote {}", mesh.min, mesh.max, out.display());
     Ok(())
@@ -2703,7 +3021,7 @@ fn run_with_progress(opts: &install::Options) -> Result<()> {
             let gib = |n: u64| n as f64 / (1u64 << 30) as f64;
             eprintln!(
                 "{}: {:.1}% ({:.2}/{:.2} GiB)",
-                progress.phase.lock().unwrap(),
+                progress.phase.locked(),
                 progress.fraction() * 100.0,
                 gib(progress.done.load(Ordering::Relaxed)),
                 gib(progress.total.load(Ordering::Relaxed)),
@@ -2944,11 +3262,11 @@ fn flyover_shot(
                     let t = if steps <= 1 { 0.0 } else { i as f32 / (steps - 1) as f32 };
                     let k = sample(p, t);
                     let cam = render::Camera {
+                        jitter: glam::Vec2::ZERO,
                         eye: k.eye,
                         target: k.target,
                         up: glam::Vec3::NEG_Y,
                         fov_y: fov_y(k.focal),
-                        ..Default::default()
                     };
                     frames.push((cam, out_dir.join(format!("{scheduler}_{path}_{i}.png")), lighting));
                 }
@@ -3577,6 +3895,7 @@ fn fx_sweep(
                 ..Default::default()
             };
             let action = net::action::Action {
+                round: None,
                 actor: a,
                 category,
                 arg: anim,
@@ -3885,7 +4204,7 @@ fn battle_dump(ids: &[u32]) -> Result<()> {
         target: who("Wild Rabbit", false),
         me: "Actor".into(),
         work: [11, 12, 13, 14, 15],
-        names: dat::names::Names::load(&index, dat::items::Lang::En).ok().map(|n| dat::battle::Tables(n.into())),
+        names: dat::names::Names::load(&index, dat::lang::files()).ok().map(|n| dat::battle::Tables(n.into())),
         ..Default::default()
     };
     let all: Vec<u32> = if ids.is_empty() { (0..2000).collect() } else { ids.to_vec() };
@@ -3905,7 +4224,7 @@ fn battle_dump(ids: &[u32]) -> Result<()> {
 }
 
 /// Config 0011's steps: Off 1 (static), Normal 16, Smooth 32 (FUN_10168eb0).
-fn sway_steps(v: u32) -> u32 {
+pub(crate) fn sway_steps(v: u32) -> u32 {
     match v {
         0 => 1,
         1 => 16,
@@ -3933,10 +4252,13 @@ fn fx_shot(
     let keys = dat::zone::Keys::from_ffximain(&std::fs::read(crate::dat::ffximain(&cfg.ffxi_dir()))?)?;
     let file = index.read(dat::zone::file_id(zone))?;
     let scene = dat::zone::load_scene(&keys, &file)?;
+    // The zone's `@ini` fixes the time or tilts the sun for the scenery as for the effects (Effects::load_zone).
+    let sky = dat::weather::Sky::of_zone_file(&file);
+    let m = sky.minute(hour * 60.0);
     let lighting = dat::weather::ZoneWeather::parse(&file)
         .ok()
-        .and_then(|w| w.at("suny", hour * 60.0))
-        .map(|e| dat::weather::Lighting::from_env(&e, hour * 60.0));
+        .and_then(|w| w.at("suny", m))
+        .map(|e| dat::weather::Lighting::from_env_k(&e, m, sky.tilt, 1.0));
     let v3 = |v: &[f32]| Vec3::new(v[0], v[1], v[2]);
     let (mut c, mut t) = (v3(caster), v3(victim));
     let g = client::ground::Ground::build(&scene);
@@ -3966,6 +4288,7 @@ fn fx_shot(
     let result =
         net::action::ActionResult { kind: 1, scale: 1, value: 10, message: 1, animation: anim, ..Default::default() };
     let action = net::action::Action {
+        round: None,
         actor: 0x0001_0001,
         category,
         arg: if category == 1 { u32::from_le_bytes(*b"atk0") } else { anim as u32 },
@@ -3974,11 +4297,11 @@ fn fx_shot(
         seq: 0,
     };
     let camera = render::Camera {
+        jitter: glam::Vec2::ZERO,
         eye: v3(eye),
         target: (c + t) / 2.0 + Vec3::new(0.0, -1.2, 0.0),
         up: Vec3::NEG_Y,
         fov_y: 50f32.to_radians(),
-        ..Default::default()
     };
     let paths: Vec<PathBuf> = (0..frames)
         .map(|i| out.with_file_name(format!("{}_{i:02}.png", out.file_stem().unwrap().to_string_lossy())))
@@ -3996,10 +4319,12 @@ fn fx_shot(
                     zr: &mut render::ZoneRenderer|
      -> anyhow::Result<()> {
         if eg.is_none() {
-            eg = Some(render::effects::EffectsGpu::new(gpu, wgpu::TextureFormat::Rgba8Unorm)?);
+            eg = Some(render::effects::EffectsGpu::new(gpu, color_tex.format())?);
         }
         let Some(eg) = eg.as_mut() else { unreachable!() };
         eg.set_lights(&zr.lights);
+        // Lit elements (op-1 flag 16), as the client sets them with no gamma boost.
+        eg.set_light(l.map(|l| (l.dir, l.diffuse, l.ambient)));
         fx.reg.light_keys = zr.light_keys.clone();
         let view = cam.view();
         let mut view_rot = view;
@@ -4087,7 +4412,7 @@ fn fx_shot(
         eg.draw(
             gpu,
             enc,
-            (color, depth, [1600, 900]),
+            (color, depth, [color_tex.width(), color_tex.height()]),
             Some(color_tex),
             &fx,
             (cam.proj(1600.0 / 900.0), cam.view(), cam.eye),

@@ -1,0 +1,126 @@
+# Trusts' jobs, by the model the server gives the trust (s2c 0x00E), for a server that leaves them 0 in 0x0DD /
+# 0x0E2 / 0x0DF. FFXiMain holds none, so these are ours: BG-Wiki's Trusts list (2026-11-28), with Ark Angel HM NIN
+# (Innin / Yonin), Morimar BST and Naja (UC) THF where its pages disagree.
+# spell, model, main job, sub job, spell name (tab separated)
+896	3000	BLM	BLM	Shantotto
+897	3001	WAR	WAR	Naji
+898	3002	WHM	WHM	Kupipi
+899	3003	PLD	PLD	Excenmille
+900	3004	SAM	SAM	Ayame
+901	3005	THF	THF	Nanaa Mihgo
+902	3006	PLD	PLD	Curilla
+903	3007	WAR	WAR	Volker
+904	3008	BLM	RDM	Ajido-Marujido
+905	3009	PLD	WAR	Trion
+906	3010	DRK	DRK	Zeid
+907	3011	THF	THF	Lion
+908	3012	SAM	SAM	Tenzen
+909	3013	WHM	WHM	Mihli Aliapoh
+910	3014	PLD	WAR	Valaineral
+911	3015	BRD	WHM	Joachim
+912	3016	MNK	WAR	Naja Salaheem
+913	3017	MNK	WHM	Prishe
+914	3018	BRD	BRD	Ulmia
+915	3019	DRG	WHM	Shikaree Z
+916	3020	WHM	BLM	Cherukiki
+917	3021	WAR	WAR	Iron Eater
+918	3022	NIN	WAR	Gessho
+919	3023	BLM	BLM	Gadalar
+920	3024	RDM	PLD	Rainemard
+921	3025	WHM	WHM	Ingrid
+922	3026	THF	BLM	Lehko Habhoka
+923	3027	PUP	WHM	Nashmeira
+924	3028	MNK	MNK	Zazarg
+925	3029	RDM	BLM	Ovjang
+926	3030	PLD	PLD	Mnejing
+927	3031	GEO	BRD	Sakura
+928	3032	COR	NIN	Luzaf
+929	3033	RNG	RNG	Najelith
+930	3034	THF	NIN	Aldo
+931	3035	GEO	BRD	Moogle
+932	3036	THF	RDM	Fablinix
+933	3037	MNK	THF	Maat
+934	3038	BLM	DRK	D. Shantotto
+935	3039	GEO	BRD	Star Sibyl
+936	3040	WHM	SMN	Karaha-Baruha
+937	3041	WAR	RNG	Cid
+938	3042	SAM	WAR	Gilgamesh
+939	3043	WAR	PLD	Areuhat
+940	3044	RNG	WAR	Semih Lafihna
+941	3045	RNG	WAR	Elivira
+942	3046	SAM	PLD	Noillurie
+943	3047	BST	WAR	Lhu Mhakaracca
+944	3048	WHM	WAR	Ferreous Coffin
+945	3049	DNC	DNC	Lilisette
+946	3050	DNC	WAR	Mumor
+947	3051	DNC	WAR	Uka Totlihn
+948	3053	WAR	WAR	Klara
+949	3054	THF	WAR	Romaa Mihgo
+950	3055	GEO	BRD	Kuyin Hathdenna
+951	3056	PLD	WAR	Rahal
+952	3057	RDM	WHM	Koru-Moru
+953	3058	WHM	PLD	Pieuje (UC)
+954	3060	WAR	COR	I. Shield (UC)
+955	3061	WHM	RDM	Apururu (UC)
+956	3062	THF	WAR	Jakoh (UC)
+957	3059	DRG	WAR	Flaviria (UC)
+958	3067	MNK	MNK	Babban
+959	296	MNK	WAR	Abenzio
+960	3069	PLD	PLD	Rughadjeen
+961	3070	BLM	BLM	Kukki-Chebukki
+962	3071	RNG	THF	Margret
+963	3072	THF	RNG	Chacharoon
+964	3073	MNK	WAR	Lhe Lhangavo
+965	3074	RDM	PLD	Arciela
+966	3075	DNC	WAR	Mayakov
+967	3076	COR	RNG	Qultada
+968	3077	SCH	BLM	Adelheid
+969	3078	RUN	WAR	Amchuchu
+970	3079	GEO	BRD	Brygid
+971	3080	PLD	SAM	Mildaurion
+972	3087	PLD	WAR	Halver
+973	3088	WAR	WAR	Rongelouts
+974	3089	BLM	PLD	Leonoyne
+975	3090	THF	NIN	Maximilian
+976	3091	BLM	SMN	Kayeel-Payeel
+977	3092	BLM	SMN	Robel-Akbel
+978	3093	GEO	BRD	Kupofried
+979	3094	PLD	SAM	Selh'teus
+980	3095	WHM	BLM	Yoran-Oran (UC)
+981	3096	GEO	WHM	Sylvie (UC)
+982	3098	WAR	MNK	Abquhbah
+983	3099	DRK	BLM	Balamor
+984	3100	PLD	WAR	August
+985	3101	BLM	DRK	Rosulatia
+986	3103	BLM	DRK	Teodor
+987	3105	BLM	DRK	Ullegore
+988	3106	RNG	BLM	Makki-Chebukki
+989	3107	RDM	WHM	King of Hearts
+990	3108	BST	WAR	Morimar
+991	3109	WAR	RDM	Darrcuiln
+992	3113	NIN	WAR	AAHM
+993	3114	PLD	WHM	AAEV
+994	3115	BST	THF	AAMR
+995	3116	BLM	DRK	AATT
+996	3117	SAM	DRG	AAGK
+997	3111	SAM	WHM	Iroha
+998	3118	WHM	PLD	Ygnas
+999	3120	PLD	RUN	Monberaux
+1002	3119	GEO	BRD	Cornelia
+1003	3121	NIN	BLM	Matsui-P
+1004	3052	WAR	PLD	Excenmille [S]
+1005	3063	SAM	WAR	Ayame (UC)
+1006	3064	MNK	WAR	Maat (UC)
+1007	3065	THF	NIN	Aldo (UC)
+1008	3066	THF	WAR	Naja (UC)
+1009	3081	THF	NIN	Lion II
+1010	3086	DRK	WAR	Zeid II
+1011	3082	WHM	MNK	Prishe II
+1012	3083	WHM	PUP	Nashmeira II
+1013	3084	DNC	WAR	Lilisette II
+1014	3097	SAM	RNG	Tenzen II
+1015	3104	BLM	DNC	Mumor II
+1016	3102	WHM	WAR	Ingrid II
+1017	3085	RDM	BLM	Arciela II
+1018	3112	SAM	WHM	Iroha II
+1019	3110	BLM	WHM	Shantotto II

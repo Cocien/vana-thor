@@ -6,7 +6,7 @@
 //! replays those calls from tables, never passing a wait for a view reply the worker has not read yet; the worker's
 //! Task waits here until the bar has run, then p = 1 for 10 frames, then both windows close.
 //!
-//! The time-out (FUN_100edfe0 / FUN_100edff0, docs/modlog/2026-11-12-lobby-netwait-144.md): each step function zeroes
+//! The time-out (FUN_100edfe0 / FUN_100edff0, MODLOG "Lobby netwait"): each step function zeroes
 //! a call counter on its first call and counts the later ones; past 3599 the step fails with no link error, which the
 //! popup shows as code 0x71, FFXI-3113. Step 1 counts only its reply waits from sub 14 and step 3 only below sub 10.
 
@@ -70,7 +70,8 @@ const fn c(text: Option<u16>, sub: u32, reply: bool) -> Call {
 
 /// FUN_100dbac0: a step's sub-step count, and its calls (FUN_100ed7e0, FUN_100edfb0, FUN_100ee160, FUN_100ee690 /
 /// FUN_100ee900 / FUN_100eeb70, FUN_100ef020, FUN_100ee0a0). Step 1 on a live link jumps from sub 5 to 21; step 3
-/// goes 14 -> 15 -> 22 for a linked character, through subs 16..21 for one it `registers` (docs/modlog rows 145, 146).
+/// goes 14 -> 15 -> 22 for a linked character, through subs 16..21 for one it `registers`
+/// (MODLOG "Lobby: what the PlayOnline calls return", "PlayOnline: registering").
 fn step(id: u8, fresh: bool, registers: bool) -> (u32, Vec<Call>) {
     match id {
         1 if fresh => {

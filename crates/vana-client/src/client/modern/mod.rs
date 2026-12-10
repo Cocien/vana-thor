@@ -11,11 +11,13 @@ mod borders;
 mod charlnk;
 mod chat;
 mod chatsel;
+mod chrome;
 mod combat;
 mod command;
 mod config;
 mod craft;
 mod ctxmenu;
+mod edit;
 mod equip;
 mod extras;
 mod favs;
@@ -37,9 +39,13 @@ mod macros;
 mod maze;
 mod modmgr;
 mod modwin;
+mod neon;
 mod padwin;
+mod plain;
 mod pupset;
 mod regioninfo;
+mod retail;
+mod skin;
 pub use modwin::Click as ModClick;
 mod minor;
 mod modes;
@@ -88,12 +94,14 @@ pub use lists::key as magic_key;
 pub use macros::key as macro_key;
 pub use modmgr::{ModMgr, events as mods_events, open as open_mods, takes_keys as mods_takes_keys};
 pub use padwin::{events as pad_events, takes_keys as pad_takes_keys};
+pub use retail::Source as RetroSource;
+pub use skin::{Skin, of as skin_of};
 pub use status::key as status_key;
 pub use storage::key as storage_key;
 use theme::{Art, LABEL, NAME, STRONG};
-pub use theme::{Theme, frame_image, sprite_pixels};
+pub use theme::{Theme, names as theme_names, sprite_pixels};
 
-pub use crate::config::{ModernDock as Dock, ModernLayout as Layout, ModernPlace as Place};
+pub use crate::config::{ModernAnchor as Anchor, ModernLayout as Layout, ModernPlace as Place};
 use std::collections::HashMap;
 
 /// The modern Wide Scan list's filtered rows depend on: the rows' build, the origin, the area, the kinds, the text.
@@ -101,6 +109,22 @@ type ScanViewKey = (Option<(u64, usize, u16)>, (f32, f32), Option<(f32, f32, f32
 
 pub struct Modern {
     pub theme: Theme,
+    /// The theme last asked for (config modern_theme), and when its files were last checked for edits.
+    theme_want: String,
+    /// egui's time this frame (the chrome's light and pulse), and each panel's first and last frame shown (open
+    /// animations).
+    now: std::cell::Cell<f64>,
+    appear: std::cell::RefCell<HashMap<String, (f64, u64)>>,
+    /// The layout editor's drag and switches (edit.rs).
+    edit: std::cell::RefCell<edit::State>,
+    /// Tab groups: the members drawn last frame and this frame by host, the tab picked, and each tab's rect this frame.
+    tabs_seen: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    tabs_now: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    tab_pick: std::cell::RefCell<HashMap<String, String>>,
+    tab_rects: std::cell::RefCell<Vec<(String, String, Rect)>>,
+    /// Each mod HUD group's rect this frame ("hud:<mod>:<window>"), outlined by the layout editor.
+    hud_groups: std::cell::RefCell<HashMap<String, Rect>>,
+    theme_checked: std::time::Instant,
     art: Art,
     /// The chat window's tab and whether its settings are open.
     chat_tab: std::cell::Cell<u8>,
@@ -118,6 +142,8 @@ pub struct Modern {
     /// How menu rows look (rows.rs), and window borders (borders.rs).
     row_style: std::cell::Cell<rows::Style>,
     border_style: std::cell::Cell<borders::Style>,
+    /// The game's window frame and hand for the Retro chrome (retail.rs), uploaded when a theme draws with them.
+    retro: std::cell::RefCell<Option<retail::Art>>,
     /// Textures made from game files and mods (icons, maps, mod images), with when each was last drawn (egui's
     /// time): one unseen for IMAGE_KEEP seconds goes (Modern::texture).
     images: std::cell::RefCell<std::collections::HashMap<String, (Option<egui::TextureHandle>, f64)>>,
@@ -176,6 +202,13 @@ pub struct Modern {
     edge_grip: std::cell::Cell<Option<extras::EdgeDrag>>,
     /// The edge window being dragged and where the pointer holds it (its ghost follows the pointer).
     edge_ghost: std::cell::RefCell<Option<(String, Vec2)>>,
+    /// The windows that may be held by a screen edge (extras.rs edge_window), and whether one is drawn as a panel now
+    /// (its heading then leaves the drag to the panel).
+    drawers: std::cell::RefCell<std::collections::HashSet<String>>,
+    as_panel: std::cell::Cell<bool>,
+    as_tab: std::cell::Cell<bool>,
+    /// The mods' windows' titles by panel id, for their tabs.
+    titles: std::cell::RefCell<HashMap<String, String>>,
     /// The top bar this frame: the span its boxes take and how far faded in (the top edge's windows sit under it).
     top_bar: std::cell::Cell<Option<(Rect, f32)>>,
     /// The skillchain helper's chains shown with all their ways.
@@ -207,9 +240,21 @@ pub struct Modern {
 
 impl Modern {
     pub fn new(ctx: &Context) -> Self {
-        theme::install_fonts(ctx);
+        let theme = Theme::load();
+        theme::install_fonts(ctx, &theme);
+        let look = theme.look;
         Self {
-            theme: Theme::load(),
+            theme,
+            theme_want: String::new(),
+            now: Default::default(),
+            appear: Default::default(),
+            edit: Default::default(),
+            tabs_seen: Default::default(),
+            tabs_now: Default::default(),
+            tab_pick: Default::default(),
+            tab_rects: Default::default(),
+            hud_groups: Default::default(),
+            theme_checked: std::time::Instant::now(),
             art: Art::load(ctx),
             chat_tab: Default::default(),
             chat_settings: Default::default(),
@@ -219,8 +264,9 @@ impl Modern {
             #[cfg(target_os = "android")]
             lobby_ime: Default::default(),
             opacity: std::cell::Cell::new(0.85),
-            row_style: Default::default(),
-            border_style: Default::default(),
+            row_style: std::cell::Cell::new(look.rows),
+            border_style: std::cell::Cell::new(look.frame),
+            retro: Default::default(),
             images: Default::default(),
             images_pruned: Default::default(),
             log_found: Default::default(),
@@ -254,6 +300,10 @@ impl Modern {
             retail: Default::default(),
             edge_grip: Default::default(),
             edge_ghost: Default::default(),
+            drawers: Default::default(),
+            as_panel: Default::default(),
+            as_tab: Default::default(),
+            titles: Default::default(),
             top_bar: Default::default(),
             cursors: Default::default(),
             log_sel: Default::default(),
@@ -271,9 +321,94 @@ impl Modern {
         }
     }
 
+    /// A new frame for the tab groups: last frame's members kept, this frame's started.
+    fn new_frame(&self) {
+        *self.tabs_seen.borrow_mut() = std::mem::take(&mut *self.tabs_now.borrow_mut());
+        self.tab_rects.borrow_mut().clear();
+    }
+
+    /// Switches to theme `name` (fonts, sprites, chrome), keeping the mods' colours.
+    pub fn set_theme(&mut self, ctx: &Context, name: &str) {
+        let t = Theme::named(name);
+        theme::install_fonts(ctx, &t);
+        self.art.set_theme_sprites(ctx, &t.sprites);
+        self.row_style.set(t.look.rows);
+        self.border_style.set(t.look.frame);
+        t.carry_skin(&self.theme);
+        log::info!("modern UI theme: {}", t.name);
+        self.theme = t;
+        self.theme_want = name.to_string();
+        self.styled = false;
+    }
+
+    /// The config's theme, or the current one's files edited: switched or read again.
+    fn follow_theme(&mut self, ctx: &Context, want: &str) {
+        let stale = self.theme_checked.elapsed().as_secs_f32() >= 1.0 && {
+            self.theme_checked = std::time::Instant::now();
+            self.theme.stale()
+        };
+        if want != self.theme_want || stale {
+            self.set_theme(ctx, want);
+        }
+    }
+
     /// The windows' background opacity from the config (Settings' Panel Opacity).
     pub fn set_opacity(&self, o: f32) {
         self.opacity.set(o.clamp(0.1, 1.0));
+    }
+
+    /// egui's own widgets (scroll bars, the few plain labels) in the theme's colours, set once per theme.
+    fn style_egui(&mut self, ctx: &Context) {
+        // egui's text (tooltips, the few labels without a size) a little larger than its defaults.
+        if !self.styled {
+            let (bronze, gold, track) =
+                (self.theme.color("bronze"), self.theme.color("gold"), self.theme.color("charcoal"));
+            ctx.all_styles_mut(|s| {
+                use egui::TextStyle as T;
+                for (t, size) in [(T::Body, 14.5), (T::Button, 14.5), (T::Small, 12.5), (T::Monospace, 14.0)] {
+                    if let Some(f) = s.text_styles.get_mut(&t) {
+                        f.size = size;
+                    }
+                }
+                // Scroll bars always shown where a list is longer than its room (egui's float hidden until hovered),
+                // in the pack's colours.
+                s.spacing.scroll = egui::style::ScrollStyle {
+                    bar_width: 8.0,
+                    handle_min_length: 24.0,
+                    foreground_color: false,
+                    ..egui::style::ScrollStyle::solid()
+                };
+                s.visuals.widgets.inactive.bg_fill = bronze;
+                s.visuals.widgets.hovered.bg_fill = gold;
+                s.visuals.widgets.active.bg_fill = gold;
+                s.visuals.extreme_bg_color = track;
+            });
+            self.styled = true;
+        }
+    }
+
+    /// The configured theme, egui's style by it and its game art, outside the world too: every lobby window follows
+    /// it (the world's frame follows it again in `ui`). The clock the windows open by moves on here, every frame.
+    pub fn follow_config_theme(&mut self, ctx: &Context, want: &str, gu: Option<&GameUi>) {
+        self.now.set(ctx.input(|i| i.time));
+        self.follow_theme(ctx, want);
+        self.style_egui(ctx);
+        if let Some(gu) = gu {
+            self.follow_retail(ctx, gu);
+        }
+    }
+
+    /// The game's art for a theme drawn with the Retro chrome, uploaded once per window style.
+    fn follow_retail(&self, ctx: &Context, gu: &GameUi) {
+        let l = self.theme.look;
+        let retro =
+            l.frame == borders::Style::Retail || l.rows == rows::Style::Retail || l.controls == theme::Chrome::Retail;
+        if !retro {
+            return;
+        }
+        if let Some(src) = gu.retro_art(l.window) {
+            retail::follow(ctx, &mut self.retro.borrow_mut(), l.window, src);
+        }
     }
 
     /// A window background colour at the set opacity.
@@ -291,6 +426,10 @@ impl Modern {
         window: [u32; 2],
         cfg: &mut crate::config::Config,
     ) -> bool {
+        self.follow_theme(ctx, &cfg.modern_theme);
+        self.follow_retail(ctx, gu);
+        self.now.set(ctx.input(|i| i.time));
+        self.new_frame();
         let zoom = self.theme.zoom(window[1] as f32, cfg.modern_scale);
         if (zoom - self.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
@@ -324,32 +463,7 @@ impl Modern {
             // egui's widget colours come from the palette.
             self.styled = false;
         }
-        // egui's text (tooltips, the few labels without a size) a little larger than its defaults.
-        if !self.styled {
-            let (bronze, gold, track) =
-                (self.theme.color("bronze"), self.theme.color("gold"), self.theme.color("charcoal"));
-            ctx.all_styles_mut(|s| {
-                use egui::TextStyle as T;
-                for (t, size) in [(T::Body, 14.5), (T::Button, 14.5), (T::Small, 12.5), (T::Monospace, 14.0)] {
-                    if let Some(f) = s.text_styles.get_mut(&t) {
-                        f.size = size;
-                    }
-                }
-                // Scroll bars always shown where a list is longer than its room (egui's float hidden until hovered),
-                // in the pack's colours.
-                s.spacing.scroll = egui::style::ScrollStyle {
-                    bar_width: 8.0,
-                    handle_min_length: 24.0,
-                    foreground_color: false,
-                    ..egui::style::ScrollStyle::solid()
-                };
-                s.visuals.widgets.inactive.bg_fill = bronze;
-                s.visuals.widgets.hovered.bg_fill = gold;
-                s.visuals.widgets.active.bg_fill = gold;
-                s.visuals.extreme_bg_color = track;
-            });
-            self.styled = true;
-        }
+        self.style_egui(ctx);
         // The game's keys are not egui's: Tab (targeting) must not walk egui's focus onto a widget for Enter or Space
         // (talking, a door) to press it (a chat tab switched by itself). Nothing here keeps the keyboard focus.
         ctx.memory_mut(|mem| {
@@ -359,12 +473,25 @@ impl Modern {
         });
         *self.retail.borrow_mut() =
             w.retail_frames.iter().map(|r| Rect::from_min_size(pos2(r[0], r[1]), vec2(r[2], r[3]))).collect();
-        topbar::draw(self, ctx, &w.hud_top.view);
         pointers(self, ctx, w);
         let focus = focus_panel(w);
         let mode = modes::current(w, &self.engaged_at, focus);
         let mod_windows = w.lua.mode_windows();
         let vis = modes::visibility(ctx, &cfg.modern_modes, mode, &mod_windows);
+        // The layout editor shows what the mode hides, or what its Show list's mode shows; each element's mode buttons
+        // say where it shows.
+        let vis = if w.ui_edit && w.modern {
+            let only = self.edit.borrow().only;
+            let on = |k: &str| only.is_none_or(|o| modes::shows(&cfg.modern_modes, o, k));
+            let mut v: HashMap<String, f32> =
+                vis.into_keys().map(|k| (k.clone(), if on(&k) { 1.0 } else { 0.0 })).collect();
+            for (k, md) in edit::OPENS_IN {
+                v.insert(k.to_string(), if only.is_none_or(|o| o == md) { 1.0 } else { 0.0 });
+            }
+            v
+        } else {
+            vis
+        };
         // The Lua mods' HUD elements, under every panel, as the modern layer draws its elements (each HUD window faded by
         // the mode as a panel is).
         hudmods::draw(self, ctx, gu, w, &vis);
@@ -399,12 +526,18 @@ impl Modern {
             scan_kinds: &mut cfg.modern_scan_kinds,
             this: HashMap::new(),
             rooms: HashMap::new(),
+            party_rows: Vec::new(),
             retail: HashMap::new(),
             focus,
             hidden: modern_hidden(w),
             placed: w.lua.placed(),
             opacity: w.lua.window_opacities(&w.window_opacity),
+            editing: w.ui_edit && w.modern,
+            fixed: Default::default(),
+            edges: Default::default(),
         };
+        // The top bar first: the windows on the top edge stand under it.
+        topbar::draw(&mut p, &w.hud_top.view);
         // The chat window first: what sits on it places by this frame's height.
         self.chat_edge.set(None);
         chat::panel(&mut p, w);
@@ -422,11 +555,14 @@ impl Modern {
         modmgr::draw(&mut p, w);
         modwin::draw(&mut p, w);
         // A mod HUD element's tooltip, unless a panel is over it.
-        if let Some((title, text, _)) = w.lua.hud_tip()
+        if let Some((title, text, icon, _)) = w.lua.hud_tip()
             && let Some(at) = ctx.input(|i| i.pointer.hover_pos())
             && ctx.layer_id_at(at).is_none_or(|l| l.order == Order::Background)
         {
-            self.tip_at(ctx, at, &title, &text);
+            match icon {
+                Some(i) => modwin::icon_tip(self, ctx, Some(gu), Some(&*w), at, Some(i), &title, &text),
+                None => self.tip_at(ctx, at, &title, &text),
+            }
         }
         status::draw(&mut p, w);
         points::draw(&mut p, w);
@@ -466,6 +602,36 @@ impl Modern {
         if modes::editor(&mut p, &mut w.uimodes_open, &mut cfg.modern_modes, mode, &mod_windows) {
             *p.changed = true;
         }
+        let abouts = if p.editing { w.lua.descriptions() } else { Vec::new() };
+        // The mods' windows not open, outlined in the editor as the built-in ones are (not the popups and prompts, nor
+        // those standing in for a built-in panel, which draw their own).
+        let shut: Vec<(String, String, f32)> = if p.editing {
+            w.lua
+                .windows_where(|x| !x.open && !x.popup && !x.modal && x.anchor.is_none() && x.panel.is_none())
+                .into_iter()
+                .map(|(mod_id, x)| {
+                    let label = if x.title.is_empty() { x.id.clone() } else { x.title.clone() };
+                    let width = if x.width > 0.0 {
+                        x.width
+                    } else if x.edge {
+                        extras::WIDTH
+                    } else {
+                        360.0
+                    };
+                    (format!("mod:{mod_id}:{}", x.id), label, width)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (pressed, modes_changed) =
+            edit::draw(&mut p, &mut w.ui_edit, &mut cfg.modern_modes, mode, &mod_windows, &abouts, &shut);
+        if pressed {
+            w.sounds.push(crate::audio::Ui::Select as u32);
+        }
+        if modes_changed {
+            *p.changed = true;
+        }
         ctxmenu::draw(self, ctx, w);
         w.ctx_menu_open = self.ctx_menu.borrow().is_some() || self.chat_menu.borrow().is_some();
         keyboard::draw(&mut p, w);
@@ -480,6 +646,10 @@ impl Modern {
             ghosts.iter().map(|(k, r)| (k.clone(), px(r))).collect(),
         );
         w.lua.set_native_rooms(rooms.iter().map(|(k, r)| (k.clone(), px(r))).collect());
+        let party_rows = std::mem::take(&mut p.party_rows);
+        w.lua.set_party_rows(
+            party_rows.iter().map(|(panel, slot, name, r)| (panel.clone(), *slot, name.clone(), px(r))).collect(),
+        );
         *self.rects.borrow_mut() = this;
         if changed {
             cfg.modern_places.insert(w.name.clone(), layout.clone());
@@ -515,7 +685,7 @@ fn pointers(m: &Modern, ctx: &Context, w: &World) {
     let bob = (ctx.input(|i| i.time) as f32 * 5.0).sin() * 3.0;
     for &(fx, fy, kind, tint) in &w.modern_pointers {
         let (name, colour) =
-            if kind == 1 { ("indicators/target_arrow", Color32::from_gray(170)) } else { pointer_look(tint) };
+            if kind == 1 { ("indicators/target_arrow", Color32::from_gray(170)) } else { pointer_look(m, tint) };
         let Some(sp) = m.art.sprite(name) else { continue };
         let tip = pos2(s.min.x + fx * s.width(), s.min.y + fy * s.height() + bob);
         let size = 40.0;
@@ -526,10 +696,10 @@ fn pointers(m: &Modern, ctx: &Context, w: &World) {
 
 /// The pack's arrow for a retail cursor tint: the plain one gold, blue (in range) the subtarget arrow, yellow (its
 /// edge) gold, red (out of range) gold turned red.
-fn pointer_look(tint: u32) -> (&'static str, Color32) {
+fn pointer_look(m: &Modern, tint: u32) -> (&'static str, Color32) {
     match tint & 0x00ff_ffff {
         0x40_40d0 => ("indicators/subtarget", Color32::WHITE),
-        0xd0_4040 => ("indicators/target_arrow", Color32::from_rgb(255, 110, 90)),
+        0xd0_4040 => ("indicators/target_arrow", m.theme.color("pointer_far")),
         _ => ("indicators/target_arrow", Color32::WHITE),
     }
 }
@@ -623,6 +793,8 @@ struct Panels<'a> {
     this: HashMap<String, Rect>,
     /// The whole room of the panels drawn folded or growing this frame (Show::full).
     rooms: HashMap<String, Rect>,
+    /// The party and alliance windows' member rows drawn this frame: (panel, party slot, name, row).
+    party_rows: Vec<(String, usize, String, Rect)>,
     /// Places retail works out this frame (the minimap left of the windows at the edge): the default until moved.
     retail: HashMap<String, Place>,
     /// The panel with the keys (focus_panel): drawn in the focused frame.
@@ -635,6 +807,12 @@ struct Panels<'a> {
     placed: HashMap<String, super::lua::Placed>,
     /// Each window's opacity that is not 1 (per-window opacity: the player's, else its mod's), by panel id.
     opacity: HashMap<String, f32>,
+    /// The layout editor is on (edit.rs): every panel shows and only the editor moves them.
+    editing: bool,
+    /// The panels drawn this frame at a fixed point (beside another, a prompt): the editor leaves them be.
+    fixed: std::collections::HashSet<String>,
+    /// The edge windows drawn this frame (extras.rs edge_window): the editor slides them along their edges.
+    edges: std::collections::HashSet<String>,
 }
 
 /// The panel that takes the keys now, as the key dispatch (client/mod.rs) routes them: the prompt, the chat line, an
@@ -695,14 +873,14 @@ const BOTTOM: [&str; 2] = ["chat", "party"];
 const COLUMN: [&str; 3] = ["command", "command sub", "window"];
 /// Seconds a texture of Modern::images stays undrawn before it goes.
 const IMAGE_KEEP: f64 = 60.0;
-/// The windows on a screen edge (extras.rs edge_window): they slide along it, so nothing docks on them.
-const EDGE: [&str; 7] = ["timers", "minimap", "widescan", "regime", "timers_recasts", "timers_buffs", "timers_debuffs"];
 
-impl Dock {
-    /// The side of the panel it sits on that `dx` counts from.
-    fn x(&self, t: Rect) -> f32 {
-        if self.right { t.max.x } else { t.min.x }
-    }
+/// Where a panel `size` big stands held by `a` to the rect `t`.
+fn anchored(a: &Anchor, t: Rect, size: Vec2) -> Pos2 {
+    t.min
+        + vec2(
+            a.at[0] * t.width() + a.off[0] - a.from[0] * size.x,
+            a.at[1] * t.height() + a.off[1] - a.from[1] * size.y,
+        )
 }
 
 /// Where each panel starts (the user's arrangement, 2026-10-26): the chat and party windows on the screen's
@@ -711,14 +889,11 @@ impl Dock {
 /// the Timers at the left under the top bar, the main menu and the minimap at the right.
 fn default_place(id: &str) -> Place {
     let at = |x, y| Place { x, y, ..Default::default() };
-    let on =
-        |to: &str| Place { dock: Some(Dock { to: to.into(), gap: 4.0, dx: 0.0, right: false }), ..Default::default() };
+    let on = |to: &str| Place { anchor: Some(Anchor::on(to, 4.0, 0.0)), ..Default::default() };
     match id {
         "chat" => Place { x: 0.0121, b: 0.9998, ..Default::default() },
         "party" => Place { x: 0.8836, b: 0.9992, ..Default::default() },
-        "where" => {
-            Place { dock: Some(Dock { to: "chat".into(), gap: -0.5, dx: 1.25, right: false }), ..Default::default() }
-        }
+        "where" => Place { anchor: Some(Anchor::on("chat", -0.5, 1.25)), ..Default::default() },
         "combat" => on("where"),
         "target" => on("party"),
         // Ours: the focus and last targets on the target panel.
@@ -766,6 +941,15 @@ fn default_place(id: &str) -> Place {
         "comment" => on("combat"),
         // The favourites strip over the chat window's right end.
         "favourites" => at(0.42, 0.66),
+        // The top bar's help line right of the title, the network right of it (topbar.rs places the title).
+        "helpwind" => Place {
+            anchor: Some(Anchor { to: "titlewin".into(), from: [0.0; 2], at: [1.0, 0.0], off: [4.0, 0.0] }),
+            ..Default::default()
+        },
+        "netstat" => Place {
+            anchor: Some(Anchor { to: "helpwind".into(), from: [0.0; 2], at: [1.0, 0.0], off: [4.0, 0.0] }),
+            ..Default::default()
+        },
         // The map's menu at the top right, as retail's map0; Markers and Change Map's list in its place.
         "map0" | "mapv3" | "maplist" | "mapscan" => at(-0.004, 0.1),
         // Wide Scan's list at retail's (16, 48).
@@ -969,7 +1153,9 @@ fn gm_prompt(p: &mut Panels, w: &mut World) {
     let rows: Vec<(String, [u8; 4])> = g.options.iter().map(|o| (o.clone(), [0x80; 4])).collect();
     let (question, cursor) = (g.question.clone(), g.cursor);
     if let Some(k) = log_list(p, "gm prompt", &question, &rows, cursor, w.confirm.is_none()) {
-        super::gmtell::pointer(w, k, true);
+        // A click moves the cursor there and picks it.
+        super::gmtell::pointer(w, k, true, false);
+        super::gmtell::pointer(w, k, false, true);
     }
 }
 
@@ -1047,6 +1233,18 @@ impl Default for Show<'_> {
     }
 }
 
+/// The least room a resize leaves a resizable panel.
+const MIN_ROOM: Vec2 = vec2(240.0, 60.0);
+
+/// A resizable panel's room `want` on a screen of `screen` points: no larger than the screen, so the whole window and
+/// its resize corner stay on it (the room is saved in points, so one saved at a smaller Interface Size or a larger
+/// resolution would run past the edge), and no smaller than a resize leaves it (or the screen, smaller still). The
+/// saved room is kept as it was: back on the larger screen it is whole again.
+fn fit_room(want: Vec2, screen: Vec2) -> Vec2 {
+    let max = screen.max(Vec2::splat(1.0));
+    want.max(MIN_ROOM.min(max)).min(max)
+}
+
 /// Where `r` stands moved onto `screen` (as egui keeps an area on screen; one larger than the screen keeps its top left).
 fn on_screen(r: Rect, screen: Rect) -> Pos2 {
     pos2(
@@ -1063,6 +1261,23 @@ impl<'a> Panels<'a> {
     /// The mode's opacity for a panel (1 for every panel the modes don't list).
     fn vis(&self, id: &str) -> f32 {
         self.vis.get(id).copied().unwrap_or(1.0)
+    }
+
+    /// How far a panel has opened (0 .. 1, eased) by the theme's animation speed: one not drawn last frame opens again.
+    fn opened(&self, id: &str) -> f32 {
+        let anim = self.m.theme.look.anim;
+        let (now, pass) = (self.m.now.get(), self.ctx.cumulative_pass_nr());
+        let mut a = self.m.appear.borrow_mut();
+        let e = a.entry(id.to_string()).or_insert((now, pass));
+        if e.1 + 1 < pass {
+            e.0 = now;
+        }
+        e.1 = pass;
+        if anim <= 0.0 {
+            return 1.0;
+        }
+        let t = ((now - e.0) as f32 * anim / 0.2).clamp(0.0, 1.0);
+        1.0 - (1.0 - t).powi(3)
     }
 
     /// A panel `width` points wide.
@@ -1106,7 +1321,7 @@ impl<'a> Panels<'a> {
         // (its sections' order) until they are moved.
         let below = |k: f32| {
             let r = self.place("timers_recasts");
-            Place { y: r.y + 0.12 * k, ..r }
+            Place { y: r.y + 0.12 * k, anchor: None, tab: None, ..r }
         };
         let saved = self.layout.get(id).cloned().or_else(|| match id {
             "timers_recasts" => self.layout.get("timers").cloned(),
@@ -1115,28 +1330,26 @@ impl<'a> Panels<'a> {
             _ => None,
         });
         let mut p = saved.or_else(|| self.retail.get(id).cloned()).unwrap_or_else(|| default_place(id));
-        // A dock on an edge window (saved before they refused them) gives way to the place itself.
-        if p.dock.as_ref().is_some_and(|d| EDGE.contains(&d.to.as_str())) {
-            p.dock = None;
-        }
         if BOTTOM.contains(&id) && p.b <= 0.0 {
             p.b = default_place(id).b;
         }
         p
     }
 
-    /// The resizable panel's room: its saved width and height, else `size`.
+    /// The resizable panel's room: its saved width and height, else `size`, fitted to the screen as it is now.
     fn room(&self, id: &str, size: Vec2) -> Vec2 {
         let p = self.place(id);
-        vec2(if p.w > 0.0 { p.w } else { size.x }, if p.h > 0.0 { p.h } else { size.y })
+        let want = vec2(if p.w > 0.0 { p.w } else { size.x }, if p.h > 0.0 { p.h } else { size.y });
+        fit_room(want, self.ctx.content_rect().size())
     }
 
-    /// A panel's top left for its height `h`: on the panel it is docked on, else from its place.
+    /// A panel's top left for its height `h`: held to the panel it is anchored to, else from its place.
     fn resolve(&self, id: &str, place: &Place, h: f32) -> Pos2 {
-        if let Some(d) = &place.dock
-            && let Some(t) = self.target(&d.to, 0)
+        if let Some(a) = &place.anchor
+            && let Some(t) = self.target(&a.to, 0)
         {
-            return pos2(d.x(t) + d.dx, t.min.y - d.gap - h);
+            let w = self.m.rects.borrow().get(id).map_or(0.0, |r| r.width());
+            return anchored(a, t, vec2(w, h));
         }
         let s = self.ctx.content_rect();
         // A bottom-placed panel's bottom on a whole pixel (its height changing must not move it).
@@ -1161,8 +1374,8 @@ impl<'a> Panels<'a> {
         pos2(right - w, y)
     }
 
-    /// The rect a panel docks on: drawn this frame, else last frame, else (not shown) no height where it would sit,
-    /// so what sits on it falls to what it sits on.
+    /// The rect a panel is held to: drawn this frame, else last frame, else (not shown) no size where it would stand,
+    /// so what is held to it falls to what it is held to.
     fn target(&self, id: &str, depth: u8) -> Option<Rect> {
         if depth > 8 {
             return None;
@@ -1174,54 +1387,87 @@ impl<'a> Panels<'a> {
             return Some(r);
         }
         let place = self.place(id);
-        let at = match &place.dock {
-            Some(d) => {
-                let t = self.target(&d.to, depth + 1)?;
-                pos2(d.x(t) + d.dx, t.min.y - d.gap)
-            }
-            None => self.resolve(id, &Place { dock: None, ..place }, 0.0),
+        let at = match &place.anchor {
+            Some(a) => anchored(a, self.target(&a.to, depth + 1)?, Vec2::ZERO),
+            None => self.resolve(id, &Place { anchor: None, ..place }, 0.0),
         };
         Some(Rect::from_min_size(at, Vec2::ZERO))
     }
 
-    /// Whether `a` sits on `b`, directly or through others.
+    /// Whether `a` is held to `b`, directly or through others.
     fn rests_on(&self, a: &str, b: &str) -> bool {
         let mut cur = a.to_string();
         for _ in 0..8 {
-            match self.place(&cur).dock {
-                Some(d) if d.to == b => return true,
-                Some(d) => cur = d.to,
+            match self.place(&cur).anchor {
+                Some(x) if x.to == b => return true,
+                Some(x) => cur = x.to,
                 None => return false,
             }
         }
         false
     }
 
-    /// A panel let go with its bottom within 5 pixels of another's top, over it, docks there and keeps the distance.
-    fn dock_for(&self, id: &str, r: Rect) -> Option<Dock> {
-        let tol = 5.0 / self.ctx.pixels_per_point();
-        let last = self.m.rects.borrow();
-        let mut best: Option<(f32, Dock)> = None;
-        for (to, t) in self.this.iter().chain(last.iter().filter(|(k, _)| !self.this.contains_key(*k))) {
-            let gap = t.min.y - r.max.y;
-            if to == id
-                || EDGE.contains(&to.as_str())
-                || gap.abs() > tol
-                || r.max.x <= t.min.x
-                || r.min.x >= t.max.x
-                || self.rests_on(to, id)
-            {
-                continue;
-            }
-            if best.as_ref().is_none_or(|(g, _)| gap.abs() < *g) {
-                let right = self.place(to).x < 0.0;
-                best = Some((
-                    gap.abs(),
-                    Dock { to: to.clone(), gap, dx: r.min.x - if right { t.max.x } else { t.min.x }, right },
-                ));
+    /// The panel at the root of `id`'s group: the one it is held to (or tabbed into), through others, that is held
+    /// to nothing.
+    fn root(&self, id: &str) -> String {
+        let mut cur = id.to_string();
+        for _ in 0..8 {
+            let p = self.place(&cur);
+            match (p.tab.filter(|h| *h != cur), p.anchor) {
+                (Some(h), _) => cur = h,
+                (None, Some(a)) => cur = a.to,
+                (None, None) => break,
             }
         }
-        best.map(|b| b.1)
+        cur
+    }
+
+    /// The host of the tab group `id` is in: the panel it is tabbed into, itself when others are tabbed into it.
+    fn host(&self, id: &str) -> Option<String> {
+        if let Some(h) = self.place(id).tab.filter(|h| h != id) {
+            return Some(h);
+        }
+        self.layout.values().any(|p| p.tab.as_deref() == Some(id)).then(|| id.to_string())
+    }
+
+    /// A tab group's members, its host first.
+    fn members(&self, host: &str) -> Vec<String> {
+        let rest = self.layout.iter().filter(|(k, p)| p.tab.as_deref() == Some(host) && k.as_str() != host);
+        std::iter::once(host.to_string()).chain(rest.map(|(k, _)| k.clone())).collect()
+    }
+
+    /// The members of `host`'s group drawn last frame or this one, in the group's order.
+    fn present(&self, host: &str) -> Vec<String> {
+        let (seen, now) = (self.m.tabs_seen.borrow(), self.m.tabs_now.borrow());
+        let on =
+            |k: &String| seen.get(host).is_some_and(|v| v.contains(k)) || now.get(host).is_some_and(|v| v.contains(k));
+        self.members(host).into_iter().filter(on).collect()
+    }
+
+    /// The member of `host`'s group shown: the one with the keys, else the tab picked, else the first open.
+    fn active_tab(&self, host: &str) -> Option<String> {
+        let present = self.present(host);
+        if let Some(f) = self.focus.filter(|f| present.iter().any(|p| p == f)) {
+            return Some(f.to_string());
+        }
+        let pick = self.m.tab_pick.borrow().get(host).cloned();
+        pick.filter(|p| present.contains(p)).or_else(|| present.first().cloned())
+    }
+
+    /// A panel's place moved by `d` points (kept on its side of the screen).
+    fn translate(&mut self, id: &str, d: Vec2) {
+        let s = self.ctx.content_rect();
+        let (sw, sh) = (s.width().max(1.0), s.height().max(1.0));
+        let mut p = self.place(id);
+        let x = p.x + d.x / sw;
+        p.x = if p.x >= 0.0 { x.clamp(0.0, 0.99) } else { x.clamp(-1.0, -0.0001) };
+        if BOTTOM.contains(&id) {
+            p.b = (p.b + d.y / sh).clamp(0.05, 1.0);
+        } else {
+            p.y = (p.y + d.y / sh).clamp(0.0, 0.99);
+        }
+        self.layout.insert(id.to_string(), p);
+        *self.changed = true;
     }
 
     /// The panel itself: the pack's window frame behind its title row and contents, moved by a drag on its background
@@ -1233,6 +1479,11 @@ impl<'a> Panels<'a> {
         // not drawn either.
         let placed = self.placed.get(id).copied();
         let vis = self.vis(id) * placed.map_or(1.0, |p| p.alpha) * self.opacity.get(id).copied().unwrap_or(1.0);
+        // The layout editor shows every panel the modes hide or fade (but what its Show list leaves out).
+        let vis = if self.editing { self.vis(id) } else { vis };
+        if o.at.is_some() {
+            self.fixed.insert(id.to_string());
+        }
         if self.hidden.contains(&id) {
             // Where it would stand now at its last size, for a mod's replacement (ui.native.rect, HUD anchors).
             let size = self.m.sizes.borrow().get(id).copied();
@@ -1247,22 +1498,39 @@ impl<'a> Panels<'a> {
         if vis <= 0.01 {
             return None;
         }
+        // In a tab group: only the member shown draws, at the group's place (its host's).
+        let host = if o.at.is_none() { self.host(id) } else { None };
+        if let Some(hst) = &host {
+            self.m.tabs_now.borrow_mut().entry(hst.clone()).or_default().push(id.to_string());
+            if self.active_tab(hst).is_some_and(|a| a != id) {
+                return None;
+            }
+        }
+        let key = host.clone().unwrap_or_else(|| id.to_string());
+        let key = key.as_str();
+        let tabs: Vec<String> = match &host {
+            Some(hst) if self.editing => self.members(hst),
+            Some(hst) => self.present(hst),
+            None => Vec::new(),
+        };
+        let opened = self.opened(id);
+        let vis = vis * opened;
         let (m, ctx) = (self.m, self.ctx);
         let screen = ctx.content_rect();
-        let mut place = self.place(id);
-        let room = if o.resizable { self.room(id, o.size) } else { o.size };
-        let h = o.height.or_else(|| m.rects.borrow().get(id).map(|r| r.height())).unwrap_or(0.0);
+        let mut place = self.place(key);
+        let room = if o.resizable { self.room(key, o.size) } else { o.size };
+        let h = o.height.or_else(|| m.rects.borrow().get(key).map(|r| r.height())).unwrap_or(0.0);
         // A mod's top left (window pixels, negative from the right or bottom edge) makes it a panel at a fixed point:
         // the player's drag no longer moves it, and its place stays saved.
         let ppp = ctx.pixels_per_point();
         let at = o.at.or_else(|| {
             let p = placed.filter(|p| p.x.is_some() || p.y.is_some())?;
-            let own = self.resolve(id, &place, h);
+            let own = self.resolve(key, &place, h);
             let side =
                 |v: Option<f32>, edge: f32, own: f32| v.map_or(own, |v| if v < 0.0 { edge + v / ppp } else { v / ppp });
             Some(pos2(side(p.x, screen.max.x, own.x), side(p.y, screen.max.y, own.y)))
         });
-        let mut pos = at.unwrap_or_else(|| self.resolve(id, &place, h));
+        let mut pos = at.unwrap_or_else(|| self.resolve(key, &place, h));
         // The command window steps right of a retail window it would hide (they draw under every panel): the item
         // pickers a page opens at the top left (Set Bazaar's prices, the hand-over).
         if id == "window" && at.is_none() {
@@ -1279,7 +1547,7 @@ impl<'a> Panels<'a> {
         }
         // A panel running past the screen's bottom rises until it fits (its place stays): rows under the edge could be
         // walked to but not seen.
-        if at.is_none() && o.height.is_none() && !BOTTOM.contains(&id) && h > 0.0 {
+        if at.is_none() && o.height.is_none() && !BOTTOM.contains(&key) && h > 0.0 {
             pos.y = pos.y.min(screen.max.y - h).max(screen.min.y);
         }
         // A panel placed by its exact height is kept on screen here, by that height: egui keeps an area on screen by its
@@ -1296,9 +1564,9 @@ impl<'a> Panels<'a> {
         let frame = if frame == "window_normal" && self.focus == Some(id) { "window_focused" } else { frame };
         // A panel at a fixed point may stand partly off screen (the Timers slid in).
         let shown = egui::Area::new(Id::unique(("modern panel", id)))
-            .order(Order::Middle)
+            .order(if id == "uiedit" { Order::Foreground } else { Order::Middle })
             .current_pos(pos)
-            .movable(at.is_none())
+            .movable(at.is_none() && !self.editing)
             .constrain(at.is_none() && !exact)
             .show(ctx, |ui| {
                 ui.multiply_opacity(vis);
@@ -1325,6 +1593,24 @@ impl<'a> Panels<'a> {
                 let inner = egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
                     ui.set_width(room.x - margin.sum().x);
                     ui.visuals_mut().override_text_color = Some(m.theme.color("text"));
+                    if tabs.len() > 1 {
+                        let titles = m.titles.borrow();
+                        let labels: Vec<String> =
+                            tabs.iter().map(|t| titles.get(t).cloned().unwrap_or_else(|| edit::name(t))).collect();
+                        drop(titles);
+                        let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+                        let open = tabs.iter().position(|t| t == id);
+                        let hst = host.clone().unwrap_or_default();
+                        for (k, resp) in
+                            tabs::strip(ui, m, &format!("tabs {hst}"), &refs, open, None).iter().enumerate()
+                        {
+                            m.tab_rects.borrow_mut().push((hst.clone(), tabs[k].clone(), resp.rect));
+                            if resp.clicked() {
+                                m.tab_pick.borrow_mut().insert(hst.clone(), tabs[k].clone());
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
                     if let Some(t) = &title {
                         title_row(ui, m, t);
                         ui.add_space(6.0);
@@ -1353,6 +1639,13 @@ impl<'a> Panels<'a> {
                 }
                 g.dragged().then(|| g.drag_delta())
             });
+        // Opening: rising into place as it fades in.
+        if opened < 1.0 {
+            ctx.transform_layer_shapes(
+                shown.response.layer_id,
+                egui::emath::TSTransform::from_translation(vec2(0.0, (1.0 - opened) * 10.0)),
+            );
+        }
         // The menu's windows draw over the edge windows (they stay where they were put).
         if COLUMN.contains(&id) {
             ctx.move_to_top(shown.response.layer_id);
@@ -1380,8 +1673,8 @@ impl<'a> Panels<'a> {
         // that much too low or too high, then jumped. It moves now by the height it was drawn at.
         if at.is_none() && !exact && m.dragging.borrow().as_deref() != Some(id) && (r.height() - h).abs() > 0.5 {
             let top = |h: f32| {
-                let y = self.resolve(id, &place, h).y;
-                if o.height.is_none() && !BOTTOM.contains(&id) && h > 0.0 {
+                let y = self.resolve(key, &place, h).y;
+                if o.height.is_none() && !BOTTOM.contains(&key) && h > 0.0 {
                     y.min(screen.max.y - h).max(screen.min.y)
                 } else {
                     y
@@ -1402,9 +1695,12 @@ impl<'a> Panels<'a> {
         if log::log_enabled!(log::Level::Debug)
             && SEEN.with(|s| s.borrow_mut().insert(id.to_string(), pos).is_none_or(|p| (p - pos).length() > 0.5))
         {
-            log::debug!("panel {id}: pos {pos:?} h {h} rect {r:?} showing {showing:?} dock {:?}", place.dock);
+            log::debug!("panel {id}: pos {pos:?} h {h} rect {r:?} showing {showing:?} anchor {:?}", place.anchor);
         }
         self.this.insert(id.to_string(), showing);
+        if key != id {
+            self.this.insert(key.to_string(), showing);
+        }
         if let Some(fh) = o.full {
             self.rooms.insert(id.to_string(), zoom * Rect::from_min_max(pos2(r.min.x, r.max.y - fh), r.max));
         }
@@ -1412,14 +1708,22 @@ impl<'a> Panels<'a> {
             return Some(showing);
         }
         let mut changed = false;
-        let bottom = BOTTOM.contains(&id);
+        let bottom = BOTTOM.contains(&key);
         let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));
         // egui drags a movable window from the press: a click that never moves it leaves its place (and dock) alone.
         let moved = shown.response.total_drag_delta().is_some_and(|d| d.length() > 2.0);
-        if shown.response.dragged() && (moved || m.dragging.borrow().as_deref() == Some(id)) {
+        let root = self.root(key);
+        if shown.response.dragged() && (moved || m.dragging.borrow().as_deref() == Some(id)) && root != id {
+            // Held to another: the whole group moves, by how far this one was dragged.
             *m.dragging.borrow_mut() = Some(id.to_string());
             m.arranging.set(true);
-            place.dock = None;
+            let d = r.min - pos;
+            if d.length() > 0.0 {
+                self.translate(&root, d);
+            }
+        } else if shown.response.dragged() && (moved || m.dragging.borrow().as_deref() == Some(id)) {
+            *m.dragging.borrow_mut() = Some(id.to_string());
+            m.arranging.set(true);
             place.x = r.min.x / sw;
             if bottom {
                 // From its top and the height it is placed by: a drawn rect a pixel taller crept it down every frame.
@@ -1431,20 +1735,34 @@ impl<'a> Panels<'a> {
         }
         if shown.response.drag_stopped() && m.dragging.borrow().as_deref() == Some(id) {
             *m.dragging.borrow_mut() = None;
-            place.dock = self.dock_for(id, r);
-            changed = true;
+            // A window that may be held by a screen edge, let go by one, is held there.
+            if root == id
+                && host.is_none()
+                && m.drawers.borrow().contains(id)
+                && let Some(pl) = extras::edge_hold(m, &place, r, screen)
+            {
+                place = pl;
+                changed = true;
+            }
         }
         // A resize moves the bottom with the pointer: a bottom-placed panel keeps its top.
         if let Some(g) = shown.inner {
-            (place.w, place.h) = ((room.x + g.x).max(240.0), (room.y + g.y).max(60.0));
-            if bottom && place.dock.is_none() {
+            // Only the side dragged is saved: a room saved on a larger screen keeps its other side.
+            let fit = fit_room(room + g, screen.size());
+            if g.x != 0.0 || place.w <= 0.0 {
+                place.w = fit.x;
+            }
+            if g.y != 0.0 || place.h <= 0.0 {
+                place.h = fit.y;
+            }
+            if bottom && place.anchor.is_none() {
                 place.b = (r.min.y + if h > 0.0 { h } else { r.height() } + g.y) / sh;
             }
             m.arranging.set(true);
             changed = true;
         }
         if changed {
-            self.layout.insert(id.to_string(), place);
+            self.layout.insert(key.to_string(), place);
             *self.changed = true;
         }
         Some(showing)
@@ -1769,6 +2087,9 @@ fn title_row_in(ui: &mut Ui, m: &Modern, t: &Title, colour: egui::Color32) {
     let line_h = painter.layout_no_wrap("Ag".into(), small.clone(), muted).size().y;
     let h = 28.0f32.max(lines.len() as f32 * line_h + 2.0);
     let (r, _) = ui.allocate_exact_size(vec2(width, h), egui::Sense::hover());
+    if m.theme.look.frame == borders::Style::Neon {
+        neon::title_rule(&painter, m, r);
+    }
     if let Some(s) = icon {
         painter.add(paint::image(&s, pos2(r.min.x, r.center().y - 13.0), 26.0, egui::Color32::WHITE));
     }
@@ -1863,6 +2184,652 @@ mod panel_tests {
     use super::*;
     use crate::client::egui_pass;
 
+    /// An old save's dock reads as the anchor that puts the panel in the same place.
+    #[test]
+    fn docks_read_as_anchors() {
+        let t = Rect::from_min_size(pos2(300.0, 500.0), vec2(400.0, 120.0));
+        let size = vec2(250.0, 80.0);
+        for (gap, dx, right) in [(4.0, 0.0, false), (-0.5, 1.25, false), (6.0, -30.0, true)] {
+            let d = crate::config::ModernDock { to: "chat".into(), gap, dx, right };
+            let old = pos2(if right { t.max.x } else { t.min.x } + dx, t.min.y - gap - size.y);
+            assert_eq!(anchored(&d.anchor(), t, size), old);
+        }
+        let p: Place = serde_json::from_str(r#"{"dock":{"to":"party","gap":4.0,"dx":0.0}}"#).unwrap();
+        assert_eq!(p.anchor, Some(Anchor::on("party", 4.0, 0.0)));
+        let saved = serde_json::to_string(&p).unwrap();
+        assert!(!saved.contains("dock") && saved.contains("anchor"), "{saved}");
+    }
+
+    /// The layout editor joins a panel let go by another's edge, and outside it a drag on the joined panel moves both.
+    #[test]
+    fn editor_joins_and_groups_move() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let mut rects: HashMap<String, Rect> = HashMap::new();
+        // One frame: the two panels, then the editor while `editing`; the pointer's events this frame.
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    party_rows: Vec::new(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                for id in ["cast", "countdown"] {
+                    p.panel(id, None, 220.0, |ui| {
+                        ui.label(id);
+                    });
+                }
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut t = 0.0;
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, true, t, vec![]);
+        }
+        let (cast, cd) = (rects["cast"], rects["countdown"]);
+        // Grab the countdown and bring its top to 6 points under the cast bar's bottom, left edges 5 apart.
+        let grab = cd.center();
+        let target = pos2(cast.min.x + 5.0 + (grab.x - cd.min.x), cast.max.y + 6.0 + (grab.y - cd.min.y));
+        let mut evs = vec![vec![mv(grab), button(grab, true)]];
+        for k in 1..=6 {
+            evs.push(vec![mv(grab + (target - grab) * (k as f32 / 6.0))]);
+        }
+        evs.push(vec![button(target, false)]);
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, true, t, e);
+        }
+        let a = layout.get("countdown").and_then(|p| p.anchor.clone()).expect("joined");
+        assert_eq!((a.to.as_str(), a.from, a.at), ("cast", [0.0, 0.0], [0.0, 1.0]));
+        for _ in 0..2 {
+            t += 0.1;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        let (cast, cd) = (rects["cast"], rects["countdown"]);
+        assert!((cd.min.x - cast.min.x).abs() < 0.5 && (cd.min.y - (cast.max.y + 4.0)).abs() < 0.5, "{cast:?} {cd:?}");
+        // Out of the editor, dragging the countdown moves the cast bar with it.
+        let grab = cd.center();
+        let to = grab + vec2(120.0, 40.0);
+        let mut evs = vec![vec![mv(grab), button(grab, true)]];
+        for k in 1..=6 {
+            evs.push(vec![mv(grab + (to - grab) * (k as f32 / 6.0))]);
+        }
+        evs.push(vec![button(to, false)]);
+        evs.push(vec![]);
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, false, t, e);
+        }
+        assert!((rects["cast"].min.x - cast.min.x - 120.0).abs() < 2.0, "{:?} from {cast:?}", rects["cast"]);
+        assert!((rects["countdown"].min.y - (rects["cast"].max.y + 4.0)).abs() < 0.5);
+        assert!(layout.get("countdown").and_then(|p| p.anchor.as_ref()).is_some());
+    }
+
+    /// An edge window (the Timers' recasts) let go in the editor with its edge by a panel's is held to it, and out of
+    /// the editor it follows that panel.
+    #[test]
+    fn editor_joins_an_edge_window() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("where".into(), Place { x: 0.3, y: 0.5, ..Default::default() });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    party_rows: Vec::new(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                extras::edge_window(&mut p, "timers_recasts", 200.0, false, false, "Recasts", |ui, _, _, _| {
+                    ui.label("Berserk");
+                    false
+                });
+                p.panel("where", None, 220.0, |ui| {
+                    ui.label("West Ronfaure");
+                });
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut t = 0.0;
+        let mut rects = HashMap::new();
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, true, t, vec![]);
+        }
+        let (wh, rc) = (rects["where"], rects["timers_recasts"]);
+        // Its left edge 6 points right of the location's right edge, tops 5 apart.
+        let grab = rc.center();
+        let target = pos2(wh.max.x + 6.0 + (grab.x - rc.min.x), wh.min.y + 5.0 + (grab.y - rc.min.y));
+        let mut evs = vec![vec![mv(grab), button(grab, true)]];
+        for k in 1..=8 {
+            evs.push(vec![mv(grab + (target - grab) * (k as f32 / 8.0))]);
+        }
+        evs.push(vec![button(target, false)]);
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, true, t, e);
+        }
+        // Held by its left edge to the location's right edge (the nearest of the three alignments).
+        let a = layout.get("timers_recasts").and_then(|p| p.anchor.clone()).expect("joined");
+        assert_eq!((a.to.as_str(), a.from[0], a.at[0], a.from[1]), ("where", 0.0, 1.0, a.at[1]));
+        let held = |rects: &HashMap<String, Rect>| {
+            let (wh, rc) = (rects["where"], rects["timers_recasts"]);
+            let y = |r: Rect| r.min.y + a.at[1] * r.height();
+            (rc.min.x - (wh.max.x + 4.0)).abs() < 0.5 && (y(rc) - y(wh)).abs() < 0.5
+        };
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        assert!(held(&rects), "{:?} {:?}", rects["where"], rects["timers_recasts"]);
+        // The location panel moved: the recasts follow.
+        layout.get_mut("where").unwrap().y = 0.3;
+        for _ in 0..2 {
+            t += 0.1;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        assert!(held(&rects), "{:?} {:?}", rects["where"], rects["timers_recasts"]);
+        // Out of the editor a drag on the recasts moves the group: the location panel, and the recasts with it.
+        let before = rects["where"];
+        let grab = rects["timers_recasts"].center();
+        let to = grab + vec2(100.0, 50.0);
+        let mut evs = vec![vec![mv(grab), button(grab, true)]];
+        for k in 1..=6 {
+            evs.push(vec![mv(grab + (to - grab) * (k as f32 / 6.0))]);
+        }
+        evs.push(vec![button(to, false)]);
+        evs.push(vec![]);
+        for e in evs {
+            t += 0.05;
+            rects = frame(&mut layout, false, t, e);
+        }
+        let moved = rects["where"].min - before.min;
+        assert!((moved - vec2(100.0, 50.0)).length() < 12.0, "{moved:?}");
+        assert!(held(&rects), "{:?} {:?}", rects["where"], rects["timers_recasts"]);
+        assert!(layout.get("timers_recasts").and_then(|p| p.anchor.as_ref()).is_some());
+    }
+
+    /// A panel dropped on another's title band in the editor becomes its tab: the group shows one at a time at the
+    /// host's place, a click on a tab switches, and a right click on the tab in the editor takes it out again.
+    #[test]
+    fn editor_merges_tabs() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                m.new_frame();
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    party_rows: Vec::new(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                for id in ["cast", "countdown"] {
+                    p.panel(id, None, 220.0, |ui| {
+                        ui.label(id);
+                    });
+                }
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool, b: egui::PointerButton| egui::Event::PointerButton {
+            pos: p,
+            button: b,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let left = egui::PointerButton::Primary;
+        let mut t = 0.0;
+        let mut rects = HashMap::new();
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, true, t, vec![]);
+        }
+        let (cast, cd) = (rects["cast"], rects["countdown"]);
+        let grab = cd.center();
+        let to = pos2(cast.center().x, cast.min.y + 10.0);
+        let mut evs = vec![vec![mv(grab), button(grab, true, left)]];
+        for k in 1..=6 {
+            evs.push(vec![mv(grab + (to - grab) * (k as f32 / 6.0))]);
+        }
+        evs.push(vec![button(to, false, left)]);
+        for e in evs {
+            t += 0.05;
+            frame(&mut layout, true, t, e);
+        }
+        assert_eq!(layout.get("countdown").and_then(|p| p.tab.clone()).as_deref(), Some("cast"));
+        // Out of the editor one shows, the host first, with a tab for each.
+        for _ in 0..3 {
+            t += 0.1;
+            rects = frame(&mut layout, false, t, vec![]);
+        }
+        assert!(rects.contains_key("cast") && !rects.contains_key("countdown"));
+        let tabs = m.tab_rects.borrow().clone();
+        assert_eq!(tabs.iter().map(|t| t.1.as_str()).collect::<Vec<_>>(), ["cast", "countdown"]);
+        let at = tabs[1].2.center();
+        for e in [vec![mv(at), button(at, true, left)], vec![button(at, false, left)], vec![], vec![]] {
+            t += 0.05;
+            rects = frame(&mut layout, false, t, e);
+        }
+        assert!(rects.contains_key("countdown"), "{rects:?}");
+        assert!((rects["countdown"].min - cast.min).length() < 1.0);
+        // In the editor a right click on its tab takes it out.
+        for _ in 0..3 {
+            t += 0.1;
+            frame(&mut layout, true, t, vec![]);
+        }
+        let at = m.tab_rects.borrow().iter().find(|t| t.1 == "countdown").unwrap().2.center();
+        let right = egui::PointerButton::Secondary;
+        for e in [vec![mv(at), button(at, true, right)], vec![button(at, false, right)], vec![]] {
+            t += 0.05;
+            frame(&mut layout, true, t, e);
+        }
+        assert_eq!(layout.get("countdown").and_then(|p| p.tab.clone()), None);
+    }
+
+    /// Edge windows follow the panels' rules: one dropped on another's title becomes its tab (the host leaves its
+    /// edge), a panel joins the group, and a drag on the group out of the editor moves what is held to it.
+    #[test]
+    fn edge_windows_tab_and_anchor() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        layout.insert("timers_recasts".into(), Place { x: 0.0, y: 0.2, ..Default::default() });
+        layout.insert("timers_buffs".into(), Place { x: 0.0, y: 0.6, ..Default::default() });
+        layout.insert("cast".into(), Place { x: 0.5, y: 0.5, ..Default::default() });
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 900.0));
+        let frame = |layout: &mut Layout, editing: bool, t: f64, events: Vec<egui::Event>| {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(t), events, ..Default::default() };
+            let mut out = HashMap::new();
+            egui_pass(&ctx, raw, |ui| {
+                m.new_frame();
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let mut p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    party_rows: Vec::new(),
+                    retail: Default::default(),
+                    focus: None,
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                for (key, row) in [("timers_recasts", "Berserk"), ("timers_buffs", "Protect")] {
+                    extras::edge_window(&mut p, key, 200.0, false, false, key, |ui, _, _, _| {
+                        ui.label(row);
+                        ui.add_space(40.0);
+                        false
+                    });
+                }
+                p.panel("cast", None, 220.0, |ui| {
+                    ui.label("Cure");
+                });
+                if editing {
+                    m.edit.borrow_mut().hide_closed = true;
+                    edit::draw(
+                        &mut p,
+                        &mut true,
+                        &mut Default::default(),
+                        super::modes::Mode::Exploration,
+                        &[],
+                        &[],
+                        &[],
+                    );
+                }
+                out = p.this.clone();
+                *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+            });
+            out
+        };
+        let mv = |p: Pos2| egui::Event::PointerMoved(p);
+        let button = |p: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let mut t = 0.0;
+        let mut drag = |layout: &mut Layout, editing: bool, from: Pos2, to: Pos2| {
+            let mut evs = vec![vec![mv(from), button(from, true)]];
+            for k in 1..=8 {
+                evs.push(vec![mv(from + (to - from) * (k as f32 / 8.0))]);
+            }
+            evs.push(vec![button(to, false)]);
+            evs.push(vec![]);
+            let mut rects = HashMap::new();
+            for e in evs {
+                t += 0.05;
+                rects = frame(layout, editing, t, e);
+            }
+            for _ in 0..3 {
+                t += 0.1;
+                rects = frame(layout, editing, t, vec![]);
+            }
+            rects
+        };
+        let rects = drag(&mut layout, true, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
+        assert!(m.drawers.borrow().contains("timers_buffs"));
+        // The buffs dropped on the recasts' title: a tab of theirs, and the recasts stand free.
+        let (rc, bf) = (rects["timers_recasts"], rects["timers_buffs"]);
+        let rects = drag(&mut layout, true, bf.center(), pos2(rc.center().x, rc.min.y + 10.0));
+        assert_eq!(layout.get("timers_buffs").and_then(|p| p.tab.clone()).as_deref(), Some("timers_recasts"));
+        assert!(layout.get("timers_recasts").is_some_and(|p| p.float && p.anchor.is_none()));
+        // The cast bar joined by its left edge to the group's right edge, tops 5 apart.
+        let (rc, cast) = (rects["timers_recasts"], rects["cast"]);
+        let grab = cast.center();
+        let to = pos2(rc.max.x + 6.0 + (grab.x - cast.min.x), rc.min.y + 5.0 + (grab.y - cast.min.y));
+        drag(&mut layout, true, grab, to);
+        let a = layout.get("cast").and_then(|p| p.anchor.clone()).expect("joined");
+        assert_eq!((a.to.as_str(), a.from[0], a.at[0]), ("timers_recasts", 0.0, 1.0));
+        // Out of the editor: one tab shows, and a drag on it moves the group, the cast bar with it.
+        let rects = drag(&mut layout, false, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
+        assert!(rects.contains_key("timers_recasts") && !rects.contains_key("timers_buffs"), "{rects:?}");
+        let tabs: Vec<String> = m.tab_rects.borrow().iter().map(|t| t.1.clone()).collect();
+        assert_eq!(tabs, ["timers_recasts", "timers_buffs"]);
+        let (rc, cast) = (rects["timers_recasts"], rects["cast"]);
+        let grab = pos2(rc.center().x, rc.max.y - 20.0);
+        let rects = drag(&mut layout, false, grab, grab + vec2(150.0, 60.0));
+        let moved = rects["timers_recasts"].min - rc.min;
+        assert!((moved - vec2(150.0, 60.0)).length() < 12.0, "{moved:?}");
+        assert!(((rects["cast"].min - cast.min) - moved).length() < 1.0, "{:?} {cast:?}", rects["cast"]);
+        // Dragged to the left edge the group stays free (a tab group is never held by an edge); taken out of it the buffs
+        // do, let go there.
+        let rc = rects["timers_recasts"];
+        let grab = pos2(rc.center().x, rc.max.y - 20.0);
+        drag(&mut layout, false, grab, grab - vec2(rc.min.x + 30.0, 0.0));
+        assert!(layout.get("timers_recasts").is_some_and(|p| p.float));
+        let b = layout.get_mut("timers_buffs").unwrap();
+        (b.tab, b.float, b.x, b.y) = (None, true, 0.3, 0.5);
+        let rects = drag(&mut layout, false, pos2(-100.0, -100.0), pos2(-100.0, -100.0));
+        let bf = rects["timers_buffs"];
+        let grab = pos2(bf.center().x, bf.max.y - 20.0);
+        drag(&mut layout, false, grab, grab - vec2(bf.min.x + 30.0, 0.0));
+        assert!(layout.get("timers_buffs").is_some_and(|p| !p.float && p.x == 0.0), "{:?}", layout.get("timers_buffs"));
+    }
+
+    /// Outside the world (the select screen) a window of a theme with open animations opens all the way: its clock moves
+    /// on with the frames.
+    #[test]
+    fn lobby_windows_open_in_an_animated_theme() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let mut m = Modern::new(&ctx);
+        let mut opened = 0.0;
+        for k in 1..=20 {
+            let raw = egui::RawInput { time: Some(k as f64 * 0.05), ..Default::default() };
+            egui_pass(&ctx, raw, |ui| {
+                m.follow_config_theme(ui.ctx(), "Neon", None);
+                assert!(m.theme.look.anim > 0.0);
+                let mut layout = Layout::new();
+                let (mut changed, mut chat_font) = (false, 14.0);
+                let p = Panels {
+                    m: &m,
+                    ctx: ui.ctx(),
+                    gu: None,
+                    layout: &mut layout,
+                    vis: Default::default(),
+                    changed: &mut changed,
+                    chat_font: &mut chat_font,
+                    battle_in_all: &mut true,
+                    condense: &mut true,
+                    chat_hidden: &mut Vec::new(),
+                    folded: &mut Default::default(),
+                    scan_kinds: &mut 7,
+                    this: Default::default(),
+                    rooms: Default::default(),
+                    party_rows: Vec::new(),
+                    retail: Default::default(),
+                    focus: Some("select"),
+                    hidden: Vec::new(),
+                    placed: Default::default(),
+                    opacity: Default::default(),
+                    editing: false,
+                    fixed: Default::default(),
+                    edges: Default::default(),
+                };
+                opened = p.opened("select");
+            });
+        }
+        assert!(opened > 0.99, "{opened}");
+    }
+
+    /// A frame faded out leaves nothing showing, in every border style (the top bar's fade: the neon brackets stayed).
+    #[test]
+    fn faded_frames_vanish() {
+        fn colours(s: &Shape, out: &mut Vec<Color32>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|s| colours(s, out)),
+                Shape::Mesh(m) => out.extend(m.vertices.iter().map(|v| v.color)),
+                Shape::Rect(r) => out.extend([r.fill, r.stroke.color]),
+                Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                Shape::Path(p) => {
+                    out.push(p.fill);
+                    if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                        out.push(c);
+                    }
+                }
+                Shape::Circle(c) => out.extend([c.fill, c.stroke.color]),
+                Shape::Noop => {}
+                other => panic!("not faded: {other:?}"),
+            }
+        }
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let mut m = Modern::new(&ctx);
+        let r = Rect::from_min_size(pos2(100.0, 100.0), vec2(300.0, 46.0));
+        for theme in ["Neon", "Bronze"] {
+            egui_pass(&ctx, egui::RawInput::default(), |ui| m.follow_config_theme(ui.ctx(), theme, None));
+            for style in borders::Style::ALL {
+                m.border_style.set(style);
+                let mut c = Vec::new();
+                colours(&paint::faded(borders::window(&m, "window_normal", r), 0.0), &mut c);
+                assert!(c.iter().all(|c| c.a() == 0), "{theme} {style:?}: {c:?}");
+            }
+        }
+    }
+
+    /// A group moves as one: dragging any panel in it moves the panel at its root.
+    #[test]
+    fn groups_move_by_their_root() {
+        let ctx = egui::Context::default();
+        egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 500.0))),
+            ..Default::default()
+        };
+        egui_pass(&ctx, raw, |ui| {
+            let (mut changed, mut chat_font) = (false, 14.0);
+            let mut p = Panels {
+                m: &m,
+                ctx: ui.ctx(),
+                gu: None,
+                layout: &mut layout,
+                vis: Default::default(),
+                changed: &mut changed,
+                chat_font: &mut chat_font,
+                battle_in_all: &mut true,
+                condense: &mut true,
+                chat_hidden: &mut Vec::new(),
+                folded: &mut Default::default(),
+                scan_kinds: &mut 7,
+                this: Default::default(),
+                rooms: Default::default(),
+                party_rows: Vec::new(),
+                retail: Default::default(),
+                focus: None,
+                hidden: Vec::new(),
+                placed: Default::default(),
+                opacity: Default::default(),
+                editing: false,
+                fixed: Default::default(),
+                edges: Default::default(),
+            };
+            assert_eq!(p.root("combat"), "chat");
+            assert_eq!(p.root("chat"), "chat");
+            assert!(p.rests_on("combat", "chat"));
+            let before = p.place("chat");
+            p.translate("chat", vec2(100.0, -50.0));
+            let after = p.place("chat");
+            assert!((after.x - before.x - 0.1).abs() < 1e-4);
+            assert!((after.b - before.b + 0.1).abs() < 1e-4);
+            // A right-placed panel stays placed from the right.
+            p.translate("command", vec2(-2000.0, 0.0));
+            assert!(p.place("command").x < 0.0);
+        });
+    }
+
     /// A docked panel whose contents grow or shrink keeps its bottom on the panel it sits on the same frame (the item
     /// info moving between a long and a short item stood a frame too high or too low).
     #[test]
@@ -1899,11 +2866,15 @@ mod panel_tests {
                     scan_kinds: &mut 7,
                     this: Default::default(),
                     rooms: Default::default(),
+                    party_rows: Vec::new(),
                     retail: Default::default(),
                     focus: None,
                     hidden: Vec::new(),
                     placed: Default::default(),
                     opacity: Default::default(),
+                    editing: false,
+                    fixed: Default::default(),
+                    edges: Default::default(),
                 };
                 let combat = p.panel("combat", None, 200.0, |ui| {
                     ui.label("Attack");
@@ -1923,11 +2894,92 @@ mod panel_tests {
                 bottoms.push((r.max.y, under.min.y));
             }
         }
-        let gap = default_place("iteminfo").dock.unwrap().gap;
+        let gap = -default_place("iteminfo").anchor.unwrap().off[1];
         for (bottom, under) in bottoms {
             assert!((bottom - (under - gap)).abs() < 0.5, "bottom {bottom} on {under}");
         }
     }
+    /// A chat window resized wide on a large screen, shown at a higher Interface Size or a smaller resolution, fits the
+    /// screen with its resize corner on it (players could not reach the corner to shrink it); its saved room is kept,
+    /// so back on the large screen it is as wide as before.
+    #[test]
+    fn resizable_panel_fits_the_screen() {
+        assert_eq!(fit_room(vec2(1800.0, 500.0), vec2(1280.0, 720.0)), vec2(1280.0, 500.0));
+        assert_eq!(fit_room(vec2(1800.0, 900.0), vec2(640.0, 360.0)), vec2(640.0, 360.0));
+        assert_eq!(fit_room(vec2(100.0, 20.0), vec2(1280.0, 720.0)), MIN_ROOM);
+        assert_eq!(fit_room(vec2(100.0, 20.0), vec2(200.0, 50.0)), vec2(200.0, 50.0));
+        assert_eq!(fit_room(vec2(900.0, 174.0), vec2(0.0, 0.0)), vec2(1.0, 1.0));
+
+        let ctx = egui::Context::default();
+        let side = Some(16384);
+        egui_pass(&ctx, egui::RawInput { max_texture_side: side, ..Default::default() }, |_| {});
+        let m = Modern::new(&ctx);
+        let mut layout = Layout::new();
+        let saved = Place { x: 0.0121, w: 1800.0, h: 500.0, b: 0.9998, ..Default::default() };
+        layout.insert("chat".into(), saved.clone());
+        // The screen in points: the large screen it was sized on, the same at twice the Interface Size (half the points),
+        // a small resolution, then back.
+        let frames = [vec2(1920.0, 1080.0), vec2(960.0, 540.0), vec2(1024.0, 768.0)];
+        let mut seen = Vec::new();
+        for (f, px) in frames.into_iter().chain([frames[0]]).enumerate() {
+            for k in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, px)),
+                    time: Some((f * 3 + k) as f64 * 0.1),
+                    max_texture_side: side,
+                    ..Default::default()
+                };
+                let mut last = None;
+                egui_pass(&ctx, raw, |ui| {
+                    let ctx = ui.ctx();
+                    let (mut changed, mut chat_font) = (false, 14.0);
+                    let mut p = Panels {
+                        m: &m,
+                        ctx,
+                        gu: None,
+                        layout: &mut layout,
+                        vis: Default::default(),
+                        changed: &mut changed,
+                        chat_font: &mut chat_font,
+                        battle_in_all: &mut true,
+                        condense: &mut true,
+                        chat_hidden: &mut Vec::new(),
+                        folded: &mut Default::default(),
+                        scan_kinds: &mut 7,
+                        this: Default::default(),
+                        rooms: Default::default(),
+                        party_rows: Vec::new(),
+                        retail: Default::default(),
+                        focus: None,
+                        hidden: Vec::new(),
+                        placed: Default::default(),
+                        opacity: Default::default(),
+                        editing: false,
+                        fixed: Default::default(),
+                        edges: Default::default(),
+                    };
+                    let show =
+                        Show { size: vec2(900.0, 174.0), resizable: true, height: Some(200.0), ..Default::default() };
+                    last = p.show("chat", show, |_, _| {}).map(|r| (r, ctx.content_rect()));
+                    *m.rects.borrow_mut() = std::mem::take(&mut p.this);
+                });
+                if k == 2 {
+                    seen.push(last.unwrap());
+                }
+            }
+        }
+        for (r, screen) in &seen {
+            assert!(screen.expand(0.5).contains_rect(*r), "{r:?} off {screen:?}");
+        }
+        // Sized on the large screen: as saved, and as wide again once back.
+        assert!((seen[0].0.width() - 1800.0).abs() < 0.5, "{:?}", seen[0]);
+        assert!((seen[3].0.width() - 1800.0).abs() < 0.5, "{:?}", seen[3]);
+        // At twice the size and at the small resolution: the screen's width.
+        assert!((seen[1].0.width() - seen[1].1.width()).abs() < 0.5, "{:?}", seen[1]);
+        assert!((seen[2].0.width() - seen[2].1.width()).abs() < 0.5, "{:?}", seen[2]);
+        assert_eq!(layout["chat"], saved);
+    }
+
     /// A mod's place (ui.native.place): the panel at its top left (window pixels; negative from the right edge),
     /// scaled about it, and back where it was once released.
     #[test]
@@ -1981,11 +3033,15 @@ mod panel_tests {
                     scan_kinds: &mut 7,
                     this: Default::default(),
                     rooms: Default::default(),
+                    party_rows: Vec::new(),
                     retail: Default::default(),
                     focus: None,
                     hidden: Vec::new(),
                     placed,
                     opacity: Default::default(),
+                    editing: false,
+                    fixed: Default::default(),
+                    edges: Default::default(),
                 };
                 seen.push(p.panel("focus", None, 200.0, |ui| {
                     ui.label("Focus");

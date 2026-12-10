@@ -306,6 +306,7 @@ pub fn update(w: &mut World, dt: f32) {
         w.actors.keys().filter(|id| **id & ANIMAL != 0 && !w.rides.contains_key(&(**id & !ANIMAL))).copied().collect();
     for id in stray {
         w.actors.remove(&id);
+        w.effects.forget_actor(id);
     }
 }
 
@@ -337,11 +338,12 @@ fn leave(w: &mut World, id: u32) {
         if mount && let Some(a) = w.actors.get_mut(&id) {
             (a.alpha, a.rgb, a.fade) = (0.0, [actmotion::OPAQUE; 3], None);
         }
-        actmotion::fx_too(&mut w.effects, id, "coff");
+        // FUN_1008b460 starts `coff` on both, inside the entity loop (Effects::in_loop).
+        w.effects.in_loop(|fx| actmotion::fx_too(fx, id, "coff"));
     }
     let base = actmotion::status_motion(w, animal_id, &ach);
     if w.actors.get_mut(&animal_id).is_some_and(|a| actmotion::start(a, &ach, "coff", &base)) {
-        actmotion::fx_too(&mut w.effects, animal_id, "coff");
+        w.effects.in_loop(|fx| actmotion::fx_too(fx, animal_id, "coff"));
     }
     log::info!("rider {id:#x}: dismount, coff {}", if started { "playing" } else { "missing" });
     if !started {
@@ -371,6 +373,11 @@ fn step_leave(w: &mut World, id: u32, dt: f32) {
 fn finish(w: &mut World, id: u32) {
     let Some(r) = w.rides.remove(&id) else { return };
     w.actors.remove(&(ANIMAL | id));
+    // Its effects state goes with it: retail's next ride is a new actor object (FUN_1008f740 allocates it), so its
+    // footstep folder (+0x800) starts empty. Kept under the reused id, a mount with its own 'fses' (mounts 12, 14 and
+    // 32, footstep kind 35) left the next mount looking in that folder for names it lacks, and every step fell back to
+    // DAT 0's 'foot' tone.
+    w.effects.forget_actor(ANIMAL | id);
     if let Some(a) = w.actors.get_mut(&id) {
         (a.motion_names, a.rebase) = (None, true);
         if matches!(r.model, Model::Mount(_)) {

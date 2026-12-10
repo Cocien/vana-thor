@@ -146,7 +146,8 @@ pub struct Task {
     pub ends_loop: bool,
     /// The end op was reached on a loop: FUN_10057c20 resets it at the next step (no op runs then).
     pub restart: bool,
-    /// The serial of the walk it last took a retail frame's ticks in: that walk passes it by.
+    /// The serial of the walk whose frame its first update took outside the walk (a start asked for before the walk,
+    /// as retail's starts from a waiting task inside it are): that walk passes it by.
     pub walked: u32,
     /// The end op was run (+0x88 clear) and it does not loop: the update after sets +0x145 (FUN_10057c20 found no
     /// loop), the one after that deletes it (FUN_10057e10's first test). Its children, its action and a parent that
@@ -163,8 +164,9 @@ pub struct Task {
     pub paused: u32,
     /// +0x143: a model actor's sequence (FUN_100c4730), killed by the next one.
     pub seq: bool,
-    /// Started by an event op (0x45 family), or by a task that was: its camera ops (0x04 / 0x81) move the cutscene
-    /// camera. The event's scheduler (`event_root`) leaves them to client/event.rs's runner, which plays it too.
+    /// Started by an event op (0x45 family), or by a task that was: its crossfades (op 0x10) reach the screen. The
+    /// event's scheduler (`event_root`) leaves its camera ops and fades to client/event.rs's runner, which plays it
+    /// too.
     pub event: bool,
     pub event_root: bool,
     /// An `init` start's wanted sub-animation (Effects::on_init), for the tasks of its first step. Retail loads

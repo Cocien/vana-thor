@@ -28,7 +28,7 @@ fn status_of(w: &World, id: u32) -> u8 {
 }
 
 /// The scheduler `name` from the actor's files, its motions here and the rest (holds, locks) in fx. False when the
-/// actor has no model or no such scheduler yet.
+/// actor has no model or no such scheduler yet. FUN_1008b460 starts it, inside the entity loop (Effects::in_loop).
 fn play(w: &mut World, id: u32, name: &str) -> bool {
     let Some(ch) = w.actors.get(&id).and_then(|a| a.character.clone()) else { return false };
     let base = super::actmotion::status_motion(w, id, &ch);
@@ -36,7 +36,7 @@ fn play(w: &mut World, id: u32, name: &str) -> bool {
     if !super::actmotion::start(a, &ch, name, &base) {
         return false;
     }
-    super::actmotion::fx_too(&mut w.effects, id, name);
+    w.effects.in_loop(|fx| super::actmotion::fx_too(fx, id, name));
     true
 }
 
@@ -74,8 +74,12 @@ fn transition(phase: Phase, healing: bool, now: Instant) -> Step {
 /// Per frame, after the statuses are applied and before the motions: new rests, `res0` once ready, `res2` on leaving.
 pub fn update(w: &mut World) {
     let now = Instant::now();
-    let mut ids: Vec<u32> =
-        w.entities.iter().filter(|(id, e)| **id != w.my_id && healing(e.motion.status)).map(|(id, _)| *id).collect();
+    let mut ids: Vec<u32> = w
+        .entities
+        .iter()
+        .filter(|(id, e)| **id != w.my_id && healing(e.motion.status) && !super::event::is_parked(w, **id))
+        .map(|(id, _)| *id)
+        .collect();
     if healing(w.my_motion.status) {
         ids.push(w.my_id);
     }
@@ -86,7 +90,7 @@ pub fn update(w: &mut World) {
     }
     let ids: Vec<u32> = w.rests.keys().copied().collect();
     for id in ids {
-        let gone = id != w.my_id && !w.entities.contains_key(&id);
+        let gone = id != w.my_id && (!w.entities.contains_key(&id) || super::event::is_parked(w, id));
         let status = status_of(w, id);
         let phase = w.rests[&id];
         let next = match transition(phase, healing(status), now) {

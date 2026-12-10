@@ -1,6 +1,7 @@
 //! The desktop binary links this crate as an rlib and calls [`entry`]. Android's APK build turns
 //! the same crate into `libvana_client.so` (`NativeActivity`'s `android.app.lib_name`).
 
+mod actorshot;
 #[cfg(target_os = "android")]
 mod android_fs;
 #[cfg(target_os = "android")]
@@ -14,14 +15,19 @@ mod config;
 mod creatorshot;
 mod dat;
 mod dialogshot;
+mod enhanced;
 mod event_vm;
 mod eventdump;
 mod flashshot;
 mod fx;
 mod gamecfg;
+mod grass;
+mod grasslib;
+mod grassmap;
 mod install;
+mod installs;
 mod itemshot;
-mod material;
+mod lock;
 mod mpeg1;
 mod padreg;
 mod patch;
@@ -46,6 +52,7 @@ mod unrar_isnt {
 mod inventory;
 mod invitems;
 mod invshot;
+mod material;
 mod modpack;
 mod motion;
 mod motionq;
@@ -61,7 +68,7 @@ mod voice;
 mod entry;
 
 pub use entry::entry;
-pub(crate) use entry::load_zone_scene;
+pub(crate) use entry::{load_zone_scene, sway_steps};
 
 /// NativeActivity calls this once the process is up. The desktop binary calls [`entry`] directly.
 #[cfg(target_os = "android")]

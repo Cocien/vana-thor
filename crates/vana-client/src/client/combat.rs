@@ -9,6 +9,7 @@ use crate::dat::character::Character;
 use crate::dat::sched;
 use crate::net::action::{Action, category};
 use glam::Vec3;
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Chat log lines with their colour (BGRA, 0x80 = 1.0).
@@ -29,6 +30,11 @@ pub struct ChatLog {
     /// Each line's print mark (record +0x12): 1 the open event message's page (rem4line), 2 a held chat line (the
     /// spool, config 0x34).
     marks: Vec<u8>,
+    /// Whether the log takes German's quotation marks on the line (FUN_10129090: its mode word's second byte has no
+    /// low five bits; chat lines have only 0x20 / 0x40 / 0x80 there, the group 7 / 9 printers 3).
+    quotes: Vec<bool>,
+    /// The next line printed is one whose mode word leaves its quotes (`no_quotes_next`).
+    quotes_off: bool,
     /// Lines changed in place (condensed battle lines) so far, and the lines of the last EDITED_KEPT of them, oldest
     /// first, so a log window rewraps only those.
     edits: u64,
@@ -128,6 +134,7 @@ impl ChatLog {
     }
 
     fn push_line(&mut self, mut s: String, mut colour: [u8; 4], chat: bool, indent: bool, mut mode: u16) {
+        let quotes = chat && !std::mem::take(&mut self.quotes_off);
         if let Some(f) = self.filter.clone() {
             match f(&s, mode) {
                 Filtered::Keep => {}
@@ -165,6 +172,7 @@ impl ChatLog {
         self.gm.push(false);
         self.who.push(None);
         self.marks.push(0);
+        self.quotes.push(quotes);
         self.lines.push((s, colour));
         self.trim();
     }
@@ -180,6 +188,7 @@ impl ChatLog {
         self.gm.drain(..DROP);
         self.who.drain(..DROP);
         self.marks.drain(..DROP);
+        self.quotes.drain(..DROP);
         self.base += DROP;
         self.restored = self.restored.saturating_sub(DROP);
         self.repeat = self.repeat.take().and_then(|(k, s, n)| Some((k.checked_sub(DROP)?, s, n)));
@@ -256,6 +265,17 @@ impl ChatLog {
         self.at(k).map_or(0, |i| self.marks[i])
     }
 
+    /// Line `k` takes German's quotation marks in the log (FUN_10129090).
+    pub fn quotes(&self, k: usize) -> bool {
+        self.at(k).is_some_and(|i| self.quotes[i])
+    }
+
+    /// The next line is printed with a mode word whose second byte has low bits (3: the search comment, the group 7 /
+    /// 9 printers): the log leaves its quotes.
+    pub fn no_quotes_next(&mut self) {
+        self.quotes_off = true;
+    }
+
     /// Marks the newest line.
     pub fn mark_last(&mut self, m: u8) {
         if let Some(x) = self.marks.last_mut() {
@@ -309,6 +329,9 @@ struct SavedLine {
     indent: bool,
     #[serde(default)]
     gm: bool,
+    /// The log's quotes (ChatLog::quotes); a save without it takes the chat flag.
+    #[serde(default)]
+    quotes: Option<bool>,
 }
 
 /// Lines a character's history keeps.
@@ -327,6 +350,7 @@ impl ChatLog {
                 chat: self.times[k].1,
                 indent: self.times[k].2,
                 gm: self.gm[k],
+                quotes: Some(self.quotes[k]),
             })
             .collect();
         if let Some(dir) = path.parent() {
@@ -349,6 +373,7 @@ impl ChatLog {
             self.gm.push(l.gm);
             self.who.push(None);
             self.marks.push(0);
+            self.quotes.push(l.quotes.unwrap_or(l.chat));
             self.lines.push((l.text, [b, g, r, a / 2 + a / 8]));
         }
         self.times.push((super::cfgapply::local_hms(), false, false));
@@ -356,6 +381,7 @@ impl ChatLog {
         self.gm.push(false);
         self.who.push(None);
         self.marks.push(0);
+        self.quotes.push(false);
         self.lines.push((divider.to_string(), [0x60, 0x60, 0x60, 0x60]));
         self.repeat = None;
         self.restored = self.lines.len();
@@ -389,6 +415,65 @@ struct Msg {
     multi: bool,
     /// The 0x028 action's category (the mods' battle filters); none for 0x029 / 0x02D.
     category: Option<u8>,
+    /// The record's place among its target's records and their count (a melee round's hit n of m; 1 of 1 for an
+    /// action on several targets), and whether it was a critical hit (is_crit), for the mods'
+    /// `damage_number` event; (0, 0) and false outside a 0x028 action.
+    hit: (u8, u8),
+    crit: bool,
+}
+
+/// A record's main message is a critical hit: the critical-hit messages (melee 67, ranged 353), or info bit 1 in a melee
+/// round, a ranged attack or a weapon skill (the categories that can land one).
+fn is_crit(a: &Action, r: &crate::net::action::ActionResult) -> bool {
+    crit_of(r.message).is_some()
+        || (r.info & 2 != 0
+            && matches!(a.category, category::BASIC_ATTACK | category::RANGED_FINISH | category::SKILL_FINISH))
+}
+
+/// Record `k`'s place among its target's records and their count (Action::records keeps every result of a single
+/// target, else one per target); a split melee swing's place in its round.
+fn hit_of(a: &Action, k: usize) -> (u8, u8) {
+    if let Some(r) = a.round {
+        return r;
+    }
+    match a.targets.as_slice() {
+        [t] => ((k + 1).min(255) as u8, t.results.len().min(255) as u8),
+        _ => (1, 1),
+    }
+}
+
+/// The mods' `damage_number` event (ours): an on-screen number FUN_1009e090 put up for message `m` (`n` its DAT 27
+/// start, which carries its pair, value and colour). Raised whether or not the client option `damage_numbers` lets
+/// the game's own number show.
+fn raise_number(w: &mut World, m: &Msg, n: &crate::fx::RecordNumber) {
+    if let Some(v) = number_json(m, n) {
+        w.lua.raise("damage_number", vec![v]);
+    }
+}
+
+/// The `damage_number` event's table; none for a kind DAT 27 has no scheduler for.
+fn number_json(m: &Msg, n: &crate::fx::RecordNumber) -> Option<serde_json::Value> {
+    let kind = match n.kind {
+        1 => "damage",
+        2 => "heal",
+        3 => "miss",
+        _ => return None,
+    };
+    let [b, g, r, _] = n.rgb.to_le_bytes();
+    Some(serde_json::json!({
+        "kind": kind,
+        "value": n.value,
+        "actor": n.a1,
+        "target": n.a2,
+        "colour": [r, g, b],
+        "crit": m.crit,
+        "category": m.category,
+        "param": m.work[0] as u32,
+        "message": m.id,
+        "which": m.which,
+        "hit": m.hit.0,
+        "hits": m.hit.1,
+    }))
 }
 
 /// Main lines waiting for the attacker's hit ("dada" in its attack scheduler).
@@ -518,45 +603,195 @@ fn relation_in(
     }
 }
 
-/// FUN_100abf20's relation table for the chat filter: [1] target us or our pet, [0] caster us or our pet, [2] / [3]
-/// caster / target in our party, [4] / [5] in the alliance, [6] / [7] a mob our party claimed, [8] / [9] a PC, [10]
-/// otherwise or a missing actor. Other members' pets are not modelled (entity +0x1f6).
-fn filter_relation(w: &World, actor: u32, target: u32) -> usize {
-    let present = |id: u32| id == w.my_id || w.entities.contains_key(&id);
-    let ours = |id: u32| {
-        w.entities
-            .get(&id)
-            .is_some_and(|e| e.mob && e.claim != 0 && (e.claim == w.my_id || w.party.party().any(|m| m.id == e.claim)))
-    };
-    let pc = |id: u32| id < 0x0100_0000;
-    let me = |id: u32| id == w.my_id || (w.my_pet != 0 && w.entities.get(&id).is_some_and(|e| e.index == w.my_pet));
-    let party = |id: u32| id != w.my_id && w.party.party().any(|m| m.id == id);
-    let alliance = |id: u32| id != w.my_id && w.party.members().any(|m| m.id == id);
-    if !present(actor) || !present(target) {
-        10
-    } else if me(target) {
-        1
-    } else if me(actor) {
-        0
-    } else if party(actor) {
-        2
-    } else if party(target) {
-        3
-    } else if alliance(actor) {
-        4
-    } else if alliance(target) {
-        5
-    } else if ours(actor) {
-        6
-    } else if ours(target) {
-        7
-    } else if pc(actor) {
-        8
-    } else if pc(target) {
-        9
-    } else {
-        10
+/// What FUN_1009e090 reads to decide a record's number and line, apart from the action itself.
+pub(super) struct PrintView<'a> {
+    pub me: u32,
+    /// Our pet's ActIndex (our +0x1fa).
+    pub my_pet: u16,
+    /// Our +0x200 (Entity::group).
+    pub my_group: u8,
+    /// Our +0x18c (the zone's treasure pool flag) and +0x130 bit 25 (a 0x00D about us, u8 @0x33 bit 0).
+    pub zone_pool: bool,
+    pub pool_off: bool,
+    /// Game state 0x60 (*DAT_10457bd8): in the field, not zoning.
+    pub field: bool,
+    pub entities: &'a HashMap<u32, super::Entity>,
+    /// FUN_1018df10 / FUN_1018df50: the entity has its model (+0x120 bit 9, +0xa0).
+    pub model: Box<dyn Fn(u32) -> bool + 'a>,
+    pub party: &'a super::party::Roster,
+    pub battle: Option<&'a battle::BattleText>,
+    pub game: &'a crate::gamecfg::Values,
+}
+
+impl<'a> PrintView<'a> {
+    pub(super) fn of(w: &'a World) -> PrintView<'a> {
+        PrintView {
+            me: w.my_id,
+            my_pet: w.my_pet,
+            my_group: w.my_group.0,
+            zone_pool: w.my_plate.zone_pool,
+            pool_off: w.my_pool_off,
+            field: w.zoning_since.is_none() && w.loading.is_none(),
+            entities: &w.entities,
+            model: model_test(&w.actors),
+            party: &w.party,
+            battle: w.battle.as_deref(),
+            game: &w.game,
+        }
     }
+
+    fn present(&self, id: u32) -> bool {
+        id == self.me || self.entities.contains_key(&id)
+    }
+
+    /// FUN_1009e370 (us, caster, target), with all three there: the caster and the target are of one +0x200 group,
+    /// neither with +0x201 set, and our +0x200 is another.
+    fn other_group(&self, actor: u32, target: u32) -> bool {
+        let group = |id: u32| {
+            if id == self.me {
+                // Our +0x201 never passes the test below when set; ours is not kept apart from +0x200.
+                Some((self.my_group, 0))
+            } else {
+                self.entities.get(&id).map(|e| e.group)
+            }
+        };
+        let (Some(a), Some(t)) = (group(actor), group(target)) else { return false };
+        a.0 != 0 && a.1 == 0 && t.0 == a.0 && t.1 == 0 && t.0 != self.my_group
+    }
+
+    /// FUN_100ad950's relation table for the chat filter (FUN_100ade80 on DAT_1048aacc's entries): [1] target us or
+    /// our pet, [0] caster us or our pet, [2] / [3] caster / target in our party or a member's pet (the member's
+    /// entity at its listed index, +0x1fa, with +0x12c bit 22 clear), [4] / [5] the alliance likewise, [6] / [7] a
+    /// claimed monster (+0x120 bit 13, +0x188) when the zone pools treasure (our +0x18c set, +0x130 bit 25 clear) or
+    /// a member of our party claimed it, [8] / [9] a PC (id class 0), [10] otherwise or a missing actor.
+    fn filter_relation(&self, actor: u32, target: u32) -> usize {
+        if !self.present(actor) || !self.present(target) {
+            return 10;
+        }
+        let npc = |id: u32| id >> 24 == 1;
+        let index = |id: u32| self.entities.get(&id).map_or(0, |e| e.index);
+        let pet_of = |id: u32, pet: u16| npc(id) && index(id) == pet;
+        if target == self.me || pet_of(target, self.my_pet) {
+            return 1;
+        }
+        if actor == self.me || pet_of(actor, self.my_pet) {
+            return 0;
+        }
+        let pass = |members: &mut dyn Iterator<Item = &super::party::Member>| {
+            let mut r = 0;
+            for m in members.filter(|m| m.id != self.me) {
+                let pet = self
+                    .entities
+                    .get(&m.id)
+                    .filter(|e| m.index != 0 && e.index == m.index && e.pet != 0 && !e.marks.trust)
+                    .map(|e| e.pet);
+                if let Some(pet) = pet {
+                    if pet_of(actor, pet) {
+                        r = 1;
+                    }
+                    if pet_of(target, pet) && r == 0 {
+                        r = 2;
+                    }
+                }
+                if m.id == actor {
+                    r = 1;
+                }
+                if m.id == target && r == 0 {
+                    r = 2;
+                }
+            }
+            r
+        };
+        match pass(&mut self.party.party()) {
+            0 => {}
+            r => return 1 + r,
+        }
+        match pass(&mut self.party.members()) {
+            0 => {}
+            r => return 3 + r,
+        }
+        let ours = |id: u32| {
+            npc(id)
+                && self.entities.get(&id).is_some_and(|e| {
+                    e.mob
+                        && e.claim != 0
+                        && ((self.zone_pool && !self.pool_off) || self.party.party().any(|m| m.id == e.claim))
+                })
+        };
+        if ours(actor) {
+            6
+        } else if ours(target) {
+            7
+        } else if actor >> 24 == 0 {
+            8
+        } else if target >> 24 == 0 {
+            9
+        } else {
+            10
+        }
+    }
+
+    /// FUN_100ad950: the message is kept off channel 0 (the log) or 1 (the screen) by the Chat Filters or the
+    /// damage display setting (FUN_100ad8f0, config 0x13).
+    fn off(&self, bt: &battle::BattleText, id: u16, actor: u32, target: u32, channel: u8) -> bool {
+        bt.filtered(id, self.filter_relation(actor, target), self.game) || bt.off_channel(id, channel, self.game)
+    }
+
+    /// FUN_1009e090 for message `id` of a record (`which` 0 main, 1 proc, 2 react; `value` that message's):
+    /// - the caster and the target exist still (FUN_1018de60 / FUN_1018de90), the game is in state 0x60
+    ///   (0x1009e0d5) and FUN_1009e370 does not hide the pair (0x1009e126); else nothing;
+    /// - the message is not 0 and is in the table (FUN_100964a0(5, id), 0x1009e1e0); else nothing;
+    /// - not off the screen (FUN_100ad950 channel 1) and both have a model (FUN_1018df10 / FUN_1018df50): the number,
+    ///   on (caster, target), (target, caster) for a reaction, in the colour of the line's mode for the relation
+    ///   (FUN_1012b100 of FUN_1009e700's byte: 0x808080 for a mode with no colour, a hidden one too);
+    /// - not off the log (channel 0): the line.
+    pub(super) fn message(&self, actor: u32, target: u32, id: u16, which: u32, value: i32) -> crate::fx::RecordPrint {
+        let none = crate::fx::RecordPrint::default();
+        if !self.present(actor) || !self.present(target) || !self.field || self.other_group(actor, target) {
+            return none;
+        }
+        let Some(bt) = self.battle else { return none };
+        if which > 2 || id == 0 || bt.raw(id).is_none() {
+            return none;
+        }
+        let mut number = None;
+        if !self.off(bt, id, actor, target, 1) && (self.model)(actor) && (self.model)(target) {
+            let rel = relation_in(self.me, |id| self.entities.contains_key(&id), self.party, actor, target);
+            let [b, g, r, _] = bt.colour_in(bt.mode(id, rel), self.game);
+            let (a1, a2) = if which == 2 { (target, actor) } else { (actor, target) };
+            number = Some(crate::fx::RecordNumber {
+                kind: bt.screen_kind(id),
+                a1,
+                a2,
+                value,
+                rgb: u32::from_le_bytes([b, g, r, 0]),
+            });
+        }
+        crate::fx::RecordPrint { number, line: !self.off(bt, id, actor, target, 0) }
+    }
+
+    /// FUN_1009e090(action, k, which): record `k`'s main (+0x18, value +0x14), proc (+0x28, +0x24) or react (+0x30,
+    /// +0x2e) message.
+    pub(super) fn record(&self, a: &Action, k: usize, which: u32) -> crate::fx::RecordPrint {
+        let recs = a.records();
+        let Some((target, r)) = recs.get(k) else { return Default::default() };
+        let (id, value) = match which {
+            0 => (r.message, r.value),
+            1 => r.proc.as_ref().map_or((0, 0), |p| (p.message, p.value)),
+            2 => r.react.as_ref().map_or((0, 0), |p| (p.message, p.value)),
+            _ => (0, 0),
+        };
+        self.message(a.actor, *target, id, which, value as i32)
+    }
+}
+
+/// PrintView::model over the client's actors: the model is in (as FxActors::face_target reads +0x120 bit 9).
+pub(super) fn model_test<'a>(actors: &'a HashMap<u32, Actor>) -> Box<dyn Fn(u32) -> bool + 'a> {
+    Box::new(move |id| actors.get(&id).is_some_and(|a| a.character.is_some()))
+}
+
+fn filter_relation(w: &World, actor: u32, target: u32) -> usize {
+    PrintView::of(w).filter_relation(actor, target)
 }
 
 /// Chat lines of a message: hidden modes print nothing; a `1f` code overrides the mode's colour (with the
@@ -787,6 +1022,13 @@ fn condense(w: &mut World, bt: &battle::BattleText, m: &Msg, which: u8, line: &s
 }
 
 fn print(w: &mut World, m: Msg) {
+    print_decided(w, m, None);
+}
+
+/// A message's line. `decided`: FUN_1009e090's answer for a record's message taken where it ran (an effect op, the
+/// action's end: its number has started there), whether the line prints and the number; a record's message printed
+/// by the client itself takes it here.
+fn print_decided(w: &mut World, m: Msg, decided: Option<(bool, Option<crate::fx::RecordNumber>)>) {
     let Some(bt) = w.battle.clone() else {
         log::info!("battle message {} before the message tables loaded", m.id);
         return;
@@ -799,22 +1041,34 @@ fn print(w: &mut World, m: Msg) {
         let value = m.work[1 + which as usize];
         w.lua.raise("damage", vec![m.actor.into(), m.target.into(), value.into(), m.id.into()]);
     }
-    // Chat Filters (0x32 / 0x33) hide battle messages on the client, number and line.
-    if bt.filtered(m.id, filter_relation(w, m.actor, m.target), &w.game) {
-        return;
-    }
-    // FUN_1009e090: a record's line (and number) needs its caster and target to exist still.
-    if m.which.is_some() && (who(w, m.actor).is_none() || who(w, m.target).is_none()) {
-        return;
-    }
-    if let Some(which) = m.which
-        && !bt.off_channel(m.id, 1, &w.game)
-    {
-        damage_number(w, &bt, &m, which);
-    }
-    // Screen mode (config 0x13 = 2): lines with an on-screen kind leave the log, 0x029 / 0x02D ones too.
-    if bt.off_channel(m.id, 0, &w.game) {
-        return;
+    match (m.which, decided) {
+        (Some(_), Some((line, number))) => {
+            if let Some(n) = number {
+                raise_number(w, &m, &n);
+            }
+            if !line {
+                return;
+            }
+        }
+        // FUN_1009e090 for a line of ours (a melee hit's, a fileless action's): the number starts at the effects'
+        // next update.
+        (Some(which), None) => {
+            let p = PrintView::of(w).message(m.actor, m.target, m.id, which as u32, m.work[1 + which.min(2) as usize]);
+            if let Some(n) = p.number {
+                w.effects.on_damage_number(n.kind, n.a1, n.a2, n.value, n.rgb);
+                raise_number(w, &m, &n);
+            }
+            if !p.line {
+                return;
+            }
+        }
+        (None, _) => {
+            // Chat Filters (0x32 / 0x33) hide battle messages on the client.
+            // Screen mode (config 0x13 = 2): lines with an on-screen kind leave the log, 0x029 / 0x02D ones too.
+            if bt.filtered(m.id, filter_relation(w, m.actor, m.target), &w.game) || bt.off_channel(m.id, 0, &w.game) {
+                return;
+            }
+        }
     }
     let mut ctx = Ctx { actor: who(w, m.actor), target: who(w, m.target), work: m.work, ..ctx(w) };
     let rel = relation(w, m.actor, m.target);
@@ -868,25 +1122,10 @@ fn print(w: &mut World, m: Msg) {
     }
 }
 
-/// FUN_1009e090's number: DAT 27's scheduler for the message's kind on (caster, target), (target, caster) for a
-/// reaction (spikes, counters show over the attacker), with the record's value of that message and the colour its
-/// log line has for this relation.
-fn damage_number(w: &mut World, bt: &battle::BattleText, m: &Msg, which: u8) {
-    let kind = bt.screen_kind(m.id);
-    let mode = bt.mode(m.id, relation(w, m.actor, m.target));
-    if kind == 0 || mode == battle::HIDDEN {
-        return;
-    }
-    let [b, g, r, _] = bt.colour_in(mode, &w.game);
-    let rgb = u32::from_le_bytes([b, g, r, 0]);
-    let (a1, a2) = if which == 2 { (m.target, m.actor) } else { (m.actor, m.target) };
-    w.effects.on_damage_number(kind, a1, a2, m.work[1 + which.min(2) as usize], rgb);
-}
-
 /// A 0x028 action's messages in the client's record order: main, proc, react per record.
 fn record_messages(a: &Action) -> Vec<Msg> {
     let mut out = Vec::new();
-    for (target, r) in a.records() {
+    for (k, (target, r)) in a.records().into_iter().enumerate() {
         let work = [
             a.arg as i32,
             r.value as i32,
@@ -906,6 +1145,8 @@ fn record_messages(a: &Action) -> Vec<Msg> {
                     seq: a.seq,
                     multi: a.targets.len() > 1,
                     category: Some(a.category),
+                    hit: hit_of(a, k),
+                    crit: which == 0 && is_crit(a, r),
                 });
             }
         }
@@ -1134,6 +1375,8 @@ pub(super) fn message_queue(w: &mut World, dt: f32) {
                 seq: 0,
                 multi: false,
                 category: None,
+                hit: (0, 0),
+                crit: false,
             },
         );
     }
@@ -1157,17 +1400,26 @@ pub(super) fn on_action(w: &mut World, a: &Action) {
         one_action(w, a);
         return;
     }
-    let mut subs: std::collections::VecDeque<Action> = a
-        .records()
-        .into_iter()
-        .map(|(id, r)| Action {
-            targets: vec![crate::net::action::ActionTarget { id, results: vec![r.clone()] }],
-            ..a.clone()
-        })
-        .collect();
+    let mut subs = split_round(a);
     let first = subs.pop_front().unwrap();
     one_action(w, &first);
     w.rounds.insert(a.actor, (Instant::now() + swing_left(w, a.actor), subs));
+}
+
+/// A melee round as one action per record (swing), each keeping its place in the round when the round has one target
+/// (the round's hits on it; on several targets each swing is the only one on its target).
+fn split_round(a: &Action) -> std::collections::VecDeque<Action> {
+    let recs = a.records();
+    let single = a.targets.len() == 1;
+    let n = recs.len().min(255) as u8;
+    recs.into_iter()
+        .enumerate()
+        .map(|(i, (id, r))| Action {
+            targets: vec![crate::net::action::ActionTarget { id, results: vec![r.clone()] }],
+            round: single.then_some(((i + 1).min(255) as u8, n)),
+            ..a.clone()
+        })
+        .collect()
 }
 
 /// What is left of the actor's swing one-shot (the next swing of a round starts after it).
@@ -1292,8 +1544,16 @@ fn one_action(w: &mut World, a: &Action) {
     }
 }
 
-/// FUN_1009e090: record `k`'s message `which` (0 main from op 0x2b / the action's end, 1 proc / 2 react from op 0x71).
-pub(super) fn print_record(w: &mut World, a: &Action, k: usize, which: u8) {
+/// FUN_1009e090's line for record `k`'s message `which` (0 main from op 0x2b / the action's end, 1 proc / 2 react from
+/// op 0x71), `line` its answer where it ran (fx/tasks.rs print_record; the number started there).
+pub(super) fn print_record(
+    w: &mut World,
+    a: &Action,
+    k: usize,
+    which: u32,
+    line: bool,
+    number: Option<crate::fx::RecordNumber>,
+) {
     let Some((target, r)) = a.records().get(k).map(|(id, r)| (*id, (*r).clone())) else { return };
     let work = [
         a.arg as i32,
@@ -1305,21 +1565,25 @@ pub(super) fn print_record(w: &mut World, a: &Action, k: usize, which: u8) {
     let id = match which {
         0 => Some(r.message),
         1 => r.proc.as_ref().map(|p| p.message),
-        _ => r.react.as_ref().map(|p| p.message),
+        2 => r.react.as_ref().map(|p| p.message),
+        _ => None,
     };
     if let Some(id) = id.filter(|&id| id != 0) {
-        print(
+        print_decided(
             w,
             Msg {
                 id,
                 actor: a.actor,
                 target,
                 work,
-                which: Some(which),
+                which: Some(which as u8),
                 seq: a.seq,
                 multi: a.targets.len() > 1,
                 category: Some(a.category),
+                hit: hit_of(a, k),
+                crit: which == 0 && is_crit(a, &r),
             },
+            Some((line, number)),
         );
     }
 }
@@ -1550,7 +1814,8 @@ pub(super) fn sdep(w: &World, id: u32) -> bool {
 /// session state too. The server prints the defeat (0x029 #97 / #20).
 /// FUN_1008c6c0: the scheduler an applied status change runs: a model-id actor leaving battle `bton`, engaging
 /// `ntob`; a death the pick's (death_scheduler; its ded? / cor? are die()'s, so the task's motions are off), or
-/// `sdep` with its motions (vtable +0x298). Not done: fishing.
+/// `sdep` with its motions (vtable +0x298). Not done: fishing. FUN_1008e9a0 calls it, so the schedulers are the
+/// entity loop's (Effects::in_loop).
 pub(super) fn status_schedulers(
     fx: &mut crate::fx::Effects,
     actors: &std::collections::HashMap<u32, Actor>,
@@ -1563,21 +1828,23 @@ pub(super) fn status_schedulers(
         return;
     }
     let model = actors.get(&id).and_then(|a| a.character.as_ref()).is_some_and(|c| c.pc.is_none());
-    if model && old == 1 {
-        fx.on_scheduler(id, id, u32::from_le_bytes(*b"bton"));
-    }
-    if model && new == 1 {
-        fx.on_scheduler(id, id, u32::from_le_bytes(*b"ntob"));
-    }
-    if matches!(new, 2 | 3) && !matches!(old, 2 | 3) {
-        let name = death_scheduler(actors.get(&id).map_or(0, |a| a.death_pick), sdep);
-        let n = u32::from_le_bytes(name.as_bytes().try_into().unwrap());
-        if sdep {
-            fx.on_scheduler(id, id, n);
-        } else {
-            fx.on_scheduler_quiet(id, n);
+    fx.in_loop(|fx| {
+        if model && old == 1 {
+            fx.on_scheduler(id, id, u32::from_le_bytes(*b"bton"));
         }
-    }
+        if model && new == 1 {
+            fx.on_scheduler(id, id, u32::from_le_bytes(*b"ntob"));
+        }
+        if matches!(new, 2 | 3) && !matches!(old, 2 | 3) {
+            let name = death_scheduler(actors.get(&id).map_or(0, |a| a.death_pick), sdep);
+            let n = u32::from_le_bytes(name.as_bytes().try_into().unwrap());
+            if sdep {
+                fx.on_scheduler(id, id, n);
+            } else {
+                fx.on_scheduler_quiet(id, n);
+            }
+        }
+    });
 }
 
 pub(super) fn apply_status(w: &mut World, id: u32, status: u8) {
@@ -2364,13 +2631,18 @@ pub fn label(c: u8) -> (&'static str, usize) {
 /// Runs a command; returns false when it is not implemented.
 pub(super) fn choose(w: &mut World, c: u8) -> bool {
     let target = w.target.and_then(|t| w.entities.get(&t).map(|e| (t, e.index)));
+    // The menu's engage and disengage are ours: the server's 0x058 or let-go after them is not its auto-target.
+    if matches!(c, cmd::ATTACK | cmd::DISENGAGE | mon::ATTACK | mon::DISENGAGE) {
+        super::target::asked(w);
+    }
     match (c, target) {
         (cmd::ATTACK, Some((t, i))) => send(w, NetCommand::Act { target: t, index: i, action: 2 }),
         // Case 0x12: the sub-target prompt over monsters (FUN_10159440 flags 0x20), then "/attack <id>" of the pick.
         (cmd::SWITCH_TARGET, _) => {
+            // FUN_10158e20: the arrow's range checks (30 with height, less the radii).
             // No candidate: nothing (the result is ignored).
             let line = super::target::SubThen::Line { stash: "/attack ".into(), quoted: false, from_macro: false };
-            super::target::open_sub(w, 0x20, line, None, String::new(), 0);
+            super::target::open_sub(w, 0x20, line, super::target::ATTACK_REACH, String::new(), 0);
         }
         // Case 2: "/help".
         (cmd::CALL_HELP, _) => super::textcmd::run(w, "/help", super::textcmd::Mode::Internal),
@@ -2469,6 +2741,23 @@ fn send(w: &World, c: NetCommand) {
 mod tests {
     use super::*;
 
+    /// A line printed with a mode word that leaves its quotes keeps that across the saved history.
+    #[test]
+    fn quotes_kept_across_history() {
+        let mut log = ChatLog::default();
+        log.push_mode("a \"b\"".into(), [0x80; 4], false, 1, false, None);
+        log.no_quotes_next();
+        log.push_mode("c \"d\"".into(), [0x80; 4], false, 0xcc, false, None);
+        log.push("e");
+        assert_eq!((log.quotes(0), log.quotes(1), log.quotes(2)), (true, false, false));
+        let path = std::env::temp_dir().join(format!("vana-quotes-{}.json", std::process::id()));
+        log.save(&path).unwrap();
+        let mut back = ChatLog::default();
+        back.restore(&path, "--");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!((back.quotes(0), back.quotes(1), back.quotes(2)), (true, false, false));
+    }
+
     /// A moving swing follows the move's quarter (FUN_100d46f0: 2 r, 3 b, 4 l, else f); standing keeps `ati?` first.
     #[test]
     fn moving_swing_by_quarter() {
@@ -2525,6 +2814,263 @@ mod tests {
     fn death_schedulers() {
         assert_eq!([0, 1, 2, 3, 5].map(|p| death_scheduler(p, false)), ["dead", "1ead", "2ead", "3ead", "1ead"]);
         assert_eq!((death_scheduler(0, true), death_scheduler(1, true)), ("sdep", "sdep"));
+    }
+
+    /// A character (below 0x01000000) or an NPC slot at ActIndex `index`.
+    fn slot(id: u32, index: u16) -> super::super::Entity {
+        use super::super::net::{self, EntityKind};
+        let (packet, len, kind) =
+            if id >> 24 == 0 { (0x00D, 0x60, EntityKind::Player) } else { (0x00E, 0x48, EntityKind::Npc) };
+        super::super::new_entity(&net::test_entity(
+            packet,
+            len,
+            &[(4, &id.to_le_bytes()), (8, &index.to_le_bytes())],
+            kind,
+        ))
+    }
+
+    /// Row 189, FUN_100ad950's tables: a party member's pet counts as the member (its entity at the listed index,
+    /// +0x1fa, +0x12c bit 22 clear), ours as us; a claimed monster is "ours" by its claimer, or by the zone's treasure
+    /// pool (our +0x18c with +0x130 bit 25 clear).
+    #[test]
+    fn filter_relations() {
+        use super::super::party::{ListUpdate, Roster};
+        const MATE: u32 = 0x200;
+        const ALLY: u32 = 0x300;
+        const LONER: u32 = 0x400;
+        const PET: u32 = 0x0100_0700;
+        const MATE_PET: u32 = 0x0100_0701;
+        const ALLY_PET: u32 = 0x0100_0702;
+        let mut r = Roster::default();
+        r.refresh_self(ME, 0x400, "Me", 230);
+        r.table(&[(ME, 0x400, 4, 230), (MATE, 0x401, 0, 230), (ALLY, 0x402, 0, 230)]);
+        let list =
+            |id, index, flags| ListUpdate { id, index, flags, zone: 230, name: "X".into(), ..Default::default() };
+        r.list(&list(ME, 0x400, 4), ME, false);
+        r.list(&list(MATE, 0x401, 0), ME, false);
+        r.list(&list(ALLY, 0x402, 1), ME, false);
+        let mut entities: HashMap<u32, super::super::Entity> = [
+            (MATE, slot(MATE, 0x401)),
+            (ALLY, slot(ALLY, 0x402)),
+            (LONER, slot(LONER, 0x403)),
+            (PET, slot(PET, 0x700)),
+            (MATE_PET, slot(MATE_PET, 0x701)),
+            (ALLY_PET, slot(ALLY_PET, 0x702)),
+            (RABBIT, slot(RABBIT, 0x11)),
+        ]
+        .into();
+        entities.get_mut(&MATE).unwrap().pet = 0x701;
+        entities.get_mut(&ALLY).unwrap().pet = 0x702;
+        entities.get_mut(&RABBIT).unwrap().mob = true;
+        let game = crate::gamecfg::Values::default();
+        let view = |entities: &HashMap<u32, super::super::Entity>, zone_pool: bool, pool_off: bool, a: u32, t: u32| {
+            let v = PrintView {
+                me: ME,
+                my_pet: 0x700,
+                my_group: 0,
+                zone_pool,
+                pool_off,
+                field: true,
+                entities,
+                model: Box::new(|_| true),
+                party: &r,
+                battle: None,
+                game: &game,
+            };
+            v.filter_relation(a, t)
+        };
+        let rel = |a, t| view(&entities, false, false, a, t);
+        assert_eq!(rel(RABBIT, ME), 1);
+        assert_eq!(rel(RABBIT, PET), 1);
+        assert_eq!(rel(PET, RABBIT), 0);
+        assert_eq!(rel(MATE, RABBIT), 2);
+        assert_eq!(rel(MATE_PET, RABBIT), 2);
+        assert_eq!(rel(RABBIT, MATE_PET), 3);
+        // The caster's side wins over the target's, whatever the list's order.
+        assert_eq!(rel(MATE_PET, MATE), 2);
+        assert_eq!(rel(ALLY, RABBIT), 4);
+        assert_eq!(rel(ALLY_PET, RABBIT), 4);
+        assert_eq!(rel(RABBIT, ALLY_PET), 5);
+        assert_eq!(rel(LONER, RABBIT), 8);
+        assert_eq!(rel(RABBIT, LONER), 9);
+        assert_eq!(rel(RABBIT, RABBIT), 10);
+        assert_eq!(rel(RABBIT, 0x0100_0999), 10);
+        // A member's pet with the member's +0x12c bit 22 set is nobody's.
+        entities.get_mut(&MATE).unwrap().marks.trust = true;
+        assert_eq!(view(&entities, false, false, MATE_PET, RABBIT), 10);
+        entities.get_mut(&MATE).unwrap().marks.trust = false;
+        // Claimed: by a member of our party (us too), not by the alliance; any claim where the zone pools.
+        for (claim, want) in [(0, 8), (MATE, 7), (ME, 7), (ALLY, 8), (LONER, 8)] {
+            entities.get_mut(&RABBIT).unwrap().claim = claim;
+            assert_eq!(view(&entities, false, false, LONER, RABBIT), want, "{claim:#x}");
+        }
+        assert_eq!(view(&entities, false, false, RABBIT, RABBIT), 10);
+        assert_eq!(view(&entities, true, false, RABBIT, LONER), 6);
+        assert_eq!(view(&entities, true, true, RABBIT, LONER), 9);
+        entities.get_mut(&RABBIT).unwrap().claim = 0;
+        assert_eq!(view(&entities, true, false, RABBIT, LONER), 9);
+    }
+
+    /// Ours, the mods' `damage_number` event: each record's hit n of m on its target, a critical hit by info bit 1 or
+    /// message 67 (main messages only), and the table with the number's pair, value and colour.
+    #[test]
+    fn damage_number_fields() {
+        use crate::net::action::{ActionResult, ActionTarget, Side};
+        let hit = |message: u16, info: u8| ActionResult { message, info, value: 10, ..Default::default() };
+        let mut round = Action {
+            actor: ME,
+            category: 1,
+            arg: u32::from_le_bytes(*b"atk0"),
+            targets: vec![ActionTarget {
+                id: RABBIT,
+                results: vec![
+                    hit(1, 0),
+                    hit(1, 2),
+                    ActionResult { proc: Some(Side { kind: 1, info: 2, value: 5, message: 163 }), ..hit(67, 0) },
+                ],
+            }],
+            ..Default::default()
+        };
+        let got: Vec<_> = record_messages(&round).iter().map(|m| (m.id, m.which, m.hit, m.crit)).collect();
+        assert_eq!(
+            got,
+            [
+                (1, Some(0), (1, 3), false),
+                (1, Some(0), (2, 3), true),
+                (67, Some(0), (3, 3), true),
+                (163, Some(1), (3, 3), false),
+            ]
+        );
+        // A round played swing by swing (on_action's split): each swing keeps its place, its proc too.
+        let swings: Vec<_> =
+            split_round(&round).iter().flat_map(record_messages).map(|m| (m.id, m.which, m.hit, m.crit)).collect();
+        assert_eq!(swings, got);
+        round.targets.push(ActionTarget { id: 0x400, results: vec![hit(1, 0)] });
+        assert!(record_messages(&round).iter().all(|m| m.hit == (1, 1)));
+        assert!(split_round(&round).iter().flat_map(record_messages).all(|m| m.hit == (1, 1)));
+        let m = &record_messages(&round)[0];
+        let n = crate::fx::RecordNumber { kind: 1, a1: ME, a2: RABBIT, value: 10, rgb: 0x00_ff_80_40 };
+        assert_eq!(
+            number_json(m, &n),
+            Some(serde_json::json!({
+                "kind": "damage", "value": 10, "actor": ME, "target": RABBIT, "colour": [255, 128, 64],
+                "crit": false, "category": 1, "param": u32::from_le_bytes(*b"atk0"), "message": 1, "which": 0,
+                "hit": 1, "hits": 1,
+            }))
+        );
+        assert_eq!(number_json(m, &crate::fx::RecordNumber { kind: 2, ..n }).unwrap()["kind"], "heal");
+        assert_eq!(number_json(m, &crate::fx::RecordNumber { kind: 3, ..n }).unwrap()["kind"], "miss");
+        assert_eq!(number_json(m, &crate::fx::RecordNumber { kind: 0, ..n }), None);
+    }
+
+    /// Row 189, FUN_1009e090's tests in its order (PrintView::message).
+    #[test]
+    fn record_print_tests() {
+        use super::super::party::Roster;
+        use crate::fx::{RecordNumber, RecordPrint};
+        let Some(bt) = load() else { return };
+        const OTHER: u32 = 0x400;
+        let mut r = Roster::default();
+        r.refresh_self(ME, 0x400, "Me", 230);
+        let mut entities: HashMap<u32, super::super::Entity> =
+            [(OTHER, slot(OTHER, 0x403)), (RABBIT, slot(RABBIT, 0x11))].into();
+        let mut game = crate::gamecfg::Values::default();
+        // Message 1 ("hits for N"): a damage number. Both the log and the screen.
+        assert_eq!(bt.screen_kind(1), 1);
+        game.set(0x13, 1);
+        struct Case {
+            field: bool,
+            my_group: u8,
+            no_model: Option<u32>,
+        }
+        let ask = |entities: &HashMap<u32, super::super::Entity>,
+                   game: &crate::gamecfg::Values,
+                   c: Case,
+                   (actor, target, id, which): (u32, u32, u16, u32)| {
+            PrintView {
+                me: ME,
+                my_pet: 0,
+                my_group: c.my_group,
+                zone_pool: false,
+                pool_off: false,
+                field: c.field,
+                entities,
+                model: Box::new(move |id| Some(id) != c.no_model),
+                party: &r,
+                battle: Some(&bt),
+                game,
+            }
+            .message(actor, target, id, which, 57)
+        };
+        let plain = || Case { field: true, my_group: 0, no_model: None };
+        let colour = |rel| {
+            let [b, g, r, _] = bt.colour_in(bt.mode(1, rel), &game);
+            u32::from_le_bytes([b, g, r, 0])
+        };
+        let number = |a1, a2, rel| Some(RecordNumber { kind: 1, a1, a2, value: 57, rgb: colour(rel) });
+        let none = RecordPrint::default();
+        // The number on (caster, target), on (target, caster) for a reaction, in the relation's colour.
+        assert_eq!(
+            ask(&entities, &game, plain(), (ME, RABBIT, 1, 0)),
+            RecordPrint { number: number(ME, RABBIT, Relation::CasterIsMe), line: true }
+        );
+        assert_eq!(
+            ask(&entities, &game, plain(), (RABBIT, ME, 1, 2)),
+            RecordPrint { number: number(ME, RABBIT, Relation::TargetIsMe), line: true }
+        );
+        assert_eq!(
+            ask(&entities, &game, plain(), (OTHER, RABBIT, 1, 1)),
+            RecordPrint { number: number(OTHER, RABBIT, Relation::Other), line: true }
+        );
+        // A missing actor, another game state, no message, a message not in the table, a message number past 2.
+        assert_eq!(ask(&entities, &game, plain(), (0x0100_0999, ME, 1, 0)), none);
+        assert_eq!(ask(&entities, &game, plain(), (ME, 0x0100_0999, 1, 0)), none);
+        assert_eq!(ask(&entities, &game, Case { field: false, ..plain() }, (ME, RABBIT, 1, 0)), none);
+        assert_eq!(ask(&entities, &game, plain(), (ME, RABBIT, 0, 0)), none);
+        assert_eq!(ask(&entities, &game, plain(), (ME, RABBIT, 5000, 0)), none);
+        assert_eq!(ask(&entities, &game, plain(), (ME, RABBIT, 1, 3)), none);
+        // Without either model the line alone.
+        for gone in [ME, RABBIT] {
+            assert_eq!(
+                ask(&entities, &game, Case { no_model: Some(gone), ..plain() }, (ME, RABBIT, 1, 0)),
+                RecordPrint { number: None, line: true }
+            );
+        }
+        // A message with no on-screen kind: the line alone.
+        let kindless = (1..1024u16).find(|&id| bt.screen_kind(id) == 0 && bt.raw(id).is_some()).unwrap();
+        assert_eq!(ask(&entities, &game, plain(), (ME, RABBIT, kindless, 0)), RecordPrint { number: None, line: true });
+        // A mode the log hides still has its number, in the colour FUN_1012b100 gives the mode.
+        if let Some(id) =
+            (1..1024u16).find(|&id| bt.screen_kind(id) != 0 && bt.mode(id, Relation::Other) == battle::HIDDEN)
+        {
+            let p = ask(&entities, &game, plain(), (OTHER, RABBIT, id, 0));
+            let [b, g, r, _] = bt.colour_in(battle::HIDDEN, &game);
+            assert_eq!(p.number.map(|n| n.rgb), Some(u32::from_le_bytes([b, g, r, 0])), "{id}");
+        }
+        // FUN_1009e370: caster and target of one +0x200 group, +0x201 clear on both, and ours another: nothing.
+        for (a, t, mine, hidden) in [
+            ((3, 0), (3, 0), 0, true),
+            ((3, 0), (3, 0), 2, true),
+            ((3, 0), (3, 0), 3, false),
+            ((3, 1), (3, 0), 0, false),
+            ((3, 0), (3, 1), 0, false),
+            ((3, 0), (2, 0), 0, false),
+            ((0, 0), (3, 0), 0, false),
+            ((3, 0), (0, 0), 0, false),
+        ] {
+            entities.get_mut(&OTHER).unwrap().group = a;
+            entities.get_mut(&RABBIT).unwrap().group = t;
+            let p = ask(&entities, &game, Case { my_group: mine, ..plain() }, (OTHER, RABBIT, 1, 0));
+            assert_eq!(p == none, hidden, "{a:?} {t:?} {mine}");
+        }
+        (entities.get_mut(&OTHER).unwrap().group, entities.get_mut(&RABBIT).unwrap().group) = ((0, 0), (0, 0));
+        // Config 0x13: Log keeps the number off, Screen the line.
+        game.set(0x13, 0);
+        assert_eq!(ask(&entities, &game, plain(), (ME, RABBIT, 1, 0)), RecordPrint { number: None, line: true });
+        game.set(0x13, 2);
+        let p = ask(&entities, &game, plain(), (ME, RABBIT, 1, 0));
+        assert!(p.number.is_some() && !p.line);
+        assert_eq!(ask(&entities, &game, plain(), (ME, RABBIT, kindless, 0)), RecordPrint { number: None, line: true });
     }
 
     /// FUN_1009e700: us before the party, the party (same party number) before the alliance, the caster first.
@@ -2726,6 +3272,7 @@ mod tests {
         };
         let miss = ActionResult { miss: 1, kind: 1, message: 15, ..Default::default() };
         let a = Action {
+            round: None,
             actor: RABBIT,
             category: category::BASIC_ATTACK,
             arg: u32::from_le_bytes(*b"atk0"),

@@ -7,53 +7,81 @@ use crate::modpack;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The list's format this client reads.
 const FORMAT: u32 = 1;
 
-/// In a folder the catalogue installed: line 1 version, line 2 `standard` or `server`.
+/// Version the catalogue installed (one line; older clients read only this).
 const MARK: &str = ".catalogue";
+const MARK_SOURCE: &str = ".catalogue-source";
+const MARK_LIST: &str = ".catalogue-list";
 
-fn write_mark(dir: &Path, version: &str, source: Source) {
-    let tag = if source == Source::Server { "server" } else { "standard" };
-    let _ = std::fs::write(dir.join(MARK), format!("{version}\n{tag}"));
-}
-
-fn mark_version(text: &str) -> &str {
-    text.lines().next().unwrap_or("").trim()
-}
-
-fn mark_source(text: &str) -> Option<Source> {
-    match text.lines().nth(1).map(str::trim) {
-        Some("server") => Some(Source::Server),
-        Some("standard") => Some(Source::Standard),
+fn parse_source_tag(tag: &str) -> Option<Source> {
+    match tag.trim() {
+        "standard" => Some(Source::Standard),
+        "server" => Some(Source::Server),
         _ => None,
     }
 }
 
-fn server_cache_key(server_keys: &[String]) -> String {
-    server_keys.first().cloned().unwrap_or_else(|| "_default".into())
+/// Saved `owner/repo` for `keys`, or the first key when no repo is set. The row's own list file for the entry's kind
+/// (`--mods` for Lua mods, `--dats` for DAT packs) is part of it: two lists of one kind from one repository are not
+/// each other's updates, and the other kind's file changing leaves this kind's alone.
+pub fn server_list_identity(keys: &[String], e: &Entry) -> String {
+    let store = crate::config::ServerCatalogues::load();
+    let Some(row) = keys.iter().filter_map(|k| store.get(k)).find(|r| !r.repo.is_empty()) else {
+        return keys.first().cloned().unwrap_or_default();
+    };
+    list_identity(row, e.kind != "lua")
 }
 
-fn cache_path(source: Source, list: List, server_keys: &[String]) -> std::path::PathBuf {
-    match source {
-        Source::Standard => crate::config::catalogue_dir().join(source.cache_name(list)),
-        Source::Server => {
-            crate::config::catalogue_dir().join("server").join(server_cache_key(server_keys)).join(list.file())
-        }
+fn list_identity(row: &crate::config::ServerCatalogueEntry, pack: bool) -> String {
+    let (name, file) = if pack { ("dats", &row.dats) } else { ("mods", &row.mods) };
+    match file.as_deref().filter(|f| !f.is_empty()) {
+        Some(f) => format!("{}#{name}={f}", row.repo),
+        None => row.repo.clone(),
     }
 }
 
-fn fetch_http_text(url: &str) -> Result<String> {
-    match super::updater::get_text(url) {
-        Ok(t) => Ok(t),
-        Err(e) => {
-            let alt = url.replace("/master/", "/main/");
-            if alt != url { super::updater::get_text(&alt).map_err(|_| e) } else { Err(e) }
+fn write_mark(work: &Path, version: &str, source: Source, list_id: Option<&str>) -> std::io::Result<()> {
+    std::fs::write(work.join(MARK), version)?;
+    let tag = match source {
+        Source::Standard => "standard",
+        Source::Server => "server",
+    };
+    std::fs::write(work.join(MARK_SOURCE), tag)?;
+    if source == Source::Server {
+        if let Some(id) = list_id.filter(|s| !s.is_empty()) {
+            std::fs::write(work.join(MARK_LIST), id)?;
         }
+    } else {
+        let _ = std::fs::remove_file(work.join(MARK_LIST));
     }
+    Ok(())
+}
+
+fn cache_url_path(cache_file: &Path) -> PathBuf {
+    let name = format!("{}.url", cache_file.file_name().and_then(|n| n.to_str()).unwrap_or("list.json"));
+    cache_file.with_file_name(name)
+}
+
+/// The category this client was built with for standard mod `id` (catalogue/categories.toml), for a catalogue that
+/// lists none: the live list is read from the release repository, which may not have them yet.
+pub fn builtin_category(id: &str) -> Option<&'static str> {
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<String, &'static str>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let file: std::collections::BTreeMap<String, Vec<String>> =
+            toml::from_str(include_str!("../../../../catalogue/categories.toml")).unwrap_or_default();
+        let mut out = std::collections::HashMap::new();
+        for (cat, ids) in file {
+            let cat: &'static str = Box::leak(cat.into_boxed_str());
+            out.extend(ids.into_iter().map(|id| (id.to_lowercase(), cat)));
+        }
+        out
+    });
+    table.get(&id.to_lowercase()).copied()
 }
 
 /// Hosts an archive may come from (VANA_MOD_CATALOGUE lifts this for test lists).
@@ -73,6 +101,9 @@ pub struct Entry {
     pub authors: Vec<String>,
     #[serde(default)]
     pub description: String,
+    /// The Mods window's heading it is listed under (none: Other).
+    #[serde(default)]
+    pub category: String,
     /// A Lua mod's `[commands]`, as its mod.toml declares them.
     #[serde(default)]
     pub commands: indexmap::IndexMap<String, crate::modpack::LuaCommand>,
@@ -139,6 +170,16 @@ impl Source {
             (Source::Server, List::Mods) => "server/mods.json",
             (Source::Server, List::Dats) => "server/dats.json",
         }
+    }
+
+    fn cache_path(self, list: List, server_keys: &[String]) -> PathBuf {
+        if self == Source::Standard {
+            return crate::config::catalogue_dir().join(self.cache_name(list));
+        }
+        let key = server_keys.first().map(String::as_str).unwrap_or("default");
+        let safe: String =
+            key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        crate::config::catalogue_dir().join(format!("server/{safe}/{}", list.file()))
     }
 }
 
@@ -260,11 +301,17 @@ fn fetch_all(source: Source, list: List, server_keys: &[String]) -> Result<Vec<E
     let Some(fetch_url) = resolved else {
         return Ok(Vec::new());
     };
-    let kept = cache_path(source, list, server_keys);
+    let kept = source.cache_path(list, server_keys);
     let got = if !fetch_url.starts_with("http") {
         std::fs::read_to_string(&fetch_url).with_context(|| fetch_url.clone())
     } else {
-        fetch_http_text(&fetch_url)
+        match super::updater::get_text(&fetch_url) {
+            Ok(t) => Ok(t),
+            Err(e) if source == Source::Server && fetch_url.contains("/master/") => {
+                super::updater::get_text(&fetch_url.replacen("/master/", "/main/", 1)).map_err(|_| e)
+            }
+            Err(e) => Err(e),
+        }
     };
     let keep = source == Source::Standard && std::env::var(list.env()).is_err()
         || source == Source::Server && std::env::var(list.server_env()).is_err();
@@ -274,10 +321,21 @@ fn fetch_all(source: Source, list: List, server_keys: &[String]) -> Result<Vec<E
             if keep {
                 let _ = std::fs::create_dir_all(kept.parent().unwrap_or(Path::new(".")));
                 let _ = std::fs::write(&kept, &text);
+                if source == Source::Server {
+                    let _ = std::fs::write(cache_url_path(&kept), &fetch_url);
+                }
             }
             Ok(entries)
         }
         Err(e) if keep => {
+            if source == Source::Server {
+                let url_file = cache_url_path(&kept);
+                let cached_url = std::fs::read_to_string(&url_file).unwrap_or_default();
+                if cached_url.trim() != fetch_url {
+                    log::info!("mod catalogue ({source:?}): {e:#}; cached list is for another repo");
+                    return Err(e);
+                }
+            }
             log::info!("mod catalogue ({source:?}): {e:#}; using the last copy");
             parse(&std::fs::read_to_string(&kept).map_err(|_| e)?, any_host)
         }
@@ -286,8 +344,16 @@ fn fetch_all(source: Source, list: List, server_keys: &[String]) -> Result<Vec<E
 }
 
 pub fn clear_cache(source: Source, list: List, server_keys: &[String]) {
-    let path = cache_path(source, list, server_keys);
-    let _ = std::fs::remove_file(&path);
+    let kept = source.cache_path(list, server_keys);
+    let _ = std::fs::remove_file(&kept);
+    let _ = std::fs::remove_file(cache_url_path(&kept));
+}
+
+/// Drops cached server lists for `keys` (after the saved repo URL changes).
+pub fn clear_server_cache_for_keys(keys: &[String]) {
+    for list in [List::Mods, List::Dats] {
+        clear_cache(Source::Server, list, keys);
+    }
 }
 
 /// The material pack's id: its folder in the data folder (material::dir).
@@ -298,6 +364,67 @@ pub fn root_of(e: &Entry) -> std::path::PathBuf {
     if e.kind == "materials" { crate::config::data_dir() } else { crate::config::mods_dir() }
 }
 
+pub fn installed_source(root: &Path, id: &str) -> Option<Source> {
+    let dir = root.join(id);
+    if !dir.is_dir() {
+        return None;
+    }
+    if let Ok(tag) = std::fs::read_to_string(dir.join(MARK_SOURCE)) {
+        return parse_source_tag(&tag);
+    }
+    let Ok(mark) = std::fs::read_to_string(dir.join(MARK)) else {
+        return None;
+    };
+    mark.lines().nth(1).and_then(parse_source_tag)
+}
+
+pub fn installed_server_list_id(root: &Path, id: &str) -> Option<String> {
+    let dir = root.join(id);
+    if !dir.is_dir() {
+        return None;
+    }
+    std::fs::read_to_string(dir.join(MARK_LIST)).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+pub fn installed_source_for_id(id: &str) -> Option<Source> {
+    installed_source(&crate::config::mods_dir(), id).or_else(|| installed_source(&crate::config::data_dir(), id))
+}
+
+/// Install, update or installed-as-is for one catalogue row (Settings, Modmgr, login update count).
+pub fn entry_status(e: &Entry, source: Source, server_keys: &[String]) -> Option<bool> {
+    let root = root_of(e);
+    // Lua mods and DAT packs share the mods folder: a folder of the other kind by this id is never this entry's to
+    // install over or update.
+    if !same_kind(&root, e) {
+        return None;
+    }
+    let have = installed(&root, &e.id);
+    let inst_src = installed_source(&root, &e.id);
+    match (have.as_deref(), inst_src) {
+        (None, _) => offer(e, None),
+        (Some(v), Some(s)) if s == source => {
+            if source == Source::Server {
+                let cur = server_list_identity(server_keys, e);
+                match installed_server_list_id(&root, &e.id) {
+                    Some(inst) if inst != cur => None,
+                    _ => offer(e, Some(v)),
+                }
+            } else {
+                offer(e, Some(v))
+            }
+        }
+        (Some(v), None) if source == Source::Standard => offer(e, Some(v)),
+        (Some(v), Some(Source::Server)) if source == Source::Standard => offer(e, Some(v)).or(Some(false)),
+        (Some(_), _) => None,
+    }
+}
+
+/// Whether `root/<id>` is missing or of the entry's kind (a Lua mod's folder holds mod.toml, a DAT pack's none).
+fn same_kind(root: &Path, e: &Entry) -> bool {
+    let dir = root.join(&e.id);
+    e.kind == "materials" || !dir.is_dir() || dir.join("mod.toml").is_file() == (e.kind == "lua")
+}
+
 /// The version installed in `root/id`: the catalogue's mark, else its mod.toml's; "" for a folder with neither.
 pub fn installed(root: &Path, id: &str) -> Option<String> {
     let dir = root.join(id);
@@ -305,22 +432,10 @@ pub fn installed(root: &Path, id: &str) -> Option<String> {
         return None;
     }
     if let Ok(v) = std::fs::read_to_string(dir.join(MARK)) {
-        return Some(mark_version(&v).to_string());
+        return v.lines().next().map(|s| s.trim().to_string());
     }
     let text = std::fs::read_to_string(dir.join("mod.toml")).ok();
     Some(text.and_then(|t| modpack::lua_manifest(&t, id).ok()).map_or_else(String::new, |m| m.1))
-}
-
-/// Which catalogue installed the folder (`standard` unless the mark says `server`).
-pub fn installed_source(root: &Path, id: &str) -> Option<Source> {
-    let dir = root.join(id);
-    if !dir.is_dir() {
-        return None;
-    }
-    let Ok(text) = std::fs::read_to_string(dir.join(MARK)) else {
-        return Some(Source::Standard);
-    };
-    mark_source(&text).or(Some(Source::Standard))
 }
 
 /// Whether to offer the entry: Some(false) to install, Some(true) to update (a newer version than `have`).
@@ -373,10 +488,29 @@ fn fetch_files(e: &Entry, work: &Path, progress: &AtomicU32) -> Result<()> {
     Ok(())
 }
 
+/// Server catalogue entries must name the same mod as mod.toml (otherwise grants keyed by manifest id could apply to
+/// the wrong folder).
+fn require_manifest_id(work: &Path, catalogue_id: &str, source: Source) -> Result<()> {
+    if source != Source::Server || !work.join("mod.toml").is_file() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(work.join("mod.toml"))?;
+    let (manifest_id, _) = modpack::lua_manifest(&text, catalogue_id)?;
+    if manifest_id != catalogue_id {
+        bail!("catalogue lists {catalogue_id} but mod.toml names {manifest_id}; not installed");
+    }
+    Ok(())
+}
+
 /// Downloads, checks and unpacks an entry's archives (or puts its files) into `root/<id>` (an older copy replaced).
-/// `progress` counts per mille: each archive's download is four fifths of its share, its unpacking the rest. A standard
-/// Lua mod is given the permissions it asks for. Returns the folder's name.
-pub fn install(e: &Entry, root: &Path, progress: &AtomicU32, source: Source) -> Result<String> {
+/// `progress` counts per mille: each archive's download is four fifths of its share, its unpacking the rest. Standard
+/// catalogue Lua mods are given the permissions they ask for at install; server mods are not (prompt on first load).
+/// Returns the folder's name.
+pub fn install(e: &Entry, root: &Path, progress: &AtomicU32, source: Source, server_keys: &[String]) -> Result<String> {
+    let list_id = (source == Source::Server).then(|| server_list_identity(server_keys, e));
+    if source == Source::Server {
+        super::lua::clear_grants_for_mod(&e.id);
+    }
     if e.files.iter().any(|f| f.path.is_some()) {
         std::fs::create_dir_all(root)?;
         let work = modpack::work_dir(root, &e.id)?;
@@ -384,13 +518,17 @@ pub fn install(e: &Entry, root: &Path, progress: &AtomicU32, source: Source) -> 
             let _ = std::fs::remove_dir_all(&work);
             return Err(err);
         }
-        write_mark(&work, &e.version, source);
+        if let Err(err) = require_manifest_id(&work, &e.id, source) {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err(err);
+        }
+        write_mark(&work, &e.version, source, list_id.as_deref())?;
         modpack::place(&work, &root.join(&e.id))?;
         if source == Source::Standard {
             super::lua::grant_manifest(&root.join(&e.id));
         }
         progress.store(1000, Ordering::Relaxed);
-        log::info!("mods: installed {} {} from the standard mods", e.id, e.version);
+        log::info!("mods: installed {} {} from the {:?}", e.id, e.version, source);
         return Ok(e.id.clone());
     }
     let downloads = crate::config::catalogue_dir().join("downloads");
@@ -435,16 +573,57 @@ pub fn install(e: &Entry, root: &Path, progress: &AtomicU32, source: Source) -> 
         let _ = std::fs::remove_dir_all(&work);
         return Err(err);
     }
-    write_mark(&work, &e.version, source);
+    if let Err(err) = require_manifest_id(&work, &e.id, source) {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err(err);
+    }
+    write_mark(&work, &e.version, source, list_id.as_deref())?;
     modpack::place(&work, &root.join(&e.id))?;
+    if source == Source::Standard {
+        super::lua::grant_manifest(&root.join(&e.id));
+    }
     progress.store(1000, Ordering::Relaxed);
-    let from = if source == Source::Server { "a server catalogue" } else { "the standard mods" };
-    log::info!("mods: installed {} {} from {}", e.id, e.version, from);
+    log::info!("mods: installed {} {} from the {:?}", e.id, e.version, source);
     Ok(e.id.clone())
 }
 
 #[cfg(test)]
 mod tests {
+    /// A DAT pack never counts as an update of a Lua mod by the same id, nor the other way round.
+    #[test]
+    fn other_kind_folder_not_ours() {
+        let root = std::env::temp_dir().join(format!("vana-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("weather")).unwrap();
+        std::fs::write(root.join("weather/mod.toml"), "name = \"W\"\nversion = \"1.0.0\"").unwrap();
+        let mut e: super::Entry =
+            serde_json::from_str(r#"{"id": "weather", "name": "W", "version": "2.0.0", "files": []}"#).unwrap();
+        assert!(super::same_kind(&root, &e));
+        e.kind = "pack".into();
+        assert!(!super::same_kind(&root, &e));
+        std::fs::remove_file(root.join("weather/mod.toml")).unwrap();
+        assert!(super::same_kind(&root, &e));
+        e.id = "none".into();
+        assert!(super::same_kind(&root, &e));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A row's list file for the kind names its installs' list: the repository alone without one (as installs were
+    /// marked), and the other kind's file never counts.
+    #[test]
+    fn list_identity_names_list_files() {
+        let mut e = crate::config::ServerCatalogueEntry { repo: "a/b".into(), ..Default::default() };
+        assert_eq!((super::list_identity(&e, false), super::list_identity(&e, true)), ("a/b".into(), "a/b".into()));
+        e.mods = Some("mods-test.json".into());
+        let one = super::list_identity(&e, false);
+        e.mods = Some("mods-live.json".into());
+        assert!(one != super::list_identity(&e, false) && one.starts_with("a/b"), "{one}");
+        assert_eq!(super::list_identity(&e, true), "a/b");
+        e.dats = Some("dats.json".into());
+        assert_eq!(super::list_identity(&e, false), "a/b#mods=mods-live.json");
+        assert_eq!(super::list_identity(&e, true), "a/b#dats=dats.json");
+    }
+
     use super::*;
 
     const LIST: &str = r#"{"format": 1, "mods": [
@@ -497,7 +676,7 @@ mod tests {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let list_path = crate_dir.join("../../catalogue/mods.json");
         let mut list: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&list_path).unwrap()).unwrap();
-        let want = standard_entries(&crate_dir.join("assets/mods"));
+        let want = standard_entries(&crate_dir.join("assets/mods"), &crate_dir.join("../../catalogue/categories.toml"));
         let lua = |l: &serde_json::Value| {
             l["mods"].as_array().unwrap().iter().filter(|e| e["kind"] == "lua").cloned().collect::<Vec<_>>()
         };
@@ -529,7 +708,23 @@ mod tests {
         );
     }
 
-    fn standard_entries(mods: &Path) -> Vec<serde_json::Value> {
+    /// The categories file's heading of each standard mod; each mod in one, every name a standard mod.
+    fn categories(path: &Path, ids: &[String]) -> std::collections::HashMap<String, String> {
+        let table: std::collections::BTreeMap<String, Vec<String>> =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut of = std::collections::HashMap::new();
+        for (cat, mods) in table {
+            for id in mods {
+                assert!(ids.contains(&id), "categories.toml names {id}, not a standard mod");
+                assert!(of.insert(id.clone(), cat.clone()).is_none(), "categories.toml lists {id} twice");
+            }
+        }
+        let missing: Vec<&String> = ids.iter().filter(|id| !of.contains_key(*id)).collect();
+        assert!(missing.is_empty(), "standard mods without a category in catalogue/categories.toml: {missing:?}");
+        of
+    }
+
+    fn standard_entries(mods: &Path, cats: &Path) -> Vec<serde_json::Value> {
         #[derive(Deserialize)]
         struct M {
             name: String,
@@ -565,6 +760,7 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         ids.sort();
+        let cat = categories(cats, &ids);
         ids.iter()
             .map(|id| {
                 let dir = mods.join(id);
@@ -580,7 +776,7 @@ mod tests {
                         serde_json::json!({"path": rel, "url": url, "sha256": sha256(&p).unwrap(), "size": std::fs::metadata(&p).unwrap().len()})
                     })
                     .collect();
-                let mut e = serde_json::json!({"id": id, "name": m.name, "kind": "lua", "version": m.version, "authors": m.authors, "description": m.description, "files": files});
+                let mut e = serde_json::json!({"id": id, "name": m.name, "kind": "lua", "version": m.version, "authors": m.authors, "description": m.description, "category": cat[id], "files": files});
                 if !m.commands.is_empty() {
                     e["commands"] = serde_json::Value::Object(m.commands);
                 }
@@ -616,5 +812,20 @@ mod tests {
         assert_eq!(offer(&e, Some("")), None);
         assert_eq!(ext("https://github.com/a/b/releases/download/v1/x.7z"), "7z");
         assert_eq!(ext("https://codeload.github.com/a/b/zip/refs/tags/v1"), "zip");
+    }
+
+    #[test]
+    fn source_tag_parsed() {
+        assert_eq!(parse_source_tag("standard"), Some(Source::Standard));
+        assert_eq!(parse_source_tag("server"), Some(Source::Server));
+        assert!(parse_source_tag("other").is_none());
+    }
+
+    /// The built-in table knows every standard mod, in any case; others have none.
+    #[test]
+    fn builtin_categories() {
+        assert_eq!(builtin_category("Hotbar"), Some("Macros & Controls"));
+        assert_eq!(builtin_category("timers"), Some("Combat"));
+        assert_eq!(builtin_category("not-a-mod"), None);
     }
 }

@@ -1,12 +1,14 @@
 -- See-through hotbars and crossbars on the HUD. No window and no canvas: each slot is a
--- translucent rectangle with an icon, a key hint and a recast shade. Clicks, drags and
--- palette drops use hud.on. The palette and the drag ghost keep their own element ids.
+-- translucent rectangle with an icon, a key hint and a recast shade. Clicks and drags use
+-- hud.on; a library tile from the manager lands through drop_at. The drag ghost keeps its own
+-- element ids.
 
 local data = require("src.data")
 local actions = require("src.actions")
 local ghost = require("src.ghost")
 
-local function palette() return require("src.palette") end
+local tiledrag = require("src.tiledrag")
+local tooltip = require("src.tooltip")
 local chooser = require("src.chooser")
 local slotview = require("src.slotview")
 
@@ -64,7 +66,7 @@ local function finish(prefix, seen)
   live[prefix] = seen
 end
 
--- Screen-pixel hit for manager / palette drags onto overlay slots (no bars canvas).
+-- Screen-pixel hit for manager drags onto overlay slots (no bars canvas).
 function M.drop_at(x, y, lib_id)
   if not lib_id then return false end
   for id, p in pairs(places) do
@@ -111,10 +113,12 @@ end
 
 -- One slot, matching slotview.draw_slot geometry at HUD scale.
 local function slot(seen, id, cell, o)
+  -- Text scale against the HUD's (below 1 where the layout was scaled down to fit the screen).
+  local k = o.k or 1
   local x, y, s, u = o.x, o.y, o.s, o.u
   local macro, act, sh = o.macro, o.act, o.shade
   local hover = o.hover
-  local dropping = palette().dragging and hover
+  local dropping = tiledrag.dragging and hover
   local rnd = slot_round(u, s)
   local lw = slotview.EDGE_W * u
   local fill = hover and slotview.KEY_HOVER or (macro and slotview.KEY or slotview.EMPTY_KEY)
@@ -140,13 +144,17 @@ local function slot(seen, id, cell, o)
       round = rnd + 1 * u, line = 1.5 * u, colour = { GLOW[1], GLOW[2], GLOW[3], math.floor(150 + 90 * glow) }, layer = 1 })
   end
   emit(seen, "rect", id, { x = x, y = y, w = s, h = s, round = rnd, colour = fill, layer = 2,
-    tip = macro and { title = data.trim(macro.name) ~= "" and macro.name or (o.fallback or ""),
-      text = data.tip_text(macro) } or nil })
+    tip = macro and tooltip.macro(macro, o.fallback) or nil })
   emit(seen, "rect", id .. "_e", { x = x, y = y, w = s, h = s, round = rnd, line = lw, colour = edge, layer = 3 })
-  if act then
+  if o.ring then
+    emit(seen, "rect", id .. "_r", { x = x - 2 * u, y = y - 2 * u, w = s + 4 * u, h = s + 4 * u, round = rnd + 2 * u,
+      line = 2.5 * u, colour = o.ring, layer = 7 })
+  end
+  local look = macro and actions.look(macro) or act
+  if look then
     local isz = math.floor(s * slotview.ICON_FRAC)
     emit(seen, "icon", id .. "_i", { x = x + (s - isz) / 2, y = y + slotview.ICON_TOP * u, size = isz,
-      kind = act.kind, id = act.id, layer = 4, colour = o.dim and { 150, 150, 150, 255 } or nil })
+      kind = look.kind, id = look.id, layer = 4, colour = o.dim and { 150, 150, 150, 255 } or nil })
   end
   if macro and macro.group then
     local ax = x + s - 9 * u
@@ -157,7 +165,7 @@ local function slot(seen, id, cell, o)
         x3 = 0, y3 = tip - base, colour = GOLD, layer = 6 })
     else
       -- Clients before hud.tri: an ASCII chevron (the HUD font has no triangle glyph).
-      emit(seen, "text", id .. "_g", { x = ax, y = math.min(base, tip), text = o.up and "v" or "^", size = 0.62,
+      emit(seen, "text", id .. "_g", { x = ax, y = math.min(base, tip), text = o.up and "v" or "^", size = 0.62 * k,
         font = "bold", align = "center", colour = GOLD, layer = 6 })
     end
   end
@@ -165,7 +173,7 @@ local function slot(seen, id, cell, o)
     emit(seen, "rect", id .. "_sh", { x = x, y = y, w = s, h = math.max(2, s * sh.frac), round = rnd,
       colour = SHADE, layer = 5 })
     emit(seen, "text", id .. "_cd", { x = x + s / 2, y = y + s / 2 - 11 * u, text = clock_text(sh.left),
-      size = 1.45, font = "bold", align = "center", colour = { 255, 236, 180, 255 }, layer = 7 })
+      size = 1.45 * k, font = "bold", align = "center", colour = { 255, 236, 180, 255 }, layer = 7 })
   elseif sh and not sh.usable then
     emit(seen, "rect", id .. "_sh", { x = x, y = y, w = s, h = s, round = rnd, colour = UNUSABLE, layer = 5 })
   end
@@ -174,20 +182,20 @@ local function slot(seen, id, cell, o)
     local ls, lh = slotview.LABEL, slotview.LABEL_LINE * u
     if act then
       emit(seen, "text", id .. "_l", { x = x + s / 2, y = y + s - lh - 2 * u,
-        text = slotview.fit(label:match("^[^\n]*") or "", s / u), size = ls, align = "center", colour = INK, layer = 6 })
+        text = slotview.fit(label:match("^[^\n]*") or "", s / u), size = ls * k, align = "center", colour = INK, layer = 6 })
     else
       local lines = {}
       for line in label:gmatch("[^\n]+") do lines[#lines + 1] = line end
       local top = y + (s - #lines * lh) / 2
       for n, line in ipairs(lines) do
         emit(seen, "text", id .. "_l" .. n, { x = x + s / 2, y = top + (n - 1) * lh,
-          text = slotview.fit(line, s / u), size = ls, align = "center", colour = INK, layer = 6 })
+          text = slotview.fit(line, s / u), size = ls * k, align = "center", colour = INK, layer = 6 })
       end
     end
   end
   if o.hint then
     emit(seen, "text", id .. "_k", { x = x + slotview.HINT_PAD * u, y = y + 2 * u, text = o.hint,
-      size = slotview.HINT_SIZE, colour = slotview.MUTED, layer = 6 })
+      size = slotview.HINT_SIZE * k, colour = slotview.MUTED, layer = 6 })
   end
   if o.st and o.st.flash[o.key] and o.st.flash[o.key] > os.clock() then
     emit(seen, "rect", id .. "_f", { x = x, y = y, w = s, h = s, round = rnd, colour = FLASH, layer = 8 })
@@ -207,22 +215,19 @@ local function slot(seen, id, cell, o)
     elseif e.kind == "drag_start" then
       if not macro then return end
       local label = data.display_label(macro)
-      ghost.start(e.x, e.y, s, act, label)
+      ghost.start(e.x, e.y, s, actions.look(macro) or act, label)
     elseif e.kind == "drag" then
-      if not e.window then ghost.move(e.x, e.y) end
+      if not e.window or ghost.top then ghost.move(e.x, e.y) end
     elseif e.kind == "drag_end" then
       ghost.stop()
       local to = o.parse(e.over)
       if to and not o.same(cell, to) then o.swap(cell, to) end
-    elseif e.kind == "drop" then
-      local pal = palette()
-      local lib = pal.dragged_id(e.from) or pal.last
-      if lib then o.drop(cell, lib) end
     end
   end)
 end
 
 local function pocket_slot(seen, id, cell, o)
+  local k = o.k or 1
   local x, y, s, u = o.x, o.y, o.s, o.u
   local hover = o.hover
   local fill = hover and slotview.KEY_HOVER or slotview.KEY
@@ -235,7 +240,7 @@ local function pocket_slot(seen, id, cell, o)
   emit(seen, "rect", id .. "_e", { x = x, y = y, w = s, h = s, round = s / 2, line = slotview.EDGE_W * u,
     colour = edge, layer = 3 })
   emit(seen, "text", id .. "_t", { x = x + s / 2, y = y + s / 2 - 5 * u, text = short,
-    size = 0.62, align = "center", colour = o.dim and slotview.MUTED or INK, layer = 4 })
+    size = 0.62 * k, align = "center", colour = o.dim and slotview.MUTED or INK, layer = 4 })
   hud.on(id, function(_, e)
     if e.kind == "mouse_enter" then
       if o.st.hover ~= o.key then o.st.hover = o.key; o.redraw() end
@@ -300,8 +305,9 @@ function M.bars(p)
   local seen = {}
   local function id_of(b, i) return "ovb_" .. b .. "_" .. i end
   local function parse(id)
-    local b, i = id and id:match("^ovb_(%d+)_(%d+)$")
-    if b then return { b = tonumber(b), i = tonumber(i) } end
+    if not id then return nil end
+    local b, i = id:match("^ovb_(%d+)_(%d+)$")
+    if b and i then return { b = tonumber(b), i = tonumber(i) } end
   end
   for b = 1, rows do
     if b > math.ceil(rev) then break end
@@ -320,13 +326,22 @@ function M.bars(p)
       slot(seen, id_of(b, i), { b = b, i = i }, {
         x = x0 + (i - 1) * (size + gap), y = y, s = size, u = u, up = p.top_dock,
         macro = macro, act = act, shade = p.shades[key],
-        hover = p.st.hover == key, hint = p.show_keys and p.hint(b, i) or nil, fallback = p.hint(b, i),
-        edge = cell and macro and p.edge[cell.from] or nil, st = p.st, key = key, redraw = p.redraw,
+        hover = p.st.hover == key, hint = (p.show_keys or p.assigning) and p.hint(b, i) or nil, fallback = p.hint(b, i),
+        -- Assigning keys: every slot's edge says so, the chosen one ringed.
+        edge = p.assigning and (p.selected == key and p.selected_edge or p.assign_edge)
+          or cell and macro and p.edge[cell.from] or nil,
+        ring = p.assigning and p.selected == key and p.selected_edge or nil,
+        st = p.st, key = key, redraw = p.redraw,
         fire = p.fire, menu = p.menu, swap = p.swap, drop = p.drop,
         suggested = p.suggested and macro and p.suggested(macro, act), glow = p.glow,
         parse = parse, same = function(a, b) return a.b == b.b and a.i == b.i end,
       })
     end
+  end
+  if p.assigning then
+    emit(seen, "text", "ovb_assign", { x = math.floor(scr.width / 2), y = y_base - math.floor(22 * u),
+      text = "Assigning keys: point at a slot, press its key (Esc: done)", size = 0.9, align = "center",
+      colour = { 232, 210, 156 }, outline = { 0, 0, 0, 220 }, layer = 6 })
   end
   local pad = math.floor((p.pad or 8) * u)
   local r = math.floor((p.btn or 18) * u / 2)
@@ -380,24 +395,29 @@ end
 -- Crossbar slots already laid out in canvas units. Scaled and set on the bottom centre.
 function M.crossbars(p)
   local scr, u = screen()
+  -- Narrower than the block (every trigger set while the manager is open): scaled down to fit, so no slot is off
+  -- screen where a drop cannot reach it.
+  if p.width * u > scr.width then u = scr.width / p.width end
+  local k = u / (scr.ui_scale or 1)
   local x0 = math.floor((scr.width - p.width * u) / 2)
   local y0 = math.floor(scr.height - p.height * u - 36 * u)
   local seen = {}
   if p.heading then
     emit(seen, "text", "ovp_head", { x = math.floor(scr.width / 2), y = y0 - math.floor(18 * u), text = p.heading,
-      size = 0.9, align = "center", colour = GOLD, layer = 4 })
+      size = 0.9 * k, align = "center", colour = GOLD, layer = 4 })
   end
   local active = p.held
   local function id_of(sl) return "ovp_" .. sl.side .. "_" .. sl.button end
   local function parse(id)
-    local side, button = id and id:match("^ovp_([^_]+)_(.+)$")
-    if side and button ~= "idle" then return { side = side, button = button } end
+    if not id then return nil end
+    local side, button = id:match("^ovp_([^_]+)_(.+)$")
+    if side and button and button ~= "idle" then return { side = side, button = button } end
   end
   for _, side in ipairs(p.sides) do
     local lit = active == nil or active == side
     local id = "ovp_name_" .. side
     emit(seen, "text", id, { x = x0 + (p.side_x[side] + p.side_w / 2) * u, y = y0 + p.side_y[side] * u,
-      text = p.names[side], size = 0.9, align = "center", colour = lit and GOLD or DIMMED, layer = 4 })
+      text = p.names[side], size = 0.9 * k, align = "center", colour = lit and GOLD or DIMMED, layer = 4 })
   end
   for _, sl in ipairs(p.slots) do
     local key = sl.side .. ":" .. sl.button
@@ -407,19 +427,19 @@ function M.crossbars(p)
     local lit = active == nil or active == sl.side
     local edge = p.slot_edge and p.slot_edge(sl, macro, lit, active == sl.side)
       or (active == sl.side and EDGE_HELD or (not lit and EDGE_OFF) or (macro and EDGE or nil))
-    local tip = fake and (sl.button == "mgr" and "Manager (Start)" or "Macro palette (Select)") or p.labels[sl.button]
+    local tip = fake and (sl.button == "mgr" and "Manager (Start)" or "Assigning on / off (Back)") or p.labels[sl.button]
     local sx, sy, su = x0 + sl.x * u, y0 + sl.y * u, math.floor(p.size * u)
     if fake and sl.pocket then
       su = math.floor(sl.pocket * u)
       local short = (p.pocket_short and p.pocket_short[sl.button]) or p.labels[sl.button]
       pocket_slot(seen, id_of(sl), { side = sl.side, button = sl.button }, {
-        x = sx, y = sy, s = su, u = u, short = short, fallback = tip,
+        x = sx, y = sy, s = su, u = u, k = k, short = short, fallback = tip,
         hover = p.st.hover == key, dim = not lit, edge = edge, st = p.st, key = key, redraw = p.redraw,
         fire = p.fire, menu = p.menu,
       })
     else
       slot(seen, id_of(sl), { side = sl.side, button = sl.button }, {
-        x = sx, y = sy, s = su, u = u, up = p.top_dock,
+        x = sx, y = sy, s = su, u = u, k = k, up = p.top_dock,
         macro = macro, act = macro and actions.of(macro), shade = p.shades[key], dim = not lit and not fake,
         hover = p.st.hover == key, hint = p.labels[sl.button], fallback = tip,
         edge = edge, st = p.st, key = key, redraw = p.redraw,

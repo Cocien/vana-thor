@@ -46,6 +46,26 @@ fn rel(path: &str) -> mlua::Result<PathBuf> {
 }
 
 /// Where a path lives: "shared/..." is the shared area (files.shared), anything else the mod's data folder.
+/// `fs.write`: the text goes to a sibling temporary file that then replaces `p`, so a failed write (a full disk)
+/// leaves the old file whole instead of truncated.
+fn write_whole(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut name = p.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = p.with_file_name(name);
+    let r = (|| {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, p)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
 fn place(lua: &Lua, data: &Path, path: &str) -> mlua::Result<PathBuf> {
     let r = rel(path)?;
     match r.strip_prefix("shared") {
@@ -105,6 +125,172 @@ fn io_err(path: &str, e: std::io::Error) -> mlua::Error {
     mlua::Error::runtime(format!("{path}: {e}"))
 }
 
+/// A path the player let this mod read (files.outside): under a folder picked or allowed, no "..", links resolved.
+pub(super) fn outside(lua: &Lua, path: &str) -> mlua::Result<PathBuf> {
+    super::api::need(lua, "files.outside")?;
+    let p = Path::new(path);
+    if !p.is_absolute() || p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(mlua::Error::runtime(format!("{path:?}: not a full path")));
+    }
+    // A missing file is judged by the nearest folder above it that is there.
+    let real = p.ancestors().find_map(|a| std::fs::canonicalize(a).ok().map(|c| (a, c)));
+    let ok = real.as_ref().is_some_and(|(_, c)| state(lua).borrow().outside.iter().any(|r| c.starts_with(r)));
+    if !ok {
+        return Err(mlua::Error::runtime(format!("{path:?}: not in a folder you picked or allowed")));
+    }
+    let (a, c) = real.expect("checked");
+    Ok(c.join(p.strip_prefix(a).unwrap_or(Path::new(""))))
+}
+
+/// The folder as kept in the allowed list, or why it cannot be (not a folder; the client's mod data).
+fn allowable(path: &str) -> mlua::Result<PathBuf> {
+    let c = std::fs::canonicalize(path)
+        .ok()
+        .filter(|c| c.is_dir())
+        .ok_or_else(|| mlua::Error::runtime(format!("{path:?}: not a folder")))?;
+    if std::fs::canonicalize(super::data_dir()).is_ok_and(|d| c.starts_with(&d) || d.starts_with(&c)) {
+        return Err(mlua::Error::runtime(format!("{path:?}: the mod data is read with fs.read")));
+    }
+    Ok(c)
+}
+
+fn allow(lua: &Lua, c: PathBuf) {
+    let st = state(lua);
+    let mut s = st.borrow_mut();
+    if !s.outside.contains(&c) {
+        s.outside.push(c);
+    }
+}
+
+/// fs's calls for folders outside the mod's (files.outside), read only.
+fn outside_fns(lua: &Lua, fs: &Table, mod_name: &str) -> mlua::Result<()> {
+    fs.set(
+        "game_installs",
+        lua.create_function(|lua, ()| {
+            super::api::need(lua, "files.outside")?;
+            let cfg = crate::config::Config::load();
+            let own = std::fs::canonicalize(cfg.ffxi_dir()).ok();
+            let out = lua.create_table()?;
+            for i in crate::installs::find(&cfg.game_dir) {
+                let t = lua.create_table()?;
+                t.set("own", own.is_some() && std::fs::canonicalize(&i.path).ok() == own)?;
+                t.set("path", i.path.to_string_lossy().into_owned())?;
+                t.set("source", i.source)?;
+                out.push(t)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    fs.set(
+        "pick_folder",
+        lua.create_function(|lua, (title, handler): (Option<String>, Function)| {
+            super::api::need(lua, "files.outside")?;
+            #[cfg(target_os = "android")]
+            {
+                let _ = title;
+                return handler.call::<()>(Value::Nil);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                // The answer comes back on the net channel; picking a folder is the player's leave to read it.
+                let cb = lua.create_function(move |lua, r: Table| {
+                    let body = r.get::<Option<mlua::LuaString>>("body")?;
+                    let picked = (r.get::<i64>("status")? == 0)
+                        .then(|| body.map(|b| String::from_utf8_lossy(&b.as_bytes()).into_owned()))
+                        .flatten()
+                        .and_then(|p| allowable(&p).ok());
+                    match picked {
+                        Some(c) => {
+                            let shown = c.to_string_lossy().into_owned();
+                            allow(lua, c);
+                            handler.call::<()>(shown)
+                        }
+                        None => handler.call::<()>(Value::Nil),
+                    }
+                })?;
+                let st = state(lua);
+                let id = super::api::next_id(&st);
+                let key = lua.create_registry_value(cb)?;
+                let tx = {
+                    let mut s = st.borrow_mut();
+                    s.net_pending.push((id, key));
+                    if s.net_rx.is_none() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        (s.net_rx, s.net_tx) = (Some(rx), Some(tx));
+                    }
+                    s.net_tx.clone().expect("made above")
+                };
+                let title = title.unwrap_or_else(|| "Choose a folder".into());
+                std::thread::Builder::new()
+                    .name("lua-pick".into())
+                    .spawn(move || {
+                        let r = match rfd::FileDialog::new().set_title(title).pick_folder() {
+                            Some(p) => (0, p.to_string_lossy().into_owned().into_bytes(), Vec::new()),
+                            None => (1, Vec::new(), Vec::new()),
+                        };
+                        let _ = tx.send((id, Ok(r)));
+                    })
+                    .map_err(|e| mlua::Error::runtime(format!("fs.pick_folder: {e}")))?;
+                Ok(())
+            }
+        })?,
+    )?;
+    let name = mod_name.to_string();
+    fs.set(
+        "open_folder",
+        lua.create_function(move |lua, (path, reason, handler): (String, String, Function)| {
+            super::api::need(lua, "files.outside")?;
+            let c = allowable(&path)?;
+            if state(lua).borrow().outside.iter().any(|r| c.starts_with(r)) {
+                return handler.call::<()>(true);
+            }
+            let shown = c.to_string_lossy().into_owned();
+            // The client's question: the answer is the player's, recorded here before the mod hears it.
+            // "Don't Allow" first: an Enter the player did not mean refuses.
+            let answer = lua.create_function(move |lua, k: Option<i64>| {
+                if k == Some(2) {
+                    allow(lua, c.clone());
+                }
+                handler.call::<()>(k == Some(2))
+            })?;
+            let text = format!("{name} asks to read this folder and everything in it:\n{shown}\n{reason}");
+            super::api::prompt_window(lua, text, vec!["Don't Allow".into(), "Allow".into()], answer)
+        })?,
+    )?;
+    fs.set(
+        "read_outside",
+        lua.create_function(|lua, path: String| {
+            let p = outside(lua, &path)?;
+            match std::fs::read(&p) {
+                Ok(b) => Ok(Some(lua.create_string(b)?)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(io_err(&path, e)),
+            }
+        })?,
+    )?;
+    fs.set("exists_outside", lua.create_function(|lua, path: String| Ok(outside(lua, &path)?.exists()))?)?;
+    fs.set(
+        "list_outside",
+        lua.create_function(|lua, path: String| {
+            let p = outside(lua, &path)?;
+            let mut names: Vec<String> = std::fs::read_dir(&p)
+                .map_err(|e| io_err(&path, e))?
+                .flatten()
+                .map(|e| {
+                    let mut n = e.file_name().to_string_lossy().into_owned();
+                    if e.path().is_dir() {
+                        n.push('/');
+                    }
+                    n
+                })
+                .collect();
+            names.sort();
+            Ok(names)
+        })?,
+    )?;
+    Ok(())
+}
+
 pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<()> {
     // fs: the mod's data folder (mod-data/<id>/files), reads falling back to the mod's files.
     let data = super::data_dir().join(&vm.manifest.id).join("files");
@@ -147,7 +333,7 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
                         .open(&p)
                         .and_then(|mut f| f.write_all(&text.as_bytes()))
                 } else {
-                    std::fs::write(&p, &*text.as_bytes())
+                    write_whole(&p, &text.as_bytes())
                 };
                 r.map_err(|e| io_err(&path, e))
             })?,
@@ -254,6 +440,7 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
             })?,
         )?;
     }
+    outside_fns(lua, &fs, &vm.manifest.name)?;
     g.set("fs", fs)?;
 
     // json: plain data both ways.
@@ -345,13 +532,15 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
             Ok(())
         })?,
     )?;
+    let me = vm.manifest.id.clone();
+    let caller = me.clone();
     mods.set(
         "call",
-        lua.create_function(|lua, (id, name, args): (String, String, mlua::Variadic<Value>)| {
-            call(lua, &id, &name, args)
+        lua.create_function(move |lua, (id, name, args): (String, String, mlua::Variadic<Value>)| {
+            call(lua, &caller, &id, &name, args)
         })?,
     )?;
-    let me = vm.manifest.id.clone();
+    mods.set("caller", lua.create_function(|lua, ()| Ok(lua.app_data_ref::<Caller>().map(|c| c.0.clone())))?)?;
     mods.set(
         "emit",
         lua.create_function(move |lua, (event, args): (String, mlua::Variadic<Value>)| {
@@ -647,7 +836,10 @@ fn copies(args: impl IntoIterator<Item = Value>, what: &str) -> mlua::Result<Vec
 }
 
 /// mods.call: the other mod's provided function with copies of the values (plain data), in its VM.
-fn call(lua: &Lua, id: &str, name: &str, args: mlua::Variadic<Value>) -> mlua::Result<MultiValue> {
+/// The mod whose mods.call is running a provided function, for mods.caller() in that function.
+struct Caller(String);
+
+fn call(lua: &Lua, caller: &str, id: &str, name: &str, args: mlua::Variadic<Value>) -> mlua::Result<MultiValue> {
     let dir = directory(lua);
     let (tl, st) = {
         let d = dir.borrow();
@@ -678,7 +870,13 @@ fn call(lua: &Lua, id: &str, name: &str, args: mlua::Variadic<Value>) -> mlua::R
         tl.set_app_data(super::api::WorldRef(p));
     }
     let deadline = st.borrow_mut().deadline.replace(std::time::Instant::now() + super::vm::FILTER_CAP);
+    let outer = tl.remove_app_data::<Caller>();
+    tl.set_app_data(Caller(caller.to_string()));
     let r = f.call::<MultiValue>(MultiValue::from_vec(targs));
+    tl.remove_app_data::<Caller>();
+    if let Some(c) = outer {
+        tl.set_app_data(c);
+    }
     st.borrow_mut().deadline = deadline;
     if !lent {
         tl.remove_app_data::<super::api::WorldRef>();
@@ -690,6 +888,25 @@ fn call(lua: &Lua, id: &str, name: &str, args: mlua::Variadic<Value>) -> mlua::R
 
 #[cfg(test)]
 mod tests {
+    /// fs.write replaces the file whole and leaves no temporary file; a write that cannot finish (here: the place is a
+    /// directory) leaves what was there.
+    #[test]
+    fn write_whole_replaces() {
+        let d = std::env::temp_dir().join(format!("vana-lua-write-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.json");
+        super::write_whole(&f, b"first, the longer text").unwrap();
+        super::write_whole(&f, b"second").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"second");
+        let sub = d.join("dir");
+        std::fs::create_dir_all(sub.join("x")).unwrap();
+        assert!(super::write_whole(&sub, b"nope").is_err());
+        assert!(sub.join("x").is_dir());
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left.len(), 2, "{left:?}");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     /// fs.lock's lock: a second holder waits, then is refused, until the first lets go.
     #[test]
     fn lock_takes_turns() {

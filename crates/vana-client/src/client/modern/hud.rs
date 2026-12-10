@@ -119,6 +119,9 @@ fn jobs_text(main: (u8, u8), sub: (u8, u8)) -> String {
     let name = |j: u8| super::super::items::JOBS.get(j as usize).copied().unwrap_or("");
     match (name(main.0), name(sub.0)) {
         ("", _) => String::new(),
+        // A trust's jobs from data/trusts.txt come without levels.
+        (m, "") if main.1 == 0 => m.to_string(),
+        (m, s) if main.1 == 0 => format!("{m} / {s}"),
         (m, "") => format!("{m} {}", main.1),
         (m, s) => format!("{m} {} / {s} {}", main.1, sub.1),
     }
@@ -207,11 +210,7 @@ pub struct CompassView {
 
 /// The pack's gauge pair (`kind`_empty, `kind`_full) cut at `f` over `r`.
 fn bar(ui: &Ui, m: &Modern, kind: &str, r: Rect, f: f32) {
-    if let (Some(e), Some(full)) =
-        (m.art.sprite(&format!("gauges/{kind}_empty")), m.art.sprite(&format!("gauges/{kind}_full")))
-    {
-        paint::gauge(ui.painter(), &e, &full, r, f);
-    }
+    super::chrome::gauge(ui.painter(), m, kind, r, f, None);
 }
 
 /// A bar `BAR` high under the row's text; the labels over bars at `LABEL_SIZE`.
@@ -316,7 +315,7 @@ fn effects_grid(
                 ui.painter().rect_stroke(
                     at.expand(1.0),
                     4.0,
-                    egui::Stroke::new(2.0, Color32::from_rgb(0xff, 0x6a, 0x2a)),
+                    egui::Stroke::new(2.0, m.theme.color("cursor_box")),
                     egui::StrokeKind::Outside,
                 );
             }
@@ -487,10 +486,17 @@ fn exp_bar(p: &Panels, id: &str, r: Rect, e: &ExpView) {
     let bar = Rect::from_min_max(pos2(r.min.x + 30.0, mid - EXP_H / 2.0), pos2(r.max.x - 30.0, mid + EXP_H / 2.0));
     let painter = p.over(id);
     let k = bar.height() / empty.size.y;
-    painter.add(paint::faded(paint::nine_slice(&empty, bar, k, Color32::WHITE), a));
     let f = if e.next > 0 { (e.now as f32 / e.next as f32).clamp(0.0, 1.0) } else { 0.0 };
-    if f > 0.0 {
-        let tint = if e.capped { Color32::from_rgb(120, 170, 255) } else { Color32::WHITE };
+    if m.theme.look.gauges == super::theme::Chrome::Neon && !m.art.overridden("gauges/experience_full") {
+        let mut q = painter.clone();
+        q.multiply_opacity(a);
+        let tint = e.capped.then(|| m.theme.color("experience_capped"));
+        super::neon::gauge(&q, m, "experience", bar, f, tint);
+    } else {
+        painter.add(paint::faded(paint::nine_slice(&empty, bar, k, Color32::WHITE), a));
+    }
+    if f > 0.0 && m.theme.look.gauges != super::theme::Chrome::Neon {
+        let tint = if e.capped { m.theme.color("experience_capped") } else { Color32::WHITE };
         let clip = Rect::from_min_max(bar.min, pos2(bar.min.x + bar.width() * f, bar.max.y));
         painter
             .with_clip_rect(clip.intersect(painter.clip_rect()))
@@ -551,6 +557,8 @@ pub fn party_panel(
     let pets_h = pets.len() as f32 * (PET_ROW + 4.0);
     let height = cap + super::MARGIN.sum().y + 37.0 + strip + n * row_h + (n - 1.0) * 4.0 + pets_h;
     let mut clicked = None;
+    // Where each member's row is, for mods (ui.native.party_rows).
+    let mut drawn_rows = Vec::new();
     let show = super::Show {
         title: Some(Title { icon: None, text: title, note: note.as_deref(), name: false }),
         size: vec2(340.0, 0.0),
@@ -568,6 +576,7 @@ pub fn party_panel(
                 ui.add_space(4.0);
             }
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+            drawn_rows.push((id.to_string(), row.slot, row.name.clone(), r));
             let sprite = if row.marked {
                 "controls/list_row_selected"
             } else if resp.hovered() {
@@ -582,7 +591,7 @@ pub fn party_panel(
             // The hand at the row's left, reaching over the frame (retail's anc2s over the log's edge): the pack's arrow
             // turned to point at the row.
             if let Some(tint) = row.hand {
-                let (name, colour) = super::pointer_look(tint);
+                let (name, colour) = super::pointer_look(m, tint);
                 if let Some(s) = m.art.sprite(name) {
                     let a = Rect::from_min_size(pos2(r.min.x - 40.0, r.center().y - 14.0), vec2(28.0, 28.0));
                     ui.ctx().layer_painter(painter.layer_id()).add(paint::turned(&s, a, 1, colour));
@@ -730,6 +739,12 @@ pub fn party_panel(
     });
     if let (Some(e), Some(r)) = (exp, shown) {
         exp_bar(p, id, r, e);
+    }
+    if shown.is_some() {
+        // A mod's scale (ui.native.place) is put on the panel's layer after its rows are laid out.
+        let layer = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("modern panel", id)));
+        let zoom = p.ctx.layer_transform_to_global(layer).unwrap_or_default();
+        p.party_rows.extend(drawn_rows.into_iter().map(|(panel, slot, name, r)| (panel, slot, name, zoom.mul_rect(r))));
     }
     clicked
 }
@@ -1377,11 +1392,12 @@ fn party_rows(p: Look, w: &World) -> (Vec<PartyRow>, [Option<Vec<PartyRow>>; 2])
     for (k, m) in (1..6).map_while(|k| slots.slots[k].as_ref().map(|m| (k, m))) {
         let (gh, gm) = gauge(k, m.hpp, m.mpp);
         let trust = m.index >= 0x700;
+        let jobs = super::super::trusts::shown(w, m);
         party.push(PartyRow {
             slot: k,
             name: if m.away == 0 { monstrosity::row_name(m) } else { &m.name }.to_string(),
-            icon: job_icon(m.jobs[0]),
-            sub_icon: job_icon(m.jobs[2]),
+            icon: job_icon(jobs[0]),
+            sub_icon: job_icon(jobs[2]),
             here: (m.away == 0 && m.zone == w.pos_zone).then(|| RowVitals {
                 hp: m.hp,
                 hp_max: hp_max(m.id, m.hp, m.hpp),
@@ -1396,8 +1412,8 @@ fn party_rows(p: Look, w: &World) -> (Vec<PartyRow>, [Option<Vec<PartyRow>>; 2])
             hand: hand_of(k),
             marks: marks(m.id, 0),
             effects: effects(m.id),
-            jobs: jobs_text((m.jobs[0], m.jobs[1]), (m.jobs[2], m.jobs[3])),
-            level: m.jobs[1],
+            jobs: jobs_text((jobs[0], jobs[1]), (jobs[2], jobs[3])),
+            level: jobs[1],
         });
     }
     let hidden = super::super::alliance_hidden(w);
@@ -1408,11 +1424,12 @@ fn party_rows(p: Look, w: &World) -> (Vec<PartyRow>, [Option<Vec<PartyRow>>; 2])
                     let s = 6 * (a + 1) + i;
                     let m = slots.slots[s].as_ref()?;
                     let gh = w.ally_gauges.get(s - 6).map_or(m.hpp, |g| g.1);
+                    let jobs = super::super::trusts::shown(w, m);
                     Some(PartyRow {
                         slot: s,
                         name: m.name.clone(),
-                        icon: job_icon(m.jobs[0]),
-                        sub_icon: job_icon(m.jobs[2]),
+                        icon: job_icon(jobs[0]),
+                        sub_icon: job_icon(jobs[2]),
                         here: (m.away == 0 && m.zone == w.pos_zone).then(|| RowVitals {
                             hp: m.hp,
                             hp_max: hp_max(m.id, m.hp, m.hpp),
@@ -1427,8 +1444,8 @@ fn party_rows(p: Look, w: &World) -> (Vec<PartyRow>, [Option<Vec<PartyRow>>; 2])
                         hand: hand_of(s),
                         marks: marks(m.id, a + 1),
                         effects: Vec::new(),
-                        jobs: jobs_text((m.jobs[0], m.jobs[1]), (m.jobs[2], m.jobs[3])),
-                        level: m.jobs[1],
+                        jobs: jobs_text((jobs[0], jobs[1]), (jobs[2], jobs[3])),
+                        level: jobs[1],
                     })
                 })
                 .collect()

@@ -199,9 +199,9 @@ pub(super) fn show_page(w: &mut World) {
     }
 }
 
-/// Mouse: hover over a row moves the cursor, a click on the cursor row is Enter (`GameUi::hit`), a right click
+/// Mouse: a row takes the cursor by winhits::takes, a click on the cursor row is Enter (`GameUi::hit`), a right click
 /// Escape.
-pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), moved: bool, clicked: bool, right: bool) {
+pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
     let Some(s) = w.status.clone() else { return };
     let hit = gu.hit(STATCOM, sw, sh, p);
     if right
@@ -213,14 +213,13 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
         return;
     }
     let Some(id) = hit else { return };
-    gu.hover.set(true);
-    if (moved || clicked)
+    if super::winhits::takes(gu, STATCOM, id, super::winhits::in_frame(gu, STATCOM, sw, sh, p))
         && id != s.sel
         && let Some(st) = w.status.as_mut()
     {
         st.sel = id;
         w.sounds.push(Ui::Cursor as u32);
-    } else if clicked {
+    } else if clicked && id == s.sel {
         key(w, gu, egui::Key::Enter);
     }
 }
@@ -238,8 +237,12 @@ pub fn bars(gu: &GameUi, w: &World, bars: &mut super::hudtop::BarText) {
     if s.shown == Some(1)
         && let (Some(st), Some(names)) = (&w.stats, &w.names)
     {
-        use crate::dat::names::NameSource;
-        bars.help[2] = format!("{}{}", gu.menu_msg(0x4e, ""), names.title(st.title as u32).unwrap_or_default());
+        // win_persona_v10_2: FUN_101586f0 into the rest of a 200-byte line, the title in our grammatical gender
+        // (German FUN_1008aab0, French FUN_1008ab00: the actor's flags FUN_1009afe0 sets female for races 2, 4, 6, 7).
+        let head = gu.menu_msg(0x4e, "");
+        let room = 200usize.saturating_sub(crate::dat::font::encode_sjis(&head).len());
+        let female = matches!(w.my_race, 2 | 4 | 6 | 7);
+        bars.help[2] = format!("{head}{}", names.title_of(st.title as u32, female, room).unwrap_or_default());
     }
 }
 

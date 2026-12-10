@@ -6,6 +6,64 @@ use winit::keyboard::KeyCode;
 
 /// Key function ids 0x00..0xba (0xb7..0xba test a second pad word, inferred: the gamepad).
 pub const IDS: usize = 0xbb;
+
+/// The key functions whose binding takes DIK `key` with these modifiers held (FUN_1011ff30's flag tests: 0x80 neither
+/// Ctrl nor Alt, 0x01 Shift, 0x02 Ctrl, 0x04 Alt, 0x08 both, 0x10 either, 0x20 no Shift; 0x40, not while typing, is
+/// left out). A binding that asks nothing of the modifiers takes the key with any of them.
+pub fn functions_on(bindings: &[[u16; 3]], key: u8, ctrl: bool, alt: bool, shift: bool) -> Vec<usize> {
+    let takes = |b: u16| {
+        let fl = (b >> 8) as u8;
+        b != 0
+            && b as u8 == key
+            && (fl & 0x80 == 0 || (!ctrl && !alt))
+            && (fl & 0x01 == 0 || shift)
+            && (fl & 0x02 == 0 || ctrl)
+            && (fl & 0x04 == 0 || alt)
+            && (fl & 0x08 == 0 || (ctrl && alt))
+            && (fl & 0x10 == 0 || ctrl || alt)
+            && (fl & 0x20 == 0 || !shift)
+    };
+    bindings.iter().enumerate().filter(|(_, b)| b.iter().any(|&x| takes(x))).map(|(i, _)| i).collect()
+}
+
+/// What a field key function does, in a few words; None for the rest (keys windows, lists, the lobby and the layout
+/// modes read), which a hotkey in the field does not meet.
+pub fn function_name(id: usize) -> Option<String> {
+    Some(match id {
+        0x10 => "first / third person".into(),
+        0x13 => "the log-out prompt".into(),
+        0x1c => "autorun".into(),
+        0x30 => "lock-on".into(),
+        0x44 => "/heal".into(),
+        0x45 => "walk / run".into(),
+        0x46 | 0x4c => "targeting yourself".into(),
+        0x47..=0x4b => format!("targeting party member {}", id - 0x46 + 1),
+        0x4d => "targeting the nearest enemy".into(),
+        0x4f | 0x50 => "zooming the camera".into(),
+        0x51 => "recentring the camera".into(),
+        0x4e => "targeting the nearest player".into(),
+        0x52 | 0xac => "targeting the nearest NPC or monster".into(),
+        0x53 | 0x54 => "targeting an alliance party".into(),
+        // Ctrl / Alt + 1..9, 0 (0x6c / 0x62 the 0); with Shift too, the macro set.
+        0x58 => "switching to macro set 10".into(),
+        0x59..=0x61 => format!("switching to macro set {}", id - 0x58),
+        0x62 => "the game's Alt macro 10".into(),
+        0x63..=0x6b => format!("the game's Alt macro {}", id - 0x62),
+        0x6c => "the game's Ctrl macro 10".into(),
+        0x6d..=0x75 => format!("the game's Ctrl macro {}", id - 0x6c),
+        0x76 | 0x77 => "opening the macro palette".into(),
+        0x81 => "/shoot".into(),
+        0x82 => "/help".into(),
+        0x84 | 0x97 => "cycling targets".into(),
+        0x89 | 0x8a => "the macro palette's sets".into(),
+        0x91 => "talking to the target, or the action menu".into(),
+        0x92 => "clearing the target".into(),
+        0xa9 | 0xaa => "turning left / right".into(),
+        0xa8 => "the page modifier".into(),
+        0xab => "targeting the nearest enemy only".into(),
+        _ => return None,
+    })
+}
 const K2_ROWS: usize = 29;
 /// Key repeat (input +0x94 = 16, FUN_10005210): past 16 ticks held it fires and drops back to 14. Counted in
 /// retail frames of 2 ticks, as retail ran.
@@ -287,6 +345,15 @@ impl Input {
         self.set(k, pressed);
     }
 
+    /// Key function `id`'s Ctrl / Alt key (slot 0 with flag 0x10, as Input::assign writes Key Assignment's k2 rows),
+    /// 0 when it has none.
+    pub fn ctrl_key(&self, id: usize) -> u8 {
+        match self.bindings.get(id).map(|b| b[0]) {
+            Some(b) if (b >> 8) & 0x10 != 0 => b as u8,
+            _ => 0,
+        }
+    }
+
     /// A key going down or up by DIK code (the window, and test drives act:down / act:up).
     pub fn set(&mut self, k: u8, pressed: bool) {
         self.down[k as usize] = pressed;
@@ -539,6 +606,15 @@ impl Input {
         self.consumed = true;
     }
 
+    /// Key function `id` went down this frame on a game controller's button (ours: not the compact keyboard's keys that
+    /// share the pad word), under the same gates as `test`.
+    pub fn device_press(&self, id: usize) -> bool {
+        if self.consumed || id >= IDS || self.masks[id] == 0 || self.masks[id] & self.context == 0 {
+            return false;
+        }
+        PAD.iter().find(|p| p.0 as usize == id).is_some_and(|&(_, b)| self.pad.edge & self.device & b != 0)
+    }
+
     /// FUN_1011ff30: key function `id` in `mode` (see `mode`).
     pub fn test(&mut self, id: usize, mode: i32) -> bool {
         if (self.consumed && mode != mode::HELD) || id >= IDS {
@@ -753,7 +829,7 @@ pub fn dik(code: KeyCode) -> Option<u8> {
 }
 
 /// The DirectInput code of an egui key (test drives; egui does not tell the numpad apart).
-fn egui_dik(key: egui::Key) -> Option<u8> {
+pub(super) fn egui_dik(key: egui::Key) -> Option<u8> {
     use egui::Key as E;
     Some(match key {
         E::Escape => 0x01,
@@ -986,5 +1062,19 @@ mod tests {
         v.set(0x42, 0);
         i.assign(&v);
         assert_eq!(i.bindings[0xaa][0], i.base_bindings[0xaa][0]);
+    }
+
+    /// The chat line's channel keys by default (config 0x6a.. rows): S, L, T, P, U, X and Q (0xb4, config 0x86);
+    /// a cleared row leaves its key function none.
+    #[test]
+    fn channel_keys() {
+        let Some(mut i) = real() else { return };
+        let mut v = crate::gamecfg::Values::default();
+        i.assign(&v);
+        let ids = [0x3c, 0x3e, 0x38, 0x3a, 0xad, 0xae, 0xb4];
+        assert_eq!(ids.map(|id| i.ctrl_key(id)), [0x1f, 0x26, 0x14, 0x19, 0x16, 0x2d, 0x10]);
+        v.set(0x86, 0);
+        i.assign(&v);
+        assert_eq!(i.ctrl_key(0xb4), 0);
     }
 }

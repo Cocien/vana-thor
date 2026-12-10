@@ -18,20 +18,48 @@ pub struct Settings {
     pub anisotropy: u16,
     pub antialias: u32,
     pub grading: u32,
+    pub tone_mapping: u32,
+    pub tone_exposure: u32,
+    pub tone_white: u32,
     pub upscaler: u32,
     pub upscale_quality: u32,
     pub upscale_sharpness: u32,
     pub neural: bool,
     pub draw_distance: u32,
+    pub character_distance: u32,
+    pub voyage_distance: u32,
+    pub model_detail: u32,
     pub send_interval: u32,
+    pub playonline_automation: bool,
     pub move_rate: u32,
     pub party_tp: bool,
-    pub lamp_lights: bool,
-    pub smooth_lights: bool,
+    pub lighting: u32,
     pub material_maps: u32,
-    pub actor_shadows: u32,
-    pub shadow_map: u32,
+    pub shadows: u32,
+    pub night_shadows: u32,
     pub ssao: bool,
+    pub indirect_light: bool,
+    pub grass: u32,
+    pub grass_height: u32,
+    pub grass_width: u32,
+    pub grass_range: u32,
+    pub grass_plants: std::collections::BTreeMap<String, u32>,
+    pub reflections: bool,
+    pub water: u32,
+    pub bloom: u32,
+    pub height_fog: u32,
+    pub volumetric_fog: u32,
+    pub god_rays: u32,
+    pub dof: u32,
+    pub wet_ground: u32,
+    pub weather_particles: u32,
+    pub weather_kinds: u32,
+    pub sky_clouds: u32,
+    pub sky_cloud_amount: u32,
+    pub sky_cloud_speed: u32,
+    pub cloud_shadows: u32,
+    pub ps2_accuracy: bool,
+    pub calm_flashes: bool,
     pub timers_dock: u32,
     pub minimap_dock: u32,
     pub minimap_size: u32,
@@ -57,17 +85,24 @@ pub struct Settings {
     pub modern_ui: bool,
     pub modern_scale: u32,
     pub modern_opacity: u32,
+    pub modern_theme: String,
     /// The mod packs in priority order (the Mods page; config `mods`).
     pub mods: Vec<crate::config::ModRef>,
     /// UI Setup's Reset pressed: this character's modern panels go back to where they start; its From: the setup
     /// in SettingsUi::profiles copied in (neither kept).
     pub reset_places: bool,
     pub copy_ui: Option<usize>,
+    /// Edit Layout pressed: the layout editor opens.
+    pub edit_layout: bool,
     /// A game controller read (config gamepad), and its sticks' dead zone in % of full (gamepad_deadzone).
     pub gamepad: bool,
     pub gamepad_dead: u32,
     /// Mouse drag camera speed in % (config mouse_camera_speed).
     pub mouse_camera_speed: u32,
+    /// Our mixer's shares in % (config world_volume, ambient_volume, interface_volume).
+    pub world_volume: u32,
+    pub ambient_volume: u32,
+    pub interface_volume: u32,
 }
 
 impl Settings {
@@ -79,20 +114,49 @@ impl Settings {
             anisotropy: c.anisotropy,
             antialias: c.antialias,
             grading: c.grading,
+            tone_mapping: c.tone_mapping,
+            // As drawn (crate::enhanced): a hand-edited value outside the rows' range shows clamped.
+            tone_exposure: c.tone_exposure.clamp(50, 200),
+            tone_white: c.tone_white.clamp(150, 400),
             upscaler: c.upscaler,
             upscale_quality: c.upscale_quality,
             upscale_sharpness: c.upscale_sharpness,
             neural: c.neural,
             draw_distance: c.draw_distance,
+            character_distance: c.character_distance,
+            voyage_distance: c.voyage_distance,
+            model_detail: c.model_detail,
             send_interval: c.send_interval,
+            playonline_automation: c.playonline_automation,
             move_rate: c.move_rate,
             party_tp: c.party_tp,
-            lamp_lights: c.lamp_lights,
-            smooth_lights: c.smooth_lights,
+            lighting: c.lighting,
             material_maps: c.material_maps,
-            actor_shadows: c.actor_shadows,
-            shadow_map: c.shadow_map,
+            shadows: c.shadows,
+            night_shadows: c.night_shadows,
             ssao: c.ssao,
+            indirect_light: c.indirect_light,
+            grass: c.grass,
+            grass_height: c.grass_height,
+            grass_width: c.grass_width,
+            grass_range: c.grass_range,
+            grass_plants: c.grass_plants.clone(),
+            reflections: c.reflections,
+            water: c.water,
+            bloom: c.bloom,
+            height_fog: c.height_fog,
+            volumetric_fog: c.volumetric_fog,
+            god_rays: c.god_rays,
+            dof: c.depth_of_field,
+            wet_ground: c.wet_ground,
+            weather_particles: c.weather_particles,
+            weather_kinds: c.weather_kinds,
+            sky_clouds: c.sky_clouds,
+            sky_cloud_amount: c.sky_cloud_amount,
+            sky_cloud_speed: c.sky_cloud_speed,
+            cloud_shadows: c.cloud_shadows,
+            ps2_accuracy: c.ps2_accuracy,
+            calm_flashes: c.calm_flashes,
             timers_dock: c.timers_dock,
             minimap_dock: c.minimap_dock,
             minimap_size: c.minimap_size,
@@ -113,12 +177,17 @@ impl Settings {
             modern_ui: c.modern_ui,
             modern_scale: c.modern_scale,
             modern_opacity: pct(c.modern_opacity),
+            modern_theme: c.modern_theme.clone(),
             mods: crate::modpack::merged(&c.mods, &crate::modpack::folders()),
             reset_places: false,
             copy_ui: None,
+            edit_layout: false,
             gamepad: c.gamepad,
             gamepad_dead: (c.gamepad_deadzone * 100.0).round() as u32,
             mouse_camera_speed: c.mouse_camera_speed,
+            world_volume: c.world_volume.min(100),
+            ambient_volume: c.ambient_volume.min(100),
+            interface_volume: c.interface_volume.min(100),
         }
     }
 
@@ -136,20 +205,48 @@ impl Settings {
         c.anisotropy = self.anisotropy;
         c.antialias = self.antialias;
         c.grading = self.grading;
+        c.tone_mapping = self.tone_mapping;
+        c.tone_exposure = self.tone_exposure;
+        c.tone_white = self.tone_white;
         c.upscaler = self.upscaler;
         c.upscale_quality = self.upscale_quality;
         c.upscale_sharpness = self.upscale_sharpness;
         c.neural = self.neural;
         c.draw_distance = self.draw_distance;
+        c.character_distance = self.character_distance;
+        c.voyage_distance = self.voyage_distance;
+        c.model_detail = self.model_detail;
         c.send_interval = self.send_interval;
+        c.playonline_automation = self.playonline_automation;
         c.move_rate = self.move_rate;
         c.party_tp = self.party_tp;
-        c.lamp_lights = self.lamp_lights;
-        c.smooth_lights = self.smooth_lights;
+        c.lighting = self.lighting;
         c.material_maps = self.material_maps;
-        c.actor_shadows = self.actor_shadows;
-        c.shadow_map = self.shadow_map;
+        c.shadows = self.shadows;
+        c.night_shadows = self.night_shadows;
         c.ssao = self.ssao;
+        c.indirect_light = self.indirect_light;
+        c.grass = self.grass;
+        c.grass_height = self.grass_height;
+        c.grass_width = self.grass_width;
+        c.grass_range = self.grass_range;
+        c.grass_plants = self.grass_plants.clone();
+        c.reflections = self.reflections;
+        c.water = self.water;
+        c.bloom = self.bloom;
+        c.height_fog = self.height_fog;
+        c.volumetric_fog = self.volumetric_fog;
+        c.god_rays = self.god_rays;
+        c.depth_of_field = self.dof;
+        c.wet_ground = self.wet_ground;
+        c.weather_particles = self.weather_particles;
+        c.weather_kinds = self.weather_kinds;
+        c.sky_clouds = self.sky_clouds;
+        c.sky_cloud_amount = self.sky_cloud_amount;
+        c.sky_cloud_speed = self.sky_cloud_speed;
+        c.cloud_shadows = self.cloud_shadows;
+        c.ps2_accuracy = self.ps2_accuracy;
+        c.calm_flashes = self.calm_flashes;
         c.timers_dock = self.timers_dock;
         c.minimap_dock = self.minimap_dock;
         c.minimap_size = self.minimap_size;
@@ -159,10 +256,63 @@ impl Settings {
         c.modern_ui = self.modern_ui;
         c.modern_scale = self.modern_scale;
         c.modern_opacity = self.modern_opacity as f32 / 100.0;
+        c.modern_theme = self.modern_theme.clone();
         c.mods = self.mods.clone();
         c.gamepad = self.gamepad;
         c.gamepad_deadzone = self.gamepad_dead as f32 / 100.0;
         c.mouse_camera_speed = self.mouse_camera_speed;
+        c.world_volume = self.world_volume;
+        c.ambient_volume = self.ambient_volume;
+        c.interface_volume = self.interface_volume;
+    }
+}
+
+/// The Graphics Quality row's reading when the rows match no preset (shown, never picked).
+const CUSTOM: u32 = crate::enhanced::PRESETS.len() as u32;
+
+/// The rows a Graphics Quality preset sets (crate::enhanced::Preset; the struct literal fails to build when it gains a
+/// field not named here).
+macro_rules! preset_rows {
+    ($($f:ident),* $(,)?) => {
+        impl Settings {
+            /// The rows' values as a preset.
+            fn preset(&self) -> crate::enhanced::Preset {
+                crate::enhanced::Preset { $($f: self.$f),* }
+            }
+
+            /// A preset picked: its rows set, the others kept.
+            fn set_preset(&mut self, p: crate::enhanced::Preset) {
+                $(self.$f = p.$f;)*
+            }
+        }
+    };
+}
+preset_rows!(
+    lighting,
+    indirect_light,
+    shadows,
+    night_shadows,
+    ssao,
+    reflections,
+    water,
+    bloom,
+    height_fog,
+    volumetric_fog,
+    god_rays,
+    wet_ground,
+    antialias,
+    grass,
+    draw_distance,
+    model_detail,
+    weather_particles,
+    sky_clouds,
+);
+
+impl Settings {
+    /// The Graphics Quality row: the preset the rows match, else CUSTOM.
+    fn quality(&self) -> u32 {
+        let now = self.preset();
+        crate::enhanced::PRESETS.iter().position(|p| *p == now).map_or(CUSTOM, |i| i as u32)
     }
 }
 
@@ -191,21 +341,71 @@ enum Val {
     Aniso,
     Antialias,
     Grading,
-    /// The upscaler and its quality in one: 0 off, 1..5 FSR at quality 0..4, 6 the external engine.
+    ToneMapping,
+    ToneExposure,
+    ToneWhite,
+    /// The upscaler and its quality in one: 0 off, 1..5 FSR 3.1 at quality 0..4, 6 the external engine, 7..10 FSR 1
+    /// at quality 1..4, 11..15 DLSS at quality 0..4.
     Upscaler,
     UpscaleSharpness,
     /// Config `neural`: Unavailable (and left as it is) while upscale::neural_status says it cannot run.
     Neural,
     DrawDistance,
+    /// Config `character_distance` / `voyage_distance` (enhanced::SAME_DISTANCE: Same).
+    CharacterDistance,
+    VoyageDistance,
+    /// Config `model_detail`.
+    ModelDetail,
     SendRate,
+    PlayOnlineAutomation,
     MoveRate,
     PartyTp,
-    LampLights,
-    SmoothLights,
     MaterialMaps,
-    ActorShadows,
-    ShadowMap,
+    /// Enhanced Graphics' Graphics Quality: the preset (crate::enhanced::PRESETS) the rows match, else CUSTOM; not saved.
+    Quality,
+    /// Enhanced Graphics' Lighting (config `lighting`).
+    Lighting,
+    /// Enhanced Graphics' Shadows (config `shadows`).
+    Shadows,
+    /// Enhanced Graphics' Night Shadows (config `night_shadows`).
+    NightShadows,
     Ssao,
+    /// Enhanced Graphics' Indirect Light (config `indirect_light`).
+    IndirectLight,
+    /// Enhanced Graphics' Grass (config `grass`).
+    Grass,
+    /// Its blades' size (config `grass_height`, `grass_width`).
+    GrassHeight,
+    GrassWidth,
+    /// How far it reaches (config `grass_range`).
+    GrassRange,
+    /// How much of it a plant of grasslib::PLANTS is (config `grass_plants`).
+    GrassPlant(usize),
+    Reflections,
+    /// Enhanced Graphics' Water (config `water`).
+    Water,
+    Bloom,
+    HeightFog,
+    /// Enhanced Graphics' Volumetric Fog (config `volumetric_fog`).
+    VolumetricFog,
+    GodRays,
+    Dof,
+    WetGround,
+    /// Enhanced Graphics' Weather Particles (config `weather_particles`).
+    WeatherParticles,
+    /// One kind of them (config `weather_kinds`, bit n render::weatherfx::LOOKS[n]).
+    WeatherKind(usize),
+    /// Enhanced Graphics' Sky (config `sky_clouds`), Cloud Amount and Cloud Speed (`sky_cloud_amount`,
+    /// `sky_cloud_speed`, percent).
+    SkyClouds,
+    SkyCloudAmount,
+    SkyCloudSpeed,
+    /// Enhanced Graphics' Cloud Shadows (config `cloud_shadows`).
+    CloudShadows,
+    /// Enhanced Graphics' PS2 Accuracy (config `ps2_accuracy`), on the Effects page.
+    Ps2Accuracy,
+    /// Calm Flashes (config `calm_flashes`), on the Effects page.
+    CalmFlashes,
     TimersDock,
     MinimapDock,
     MinimapSize,
@@ -235,10 +435,16 @@ enum Val {
     ModernUi,
     ModernScale,
     ModernOpacity,
+    ModernTheme,
+    EditLayout,
     ResetPlaces,
     Gamepad,
     PadDeadZone,
     MouseCamSpeed,
+    /// Our mixer's shares (config world_volume, ambient_volume, interface_volume).
+    WorldVolume,
+    AmbientVolume,
+    InterfaceVolume,
     /// A Lua mod's declared setting: its row on the mod's page (docs/lua-mods.md 4.12).
     Mod(usize),
     /// A bundled mod's setting on one of our Extras tabs (`SettingsUi::tab_rows`).
@@ -252,6 +458,7 @@ enum Sizes {
     Ui,
 }
 
+#[derive(Clone, Copy)]
 struct SRow {
     label: &'static str,
     help: &'static str,
@@ -277,9 +484,28 @@ impl From<&SRow> for Row {
             label: r.label.into(),
             help: r.help.into(),
             val: r.val,
-            choices: r.choices.iter().map(|c| (c.0, c.1.to_string())).collect(),
+            choices: r.choices.iter().filter(|c| offered(r.val, c.0)).map(|c| (c.0, c.1.to_string())).collect(),
             when: r.when,
         }
+    }
+}
+
+/// Whether a row's choice is offered on this device: Upscaling leaves out FSR 3.1 (1..5) and External (6) where they
+/// can't run (GL / GLES, small limits, no engine), so FSR 1 is what such a device gets, and DLSS (11..15) but on an
+/// NVIDIA RTX GPU on Vulkan with the runtime, in a `dlss` build.
+fn offered(v: Val, x: u32) -> bool {
+    use crate::render::upscale::status;
+    !matches!(v, Val::Upscaler)
+        || offered_on(status(1).is_ok(), status(2).is_ok(), status(crate::render::upscale::dlss::DLSS).is_ok(), x)
+}
+
+/// `fsr3` / `external` / `dlss`: whether those run here (render::upscale::status).
+fn offered_on(fsr3: bool, external: bool, dlss: bool, upscaling: u32) -> bool {
+    match upscaling {
+        1..=5 => fsr3,
+        6 => external,
+        11..=15 => dlss,
+        _ => true,
     }
 }
 
@@ -323,6 +549,30 @@ pub enum Edit {
 }
 
 const OFF_ON: &[(u32, &str)] = &[(1, "ON"), (0, "OFF")];
+/// Our mixer's sliders: 0..100% in 5% steps.
+const MIX: &[(u32, &str)] = &[
+    (0, "0%"),
+    (5, "5%"),
+    (10, "10%"),
+    (15, "15%"),
+    (20, "20%"),
+    (25, "25%"),
+    (30, "30%"),
+    (35, "35%"),
+    (40, "40%"),
+    (45, "45%"),
+    (50, "50%"),
+    (55, "55%"),
+    (60, "60%"),
+    (65, "65%"),
+    (70, "70%"),
+    (75, "75%"),
+    (80, "80%"),
+    (85, "85%"),
+    (90, "90%"),
+    (95, "95%"),
+    (100, "100%"),
+];
 
 /// The Neural Rendering row's buttons past On / Off (client/neural.rs): use the DLL a game has, pick a file, open the
 /// drop folder, and a button that only shows what is going on.
@@ -424,7 +674,9 @@ fn sentence(s: &str) -> String {
     let s = s.trim();
     if s.ends_with(['.', '!', '?']) { s.to_string() } else { format!("{s}.") }
 }
+/// Interface Size: config::MODERN_SCALE in steps of 5.
 const MODERN_SCALES: &[(u32, &str)] = &[
+    (20, "20%"),
     (25, "25%"),
     (30, "30%"),
     (35, "35%"),
@@ -463,7 +715,117 @@ const fn row(
     SRow { label, help, val, choices, when }
 }
 
-const TABS: [&str; 12] = [
+/// Grass Height and Width.
+const GRASS_SIZES: &[(u32, &str)] = &[
+    (50, "50%"),
+    (75, "75%"),
+    (100, "100%"),
+    (125, "125%"),
+    (150, "150%"),
+    (200, "200%"),
+    (250, "250%"),
+    (300, "300%"),
+];
+
+/// Tone Mapping's exposure, in percent of the scene's light.
+const TONE_EXPOSURES: &[(u32, &str)] = &[
+    (50, "50%"),
+    (60, "60%"),
+    (70, "70%"),
+    (80, "80%"),
+    (90, "90%"),
+    (100, "100%"),
+    (110, "110%"),
+    (120, "120%"),
+    (130, "130%"),
+    (140, "140%"),
+    (150, "150%"),
+    (175, "175%"),
+    (200, "200%"),
+];
+
+/// Tone Mapping's white point, in percent of retail's white.
+const TONE_WHITES: &[(u32, &str)] = &[
+    (150, "150%"),
+    (175, "175%"),
+    (200, "200%"),
+    (225, "225%"),
+    (250, "250%"),
+    (300, "300%"),
+    (350, "350%"),
+    (400, "400%"),
+];
+
+/// Depth of Field, in percent of the most.
+const DOF_AMOUNTS: &[(u32, &str)] = &[
+    (0, "Off"),
+    (10, "10%"),
+    (20, "20%"),
+    (30, "30%"),
+    (40, "40%"),
+    (50, "50%"),
+    (60, "60%"),
+    (70, "70%"),
+    (80, "80%"),
+    (90, "90%"),
+    (100, "100%"),
+];
+
+/// A plant's share of the grass.
+const GRASS_SHARES: &[(u32, &str)] = &[
+    (0, "0"),
+    (10, "10"),
+    (20, "20"),
+    (30, "30"),
+    (40, "40"),
+    (50, "50"),
+    (60, "60"),
+    (70, "70"),
+    (80, "80"),
+    (90, "90"),
+    (100, "100"),
+];
+
+/// The Grass Library pages' rows, seven plants a page.
+const fn plant_rows<const N: usize>(first: usize) -> [SRow; N] {
+    let mut out = [const { row("", "", Val::Grass, GRASS_SHARES, When::Now) }; N];
+    let mut k = 0;
+    while k < N {
+        let p = &crate::grasslib::PLANTS[first + k];
+        out[k] = row(p.name, p.help, Val::GrassPlant(first + k), GRASS_SHARES, When::Now);
+        k += 1;
+    }
+    out
+}
+
+/// The Weather page's switches, a kind each (render/weatherfx.rs LOOKS).
+const fn weather_rows() -> [SRow; crate::render::weatherfx::KINDS] {
+    let mut out = [const { row("", "", Val::WeatherParticles, OFF_ON, When::Now) }; crate::render::weatherfx::KINDS];
+    let mut k = 0;
+    while k < crate::render::weatherfx::KINDS {
+        let l = &crate::render::weatherfx::LOOKS[k];
+        out[k] = row(l.name, l.help, Val::WeatherKind(k), OFF_ON, When::Now);
+        k += 1;
+    }
+    out
+}
+
+/// The rows on other pages that are Enhanced Graphics' (left out on an adapter that can't run it): Anti-aliasing, Tone
+/// Mapping and Neural Rendering on Upscaling, Material Maps on Textures, PS2 Accuracy on Effects (Enhanced World holds Graphics Quality in its place).
+fn enhanced_row(v: &Val) -> bool {
+    matches!(
+        v,
+        Val::Neural
+            | Val::Antialias
+            | Val::ToneMapping
+            | Val::ToneExposure
+            | Val::ToneWhite
+            | Val::MaterialMaps
+            | Val::Ps2Accuracy
+    )
+}
+
+const TABS: [&str; 20] = [
     "General",
     "Screen",
     "Textures",
@@ -472,18 +834,28 @@ const TABS: [&str; 12] = [
     "Misc.",
     "Client",
     "Controls",
-    "Graphics",
+    "Enhanced World",
+    "Enhanced Effects",
+    "Enhanced Scenery",
+    "Grass Library 1",
+    "Grass Library 2",
+    "Grass Library 3",
+    "Enhanced Weather",
+    "Enhanced Sky",
+    "Enhanced Distance",
     "Upscaling",
     "DAT Packs",
     "Mods",
 ];
+/// Enhanced Graphics' pages (crate::enhanced): left out on an adapter that can't run it.
+const ENHANCED: [usize; 9] = [8, 9, 10, 11, 12, 13, 14, 15, 16];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
-const PACKS: usize = 10;
-const MODS: usize = 11;
+const PACKS: usize = 18;
+const MODS: usize = 19;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 #[cfg(not(target_os = "android"))]
-const BACKGROUND_HELP: &str = "How sharp the 3D world is drawn. Set it higher than the window for a sharper picture at a cost in speed, or lower for speed.";
+const BACKGROUND_HELP: &str = "How sharp the 3D world is drawn. Above the window it is sharper but slower: the world and its effects, Enhanced Graphics' included, are drawn at this size and then shrunk to the window, so the cost grows with the pixel count (twice the width and height is four times the work). Below the window is faster.";
 /// Android: every stop is a share of this screen. 100% follows the screen. The others are that percentage of its
 /// lines, in the same shape.
 #[cfg(target_os = "android")]
@@ -491,11 +863,30 @@ const BACKGROUND_HELP: &str = "How sharp the 3D world is drawn. 100% is this scr
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
 /// the Timers' place and size are set by dragging them there, so those rows are left out.
+/// Rows only the modern UI's Config page shows (it groups rows by name; no classic page holds them).
+const MODERN_ONLY: &[SRow] = &[
+    row(
+        "Theme",
+        "How the modern windows look. Themes are folders in the themes folder of the game's data (not retail).",
+        Val::ModernTheme,
+        &[],
+        When::Now,
+    ),
+    row(
+        "Edit Layout",
+        "Shows every window, open or not, to move them and join them to each other: drop a window's edge on \
+         another's to join them, and the group then moves as one. Escape or Done ends it; /uiedit opens it too (not \
+         retail).",
+        Val::EditLayout,
+        &[(1, "Edit")],
+        When::Now,
+    ),
+];
+
 fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] {
     use Val::*;
     use When::*;
     const GENERAL: &[SRow] = &[
-        // Android's surface is the activity: window mode does not change it.
         #[cfg(not(target_os = "android"))]
         row(
             "Window Mode",
@@ -516,6 +907,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Overall brightness. The Gameplay page's red, green and blue brightness sliders are added on top.",
             Gamma,
             &[],
+            Now,
+        ),
+        row(
+            "Mod Automation on PlayOnline",
+            "Lets the mods that play for you work while signed in through PlayOnline: Synthesis Amount, Event Rules, Loot Rules, Party Tools, Multibox and Auto Advance. Off, they only act on what you do yourself there. Gear swapping, hotbars and the other mods work either way. Add-ons that play for you are against the game's terms of service.",
+            PlayOnlineAutomation,
+            OFF_ON,
             Now,
         ),
     ];
@@ -577,7 +975,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             &[(1, "Diagnostics"), (2, "Config")],
             Now,
         ),
-        // Android's surface is the activity: the window size and which monitor do not change it.
         #[cfg(not(target_os = "android"))]
         row("Resolution", "The size of the game window.", Size("0001", "0002", Sizes::Window), &[], Now),
         #[cfg(not(target_os = "android"))]
@@ -602,13 +999,6 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Window keeps the 3D world in proportion to the window. Config uses the shape set in the game's config tool, as retail does.",
             RetailAspect,
             &[(0, "Window"), (1, "Config")],
-            Now,
-        ),
-        row(
-            "Draw Distance",
-            "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
-            DrawDistance,
-            &[(100, "Retail"), (150, "1.5x"), (200, "2x"), (300, "3x"), (0, "Unlimited")],
             Now,
         ),
     ];
@@ -636,27 +1026,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "Material Maps",
-            "Gives textures bumps and shine from a material pack (installed beside the game as materials), lit by the sun, the moon and lamps. Higher makes the bumps deeper. Not retail.",
+            "Gives textures bumps and shine from a material pack (installed beside the game as materials), lit by the sun, the moon and lamps. Not retail.",
             MaterialMaps,
-            &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")],
+            OFF_ON,
             NextZone,
         ),
     ];
     const EFFECTS: &[SRow] = &[
-        row(
-            "Lamp Lights",
-            "Baked keeps the lamplight painted onto the walls, as retail. Real makes the lamps give off light (not retail).",
-            LampLights,
-            &[(0, "Baked"), (1, "Real")],
-            Now,
-        ),
-        row(
-            "Light Shading",
-            "Retail lights the world from lamps at the corners of its triangles, cut off sharply at a light's reach. Smooth lights every pixel and fades the edge out (not retail).",
-            SmoothLights,
-            &[(0, "Retail"), (1, "Smooth")],
-            Now,
-        ),
         row(
             "Environment Animation",
             "Makes grass, trees and other plants sway. Smooth sways them more smoothly than Normal.",
@@ -679,6 +1055,20 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
+            "PS2 Accuracy",
+            "Draws some things as the PlayStation 2 version did, where the PC version changed them: the shine on metal armour and weapons is as strong as on the PS2, the gleam of light on gear is broader and softer and takes the light's colour, the glow round avatars and some trusts is drawn from the full-size model, so it stays sharp and stands clear of it, Port Bastok's harbour keeps its colour up close instead of going black, and some bosses' change of form breaks their body into tumbling pieces with smoke (not retail).",
+            Ps2Accuracy,
+            OFF_ON,
+            Now,
+        ),
+        row(
+            "Calm Flashes",
+            "Softens the flashes that light up the whole screen, such as lightning in thunderstorms and some spells: they are dimmer and fade in and out instead of flickering. For players sensitive to flashing light. Not retail.",
+            CalmFlashes,
+            OFF_ON,
+            Now,
+        ),
+        row(
             "3D LCD Mode",
             "Draws the game for 3D screens that need two side-by-side pictures. Leave it Off on a normal screen.",
             Tool("0030"),
@@ -686,27 +1076,37 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
     ];
+    const SOUND_ON: SRow = row("Sound", "Turns all sound on or off.", Tool("0007"), OFF_ON, Now);
+    const CHANNELS: SRow = row(
+        "Sound Effect Channels",
+        "How many sound effects can play at the same time. More means fewer sounds are cut off. Retail allows 12 to 20 (more is not retail).",
+        Tool("0029"),
+        &[
+            (12, "12"),
+            (13, "13"),
+            (14, "14"),
+            (15, "15"),
+            (16, "16"),
+            (17, "17"),
+            (18, "18"),
+            (19, "19"),
+            (20, "20"),
+            (24, "24"),
+            (32, "32"),
+            (48, "48"),
+            (64, "64"),
+            (100, "100"),
+        ],
+        Now,
+    );
+    const BACKGROUND: SRow =
+        row("Sound in Background", "Keeps playing sound while you are in another window.", Tool("0035"), OFF_ON, Now);
+    // The title's one volume (lobby config 0xa8); in game the Gameplay page has them (rows left out there), and our
+    // mixer's shares of its Sound Effects volume take their place.
     const SOUND: &[SRow] = &[
-        row("Sound", "Turns all sound on or off.", Tool("0007"), OFF_ON, Now),
-        row(
-            "Sound Effect Channels",
-            "How many sound effects can play at the same time. More means fewer sounds are cut off.",
-            Tool("0029"),
-            &[
-                (12, "12"),
-                (13, "13"),
-                (14, "14"),
-                (15, "15"),
-                (16, "16"),
-                (17, "17"),
-                (18, "18"),
-                (19, "19"),
-                (20, "20"),
-            ],
-            Now,
-        ),
-        row("Sound in Background", "Keeps playing sound while you are in another window.", Tool("0035"), OFF_ON, Now),
-        // The title's one volume (lobby config 0xa8); in game the Gameplay page has them (rows left out there).
+        SOUND_ON,
+        CHANNELS,
+        BACKGROUND,
         row(
             "Music Volume",
             "Music volume at the title screen. In game, use the sliders on the Gameplay page.",
@@ -719,6 +1119,32 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Sound effects volume at the title screen. In game, use the sliders on the Gameplay page.",
             Effects,
             &[],
+            Now,
+        ),
+    ];
+    const SOUND_GAME: &[SRow] = &[
+        SOUND_ON,
+        CHANNELS,
+        BACKGROUND,
+        row(
+            "World Effects Volume",
+            "Spells, weapons, footsteps and other sounds in the world, as a share of the Gameplay page's Sound Effects volume. 100% sounds as retail does (not retail).",
+            WorldVolume,
+            MIX,
+            Now,
+        ),
+        row(
+            "Ambient Volume",
+            "The area's background sound (wind, water, crowds), as a share of the Gameplay page's Sound Effects volume. 100% sounds as retail does (not retail).",
+            AmbientVolume,
+            MIX,
+            Now,
+        ),
+        row(
+            "Interface Volume",
+            "Menu and targeting sounds, chat calls and mod alerts, as a share of the Gameplay page's Sound Effects volume. 100% sounds as retail does (not retail).",
+            InterfaceVolume,
+            MIX,
             Now,
         ),
     ];
@@ -813,20 +1239,42 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
     ];
-    // Ours: the graphics options retail has no page for (a page holds 7 rows).
-    const GRAPHICS: &[SRow] = &[
+    // Enhanced Graphics (ours, crate::enhanced): the looks retail never had, each Retail or Off unless chosen, on an
+    // adapter that can run them (a page holds 7 rows).
+    const ENHANCED_WORLD: &[SRow] = &[
         row(
-            "Character Shadows",
-            "Retail gives characters the game's simple shadows. Real makes characters cast proper shadows from the sun and moon, and from lamps when Lamp Lights is Real (not retail).",
-            ActorShadows,
-            &[(0, "Retail"), (1, "Real")],
+            "Graphics Quality",
+            "Sets the Enhanced Graphics rows together. Retail is the game's own look; Balanced, High and Ultra each look better and cost more speed and video memory. Any row can still be changed on its own, and this then shows Custom. Depth of Field, Colour Grading, Tone Mapping, Material Maps, PS2 Accuracy, Upscaling, Neural Rendering, the grass's size, range and plants and the weather kinds are left as you set them (not retail).",
+            Quality,
+            &[(0, "Retail"), (1, "Balanced"), (2, "High"), (3, "Ultra")],
             Now,
         ),
         row(
-            "Shadow Quality",
-            "How sharp Real shadows are. Higher is sharper and uses more video memory (not retail).",
-            ShadowMap,
-            &[(1024, "Low"), (2048, "Medium"), (4096, "High")],
+            "Lighting",
+            "Retail keeps the lamplight painted onto the walls and lights the world from the corners of its triangles. Enhanced makes the lamps give off real light and lights every pixel, fading each light's edge out (not retail).",
+            Lighting,
+            &[(0, "Retail"), (1, "Enhanced")],
+            Now,
+        ),
+        row(
+            "Indirect Light",
+            "Characters under arches and roofs and in narrow alleys lose the part of the sky's light the walls around them hide, as the world has it painted on, so they no longer glow in the shade. Out in the open nothing changes (not retail).",
+            IndirectLight,
+            OFF_ON,
+            Now,
+        ),
+        row(
+            "Shadows",
+            "Retail keeps the game's simple shadows. Low, Medium and High let the sun and moon cast real shadows from buildings, trees and characters onto the world and onto each other, and characters cast shadows from lamps. Higher is sharper and reaches farther, and costs more speed and video memory. The game's painted shade is kept (not retail).",
+            Shadows,
+            &[(0, "Retail"), (1, "Low"), (2, "Medium"), (3, "High")],
+            Now,
+        ),
+        row(
+            "Night Shadows",
+            "With Shadows on, the moon casts shadows as dark as the sun's. Moonlit makes them fainter and lets lamplight fill them, so a lamp's pool of light is not cut by the moon's shadow (not retail).",
+            NightShadows,
+            &[(0, "As Day"), (1, "Moonlit")],
             Now,
         ),
         row(
@@ -837,25 +1285,199 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
+            "Reflections",
+            "Water reflects the sky, the scenery and characters around it (not retail).",
+            Reflections,
+            OFF_ON,
+            Now,
+        ),
+    ];
+    // How much of the world there is to see.
+    const ENHANCED_SCENERY: &[SRow] = &[
+        row(
+            "Grass",
+            "Grows grass on the ground around you, where the ground is painted as grass, coloured and lit as it is. Higher is thicker, reaches farther and costs more speed (not retail).",
+            Grass,
+            &[(0, "Off"), (1, "Low"), (2, "Medium"), (3, "High")],
+            Now,
+        ),
+        row(
+            "Grass Height",
+            "How tall the grass of the Grass setting stands (not retail).",
+            GrassHeight,
+            GRASS_SIZES,
+            Now,
+        ),
+        row("Grass Width", "How wide the blades of the Grass setting are (not retail).", GrassWidth, GRASS_SIZES, Now),
+        row(
+            "Grass Range",
+            "How far the grass of the Grass setting reaches, in yalms. Auto follows Grass: 32 at Low, 48 at Medium, 64 at High. Farther costs more speed and memory (not retail).",
+            GrassRange,
+            &[(0, "Auto"), (32, "32"), (48, "48"), (64, "64"), (96, "96"), (128, "128")],
+            Now,
+        ),
+        row(
+            "Water",
+            "Water gets a life of its own: the sun and moon glint on its ripples, you see the bottom through clear shallows while deep water darkens, foam gathers at the shore, and rain rings it. High also mirrors the whole scene in the nearest water, cliffs and buildings off screen too, at some cost in speed. Works with or without Reflections (not retail).",
+            Water,
+            &[(0, "Retail"), (1, "Enhanced"), (2, "High")],
+            Now,
+        ),
+    ];
+    // How far things draw (ours): the scenery, the characters, a voyage's scenery, and the scenery's detail.
+    const ENHANCED_DISTANCE: &[SRow] = &[
+        row(
+            "Draw Distance",
+            "How far away scenery, characters and effects still appear. Retail is the game's distance, the others reach farther (not retail).",
+            DrawDistance,
+            &[(100, "Retail"), (150, "1.5x"), (200, "2x"), (300, "3x"), (0, "Unlimited")],
+            Now,
+        ),
+        row(
+            "Character Distance",
+            "How far away players, NPCs and monsters still appear. Same follows Draw Distance; the others set their own, so characters can reach farther than the scenery or stay nearer than a far Draw Distance for speed in crowds (not retail). Targeting keeps the game's range.",
+            CharacterDistance,
+            &[
+                (crate::enhanced::SAME_DISTANCE, "Same"),
+                (100, "Retail"),
+                (150, "1.5x"),
+                (200, "2x"),
+                (300, "3x"),
+                (0, "Unlimited"),
+            ],
+            Now,
+        ),
+        row(
+            "Voyage Distance",
+            "How far away scenery appears on the ferries and airships, in place of Draw Distance there. Same keeps Draw Distance (not retail).",
+            VoyageDistance,
+            &[
+                (crate::enhanced::SAME_DISTANCE, "Same"),
+                (100, "Retail"),
+                (150, "1.5x"),
+                (200, "2x"),
+                (300, "3x"),
+                (0, "Unlimited"),
+            ],
+            Now,
+        ),
+        row(
+            "Model Detail",
+            "How far away scenery keeps its detailed models before the game swaps in simpler ones. Retail is the game's distances, Far doubles them, Very far is four times, Max always draws the detailed model (not retail).",
+            ModelDetail,
+            &[(0, "Retail"), (1, "Far"), (2, "Very far"), (3, "Max")],
+            Now,
+        ),
+    ];
+    // What the grass is (grasslib.rs), seven plants a page.
+    const GRASS_1: &[SRow] = &plant_rows::<7>(0);
+    const GRASS_2: &[SRow] = &plant_rows::<7>(7);
+    const GRASS_3: &[SRow] = &plant_rows::<{ crate::grasslib::COUNT - 14 }>(14);
+    // What the weather carries in the air (render/weatherfx.rs): the setting, then a switch a kind.
+    const WEATHER: &[SRow] = &{
+        let kinds = weather_rows();
+        let mut out = [row(
+            "Weather Particles",
+            "Small things the weather carries drift in the air around you outdoors: embers in the heat, dust and sand in storms, leaves and streaks of wind, snow, motes of light under auroras, and ash in gloom. They fade in and out slowly as the weather changes. Strong shows more of them, not brighter. Each kind has its own switch below (not retail).",
+            WeatherParticles,
+            &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ); 1 + crate::render::weatherfx::KINDS];
+        let mut k = 0;
+        while k < kinds.len() {
+            out[k + 1] = kinds[k];
+            k += 1;
+        }
+        out
+    };
+    // The sky's clouds (render/clouds.rs): the setting, how many and how fast.
+    const SKY: &[SRow] = &[
+        row(
+            "Sky",
+            "Clouds drift across the sky outdoors, shaped by the weather: a few small ones in fair weather, bigger ones when cloudy, a grey cover in rain and snow, dark towers in thunder. They are lit by the sun or moon in the sky's own colours at every hour, and the game's own cloud layers fade out under them. Strong shades each cloud by the sun. Experimental (not retail).",
+            SkyClouds,
+            &[(0, "Retail"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ),
+        row(
+            "Cloud Amount",
+            "How much of the sky the clouds of the Sky setting cover, against what the weather gives (not retail).",
+            SkyCloudAmount,
+            &[(0, "None"), (50, "Less"), (100, "Weather's"), (150, "More"), (200, "Most")],
+            Now,
+        ),
+        row(
+            "Cloud Speed",
+            "How fast the wind carries the clouds of the Sky setting, against the weather's own (not retail).",
+            SkyCloudSpeed,
+            &[(0, "Still"), (50, "Slow"), (100, "Weather's"), (200, "Fast"), (400, "Fastest")],
+            Now,
+        ),
+        row(
+            "Cloud Shadows",
+            "The clouds of the Sky setting cast soft shadows on the ground by day: patches drift across the land under the clouds you see, and rain or snow dims it evenly. The clouds stay over the world as you walk. Needs Shadows on (not retail).",
+            CloudShadows,
+            OFF_ON,
+            Now,
+        ),
+    ];
+    // Enhanced Graphics' effects over the 3D world (render/scenefx.rs, the screen pass).
+    const ENHANCED_EFFECTS: &[SRow] = &[
+        row(
+            "Bloom",
+            "Bright parts of the world, such as lamps, fires and sunlit clouds, glow softly. Menus and text are left alone (not retail).",
+            Bloom,
+            &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ),
+        row(
+            "Fog",
+            "Retail keeps the game's own fog. Height adds low mist in the zone's fog colour that fills valleys and low ground; Dense adds more. Zones with close fog get more mist (not retail).",
+            HeightFog,
+            &[(0, "Retail"), (1, "Height"), (2, "Dense")],
+            Now,
+        ),
+        row(
+            "Volumetric Fog",
+            "Light in the air: lamps glow with a soft halo, strongest at night, and a low mist drifts slowly over the ground around you, lit by the sun or moon when you look toward it. Both are thicker in fog and rain. Retail's own fog is kept (not retail).",
+            VolumetricFog,
+            &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ),
+        row(
+            "Light Shafts",
+            "Sunlight streams through gaps in trees and buildings when you look toward the sun. Strong also gives faint moonlight shafts. Outdoors only (not retail).",
+            GodRays,
+            &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ),
+        row(
+            "Depth of Field",
+            "What the camera looks at, usually your character, stays sharp and the scenery behind it softens with distance, like a camera lens. Higher softens it more (not retail).",
+            Dof,
+            DOF_AMOUNTS,
+            Now,
+        ),
+        row(
+            "Wet Ground",
+            "While it rains, the ground outdoors darkens and takes a wet shine, with rain ripples and puddles near you. It dries off slowly after the rain stops. Strong is wetter, with more puddles (not retail).",
+            WetGround,
+            &[(0, "Off"), (1, "Subtle"), (2, "Strong")],
+            Now,
+        ),
+        row(
             "Colour Grading",
             "Gives the 3D world a colour tint. Menus and text keep their colours (not retail).",
             Grading,
             &[(0, "Off"), (1, "Vivid"), (2, "Warm"), (3, "Cool"), (4, "Film")],
             Now,
         ),
-        row(
-            "Anti-aliasing",
-            "Smooths jagged edges in the 3D world. Menus and text are left alone (not retail). For even smoother edges, set Background higher than the window.",
-            Antialias,
-            &[(0, "Off"), (1, "SMAA")],
-            Now,
-        ),
     ];
-    // Ours: the upscaler and the neural rendering engine (render/upscale).
+    // Ours: drawing the world smaller and upscaling it to the window (render/fsr1.rs).
     const UPSCALING: &[SRow] = &[
         row(
             "Upscaling",
-            "Draws the 3D world at a lower resolution and rebuilds the detail from the frames before (AMD FidelityFX Super Resolution 3.1). Quality draws at 67% of the window size, Balanced 59%, Performance 50%, Ultra Performance 33%; Native AA keeps the full size and only smooths edges. External hands the frames to an upscaling engine installed beside the game. Menus and text stay sharp (not retail).",
+            "Draws the 3D world at a lower resolution and rebuilds the detail. FSR (AMD FidelityFX Super Resolution 3.1) rebuilds it from the frames before; where the graphics card can't run it, FSR 1 is used instead. FSR 1 only sharpens the frame back up, and runs on every graphics card. Quality draws at 67% of the window size, Balanced 59%, Performance 50%, Ultra Performance 33%; Native AA keeps the full size and only smooths edges. DLSS (NVIDIA Deep Learning Super Sampling) rebuilds the detail with NVIDIA's neural network, on NVIDIA RTX graphics cards; the first time it is chosen the client downloads NVIDIA's DLSS runtime (59 MB). DLSS Native AA is DLAA; NVIDIA and DLSS are trademarks of NVIDIA Corporation. External hands the frames to an upscaling engine installed beside the game. Menus and text stay sharp, and Background is not used while it is on (not retail).",
             Upscaler,
             &[
                 (0, "Off"),
@@ -865,6 +1487,15 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
                 (4, "FSR Performance"),
                 (5, "FSR Ultra Perf."),
                 (6, "External"),
+                (7, "FSR 1 Quality"),
+                (8, "FSR 1 Balanced"),
+                (9, "FSR 1 Performance"),
+                (10, "FSR 1 Ultra Perf."),
+                (11, "DLSS Native AA"),
+                (12, "DLSS Quality"),
+                (13, "DLSS Balanced"),
+                (14, "DLSS Performance"),
+                (15, "DLSS Ultra Perf."),
             ],
             Now,
         ),
@@ -873,6 +1504,36 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "How much the upscaled picture is sharpened (AMD FidelityFX RCAS). Off leaves it soft (not retail).",
             UpscaleSharpness,
             &[(0, "Off"), (25, "25%"), (50, "50%"), (75, "75%"), (100, "100%")],
+            Now,
+        ),
+        row(
+            "Anti-aliasing",
+            "Smooths jagged edges in the 3D world. Menus and text are left alone (not retail). For even smoother edges, set Background higher than the window.",
+            Antialias,
+            &[(0, "Off"), (1, "SMAA")],
+            Now,
+        ),
+        row(
+            "Tone Mapping",
+            "Draws the 3D world with more range above white, so bright spells, glows and lights keep their colour instead of turning flat white, then fits it back to the screen. Neutral leaves everything else as it is and only softens the brightest parts; Filmic softens bright parts sooner and lets them fade towards white, as film does; darker parts stay as they are. Menus and text are unchanged. Turning it on or off shows from your next log-in; Neutral and Filmic swap at once (not retail).",
+            ToneMapping,
+            &[(0, "Off"), (1, "Neutral"), (2, "Filmic")],
+            // On / off shows from the next log-in (the world's pipelines are made for its target; client World);
+            // the description says so.
+            Now,
+        ),
+        row(
+            "Exposure",
+            "With Tone Mapping on (from your next log-in if it was just turned on): how much light the 3D world is shown with. Above 100% brightens the whole picture, below darkens it; 100% is as drawn (not retail).",
+            ToneExposure,
+            TONE_EXPOSURES,
+            Now,
+        ),
+        row(
+            "White Point",
+            "With Tone Mapping on (from your next log-in if it was just turned on): how bright a part of the 3D world must be to show as white, in steps of retail's white. Lower makes bright spells and lights reach white sooner; higher keeps more colour in them (not retail).",
+            ToneWhite,
+            TONE_WHITES,
             Now,
         ),
         row(
@@ -942,13 +1603,30 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             [MAPS_MODERN, TIMERS_MODERN, EXTRA_BATTLE, EXTRA_MISC].get(tab).copied().unwrap_or(&[])
         }
         Kind::Extras => [MAPS, TIMERS, EXTRA_BATTLE, EXTRA_MISC].get(tab).copied().unwrap_or(&[]),
-        Kind::Settings if in_game && tab == 4 => &SOUND[..3],
+        Kind::Settings if in_game && tab == 4 => SOUND_GAME,
         Kind::Settings if tab >= PACKS => &[],
         // UI Setup (the last Linux row) is a character's: in game only.
         Kind::Settings if !in_game && tab == 6 => &CLIENT[..CLIENT.len() - 1],
-        Kind::Settings => {
-            [GENERAL, SCREEN, TEXTURES, EFFECTS, SOUND, MISC, CLIENT, GAMEPAD, GRAPHICS, UPSCALING][tab.min(9)]
-        }
+        Kind::Settings => [
+            GENERAL,
+            SCREEN,
+            TEXTURES,
+            EFFECTS,
+            SOUND,
+            MISC,
+            CLIENT,
+            GAMEPAD,
+            ENHANCED_WORLD,
+            ENHANCED_EFFECTS,
+            ENHANCED_SCENERY,
+            GRASS_1,
+            GRASS_2,
+            GRASS_3,
+            WEATHER,
+            SKY,
+            ENHANCED_DISTANCE,
+            UPSCALING,
+        ][tab.min(17)],
     }
 }
 
@@ -999,11 +1677,15 @@ const RESOLUTIONS: [[u32; 2]; 17] = [
 
 /// The Config pages' size (conf2win and its siblings, 366 x 296 at (16, 48)).
 const W: f32 = 366.0;
-/// The Background row's warning while real shadows are on (ours).
-const WARNING: &str = "Real shadows affected. Performance will be affected.";
+/// 4K's pixels: the most the Background row's warning advises (ours).
+const BACKGROUND_MOST: [u32; 2] = [3840, 2160];
+/// What the GPU row adds where Enhanced Graphics can't run (its pages are left out).
+pub const NO_ENHANCED: &str = "Your graphics card can't run Enhanced Graphics, so the game keeps its original look.";
 const H: f32 = 296.0;
 /// A row's pitch: its heading, then its buttons or slider under it.
 const PITCH: f32 = 34.0;
+/// The rows a page shows at once (as the Mods page's list); a longer page scrolls, with the Config pages' bar.
+const ROWS: usize = super::modsui::VISIBLE;
 /// Button columns as conf2win (two 88-px) and conf3win (three 64-px) place them; a slider at the buttons' left.
 const WIDE: [f32; 2] = [78.0, 190.0];
 const NARROW: [f32; 3] = [78.0, 174.0, 270.0];
@@ -1024,6 +1706,8 @@ pub struct SettingsUi {
     pub gpus: Vec<String>,
     /// The other characters' and jobs' modern UI setups kept (client/uiconf.rs), for UI Setup's From.
     pub profiles: Vec<(String, String)>,
+    /// The modern UI's themes by name.
+    pub themes: Vec<String>,
     /// In game: the character and job (once known) a Lua mod's switch kept per character or job is for.
     pub scope_at: Option<(String, Option<String>)>,
     /// UI Setup's stop picked but not done yet (0 As Moved, 1 Reset, then From each of `profiles`). Both replace this
@@ -1035,11 +1719,19 @@ pub struct SettingsUi {
     window: [u32; 2],
     /// Drawn where the in-game Config pages are (else centred, over the lobby).
     pub in_game: bool,
-    /// The page (Settings).
+    /// The page: its place among those shown (`tabs`; Settings leaves out Enhanced Graphics' where it can't run).
     tab: usize,
+    /// The adapter runs Enhanced Graphics (crate::enhanced::Caps): else its pages and rows are left out, and the GPU
+    /// row says why.
+    pub enhanced: bool,
     /// The cursor's row: 0 the page name (paged pages), then the rows from 1; the column within it.
     row: usize,
     col: usize,
+    /// The first row shown (0-based) on a page longer than ROWS: it follows the cursor (view_top) and the bar.
+    top: std::cell::Cell<usize>,
+    /// The first row as last drawn: the pointer hits the controls where they were seen, though a key or the wheel
+    /// this frame has scrolled the page since.
+    drawn: std::cell::Cell<Option<usize>>,
     /// A slider being edited (Enter, then Left / Right, as the Config pages' sliders).
     edit: bool,
     pub sounds: Vec<Se>,
@@ -1065,12 +1757,17 @@ pub struct SettingsUi {
     /// The modern Mods page's cursor (stop, button) and a removal being asked (pack, Yes on the cursor).
     pub m_mods: (usize, usize),
     pub m_remove: Option<(usize, bool)>,
+    /// The material pack's row switched Material Maps (the in-game Mods window hands only that and its list to the
+    /// app).
+    pub material_changed: bool,
     /// Extras: the Lua mods' pages after ours, and their changes for the app to apply (mod, key, value).
     pub mod_pages: Vec<ModPage>,
     pub mod_changes: Vec<(String, String, serde_json::Value)>,
     /// Mods' settings shown on our Extras tabs: (mod, row).
     tab_rows: Vec<(String, ModRow)>,
     pub catalogue_keys: Vec<String>,
+    /// Login host-port row for `catalogue_keys` (hostname or IP); not inferred from key shape.
+    pub catalogue_login_key: String,
 }
 
 /// What a row's controls are.
@@ -1091,14 +1788,19 @@ impl SettingsUi {
             monitors: Vec::new(),
             gpus: Vec::new(),
             profiles: Vec::new(),
+            themes: super::modern::theme_names(),
             scope_at: None,
             ui_pick: 0,
             ui_mouse: false,
             window,
             in_game: false,
             tab: 0,
+            // Tests see every page, as on an adapter that runs it.
+            enhanced: cfg!(test) || crate::enhanced::Caps::running().enhanced,
             row: 0,
             col: 0,
+            top: std::cell::Cell::new(0),
+            drawn: std::cell::Cell::new(None),
             edit: false,
             sounds: Vec::new(),
             dirty: false,
@@ -1110,17 +1812,20 @@ impl SettingsUi {
             nr_browse: None,
             m_mods: (0, 0),
             m_remove: None,
+            material_changed: false,
             mod_pages: Vec::new(),
             mod_changes: Vec::new(),
             tab_rows: Vec::new(),
             lua_names: crate::modpack::lua_folders(),
             m_dat_tab: 0,
             lua_info: crate::modpack::lua_info(),
-            catalogue_keys: crate::config::active_server_keys(c, None),
+            catalogue_keys: super::catalogue_cfg::catalogue_keys_for_cfg(c),
+            catalogue_login_key: super::catalogue_cfg::login_key(c),
         };
         s.col = s.marked_col();
         // Not in tests: it loads the engine in the data folder.
-        if kind == Kind::Settings && !cfg!(test) {
+        // Nor where Enhanced Graphics (Neural Rendering with it) can't run.
+        if kind == Kind::Settings && !cfg!(test) && s.enhanced {
             super::neural::refresh(c.neural);
         }
         s
@@ -1130,7 +1835,20 @@ impl SettingsUi {
         if self.kind == Kind::Extras {
             EXTRA_TABS.iter().map(|t| t.to_string()).chain(self.mod_pages.iter().map(|p| p.name.clone())).collect()
         } else {
-            TABS.iter().map(|t| t.to_string()).collect()
+            self.pages().into_iter().map(|t| TABS[t].to_string()).collect()
+        }
+    }
+
+    /// Settings' pages shown, as indexes of TABS: all but Enhanced Graphics' where the adapter can't run it.
+    fn pages(&self) -> Vec<usize> {
+        (0..TABS.len()).filter(|t| self.enhanced || !ENHANCED.contains(t)).collect()
+    }
+
+    /// The page on screen as an index of TABS (Settings) or of the Extras pages.
+    fn page(&self) -> usize {
+        match self.kind {
+            Kind::Settings => self.pages().get(self.tab).copied().unwrap_or(0),
+            Kind::Extras => self.tab,
         }
     }
 
@@ -1149,6 +1867,11 @@ impl SettingsUi {
                 self.mod_pages.push(p);
             }
         }
+        // The pages can shift under an open screen: the cursor stays on one that is there.
+        self.tab = self.tab.min(self.tabs().len() - 1);
+        self.row = self.row.min(self.row_count());
+        self.col = self.col.min(self.cols(self.row).saturating_sub(1));
+        self.drawn.set(None);
     }
 
     /// A mod's setting on our Extras tabs as a row.
@@ -1187,7 +1910,7 @@ impl SettingsUi {
                 .collect();
         }
         let mut out: Vec<Row> =
-            rows(self.kind, self.tab, self.in_game, self.s.modern_ui).iter().map(Row::from).collect();
+            rows(self.kind, self.page(), self.in_game, self.s.modern_ui).iter().map(Row::from).collect();
         // Mods' settings on this Extras tab, at their places.
         if self.kind == Kind::Extras
             && let Some(tab) = EXTRA_TABS.get(self.tab)
@@ -1209,9 +1932,14 @@ impl SettingsUi {
                 out.insert(place.min(out.len()), r);
             }
         }
+        // Anti-aliasing and Neural Rendering are Enhanced Graphics' too, on the Upscaling page they work with.
+        out.retain(|r| self.enhanced || !enhanced_row(&r.val));
+        // Exposure and White Point only while Tone Mapping is on.
+        out.retain(|r| !matches!(r.val, Val::ToneExposure | Val::ToneWhite) || self.s.tone_mapping != 0);
         for r in out.iter_mut().filter(|r| matches!(r.val, Val::Neural)) {
             neural_row(r, self.s.modern_ui);
         }
+        out.iter_mut().for_each(|r| self.own_stop(r));
         out
     }
 
@@ -1222,6 +1950,7 @@ impl SettingsUi {
             | Val::FrameLimit
             | Val::ResetPlaces
             | Val::Monitor
+            | Val::ModernTheme
             | Val::Gpu
             | Val::Music
             | Val::Effects
@@ -1256,37 +1985,80 @@ impl SettingsUi {
     fn get(&self, v: Val) -> u32 {
         match v {
             Val::Tool(n) => self.tool_get(n),
-            Val::Size(..) | Val::Gamma | Val::Monitor | Val::Gpu => 0,
+            Val::Size(..) | Val::Gamma | Val::Monitor | Val::ModernTheme | Val::Gpu => 0,
             Val::FrameLimit => self.s.frame_limit,
             Val::Aniso => self.s.anisotropy as u32,
             Val::Antialias => self.s.antialias,
             Val::Grading => self.s.grading,
-            Val::Upscaler if crate::render::upscale::status(1).is_err() => 0,
-            Val::Upscaler => match self.s.upscaler {
-                0 => 0,
-                1 => 1 + self.s.upscale_quality.min(4),
-                _ => 6,
-            },
+            Val::ToneMapping => self.s.tone_mapping,
+            Val::ToneExposure => self.s.tone_exposure,
+            Val::ToneWhite => self.s.tone_white,
+            // As the frame draws it: FSR 3.1 where it can't run is FSR 1 (client frame_targets), External where it
+            // can't run is Off.
+            Val::Upscaler => {
+                use crate::render::upscale::status;
+                match self.s.upscaler {
+                    0 => 0,
+                    1 if status(1).is_ok() => 1 + self.s.upscale_quality.min(4),
+                    1 | crate::render::fsr1::FSR1 => 6 + self.s.upscale_quality.clamp(1, 4),
+                    crate::render::upscale::dlss::DLSS if status(crate::render::upscale::dlss::DLSS).is_ok() => {
+                        11 + self.s.upscale_quality.min(4)
+                    }
+                    crate::render::upscale::dlss::DLSS => 0,
+                    _ if status(2).is_ok() => 6,
+                    _ => 0,
+                }
+            }
             Val::UpscaleSharpness => self.s.upscale_sharpness,
             Val::Neural => self.s.neural as u32,
             Val::DrawDistance => self.s.draw_distance,
+            Val::CharacterDistance => self.s.character_distance,
+            Val::VoyageDistance => self.s.voyage_distance,
+            Val::ModelDetail => self.s.model_detail,
             Val::SendRate => self.s.send_interval,
+            Val::PlayOnlineAutomation => self.s.playonline_automation as u32,
             Val::MoveRate => self.s.move_rate,
             Val::PartyTp => self.s.party_tp as u32,
             Val::ModernUi => self.s.modern_ui as u32,
             Val::ModernScale => self.s.modern_scale,
             Val::ModernOpacity => self.s.modern_opacity,
             Val::ResetPlaces => self.s.reset_places as u32,
+            Val::EditLayout => self.s.edit_layout as u32,
             Val::Gamepad => self.s.gamepad as u32,
             Val::PadDeadZone => self.s.gamepad_dead,
             Val::MouseCamSpeed => self.s.mouse_camera_speed,
-            Val::LampLights => self.s.lamp_lights as u32,
-            Val::SmoothLights => self.s.smooth_lights as u32,
+            Val::WorldVolume => self.s.world_volume,
+            Val::AmbientVolume => self.s.ambient_volume,
+            Val::InterfaceVolume => self.s.interface_volume,
+            Val::Quality => self.s.quality(),
+            Val::Lighting => self.s.lighting,
             Val::MaterialMaps if !crate::material::gpu_supported() => 0,
             Val::MaterialMaps => self.s.material_maps,
-            Val::ActorShadows => self.s.actor_shadows,
-            Val::ShadowMap => self.s.shadow_map,
+            Val::Shadows => self.s.shadows,
+            Val::NightShadows => self.s.night_shadows,
             Val::Ssao => self.s.ssao as u32,
+            Val::Ps2Accuracy => self.s.ps2_accuracy as u32,
+            Val::CalmFlashes => self.s.calm_flashes as u32,
+            Val::IndirectLight => self.s.indirect_light as u32,
+            Val::Grass => self.s.grass,
+            Val::GrassHeight => self.s.grass_height,
+            Val::GrassWidth => self.s.grass_width,
+            Val::GrassRange => self.s.grass_range,
+            Val::GrassPlant(i) => crate::grasslib::shares(&self.s.grass_plants)[i].into(),
+            Val::Reflections => self.s.reflections as u32,
+            Val::Water => self.s.water,
+            Val::Bloom => self.s.bloom,
+            Val::HeightFog => self.s.height_fog,
+            Val::VolumetricFog => self.s.volumetric_fog,
+            Val::GodRays => self.s.god_rays,
+            Val::Dof => self.s.dof,
+            Val::WetGround => self.s.wet_ground,
+            Val::WeatherParticles => self.s.weather_particles,
+            Val::WeatherKind(i) => self.s.weather_kinds >> i & 1,
+            Val::SkyClouds => self.s.sky_clouds,
+            Val::SkyCloudAmount => self.s.sky_cloud_amount,
+            Val::SkyCloudSpeed => self.s.sky_cloud_speed,
+            Val::CloudShadows => self.s.cloud_shadows,
             Val::TimersDock => self.s.timers_dock,
             Val::MinimapDock => self.s.minimap_dock,
             Val::MinimapSize => self.s.minimap_size,
@@ -1343,32 +2115,87 @@ impl SettingsUi {
             Val::Aniso => self.s.anisotropy = x as u16,
             Val::Antialias => self.s.antialias = x,
             Val::Grading => self.s.grading = x,
-            Val::Upscaler if x != 0 && crate::render::upscale::status(if x == 6 { 2 } else { 1 }).is_err() => {}
+            Val::ToneMapping => self.s.tone_mapping = x,
+            Val::ToneExposure => self.s.tone_exposure = x,
+            Val::ToneWhite => self.s.tone_white = x,
+            // A choice that can't run here is ignored; FSR 1 (7..10) runs everywhere.
+            Val::Upscaler
+                if match x {
+                    1..=5 => crate::render::upscale::status(1).is_err(),
+                    6 => crate::render::upscale::status(2).is_err(),
+                    11..=15 => crate::render::upscale::status(crate::render::upscale::dlss::DLSS).is_err(),
+                    _ => false,
+                } => {}
             Val::Upscaler => match x {
                 0 => self.s.upscaler = 0,
                 1..=5 => (self.s.upscaler, self.s.upscale_quality) = (1, x - 1),
+                7..=10 => (self.s.upscaler, self.s.upscale_quality) = (crate::render::fsr1::FSR1, x - 6),
+                11..=15 => (self.s.upscaler, self.s.upscale_quality) = (crate::render::upscale::dlss::DLSS, x - 11),
                 _ => self.s.upscaler = 2,
             },
             Val::UpscaleSharpness => self.s.upscale_sharpness = x,
             Val::Neural => self.neural_do(x),
             Val::DrawDistance => self.s.draw_distance = x,
+            Val::CharacterDistance => self.s.character_distance = x,
+            Val::VoyageDistance => self.s.voyage_distance = x,
+            Val::ModelDetail => self.s.model_detail = x,
             Val::SendRate => self.s.send_interval = x,
+            Val::PlayOnlineAutomation => self.s.playonline_automation = x != 0,
             Val::MoveRate => self.s.move_rate = x,
             Val::PartyTp => self.s.party_tp = x != 0,
             Val::ModernUi => self.s.modern_ui = x != 0,
             Val::ModernScale => self.s.modern_scale = x,
             Val::ModernOpacity => self.s.modern_opacity = x,
             Val::ResetPlaces => self.s.reset_places = x != 0,
+            Val::EditLayout => self.s.edit_layout = x != 0,
             Val::Gamepad => self.s.gamepad = x != 0,
             Val::PadDeadZone => self.s.gamepad_dead = x,
             Val::MouseCamSpeed => self.s.mouse_camera_speed = x,
-            Val::LampLights => self.s.lamp_lights = x != 0,
-            Val::SmoothLights => self.s.smooth_lights = x != 0,
+            Val::WorldVolume => self.s.world_volume = x.min(100),
+            Val::AmbientVolume => self.s.ambient_volume = x.min(100),
+            Val::InterfaceVolume => self.s.interface_volume = x.min(100),
+            // Custom is shown, not picked: stepping onto it keeps the rows.
+            Val::Quality => {
+                if let Some(p) = crate::enhanced::PRESETS.get(x as usize) {
+                    self.s.set_preset(*p);
+                }
+            }
+            Val::Lighting => self.s.lighting = x,
             Val::MaterialMaps if !crate::material::gpu_supported() => {}
             Val::MaterialMaps => self.s.material_maps = x,
-            Val::ActorShadows => self.s.actor_shadows = x,
-            Val::ShadowMap => self.s.shadow_map = x,
+            Val::Shadows => self.s.shadows = x,
+            Val::NightShadows => self.s.night_shadows = x,
             Val::Ssao => self.s.ssao = x != 0,
+            Val::Ps2Accuracy => self.s.ps2_accuracy = x != 0,
+            Val::CalmFlashes => self.s.calm_flashes = x != 0,
+            Val::IndirectLight => self.s.indirect_light = x != 0,
+            Val::Grass => self.s.grass = x,
+            Val::GrassHeight => self.s.grass_height = x,
+            Val::GrassWidth => self.s.grass_width = x,
+            Val::GrassRange => self.s.grass_range = x,
+            // The default's share is not kept.
+            Val::GrassPlant(i) => {
+                let key = crate::grasslib::PLANTS[i].key;
+                if x == crate::grasslib::DEFAULT[i] as u32 {
+                    self.s.grass_plants.remove(key);
+                } else {
+                    self.s.grass_plants.insert(key.into(), x);
+                }
+            }
+            Val::Reflections => self.s.reflections = x != 0,
+            Val::Water => self.s.water = x,
+            Val::Bloom => self.s.bloom = x,
+            Val::HeightFog => self.s.height_fog = x,
+            Val::VolumetricFog => self.s.volumetric_fog = x,
+            Val::GodRays => self.s.god_rays = x,
+            Val::Dof => self.s.dof = x,
+            Val::WetGround => self.s.wet_ground = x,
+            Val::WeatherParticles => self.s.weather_particles = x,
+            Val::WeatherKind(i) => self.s.weather_kinds = self.s.weather_kinds & !(1 << i) | u32::from(x != 0) << i,
+            Val::SkyClouds => self.s.sky_clouds = x,
+            Val::SkyCloudAmount => self.s.sky_cloud_amount = x,
+            Val::SkyCloudSpeed => self.s.sky_cloud_speed = x,
+            Val::CloudShadows => self.s.cloud_shadows = x,
             Val::TimersDock => self.s.timers_dock = x,
             Val::MinimapDock => self.s.minimap_dock = x,
             Val::MinimapSize => self.s.minimap_size = x,
@@ -1443,6 +2270,10 @@ impl SettingsUi {
                 (self.monitors.len().max(1), self.monitors.iter().position(|m| m.0 == self.s.monitor).unwrap_or(0))
             }
             Val::Gpu => (self.gpus.len() + 1, self.gpus.iter().position(|g| *g == self.s.gpu).map_or(0, |i| i + 1)),
+            Val::ModernTheme => (
+                self.themes.len().max(1),
+                self.themes.iter().position(|t| t.eq_ignore_ascii_case(&self.s.modern_theme)).unwrap_or(0),
+            ),
             // As Moved, Reset, then From each kept setup (the pick, not done yet).
             Val::ResetPlaces => (self.profiles.len() + 2, self.ui_pick),
             Val::Music => (21, (self.s.music / 5) as usize),
@@ -1486,6 +2317,11 @@ impl SettingsUi {
                     self.s.monitor = m.0.clone();
                 }
             }
+            Val::ModernTheme => {
+                if let Some(t) = self.themes.get(i) {
+                    self.s.modern_theme = t.clone();
+                }
+            }
             Val::Gpu => {
                 self.s.gpu = if i == 0 { String::new() } else { self.gpus.get(i - 1).cloned().unwrap_or_default() }
             }
@@ -1516,7 +2352,13 @@ impl SettingsUi {
                     return name.1.to_string();
                 }
                 match cur {
-                    [0, _] | [_, 0] => "Window".into(),
+                    [0, _] | [_, 0] => {
+                        if cfg!(target_os = "android") && k == Sizes::Background {
+                            "100%".into()
+                        } else {
+                            "Window".into()
+                        }
+                    }
                     [x, y] => format!("{x}x{y}"),
                 }
             }
@@ -1541,6 +2383,7 @@ impl SettingsUi {
                     |p| format!("From {}?", super::uiconf::label(&self.profiles, p)),
                 ),
             },
+            Val::ModernTheme => self.s.modern_theme.clone(),
             Val::Gpu if self.s.gpu.is_empty() => "Default".into(),
             // The name without the driver's part ("AMD Radeon RX 6800 XT (RADV NAVI21)").
             Val::Gpu => self.s.gpu.split(" (").next().unwrap_or_default().to_string(),
@@ -1576,16 +2419,25 @@ impl SettingsUi {
         }
     }
 
-    /// Turns the page by `d`, the cursor kept on its row where the page has it.
+    /// Turns the page by `d`, the cursor kept on its row where the page shows it at its top; a slider being edited
+    /// lets go.
     fn turn(&mut self, d: i32) {
+        self.edit = false;
         self.tab = (self.tab as i32 + d).rem_euclid(self.tabs().len() as i32) as usize;
-        if self.on_mods() {
-            // An install's failure belongs to the page it was asked on.
+        let shown = if self.on_mods() {
             let keys = self.catalogue_keys.clone();
-            self.mods_ui.get_or_insert_with(|| super::modsui::Mods::open(keys)).error = None;
-        }
-        self.row = self.row.min(self.row_count());
+            let m = self.mods_ui.get_or_insert_with(|| super::modsui::Mods::open(keys));
+            // An install's failure belongs to the page it was asked on; DAT Packs and Mods share the list's top.
+            (m.error, m.top) = (None, 0);
+            super::modsui::VISIBLE
+        } else {
+            ROWS
+        };
+        // Turning the page starts the next at its top.
+        self.row = self.row.min(self.row_count()).min(shown);
         self.col = self.marked_col();
+        self.top.set(0);
+        self.drawn.set(None);
         self.sounds.push(Se::Cursor);
     }
 
@@ -1631,7 +2483,10 @@ impl SettingsUi {
             return self.mods_key(key, page_mod);
         }
         if self.edit {
-            let r = self.rows()[self.row - 1].clone();
+            let Some(r) = self.row.checked_sub(1).and_then(|i| self.rows().get(i).cloned()) else {
+                self.edit = false;
+                return false;
+            };
             let (n, i) = self.stops(&r);
             match key {
                 egui::Key::ArrowRight if i + 1 < n => self.set_stop(&r, i + 1),
@@ -1695,18 +2550,24 @@ impl SettingsUi {
         ARROWS.map(|x| [x - 4.0, ARROW_Y - 4.0, 26.0, 17.0])
     }
 
-    /// Every control's rect relative to the page: (row, col, rect).
+    /// The shown rows' controls relative to the page, (row, col, rect), the page scrolled to keep the cursor in view.
     fn controls(&self) -> Vec<(usize, usize, [f32; 4])> {
         if self.on_mods() {
-            return self.mods_controls();
+            return self.mods_controls(self.mods_top());
         }
+        self.controls_at(self.view_top())
+    }
+
+    /// The controls of the rows shown from `top`.
+    fn controls_at(&self, top: usize) -> Vec<(usize, usize, [f32; 4])> {
         let mut out = Vec::new();
-        for (i, r) in self.rows().iter().enumerate() {
-            let y = Self::TOP + PITCH * i as f32 + 14.0;
+        for (i, r) in self.rows().iter().enumerate().skip(top).take(ROWS) {
+            let y = Self::TOP + PITCH * (i - top) as f32 + 14.0;
             // conf2win's two 88-px and conf3win's three 64-px columns; a caption that does not fit (12 px of the
-            // button are its ends) widens every button of the row, from the bullets' column.
-            let need =
-                r.choices.iter().map(|c| super::super::render::screens::label_width(&c.1) + 12.0).fold(0.0, f32::max);
+            // button are its ends) lays the row out from the bullets' column, each button as wide as its caption.
+            let widths: Vec<f32> =
+                r.choices.iter().map(|c| (super::super::render::screens::label_width(&c.1) + 12.0).ceil()).collect();
+            let need = widths.iter().copied().fold(0.0, f32::max);
             match Self::ctl(r) {
                 Ctl::Buttons(n) if n <= 2 && need <= 88.0 => {
                     for (c, x) in WIDE.iter().enumerate().take(n) {
@@ -1719,15 +2580,42 @@ impl SettingsUi {
                     }
                 }
                 Ctl::Buttons(n) => {
-                    let w = need.ceil();
-                    for c in 0..n {
-                        out.push((i + 1, c, [WIDE_X + (w + 8.0) * c as f32, y, w, 16.0]));
+                    for (c, b) in Self::fit_row(&widths[..n.min(widths.len())]).into_iter().enumerate() {
+                        out.push((i + 1, c, [b.0, y, b.1, 16.0]));
                     }
                 }
                 Ctl::Slider => out.push((i + 1, 0, [SLIDER_X, y, SLIDER_W, 16.0])),
             }
         }
         out
+    }
+
+    /// A row of buttons too wide for the columns, as (x, width): each at least 64 px and as wide as its caption, 8 px
+    /// apart from the bullets' column; a row that would pass the scroll bar's column has its gaps, then its buttons,
+    /// narrowed to fit.
+    fn fit_row(widths: &[f32]) -> Vec<(f32, f32)> {
+        let n = widths.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let room = W - 16.0 - WIDE_X;
+        let mut ws: Vec<f32> = widths.iter().map(|w| w.max(64.0)).collect();
+        let sum: f32 = ws.iter().sum();
+        let gaps = (n - 1) as f32;
+        let gap = if gaps > 0.0 { ((room - sum) / gaps).floor().clamp(2.0, 8.0) } else { 0.0 };
+        let over = sum + gap * gaps - room;
+        if over > 0.0 {
+            let k = (sum - over) / sum;
+            ws.iter_mut().for_each(|w| *w = (*w * k).floor());
+        }
+        let mut x = WIDE_X;
+        ws.into_iter()
+            .map(|w| {
+                let b = (x, w);
+                x += w + gap;
+                b
+            })
+            .collect()
     }
 
     /// The pointer: controls follow it; a click is Enter, on a slider it sets the stop under the pointer.
@@ -1750,8 +2638,12 @@ impl SettingsUi {
         if self.on_mods() && self.mods_ui.as_ref().is_some_and(|m| m.held.is_some()) {
             return;
         }
-        let hit = self
-            .controls()
+        let shown = match self.drawn.get() {
+            Some(t) if self.on_mods() => self.mods_controls(t),
+            Some(t) => self.controls_at(t),
+            None => self.controls(),
+        };
+        let hit = shown
             .into_iter()
             .find(|(_, _, r)| p.0 >= x + r[0] && p.1 >= y + r[1] && p.0 < x + r[0] + r[2] && p.1 < y + r[1] + r[3]);
         let Some((row, col, r)) = hit else { return };
@@ -1800,15 +2692,23 @@ impl SettingsUi {
         let ctls = self.controls();
         let focus = |row: usize, col: usize| self.row == row && self.col == col;
         let mut hand = None;
-        for (i, r) in self.rows().iter().enumerate() {
-            let hy = y + Self::TOP + PITCH * i as f32;
+        let rows = self.rows();
+        let top = self.view_top();
+        self.drawn.set(Some(top));
+        // A long page's headings stop short of the scroll bar.
+        let head_room = if rows.len() > ROWS { W - 52.0 } else { f32::INFINITY };
+        for (i, r) in rows.iter().enumerate().skip(top).take(ROWS) {
+            let hy = y + Self::TOP + PITCH * (i - top) as f32;
             // The bullet (465 cell 2, drawn at its place (20, 27) on the page) moved to the heading.
             if let Some(b) = gu.cell_bounds("menu    windowps", 465, 2) {
                 gu.sprite_cells("menu    windowps", 465, 2..3, x + 20.0 - b[0], hy + 2.0 - b[1], N);
             }
-            gu.label(&r.label, x + 32.0, hy, N, false);
+            let mut head = r.label.clone();
+            let icon_w = if self.warns(r) { 16.0 } else { 0.0 };
+            while gu.label_width(&head) > head_room - icon_w && head.pop().is_some() {}
+            gu.label(&head, x + 32.0, hy, N, false);
             let icon =
-                if self.warns(r) { gu.warning_icon(x + 32.0 + gu.label_width(&r.label) + 4.0, hy) + 4.0 } else { 0.0 };
+                if self.warns(r) { gu.warning_icon(x + 32.0 + gu.label_width(&head) + 4.0, hy) + 4.0 } else { 0.0 };
             // A slider's value at the heading's end, right-aligned to the slider's (cut to the room left).
             if matches!(Self::ctl(r), Ctl::Slider) {
                 let room = SLIDER_X + SLIDER_W - 32.0 - gu.label_width(&r.label) - icon - 16.0;
@@ -1823,13 +2723,10 @@ impl SettingsUi {
                     Ctl::Buttons(_) => {
                         let d = if on { -1.0 } else { 0.0 };
                         button(gu, [x + b[0] + d, y + b[1] + d, b[2], b[3]], if on { ON } else { N });
-                        gu.label(
-                            &r.choices[*c].1,
-                            x + b[0] + 5.0 + d,
-                            y + b[1] + 1.0 + d,
-                            if on { ON } else { N },
-                            true,
-                        );
+                        // A caption cut to its button (a row narrowed to fit the frame).
+                        let mut cap = r.choices[*c].1.clone();
+                        while gu.label_width(&cap) > b[2] - 12.0 && cap.pop().is_some() {}
+                        gu.label(&cap, x + b[0] + 5.0 + d, y + b[1] + 1.0 + d, if on { ON } else { N }, true);
                         if r.choices[*c].0 == self.get(r.val) {
                             marker(gu, x + b[0], y + b[1], b[2]);
                         }
@@ -1862,12 +2759,67 @@ impl SettingsUi {
         if let Some((hx, hy)) = hand {
             gu.cursor(hx, hy);
         }
+        // A page longer than ROWS: the Config pages' bar at the right edge. In game the site is there on every page,
+        // so the wheel stays with the screen (not the camera behind it); the title screen has no bar input.
+        let (bx, by, bh) = (x + W - 12.0, y + Self::TOP, PITCH * ROWS as f32);
+        if rows.len() > ROWS {
+            gu.scroll_bar(bx, by, bh, rows.len(), ROWS, top);
+        }
+        if self.in_game {
+            gu.bar_site(super::scrollbar::Owner::Settings, bx, by, bh, rows.len(), ROWS, top);
+        }
         [x, y, W, H]
     }
 
-    /// Puts the cursor on a page and row (offscreen shots; 0 the page name).
+    /// The first row shown, moved as little as it takes for the cursor's row to show (the page name keeps it).
+    fn view_top(&self) -> usize {
+        let n = self.rows().len();
+        let mut top = self.top.get().min(n.saturating_sub(ROWS));
+        if let Some(i) = self.row.checked_sub(1) {
+            super::scrollbar::keep_in_view(&mut top, i.min(n.saturating_sub(1)), ROWS);
+        }
+        self.top.set(top);
+        top
+    }
+
+    /// The DAT Packs / Mods list's first row: the shared top, inside this page's list and keeping the cursor in view.
+    fn mods_top(&self) -> usize {
+        let n = self.mods_total();
+        let mut top = self.mods_ui.as_ref().map_or(0, |m| m.top).min(n.saturating_sub(super::modsui::VISIBLE));
+        if let Some(i) = self.row.checked_sub(1) {
+            super::scrollbar::keep_in_view(&mut top, i.min(n.saturating_sub(1)), super::modsui::VISIBLE);
+        }
+        top
+    }
+
+    /// The bar's message (a row, a page, the thumb's place) on a long page: the rows scroll and the hand stays on its
+    /// screen line (scrollbar::rows_abs, the row lists' rule), moving to the row now there. True when the page moved.
+    pub fn bar(&mut self, m: super::scrollbar::Msg) -> bool {
+        if self.on_mods() {
+            return self.mods_bar(m);
+        }
+        if self.edit {
+            return false;
+        }
+        let n = self.rows().len();
+        let mut top = self.view_top();
+        let mut at = self.row.checked_sub(1).unwrap_or(top);
+        let moved = super::scrollbar::rows_abs(m, &mut top, &mut at, n, ROWS);
+        self.top.set(top);
+        if moved && self.row != 0 {
+            self.row = at + 1;
+            self.col = self.marked_col().min(self.cols(self.row).saturating_sub(1));
+        }
+        moved
+    }
+
+    /// Puts the cursor on a page (an index of TABS for Settings; one left out here is the first) and row (offscreen
+    /// shots; 0 the page name).
     pub fn goto(&mut self, tab: usize, row: usize) {
-        self.tab = tab.min(self.tabs().len() - 1);
+        self.tab = match self.kind {
+            Kind::Settings => self.pages().iter().position(|t| *t == tab).unwrap_or(0),
+            Kind::Extras => tab.min(self.tabs().len() - 1),
+        };
         if self.on_mods() {
             let keys = self.catalogue_keys.clone();
             let m = self.mods_ui.get_or_insert_with(|| super::modsui::Mods::open(keys));
@@ -1876,7 +2828,11 @@ impl SettingsUi {
         }
         self.row = row.min(self.row_count());
         self.col = self.marked_col();
-        if let Some(m) = self.mods_ui.as_mut().filter(|_| self.kind == Kind::Settings && self.tab >= PACKS) {
+        self.top.set(0);
+        self.drawn.set(None);
+        let mods = self.kind == Kind::Settings && self.page() >= PACKS;
+        if let Some(m) = self.mods_ui.as_mut().filter(|_| mods) {
+            m.top = 0;
             m.follow(self.row);
         }
     }
@@ -1888,10 +2844,73 @@ impl SettingsUi {
         }
     }
 
-    /// Ours, not retail: the Background row carries a warning while real character shadows are on (their full-screen
-    /// receive pass runs at the Background size, so a larger one costs more).
     fn warns(&self, r: &Row) -> bool {
-        matches!(r.val, Val::Size(_, _, Sizes::Background)) && self.s.actor_shadows != 0
+        self.warning(r).is_some()
+    }
+
+    /// Ours, not retail: the Background row's warning while it draws more pixels than the window. The scene and every
+    /// per-pixel pass after it (shadows' receive pass, ambient occlusion, sky, water, fog, bloom, ...) run at the
+    /// Background size (client frame_targets), so the cost grows with its pixel count. An upscaler or Neural Rendering
+    /// leaves Background unused (but with 3D LCD Mode, 0030, which neither runs with), so it never warns then; DLSS
+    /// refusing a window size (dlss::usable) falls back to Background unwarned.
+    fn warning(&self, r: &Row) -> Option<String> {
+        if !matches!(r.val, Val::Size(_, _, Sizes::Background)) {
+            return None;
+        }
+        let neural = self.enhanced && self.s.neural && crate::render::upscale::neural_status().is_ok();
+        if self.tool_get("0030") == 0 && (self.get(Val::Upscaler) != 0 || neural) {
+            return None;
+        }
+        let px = |s: [u32; 2]| u64::from(s[0]) * u64::from(s[1]);
+        // As crate::config::Config::background: 0 is the window's size, the rest capped at 8192.
+        let [w, h] = match [self.tool_get("0003"), self.tool_get("0004")] {
+            [w, h] if w > 0 && h > 0 => [w.min(8192), h.min(8192)],
+            _ => return None,
+        };
+        let times = px([w, h]) as f64 / px(self.window).max(1) as f64;
+        if times <= 1.0 {
+            return None;
+        }
+        // One decimal (half up), none on a whole number; just over the window's reads as such, not "1 times".
+        let times = match format!("{:.1}", (times * 10.0).round() / 10.0) {
+            n if n == "1.0" => "slightly more than".to_string(),
+            n => format!("{} times", n.trim_end_matches(".0")),
+        };
+        let mut t = format!("Performance will drop: the 3D world is drawn at {w}x{h}, {times} the window's pixels.");
+        if self.effects_on() {
+            t += " Every Enhanced Graphics effect that is on is drawn at that size too.";
+        }
+        // 4K as the most only where the window is under it (else Window is already more).
+        let [mw, mh] = BACKGROUND_MOST;
+        t += &if px([w, h]) > px(BACKGROUND_MOST) && px(self.window) < px(BACKGROUND_MOST) {
+            format!(" Use Window, or {mw}x{mh} (4K) at most.")
+        } else {
+            " Use Window for speed.".to_string()
+        };
+        Some(t)
+    }
+
+    /// Whether an Enhanced Graphics row whose cost grows with the pixels drawn is on: Draw Distance and Model Detail
+    /// only reach farther and add detail far off, so they are left out.
+    fn effects_on(&self) -> bool {
+        use crate::enhanced::{PRESETS, Preset};
+        let s = &self.s;
+        let per_pixel = Preset { draw_distance: PRESETS[0].draw_distance, model_detail: 0, ..s.preset() };
+        self.enhanced
+            && (per_pixel != PRESETS[0]
+                || s.dof != 0
+                || s.grading != 0
+                || s.tone_mapping != 0
+                || s.material_maps != 0
+                || s.cloud_shadows != 0)
+    }
+
+    /// The cursor's row on a page of ours (not the Mods pages, nor the page name).
+    fn cursor_row(&self) -> Option<Row> {
+        if self.on_mods() {
+            return None;
+        }
+        self.row.checked_sub(1).and_then(|i| self.rows().get(i).cloned())
     }
 
     /// The help bar's text for the cursor's row, with when a change shows.
@@ -1899,31 +2918,68 @@ impl SettingsUi {
         if self.on_mods() {
             return if self.s.modern_ui { self.modern_mods_help() } else { self.mods_help() };
         }
-        let Some(r) = self.row.checked_sub(1).and_then(|i| self.rows().get(i).cloned()) else {
+        let Some(r) = self.cursor_row() else {
             return format!("Left / Right: another page of {}.", self.title().to_lowercase());
         };
         self.row_help(&r)
     }
 
+    /// `help` as the modern page shows it (`plain`), the warning first.
+    fn modern_help(&self) -> String {
+        match self.cursor_row() {
+            Some(r) => self.modern_row_help(&r),
+            None => plain(&self.help()),
+        }
+    }
+
     fn row_help(&self, r: &Row) -> String {
+        self.warned(r, self.row_help_body(r))
+    }
+
+    fn modern_row_help(&self, r: &Row) -> String {
+        self.warned(r, plain(&self.row_help_body(r)))
+    }
+
+    /// `body` behind the row's warning, if it has one.
+    fn warned(&self, r: &Row, body: String) -> String {
+        match self.warning(r) {
+            Some(w) => format!("{w} {body}"),
+            None => body,
+        }
+    }
+
+    /// A row's help without the Background warning.
+    fn row_help_body(&self, r: &Row) -> String {
         let when = match r.when {
             When::Now => "",
             When::NextZone => " Takes effect at the next zone load.",
             When::Restart => " Takes effect on restart.",
         };
-        let warn = if self.warns(r) { format!("{WARNING} ") } else { String::new() };
         let why = match r.val {
+            Val::Gpu if !self.enhanced => format!(" {NO_ENHANCED}"),
             Val::MaterialMaps if !crate::material::gpu_supported() => {
                 " Unavailable here: the GPU (or the OpenGL backend) has no BC texture compression.".to_string()
             }
-            Val::Upscaler => match (crate::render::upscale::status(1), crate::render::upscale::status(2)) {
-                (Err(e), _) => format!(" Unavailable here: {e}."),
-                (Ok(()), Err(e)) => format!(" {e}."),
-                _ => String::new(),
-            },
+            Val::Upscaler => {
+                use crate::render::upscale::dlss::{Fetch, fetch_state};
+                let why = match (crate::render::upscale::status(1), crate::render::upscale::status(2)) {
+                    (Err(e), _) => format!(" FSR 3.1 can't run here ({e}), so FSR 1 is offered."),
+                    (Ok(()), Err(e)) => format!(" {e}."),
+                    _ => String::new(),
+                };
+                let dlss = match fetch_state() {
+                    Fetch::Running => {
+                        " Downloading NVIDIA's DLSS runtime (59 MB); the picture is scaled plainly until it is in."
+                            .to_string()
+                    }
+                    Fetch::Failed(e) => format!(" The DLSS runtime download failed ({e})."),
+                    Fetch::Idle | Fetch::Done => String::new(),
+                };
+                why + &dlss
+            }
             _ => String::new(),
         };
-        format!("{warn}{}{when}{why}", r.help)
+        format!("{}{when}{why}", r.help)
     }
 
     pub fn title(&self) -> &'static str {
@@ -1934,16 +2990,39 @@ impl SettingsUi {
 /// The Settings window's pages (client/modern/config.rs): any row of ours, Settings' or Extras', by its label, whatever
 /// page this state is on. A row left out here (in game, or with the modern interface) is None.
 impl SettingsUi {
+    /// A plant's share the config holds between the stops is a stop of its own while it is kept.
+    fn own_stop(&self, r: &mut Row) {
+        // Graphics Quality reads Custom while the rows match no preset.
+        if matches!(r.val, Val::Quality) && self.get(r.val) == CUSTOM {
+            r.choices.push((CUSTOM, "Custom".into()));
+        }
+        if matches!(r.val, Val::GrassPlant(_) | Val::Dof | Val::ToneExposure | Val::ToneWhite) {
+            let x = self.get(r.val);
+            if let Err(i) = r.choices.binary_search_by_key(&x, |c| c.0) {
+                let label =
+                    if matches!(r.val, Val::ToneExposure | Val::ToneWhite) { format!("{x}%") } else { x.to_string() };
+                r.choices.insert(i, (x, label));
+            }
+        }
+    }
+
     fn find(&self, label: &str) -> Option<Row> {
-        let pages = (0..PACKS).map(|t| (Kind::Settings, t)).chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
+        let pages = (0..PACKS)
+            .filter(|t| self.enhanced || !ENHANCED.contains(t))
+            .map(|t| (Kind::Settings, t))
+            .chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
         let ours = pages
             .flat_map(|(k, t)| rows(k, t, self.in_game, self.s.modern_ui).iter())
-            .find(|r| r.label == label)
+            .chain(MODERN_ONLY.iter().filter(|_| self.s.modern_ui))
+            .find(|r| r.label == label && (self.enhanced || !enhanced_row(&r.val)))
+            // Exposure and White Point only while Tone Mapping is on (as on the Upscaling page).
+            .filter(|r| !matches!(r.val, Val::ToneExposure | Val::ToneWhite) || self.s.tone_mapping != 0)
             .map(Row::from)
             .map(|mut r| {
                 if matches!(r.val, Val::Neural) {
                     neural_row(&mut r, self.s.modern_ui);
                 }
+                self.own_stop(&mut r);
                 r
             });
         // Else a bundled mod's, in its extra's place.
@@ -1958,7 +3037,13 @@ impl SettingsUi {
             }
             Ctl::Slider => {
                 let (n, at) = self.stops(r);
-                VCtl::Slider { n, at, shown: self.shown(r) }
+                if range(r) {
+                    VCtl::Slider { n, at, shown: self.shown(r) }
+                } else {
+                    let labels = self.stop_labels(r, n);
+                    let drop = listed(r) || labels.len() > PICK_MAX;
+                    VCtl::Choice { labels, at, shown: self.shown(r), drop }
+                }
             }
         };
         let label = if self.warns(r) { format!("{} \u{26a0}", r.label) } else { r.label.to_string() };
@@ -1973,7 +3058,7 @@ impl SettingsUi {
     /// The row named `label` as the modern layer draws it, and its help line.
     pub fn item(&self, label: &str) -> Option<(VRow, String)> {
         let r = self.find(label)?;
-        Some((self.vrow(&r), plain(&self.row_help(&r))))
+        Some((self.vrow(&r), self.modern_row_help(&r)))
     }
 
     /// The row named `label` set: its button `x` taken, or its slider to stop `x`.
@@ -2036,7 +3121,63 @@ impl SettingsUi {
     #[cfg(test)]
     pub fn all_labels(in_game: bool, modern: bool) -> Vec<&'static str> {
         let pages = (0..PACKS).map(|t| (Kind::Settings, t)).chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
-        pages.flat_map(|(k, t)| rows(k, t, in_game, modern).iter()).map(|r| r.label).collect()
+        let extra = MODERN_ONLY.iter().filter(|_| modern);
+        pages.flat_map(|(k, t)| rows(k, t, in_game, modern).iter()).chain(extra).map(|r| r.label).collect()
+    }
+}
+
+/// The most options a modern page's ◀ Value ▶ picker holds; a row with more is a dropdown.
+pub const PICK_MAX: usize = 6;
+
+/// A row the modern pages draw as a slider: a real range (volumes, brightness, a size, a count), not a list of named
+/// choices.
+fn range(r: &Row) -> bool {
+    matches!(
+        r.val,
+        Val::Gamma
+            | Val::Music
+            | Val::Effects
+            | Val::ModernOpacity
+            | Val::ModernScale
+            | Val::PadDeadZone
+            | Val::GrassPlant(_)
+            | Val::Dof
+            | Val::Tool("0029")
+            | Val::WorldVolume
+            | Val::AmbientVolume
+            | Val::InterfaceVolume
+    )
+}
+
+/// A row the modern pages draw as a dropdown however few its choices: sizes, the machine's monitors and graphics
+/// cards, the upscalers, UI Setup's saved setups.
+fn listed(r: &Row) -> bool {
+    matches!(r.val, Val::Size(..) | Val::Monitor | Val::Gpu | Val::Upscaler | Val::ResetPlaces | Val::ModernTheme)
+}
+
+impl SettingsUi {
+    /// The name of each of `n` stops of a row set by stop (what `shown` reads at each).
+    fn stop_labels(&self, r: &Row, n: usize) -> Vec<String> {
+        let size = |[x, y]: [u32; 2]| if x == 0 || y == 0 { "Window".to_string() } else { format!("{x}x{y}") };
+        let out: Vec<String> = match r.val {
+            Val::Size(_, _, k) => self.sizes(k).into_iter().map(size).collect(),
+            Val::FrameLimit => {
+                FRAME_LIMITS.iter().map(|&f| if f == 0 { "Unlimited".into() } else { f.to_string() }).collect()
+            }
+            Val::Monitor if self.monitors.is_empty() => vec!["Default".into()],
+            Val::Monitor => self.monitors.iter().map(|m| m.0.clone()).collect(),
+            Val::Gpu => std::iter::once("Default".to_string())
+                .chain(self.gpus.iter().map(|g| g.split(" (").next().unwrap_or_default().to_string()))
+                .collect(),
+            Val::ResetPlaces => ["As Moved".to_string(), "Reset".to_string()]
+                .into_iter()
+                .chain(self.profiles.iter().map(|p| format!("From {}", super::uiconf::label(&self.profiles, p))))
+                .collect(),
+            Val::ModernTheme => self.themes.clone(),
+            _ => r.choices.iter().map(|c| c.1.to_string()).collect(),
+        };
+        debug_assert_eq!(out.len(), n, "{}", r.label);
+        out
     }
 }
 
@@ -2046,13 +3187,22 @@ pub struct VRow {
     pub ctl: VCtl,
 }
 
-/// Buttons (caption, the choice that holds), or a slider (stops, the one it is at, the value shown).
+/// Buttons (caption, the choice that holds), a slider (stops, the one it is at, the value shown), or a choice set by
+/// stop.
 pub enum VCtl {
     Buttons(Vec<(String, bool)>),
     Slider {
         n: usize,
         at: usize,
         shown: String,
+    },
+    /// A choice set by stop: the option names, the one held, what the row reads (UI Setup's pick asks), and whether
+    /// it is a dropdown (many options, or the machine's) rather than a ◀ Value ▶ picker.
+    Choice {
+        labels: Vec<String>,
+        at: usize,
+        shown: String,
+        drop: bool,
     },
     /// Buttons that do something when pressed (Neural Rendering's setup), not a choice: the cursor moves along them
     /// and Enter or a click presses one.
@@ -2071,10 +3221,6 @@ pub struct View {
 
 /// A help line for the modern page: without the Config tool's value numbers ("0034: ") and our "(not retail)" notes.
 fn plain(help: &str) -> String {
-    // The Background row's warning goes first; the numbers come off the help behind it.
-    if let Some(rest) = help.strip_prefix(WARNING).map(str::trim_start) {
-        return format!("{WARNING} {}", plain(rest));
-    }
     let body = match help.split_once(": ") {
         Some((head, rest))
             if head.starts_with(|c: char| c.is_ascii_digit())
@@ -2102,7 +3248,13 @@ impl SettingsUi {
                 }
                 VRow { label: format!("{}. {}", i + 1, m.name), ctl: VCtl::Buttons(b) }
             });
+            let materials = self.material_name().map(|name| {
+                let on = self.material_on();
+                let label = format!("{}. {name}", self.on_page().len() + 1);
+                VRow { label, ctl: VCtl::Buttons(vec![("ON".into(), on), ("OFF".into(), !on)]) }
+            });
             installed
+                .chain(materials)
                 .chain(
                     offers
                         .into_iter()
@@ -2112,7 +3264,7 @@ impl SettingsUi {
         } else {
             self.rows().iter().map(|r| self.vrow(r)).collect()
         };
-        View { tabs: self.tabs(), tab: self.tab, rows, row: self.row, col: self.col, help: plain(&self.help()) }
+        View { tabs: self.tabs(), tab: self.tab, rows, row: self.row, col: self.col, help: self.modern_help() }
     }
 
     /// The modern layer's mouse: page `t`.
@@ -2162,16 +3314,19 @@ impl SettingsUi {
     }
 }
 
+/// The material pack's row on the DATs page: what its ON / OFF does.
+const MATERIAL_TOGGLE_HELP: &str = "The material pack (not a DAT pack): ON / OFF turns the Material Maps setting on or off. Takes effect at the next zone load.";
+
 /// The DAT Packs and Mods pages (client/modsui.rs): the installed DAT packs (ON / OFF / Move) or Lua mods (ON / OFF),
 /// then the offers of that kind (Install / Update).
 impl SettingsUi {
     fn on_mods(&self) -> bool {
-        self.kind == Kind::Settings && (self.tab == PACKS || self.tab == MODS)
+        self.kind == Kind::Settings && (self.page() == PACKS || self.page() == MODS)
     }
 
     /// The Mods page (Lua mods), not DAT Packs.
     pub fn lua_page(&self) -> bool {
-        self.tab == MODS
+        self.kind == Kind::Settings && self.page() == MODS
     }
 
     /// The indexes in `s.mods` of the page's kind, in order.
@@ -2190,7 +3345,59 @@ impl SettingsUi {
     }
 
     fn mods_total(&self) -> usize {
-        self.on_page().len() + self.offers(self.lua_page(), false).len()
+        self.installed_len() + self.offers(self.lua_page(), false).len()
+    }
+
+    /// The installed rows: the page's packs or mods, then on DATs the material pack's (Material Maps) when installed.
+    fn installed_len(&self) -> usize {
+        self.on_page().len() + self.material_at().is_some() as usize
+    }
+
+    /// The material pack's row among the DATs page's installed (after the packs: it is not in their order), when it
+    /// is installed.
+    pub fn material_at(&self) -> Option<usize> {
+        let installed = self.mods_ui.as_ref().is_some_and(|m| m.materials.is_some());
+        (installed && !self.lua_page()).then(|| self.on_page().len())
+    }
+
+    /// The material pack's row name: the catalogue's entry's (else "Material Maps") and the version installed.
+    fn material_name(&self) -> Option<String> {
+        self.material_at()?;
+        let m = self.mods_ui.as_ref()?;
+        let name = m
+            .entries
+            .iter()
+            .chain(m.server_entries.iter())
+            .find(|e| e.0.kind == "materials")
+            .map_or("Material Maps", |e| e.0.name.as_str());
+        Some(match m.materials.as_deref() {
+            Some(v) if !v.is_empty() => format!("{name} {v}"),
+            _ => name.to_string(),
+        })
+    }
+
+    /// The material pack's row is on: Settings' Material Maps is (and the GPU can show it).
+    fn material_on(&self) -> bool {
+        self.s.material_maps > 0 && self.material_runs()
+    }
+
+    /// Material Maps can draw here: the GPU has BC compression and runs Enhanced Graphics (its row is that menu's).
+    fn material_runs(&self) -> bool {
+        self.enhanced && crate::material::gpu_supported()
+    }
+
+    /// The material pack's row on or off: Material Maps with it. False where the GPU can't show them (the setting is
+    /// Unavailable, or left out with Enhanced Graphics).
+    fn set_material(&mut self, on: bool) -> bool {
+        if !self.material_runs() {
+            return false;
+        }
+        let to = u32::from(on);
+        if self.s.material_maps != to {
+            (self.dirty, self.material_changed) = (true, true);
+        }
+        self.s.material_maps = to;
+        true
     }
 
     /// Buttons on a row: ON / OFF (and Move for a pack, Update for a mod with one), or an offer's one.
@@ -2203,6 +3410,7 @@ impl SettingsUi {
                     3
                 }
             }
+            Some(i) if Some(i) == self.material_at() => 2,
             _ => 1,
         }
     }
@@ -2224,8 +3432,10 @@ impl SettingsUi {
 
     fn mods_marked(&self) -> usize {
         let sh = self.on_page();
-        match self.row.checked_sub(1).and_then(|i| sh.get(i)).copied() {
+        let i = self.row.checked_sub(1);
+        match i.and_then(|i| sh.get(i)).copied() {
             Some(k) if !self.mod_on(k) => 1,
+            None if i.is_some() && i == self.material_at() && !self.material_on() => 1,
             _ => 0,
         }
     }
@@ -2264,6 +3474,8 @@ impl SettingsUi {
             && m.tick(&mut self.s.mods)
         {
             self.dirty = true;
+            // The rows moved under an Uninstall question (it names a row by its place): it is not asked any more.
+            self.m_remove = None;
             // A Lua mod just installed starts at once (in game).
             let now = crate::modpack::lua_folders();
             for id in now.iter().filter(|id| !self.lua_names.contains(*id)) {
@@ -2367,6 +3579,7 @@ impl SettingsUi {
         let Some(i) = self.row.checked_sub(1) else { return };
         let sh = self.on_page();
         let lua = self.lua_page();
+        let offer = i.wrapping_sub(self.installed_len());
         if let Some(&k) = sh.get(i) {
             if lua && self.col >= 2 {
                 return self.mod_update_now(i);
@@ -2380,7 +3593,10 @@ impl SettingsUi {
                 m.held = Some(self.s.mods.clone());
             }
             self.sounds.push(Se::Select);
-        } else if self.mods_ui.as_mut().is_some_and(|m| m.install_offer(i - sh.len(), lua, false)) {
+        } else if Some(i) == self.material_at() {
+            let ok = self.set_material(self.col == 0);
+            self.sounds.push(if ok { Se::Select } else { Se::Error });
+        } else if self.mods_ui.as_mut().is_some_and(|m| m.install_offer(offer, lua, false)) {
             self.sounds.push(Se::Select);
         } else {
             self.sounds.push(Se::Error);
@@ -2389,9 +3605,8 @@ impl SettingsUi {
 
     /// The shown rows' buttons, relative to the page: conf3win's three for a pack (two for a mod), conf2win's first
     /// for an offer.
-    fn mods_controls(&self) -> Vec<(usize, usize, [f32; 4])> {
-        let top = self.mods_ui.as_ref().map_or(0, |m| m.top);
-        let n = self.on_page().len();
+    fn mods_controls(&self, top: usize) -> Vec<(usize, usize, [f32; 4])> {
+        let n = self.installed_len();
         let mut out = Vec::new();
         for (vis, i) in (top..self.mods_total()).take(super::modsui::VISIBLE).enumerate() {
             let y = Self::TOP + PITCH * vis as f32 + 14.0;
@@ -2406,13 +3621,31 @@ impl SettingsUi {
         out
     }
 
+    /// The DAT Packs and Mods pages' bar and the wheel: the list moves and the cursor with it (not while a pack is
+    /// held for a move).
+    fn mods_bar(&mut self, m: super::scrollbar::Msg) -> bool {
+        let n = self.mods_total();
+        let mut top = self.mods_top();
+        let Some(ui) = self.mods_ui.as_mut().filter(|u| u.held.is_none()) else { return false };
+        let mut at = self.row.checked_sub(1).unwrap_or(top);
+        let moved = super::scrollbar::rows_abs(m, &mut top, &mut at, n, super::modsui::VISIBLE);
+        ui.top = top;
+        if moved && self.row != 0 {
+            self.row = at + 1;
+            self.col = self.mods_marked().min(self.mods_cols(self.row).saturating_sub(1));
+        }
+        moved
+    }
+
     fn mods_draw(&self, gu: &mut GameUi, x: f32, y: f32) {
         const N: u32 = 0x8080_8080;
         const ON: u32 = 0x8080_5020;
         let m = self.mods_ui.as_ref();
-        let (top, held) = (m.map_or(0, |m| m.top), m.is_some_and(|m| m.held.is_some()));
+        let (top, held) = (self.mods_top(), m.is_some_and(|m| m.held.is_some()));
+        self.drawn.set(Some(top));
         let sh = self.on_page();
-        let n = sh.len();
+        let n = self.installed_len();
+        let mat = self.material_at();
         let total = self.mods_total();
         let offers = self.offers(self.lua_page(), false);
         for (vis, i) in (top..total).take(super::modsui::VISIBLE).enumerate() {
@@ -2429,6 +3662,7 @@ impl SettingsUi {
                         None => (format!("{}. {name}", i + 1), if held && self.row == i + 1 { ON } else { N }),
                     }
                 }
+                (None, _) if Some(i) == mat => (format!("{}. {}", i + 1, self.material_name().unwrap_or_default()), N),
                 // A row being installed shows its per cent, lit.
                 (None, Some(o)) => (o.label.clone(), if o.label.contains("%  ") { ON } else { N }),
                 _ => continue,
@@ -2438,14 +3672,15 @@ impl SettingsUi {
         }
         let captions: [&str; 3] = ["ON", "OFF", if self.lua_page() { "Update" } else { "Move" }];
         let mut hand = None;
-        for (row, c, b) in self.mods_controls() {
+        for (row, c, b) in self.mods_controls(top) {
             let on = self.row == row && self.col == c;
             let d = if on && !held { -1.0 } else { 0.0 };
             let tint = if on { ON } else { N };
             button(gu, [x + b[0] + d, y + b[1] + d, b[2], b[3]], tint);
             let cap = if row - 1 < n { captions[c] } else { offers.get(row - 1 - n).map_or("Install", |o| o.button) };
             gu.label(cap, x + b[0] + 5.0 + d, y + b[1] + 1.0 + d, tint, true);
-            if row - 1 < n && c < 2 && self.mod_on(sh[row - 1]) == (c == 0) {
+            let on_now = |i: usize| if Some(i) == mat { self.material_on() } else { self.mod_on(sh[i]) };
+            if row - 1 < n && c < 2 && on_now(row - 1) == (c == 0) {
                 marker(gu, x + b[0], y + b[1], b[2]);
             }
             if on {
@@ -2455,15 +3690,13 @@ impl SettingsUi {
         if let Some((hx, hy)) = hand {
             gu.cursor(hx, hy);
         }
+        let (bx, by, bh) = (x + W - 12.0, y + Self::TOP, PITCH * super::modsui::VISIBLE as f32);
         if total > super::modsui::VISIBLE {
-            gu.scroll_bar(
-                x + W - 12.0,
-                y + Self::TOP,
-                PITCH * super::modsui::VISIBLE as f32,
-                total,
-                super::modsui::VISIBLE,
-                top,
-            );
+            gu.scroll_bar(bx, by, bh, total, super::modsui::VISIBLE, top);
+        }
+        // As on the other pages: in game only, and on a short list too (the wheel stays with the screen).
+        if self.in_game {
+            gu.bar_site(super::scrollbar::Owner::Settings, bx, by, bh, total, super::modsui::VISIBLE, top);
         }
     }
 
@@ -2482,7 +3715,9 @@ impl SettingsUi {
     /// A Lua mod goes by its mod.toml's name. `server` picks standard or server catalogue rows on DATs.
     pub fn mods_rows(&self, server: bool) -> (Vec<(String, bool)>, Vec<super::modsui::Offer>) {
         let name = |n: &String| self.lua_info.get(n).map_or_else(|| n.clone(), |i| i.name.clone());
-        let packs = self.on_page().into_iter().map(|k| (name(&self.s.mods[k].name), self.mod_on(k))).collect();
+        let mut packs: Vec<_> =
+            self.on_page().into_iter().map(|k| (name(&self.s.mods[k].name), self.mod_on(k))).collect();
+        packs.extend(self.material_name().map(|n| (n, self.material_on())));
         (packs, self.offers(self.lua_page(), server))
     }
 
@@ -2495,6 +3730,9 @@ impl SettingsUi {
     pub fn mod_enable(&mut self, i: usize, on: bool) {
         if let Some(&k) = self.on_page().get(i) {
             let done = self.set_mod(k, on);
+            self.sounds.push(if done { Se::Select } else { Se::Error });
+        } else if Some(i) == self.material_at() {
+            let done = self.set_material(on);
             self.sounds.push(if done { Se::Select } else { Se::Error });
         }
     }
@@ -2515,6 +3753,11 @@ impl SettingsUi {
 
     /// The page's pack or mod `i` removed: its folder deleted and its entry dropped.
     pub fn mod_remove(&mut self, i: usize) {
+        if Some(i) == self.material_at() {
+            let done = self.mods_ui.as_mut().is_some_and(|m| m.remove_materials());
+            self.sounds.push(if done { Se::Select } else { Se::Error });
+            return;
+        }
         let Some(&k) = self.on_page().get(i) else { return };
         if self.lua_page() {
             self.mod_changes.push((self.s.mods[k].name.clone(), super::lua::ENABLED.into(), false.into()));
@@ -2555,9 +3798,12 @@ impl SettingsUi {
             }
             .into();
         }
-        let n = self.on_page().len();
+        let n = self.installed_len();
+        let mat = self.material_at().map(|i| i + 2);
         match self.m_mods {
             (0, _) => "Left / Right or Tab: another page of settings.".into(),
+            (st, 0) if Some(st) == mat => MATERIAL_TOGGLE_HELP.into(),
+            (st, _) if Some(st) == mat => "Deletes the material pack.".into(),
             (1, _) if lua => {
                 "Pick a Lua mod's archive (zip, 7z, rar) or folder to install. It starts at the next login.".into()
             }
@@ -2600,7 +3846,12 @@ impl SettingsUi {
                 "DAT pack {} of {n}: a higher one's textures win. ON / OFF, or Move it. Takes effect on restart.",
                 i + 1
             ),
-            Some(i) => self.offers(self.lua_page(), false).into_iter().nth(i - n).map_or_else(String::new, |o| o.help),
+            Some(i) if Some(i) == self.material_at() => MATERIAL_TOGGLE_HELP.into(),
+            Some(i) => self
+                .offers(self.lua_page(), false)
+                .into_iter()
+                .nth(i - self.installed_len())
+                .map_or_else(String::new, |o| o.help),
         }
     }
 }
@@ -2651,6 +3902,80 @@ pub(super) fn marker(gu: &mut GameUi, x: f32, y: f32, w: f32) {
 mod tests {
     use super::*;
 
+    /// Upscaling offers FSR 3.1, External and DLSS only where they run; FSR 1 and Off always.
+    #[test]
+    fn upscaling_choices_by_device() {
+        let shown =
+            |fsr3, external, dlss| (0..=15).filter(|&x| offered_on(fsr3, external, dlss, x)).collect::<Vec<u32>>();
+        assert_eq!(shown(true, true, true), (0..=15).collect::<Vec<u32>>());
+        assert_eq!(shown(true, false, false), [0, 1, 2, 3, 4, 5, 7, 8, 9, 10]);
+        // An NVIDIA RTX card in a `dlss` build, no engine.
+        assert_eq!(shown(true, false, true), [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+        // GL / GLES: FSR 1 alone.
+        assert_eq!(shown(false, false, false), [0, 7, 8, 9, 10]);
+    }
+
+    /// The modern pages' controls by row: sliders only for real ranges, a dropdown for long lists and the machine's
+    /// lists, a ◀ Value ▶ picker for the rest; each choice names every stop and holds the one the row reads.
+    #[test]
+    fn modern_controls() {
+        let mut ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        ui.gpus = vec!["AMD Radeon RX 6800 XT (RADV NAVI21)".into()];
+        ui.profiles = vec![("W-Nine".into(), "WAR".into())];
+        let ctl = |ui: &SettingsUi, label: &str| ui.item(label).unwrap_or_else(|| panic!("{label}")).0.ctl;
+        let kind = |ui: &SettingsUi, label: &str| match ctl(ui, label) {
+            VCtl::Slider { .. } => "slider",
+            VCtl::Choice { drop: true, .. } => "dropdown",
+            VCtl::Choice { drop: false, .. } | VCtl::Buttons(_) => "picker",
+            VCtl::Actions(_) => "actions",
+        };
+        for l in [
+            "Music Volume",
+            "Sound Effects Volume",
+            "Gamma Base",
+            "Stick Dead Zone",
+            "Interface Size",
+            "Panel Opacity",
+            "Sound Effect Channels",
+        ] {
+            assert_eq!(kind(&ui, l), "slider", "{l}");
+        }
+        // UI Setup is a character's: in game only (where the volumes are the Gameplay page's, and the mixer's shares
+        // take their place).
+        ui.in_game = true;
+        for l in ["World Effects Volume", "Ambient Volume", "Interface Volume", "Sound Effect Channels"] {
+            assert_eq!(kind(&ui, l), "slider", "{l}");
+        }
+        assert!(ui.item("Music Volume").is_none() && ui.item("World Effects Volume").is_some());
+        for l in
+            ["Resolution", "Monitor", "GPU", "Upscaling", "UI Setup", "Background", "Menu Size", "Frame Limit", "Theme"]
+        {
+            assert_eq!(kind(&ui, l), "dropdown", "{l}");
+        }
+        for l in ["Window Mode", "Draw Distance", "Anisotropic Filtering", "Mouse Camera Speed", "3D Aspect", "Sound"] {
+            assert_eq!(kind(&ui, l), "picker", "{l}");
+        }
+        // Every choice names each of its stops, and holds the one the row reads.
+        for label in SettingsUi::all_labels(true, true) {
+            let Some(r) = ui.find(label) else { continue };
+            if let VCtl::Choice { labels, at, shown, drop } = ui.vrow(&r).ctl {
+                assert_eq!((labels.len(), at), ui.stops(&r), "{label}");
+                assert!(drop || labels.len() <= PICK_MAX, "{label}");
+                if !matches!(r.val, Val::ResetPlaces) {
+                    assert_eq!(labels[at], shown, "{label}");
+                }
+            }
+        }
+        let VCtl::Choice { labels, .. } = ctl(&ui, "GPU") else { panic!("GPU") };
+        assert_eq!(labels, ["Default", "AMD Radeon RX 6800 XT"]);
+        let VCtl::Choice { labels, .. } = ctl(&ui, "UI Setup") else { panic!("UI Setup") };
+        assert_eq!(labels.len(), 3);
+        assert!(labels[2].starts_with("From "), "{labels:?}");
+        // A dropdown is set by stop, as its slider was.
+        ui.item_set("Frame Limit", 0, true);
+        assert_eq!(ui.s.frame_limit, FRAME_LIMITS[0]);
+    }
+
     /// Neural Rendering's row by its state: the buttons, and the help (the engine's sentences, the DLL's three points,
     /// no download link).
     #[test]
@@ -2694,6 +4019,27 @@ mod tests {
         assert_eq!(r.choices.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Use It", "Open Folder"]);
         assert!(r.help.contains("the one in Example Game"), "{}", r.help);
         set_for_test(State::Absent, vec![]);
+    }
+
+    /// Exposure and White Point show (on the Upscaling page and to the modern menu) only while Tone Mapping is on.
+    #[test]
+    fn tone_sliders_follow_the_row() {
+        let ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        assert!(ui.find("Tone Mapping").is_some());
+        assert!(ui.find("Exposure").is_none() && ui.find("White Point").is_none());
+        let on = Config { tone_mapping: 1, tone_exposure: 120, ..Config::default() };
+        let ui = SettingsUi::open(&on, [1280, 800]);
+        assert!(ui.find("Exposure").is_some() && ui.find("White Point").is_some());
+        assert_eq!((ui.s.tone_exposure, ui.s.tone_white), (120, 250));
+        // A hand-edited value off the stops shows as its own, clamped; and is saved back.
+        let odd = Config { tone_mapping: 1, tone_exposure: 115, tone_white: 9000, ..Config::default() };
+        let ui = SettingsUi::open(&odd, [1280, 800]);
+        let r = ui.find("Exposure").unwrap();
+        assert!(r.choices.iter().any(|c| c.0 == 115 && c.1 == "115%"), "{:?}", r.choices);
+        assert_eq!(ui.s.tone_white, 400);
+        let mut c = Config::default();
+        ui.s.store(&mut c);
+        assert_eq!((c.tone_exposure, c.tone_white), (115, 400));
     }
 
     /// A page's frame holds 7 rows; at the title the Client page leaves out UI Setup and nothing else.
@@ -2784,6 +4130,147 @@ mod tests {
         assert_eq!(ui.get(shown[0].val), 1);
     }
 
+    /// A mod page longer than ROWS: the rows shown follow the cursor, only they have controls (at the shown lines),
+    /// and the bar's messages scroll it with the hand on its line.
+    #[test]
+    fn long_pages_scroll() {
+        use super::super::scrollbar::Msg;
+        let mut ui = SettingsUi::open_kind(&Config::default(), [1280, 800], Kind::Extras);
+        let row = |k: usize| ModRow {
+            preview: None,
+            key: format!("k{k}"),
+            label: format!("Row {k}"),
+            help: String::new(),
+            choices: vec![("ON".into(), true.into()), ("OFF".into(), false.into())],
+            at: 0,
+            tab: String::new(),
+            place: None,
+            place_modern: None,
+            edit: Edit::Choice,
+        };
+        let page = |id: &str| ModPage { id: id.into(), name: id.to_uppercase(), rows: (0..20).map(row).collect() };
+        ui.set_mod_pages(vec![page("l"), page("m")]);
+        ui.tab = ui.tabs().len() - 1;
+        assert_eq!(ui.rows().len(), 20);
+        let shown = |ui: &SettingsUi| {
+            let c = ui.controls();
+            (c.iter().map(|c| c.0).min().unwrap(), c.iter().map(|c| c.0).max().unwrap())
+        };
+        // At the top: rows 1..=7, the last at the frame's last line.
+        ui.row = 1;
+        assert_eq!((ui.view_top(), shown(&ui)), (0, (1, ROWS)));
+        assert!(ui.controls().iter().all(|c| c.2[1] + c.2[3] <= H));
+        // Down past the last line scrolls one row.
+        for _ in 0..ROWS {
+            ui.key(egui::Key::ArrowDown);
+        }
+        assert_eq!((ui.row, ui.view_top(), shown(&ui)), (ROWS + 1, 1, (2, ROWS + 1)));
+        // Up from the page name wraps to the last row, the page's end in view.
+        ui.row = 0;
+        ui.key(egui::Key::ArrowUp);
+        assert_eq!((ui.row, ui.view_top()), (20, 20 - ROWS));
+        // The bar: a page up moves the rows and the hand stays on its line; the thumb's place sets the top.
+        ui.row = 20;
+        assert!(ui.bar(Msg::PageUp));
+        assert_eq!(ui.view_top(), 20 - 2 * ROWS);
+        assert_eq!(ui.row - ui.view_top(), ROWS);
+        assert!(ui.bar(Msg::Set(0)));
+        assert_eq!(ui.view_top(), 0);
+        assert!(!ui.bar(Msg::Up));
+        // Turning from a deep row to another long page starts it at its top, the hand on the last line shown.
+        ui.tab = ui.tabs().len() - 2;
+        ui.row = 20;
+        assert_eq!(ui.view_top(), 20 - ROWS);
+        ui.key(egui::Key::Tab);
+        assert_eq!((ui.tab, ui.row, ui.view_top()), (ui.tabs().len() - 1, ROWS, 0));
+        // The pages shifting under the screen leave the cursor on a row that is there, and the page drawn.
+        ui.row = 20;
+        let short = ModPage { id: "s".into(), name: "S".into(), rows: (0..12).map(row).collect() };
+        ui.set_mod_pages(vec![page("l"), short]);
+        assert_eq!((ui.row, ui.view_top()), (12, 12 - ROWS));
+        assert!(!ui.controls().is_empty());
+        assert!(ui.bar(Msg::Up));
+    }
+
+    /// Shift+Tab (LB) while a slider is edited lets go of it: no key then reads a row from the page name.
+    #[test]
+    fn turning_ends_an_edit() {
+        let mut ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        let slider = (1..=ui.rows().len())
+            .find(|&r| matches!(SettingsUi::ctl(&ui.rows()[r - 1]), Ctl::Slider))
+            .expect("a slider on the first page");
+        ui.row = slider;
+        ui.key(egui::Key::Enter);
+        assert!(ui.edit);
+        ui.tab_back();
+        assert!(!ui.edit);
+        // A stuck edit on the page name is let go, not read.
+        (ui.edit, ui.row) = (true, 0);
+        ui.key(egui::Key::ArrowRight);
+        assert!(!ui.edit);
+    }
+
+    /// A row whose captions are too wide for the columns stays inside the frame, clear of the scroll bar.
+    #[test]
+    fn wide_rows_fit() {
+        let right = W - 16.0;
+        for widths in [vec![52.0, 70.0, 150.0], vec![160.0, 160.0, 160.0], vec![300.0, 40.0], vec![400.0]] {
+            let row = SettingsUi::fit_row(&widths);
+            assert_eq!(row.len(), widths.len());
+            assert!(row.windows(2).all(|p| p[0].0 + p[0].1 < p[1].0), "{row:?}");
+            assert!(row.iter().all(|b| b.0 >= WIDE_X && b.0 + b.1 <= right), "{row:?}");
+            assert!(row.iter().all(|b| b.0.fract() == 0.0 && b.1.fract() == 0.0), "whole pixels: {row:?}");
+        }
+        // An odd room left splits into whole-pixel gaps.
+        assert!(SettingsUi::fit_row(&[100.0, 100.0, 109.0]).iter().all(|b| b.0.fract() == 0.0));
+        // Room enough: each button as wide as its caption (64 at least), 8 apart.
+        assert_eq!(SettingsUi::fit_row(&[52.0, 70.0, 150.0]), vec![(32.0, 64.0), (104.0, 70.0), (182.0, 150.0)]);
+    }
+
+    /// The DAT Packs and Mods pages take the bar and the wheel: the list moves, the hand with it.
+    #[test]
+    fn mods_page_wheel() {
+        use super::super::scrollbar::Msg;
+        use crate::config::ModRef;
+        let c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.s.mods = (0..12).map(|k| ModRef::new(format!("p{k}"), true)).collect();
+        ui.lua_names = std::collections::HashSet::new();
+        ui.mods_ui = Some(super::super::modsui::Mods::empty());
+        (ui.tab, ui.row, ui.col) = (PACKS, 1, 0);
+        let top = |ui: &SettingsUi| ui.mods_ui.as_ref().unwrap().top;
+        assert!(ui.bar(Msg::Down));
+        assert_eq!((top(&ui), ui.row), (1, 2));
+        assert!(ui.bar(Msg::Set(5)));
+        assert_eq!(top(&ui), 5);
+        assert!(!ui.bar(Msg::Down));
+        assert!(ui.controls().iter().all(|c| c.0 > 5 && c.0 <= 12));
+        // Scrolled from the page name, Enter there keeps the list where it is.
+        ui.row = 0;
+        assert!(ui.bar(Msg::Set(3)));
+        ui.key(egui::Key::Enter);
+        assert_eq!(top(&ui), 3);
+        // The two pages share the list's top: turning to Mods (2 mods) starts it at the top, and the wheel there
+        // neither panics nor leaves the cursor past the list.
+        ui.s.mods.push(ModRef::new("clock", true));
+        ui.s.mods.push(ModRef::new("map", true));
+        ui.lua_names = ["clock".to_string(), "map".to_string()].into();
+        assert!(ui.bar(Msg::Set(5)));
+        ui.tab_back();
+        ui.tab = MODS;
+        ui.mods_ui.as_mut().unwrap().top = 9;
+        assert!(!ui.bar(Msg::Up));
+        let _ = ui.bar(Msg::PageUp);
+        assert!(ui.row <= 2 && ui.controls().iter().all(|c| c.0 <= 2));
+        ui.tab = PACKS;
+        ui.key(egui::Key::Tab);
+        assert_eq!((ui.tab, top(&ui)), (MODS, 0));
+        ui.tab = PACKS;
+        // Not while a pack is held for a move.
+        ui.mods_ui.as_mut().unwrap().held = Some(ui.s.mods.clone());
+        assert!(!ui.bar(Msg::Up));
+    }
+
     #[test]
     fn plain_help() {
         assert_eq!(plain("0034: full screen or a window."), "Full screen or a window.");
@@ -2792,30 +4279,117 @@ mod tests {
         assert_eq!(plain("Window: the window's shape."), "Window: the window's shape.");
     }
 
-    /// The Background row warns (help and modern label) only while real character shadows are on.
+    /// The Background row warns (help and modern label) only while it draws more pixels than the window, saying how
+    /// many times more, whether Enhanced Graphics effects are drawn at that size too, and what to use instead.
     #[test]
-    fn background_warns_with_real_shadows() {
-        let mut c = Config::default();
-        for shadows in [0, 1] {
-            c.actor_shadows = shadows;
-            let mut ui = SettingsUi::open(&c, [1280, 800]);
-            let (tab, i) = (0..TABS.len())
-                .find_map(|t| {
-                    ui.tab = t;
-                    ui.rows().iter().position(|r| r.label == "Background").map(|i| (t, i))
-                })
-                .expect("a Background row");
-            ui.goto(tab, i + 1);
-            assert_eq!(ui.help().starts_with(WARNING), shadows != 0, "{}", ui.help());
-            // The modern help drops the Config numbers behind the warning too.
-            let help = ui.view().help;
-            assert!(!help.contains("0003"), "{help}");
-            assert_eq!(help.starts_with(WARNING), shadows != 0, "{help}");
-            let label = &ui.view().rows[i].label;
-            assert_eq!(label.contains('\u{26a0}'), shadows != 0, "{label}");
+    fn background_warns_above_the_window() {
+        let c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1920, 1080]);
+        let (tab, i) = (0..TABS.len())
+            .find_map(|t| {
+                ui.tab = t;
+                ui.rows().iter().position(|r| r.label == "Background").map(|i| (t, i))
+            })
+            .expect("a Background row");
+        ui.goto(tab, i + 1);
+        let set = |ui: &mut SettingsUi, [w, h]: [u32; 2]| {
+            ui.s.tool.insert("0003".into(), w);
+            ui.s.tool.insert("0004".into(), h);
+        };
+        let lead = "Performance will drop:";
+        let warned = |ui: &SettingsUi| {
+            let (help, view) = (ui.help(), ui.view());
+            let label = &view.rows[i].label;
+            assert_eq!(help.starts_with(lead), label.contains('\u{26a0}'), "{help} / {label}");
+            assert_eq!(view.help.starts_with(lead), help.starts_with(lead), "{}", view.help);
             // Other rows never warn.
             assert!(ui.rows().iter().filter(|r| r.label != "Background").all(|r| !ui.warns(r)));
+            help.starts_with(lead)
+        };
+        // Window, its size, and fewer pixels (a square under the window's) don't warn, Enhanced effects on or off.
+        for shadows in [0, 3] {
+            ui.s.shadows = shadows;
+            for size in [[0, 0], [1920, 1080], [1024, 1024], [960, 540]] {
+                set(&mut ui, size);
+                assert!(!warned(&ui), "{size:?}");
+            }
         }
+        ui.s.shadows = 0;
+        // 4096 x 4096 on 1080p: about 8 times the pixels, past 4K.
+        set(&mut ui, [4096, 4096]);
+        assert!(warned(&ui));
+        assert!(
+            ui.help().starts_with(
+                "Performance will drop: the 3D world is drawn at 4096x4096, 8.1 times the window's pixels. \
+                 Use Window, or 3840x2160 (4K) at most. How sharp the 3D world is drawn."
+            ),
+            "{}",
+            ui.help()
+        );
+        // The modern help drops nothing of the warning and keeps the row's help behind it.
+        let help = ui.view().help;
+        assert_eq!(help, ui.help(), "{help}");
+        // Draw Distance and Model Detail add scenery, not per-pixel passes; a per-pixel row is named.
+        let effects = "Every Enhanced Graphics effect that is on is drawn at that size too.";
+        (ui.s.draw_distance, ui.s.model_detail) = (300, 3);
+        assert!(!ui.help().contains(effects));
+        for on in [
+            |s: &mut Settings| s.shadows = 3,
+            |s: &mut Settings| s.sky_clouds = 1,
+            |s: &mut Settings| s.water = 2,
+            |s: &mut Settings| s.dof = 50,
+            |s: &mut Settings| s.cloud_shadows = 1,
+        ] {
+            let before = ui.s.clone();
+            on(&mut ui.s);
+            assert!(ui.help().contains(effects), "{}", ui.help());
+            // Not on an adapter without Enhanced Graphics, where the effects don't run (it still warns).
+            ui.enhanced = false;
+            assert!(warned(&ui) && !ui.help().contains(effects));
+            ui.enhanced = true;
+            ui.s = before;
+        }
+        // Twice the window's width and height: four times the pixels, within 4K.
+        set(&mut ui, [3840, 2160]);
+        assert!(ui.help().contains(" 4 times the window's pixels. Use Window for speed."), "{}", ui.help());
+        // 1440p on 1080p: 1.8 times.
+        set(&mut ui, [2560, 1440]);
+        assert!(ui.help().contains(" 1.8 times "), "{}", ui.help());
+        // Just over the window's pixels.
+        set(&mut ui, [1940, 1080]);
+        assert!(ui.help().contains(", slightly more than the window's pixels."), "{}", ui.help());
+        // An upscaler leaves Background unused: no warning, but with 3D LCD Mode, which no upscaler runs with.
+        set(&mut ui, [4096, 4096]);
+        ui.s.upscaler = crate::render::fsr1::FSR1;
+        assert!(!warned(&ui));
+        ui.s.tool.insert("0030".into(), 1);
+        assert!(warned(&ui));
+        ui.s.tool.remove("0030");
+        ui.s.upscaler = 0;
+        // A window above 4K: 4K is not offered as the most.
+        let mut big = SettingsUi::open(&c, [5120, 2880]);
+        big.s.tool.insert("0003".into(), 7680);
+        big.s.tool.insert("0004".into(), 4320);
+        let help = big.row_help(&big.find("Background").unwrap());
+        assert!(help.contains(", 2.3 times the window's pixels. Use Window for speed."), "{help}");
+    }
+
+    #[test]
+    fn phone_background_is_a_share_of_the_screen() {
+        let wide = phone_background([2400, 1080]);
+        assert!(wide.iter().any(|(s, n)| *s == [0, 0] && *n == "100%"));
+        assert!(wide.iter().any(|(s, n)| *s == [1200, 540] && *n == "50%"));
+        let tall = phone_background([1080, 2400]);
+        assert!(tall.iter().any(|(s, n)| *s == [540, 1200] && *n == "50%"));
+    }
+
+    /// Interface Size's steps are config::MODERN_SCALE by 5, so a first start's size (client/screen.rs) is one of them.
+    #[test]
+    fn interface_sizes_span_the_range() {
+        let (lo, hi) = crate::config::MODERN_SCALE;
+        let want: Vec<u32> = (lo..=hi).step_by(5).collect();
+        assert_eq!(MODERN_SCALES.iter().map(|c| c.0).collect::<Vec<_>>(), want);
+        assert!(MODERN_SCALES.iter().all(|c| c.1 == format!("{}%", c.0)));
     }
 
     #[test]
@@ -2846,33 +4420,6 @@ mod tests {
         assert_eq!((c.window_mode(), c.background([1280, 800]), c.frame_limit), (2, [640, 400], 0));
         let back: Config = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert_eq!(Settings::of(&back), ui.s);
-    }
-
-    /// Android's Background steps are shares of the screen. 100% is the screen itself, stored so it keeps following it.
-    #[test]
-    fn phone_background_is_a_share_of_the_screen() {
-        let wide = phone_background([2400, 1080]);
-        assert_eq!(
-            wide.iter().map(|s| s.1).collect::<Vec<_>>(),
-            ["33%", "50%", "67%", "75%", "100%", "125%", "150%", "200%"]
-        );
-        assert_eq!(wide.iter().find(|s| s.1 == "50%").unwrap().0, [1200, 540]);
-        assert_eq!(wide.iter().find(|s| s.1 == "100%").unwrap().0, [0, 0]);
-        assert_eq!(wide.iter().find(|s| s.1 == "200%").unwrap().0, [4800, 2160]);
-        let tall = phone_background([1080, 2400]);
-        assert_eq!(tall.iter().find(|s| s.1 == "50%").unwrap().0, [540, 1200]);
-        for (window, stops) in [([2400, 1080], &wide), ([1080, 2400], &tall)] {
-            let area = |s: [u32; 2]| {
-                let [x, y] = if s == [0, 0] { window } else { s };
-                x as u64 * y as u64
-            };
-            assert!(stops.windows(2).all(|w| area(w[0].0) <= area(w[1].0)));
-            let mut sizes: Vec<_> = stops.iter().map(|s| s.0).collect();
-            let n = sizes.len();
-            sizes.sort();
-            sizes.dedup();
-            assert_eq!(sizes.len(), n);
-        }
     }
 
     /// Extras: pages as Settings (Maps, Timers, Battle, Misc.), opened on the page name; buttons pick with Left / Right
@@ -3070,5 +4617,370 @@ mod tests {
         assert!(!scrubbed.contains("10.1.2.3") && !scrubbed.contains("s3cret-pass"));
         assert!(scrubbed.contains("[redacted]"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Depth of Field is a slider of percents (Off, 10% .. 100%); a hand-set percent between them is a stop of its own,
+    /// and it stores as `depth_of_field`.
+    #[test]
+    fn dof_slider() {
+        let c = Config { depth_of_field: 45, ..Config::default() };
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.enhanced = true;
+        let r = ui.find("Depth of Field").expect("row");
+        assert!(matches!(SettingsUi::ctl(&r), Ctl::Slider) && range(&r));
+        assert_eq!(r.choices.first().map(|c| c.0), Some(0));
+        assert_eq!(r.choices.last().map(|c| c.0), Some(100));
+        assert!(r.choices.iter().any(|c| c.0 == 45));
+        ui.set(Val::Dof, 70);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        assert_eq!(back.depth_of_field, 70);
+    }
+
+    /// The installed material pack lists after the DAT packs (not on Mods), its ON / OFF the Material Maps setting,
+    /// out of the packs' order.
+    #[test]
+    fn mods_page_material_pack() {
+        use crate::config::ModRef;
+        let c = Config { material_maps: 1, ..Config::default() };
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.s.mods = vec![ModRef::new("a", true)];
+        ui.lua_names = std::collections::HashSet::new();
+        let mut mods = super::super::modsui::Mods::empty();
+        mods.materials = Some("1.0.0".into());
+        ui.mods_ui = Some(mods);
+        (ui.tab, ui.row, ui.col) = (PACKS, 2, 0);
+        assert_eq!(ui.material_at(), Some(1));
+        assert_eq!(ui.mods_rows(false).0, vec![("a".to_string(), true), ("Material Maps 1.0.0".to_string(), true)]);
+        assert_eq!((ui.mods_total(), ui.mods_cols(2)), (2, 2));
+        // OFF turns Material Maps off; ON turns it back on.
+        ui.key(egui::Key::ArrowRight);
+        ui.key(egui::Key::Enter);
+        assert_eq!((ui.s.material_maps, ui.dirty, ui.material_changed), (0, true, true));
+        assert!(!ui.mods_rows(false).0[1].1);
+        // Stored off; a window opened anew (the in-game Mods window) turns it back on.
+        let mut c = c.clone();
+        ui.s.store(&mut c);
+        assert_eq!(c.material_maps, 0);
+        let mut ui2 = SettingsUi::open(&c, [1280, 800]);
+        ui2.s.mods = ui.s.mods.clone();
+        ui2.lua_names = std::collections::HashSet::new();
+        let mut mods = super::super::modsui::Mods::empty();
+        mods.materials = Some("1.0.0".into());
+        ui2.mods_ui = Some(mods);
+        ui2.tab = PACKS;
+        ui2.mod_enable(1, true);
+        assert_eq!(ui2.s.material_maps, 1);
+        ui.mod_enable(1, true);
+        assert_eq!(ui.s.material_maps, 1);
+        // It stays last: no moving it, nor a pack past it.
+        assert!(!ui.mod_move(1, true) && !ui.mod_move(0, false));
+        assert_eq!(ui.s.mods.len(), 1);
+        ui.goto(MODS, 1);
+        assert_eq!((ui.material_at(), ui.mods_rows(false).0.len()), (None, 0));
+    }
+
+    /// Lighting is Enhanced World's second row (after Graphics Quality) and stores the `lighting` key alone; Lamp
+    /// Lights and Light Shading are gone from the pages, an older config's keys kept as they were (config
+    /// migrate_enhanced reads them).
+    #[test]
+    fn lighting_row() {
+        let c: Config = serde_json::from_str(r#"{"lamp_lights": true, "smooth_lights": false}"#).unwrap();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        assert!(ui.find("Lamp Lights").is_none() && ui.find("Light Shading").is_none());
+        ui.goto(ENHANCED[0], 2);
+        let row = ui.rows()[1].clone();
+        assert_eq!(row.label, "Lighting");
+        assert_eq!(ui.stops(&row), (2, 0));
+        // Enhanced picked on the row, as a player does.
+        ui.key(egui::Key::ArrowRight);
+        ui.key(egui::Key::Enter);
+        assert!(ui.dirty && ui.s.lighting == 1);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        let old = |k: &str| back.unknown.get(k).and_then(|v| v.as_bool());
+        assert_eq!((back.lighting, old("lamp_lights"), old("smooth_lights")), (1, Some(true), Some(false)));
+    }
+
+    /// Graphics Quality: Enhanced World's first row, Retail on a new config (whose values it leaves as they are).
+    #[test]
+    fn quality_row_retail_by_default() {
+        let c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        ui.goto(ENHANCED[0], 1);
+        let row = ui.rows()[0].clone();
+        assert_eq!(row.label, "Graphics Quality");
+        let names: Vec<&str> = row.choices.iter().map(|c| c.1.as_str()).collect();
+        assert_eq!(names, ["Retail", "Balanced", "High", "Ultra"]);
+        assert_eq!(ui.stops(&row), (4, 0));
+        ui.item_set("Graphics Quality", 0, true);
+        assert!(!ui.dirty);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        assert!(crate::enhanced::Enhanced::saved(&back).is_retail());
+    }
+
+    /// Each preset sets its rows to the values listed, saved as their config keys.
+    #[test]
+    fn quality_presets_set_rows() {
+        type Want = [u32; 17];
+        // Lighting, Indirect Light, Shadows, Night Shadows, Ambient Occlusion, Reflections, Water, Bloom, Fog,
+        // Volumetric Fog, Light Shafts, Wet Ground, Anti-aliasing, Grass, Draw Distance, Model Detail, Weather
+        // Particles.
+        let want: [Want; 4] = [
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0],
+            [1, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1, 150, 1, 1],
+            [1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 200, 2, 1],
+            [1, 1, 3, 1, 1, 1, 2, 1, 1, 1, 1, 1, 1, 3, 300, 3, 1],
+        ];
+        let c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let at = |ui: &SettingsUi, label: &str| {
+            let r = ui.find(label).expect(label);
+            ui.get(r.val)
+        };
+        // From Ultra down too, so each preset sets every row it names whatever was there.
+        for k in [0usize, 1, 2, 3, 2, 1, 0, 3, 0] {
+            ui.item_set("Graphics Quality", k, true);
+            let got: Want = [
+                at(&ui, "Lighting"),
+                at(&ui, "Indirect Light"),
+                at(&ui, "Shadows"),
+                at(&ui, "Night Shadows"),
+                at(&ui, "Ambient Occlusion"),
+                at(&ui, "Reflections"),
+                at(&ui, "Water"),
+                at(&ui, "Bloom"),
+                at(&ui, "Fog"),
+                at(&ui, "Volumetric Fog"),
+                at(&ui, "Light Shafts"),
+                at(&ui, "Wet Ground"),
+                at(&ui, "Anti-aliasing"),
+                at(&ui, "Grass"),
+                at(&ui, "Draw Distance"),
+                at(&ui, "Model Detail"),
+                at(&ui, "Weather Particles"),
+            ];
+            assert_eq!(got, want[k], "preset {k}");
+            assert_eq!(at(&ui, "Graphics Quality"), k as u32);
+            let mut back = c.clone();
+            ui.s.store(&mut back);
+            let e = crate::enhanced::Enhanced::saved(&back);
+            assert_eq!(
+                (e.shadows, e.grass, e.draw_distance, e.model_detail),
+                (want[k][2], want[k][13], want[k][14], want[k][15])
+            );
+            assert_eq!(e.is_retail(), k == 0);
+        }
+    }
+
+    /// A row changed on its own reads Custom (a stop shown after the presets, which picks nothing); picking a preset
+    /// again sets the rows back to it.
+    #[test]
+    fn quality_custom_round_trip() {
+        let mut ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        for k in 0..4usize {
+            ui.item_set("Graphics Quality", k, true);
+            let shadows = ui.s.shadows;
+            // Any one row off the preset.
+            ui.item_set("Shadows", if shadows == 3 { 0 } else { 3 }, true);
+            let row = ui.find("Graphics Quality").unwrap();
+            assert_eq!(ui.get(row.val), CUSTOM, "preset {k}");
+            assert_eq!(row.choices.last().map(|c| c.1.as_str()), Some("Custom"));
+            assert_eq!(ui.stops(&row), (5, 4));
+            // Stepping onto Custom keeps the rows.
+            let before = ui.s.clone();
+            ui.item_set("Graphics Quality", 4, true);
+            assert_eq!(ui.s, before);
+            // The preset picked again puts the row back.
+            ui.item_set("Graphics Quality", k, true);
+            assert_eq!(ui.s.shadows, shadows);
+            let row = ui.find("Graphics Quality").unwrap();
+            assert_eq!((ui.get(row.val), ui.stops(&row)), (k as u32, (4, k)));
+        }
+    }
+
+    /// The rows a preset leaves alone keep the player's values, and don't make it Custom; nor does the dropped
+    /// `reflect_floors` key an older config may hold (kept unread in `unknown`).
+    #[test]
+    fn quality_keeps_taste_rows() {
+        let c: Config = serde_json::from_str(r#"{"reflect_floors": true}"#).unwrap();
+        assert_eq!(SettingsUi::open(&c, [1280, 800]).get(Val::Quality), 0);
+        let c: Config = serde_json::from_str(r#"{"reflections": true, "reflect_floors": true}"#).unwrap();
+        assert_eq!(SettingsUi::open(&c, [1280, 800]).get(Val::Reflections), 1);
+        let c = Config { depth_of_field: 40, grading: 2, grass_height: 150, weather_kinds: 1, ..Config::default() };
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        assert_eq!(ui.get(Val::Quality), 0);
+        for k in [3usize, 1, 0] {
+            ui.item_set("Graphics Quality", k, true);
+            assert_eq!((ui.s.dof, ui.s.grading, ui.s.grass_height, ui.s.weather_kinds), (40, 2, 150, 1));
+            assert_eq!(ui.get(Val::Quality), k as u32);
+        }
+    }
+
+    /// Character Distance and Voyage Distance: Same on a new config, each stop saved as its config key.
+    #[test]
+    fn distance_rows() {
+        let c = Config::default();
+        assert_eq!((c.character_distance, c.voyage_distance), (1, 1));
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        for (label, key) in [("Character Distance", 0), ("Voyage Distance", 1)] {
+            let row = ui.find(label).expect("the row");
+            assert_eq!(ui.stops(&row), (6, 0));
+            for x in 0..6 {
+                ui.item_set(label, x, true);
+                let mut back = c.clone();
+                ui.s.store(&mut back);
+                assert_eq!([back.character_distance, back.voyage_distance][key], row.choices[x].0, "{label} {x}");
+            }
+        }
+    }
+
+    /// Model Detail: Retail on a new config, its four stops, saved as config `model_detail`.
+    #[test]
+    fn model_detail_row() {
+        let c = Config::default();
+        assert_eq!(c.model_detail, 0);
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let row = ui.find("Model Detail").expect("the row");
+        assert_eq!(ui.stops(&row), (4, 0));
+        for x in 1..4 {
+            ui.item_set("Model Detail", x, true);
+            let mut back = c.clone();
+            ui.s.store(&mut back);
+            assert_eq!(back.model_detail, x as u32);
+        }
+        assert!(ui.dirty);
+    }
+
+    /// Night Shadows: As Day on a new config, Moonlit saved as config `night_shadows` 1.
+    #[test]
+    fn night_shadows_row() {
+        let c = Config::default();
+        assert_eq!(c.night_shadows, 0);
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let row = ui.find("Night Shadows").expect("the row");
+        assert_eq!(ui.stops(&row), (2, 0));
+        ui.item_set("Night Shadows", 1, true);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        assert_eq!(back.night_shadows, 1);
+        assert!(ui.dirty);
+    }
+
+    /// The Grass Library's pages: a plant a row, its share stored by its key, the default's not.
+    #[test]
+    fn grass_library_rows() {
+        use crate::grasslib::{COUNT, DEFAULT, PLANTS, shares};
+        let c = Config::default();
+        let mut ui = SettingsUi::open(&c, [1280, 800]);
+        let labels: Vec<String> = (11..14)
+            .flat_map(|t| {
+                ui.goto(t, 1);
+                assert!(ui.rows().len() <= 7);
+                ui.rows().into_iter().map(|r| r.label).collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(labels, PLANTS.iter().map(|p| p.name.to_string()).collect::<Vec<_>>());
+        assert_eq!(labels.len(), COUNT);
+        ui.item_set("Riverne Grass", 4, true);
+        ui.item_set("Blades", 0, true);
+        assert!(ui.dirty);
+        let mut back = c.clone();
+        ui.s.store(&mut back);
+        let s = shares(&back.grass_plants);
+        assert_eq!((s[0], s[6], back.grass_plants.len()), (0, 40, 2));
+        ui.item_set("Riverne Grass", 0, true);
+        ui.item_set("Blades", 10, true);
+        ui.item_set("Grass Range", 4, true);
+        ui.s.store(&mut back);
+        assert_eq!((shares(&back.grass_plants), back.grass_plants.len(), back.grass_range), (DEFAULT, 0, 96));
+        // A hand-set share between the stops is one of its own, so a step either way and every stop is one move off,
+        // by the classic page's keys and the modern pages' stops.
+        for (own, left, right) in [(35, 30, 40), (3, 0, 10), (97, 90, 100)] {
+            for (key, want) in [(egui::Key::ArrowLeft, left), (egui::Key::ArrowRight, right)] {
+                ui.s.grass_plants.insert("riverne".into(), own);
+                let r = ui.find("Riverne Grass").unwrap();
+                assert_eq!((ui.stops(&r).0, ui.shown(&r)), (12, own.to_string()));
+                ui.goto(11, 7);
+                assert_eq!(ui.rows()[6].label, "Riverne Grass");
+                ui.key(egui::Key::Enter);
+                ui.key(key);
+                ui.key(egui::Key::Enter);
+                assert_eq!(shares(&ui.s.grass_plants)[6] as u32, want, "{own} {key:?}");
+            }
+            for x in 0..12 {
+                ui.s.grass_plants.insert("riverne".into(), own);
+                let r = ui.find("Riverne Grass").unwrap();
+                ui.item_set("Riverne Grass", x, true);
+                assert_eq!(shares(&ui.s.grass_plants)[6] as u32, r.choices[x].0);
+            }
+        }
+        // On a stop again: the list is the plain one.
+        ui.item_set("Riverne Grass", 0, true);
+        assert_eq!(ui.stops(&ui.find("Riverne Grass").unwrap()), (11, 0));
+    }
+
+    /// Where the adapter can't run Enhanced Graphics its pages and Neural Rendering are left out (the saved values
+    /// kept), the pages after them turn as before, and the GPU row says why in plain words.
+    #[test]
+    fn enhanced_pages_by_adapter() {
+        let c = Config { shadows: 3, bloom: 2, neural: true, ..Config::default() };
+        let names = |ui: &SettingsUi| ui.tabs();
+        let mut on = SettingsUi::open(&c, [1280, 800]);
+        assert!(names(&on).contains(&"Enhanced World".to_string()) && on.find("Shadows").is_some());
+        on.goto(ENHANCED[0], 1);
+        assert_eq!(on.rows()[3].label, "Shadows");
+        assert_eq!(on.stops(&on.rows()[3]), (4, 3));
+        assert!(!on.item("GPU").unwrap().1.contains(NO_ENHANCED));
+        let mut off = SettingsUi::open(&c, [1280, 800]);
+        off.enhanced = false;
+        assert_eq!(names(&off).len(), TABS.len() - ENHANCED.len());
+        assert!(!names(&off).iter().any(|t| t.starts_with("Enhanced")));
+        for label in [
+            "Graphics Quality",
+            "Lighting",
+            "Shadows",
+            "Bloom",
+            "Water",
+            "Draw Distance",
+            "Model Detail",
+            "Grass",
+            "Grass Range",
+            "Blades",
+            "Riverne Grass",
+            "Material Maps",
+            "Anti-aliasing",
+            "Neural Rendering",
+        ] {
+            assert!(off.item(label).is_none(), "{label}");
+        }
+        // Upscaling keeps its other rows; the Mods pages are where they were.
+        off.goto(PACKS - 1, 1);
+        assert_eq!(off.tabs()[off.tab], "Upscaling");
+        assert!(off.rows().iter().all(|r| !matches!(r.val, Val::Neural)) && !off.rows().is_empty());
+        off.goto(MODS, 1);
+        assert!(off.lua_page() && off.on_mods());
+        off.goto(ENHANCED[0], 1);
+        assert_eq!(off.tab, 0);
+        // Turning from Controls goes straight on to Upscaling.
+        off.goto(7, 0);
+        off.key(egui::Key::Tab);
+        assert_eq!(off.tabs()[off.tab], "Upscaling");
+        assert!(off.item("GPU").unwrap().1.ends_with(NO_ENHANCED));
+        // Nothing is lost: storing keeps the saved values for an adapter that can.
+        let mut back = c.clone();
+        off.s.store(&mut back);
+        assert_eq!((back.shadows, back.bloom, back.neural), (3, 2, true));
+        // Background's warning still shows above the window's pixels, without the Enhanced Graphics sentence.
+        assert!(!off.warns(&off.find("Background").unwrap()));
+        off.s.tool.insert("0003".into(), 4096);
+        off.s.tool.insert("0004".into(), 4096);
+        let help = off.row_help(&off.find("Background").unwrap());
+        assert!(help.starts_with("Performance will drop:") && !help.contains("Enhanced Graphics effect"), "{help}");
+        // The DAT Packs page's material pack switch can't turn Material Maps off either; the setting stays.
+        off.s.material_maps = 1;
+        assert!(!off.material_on() && !off.set_material(false));
+        assert_eq!(off.s.material_maps, 1);
     }
 }

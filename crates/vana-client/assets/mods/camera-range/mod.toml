@@ -1,6 +1,6 @@
 name = "Camera Range"
-version = "1.0.0"
-description = "Sets how far the camera stands from you, in and out of battle, and how fast it pans (the camera add-ons)."
+version = "1.1.0"
+description = "Sets how far the camera stands from you, in and out of battle, and how fast it pans; optional zoom by distance, a camera locked to you, your place on screen and a Change View that swings the camera behind you."
 permissions = []
 
 [settings.on]
@@ -35,3 +35,39 @@ max = 5.0
 step = 0.1
 label = "Pan Speed"
 help = "How fast the camera turns; 1 is the game's speed."
+
+[settings.true_zoom]
+type = "bool"
+default = false
+label = "Zoom by Distance"
+help = "The mouse wheel and zoom keys move the camera nearer and farther and keep the field of view (the game's zoom narrows and widens it). Both zoom keys at once put it back."
+
+[settings.lock]
+type = "bool"
+default = false
+label = "Lock Camera to Character"
+help = "The camera moves with you at once, instead of easing after you and swinging round as you start and stop."
+
+[settings.offset_x]
+type = "number"
+default = 0.0
+min = -45.0
+max = 45.0
+step = 1.0
+label = "Screen Position Across"
+help = "Moves your character right (or left, below 0) of the middle of the screen, in percent of the screen's height. 0 keeps the middle."
+
+[settings.offset_y]
+type = "number"
+default = 0.0
+min = -45.0
+max = 45.0
+step = 1.0
+label = "Screen Position Up"
+help = "Moves your character above (or below, under 0) the middle of the screen, in percent of the screen's height. 0 keeps the middle."
+
+[settings.view_reset]
+type = "bool"
+default = false
+label = "Change View Swings Behind"
+help = "The controller's Change View button turns the camera round behind you, as Home does, instead of going to first person. The keyboard's key is unchanged."

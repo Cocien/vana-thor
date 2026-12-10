@@ -798,7 +798,10 @@ fn bank_key(w: &mut World, l: &mut Layout, row: u16, key: egui::Key) {
         K::Enter => {
             w.sounds.push(Ui::Select as u32);
             (l.bank, l.win) = (None, None);
-            l.list = Some((if row == 1 { 1 } else { 9 }, 0, 0));
+            let c = if row == 1 { 1 } else { 9 };
+            // The list source's open hook FUN_101f4130: view 3 of that Safe rebuilt in slot order.
+            w.inv.rebuild_view3(c);
+            l.list = Some((c, 0, 0));
         }
         _ => {}
     }
@@ -808,7 +811,7 @@ fn bank_key(w: &mut World, l: &mut Layout, row: u16, key: egui::Key) {
 /// on another not listed, not installed white; a locked row (LockFlg not 0 / 5 / 0x1b) grey.
 fn list_rows(w: &World, l: &Layout, c: u8) -> Vec<(crate::inventory::Slot, u32)> {
     let mut out = Vec::new();
-    for s in w.inv.viewed(c).into_iter().filter(|s| s.index != 0) {
+    for s in w.inv.viewed3(c).into_iter().filter(|s| s.index != 0) {
         let ty = item_type(w, s.id);
         if !(ty == 10 || ty == MANNEQUIN || (ty == 12 && l.floor == 0)) {
             continue;
@@ -1001,14 +1004,13 @@ pub(super) fn set_row(w: &mut World, k: usize) -> bool {
 }
 
 /// The mouse (winhits.rs): an rmlo window or bankmenu as the generic window; the furniture list's rows as the item
-/// list (hover moves the row, a click on it is Enter, a right click Escape). The dressing windows have theirs.
+/// list (a row takes the cursor by winhits::takes, a click on it is Enter, a right click Escape). The dressing windows have theirs.
 pub fn pointer(
     w: &mut World,
     gu: &super::game_ui::GameUi,
     sw: f32,
     sh: f32,
     p: (f32, f32),
-    moved: bool,
     clicked: bool,
     right: bool,
 ) {
@@ -1033,13 +1035,13 @@ pub fn pointer(
         if !on || row < 0.0 || row as usize >= crate::inventory::VISIBLE_ROWS || scroll + row as usize >= n {
             return;
         }
-        gu.hover.set(true);
         let row = row as usize;
-        if row != cursor && (moved || clicked) {
+        let takes = super::winhits::takes(gu, INVENTOR, row as u16 + 1, on);
+        if row != cursor && takes {
             if let Some(l) = w.layout.as_mut() {
                 l.list = Some((c, scroll, row));
             }
-        } else if clicked {
+        } else if clicked && row == cursor {
             key(w, egui::Key::Enter);
         }
     } else if let Some(row) = l.bank {
@@ -1050,7 +1052,6 @@ pub fn pointer(
             row,
             1..=2,
             p,
-            moved,
             clicked,
             right,
             |w, id| {
@@ -1069,7 +1070,6 @@ pub fn pointer(
             sel,
             1..=n,
             p,
-            moved,
             clicked,
             right,
             |w, id| {

@@ -1,7 +1,9 @@
 //! The zone session on a separate thread: decodes what the server sends into events and
 //! keeps the session alive with our position. Follows zone changes to the next server.
 
+use crate::lock::Locked;
 use crate::net::lobby::MapLogin;
+use crate::net::map::clock::Clock;
 use crate::net::map::compress::Codec;
 use crate::net::map::session::{MapSession, SubPacket, build};
 use anyhow::Result;
@@ -21,6 +23,8 @@ pub enum EntityKind {
 pub struct EntityUpdate {
     /// 0x00D u16 @0x30 (0x10099cd6): the costume, an NPC model id (0 none; FUN_1008cce0).
     pub costume: Option<u16>,
+    /// 0x00D u16 @0x3c without the despawn bit (FUN_10099ae0: actor +0x1fa): the character's pet by ActIndex (0 none).
+    pub pet: Option<u16>,
     pub id: u32,
     pub index: u16,
     pub kind: EntityKind,
@@ -38,7 +42,7 @@ pub struct EntityUpdate {
     /// An NPC or monster model, when a 0x00E carries one.
     pub npc: Option<crate::dat::npc::NpcLook>,
     pub motion: MotionState,
-    /// Claim owner u32 @0x2C (claim bit 0x02), 0 when unclaimed.
+    /// Claim owner u32 @0x2C (claim bit 0x02), 0 when unclaimed; players' 0x00D carries the field too (+0x188).
     pub claim: Option<u32>,
     /// The monster flag (actor +0x120 bit 13): @0x20 bit 0, read with masks 1 / 2 / 4. (@0x25 is the hitbox size.)
     pub mob: Option<bool>,
@@ -106,6 +110,9 @@ pub struct EntityUpdate {
     pub shadowless: Option<bool>,
     /// 0x00E u32 @0x18 bit 16 (KingFlag): counted toward 0x00A SendCount before c2s 0x01A 0x14 (all.asm 167839).
     pub king: bool,
+    /// With the position, u32 @0x18 bit 14 (TargetMode, actor +0x124 bit 18) and bit 13 (RunMode, bit 19):
+    /// FUN_10099ae0 0x1009a02e / FUN_1009b550 0x1009bbc5. Nothing reads them but our own c2s 0x015 (FUN_100983f0).
+    pub modes: Option<(bool, bool)>,
     /// 0x00D mask 0x04: ChocoboIndex u32 @0x20 bits 5..7 (asm 0x1009a1e7), the mount id u32 @0x44 bits 4..11 (asm
     /// 0x1009aa8d), CustomProperties @0x34 / @0x38 (FUN_1009ab40).
     pub ride: Option<Ride>,
@@ -135,6 +142,9 @@ pub struct Marks {
     pub charm: bool,
     pub trust: bool,
     pub npc_pet: bool,
+    /// 0x00E only (FUN_1009b550, mask 0x04): Flags1 u32 @0x20 bit 20, or always with @0x28 bit 0 (a trust): actor
+    /// +0x128 bit 5. A talk sent to it does not lock control (FUN_1007bf30 0x1007c16d).
+    pub talk_free: bool,
     /// u8 @0x28 bit 3 (entity +0x12f bit 0): LSB sets it for a monster still with HP in its death animation.
     pub death_flag: bool,
     pub b2b1: bool,
@@ -185,6 +195,16 @@ pub struct SelfPlate {
     /// self_asleep. CliPosInitFlag (flags0 bit 3; +0x120 bit 22) is stored by retail and read by nothing.
     pub hide: bool,
     pub asleep: bool,
+    /// Flags3 bit 5 (+0x130 bit 11, 0x1009d534; 0x037 only, so clear from the zone-in until one comes): with our
+    /// team byte one of the PvP teams (`pvp_team`), FUN_1008e4d0 marks for unloading every other player character
+    /// below GM level 3 who is on none of them (event::HideRule::gone).
+    pub pvp_only: bool,
+}
+
+/// The team bytes (+0x1ff) FUN_1008e4d0's PvP mark tests (0x1008e582..0x1008e5cc), ours and the other player's: 2..6
+/// and 0x28..0x2b.
+pub fn pvp_team(team: u8) -> bool {
+    matches!(team, 2..=6 | 0x28..=0x2b)
 }
 
 /// Our own flags at zone-in. s2c 0x00A carries them in 0x00D's layout (Flags0 u32 @0x18, Flags1 @0x20, Flags2 @0x24,
@@ -248,6 +268,8 @@ fn self_plate(p: &SubPacket) -> SelfPlate {
     let r = p.u8(0x5a);
     let extra = PlateExtra {
         ballista: p.u8(0x39),
+        // 0x037 does not write +0x130 bit 25.
+        bit0: false,
         trial: bit(f3, 1),
         job_master: p.u8(0x58) & 0x80 != 0,
         ranks: (r & 3) << 2 | (r >> 2 & 3),
@@ -265,14 +287,18 @@ fn self_plate(p: &SubPacket) -> SelfPlate {
         no_snap: bit(f0, 2) || bit(f1, 12),
         hide: bit(f0, 0),
         asleep: bit(f0, 1),
+        pvp_only: bit(f3, 5),
     }
 }
 
-/// The rest of the plate's fields: u8 @0x32 (+0x294 Ballista info) and @0x33 bit 1 trial, bit 6 job master, bits 4..5 /
+/// The rest of the plate's fields: u8 @0x32 (+0x294 Ballista info) and @0x33 bit 0 (+0x130 bit 25), bit 1 trial, bit 6
+/// job master, bits 4..5 /
 /// 2..3 the Belligerency ranks (+0x13c bits 2..3 / 4..5), read on every 0x00D but a despawn; 0x037 has its places.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PlateExtra {
     pub ballista: u8,
+    /// @0x33 bit 0 (+0x130 bit 25): read on ourselves by the chat filter's claimed-monster test (FUN_100ad950).
+    pub bit0: bool,
     pub trial: bool,
     pub job_master: bool,
     /// +0x13c bits 2..5: bits 0..1 the gladiator rank, 2..3 the Monstrosity rank.
@@ -475,6 +501,9 @@ pub enum NetEvent {
         pol_return: bool,
         /// Our own flags as the zone-in applies them (`zone_in_plate`).
         plate: SelfPlate,
+        /// u32 @0xF4: the config block's first four bytes (FUN_100fae40 0x100fb72d: character data +0x2cfd8, which
+        /// s2c 0x0B4 rewrites with all twelve; `World::conf_sys`).
+        conf: [u8; 4],
     },
     /// s2c 0x053 (GP_SERV_COMMAND_SYSTEMMES): para @4, para2 @8, Number @0xc (file 7031).
     SystemMessage {
@@ -627,12 +656,18 @@ pub enum NetEvent {
         level: u8,
         sync: u8,
         custom: [u32; 2],
+        /// u16 @0x0c: the character's adventuring fellow by ActIndex (+0x2a0).
+        fellow: u16,
+        /// u32 @0x10 bits 21..24 (+0x200) and 25..28 (+0x201): FUN_1009e370's bytes.
+        group: (u8, u8),
     },
     /// s2c 0x067 kind 3 (FUN_1009b4xx, 2019 asm 0x1009b6ad): ActIndex @6, id @8, the master's ActIndex u16 @0x0C.
     EntityMaster {
         index: u16,
         id: u32,
         master: u16,
+        /// u8 @0x13 low nibble (+0x200) and u32 @0x10 bits 28..31 (+0x201): FUN_1009e370's bytes.
+        group: (u8, u8),
     },
     /// s2c 0x11A (the answer to c2s 0x119): unlocked job emotes (u32 @4, bit job - 1) and chairs (u16 @8).
     EmoteUnlocks {
@@ -651,8 +686,10 @@ pub enum NetEvent {
     MogMenu,
     /// s2c 0x0AE: the owned mounts, 64 bits (LSB: key items 3072 + n).
     Mounts(u64),
-    /// s2c 0x119 u32 @0xfc: the mount recast in seconds (one shared timer).
-    MountRecast(u32),
+    /// s2c 0x119 @0xfc: the mount recast, one more 8-byte recast slot after the 31 ability ones. FUN_10099430 copies
+    /// it whole and FUN_10226510 -> FUN_10226fd0 (30261006_0) takes only its low u16 as seconds (`(dword & 0xffff) *
+    /// 60` ticks); the bytes at 0xfe / 0xff are the slot's Calc1 and timer id, not part of the time.
+    MountRecast(u16),
     /// s2c 0x068 type 4 (LSB CPetSyncPacket): our pet (ActIndex u16 @0xc, HP% @0xe, MP% @0xf, TP u16 @0x10, its
     /// target u32 @0x14 while attacking), none without a pet.
     PetSync(Option<PetSync>),
@@ -761,7 +798,6 @@ pub enum NetEvent {
         hpp: u8,
         dead: (u32, u32),
         pet: u16,
-        flags: u32,
         icons: [u16; 32],
         team: u8,
         fellow: u16,
@@ -1107,8 +1143,12 @@ pub enum NetCommand {
     /// Ours (docs/lua-mods.md 3.3): packets to decode as if received (the hooks' results, injected ones), for the
     /// session numbered (0: whichever is current); a batch from a session that has ended is dropped.
     Decode(u32, Vec<SubPacket>),
-    /// Packets to send as they are (the hooks' results, injected ones already hooked); as Decode.
+    /// Packets to send as they are (the hooks' results), for the session numbered; as Decode.
     SendBatch(u32, Vec<Vec<u8>>),
+    /// Ours: packets a mod injected (packets.inject_out), already through the hooks. They take the send gate and go
+    /// with the next timed datagram, before its 0x015, as the game's own sends do (and as an add-on's injection into
+    /// retail's queue does); never a datagram of their own.
+    Inject(Vec<Vec<u8>>),
     /// c2s 0x0B5: kind 0 say, 1 shout, 4 party, 5 linkshell, 0x1a yell, 0x1b linkshell 2, 0x21 unity.
     Chat { kind: u8, text: String },
     /// c2s 0x0B6: a tell (name 15 bytes, then the message).
@@ -1136,6 +1176,9 @@ pub enum NetCommand {
     GroupListReq,
     /// Touched a zone line: its tag, and where we are.
     ZoneLine { tag: u32, pos: [f32; 3] },
+    /// The zone the 0x00A named is loaded (FUN_10094190 is through): FUN_10093db0's c2s 0x00C goes, and with it the
+    /// sends held behind it.
+    ZoneLoaded,
     /// c2s 0x05B: mode 0 end, 1 update.
     EventEnd { target: u32, index: u16, option: u32, zone: u16, event: u16, mode: u16 },
     /// c2s 0x05C: event position update (mode 1).
@@ -1230,8 +1273,16 @@ pub struct SelfState {
     pub target: u16,
     /// c2s 0x015 @0x15 bit 2, GroundMode (FUN_100983f0): HackMove, GroundFlag or entity +0x120 bit 21.
     pub ground_mode: bool,
-    /// FUN_100983f0 builds no 0x015 (the datagram still goes): our status in force is 0x1c / 0x1f, or we are bound to
-    /// the running event without Mode bit 4 (`event::no_position`).
+    /// Set by the zone-in until the main thread has taken it (`NetEvent::ZoneIn`): what it wrote before that is the
+    /// last zone's (its place, a model that is gone), so no 0x015 is built from it.
+    pub arriving: bool,
+    /// c2s 0x015 @0x15 bit 0 TargetMode and bit 1 RunMode (FUN_100983f0): our actor's +0x124 bits 18 / 19, which
+    /// only the last s2c 0x00D about us writes (`EntityUpdate::modes`).
+    pub modes: (bool, bool),
+    /// No 0x015 is built (the datagram still goes). FUN_100983f0: our status in force is 0x1c / 0x1f, our model is not
+    /// made (+0x120 bit 9), or we are bound to the running event without Mode bit 4 (`event::no_position`). Its caller
+    /// FUN_10096640: the zone load's waits are not over (the King NPC count or 600 ticks, the Mog House room's 20
+    /// frames; `ResRdy`).
     pub silent: bool,
     /// The control lock (World::control_lock, DAT_10482f18 in 30261006_0): FUN_100983f0 builds no c2s 0x015 while
     /// it is set (0x10098530). Ours sets it for a talk request, a zone-in event and op 0x20.
@@ -1276,6 +1327,82 @@ pub struct NetStats {
     pub hooked: [[AtomicU64; 8]; 2],
 }
 
+/// Ours: the s2c packets retail 30261102_0 sent at one size only, (id, bytes with the header). From the 11 retail
+/// captures of 2026-11-17..26 (Ashita/captures/memoria): each id seen at least 10 times in at least 2 captures, never
+/// at another size. A PlayOnline packet of another size is logged once per id (`size_drift`), the first sign that a
+/// retail update changed its layout; its fields are still read as they are (a short one's missing bytes as 0).
+const RETAIL_S2C_SIZES: &[(u16, u16)] = &[
+    (0x008, 52),
+    (0x00A, 260),
+    (0x00B, 28),
+    (0x01B, 132),
+    (0x01C, 100),
+    (0x01D, 12),
+    (0x01E, 12),
+    (0x01F, 16),
+    (0x020, 44),
+    (0x026, 28),
+    (0x027, 112),
+    (0x029, 28),
+    (0x02D, 28),
+    (0x032, 20),
+    (0x034, 52),
+    (0x036, 16),
+    (0x037, 96),
+    (0x038, 20),
+    (0x041, 248),
+    (0x044, 160),
+    (0x04B, 20),
+    (0x04C, 60),
+    (0x04F, 8),
+    (0x050, 8),
+    (0x051, 24),
+    (0x052, 8),
+    (0x053, 16),
+    (0x055, 136),
+    (0x056, 40),
+    (0x057, 12),
+    (0x058, 16),
+    (0x05B, 28),
+    (0x05C, 36),
+    (0x05E, 180),
+    (0x061, 112),
+    (0x062, 256),
+    (0x065, 32),
+    (0x071, 204),
+    (0x077, 136),
+    (0x08D, 260),
+    (0x08E, 104),
+    (0x08F, 176),
+    (0x0AA, 132),
+    (0x0AB, 24),
+    (0x0AC, 228),
+    (0x0AD, 132),
+    (0x0AE, 12),
+    (0x0B4, 24),
+    (0x0C8, 248),
+    (0x0CA, 148),
+    (0x0CC, 176),
+    (0x0D2, 60),
+    (0x0D3, 60),
+    (0x0DF, 40),
+    (0x0E0, 8),
+    (0x110, 20),
+    (0x111, 260),
+    (0x112, 136),
+    (0x119, 260),
+];
+
+/// The ids already logged by `size_drift`, one bit each.
+static DRIFT_LOGGED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// True the first time an s2c `id` arrives at a size retail 30261102_0 never sent it at (RETAIL_S2C_SIZES).
+fn size_drift(id: u16, len: usize) -> bool {
+    let Some(&(_, want)) = RETAIL_S2C_SIZES.iter().find(|e| e.0 == id) else { return false };
+    let (word, bit) = (usize::from(id >> 6) & 7, 1u64 << (id & 63));
+    len != usize::from(want) && DRIFT_LOGGED[word].fetch_or(bit, Relaxed) & bit == 0
+}
+
 /// Retail's PacketCnt from the config (+0xd0): the datagram interval in ms until s2c 0x005 sets another.
 const RETAIL_INTERVAL: u32 = 400;
 /// s2c 0x005: the server's PacketCnt.
@@ -1283,16 +1410,19 @@ const S2C_PACKET_CONTROL: u16 = 0x005;
 /// c2s 0x00D: the answer to a zone change or logout (s2c 0x00B), the session's last datagram.
 const C2S_NETEND: u16 = 0x00D;
 
-/// The datagram interval in force, one rule: a mod's interval, then a Send Rate faster than retail's on a private
-/// server (LSB answers every datagram), then the server's s2c 0x005, then retail's 400.
+/// The datagram interval in force, one rule: on a private server (LSB answers every datagram) a mod's interval, then a
+/// Send Rate faster than retail's; then the server's s2c 0x005, then retail's 400. A PlayOnline login always keeps the
+/// game's rate: neither a mod nor Settings changes how often the retail server hears from us.
 fn wanted_interval(stats: &NetStats, private: bool, server: Option<u32>) -> u32 {
     let retail = server.unwrap_or(RETAIL_INTERVAL);
+    if !private {
+        return retail;
+    }
     match stats.send_ms.load(Relaxed) {
-        0 if private => match stats.rate_ms.load(Relaxed) {
+        0 => match stats.rate_ms.load(Relaxed) {
             n @ 1..RETAIL_INTERVAL => n.max(50),
             _ => retail,
         },
-        0 => retail,
         n => n,
     }
 }
@@ -1341,15 +1471,41 @@ pub fn charreq_body(index: u16) -> [u8; 4] {
 /// 0x10098530 in 30261006_0). The retail server answers an event's 0x05C with the place it has stored for us, so a
 /// 0x015 riding with the 0x05C would give it the pre-event place back (Port Jeuno's airship doors).
 fn sends_position(s: &SelfState) -> bool {
-    !s.silent && !s.locked
+    // 0x10098513: none either for a place whose z + y + x is exactly 0.
+    !s.silent && !s.arriving && !s.locked && s.pos[2] as f64 + s.pos[1] as f64 + s.pos[0] as f64 != 0.0
 }
 
-/// The tick's 0x015 into the datagram: last, as retail. Ours, not retail: the server starts a cast, a ranged attack or
-/// an item where it last heard we were, and stops it on any move after that or when the last two positions were apart
-/// (LSB HasMoved, m_lastMoveDistance). Standing still, the position goes before such an action, twice, so it starts
-/// where we stopped.
-fn add_position(queue: &mut Vec<Vec<u8>>, pos: Vec<u8>, moving: bool) {
-    if !moving && queue.iter().any(|p| stopped_by_moving(p)) {
+/// A due datagram's load into `queue`: the session's own sends (`early`) first, and until the zone is loaded only
+/// those, the game's sends taken out and handed back to be put in again after the datagram.
+fn park(loaded: bool, queue: &mut Vec<Vec<u8>>, early: &mut Vec<Vec<u8>>) -> Option<Vec<Vec<u8>>> {
+    let parked = (!loaded).then(|| std::mem::take(queue));
+    queue.splice(0..0, early.drain(..));
+    parked
+}
+
+/// c2s 0x015's body as FUN_100983f0 fills it (packet offsets): the place @4, the move's ticks @0x12, the heading
+/// @0x14, TargetMode / RunMode / GroundMode in @0x15 bits 0..2, the target's ActIndex @0x16 (FUN_1015adc0) and
+/// TimeNow @0x18, the clock's ms count (FUN_100dc120). The game never writes @0x10, the rest of @0x15 or @0x1c: there
+/// it sends what the send slot last carried, 0 in most packets, and ours sends 0.
+fn position_body(s: &SelfState, time_now: u32) -> [u8; 28] {
+    let mut body = [0u8; 28];
+    for (i, v) in s.pos.iter().enumerate() {
+        body[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    body[14..16].copy_from_slice(&s.move_time.to_le_bytes());
+    body[16] = s.dir;
+    body[17] = s.modes.0 as u8 | (s.modes.1 as u8) << 1 | (s.ground_mode as u8) << 2;
+    body[18..20].copy_from_slice(&s.target.to_le_bytes());
+    body[20..24].copy_from_slice(&time_now.to_le_bytes());
+    body
+}
+
+/// The tick's 0x015 into the datagram: last, as retail. Ours, for LSB only (`lsb`): its server starts a cast, a ranged
+/// attack or an item where it last heard we were, and stops it on any move after that or when the last two positions
+/// were apart (LSB HasMoved, m_lastMoveDistance). Standing still there, the position goes before such an action,
+/// twice, so it starts where we stopped. A PlayOnline login sends retail's order, the position once and last.
+fn add_position(queue: &mut Vec<Vec<u8>>, pos: Vec<u8>, moving: bool, lsb: bool) {
+    if lsb && !moving && queue.iter().any(|p| stopped_by_moving(p)) {
         queue.splice(0..0, [pos.clone(), pos]);
     } else {
         queue.push(pos);
@@ -1567,6 +1723,10 @@ fn chat_bytes(text: &str) -> Vec<u8> {
     let mut buf = [0u8; 4];
     let mut block = Vec::new();
     for ch in text.chars() {
+        // The chat line holds a typed Latin letter as its pair already (fep::insert). Ours, not retail's: text that
+        // never passed the line (a macro's, a mod's) gets the same pair here, in place of the '?' Shift-JIS has
+        // for it. Not for a Japanese client (font::typed_char).
+        let ch = crate::dat::font::typed_char(ch);
         let b = crate::dat::font::encode_sjis(ch.encode_utf8(&mut buf));
         // A phrase is four chars; it goes whole or not at all.
         let cp = ch as u32;
@@ -1683,6 +1843,18 @@ fn npc_name(p: &SubPacket) -> Option<Option<String>> {
     (index < 0x700).then_some(None)
 }
 
+/// An 0x00D / 0x00E for tests elsewhere: `fill` at byte offsets of a `len`-byte sub-packet `id`.
+#[cfg(test)]
+pub(super) fn test_entity(id: u16, len: usize, fill: &[(usize, &[u8])], kind: EntityKind) -> EntityUpdate {
+    let mut data = vec![0u8; len];
+    data[0] = id as u8;
+    data[1] = ((len / 4) as u8) << 1 | (id >> 8) as u8;
+    for (at, b) in fill {
+        data[*at..*at + b.len()].copy_from_slice(b);
+    }
+    entity(&SubPacket { id, sync: 0, data }, kind)
+}
+
 fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
     let flags = p.u8(10);
     let name_at = if kind == EntityKind::Npc { 0x34 } else { 0x5A };
@@ -1718,7 +1890,11 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
             && (!matches!(p.u8(0x30) & 7, 1 | 7) || flags & 0x10 != 0))
             .then(|| crate::dat::npc::parse_look(&std::array::from_fn::<u8, 20, _>(|i| p.u8(0x30 + i))).ok())
             .flatten(),
-        claim: (kind == EntityKind::Npc && flags & 0x02 != 0).then(|| p.u32(0x2C)),
+        // +0x188 from u32 @0x2C with mask 0x02: FUN_1009b550 (0x00E) and FUN_10099ae0 (0x00D, never on a despawn:
+        // its field updates all sit under mask 0x20 clear). On a player it is the same field the engaged pick and
+        // <bt> compare with a player id.
+        claim: (flags & 0x02 != 0 && (kind == EntityKind::Npc || (flags & 0x20 == 0 && p.data.len() >= 0x30)))
+            .then(|| p.u32(0x2C)),
         mob: (kind == EntityKind::Npc && flags & 7 != 0).then(|| p.u8(0x20) & 1 != 0),
         male: (flags & 0x04 != 0 && p.data.len() >= 0x24).then(|| p.u32(0x20) >> 15 & 1 != 0),
         marks: (flags & 0x04 != 0 && p.data.len() >= 0x2C).then(|| {
@@ -1727,6 +1903,7 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
                 charm: p.u8(0x27) & 0x08 != 0,
                 trust: p.u8(0x28) & 0x01 != 0,
                 npc_pet: p.u8(0x28) & 0x40 != 0,
+                talk_free: !pc && (p.u32(0x20) >> 20 & 1 != 0 || p.u8(0x28) & 0x01 != 0),
                 death_flag: p.u8(0x28) & 0x08 != 0,
                 b2b1: p.u8(0x2B) & 0x02 != 0,
                 alleg: p.u8(0x29),
@@ -1752,6 +1929,7 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
             let b = p.u8(0x33);
             PlateExtra {
                 ballista: p.u8(0x32),
+                bit0: b & 1 != 0,
                 trial: b & 2 != 0,
                 job_master: b & 0x40 != 0,
                 ranks: (b >> 4 & 3) | (b >> 2 & 3) << 2,
@@ -1767,6 +1945,7 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
         status: p.u8(0x20) & 7,
         look_kind: p.u8(0x30) & 7,
         costume: (kind == EntityKind::Player && flags & 0x20 == 0 && p.data.len() >= 0x32).then(|| p.u16(0x30)),
+        pet: (kind == EntityKind::Player && flags & 0x20 == 0 && p.data.len() >= 0x3e).then(|| p.u16(0x3c)),
         door: (kind == EntityKind::Npc && p.u8(0x30) & 7 == 2 && p.data.len() >= 0x38)
             .then(|| p.u32(0x34))
             .filter(|d| *d != 0),
@@ -1800,6 +1979,7 @@ fn entity(p: &SubPacket, kind: EntityKind) -> EntityUpdate {
         hp_bits: (kind == EntityKind::Npc && flags & 0x04 != 0 && p.data.len() >= 0x2C)
             .then(|| (p.u8(0x22) & 1 != 0, p.u8(0x22) & 1 == 0 && p.u8(0x2B) & 0x20 != 0)),
         face: (flags & 1 != 0).then(|| ((p.u32(0x18) >> 17) & 0x7fff) as u16),
+        modes: (flags & 1 != 0).then(|| (p.u32(0x18) >> 14 & 1 != 0, p.u32(0x18) >> 13 & 1 != 0)),
         spawn_fx: (flags & 0x04 != 0 && p.data.len() > 0x28).then(|| p.u8(0x28) & 0x04 != 0),
         shadowless: (flags & 0x04 != 0 && p.data.len() > 0x27).then(|| p.u8(0x27) & 0x02 != 0),
         // Counted only with 0x04 (0x1009c739).
@@ -1844,6 +2024,7 @@ impl EntityUpdate {
             mask: 0,
             king: false,
             costume: None,
+            pet: None,
             hpp: None,
             look: None,
             npc: None,
@@ -1869,6 +2050,7 @@ impl EntityUpdate {
             mon_stat: None,
             half_fade: None,
             face: None,
+            modes: None,
             spawn_fx: None,
             shadowless: None,
             ride: None,
@@ -1895,6 +2077,17 @@ impl EntityUpdate {
         match self.kind {
             EntityKind::Player => (0x400..0x700).contains(&self.index),
             _ => self.index < 0x400 || (0x700..0x900).contains(&self.index),
+        }
+    }
+
+    /// An 0x00D about us (FUN_10099ae0): the full update's mark (+0x145) and the two bits our c2s 0x015 sends back
+    /// as TargetMode / RunMode. The full mask sets the mark. A despawn writes no field and clears the mark; a
+    /// partial update without the mark resets the actor (FUN_1008a350: +0x124 = 0x880) and stops there.
+    pub fn own_modes(&self, known: bool, modes: (bool, bool)) -> (bool, (bool, bool)) {
+        match (known || self.complete(), self.despawn) {
+            (_, true) => (false, modes),
+            (false, false) => (false, (false, false)),
+            (true, false) => (true, self.modes.unwrap_or(modes)),
         }
     }
 
@@ -1953,9 +2146,11 @@ fn run(
 ) -> Result<()> {
     let mut addr = SocketAddr::from((login.map.0, login.map.1));
     let mut sess = 0u32;
+    // The game's one clock, through every zone's session.
+    let mut clock = Clock::new();
     loop {
         sess += 1;
-        match session(addr, &login, account, codec, tx, rx, me, stats, hooks, sess)? {
+        match session(addr, &login, account, codec, tx, rx, me, stats, hooks, sess, &mut clock)? {
             Outcome::Zone(next, key) => {
                 (login.key, login.old_key) = (key, None);
                 let counter = u32::from_le_bytes(login.key[16..20].try_into().unwrap()).wrapping_add(2);
@@ -1988,6 +2183,16 @@ struct Session<'a> {
     tries: u32,
     answered: bool,
     zoned: bool,
+    /// FUN_10093db0 has built the zone-in's c2s 0x00C (DAT_10486b94 cleared): the main thread's first frame with the
+    /// zone loaded (NetCommand::ZoneLoaded). Retail loads the zone on its one thread (FUN_10094190), so nothing of the
+    /// game's is built from the 0x00A until then; ours keeps the main thread's sends in `queue` meanwhile and sends
+    /// `early` alone.
+    loaded: bool,
+    /// What the session itself builds between the 0x00A and the load's end: c2s 0x011 (FUN_100fb980 -> FUN_100fbc90).
+    early: Vec<Vec<u8>>,
+    /// Timer 0 was restarted (FUN_100dc150 clears every timer's count and running flag): FUN_100dbfe0 answers the
+    /// next test at once, whatever the interval.
+    due: bool,
     queue: Vec<Vec<u8>>,
     /// FUN_100fc3c0's per-id send times (char data +0x41b4), for the gated ids.
     gate: SendGate,
@@ -2011,6 +2216,66 @@ struct Session<'a> {
     /// away).
     away_in: usize,
     away_out: usize,
+    /// Mods' injected packets (NetCommand::Inject) for the next timed datagram; `injected_away` those held for a
+    /// batch that is with the hooks, added when it comes back.
+    injected: Vec<Vec<u8>>,
+    injected_away: Vec<Vec<u8>>,
+    /// The ids of each batch now with the hooks (oldest first), and the gate slots the hooks freed: the ids of the
+    /// player's packets a hook held back, which a mod's replacement (Gearshift's re-sent action, Steady Cast's late one)
+    /// may take without asking the gate again; one each, the oldest dropped past HOOK_CREDITS.
+    away_ids: std::collections::VecDeque<Vec<u16>>,
+    credits: Vec<u16>,
+}
+
+/// The most freed gate slots kept for mods' replacements.
+const HOOK_CREDITS: usize = 8;
+
+/// The ids of a hooked batch that did not come back (a hook held them back), one per packet.
+fn held_back(sent: &[u16], back: &[Vec<u8>]) -> Vec<u16> {
+    let mut left = sent.to_vec();
+    for p in back {
+        if let Some(k) = left.iter().position(|&i| i == sub_id(p)) {
+            left.remove(k);
+        }
+    }
+    left
+}
+
+/// Injected packets in their order, each with whether it takes a freed slot (`credits`, used up) rather than asking
+/// the gate: Gearshift's equips around a re-sent cast keep their places.
+fn take_credits(packets: Vec<Vec<u8>>, credits: &mut Vec<u16>) -> Vec<(Vec<u8>, bool)> {
+    packets
+        .into_iter()
+        .map(|p| {
+            let k = credits.iter().position(|&i| i == sub_id(&p));
+            if let Some(k) = k {
+                credits.remove(k);
+            }
+            (p, k.is_some())
+        })
+        .collect()
+}
+
+/// Mods' injected packets into a datagram's sub-packets: before its trailing 0x015 (retail's position goes last).
+fn with_injected(batch: &mut Vec<Vec<u8>>, injected: Vec<Vec<u8>>) {
+    let at = batch.len() - batch.iter().rev().take_while(|p| sub_id(p) == 0x015).count();
+    batch.splice(at..at, injected);
+}
+
+/// Mods' injected packets through the send gate in their order (`waiting`: the slots already taken): the credited
+/// ones (take_credits) hold their slots from the start, so the room test counts them before any other.
+fn admit_injected(gate: &mut SendGate, marked: Vec<(Vec<u8>, bool)>, waiting: usize, now: Instant) -> Vec<Vec<u8>> {
+    let mut sent = waiting + marked.iter().filter(|(_, free)| *free).count();
+    let mut out = Vec::new();
+    for (p, free) in marked {
+        let mut one = vec![p];
+        if !free {
+            gate.admit(&mut one, 0, sent, now);
+            sent += one.len();
+        }
+        out.extend(one);
+    }
+    out
 }
 
 fn session(
@@ -2024,8 +2289,10 @@ fn session(
     stats: &NetStats,
     hooks: &AtomicU8,
     sess: u32,
+    clock: &mut Clock,
 ) -> Result<Outcome> {
     let mut map = MapSession::connect(addr, &login.key, codec.clone())?.or_key(login.old_key);
+    map.clock = *clock;
     map.send_login(login.char_id, &login.name, account, 0)?;
     let now = Instant::now();
     let wanted = wanted_interval(stats, login.lsb.is_some(), None);
@@ -2045,6 +2312,9 @@ fn session(
         tries: 1,
         answered: false,
         zoned: false,
+        loaded: false,
+        early: Vec::new(),
+        due: false,
         queue: Vec::new(),
         gate: SendGate::default(),
         last_send: now,
@@ -2057,15 +2327,21 @@ fn session(
         hooked_in: Vec::new(),
         away_in: 0,
         away_out: 0,
+        injected: Vec::new(),
+        injected_away: Vec::new(),
+        away_ids: Default::default(),
+        credits: Vec::new(),
     };
     loop {
         if let Some(packets) = s.receive()? {
             for p in packets {
                 if let Some(out) = s.decode(p)? {
+                    *clock = s.map.clock;
                     return Ok(out);
                 }
             }
         }
+        s.map.clock.poll(s.zoned);
         s.retry_login()?;
         s.commands()?;
         s.send_due()?;
@@ -2087,6 +2363,18 @@ impl Session<'_> {
             match got {
                 Some(packets) => {
                     self.answered = true;
+                    // As the server sent them, before any mod's hook drops or rewrites one.
+                    if self.login.lsb.is_none() {
+                        for p in packets.iter().filter(|p| size_drift(p.id, p.data.len())) {
+                            log::warn!(
+                                "map: s2c 0x{:03X} is {} bytes; retail 30261102_0 sends it at {} (a retail update may \
+                                 have changed it)",
+                                p.id,
+                                p.data.len(),
+                                RETAIL_S2C_SIZES.iter().find(|e| e.0 == p.id).map_or(0, |e| e.1)
+                            );
+                        }
+                    }
                     self.stats.last_rx_ms.store(self.stats.now_ms(), Relaxed);
                     // A batch holding an id a mod hooks goes to the main thread first and comes back as Decode (and
                     // every batch after it while one is away, so the order holds).
@@ -2135,11 +2423,15 @@ impl Session<'_> {
                 let (event_num, event_para) = (p.u16(0x62), p.u16(0x64));
                 // FUN_10094190 locks control here when the 0x00A carries an event: no 0x015 before the first frame.
                 let locked = event_num != 0;
-                *self.me.lock().unwrap() = SelfState { pos, dir: p.u8(11), locked, ..Default::default() };
+                *self.me.locked() = SelfState { pos, dir: p.u8(11), locked, arriving: true, ..Default::default() };
                 self.zoned = true;
                 self.my_index = p.u16(8);
-                self.queue.push(build(0x00C, &[0u8; 8]));
-                self.queue.push(build(0x011, &[2, 0, 0, 0]));
+                // FUN_100fae40 sets the clock from the 0x00A (FUN_100dc150), which restarts every timer, the send
+                // timer with them: the next pump builds c2s 0x011 (FUN_100fb980, state 3) and sends it at once, alone
+                // (captures: 0.01 to 0.03 s after the 0x00A, the next datagram one interval later). c2s 0x00C waits
+                // for the zone's load (FUN_10093db0, NetCommand::ZoneLoaded).
+                self.early.push(build(0x011, &[2, 0, 0, 0]));
+                self.due = true;
                 // Ours: the GM level and command list (c2s 0x1F0), only to a private server and only with GM
                 // Window on (a server without the extension logs an unknown packet).
                 if self.login.lsb.is_some() && self.stats.gm_window.load(Relaxed) {
@@ -2181,6 +2473,7 @@ impl Session<'_> {
                     monstrosity: p.u16(0x7E) != 0,
                     pol_return: pol_return(p.u32(0x80)),
                     plate: zone_in_plate(&p),
+                    conf: std::array::from_fn(|i| p.u8(0xF4 + i)),
                 })?;
             }
             // FUN_100fb730: 4 cancels a logout (nothing sent); otherwise 0x00D goes out with the old key, and 2
@@ -2220,7 +2513,6 @@ impl Session<'_> {
                     hpp: (p.u32(0x28) >> 16) as u8,
                     dead: (p.u32(0x3C), p.u32(0x40)),
                     pet: (p.u32(0x34) >> 3) as u16,
-                    flags: p.u32(0x28),
                     icons,
                     team: (p.u32(0x34) >> 21) as u8,
                     fellow: p.u16(0x48),
@@ -2440,7 +2732,7 @@ impl Session<'_> {
             0x0AE => self.tx.send(NetEvent::Mounts(p.u32(4) as u64 | (p.u32(8) as u64) << 32))?,
             0x119
                 if {
-                    let _ = self.tx.send(NetEvent::MountRecast(p.u32(0xfc)));
+                    let _ = self.tx.send(NetEvent::MountRecast(p.u16(0xfc)));
                     false
                 } => {}
             0x068 if p.u8(4) & 0x3f == 4 => self.tx.send(NetEvent::PetSync((p.u16(0xc) != 0).then(|| PetSync {
@@ -2707,9 +2999,12 @@ impl Session<'_> {
                 strings: vec![text(&p, 0x10, 16)],
                 ..Default::default()
             }))?,
-            0x067 if p.u8(4) & 0x3f == 3 => {
-                self.tx.send(NetEvent::EntityMaster { index: p.u16(6), id: p.u32(8), master: p.u16(0xc) })?
-            }
+            0x067 if p.u8(4) & 0x3f == 3 => self.tx.send(NetEvent::EntityMaster {
+                index: p.u16(6),
+                id: p.u32(8),
+                master: p.u16(0xc),
+                group: (p.u8(0x13) & 0xf, (p.u32(0x10) >> 28) as u8),
+            })?,
             0x067 if p.u8(4) == 2 => self.tx.send(NetEvent::CharSync {
                 id: p.u32(8),
                 owner: p.u32(0x20),
@@ -2718,6 +3013,8 @@ impl Session<'_> {
                 level: p.u8(0x25),
                 sync: p.u8(0x10),
                 custom: [p.u32(0x18), p.u32(0x1c)],
+                fellow: p.u16(0xc),
+                group: ((p.u32(0x10) >> 21 & 0xf) as u8, (p.u32(0x10) >> 25 & 0xf) as u8),
             })?,
             0x02E => self.tx.send(NetEvent::MogMenu)?,
             0x11A => self.tx.send(NetEvent::EmoteUnlocks { jobs: p.u32(4), chairs: p.u16(8) })?,
@@ -2869,11 +3166,17 @@ impl Session<'_> {
                         self.hooked_in.extend(packets);
                     }
                 }
-                NetCommand::SendBatch(g, packets) => {
+                NetCommand::SendBatch(g, mut packets) => {
                     if g == self.sess {
                         self.away_out = self.away_out.saturating_sub(1);
+                        if let Some(sent) = self.away_ids.pop_front() {
+                            self.credits.extend(held_back(&sent, &packets));
+                            let over = self.credits.len().saturating_sub(HOOK_CREDITS);
+                            self.credits.drain(..over);
+                        }
+                        with_injected(&mut packets, std::mem::take(&mut self.injected_away));
                     }
-                    if (g == 0 || g == self.sess) && !packets.is_empty() {
+                    if g == self.sess && !packets.is_empty() {
                         self.map.send(&packets)?;
                         self.stats.sent.fetch_add(self.map.bytes_out - self.tx_seen, Relaxed);
                         self.tx_seen = self.map.bytes_out;
@@ -2906,6 +3209,23 @@ impl Session<'_> {
                     self.queue.push(build(0x01A, &action_body(target, index, action)))
                 }
                 NetCommand::Packet { id, body } => self.queue.push(build(id, &body)),
+                // FUN_10093db0: c2s 0x00C ahead of everything the game built in its first pass. One read before this
+                // session's zone-in is the last session's, late.
+                NetCommand::ZoneLoaded if self.zoned && !self.loaded => {
+                    self.loaded = true;
+                    self.queue.insert(0, build(0x00C, &[0u8; 8]));
+                    continue;
+                }
+                NetCommand::ZoneLoaded => continue,
+                NetCommand::Inject(packets) => {
+                    // A replacement for a packet a hook held back takes that packet's gate slot; the rest ask, each
+                    // in its place.
+                    let marked = take_credits(packets, &mut self.credits);
+                    let waiting = self.map.pending() + self.queue.len() + self.injected.len();
+                    let admitted = admit_injected(&mut self.gate, marked, waiting, Instant::now());
+                    self.injected.extend(admitted);
+                    continue;
+                }
                 NetCommand::PacketHeld { id, body } => {
                     // hold asks the gate itself: not again in admit.
                     self.gate.hold(&mut self.queue, build(id, &body), self.map.pending(), Instant::now());
@@ -2986,7 +3306,12 @@ impl Session<'_> {
             let interval = if self.zoned { wanted } else { connect_interval(wanted) };
             (self.wanted, self.base, self.interval) = (wanted, wanted, interval);
         }
-        if self.zoned && self.last_send.elapsed() >= Duration::from_millis(self.interval as u64) {
+        if self.zoned && (self.due || self.last_send.elapsed() >= Duration::from_millis(self.interval as u64)) {
+            // The datagram the 0x00A forces carries the session's own sends alone, also when the zone was loaded
+            // already (a zone-in into the scene we stand in) and NetCommand::ZoneLoaded beat it here.
+            let forced = std::mem::take(&mut self.due);
+            let game = self.loaded && !forced;
+            let parked = park(game, &mut self.queue, &mut self.early);
             let stepped = step_interval(self.interval, self.base, self.map.lag());
             if stepped != self.interval {
                 log::debug!(
@@ -2997,24 +3322,25 @@ impl Session<'_> {
                 );
                 self.interval = stepped;
             }
-            let s = *self.me.lock().unwrap();
-            let mut body = [0u8; 28];
-            for (i, v) in s.pos.iter().enumerate() {
-                body[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-            body[14..16].copy_from_slice(&s.move_time.to_le_bytes());
-            body[16] = s.dir;
-            body[17] = (s.ground_mode as u8) << 2;
-            // FUN_10096c00: @0x16 the current target's ActIndex (FUN_10152f20).
-            body[18..20].copy_from_slice(&s.target.to_le_bytes());
-            if sends_position(&s) {
-                add_position(&mut self.queue, build(0x015, &body), s.moving);
-            }
-            // A batch holding an id a mod hooks goes to the main thread and comes back as SendBatch.
+            let s = *self.me.locked();
+            let body = position_body(&s, self.map.clock.time_now());
+            // A batch holding an id a mod hooks goes to the main thread and comes back as SendBatch; the mods'
+            // injected packets (hooked already) join it then, else they join this one.
+            let injected = if game { std::mem::take(&mut self.injected) } else { Vec::new() };
+            let position = (game && sends_position(&s)).then(|| build(0x015, &body));
             let hooked = self.hooks.load(Ordering::Relaxed) & HOOK_OUT != 0
-                && self.queue.iter().any(|p| self.stats.hooked(true, sub_id(p)));
+                && self.queue.iter().chain(&position).any(|p| self.stats.hooked(true, sub_id(p)));
+            if hooked || self.away_out > 0 {
+                self.injected_away.extend(injected);
+            } else {
+                self.queue.extend(injected);
+            }
+            if let Some(pos) = position {
+                add_position(&mut self.queue, pos, s.moving, self.login.lsb.is_some());
+            }
             if hooked || self.away_out > 0 {
                 self.away_out += 1;
+                self.away_ids.push_back(self.queue.iter().map(|p| sub_id(p)).collect());
                 self.tx.send(NetEvent::RawOut(self.sess, std::mem::take(&mut self.queue)))?;
             } else {
                 if self.hooks.load(Ordering::Relaxed) & HOOK_LAST != 0 {
@@ -3027,6 +3353,9 @@ impl Session<'_> {
                 self.tx_seen = self.map.bytes_out;
             }
             self.queue.clear();
+            if let Some(parked) = parked {
+                self.queue = parked;
+            }
             self.last_send = Instant::now();
             self.publish_waiting();
         }
@@ -3037,6 +3366,44 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A size retail never sent an id at is reported once; an id's own size, and ids not in the table, never.
+    #[test]
+    fn size_drift_once_per_id() {
+        assert!(RETAIL_S2C_SIZES.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(RETAIL_S2C_SIZES.iter().all(|e| e.1 % 4 == 0 && e.1 >= 4 && e.0 < 0x200));
+        assert!(!size_drift(0x118, 999));
+        assert!(!size_drift(0x00A, 260));
+        assert!(size_drift(0x00A, 264));
+        assert!(!size_drift(0x00A, 264));
+        assert!(!size_drift(0x00A, 256));
+    }
+
+    /// The zone-in's datagrams as retail captures have them: c2s 0x011 alone at once, then, the zone loaded, 0x00C
+    /// ahead of the game's first sends (0x061, ...).
+    #[test]
+    fn zone_in_datagrams() {
+        let ids = |q: &[Vec<u8>]| q.iter().map(|p| sub_id(p)).collect::<Vec<_>>();
+        let mut queue = vec![build(0x061, &[0; 4]), build(0x118, &[0; 4])];
+        let mut early = vec![build(0x011, &[2, 0, 0, 0])];
+        let parked = park(false, &mut queue, &mut early);
+        assert_eq!(ids(&queue), [0x011]);
+        assert!(early.is_empty());
+        let mut queue = parked.unwrap();
+        // A later datagram before the load's end carries nothing of the game's.
+        let parked = park(false, &mut queue, &mut early);
+        assert!(queue.is_empty());
+        let mut queue = parked.unwrap();
+        // NetCommand::ZoneLoaded.
+        queue.insert(0, build(0x00C, &[0u8; 8]));
+        assert!(park(true, &mut queue, &mut early).is_none());
+        assert_eq!(ids(&queue), [0x00C, 0x061, 0x118]);
+        // NetCommand::ZoneLoaded ahead of the datagram the 0x00A forces: that one is still 0x011 alone.
+        let mut early = vec![build(0x011, &[2, 0, 0, 0])];
+        let parked = park(false, &mut queue, &mut early);
+        assert_eq!(ids(&queue), [0x011]);
+        assert_eq!(ids(&parked.unwrap()), [0x00C, 0x061, 0x118]);
+    }
 
     /// LoginState by the 0x00A handler's jump table (0x100fb790): only 3, 4 and 5 are returns from PlayOnline.
     #[test]
@@ -3058,6 +3425,16 @@ mod tests {
         assert!(!s.hooked(true, 0x032));
         assert_eq!(sub_id(&[0x32, 0x2e, 9]), 0x032);
         assert_eq!(sub_id(&[0x15, 0x01]), 0x115);
+    }
+
+    #[test]
+    fn chat_typed_latin() {
+        // The language is the process's own (English unless set), so only the English case is run here.
+        assert_eq!(chat_bytes("caf\u{e9} \u{fc}ber?"), b"caf\x85\xc8 \x85\xdbber?");
+        // What Shift-JIS has keeps its Shift-JIS bytes; what neither has is still '?'.
+        assert_eq!(chat_bytes("\u{3042}\u{151}"), b"\x82\xa0?");
+        // A pair is not split at the 150-byte cut.
+        assert_eq!(chat_bytes(&format!("{}\u{e9}", "a".repeat(149))).len(), 149);
     }
 
     /// 0x0B6 is 4 × ceil((len + 0x15) / 4) bytes as retail's: 150 bytes of text give 172, and a NUL ends the text
@@ -3223,8 +3600,8 @@ mod tests {
         assert!(call_gate(&mut m, C2S_FISHING, &s, t0 + Duration::from_millis(1001)));
     }
 
-    /// One rule for the interval: a mod's, then a Send Rate faster than retail's (private servers only), then the
-    /// server's s2c 0x005, then 400. The connect's 5 x stops at retail's 2000.
+    /// One rule for the interval: a mod's, then a Send Rate faster than retail's (both private servers only), then
+    /// the server's s2c 0x005, then 400. The connect's 5 x stops at retail's 2000.
     #[test]
     fn interval_precedence() {
         let s = NetStats::default();
@@ -3238,6 +3615,10 @@ mod tests {
         assert_eq!(wanted_interval(&s, false, None), 400);
         s.send_ms.store(1000, Relaxed);
         assert_eq!(wanted_interval(&s, true, Some(800)), 1000);
+        // PlayOnline: a mod's interval is ignored too, fast or slow.
+        assert_eq!(wanted_interval(&s, false, Some(800)), 800);
+        s.send_ms.store(50, Relaxed);
+        assert_eq!(wanted_interval(&s, false, None), 400);
         assert_eq!((connect_interval(400), connect_interval(100), connect_interval(1000)), (2000, 500, 2000));
     }
 
@@ -3303,25 +3684,74 @@ mod tests {
         assert_eq!(q.len(), 1);
     }
 
-    /// Standing still, a cast or a ranged attack goes after the position, sent twice; moving, or with only other
-    /// packets, the position goes last as retail's.
+    /// On LSB, standing still, a cast or a ranged attack goes after the position, sent twice; moving, or with only
+    /// other packets, the position goes last as retail's. A PlayOnline login always sends retail's order.
     #[test]
     fn position_before_interruptible_actions() {
         let pos = build(0x015, &[0u8; 28]);
         let ids = |q: &[Vec<u8>]| q.iter().map(|p| u16::from_le_bytes([p[0], p[1]]) & 0x1ff).collect::<Vec<_>>();
         let cast = build(0x01A, &action_body(1, 2, 0x03));
         let mut q = vec![cast.clone()];
-        add_position(&mut q, pos.clone(), false);
+        add_position(&mut q, pos.clone(), false, true);
         assert_eq!(ids(&q), [0x015, 0x015, 0x01A]);
+        let mut q = vec![cast.clone()];
+        add_position(&mut q, pos.clone(), false, false);
+        assert_eq!(ids(&q), [0x01A, 0x015]);
         let mut q = vec![build(0x01A, &action_body(1, 2, 0x10))];
-        add_position(&mut q, pos.clone(), false);
+        add_position(&mut q, pos.clone(), false, true);
         assert_eq!(ids(&q), [0x015, 0x015, 0x01A]);
         let mut q = vec![cast];
-        add_position(&mut q, pos.clone(), true);
+        add_position(&mut q, pos.clone(), true, true);
         assert_eq!(ids(&q), [0x01A, 0x015]);
         let mut q = vec![build(0x01A, &action_body(1, 2, 0x02))];
-        add_position(&mut q, pos, false);
+        add_position(&mut q, pos, false, true);
         assert_eq!(ids(&q), [0x01A, 0x015]);
+    }
+
+    /// A hook that holds back the player's item use frees its gate slot for the mod's replacement, once: the
+    /// replacement takes it, a second injection of that id asks the gate.
+    #[test]
+    fn held_back_packets_free_their_slot() {
+        let back = vec![build(0x050, &[0; 4]), build(0x015, &[0; 28])];
+        let mut credits = held_back(&[0x037, 0x050, 0x015], &back);
+        assert_eq!(credits, [0x037]);
+        let marks = |v: Vec<(Vec<u8>, bool)>| v.into_iter().map(|(p, f)| (sub_id(&p), f)).collect::<Vec<_>>();
+        let got = take_credits(vec![build(0x037, &[0; 20]), build(0x037, &[0; 20])], &mut credits);
+        assert_eq!((marks(got), credits.len()), (vec![(0x037, true), (0x037, false)], 0));
+        // A re-sent cast between equips keeps its place.
+        let mut credits = vec![0x01A];
+        let got =
+            take_credits(vec![build(0x050, &[0; 4]), build(0x01A, &[0; 24]), build(0x050, &[0; 4])], &mut credits);
+        assert_eq!(marks(got), [(0x050, false), (0x01A, true), (0x050, false)]);
+    }
+
+    /// At the queue's limit the credited cast keeps its slot: an equip before it is refused, the cast goes.
+    #[test]
+    fn credited_replacement_keeps_its_slot() {
+        let mut gate = SendGate::default();
+        let ids = |v: &[Vec<u8>]| v.iter().map(|p| sub_id(p)).collect::<Vec<_>>();
+        let now = Instant::now();
+        // 19 waiting + the cast's slot: the queue's room (fewer than 21 with the position's) is full for the equip.
+        let marked = vec![(build(0x050, &[0; 4]), false), (build(0x01A, &[0; 24]), true)];
+        assert_eq!(ids(&admit_injected(&mut gate, marked, 19, now)), [0x01A]);
+        // One slot more: both.
+        let marked = vec![(build(0x050, &[0; 4]), false), (build(0x01A, &[0; 24]), true)];
+        assert_eq!(ids(&admit_injected(&mut gate, marked, 18, now)), [0x050, 0x01A]);
+    }
+
+    /// Mods' injected packets go into the timed datagram before its trailing position, never after it.
+    #[test]
+    fn injected_before_position() {
+        let ids = |q: &[Vec<u8>]| q.iter().map(|p| sub_id(p)).collect::<Vec<_>>();
+        let mut q = vec![build(0x01A, &[0; 24]), build(0x015, &[0; 28])];
+        with_injected(&mut q, vec![build(0x050, &[0; 4])]);
+        assert_eq!(ids(&q), [0x01A, 0x050, 0x015]);
+        let mut q = vec![build(0x015, &[0; 28]), build(0x015, &[0; 28]), build(0x01A, &[0; 24])];
+        with_injected(&mut q, vec![build(0x050, &[0; 4])]);
+        assert_eq!(ids(&q), [0x015, 0x015, 0x01A, 0x050]);
+        let mut q = Vec::new();
+        with_injected(&mut q, vec![build(0x050, &[0; 4])]);
+        assert_eq!(ids(&q), [0x050]);
     }
 
     /// s2c 0x009 Data: LSB's /random ("string2 Lnxtest string3 523") and its Para keys.
@@ -3374,6 +3804,16 @@ mod tests {
         assert!(plate(1).hide && !plate(1).asleep);
         assert!(plate(2).asleep && !plate(2).hide);
         assert_eq!(plate(8), plate(0));
+    }
+
+    /// FUN_1009d0f0 0x1009d534: 0x037 Flags3 u32 @0x38 bit 5 is our +0x130 bit 11 (the PvP mark's switch); the 0x00A
+    /// has no such bit and its new entity starts with it clear.
+    #[test]
+    fn pvp_only_flag() {
+        let plate = |f3: u32| self_plate(&sub(0x037, 0x60, &[(0x38, &f3.to_le_bytes())]));
+        assert!(plate(1 << 5).pvp_only && !plate(1 << 4).pvp_only && !plate(1 << 6).pvp_only);
+        let all = sub(0x00A, 0x104, &[(0x18, &[0xff; 4]), (0x20, &[0xff; 4]), (0x24, &[0xff; 4]), (0x28, &[0xff; 4])]);
+        assert!(!zone_in_plate(&all).pvp_only);
     }
 
     /// 0x00E's name rules (asm 0x1009b666..0x1009b7b5) and FUN_100dde40's length.
@@ -3433,6 +3873,46 @@ mod tests {
         assert_eq!(e.name_for(&list), None);
     }
 
+    /// c2s 0x015 as FUN_100983f0 lays it out, and the two mode bits it sends back from an 0x00D's u32 @0x18.
+    #[test]
+    fn position_packet_fields() {
+        let s = SelfState {
+            pos: [1.0, 2.0, 3.0],
+            dir: 0x38,
+            move_time: 8,
+            target: 0x123,
+            modes: (true, false),
+            ground_mode: true,
+            ..Default::default()
+        };
+        let p = build(0x015, &position_body(&s, 0x154a_3b80));
+        assert_eq!(p.len(), 0x20);
+        assert_eq!(p[4..0x10], [0, 0, 0x80, 0x3f, 0, 0, 0, 0x40, 0, 0, 0x40, 0x40]);
+        assert_eq!(p[0x10..], [0, 0, 8, 0, 0x38, 0b101, 0x23, 1, 0x80, 0x3b, 0x4a, 0x15, 0, 0, 0, 0]);
+        let run = SelfState { modes: (false, true), ..Default::default() };
+        assert_eq!(position_body(&run, 0)[17], 0b010);
+        // RunMode is bit 13 and TargetMode bit 14, read only with the position (mask 0x01).
+        let modes = |mask: u8, word: u32| {
+            entity(&sub(0x00D, 0x48, &[(10, &[mask]), (0x18, &word.to_le_bytes())]), EntityKind::Player).modes
+        };
+        assert_eq!(modes(0x1f, 1 << 13), Some((false, true)));
+        assert_eq!(modes(0x01, 1 << 14 | 0x1fff), Some((true, false)));
+        assert_eq!(modes(0x1e, 3 << 13), None);
+        // About us: kept from the full update on, through updates without the position; a despawn ends the mark and
+        // a partial update without it clears them.
+        let own = |mask: u8, known, old| {
+            let word = (3u32 << 13).to_le_bytes();
+            entity(&sub(0x00D, 0x48, &[(10, &[mask]), (0x18, &word)]), EntityKind::Player).own_modes(known, old)
+        };
+        let (off, on) = ((false, false), (true, true));
+        assert_eq!(own(0x01, false, off), (false, off));
+        assert_eq!(own(0x1f, false, off), (true, on));
+        assert_eq!(own(0x01, true, off), (true, on));
+        assert_eq!(own(0x04, true, on), (true, on));
+        assert_eq!(own(0x3f, true, on), (false, on));
+        assert_eq!(own(0x01, false, on), (false, off));
+    }
+
     /// The handlers' index ranges (FUN_1009ceb0 / FUN_1009aad0), and what a reserved actor's 0x00E keeps.
     #[test]
     fn index_ranges_and_reserved_view() {
@@ -3461,6 +3941,12 @@ mod tests {
         assert!(!r.despawn && !r.king && r.mask == 0);
         assert!(r.claim.is_none() && r.hpp.is_none() && r.face.is_none() && r.npc.is_none() && r.mob.is_none());
         assert!(full.reserved(true).pos.is_none());
+        // A player's 0x00D carries +0x188 too (FUN_10099ae0, mask 0x02), but not on a despawn.
+        let pc = |mask: u8| {
+            let p = sub(0x00D, 0x48, &[(8, &0x400u16.to_le_bytes()), (10, &[mask]), (0x2c, &7u32.to_le_bytes())]);
+            entity(&p, EntityKind::Player).claim
+        };
+        assert_eq!((pc(0x02), pc(0x0d), pc(0x22)), (Some(7), None, None));
     }
 
     /// A 0x00E trimmed after its name (0x3c bytes) still gives its model; a trimmed lift (kind 3) its lift data.
@@ -3556,9 +4042,14 @@ mod tests {
     /// c2s 0x015 goes out unless we ride or the control lock is on (FUN_100983f0).
     #[test]
     fn position_gate() {
-        assert!(sends_position(&SelfState::default()));
-        assert!(!sends_position(&SelfState { locked: true, ..Default::default() }));
-        assert!(!sends_position(&SelfState { silent: true, ..Default::default() }));
+        let at = SelfState { pos: [1.0, 0.0, 0.0], ..Default::default() };
+        assert!(sends_position(&at));
+        assert!(!sends_position(&SelfState { locked: true, ..at }));
+        assert!(!sends_position(&SelfState { silent: true, ..at }));
+        assert!(!sends_position(&SelfState { arriving: true, ..at }));
+        // A place that sums to 0 goes unsent (0x10098513).
+        assert!(!sends_position(&SelfState::default()));
+        assert!(!sends_position(&SelfState { pos: [2.0, -0.5, -1.5], ..Default::default() }));
     }
 
     /// GP_CLI_COMMAND_EVENTEND: UniqueNo, EndPara, ActIndex, Mode, EventNum, EventPara.

@@ -63,6 +63,14 @@ pub(super) enum Op {
     CameraDistance(f32),
     /// The camera's pan speed scale, farthest wheel distance, distance while engaged (Some(None) clears it).
     Camera(Option<f32>, Option<f32>, Option<Option<f32>>),
+    /// The camera extras, only those given: true zoom, lock, the offset across / up (screen heights), view reset.
+    CameraExtras {
+        zoom: Option<bool>,
+        lock: Option<bool>,
+        x: Option<f32>,
+        y: Option<f32>,
+        reset: Option<bool>,
+    },
     Sound(audio::Sound),
     /// A message to the same mod in the other clients: (mod, the character it is for, text).
     Ipc(String, Option<String>, String),
@@ -80,6 +88,8 @@ pub(super) enum Op {
     Lobby(lobby::Act),
     /// A mod's recording started (file, frames a second) or stopped (client.record).
     Record(String, Option<(std::path::PathBuf, u32)>),
+    /// Photo mode asked by a mod (render.set_photo and the rest): (mod, request).
+    Photo(String, super::photo::Req),
 }
 
 /// What a mod asked of the game window.
@@ -97,7 +107,7 @@ pub(in crate::client) struct WinReq {
 }
 
 /// The behaviour switches (client.set_option) by name; false for an unknown name or value.
-pub(super) const OPTIONS: [&str; 22] = [
+pub(super) const OPTIONS: [&str; 23] = [
     "macro_palette_delay",
     "ah_result_delay",
     "equipset_delay",
@@ -120,6 +130,29 @@ pub(super) const OPTIONS: [&str; 22] = [
     "ttf_text",
     "stamp_all_lines",
     "synth_amount",
+    "damage_numbers",
+];
+
+/// The switches that change what the server sees from us (what we send, and when): a mod may not move them on a
+/// PlayOnline login, where they stay as the game has them. Commands while K.O., moving through the action locks,
+/// menus kept open past their reach, targets behind scenery, equip sets and cutscenes faster than the game allows,
+/// faster animations (their locks end sooner), no step held for other players, the datagram rate, the synthesis
+/// count (the unattended crafting run), and the hidden state retail keeps back (results before their wait, every
+/// map, monster dots for every job).
+const RETAIL_FIXED: [&str; 13] = [
+    "dead_commands",
+    "move_lock",
+    "menu_reach",
+    "occlusion",
+    "equipset_delay",
+    "cutscene_speed",
+    "animation_rate",
+    "player_collision",
+    "send_interval",
+    "synth_amount",
+    "ah_result_delay",
+    "all_maps",
+    "compass_monsters",
 ];
 
 /// The switches retail has off.
@@ -159,6 +192,7 @@ fn set_option(w: &mut World, name: &str, v: &serde_json::Value) -> bool {
         ("ttf_text", Some(b)) => w.opts.ttf_text = b,
         ("stamp_all_lines", Some(b)) => w.stamp_all_lines = b,
         ("synth_amount", Some(b)) => w.opts.synth_amount = b,
+        ("damage_numbers", Some(b)) => w.effects.set_hide_numbers(!b),
         ("log_slide", Some(b)) => (w.log.anim.instant, w.log2.anim.instant, w.modern_log.anim.instant) = (!b, !b, !b),
         ("cutscene_speed", _) => match v.as_f64() {
             Some(k) => w.opts.cutscene_speed = (k as f32).clamp(1.0, 4.0),
@@ -230,6 +264,7 @@ pub(super) fn option(w: &World, name: &str) -> Option<serde_json::Value> {
         "ttf_text" => json!(w.opts.ttf_text),
         "stamp_all_lines" => json!(w.stamp_all_lines),
         "synth_amount" => json!(w.opts.synth_amount),
+        "damage_numbers" => json!(!w.effects.hide_numbers),
         "log_slide" => json!(!w.log.anim.instant),
         "cutscene_speed" => json!(w.opts.cutscene_speed),
         "animation_rate" => json!(w.opts.anim_rate),
@@ -340,8 +375,16 @@ pub struct Host {
     pub(in crate::client) synth: Vec<input::Synth>,
     /// A mod pressed Enter this frame: a chat line it submits is the mod's, not the player's.
     pub(in crate::client) synth_enter: bool,
+    /// A mod pressed any key this frame: the client's own question (fs.open_folder) takes no keys then.
+    pub(in crate::client) synth_keys: bool,
     /// actions.choose's pick, held until the event's menu takes input (5 s at most).
     pub(in crate::client) choose: Option<(usize, std::time::Instant)>,
+    /// `actions.when_done` handlers waiting on `pending.resolve` (mod id, registry key, ask generation).
+    pub(in crate::client) pending_waiters: Vec<(String, mlua::RegistryKey, u64)>,
+    /// `actions.when_done` with no ask outstanding: fired at the start of the next frame.
+    pub(in crate::client) pending_idle_waiters: Vec<(String, mlua::RegistryKey)>,
+    /// Handlers from this mod phase; split into waiters vs idle after ops run.
+    pub(in crate::client) pending_deferred_when_done: Vec<(String, mlua::RegistryKey)>,
     /// Every loaded mod, for mods.list / call / emit.
     dir: runtime::Shared,
     /// Sounds the mods asked for, for the app's mixer.
@@ -350,6 +393,8 @@ pub struct Host {
     ipc: Option<ipc::Bus>,
     /// The behaviour switches mods set, by name: the mod that set it (put back when it unloads).
     opt_owners: std::collections::BTreeMap<String, String>,
+    /// Options refused on a PlayOnline login (RETAIL_FIXED), logged once each.
+    retail_fixed_told: std::collections::BTreeSet<String>,
     /// Requests for the app after the frame: the window, a screenshot, a clipboard read; and the text read.
     pub(in crate::client) win_reqs: Vec<WinReq>,
     pub(in crate::client) shot: Option<String>,
@@ -472,11 +517,13 @@ struct Snap {
     moon: Option<usize>,
     weather: u16,
     party: Vec<u32>,
-    items: Option<std::collections::BTreeMap<(u8, u8), (u16, u32)>>,
+    /// The bags at an inventory generation (Inventory::slots_gen), shared with the last snapshot while it holds.
+    items: Option<(u64, std::rc::Rc<std::collections::BTreeMap<(u8, u8), (u16, u32)>>)>,
 }
 
 impl Snap {
-    fn of(w: &World, items: bool) -> Self {
+    /// `prev`'s bags are kept while the inventory is unchanged (a clone of every bag each frame, before).
+    fn of(w: &World, items: bool, prev: Option<&Snap>) -> Self {
         let clock = w.clock.map(|_| crate::dat::msgfmt::VanaParts::of(super::vana_now(w)));
         let mut buffs: Vec<u16> = w.buffs.iter().copied().filter(|&b| b != 0xffff).collect();
         buffs.sort_unstable();
@@ -490,9 +537,20 @@ impl Snap {
             weekday: clock.as_ref().map(|p| p.weekday),
             moon: clock.as_ref().map(|p| p.phase),
             weather: w.weather,
-            party: w.party.slots().slots.iter().flatten().map(|m| m.id).collect(),
-            items: items.then(|| w.inv.slots.clone()),
+            party: api::party_slots(w).slots.iter().flatten().map(|m| m.id).collect(),
+            items: items.then(|| bags(&w.inv, prev)),
         }
+    }
+}
+
+/// The bags for a snapshot: `prev`'s copy while the inventory's generation is the same.
+fn bags(
+    inv: &super::items::Inventory,
+    prev: Option<&Snap>,
+) -> (u64, std::rc::Rc<std::collections::BTreeMap<(u8, u8), (u16, u32)>>) {
+    match prev.and_then(|p| p.items.as_ref()) {
+        Some((g, m)) if *g == inv.slots_gen => (*g, m.clone()),
+        _ => (inv.slots_gen, std::rc::Rc::new(inv.slots.clone())),
     }
 }
 
@@ -562,8 +620,10 @@ fn changes(a: &Snap, b: &Snap) -> Vec<(&'static str, Vec<serde_json::Value>)> {
     if a.party != b.party {
         out.push(("party_change", vec![]));
     }
-    if let (Some(o), Some(n)) = (&a.items, &b.items) {
-        for (&(bag, slot), &(id, count)) in n {
+    if let (Some((og, o)), Some((ng, n))) = (&a.items, &b.items)
+        && og != ng
+    {
+        for (&(bag, slot), &(id, count)) in n.iter() {
             match o.get(&(bag, slot)) {
                 Some(&(oid, ocount)) if oid == id && ocount == count => {}
                 Some(&(oid, ocount)) if oid == id => {
@@ -576,7 +636,7 @@ fn changes(a: &Snap, b: &Snap) -> Vec<(&'static str, Vec<serde_json::Value>)> {
                 None => out.push(("item_add", vec![bag.into(), slot.into(), id.into(), count.into()])),
             }
         }
-        for (&(bag, slot), &(id, count)) in o {
+        for (&(bag, slot), &(id, count)) in o.iter() {
             if !n.contains_key(&(bag, slot)) {
                 out.push(("item_remove", vec![bag.into(), slot.into(), id.into(), count.into()]));
             }
@@ -637,6 +697,19 @@ impl Host {
         }
     }
 
+    /// The mods' `event_start` (a Lua API of ours; retail has no such thing): an event (cutscene, NPC talk) is loaded
+    /// and its script begins, so game.event() is non-nil from now. `id`, `zone` and `actor` are the start packet's
+    /// EventPara, EventNum and UniqueNo (s2c 0x032 / 0x033 / 0x034, or the 0x00A's for a zone-in event).
+    pub fn event_start(&mut self, id: u16, zone: u16, actor: u32) {
+        self.raise("event_start", vec![id.into(), zone.into(), actor.into()]);
+    }
+
+    /// The mods' `event_end` (ours, as `event_start`): the event that started is over. `cancelled`: it did not reach
+    /// its own end (cancelled by the server or the player, or dropped by a zone change or logout).
+    pub fn event_end(&mut self, id: u16, zone: u16, cancelled: bool) {
+        self.raise("event_end", vec![id.into(), zone.into(), cancelled.into()]);
+    }
+
     /// The running mods' text commands by name, each with its mod's name and its `[commands]` usage and help (none
     /// declared: one bare form), then //mods and /lua; a name two mods register is the first loaded's.
     pub fn command_list(&self) -> Vec<CmdInfo> {
@@ -695,14 +768,19 @@ impl Host {
             .map(|m| m.name)
     }
 
-    /// Whether a typed line is for the mods: //anything, /lua, or a mod's registered /command.
+    /// The running mod whose command `name` (lowercase, no slash) is: the first loaded that registered it.
+    fn command_owner(&self, name: &str) -> Option<&Vm> {
+        self.vms.iter().find(|v| v.suspended.is_none() && v.st.borrow().commands.iter().any(|(n, _)| *n == name))
+    }
+
+    /// Whether a typed line is for the mods: //anything, /lua, or a mod's registered /command unless a game command
+    /// or one of the client's own has that name (retail's and ours win with one slash).
     pub fn takes(&self, line: &str) -> bool {
         if line.starts_with("//") {
             return true;
         }
         let first = line.trim_start_matches('/').split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-        first == "lua"
-            || self.vms.iter().any(|v| v.suspended.is_none() && v.st.borrow().commands.iter().any(|(n, _)| *n == first))
+        first == "lua" || !super::textcmd::is_reserved(&first) && self.command_owner(&first).is_some()
     }
 
     /// The number the next printed line gets (the Mods window's Run notes it).
@@ -717,7 +795,8 @@ impl Host {
 
     /// A line the player typed (the chat line or a macro): the only source that may run /lua.
     pub fn type_line(&mut self, line: &str) {
-        self.typed.push((line.to_string(), From::Player));
+        // A mod reads a typed letter as its letter, not as the chat line's pair (font::typed_char).
+        self.typed.push((crate::dat::font::latin_text(line), From::Player));
     }
 
     /// The character's storage file; none in the lobby.
@@ -739,8 +818,9 @@ impl Host {
         dir: PathBuf,
         src: vm::Source,
     ) -> Result<(), String> {
-        if let Some(n) = m.commands.keys().find(|n| super::textcmd::is_game_command(&n.to_ascii_lowercase())) {
-            return Err(format!("{}: [commands.{n}]: /{n} is a game command; give yours another name", m.id));
+        // A game command's (or the client's own) name: the mod still loads, its command is //name only (takes).
+        for n in m.commands.keys().filter(|n| super::textcmd::is_reserved(&n.to_ascii_lowercase())) {
+            log::warn!("{}: [commands.{n}]: /{n} is a game or client command: the mod's is //{n} only", m.id);
         }
         if self.vms.iter().any(|v| v.manifest.id == m.id) {
             return Err(format!("{} is already loaded", m.id));
@@ -770,6 +850,7 @@ impl Host {
         vm.st.borrow_mut().char_file = Self::char_file(w);
         vm.st.borrow_mut().settings = settings;
         vm.st.borrow_mut().granted = granted;
+        vm.st.borrow_mut().retail_bot = api::RETAIL_LOCKED_MODS.contains(&vm.manifest.id.as_str());
         if !missing.is_empty() {
             let id = vm.manifest.id.clone();
             vm.st.borrow_mut().notices.push(format!(
@@ -805,8 +886,16 @@ impl Host {
         Ok(())
     }
 
+    fn drop_pending_for_mod(&mut self, mod_id: &str) {
+        self.pending_waiters.retain(|(id, _, _)| id != mod_id);
+        self.pending_idle_waiters.retain(|(id, _)| id != mod_id);
+        self.pending_deferred_when_done.retain(|(id, _)| id != mod_id);
+    }
+
     /// Sends `unload`, saves its storage and drops the VM.
     fn unload(&mut self, w: Option<&World>, k: usize) {
+        let mod_id = self.vms[k].manifest.id.clone();
+        self.drop_pending_for_mod(&mod_id);
         let vm = self.vms.remove(k);
         self.dir.borrow_mut().mods.retain(|m| m.id != vm.manifest.id);
         if self.music.as_ref().is_some_and(|m| m.0 == vm.manifest.id) {
@@ -996,8 +1085,16 @@ impl Host {
     /// Logout: `logout` to every mod, `unload` to all but the lobby mods, storage saved; the lobby mods keep
     /// running without the character's storage.
     pub fn stop(&mut self, w: &World) {
+        // An event whose script still runs ends for the mods first (the queue below is dropped undelivered): each
+        // event_start has its event_end.
+        let running = super::event::running(w);
         for vm in &self.vms {
-            lend(vm, w, |vm| vm.emit("logout", ()));
+            lend(vm, w, |vm| {
+                if let Some((id, zone)) = running {
+                    vm.emit("event_end", (id, zone, true));
+                }
+                vm.emit("logout", ());
+            });
         }
         while let Some(k) = self.vms.iter().position(|v| !v.manifest.lobby) {
             self.unload(Some(w), k);
@@ -1271,12 +1368,84 @@ fn emit_mod_events(vm: &Vm, events: &[(String, &'static str, Vec<serde_json::Val
     }
 }
 
+fn vm_for_mod<'a>(vms: &'a [Vm], mod_id: &str) -> Option<&'a Vm> {
+    vms.iter().find(|v| v.manifest.id == mod_id)
+}
+
+fn fire_pending_idle_waiters(w: &mut World) {
+    let waiters = std::mem::take(&mut w.lua.pending_idle_waiters);
+    let mut leftover = Vec::new();
+    for (mod_id, key) in waiters {
+        let Some(vm) = vm_for_mod(&w.lua.vms, &mod_id) else { continue };
+        if vm.suspended.is_some() {
+            leftover.push((mod_id, key));
+            continue;
+        }
+        lend(vm, w, |vm| {
+            let t = match super::pending::Tracker::idle_table(&vm.lua) {
+                Ok(t) => t,
+                Err(e) => {
+                    log::warn!("lua: pending when_done (idle): {e}");
+                    return;
+                }
+            };
+            let Ok(f) = vm.lua.registry_value::<mlua::Function>(&key) else { return };
+            vm.call(f, t);
+        });
+    }
+    w.lua.pending_idle_waiters = leftover;
+}
+
+fn fire_pending_when_done(w: &mut World) {
+    if !w.pending_action.has_ended() {
+        return;
+    }
+    let ended = w.pending_action.take_ended();
+    let waiters = std::mem::take(&mut w.lua.pending_waiters);
+    let mut leftover = Vec::new();
+    for (mod_id, key, serial) in waiters {
+        let Some((_, r)) = ended.iter().find(|(s, _)| *s == serial) else {
+            leftover.push((mod_id, key, serial));
+            continue;
+        };
+        let Some(vm) = vm_for_mod(&w.lua.vms, &mod_id) else { continue };
+        lend(vm, w, |vm| {
+            let t = match super::pending::Tracker::result_table(&vm.lua, r) {
+                Ok(t) => t,
+                Err(e) => {
+                    log::warn!("lua: pending when_done: {e}");
+                    return;
+                }
+            };
+            let Ok(f) = vm.lua.registry_value::<mlua::Function>(&key) else { return };
+            vm.call(f, t);
+        });
+    }
+    w.lua.pending_waiters = leftover;
+}
+
 pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     if !w.lua.opt_owners.is_empty() {
         release_options(w);
     }
+    if w.photo.is_some() {
+        let running = w.lua.vms.iter().filter(|v| v.suspended.is_none()).map(|v| v.manifest.id.clone()).collect();
+        super::photo::release(w, &running);
+    }
+    fire_pending_idle_waiters(w);
+    let now = std::time::Instant::now();
+    w.pending_action.tick(now);
+    fire_pending_when_done(w);
     let mut host = Host::park(&mut w.lua);
     host.gu = gu.map(|g| g as *const _);
+    // Who binds what, for binds.users: every running mod's binds.
+    let all: Vec<(String, input::Combo)> = host
+        .vms
+        .iter()
+        .filter(|v| v.suspended.is_none())
+        .flat_map(|v| v.st.borrow().binds.iter().map(|b| (v.manifest.id.clone(), b.combo)).collect::<Vec<_>>())
+        .collect();
+    host.info.borrow_mut().all_binds = all;
     if !host.started {
         // Mods start with our character's state in: in a zone, our vitals known (or 5 s on, whatever came).
         let waited = *host.start_wait.get_or_insert_with(std::time::Instant::now);
@@ -1293,7 +1462,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     }
     // The derived change events (items only while someone listens: the bags are big).
     let items = host.vms.iter().any(|v| ["item_add", "item_remove", "item_change"].iter().any(|e| v.has_handler(e)));
-    let snap = Snap::of(w, items);
+    let snap = Snap::of(w, items, host.prev.as_ref());
     if let Some(prev) = &host.prev {
         let found = changes(prev, &snap);
         host.events.extend(found);
@@ -1339,10 +1508,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
                 continue;
             }
             let input = !matches!(from, From::Mod { input: false, .. });
-            let owner = host
-                .vms
-                .iter()
-                .find(|v| v.suspended.is_none() && v.st.borrow().commands.iter().any(|(n, _)| *n == name));
+            let owner = host.command_owner(&name);
             match owner {
                 Some(vm) => lend(vm, w, |vm| {
                     let f = vm
@@ -1468,6 +1634,11 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
                 }
             });
         }
+        for vm in host.vms.iter() {
+            let mod_id = vm.manifest.id.clone();
+            let keys = std::mem::take(&mut vm.st.borrow_mut().when_done);
+            host.pending_deferred_when_done.extend(keys.into_iter().map(|k| (mod_id.clone(), k)));
+        }
     }
     for vm in &host.vms {
         vm.lua.remove_app_data::<api::GuRef>();
@@ -1510,19 +1681,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         }
     }
     host.return_focus();
-    // A window opened this phase takes the focus from every other (not from an open modal one, unless modal itself).
-    let wanted: Option<(usize, String)> =
-        host.vms.iter().enumerate().find_map(|(k, v)| v.st.borrow_mut().focus_request.take().map(|id| (k, id)));
-    let held = host.modal().is_some();
-    let wanted =
-        wanted.filter(|(k, id)| !held || host.vms[*k].st.borrow().windows.iter().any(|w| w.id == *id && w.modal));
-    if let Some((k, id)) = wanted {
-        for (j, vm) in host.vms.iter().enumerate() {
-            for win in vm.st.borrow_mut().windows.iter_mut() {
-                win.focus = j == k && win.id == id && win.open;
-            }
-        }
-    }
+    host.grant_focus();
     let dirty = std::mem::take(&mut host.filters_dirty)
         | host.vms.iter().fold(false, |d, v| d | std::mem::take(&mut v.st.borrow_mut().filters_dirty));
     if dirty {
@@ -1552,6 +1711,14 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     for op in ops {
         apply(w, gu, op);
     }
+    for (mod_id, key) in std::mem::take(&mut w.lua.pending_deferred_when_done) {
+        if let Some(serial) = w.pending_action.waiting_gen() {
+            w.lua.pending_waiters.push((mod_id, key, serial));
+        } else {
+            w.lua.pending_idle_waiters.push((mod_id, key));
+        }
+    }
+    fire_pending_when_done(w);
     actions::choose_pending(w);
     for line in bind_lines {
         run_line(w, &line, super::textcmd::Mode::Typed, From::Bind { mods: false });
@@ -1563,7 +1730,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     }
     if w.lua.vms.iter().any(|v| !v.st.borrow().inject_out.is_empty()) {
         let out = packets_out(w, Vec::new());
-        let _ = w.net.commands.send(super::net::NetCommand::SendBatch(0, out));
+        let _ = w.net.commands.send(super::net::NetCommand::Inject(out));
     }
 }
 
@@ -1611,9 +1778,12 @@ pub(super) fn controls_mods(line: &str) -> bool {
 pub(super) fn run_line(w: &mut World, line: &str, mode: super::textcmd::Mode, from: From) {
     let line = line.trim();
     if line.starts_with('/') && w.lua.takes(line) {
-        w.lua.typed.push((line.to_string(), from));
+        w.lua.typed.push((crate::dat::font::latin_text(line), from));
     } else {
+        // A mod's own line, not one it runs on the player's input (a saved key bind, a click): see World.mod_line.
+        let mod_line = std::mem::replace(&mut w.mod_line, matches!(from, From::Mod { input: false, .. }));
         super::textcmd::run(w, line, mode);
+        w.mod_line = mod_line;
     }
 }
 
@@ -1745,6 +1915,12 @@ fn apply(w: &mut World, gu: Option<&super::game_ui::GameUi>, op: Op) {
         Op::Shot(name) => w.lua.shot = Some(name),
         Op::Paste => w.lua.paste_wanted = true,
         Op::Option(mod_id, name, v) => {
+            if w.playonline && RETAIL_FIXED.contains(&name.as_str()) {
+                if w.lua.retail_fixed_told.insert(name.clone()) {
+                    log::info!("{mod_id}: client option {name} stays as the game has it on a PlayOnline login");
+                }
+                return;
+            }
             // The minimap's zoom stays as the wheel's does, the maps' opacity as the player set it; the rest go back
             // when the mod unloads.
             if set_option(w, &name, &v) && !["minimap_span", "map_opacity"].contains(&name.as_str()) {
@@ -1757,6 +1933,8 @@ fn apply(w: &mut World, gu: Option<&super::game_ui::GameUi>, op: Op) {
         Op::Record(m, r) => w.lua.record_req = Some((m, r)),
         Op::CameraDistance(k) => super::camera::set_distance(w, k),
         Op::Camera(speed, max, battle) => super::camera::set_mod(w, speed, max, battle),
+        Op::CameraExtras { zoom, lock, x, y, reset } => super::camera::set_extras(w, zoom, lock, x, y, reset),
+        Op::Photo(mod_id, req) => super::photo::apply(w, &mod_id, req),
         Op::Sound(s) => w.lua.sounds.push(s),
         Op::Music(mod_id, m) => {
             let now = m.map(|m| (mod_id.clone(), m));
@@ -1777,7 +1955,7 @@ fn apply(w: &mut World, gu: Option<&super::game_ui::GameUi>, op: Op) {
             }
         }
         Op::Line { text, open: true } => {
-            (w.chat_input, w.chat_caret, w.chat_anchor) = (text, None, None);
+            (w.chat_input, w.chat_caret, w.chat_anchor) = (crate::dat::font::typed_text(&text), None, None);
             w.typing = true;
         }
         Op::Line { open: false, .. } => {
@@ -1793,13 +1971,20 @@ pub(super) fn world_shapes(w: &World) -> [Vec<crate::render::LineVertex>; 2] {
 }
 
 /// The mods' HUD elements, under the windows (world_hud).
+/// The HUD elements drawn over the windows (`top`), after the classic UI's windows.
+pub(super) fn draw_hud_top(gu: &mut super::game_ui::GameUi, w: &World) {
+    if !w.modern && w.lua.started && !w.lua.all_hidden.get() {
+        hud::draw(gu, w, true);
+    }
+}
+
 pub(super) fn draw_hud(gu: &mut super::game_ui::GameUi, w: &World) {
     if !w.modern {
         w.lua.set_modern_scale(None);
     }
     if w.lua.started && !w.lua.all_hidden.get() {
         draw::draw_overlay(gu, w);
-        hud::draw(gu, w);
+        hud::draw(gu, w, false);
     } else {
         w.lua.info.borrow_mut().hud_rects.clear();
     }
@@ -1884,12 +2069,16 @@ impl Host {
     }
 
     /// The open edge window standing in for a built-in panel (the newest mod's).
-    pub(in crate::client) fn edge_panel(&self, panel: &str) -> Option<window::Window> {
+    pub(in crate::client) fn edge_panel(&self, panel: &str) -> Option<std::rc::Rc<window::Window>> {
         if self.all_hidden.get() {
             return None;
         }
         self.vms.iter().rev().filter(|v| v.suspended.is_none()).find_map(|v| {
-            v.st.borrow().windows.iter().find(|w| w.open && w.edge && w.panel.as_deref() == Some(panel)).cloned()
+            v.st.borrow()
+                .windows
+                .iter()
+                .find(|w| w.open && w.edge && w.panel.as_deref() == Some(panel))
+                .map(|w| w.snapshot())
         })
     }
 
@@ -1985,8 +2174,13 @@ impl Host {
     }
 
     /// The tooltip of the mod HUD element under the pointer: (title, text, seconds there).
-    pub(in crate::client) fn hud_tip(&self) -> Option<(String, String, f32)> {
+    pub(in crate::client) fn hud_tip(&self) -> Option<(String, String, Option<window::Icon>, f32)> {
         hud::tip(self)
+    }
+
+    /// Each running mod's id and description (its mod.toml's), for the layout editor.
+    pub(in crate::client) fn descriptions(&self) -> Vec<(String, String)> {
+        self.vms.iter().map(|vm| (vm.manifest.id.clone(), vm.manifest.description.clone())).collect()
     }
 
     /// Whether a mod hid a native HUD piece (ui.native.hide).
@@ -2092,6 +2286,11 @@ impl Host {
         self.info.borrow_mut().native_rooms.extend(rooms);
     }
 
+    /// The modern party and alliance windows' member rows drawn this frame (ui.native.party_rows).
+    pub(in crate::client) fn set_party_rows(&self, rows: Vec<(String, usize, String, [f32; 4])>) {
+        self.info.borrow_mut().party_rows = rows;
+    }
+
     /// The mods' look for the modern UI, when it changed since version `seen`.
     pub(in crate::client) fn skin_since(&self, seen: u64) -> Option<skin::Skin> {
         let f = self.info.borrow();
@@ -2120,6 +2319,11 @@ impl Host {
     /// Whether the pointer is over a modern panel (egui's), which the HUD under it then leaves alone.
     pub(in crate::client) fn set_over_ui(&self, over: bool) {
         self.input.borrow_mut().over_ui = over;
+    }
+
+    /// Whether a game window or a classic mod window covers the HUD under the pointer (the classic UI).
+    pub(in crate::client) fn set_hud_covered(&self, on: bool) {
+        self.input.borrow_mut().hud_covered = on;
     }
 }
 
@@ -2243,6 +2447,29 @@ fn install_stubs(root: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The item events diff the bags only when the inventory changed; an unchanged inventory shares the last copy.
+    #[test]
+    fn item_events_copy_bags_only_on_change() {
+        let mut inv = crate::client::items::Inventory::default();
+        inv.set(0, 1, 4096, 3);
+        let snap = |inv: &crate::client::items::Inventory, prev: Option<&Snap>| Snap {
+            items: Some(bags(inv, prev)),
+            ..Default::default()
+        };
+        let a = snap(&inv, None);
+        let b = snap(&inv, Some(&a));
+        assert!(std::rc::Rc::ptr_eq(&a.items.as_ref().unwrap().1, &b.items.as_ref().unwrap().1));
+        assert!(changes(&a, &b).is_empty());
+        inv.count(0, 1, 5);
+        inv.set(0, 2, 4097, 1);
+        let c = snap(&inv, Some(&b));
+        let names: Vec<_> = changes(&b, &c).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["item_change", "item_add"]);
+        // A fresh inventory (a zone or a log-out) never reuses a generation.
+        let fresh = crate::client::items::Inventory::default();
+        assert_ne!(fresh.slots_gen, inv.slots_gen);
+    }
 
     /// The repository's mods (assets/mods), each a folder.
     fn repo_mods() -> Vec<PathBuf> {
@@ -2391,6 +2618,126 @@ mod tests {
         lua.globals().set("TEST", t)
     }
 
+    /// A mod command named as one of the client's own one-slash commands registers (the mod loads) and answers to
+    /// //name only: /name stays the client's (retail's commands the same way, from the DLL's table).
+    #[test]
+    fn reserved_names_stay_one_slash() {
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(r#"commands.register("favs", function() end); commands.register("/Where", function() end)"#)
+            .exec()
+            .unwrap();
+        assert!(vm.lua.load(r#"commands.register("lua", function() end)"#).exec().is_err());
+        assert!(vm.lua.load(r#"return commands.is_game("/favs") and commands.is_game("lua")"#).eval::<bool>().unwrap());
+        let mut host = Host::default();
+        host.vms.push(vm);
+        // The // line reaches the mod's handler: the dispatch finds its owner by the name after the slashes.
+        assert!(host.takes("//favs on") && host.command_owner("favs").is_some());
+        assert!(!host.takes("/favs") && !host.takes("/FAVS on"));
+        assert!(host.takes("/where") && host.takes("//where") && host.takes("/lua list") && !host.takes("/nothing"));
+        if super::super::textcmd::is_game_command("ma") {
+            host.vms[0].lua.load(r#"commands.register("ma", function() end)"#).exec().unwrap();
+            assert!(host.takes("//ma") && host.command_owner("ma").is_some() && !host.takes("/ma \"Cure\" <me>"));
+        }
+    }
+
+    /// A host with one mod "t" holding `wins`, on a 1000 x 800 screen.
+    fn classic_host(wins: Vec<window::Window>) -> Host {
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        vm.st.borrow_mut().windows = wins.into_iter().map(Into::into).collect();
+        let mut host = Host::default();
+        {
+            let mut f = host.info.borrow_mut();
+            (f.window, f.k) = ([1000.0, 800.0], (1.0, 1.0));
+        }
+        host.vms.push(vm);
+        host
+    }
+
+    fn classic_win(id: &str, hud: bool, place: Option<(f32, f32)>) -> window::Window {
+        let mut win = window::Window::new(id);
+        (win.open, win.hud, win.place) = (true, hud, place);
+        win
+    }
+
+    /// The classic UI draws and routes the HUD layer's windows first, then the other windows, modal and anchored
+    /// ones last, whatever order the mod opened them in.
+    #[test]
+    fn classic_places_hud_layer_first() {
+        let mut modal = classic_win("modal", false, None);
+        modal.modal = true;
+        let mut popup = classic_win("popup", false, None);
+        popup.anchor = Some((10.0, 10.0));
+        let mut hidden = classic_win("closed", true, Some((0.0, 0.0)));
+        hidden.open = false;
+        let host = classic_host(vec![
+            modal,
+            classic_win("manager", false, Some((50.0, 50.0))),
+            popup,
+            classic_win("edge", true, Some((0.0, 0.0))),
+            hidden,
+            classic_win("cascade", false, None),
+        ]);
+        let ids: Vec<_> = classic_places(&host).into_iter().map(|(_, id, _, _)| id).collect();
+        assert_eq!(ids, ["edge", "manager", "cascade", "modal", "popup"]);
+        host.all_hidden.set(true);
+        assert!(classic_places(&host).is_empty());
+    }
+
+    /// Under a rect of World::over_mod_hud a HUD-layer window takes no pointer, unless a press or a drag on it
+    /// already holds it; the other windows are drawn over the game's and keep it.
+    #[test]
+    fn pointer_places_under_game_windows() {
+        let host = classic_host(vec![
+            classic_win("edge", true, Some((0.0, 0.0))),
+            classic_win("manager", false, Some((0.0, 0.0))),
+        ]);
+        let ids = |over: &[[f32; 4]], p| -> Vec<String> {
+            pointer_places(&host, over, p).into_iter().map(|(_, id, _, _)| id).collect()
+        };
+        let over = [[0.0, 0.0, 100.0, 100.0]];
+        assert_eq!(ids(&over, (50.0, 50.0)), ["manager"]);
+        assert_eq!(ids(&over, (150.0, 150.0)), ["edge", "manager"]);
+        assert_eq!(ids(&[], (50.0, 50.0)), ["edge", "manager"]);
+        host.vms[0].st.borrow_mut().windows[0].press = Some((0, 1.0, 1.0));
+        assert_eq!(ids(&over, (50.0, 50.0)), ["edge", "manager"]);
+        host.vms[0].st.borrow_mut().windows[0].press = None;
+        host.vms[0].st.borrow_mut().windows[0].drag = Some((0, 1.0, 1.0));
+        assert_eq!(ids(&over, (50.0, 50.0)), ["edge", "manager"]);
+    }
+
+    /// A press or a drag holds the pointer only on a window pointer_classic reaches and so can end: not a suspended
+    /// mod's, nor a panel's (the Timers' dock), nor any while the mods' windows are hidden.
+    #[test]
+    fn holds_pointer_only_routed_windows() {
+        let mut win = classic_win("w", false, None);
+        win.drag = Some((0, 1.0, 1.0));
+        let mut host = classic_host(vec![win]);
+        assert!(holds_pointer(&host));
+        host.all_hidden.set(true);
+        assert!(!holds_pointer(&host));
+        host.all_hidden.set(false);
+        host.vms[0].st.borrow_mut().windows[0].panel = Some("p".into());
+        assert!(!holds_pointer(&host));
+        host.vms[0].st.borrow_mut().windows[0].panel = None;
+        host.vms[0].suspended = Some("errors".into());
+        assert!(!holds_pointer(&host));
+        host.vms[0].suspended = None;
+        host.vms[0].st.borrow_mut().windows[0].open = false;
+        assert!(!holds_pointer(&host));
+    }
+
     /// The stand-in parked in `World::lua` while the host runs the mods answers the World's queries from the mods'
     /// states as they are now (the macro gate read by game.info().macros from a pad filter). A throwaway mod: the
     /// host saves its storage when it drops.
@@ -2404,7 +2751,7 @@ mod tests {
         .unwrap();
         let mut win = window::Window::new("w");
         (win.open, win.focus) = (true, true);
-        vm.st.borrow_mut().windows.push(win);
+        vm.st.borrow_mut().windows.push(win.into());
         let mut slot = Host::default();
         slot.vms.push(vm);
         assert!(slot.focused());
@@ -2554,6 +2901,46 @@ mod tests {
         assert!(p("{ name = \"a\", type = \"enum\", options = [\"b\"] }").is_ok());
         assert!(p("{ name = \"a\", type = \"enum\" }").is_err());
         assert!(p("{ name = \"a\", type = \"thing\" }").is_err());
+    }
+
+    /// A granted ui.open (or prompt) raises the window in the modern UI, a repeat open again; take_raise answers once
+    /// per grant. A focus change alone (a hover over a canvas, a click) raises nothing, nor does an open refused while
+    /// a modal prompt is up.
+    #[test]
+    fn ui_open_asks_for_raise() {
+        let vm = Vm::new(
+            manifest::Manifest { id: "m".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(r#"ui.window("a", { title = "A", elements = {} }); ui.window("h", { title = "H", hud = true, elements = {} })"#)
+            .exec()
+            .unwrap();
+        let mut host = Host::default();
+        host.vms.push(vm);
+        assert!(!host.take_raise("m", "a"));
+        host.vms[0].lua.load(r#"ui.open("h"); ui.open("a")"#).exec().unwrap();
+        assert!(!host.take_raise("m", "a"), "nothing before the focus is granted");
+        host.grant_focus();
+        assert!(host.take_raise("m", "a") && !host.take_raise("m", "a"), "once per grant");
+        assert!(!host.take_raise("m", "h"), "a HUD window takes no keys and is not raised");
+        // the focus moving to it (a hover, a click) is no ask
+        host.vms[0].st.borrow_mut().windows[0].focus = true;
+        assert!(!host.take_raise("m", "a"));
+        // a repeat open of an open window asks again
+        host.vms[0].lua.load(r#"ui.open("a")"#).exec().unwrap();
+        host.grant_focus();
+        assert!(host.take_raise("m", "a") && !host.take_raise("x", "a"));
+        // a modal prompt up: an open of another window is refused, and that window is not raised over it
+        host.vms[0].lua.load(r#"ui.prompt("Sure?", function() end)"#).exec().unwrap();
+        host.grant_focus();
+        assert!(host.take_raise("m", "__prompt"), "the prompt itself is raised");
+        host.vms[0].lua.load(r#"ui.open("a")"#).exec().unwrap();
+        host.grant_focus();
+        assert!(!host.take_raise("m", "a"), "refused: not raised over the prompt");
     }
 
     /// A wait_until test that never returns runs out of its budget instead of freezing the frame.
@@ -2760,6 +3147,54 @@ mod tests {
         assert_eq!(host.vms[0].lua.globals().get::<String>("RAN").unwrap(), "opacity=0.55");
     }
 
+    /// event_start / event_end: dropped until the world's mods have started, then queued in order with the start
+    /// packet's ids, and a handler gets them as (id, zone, actor) and (id, zone, cancelled).
+    #[test]
+    fn event_start_and_end_reach_the_mods() {
+        let mut host = Host::default();
+        host.event_start(0x5dc, 257, 0x0110_108e);
+        host.event_end(0x5dc, 257, false);
+        assert!(host.events.is_empty());
+        host.started = true;
+        host.event_start(0x5dc, 257, 0x0110_108e);
+        host.event_end(0x5dc, 257, true);
+        assert_eq!(
+            host.events,
+            vec![
+                ("event_start", vec![serde_json::json!(0x5dc), serde_json::json!(257), serde_json::json!(0x0110_108e)]),
+                ("event_end", vec![serde_json::json!(0x5dc), serde_json::json!(257), serde_json::json!(true)]),
+            ]
+        );
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(
+                r#"
+                SEEN = {}
+                events.on("event_start", function(id, zone, actor)
+                  SEEN[#SEEN + 1] = ("start %d %d %d"):format(id, zone, actor)
+                end)
+                events.on("event_end", function(id, zone, cancelled)
+                  SEEN[#SEEN + 1] = ("end %d %d %s"):format(id, zone, tostring(cancelled))
+                end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        // The mod phase's delivery (`frame`).
+        for (name, args) in std::mem::take(&mut host.events) {
+            let vals: Vec<mlua::Value> = args.iter().map(|a| api::to_lua(&vm.lua, a).unwrap()).collect();
+            vm.emit(name, mlua::MultiValue::from_iter(vals));
+        }
+        let seen: Vec<String> = vm.lua.globals().get("SEEN").unwrap();
+        assert_eq!(seen, vec!["start 1500 257 17830030", "end 1500 257 true"]);
+    }
+
     /// hud.portrait: its actor is wanted once however many show it, a later entity moves it, none is an error.
     #[test]
     fn hud_portraits() {
@@ -2862,6 +3297,18 @@ mod tests {
             (ev[1].1["dx"].as_i64(), ev[2].1["over"].as_str(), ev[3].1["from"].as_str()),
             (Some(18), Some("b"), Some("a"))
         );
+        // Released where a window covers the HUD: the drag ends on nothing, and nothing under it gets a drop.
+        host.set_hud_covered(true);
+        at(&mut host, 5.0);
+        assert!(input::hud_press(&mut host, Left));
+        for x in [12.0, 18.0, 25.0] {
+            at(&mut host, x);
+        }
+        input::hud_release(&mut host, Left);
+        let ev = take(&mut host);
+        assert_eq!(kinds(&ev), ["a drag_start", "a drag", "a drag_end"]);
+        assert!(ev[2].1["over"].is_null());
+        host.set_hud_covered(false);
         // Nothing under the pointer is pressed there.
         at(&mut host, 15.0);
         assert!(!input::hud_press(&mut host, Left));
@@ -3324,6 +3771,49 @@ mod tests {
         assert!(e.to_string().contains("suspended"), "{e}");
     }
 
+    /// mods.caller(): the calling mod's id inside an offered function, nil outside, and back to the outer caller
+    /// after a nested call into the same mod (also one that failed).
+    #[test]
+    fn mods_caller_names_the_calling_mod() {
+        let dir: runtime::Shared = Default::default();
+        let new = |id: &str| {
+            let m = manifest::Manifest { id: id.into(), ..Default::default() };
+            let vm = Vm::new(m, PathBuf::from("."), vm::Source::Dir(PathBuf::from("."))).unwrap();
+            vm.lua.set_app_data(dir.clone());
+            api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+            dir.borrow_mut().mods.push(runtime::Entry {
+                id: id.into(),
+                name: id.into(),
+                version: String::new(),
+                lua: vm.lua.weak(),
+                st: vm.st.clone(),
+            });
+            vm
+        };
+        let (a, b, c) = (new("a"), new("b"), new("c"));
+        c.lua.load("mods.provide('who', function() return mods.caller() end)").exec().unwrap();
+        // b's relay calls back into b (its own who, and a function that fails): b's caller is a again afterwards
+        b.lua
+            .load(
+                "mods.provide('who', function() return mods.caller() end)
+                 mods.provide('fail', function() error('no') end)
+                 mods.provide('relay', function()
+                   local inner = mods.call('b', 'who')
+                   local ok = pcall(mods.call, 'b', 'fail')
+                   assert(not ok)
+                   return mods.caller(), inner, mods.call('c', 'who')
+                 end)",
+            )
+            .exec()
+            .unwrap();
+        assert_eq!(a.lua.load("return mods.call('c', 'who')").eval::<String>().unwrap(), "a");
+        let (outer, inner, other) =
+            a.lua.load("return mods.call('b', 'relay')").eval::<(String, String, String)>().unwrap();
+        assert_eq!((outer.as_str(), inner.as_str(), other.as_str()), ("a", "b", "b"));
+        assert!(b.lua.load("return mods.caller()").eval::<Option<String>>().unwrap().is_none());
+        assert!(c.lua.load("return mods.caller()").eval::<Option<String>>().unwrap().is_none());
+    }
+
     /// A `__gc` finalizer would run with the budget hook off: setmetatable refuses one.
     #[test]
     fn setmetatable_refuses_gc() {
@@ -3713,12 +4203,13 @@ pub(super) fn filter_typed(w: &mut World, line: &str) -> Option<String> {
                     return;
                 }
                 vm.st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
-                let r = f.call::<mlua::Value>(line.as_str());
+                // The filter reads a typed letter as its letter; what it gives back is as typed again.
+                let r = f.call::<mlua::Value>(crate::dat::font::latin_text(&line));
                 vm.st.borrow_mut().deadline = None;
                 match r {
                     Err(e) => vm.error(&e),
                     Ok(mlua::Value::Boolean(false)) => blocked = true,
-                    Ok(mlua::Value::String(t)) => line = t.to_string_lossy(),
+                    Ok(mlua::Value::String(t)) => line = crate::dat::font::typed_text(&t.to_string_lossy()),
                     Ok(_) => {}
                 }
             }
@@ -3989,6 +4480,14 @@ pub(in crate::client) fn colour_typed(text: &str, old: &serde_json::Value) -> Op
 pub(in crate::client) fn colour_value(rgb: [u8; 3], old: &serde_json::Value) -> serde_json::Value {
     let a = colour_rgba(old).map_or(255, |c| c[3]);
     serde_json::json!([rgb[0], rgb[1], rgb[2], a])
+}
+
+/// Removes every saved permission for `id` (a server catalogue install replaces an older copy).
+pub(in crate::client) fn clear_grants_for_mod(id: &str) {
+    let mut g = grants();
+    if g.remove(id).is_some() {
+        save_grants(&g);
+    }
 }
 
 /// Gives an installed mod every permission its manifest asks for (a standard mod installed from our list).
@@ -4447,6 +4946,12 @@ pub(super) fn window_key(w: &mut World, key: egui::Key, shift: bool) -> bool {
     for vm in host.vms.iter().filter(|v| v.suspended.is_none()) {
         let mut st = vm.st.borrow_mut();
         if let Some(win) = st.windows.iter_mut().find(|w| w.open && w.focus) {
+            // A key a mod pressed never answers the client's question for the player (a real key the same frame
+            // goes too).
+            if win.id == api::CLIENT_ASK && host.synth_keys {
+                log::info!("{}: a pressed key ignored by the client's question", vm.manifest.id);
+                return true;
+            }
             let (ev, se) = win.key_mod(key, shift);
             hit = Some((vm.manifest.id.clone(), win.id.clone(), ev, se));
             break;
@@ -4458,11 +4963,18 @@ pub(super) fn window_key(w: &mut World, key: egui::Key, shift: bool) -> bool {
     true
 }
 
-/// The open mod windows in the classic UI, cascaded from the Config pages' place; their rects.
-pub(super) fn draw_classic(gu: &mut super::game_ui::GameUi, w: &World) -> Vec<[f32; 4]> {
+/// A classic window of the HUD layer, drawn with the Timers' dock under the HUD and every game window: a HUD or edge
+/// window that is not modal and not opened at an anchor. The others (a mod's manager, a popup) stay over them.
+fn hud_layer(win: &window::Window) -> bool {
+    win.hud && !win.modal && win.anchor.is_none()
+}
+
+/// The open mod windows in the classic UI of one layer (`hud`: hud_layer's), cascaded from the Config pages' place;
+/// their rects.
+pub(super) fn draw_classic(gu: &mut super::game_ui::GameUi, w: &World, hud: bool) -> Vec<[f32; 4]> {
     let mut out = Vec::new();
-    for (v, id, x, y) in classic_places(w) {
-        if let Some(win) = w.lua.vms[v].st.borrow().windows.iter().find(|x| x.id == id) {
+    for (v, id, x, y) in classic_places(&w.lua) {
+        if let Some(win) = w.lua.vms[v].st.borrow().windows.iter().find(|x| x.id == id && hud_layer(x) == hud) {
             // Its opacity (per-window opacity), over the whole window.
             let o = w.lua.window_opacity(&w.window_opacity, &format!("mod:{}:{id}", w.lua.vms[v].manifest.id));
             gu.opacity((o < 1.0).then_some(o));
@@ -4512,19 +5024,58 @@ impl Host {
     }
 
     /// The open windows `keep` takes (copied: the caller draws them while it changes the world).
-    pub(super) fn open_windows_where(&self, keep: impl Fn(&window::Window) -> bool) -> Vec<(String, window::Window)> {
+    pub(super) fn open_windows_where(
+        &self,
+        keep: impl Fn(&window::Window) -> bool,
+    ) -> Vec<(String, std::rc::Rc<window::Window>)> {
         self.windows_where(|w| w.open && keep(w))
     }
 
     /// The windows `keep` takes, open or not (a closed animated window still folds away).
-    pub(super) fn windows_where(&self, keep: impl Fn(&window::Window) -> bool) -> Vec<(String, window::Window)> {
+    /// A window opened this phase (ui.open, a prompt, a menu) takes the focus from every other, not from an open modal
+    /// one unless modal itself. The window granted it is also raised in the modern UI (Window.raise): only here, so a
+    /// refused request (a modal prompt is up) does not bring a window over the prompt.
+    fn grant_focus(&self) {
+        let wanted: Option<(usize, String)> =
+            self.vms.iter().enumerate().find_map(|(k, v)| v.st.borrow_mut().focus_request.take().map(|id| (k, id)));
+        let held = self.modal().is_some();
+        let wanted =
+            wanted.filter(|(k, id)| !held || self.vms[*k].st.borrow().windows.iter().any(|w| w.id == *id && w.modal));
+        if let Some((k, id)) = wanted {
+            for (j, vm) in self.vms.iter().enumerate() {
+                for win in vm.st.borrow_mut().windows.iter_mut() {
+                    let focus = j == k && win.id == id && win.open;
+                    if win.focus != focus || (focus && !win.raise) {
+                        win.focus = focus;
+                        win.raise |= focus;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the focus grant raised this window since the last call, and clears the ask (the modern UI raises it).
+    pub(in crate::client) fn take_raise(&self, mod_id: &str, win_id: &str) -> bool {
+        for vm in self.vms.iter().filter(|v| v.manifest.id == mod_id) {
+            if let Some(w) = vm.st.borrow_mut().windows.iter_mut().find(|w| w.id == win_id && w.raise) {
+                w.raise = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn windows_where(
+        &self,
+        keep: impl Fn(&window::Window) -> bool,
+    ) -> Vec<(String, std::rc::Rc<window::Window>)> {
         let mut out = Vec::new();
         if self.all_hidden.get() {
             return out;
         }
         for vm in self.vms.iter().filter(|v| v.suspended.is_none()) {
             for win in vm.st.borrow().windows.iter().filter(|w| keep(w)) {
-                out.push((vm.manifest.id.clone(), win.clone()));
+                out.push((vm.manifest.id.clone(), win.snapshot()));
             }
         }
         out
@@ -4580,7 +5131,10 @@ pub(super) fn window_click(w: &mut World, mod_id: &str, win_id: &str, click: sup
                 if win.focus && !this {
                     ended.extend(win.end_edit().into_iter().map(|e| (vm.manifest.id.clone(), win.id.clone(), e)));
                 }
-                win.focus = this;
+                // Written only on a change: a write copies a window the UI still holds this frame (window::Shared).
+                if win.focus != this {
+                    win.focus = this;
+                }
             }
             if this {
                 out = Some(click.apply(win));
@@ -4626,20 +5180,20 @@ impl Host {
     }
 }
 
-/// The classic places of the open windows, in draw order (cascaded from the Config pages' place; modal ones last,
-/// centred, or at their anchor kept on screen).
-fn classic_places(w: &World) -> Vec<(usize, String, f32, f32)> {
-    let (mut out, mut modal) = (Vec::new(), Vec::new());
-    if w.lua.all_hidden.get() {
+/// The classic places of the open windows, in draw order (cascaded from the Config pages' place; the HUD layer's
+/// first, modal ones last, centred, or at their anchor kept on screen).
+fn classic_places(h: &Host) -> Vec<(usize, String, f32, f32)> {
+    let (mut hud, mut out, mut modal) = (Vec::new(), Vec::new(), Vec::new());
+    if h.all_hidden.get() {
         return out;
     }
     let (screen, uk) = {
-        let f = w.lua.info.borrow();
+        let f = h.info.borrow();
         (f.window, f.k)
     };
     let (sw, sh) = (screen[0] * uk.0, screen[1] * uk.1);
     let mut k = 0.0;
-    for (v, vm) in w.lua.vms.iter().enumerate().filter(|(_, v)| v.suspended.is_none()) {
+    for (v, vm) in h.vms.iter().enumerate().filter(|(_, v)| v.suspended.is_none()) {
         // A panel's edge window is the Timers' dock's (regime.rs).
         for win in vm.st.borrow().windows.iter().filter(|w| w.open && w.panel.is_none()) {
             // The room below its top: a list shows fewer rows rather than run past the screen's bottom.
@@ -4661,16 +5215,97 @@ fn classic_places(w: &World) -> Vec<(usize, String, f32, f32)> {
                 (None, None) if win.modal => {
                     modal.push((v, win.id.clone(), ((sw - ww) / 2.0).max(0.0), ((sh - wh) / 2.0).max(0.0)))
                 }
-                (None, Some((x, y))) => out.push((v, win.id.clone(), x, y)),
+                (None, Some((x, y))) => {
+                    if hud_layer(win) { &mut hud } else { &mut out }.push((v, win.id.clone(), x, y))
+                }
                 (None, None) => {
-                    out.push((v, win.id.clone(), 16.0 + 24.0 * k, 48.0 + 24.0 * k));
+                    let at = (v, win.id.clone(), 16.0 + 24.0 * k, 48.0 + 24.0 * k);
+                    if hud_layer(win) { &mut hud } else { &mut out }.push(at);
                     k += 1.0;
                 }
             }
         }
     }
-    out.extend(modal);
-    out
+    hud.extend(out);
+    hud.extend(modal);
+    hud
+}
+
+/// The classic places the pointer at `p` can reach: the HUD layer's windows not where a game window or the HUD is over
+/// them (`over_mod_hud`: World::over_mod_hud), unless a press or a drag on one already holds the pointer.
+fn pointer_places(h: &Host, over_mod_hud: &[[f32; 4]], p: (f32, f32)) -> Vec<(usize, String, f32, f32)> {
+    let mut places = classic_places(h);
+    let r = |r: &[f32; 4]| p.0 >= r[0] && p.1 >= r[1] && p.0 < r[0] + r[2] && p.1 < r[1] + r[3];
+    if over_mod_hud.iter().any(r) {
+        places.retain(|(v, id, _, _)| {
+            h.vms[*v]
+                .st
+                .borrow()
+                .windows
+                .iter()
+                .find(|x| x.id == *id)
+                .is_none_or(|win| !hud_layer(win) || win.drag.is_some() || win.press.is_some())
+        });
+    }
+    places
+}
+
+/// The wheel on the classic mod windows: an open dropdown's list under the pointer scrolls `notches` (up positive);
+/// with 0, only whether one is there. True when one is.
+pub(super) fn wheel_classic(w: &World, p: (f32, f32), notches: i32) -> bool {
+    let mut places = pointer_places(&w.lua, &w.over_mod_hud, p);
+    if let Some((k, mid)) = w.lua.modal() {
+        places.retain(|(v, id, _, _)| *v == k && *id == mid);
+    }
+    for (v, id, x, y) in places.into_iter().rev() {
+        let mut st = w.lua.vms[v].st.borrow_mut();
+        let Some(win) = st.windows.iter_mut().find(|x| x.id == id) else { continue };
+        if win.over_drop(x, y, p) {
+            win.drop_wheel(x, y, p, notches);
+            return true;
+        }
+    }
+    false
+}
+
+/// The pointer over any open classic mod window (an open dropdown's list included): drawn over the game's windows,
+/// the mouse there is the mod's alone.
+pub(super) fn over_classic(w: &World, p: (f32, f32)) -> bool {
+    under_any(w, &pointer_places(&w.lua, &w.over_mod_hud, p), p)
+}
+
+/// The pointer over one of `places`' windows (an open dropdown's list included).
+fn under_any(w: &World, places: &[(usize, String, f32, f32)], p: (f32, f32)) -> bool {
+    places.iter().any(|(v, id, x, y)| {
+        w.lua.vms[*v].st.borrow().windows.iter().find(|win| win.id == *id).is_some_and(|win| {
+            let (ww, wh) = win.classic_reach();
+            p.0 >= *x && p.1 >= *y && p.0 < x + ww && p.1 < y + wh
+        })
+    })
+}
+
+/// A classic mod window holds the pointer: a press or a canvas drag on it goes on until the button comes up, wherever
+/// the pointer is. Only the windows classic_places routes (pointer_classic clears the press or drag): not while the
+/// mods' windows are hidden (/lua hide), nor a suspended mod's or a panel's window, whose press or drag nothing ends.
+pub(super) fn holds_pointer(h: &Host) -> bool {
+    !h.all_hidden.get()
+        && h.vms.iter().filter(|vm| vm.suspended.is_none()).any(|vm| {
+            vm.st
+                .borrow()
+                .windows
+                .iter()
+                .any(|win| win.open && win.panel.is_none() && (win.drag.is_some() || win.press.is_some()))
+        })
+}
+
+/// A classic mod window or a recorded game window under the pointer, drawn over the HUD there (a HUD-layer window a
+/// game window covers too: something is over the HUD).
+pub(super) fn covers_hud(w: &World, p: (f32, f32)) -> bool {
+    under_any(w, &classic_places(&w.lua), p)
+        || w.win_hits.borrow().iter().any(|h| {
+            let r = h.1;
+            p.0 >= r[0] && p.1 >= r[1] && p.0 <= r[0] + r[2] && p.1 <= r[1] + r[3]
+        })
 }
 
 /// The item of the classic mod list cell under the pointer, for the item window: (id, extdata).
@@ -4703,23 +5338,40 @@ pub(super) fn pointer_classic(
     right: bool,
     held: (bool, bool, bool),
 ) -> bool {
-    let mut places = classic_places(w);
-    // A canvas the pointer has left (its window not under it now): its 'leave'.
+    let mut places = pointer_places(&w.lua, &w.over_mod_hud, p);
+    // A canvas the pointer has left (its window not under it now, or a window over it there): its 'leave'.
     let mut left = Vec::new();
-    for (v, id, x, y) in &places {
+    for (v, id, x, y) in &classic_places(&w.lua) {
         let vm = &w.lua.vms[*v];
+        let reached = places.iter().any(|q| q.0 == *v && q.1 == *id);
         let mut st = vm.st.borrow_mut();
+        // A click on a window over it closes its open dropdown, as a click off it does.
+        if !reached
+            && (clicked || right)
+            && let Some(win) = st.windows.iter_mut().find(|x| x.id == *id)
+            && let Some(d) = win.drop_open()
+        {
+            win.drop_close(d);
+        }
         if let Some(win) = st.windows.iter_mut().find(|x| x.id == *id && x.hovered.is_some()) {
             // With an open dropdown's list hanging below it.
             let (ww, wh) = win.classic_reach();
-            if p.0 < *x || p.1 < *y || p.0 >= x + ww || p.1 >= y + wh {
+            if !reached || p.0 < *x || p.1 < *y || p.0 >= x + ww || p.1 >= y + wh {
                 left.extend(win.hover_off().into_iter().map(|e| (vm.manifest.id.clone(), id.clone(), e)));
             }
         }
     }
     w.lua.ui_events.extend(left);
+    // A window holding the pointer (a press or a canvas drag on it) is the only one it reaches until the button comes
+    // up: neither a window over it nor a modal opened meanwhile takes the release.
+    let holds = |w: &World, v: usize, id: &str| {
+        w.lua.vms[v].st.borrow().windows.iter().any(|x| x.id == id && (x.drag.is_some() || x.press.is_some()))
+    };
+    let holder = places.iter().position(|(v, id, _, _)| holds(w, *v, id));
     // An open modal window is the only one the pointer reaches; a click outside a popup closes it.
-    if let Some((k, mid)) = w.lua.modal() {
+    if holder.is_none()
+        && let Some((k, mid)) = w.lua.modal()
+    {
         places.retain(|(v, id, _, _)| *v == k && *id == mid);
         let inside = places.first().is_some_and(|(v, id, x, y)| {
             let (ww, wh) = w.lua.vms[*v]
@@ -4737,15 +5389,24 @@ pub(super) fn pointer_classic(
         }
     }
     // A mod window or a recorded game window under the pointer, over the HUD there (canvas drags report it).
-    let covered = places.iter().any(|(v, id, x, y)| {
-        w.lua.vms[*v].st.borrow().windows.iter().find(|win| win.id == *id).is_some_and(|win| {
-            let (ww, wh) = win.classic_reach();
-            p.0 >= *x && p.1 >= *y && p.0 < x + ww && p.1 < y + wh
-        })
-    }) || w.win_hits.borrow().iter().any(|h| {
-        let r = h.1;
-        p.0 >= r[0] && p.1 >= r[1] && p.0 <= r[0] + r[2] && p.1 <= r[1] + r[3]
-    });
+    let covered = covers_hud(w, p);
+    if let Some(k) = holder {
+        let keep = places.swap_remove(k);
+        // The others still close an open dropdown on a click off them.
+        if clicked || right {
+            for (v, id, x, y) in &places {
+                let mut st = w.lua.vms[*v].st.borrow_mut();
+                let Some(win) = st.windows.iter_mut().find(|win| win.id == *id) else { continue };
+                let (wx, wy) = win.classic_reach();
+                if (p.0 < *x || p.1 < *y || p.0 >= x + wx || p.1 >= y + wy)
+                    && let Some(d) = win.drop_open()
+                {
+                    win.drop_close(d);
+                }
+            }
+        }
+        places = vec![keep];
+    }
     for (v, id, x, y) in places.into_iter().rev() {
         let (hover, mut ev, se, mod_id) = {
             let vm = &w.lua.vms[v];
@@ -4764,9 +5425,11 @@ pub(super) fn pointer_classic(
             let (hover, ev, se) = win.pointer_classic(gu, x, y, p, moved, clicked, right, held);
             (hover, ev, se, vm.manifest.id.clone())
         };
-        // A click on a window gives it the focus (not a HUD's).
+        // A click on a window gives it the focus (not a HUD's, nor a window under an open modal: the release of a press
+        // that began before the modal opened).
         let hud = w.lua.vms[v].st.borrow().windows.iter().any(|x| x.id == id && x.hud);
-        if clicked && !hud {
+        let under_modal = w.lua.modal().is_some_and(|(k, mid)| k != v || mid != id);
+        if clicked && !hud && !under_modal {
             let mut ended = Vec::new();
             for (j, vm) in w.lua.vms.iter().enumerate() {
                 for win in vm.st.borrow_mut().windows.iter_mut() {
@@ -4788,6 +5451,14 @@ pub(super) fn pointer_classic(
 }
 
 impl Host {
+    /// The game's key bindings as the client's Input table holds them, for binds.users.
+    pub(in crate::client) fn set_game_keys(&self, keys: &[[u16; 3]]) {
+        let mut f = self.info.borrow_mut();
+        if f.game_keys != keys {
+            f.game_keys = keys.to_vec();
+        }
+    }
+
     /// F12's lines: each mod's time a frame (average and peak, ms), calls over the soft cap, memory, errors.
     pub(super) fn debug_lines(&self) -> Vec<String> {
         self.vms
@@ -4890,8 +5561,14 @@ fn permission_text(p: &str) -> (&'static str, &'static str) {
         }
         "packets.read" => ("Allow reading packets", "Sees every packet the server sends and the client sends."),
         "packets.write" => ("Allow changing packets", "Changes, blocks and sends packets."),
-        "input.capture" => ("Allow taking input", "Takes keys and the mouse from the game and presses keys."),
+        "input.capture" => {
+            ("Allow taking input", "Takes keys, the mouse and the controller from the game and presses keys.")
+        }
         "files.shared" => ("Allow shared files", "Reads and writes files outside its folder, in the shared mod data."),
+        "files.outside" => (
+            "Allow reading your folders",
+            "Reads folders on this computer that you pick or allow, such as a game install.",
+        ),
         "net" => ("Allow network", "Connects to the internet (web requests, sockets)."),
         "exec" => ("Allow running programs", "Starts programs on this computer."),
         "clipboard" => ("Allow reading the clipboard", "Reads the text you copied."),
@@ -4972,7 +5649,11 @@ fn chain(host: &Host, w: &World, data: Vec<u8>, injected: bool, outgoing: bool) 
         if funcs.is_empty() {
             continue;
         }
-        let write = vm.st.borrow().granted.iter().any(|g| g == "packets.write");
+        let (granted, locked) = {
+            let st = vm.st.borrow();
+            (st.granted.iter().any(|g| g == "packets.write"), st.retail_bot && w.retail_locked())
+        };
+        let write = granted && !locked;
         lend(vm, w, |vm| {
             for (want, f) in funcs {
                 if want.is_some_and(|i| i != id) {
@@ -4994,6 +5675,15 @@ fn chain(host: &Host, w: &World, data: Vec<u8>, injected: bool, outgoing: bool) 
                 vm.st.borrow_mut().deadline = None;
                 match r {
                     Err(e) => vm.error(&e),
+                    // The PlayOnline policy, not a fault: the packet goes as it was, once noted (api::retail_denied).
+                    Ok(mlua::Value::Boolean(false)) | Ok(mlua::Value::String(_)) if granted && locked => {
+                        let mut st = vm.st.borrow_mut();
+                        if !st.retail_told {
+                            st.retail_told = true;
+                            st.notices
+                                .push(format!("{}: changing packets is off on a PlayOnline login", vm.manifest.name));
+                        }
+                    }
                     Ok(mlua::Value::Boolean(false)) | Ok(mlua::Value::String(_)) if !write => {
                         vm.error(&mlua::Error::runtime(
                             "changing or blocking packets needs packets.write (/lua grant)",

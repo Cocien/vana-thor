@@ -166,6 +166,9 @@ pub struct ServerCatalogueEntry {
     pub dats: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    /// Search IP-port key rows only: the login host-port key for this server (so lobby Save does not touch other servers).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub paired_login: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -255,17 +258,23 @@ impl ServerCatalogues {
     }
 }
 
+/// `owner/repo` or `owner/repo@branch` → raw JSON URL under `catalogue/` (default branch `master`).
 pub fn expand_server_catalogue(repo: &str, list_file: &str) -> Option<String> {
-    let mut s = repo.trim().trim_end_matches('/').trim_end_matches(".git").to_string();
-    if s.is_empty() {
+    let trimmed = repo.trim().trim_end_matches('/').trim_end_matches(".git");
+    if trimmed.is_empty() {
         return None;
     }
+    let (repo_part, branch) = match trimmed.rsplit_once('@') {
+        Some((left, right)) if left.contains('/') && !left.contains("://") => (left, right.trim()),
+        _ => (trimmed, "master"),
+    };
+    let mut s = repo_part.to_string();
     if let Some(rest) = s.strip_prefix("https://raw.githubusercontent.com/") {
         let base = rest.trim_end_matches('/');
-        if base.ends_with("/master") {
+        if base.ends_with("/master") || base.ends_with("/main") {
             return Some(format!("https://raw.githubusercontent.com/{base}/catalogue/{list_file}"));
         }
-        return Some(format!("https://raw.githubusercontent.com/{base}/master/catalogue/{list_file}"));
+        return Some(format!("https://raw.githubusercontent.com/{base}/{branch}/catalogue/{list_file}"));
     }
     if let Some(rest) = s.strip_prefix("https://github.com/") {
         s = rest.to_string();
@@ -277,8 +286,7 @@ pub fn expand_server_catalogue(repo: &str, list_file: &str) -> Option<String> {
         return Some(PathBuf::from(s).join("catalogue").join(list_file).to_string_lossy().into_owned());
     }
     if s.contains('/') && !s.starts_with('/') {
-        return Some(format!("https://raw.githubusercontent.com/{s}/master/catalogue/{list_file}"));
-        // `fetch_http_text` tries `main` when `master` 404s.
+        return Some(format!("https://raw.githubusercontent.com/{s}/{branch}/catalogue/{list_file}"));
     }
     None
 }
@@ -311,6 +319,10 @@ pub(crate) fn config_path() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| app_dir(dirs::config_dir()).join("config.json"))
 }
+
+/// Interface Size's range in percent (Settings steps it by 5). The low end is for scaled desktops: egui multiplies
+/// the monitor's scale into the layer's size, so 20% at 300% is what 60% is at 100%.
+pub const MODERN_SCALE: (u32, u32) = (20, 150);
 
 /// Menu Size's steps of a `window` after the window's, as (fraction, size): 95 %, 90 % ... while the height stays
 /// 512 or more (the v5 tool). Settings lists them; a first start (client/screen.rs) picks one.
@@ -357,6 +369,11 @@ fn same_server(a: &str, b: &str) -> bool {
     a.trim().eq_ignore_ascii_case(b.trim())
 }
 
+/// A server's key in `server_game_dirs`: as same_server compares them.
+fn server_key(server: &str) -> String {
+    server.trim().to_ascii_lowercase()
+}
+
 /// What a server's rest ticks look like, as learnt (client/resttick.rs keeps it moving).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -400,6 +417,14 @@ pub struct Config {
     pub pol_id: String,
     /// Logins that worked, most recent first: the login screen's Server and Account lists (not retail).
     pub logins: Vec<SavedLogin>,
+    /// A server's own game folder (Account > Game files), by server name (trimmed, lowercase), for a server whose text
+    /// ids follow older or newer game files than `game_dir`'s, such as one that pins its own copy. Not retail, where
+    /// each server ships its install.
+    pub server_game_dirs: std::collections::BTreeMap<String, PathBuf>,
+    /// The game folder this login uses: its server's in `server_game_dirs`, none for `game_dir` (set by
+    /// enter_server_game_dir at login).
+    #[serde(skip)]
+    pub login_game_dir: Option<PathBuf>,
     /// The login screen's Remember password (not retail), and the password sealed for this server and account
     /// (secret.rs; hex, empty when none).
     pub remember_password: bool,
@@ -428,8 +453,17 @@ pub struct Config {
     /// Colour grading of the 3D scene: 0 off (retail), 1 Vivid, 2 Warm, 3 Cool, 4 Film (render/scale.rs). Not a
     /// retail option.
     pub grading: u32,
-    /// The scene's temporal upscaler (render/upscale): 0 off (the scaling pass alone), 1 AMD FSR 3.1, 2 an external
-    /// engine fed the same inputs (the neural pass, through the raw Vulkan handles). Not a retail option.
+    /// HDR scene and tone mapping: 0 off (retail: the scene's 8-bit target clips at white), 1 Neutral, 2 Filmic
+    /// (render/tonemap.rs). Not a retail option.
+    pub tone_mapping: u32,
+    /// Tone Mapping's exposure in percent of the scene's light (100 as drawn; 50..200) and its white point, the scene
+    /// level that becomes white, in percent of retail's white (250 by default; 150..400). Not retail options.
+    pub tone_exposure: u32,
+    pub tone_white: u32,
+    /// The scene's upscaler: 0 off (the scaling pass alone), 1 AMD FSR 3.1 (render/upscale), 2 an external engine fed
+    /// the same inputs (the neural pass, through the raw Vulkan handles), 3 AMD FSR 1 (render/fsr1.rs: spatial, every
+    /// backend; FSR 3.1 falls back to it where the device can't run it), 4 NVIDIA DLSS (render/upscale/dlss.rs: the
+    /// `dlss` build, an NVIDIA RTX GPU on Vulkan with the runtime). Not a retail option.
     pub upscaler: u32,
     /// The upscaler's quality mode, the output-to-render ratio: 0 Native AA (1.0), 1 Quality (1.5), 2 Balanced (1.7),
     /// 3 Performance (2.0), 4 Ultra Performance (3.0).
@@ -444,11 +478,29 @@ pub struct Config {
     /// any Upscaling, Off included. Not a retail option.
     pub neural: bool,
     /// How far scenery, actors and effects draw, in percent of retail's distance (the zone's, scaled by the
-    /// Clipping setting); 0 = no limit. Not a retail option.
+    /// Clipping setting); 0 = no limit. Not a retail option: it starts at retail's (100), as every Enhanced Graphics
+    /// row does.
     pub draw_distance: u32,
+    /// How far characters (players, NPCs, monsters) draw, as `draw_distance` (percent of retail's, 0 no limit), or
+    /// 1 (enhanced::SAME_DISTANCE, the default) as far as the scenery. Not a retail option.
+    pub character_distance: u32,
+    /// The scenery's draw distance on a ship's or airship's route (a zone with a voyage path), as `draw_distance`, or
+    /// 1 (enhanced::SAME_DISTANCE, the default) the Draw Distance row's. Not a retail option.
+    pub voyage_distance: u32,
+    /// How far the scenery keeps its detailed meshes (render/cull.rs Detail): 0 Retail (each placement's own two
+    /// distances), 1 Far (twice them), 2 Very far (four times), 3 Max (the high mesh at any distance). Not a retail
+    /// option.
+    pub model_detail: u32,
+    /// Dynamic shadows by night (render/worldshadow.rs night_share, zone.wgsl lamp_fill): 0 As Day (the moon casts
+    /// as the sun does), 1 Moonlit (the moon's shadows fainter, and lamplight fills them). Not a retail option.
+    pub night_shadows: u32,
     /// Milliseconds between the datagrams sent to a private server's zone server (50..400; 400 is the game's, which a
     /// PlayOnline sign-in always keeps). The server answers each one, so its updates come sooner. Not a retail option.
     pub send_interval: u32,
+    /// Mod Automation on PlayOnline: the bundled mods that play for the player (lua::api::RETAIL_LOCKED_MODS) keep
+    /// automation and packets.write on a PlayOnline login. Off (the default), they act only on the player's input
+    /// there. Not a retail option.
+    pub playonline_automation: bool,
     /// Movement Rate: the retail frames a second our own character moves in, 30 (the game's, two ticks a frame) or 60
     /// (one tick a frame, as retail plays with an fps add-on): the drawn place and turn ease once per frame either way.
     /// Not a retail option.
@@ -459,22 +511,87 @@ pub struct Config {
     /// ("mod:<mod>:<window>") or a mod's HUD window ("hud:<mod>:<window>"). It wins over a mod's.
     #[serde(default)]
     pub window_opacity: std::collections::BTreeMap<String, f32>,
-    /// Not retail (Settings' Lamp Lights): real point lights at the zones' lamps in place of their baked lamplight
-    /// (client/lamps.rs).
-    pub lamp_lights: bool,
-    /// Not retail (Settings' Light Shading Smooth): the scenery's point lights per pixel with a soft edge, in place of
-    /// retail's per-vertex lights with a hard cut at the range.
-    pub smooth_lights: bool,
+    /// Auto-target picks the closest monster fighting our side (in front first, else behind) and keeps us engaged;
+    /// not retail (the server picks in a front cone, or lets us go), and never on a PlayOnline login, where it would
+    /// send target switches the game does not (client/target.rs `closest_on`).
+    pub closest_auto_target: bool,
     /// Not retail (Settings' Material Maps): normal / roughness / metal maps from the material pack (material.rs); 0
-    /// off, 1..3 Low / Medium / High, their strength.
+    /// off, 1 on. An older config's 2 and 3 (Medium and High strengths, since dropped) load as 1 (`load`).
     pub material_maps: u32,
-    /// Character shadows: 0 retail's (blob / silhouette), 1 real (a shadow map from the sun, render/sunshadow.rs,
-    /// retail's where there is no sun). Not a retail option.
-    pub actor_shadows: u32,
-    /// The real shadows' map size in texels (1024, 2048 or 4096; render/sunshadow.rs). Not a retail option.
-    pub shadow_map: u32,
     /// Ambient occlusion on the scenery (render/ssao.rs). Not a retail option.
     pub ssao: bool,
+    /// Indirect Light: characters lose the part of their ambient the walls and roofs around them hide
+    /// (render/probes.rs). Not a retail option.
+    pub indirect_light: bool,
+    /// Grass on the ground around the camera (render/grass.rs): 0 Off, 1 Low, 2 Medium, 3 High. Not a retail option.
+    pub grass: u32,
+    /// With `grass`: the blades' height and width, percent (100 as made).
+    pub grass_height: u32,
+    pub grass_width: u32,
+    /// With `grass`: how far it reaches in yalms, 0 by `grass`.
+    pub grass_range: u32,
+    /// With `grass`: how much of it each plant is, 0..100 by its key (grasslib.rs); one left out keeps the default.
+    pub grass_plants: std::collections::BTreeMap<String, u32>,
+    /// Reflections on water (render/reflect.rs). Not a retail option.
+    pub reflections: bool,
+    /// The water's own surface (render/reflect.rs, ours): 0 Retail, 1 Enhanced (the sun's and moon's highlight,
+    /// refraction, clarity by depth, foam at the shore, rain rings), 2 High (Enhanced, and the scene mirrored in the
+    /// nearest water level). Not a retail option.
+    pub water: u32,
+    /// Bloom over the 3D scene (render/bloom.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub bloom: u32,
+    /// Height fog over the game's own fog (render/fog.rs): 0 retail's only, 1 Height, 2 Dense. Not a retail option.
+    pub height_fog: u32,
+    /// Light shafts from the sun through gaps in the scenery (render/godrays.rs): 0 off (retail), 1 Subtle, 2 Strong.
+    /// Not a retail option.
+    pub god_rays: u32,
+    /// Depth of field: the scenery behind what the camera looks at softened (render/dof.rs), how much in percent of
+    /// the most (how much of the blur goes over the sharp scene), 0 off (retail). Replaces the older `dof` (1 Subtle, 2 Strong; migrate_dof), whose
+    /// Subtle is 100. Not a retail option.
+    pub depth_of_field: u32,
+    /// Wet ground while it rains: the ground outdoors darkens and shines, with rain ripples and puddles
+    /// (render/rain.rs): 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub wet_ground: u32,
+    /// PS2 Accuracy (ours): draws what the PC version draws differently from the PS2 as the PS2 does (the gear shine at
+    /// the PS2's strength and mapping first). Off (retail) by default. Not a retail option.
+    pub ps2_accuracy: bool,
+    /// Calm Flashes (ours, accessibility): the effects' full-screen flash (thunder's lightning, some spells) capped
+    /// and eased so it cannot strobe (client/calmflash.rs). Off (retail) by default. Not a retail option.
+    pub calm_flashes: bool,
+    /// Weather particles around the camera (render/weatherfx.rs): embers, dust and sand, leaves and wind streaks,
+    /// snow, aurora motes and gloom ash by the zone's weather: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub weather_particles: u32,
+    /// Which kinds of weather particles show, bit n for render::weatherfx::LOOKS[n] (all by default).
+    pub weather_kinds: u32,
+    /// Volumetric fog (render/volfog.rs): halos in the air round lamps, and a low drifting mist, thicker in fog and
+    /// rain: 0 off (retail), 1 Subtle, 2 Strong. Not a retail option.
+    pub volumetric_fog: u32,
+    /// Sky clouds (render/clouds.rs): a layer of clouds over retail's sky dome, shaped by the zone's weather and lit
+    /// by its sun or moon, retail's own cloud layers faded out under it: 0 Retail (the default), 1 Subtle, 2 Strong
+    /// (self-shaded). Not a retail option.
+    pub sky_clouds: u32,
+    /// Sky clouds' amount and wind speed in percent of the weather's own (100): 0..200 and 0..400.
+    pub sky_cloud_amount: u32,
+    pub sky_cloud_speed: u32,
+    /// Cloud shadows (render/clouds.rs Sky::shadow): the sky clouds' shadows on the ground, fixed to the world under
+    /// the clouds seen, with Shadows on: 0 Off (the default), 1 On. Not a retail option.
+    pub cloud_shadows: u32,
+    /// Enhanced Graphics' Shadows (ours, crate::enhanced): 0 Retail (retail's blob / silhouette shadows), 1 Low,
+    /// 2 Medium, 3 High (Dynamic shadows: the sun's map over scenery and characters, and lamp shadows). Replaces the
+    /// older `actor_shadows`, `shadow_map` and `world_shadows` (migrate_enhanced). The renderer reads it through
+    /// enhanced::Enhanced::effective. Not a retail option.
+    pub shadows: u32,
+    /// Enhanced Graphics' Lighting (ours, crate::enhanced): 0 Retail, 1 Enhanced (real lamp lights and per-pixel
+    /// smooth lights). Replaces the older `lamp_lights` and `smooth_lights` (migrate_enhanced). Not a retail option.
+    pub lighting: u32,
+    /// `shadows` and `lighting` were set from the older keys (migrate_enhanced). Missing in a config written before
+    /// them (false: it migrates once); a new config has nothing to migrate.
+    #[serde(default)]
+    pub enhanced_migrated: bool,
+    /// Bump mapping (tool 0017) defaults to off, as FFXiMain's own default; a config written while ours was on keeps
+    /// it on (migrate_bump_default). Missing in such a config (false: it migrates once); a new config is true.
+    #[serde(default)]
+    pub bump_default_off: bool,
     /// The Game Master window (ours, client/gm.rs): its request (c2s 0x1F0) goes out at a zone-in only while this is
     /// on and only to a private server. No Settings row: only a server with its GM extension can use it, so it is set
     /// in config.json by hand.
@@ -583,6 +700,9 @@ pub struct Config {
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
     /// longer read (low_spec_defaults runs on a first start only), kept so those configs load. Not retail.
     pub software_gpu_seen: bool,
+    /// Set once a low-spec GPU (GL / GLES, no BC textures, software) was first seen and `low_spec_defaults` ran.
+    /// Not retail.
+    pub low_spec_seen: bool,
     /// No config file was there to load: the UI sizes are picked from the screen once its window opens
     /// (client/screen.rs).
     #[serde(skip)]
@@ -604,6 +724,8 @@ pub struct Config {
     pub modern_scale: u32,
     /// How opaque the modern windows' backgrounds are (0.1 ..= 1).
     pub modern_opacity: f32,
+    /// The modern UI's theme by name (assets/modern/themes, or a folder in the themes folder on disk).
+    pub modern_theme: String,
     pub modern_places: std::collections::BTreeMap<String, ModernLayout>,
     pub modern_chat_font: f32,
     /// The modern edge windows folded to their tabs, by panel (the minimap, Wide Scan).
@@ -625,6 +747,11 @@ pub struct Config {
     pub modern_fav_strip: bool,
     /// How fast a mouse drag turns the camera, in % of the old fixed speed (ours; the controller is not touched).
     pub mouse_camera_speed: u32,
+    /// Our sound mixer (not retail; 100 = retail): world effects, the zone's ambient loop and interface sounds, each in
+    /// % of the game's Sound Effects volume (audio::Mix).
+    pub world_volume: u32,
+    pub ambient_volume: u32,
+    pub interface_volume: u32,
     /// Read a game controller (client/gamepad.rs; retail: padmode000's first flag).
     pub gamepad: bool,
     /// Stick travel ignored around the centre as a fraction of full: retail's 42 of 127 (ours round).
@@ -649,7 +776,8 @@ pub struct Config {
     pub gamepad_hat: Option<bool>,
     /// LAN voice chat (ours, hidden: Ctrl+Alt+Shift+V).
     pub voice: crate::voice::Settings,
-    /// Fields a newer client wrote, kept and saved back as they are: an older client drops nothing it doesn't know.
+    /// Fields a newer client wrote, kept and saved back as they are: an older client drops nothing it doesn't know. An
+    /// older client's keys since dropped land here too (migrate_enhanced reads them).
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
 }
@@ -690,20 +818,47 @@ impl Default for ModernModes {
 
 /// A modern UI panel's place: its left and top (or, for the panels that grow upward, its bottom `b`) as fractions of the
 /// screen, so it keeps its place whatever the Interface Size or the resolution; for the chat window its room in points
-/// (0: the default); or docked on another panel.
+/// (0: the default); or held to another panel.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, from = "SavedPlace")]
 pub struct ModernPlace {
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
     pub b: f32,
-    pub dock: Option<ModernDock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<ModernAnchor>,
+    /// Merged into another panel's tabs (not retail): that panel's id. The group shows one at a time, at its place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tab: Option<String>,
     /// An edge window let go away from the edges: it stands at x / y with its whole frame.
     pub float: bool,
     /// An edge window held by the top (1) or the bottom (2) edge, x its left; 0 the left or right edge by x's sign.
     pub edge: u8,
+}
+
+/// A place as saved, a save from before anchors with its `dock`: read as that anchor.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SavedPlace {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    b: f32,
+    dock: Option<ModernDock>,
+    anchor: Option<ModernAnchor>,
+    tab: Option<String>,
+    float: bool,
+    edge: u8,
+}
+
+impl From<SavedPlace> for ModernPlace {
+    fn from(s: SavedPlace) -> Self {
+        let anchor = s.anchor.or_else(|| s.dock.map(|d| d.anchor()));
+        ModernPlace { x: s.x, y: s.y, w: s.w, h: s.h, b: s.b, anchor, tab: s.tab, float: s.float, edge: s.edge }
+    }
 }
 
 /// A panel sitting on another: `gap` points between its bottom and the other's top, `dx` from the other's left, or
@@ -715,6 +870,35 @@ pub struct ModernDock {
     pub dx: f32,
     #[serde(default)]
     pub right: bool,
+}
+
+impl ModernDock {
+    /// The same place as an anchor: its bottom left on the other's top left (top right for `right`).
+    pub fn anchor(&self) -> ModernAnchor {
+        ModernAnchor {
+            to: self.to.clone(),
+            from: [0.0, 1.0],
+            at: [if self.right { 1.0 } else { 0.0 }, 0.0],
+            off: [self.dx, -self.gap],
+        }
+    }
+}
+
+/// A panel held to another (not retail): its point `from` (fractions of its width and height) on the other's point
+/// `at`, `off` points apart. The group moves together; only the layout editor joins or parts them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModernAnchor {
+    pub to: String,
+    pub from: [f32; 2],
+    pub at: [f32; 2],
+    pub off: [f32; 2],
+}
+
+impl ModernAnchor {
+    /// Stacked on `to`: its bottom left `gap` points over the other's top left, `dx` to the right.
+    pub fn on(to: &str, gap: f32, dx: f32) -> Self {
+        ModernAnchor { to: to.into(), from: [0.0, 1.0], at: [0.0, 0.0], off: [dx, -gap] }
+    }
 }
 
 /// A character's panel places by panel id.
@@ -835,14 +1019,14 @@ pub const TOOL_DEFAULTS: &[(&str, u32)] = &[
     ("0004", 0),    // background height (512 / 600)
     ("0007", 1),    // sound
     ("0011", 2),    // environment animation (FFXiMain 1)
-    ("0017", 1),    // bump mapping (FFXiMain 0)
+    ("0017", 0),    // bump mapping
     ("0018", 1),    // texture compression
     ("0019", 1),    // map compression
     ("0021", 0),    // hardware mouse
     ("0022", 1),    // opening movie
     ("0023", 0),    // simplified character creation
     ("0028", 0),    // gamma base 0.0
-    ("0029", 12),   // sound effect channels
+    ("0029", 12),   // sound effect channels (retail 12..20; ours to 100, not retail)
     ("0030", 0),    // 3D LCD mode
     ("0034", 1),    // window mode (FFXiMain 0 full screen)
     ("0035", 1),    // sound in the background (FFXiMain 0)
@@ -865,6 +1049,8 @@ impl Default for Config {
             username: String::new(),
             pol_id: String::new(),
             logins: Vec::new(),
+            server_game_dirs: Default::default(),
+            login_game_dir: None,
             remember_password: false,
             saved_password: String::new(),
             trust_computer: false,
@@ -882,25 +1068,56 @@ impl Default for Config {
             anisotropy: 16,
             antialias: 0,
             grading: 0,
+            tone_mapping: 0,
+            tone_exposure: 100,
+            tone_white: 250,
             upscaler: 0,
             upscale_quality: 1,
             upscale_sharpness: 50,
             upscale_debug: 0,
             neural: false,
-            draw_distance: 0,
+            draw_distance: 100,
+            character_distance: crate::enhanced::SAME_DISTANCE,
+            voyage_distance: crate::enhanced::SAME_DISTANCE,
+            model_detail: 0,
+            night_shadows: 0,
             send_interval: 400,
+            playonline_automation: false,
             move_rate: crate::client::ground::MOVE_RATE_GAME,
             party_tp: true,
             window_opacity: Default::default(),
             gm_window: false,
             language: "en".into(),
             notes_seen: env!("CARGO_PKG_VERSION").into(),
-            lamp_lights: true,
-            smooth_lights: false,
+            closest_auto_target: true,
             material_maps: 0,
-            actor_shadows: 0,
-            shadow_map: 2048,
             ssao: false,
+            indirect_light: false,
+            grass: 0,
+            grass_height: 100,
+            grass_width: 100,
+            grass_range: 0,
+            grass_plants: Default::default(),
+            reflections: false,
+            water: 0,
+            bloom: 0,
+            height_fog: 0,
+            god_rays: 0,
+            depth_of_field: 0,
+            wet_ground: 0,
+            ps2_accuracy: false,
+            calm_flashes: false,
+            weather_particles: 0,
+            weather_kinds: crate::render::weatherfx::ALL,
+            volumetric_fog: 0,
+            sky_clouds: 0,
+            sky_cloud_amount: 100,
+            sky_cloud_speed: 100,
+            cloud_shadows: 0,
+            shadows: 0,
+            lighting: 0,
+            enhanced_migrated: true,
+            bump_default_off: true,
             timers_dock: 0,
             timers_out: true,
             timers_folded: 0,
@@ -916,9 +1133,10 @@ impl Default for Config {
             cam_keys_y: 0,
             auto_sort: 0,
             mods: Vec::new(),
-            modern_ui: false,
+            modern_ui: true,
             modern_scale: 60,
             modern_opacity: 0.85,
+            modern_theme: "Bronze".into(),
             modern_places: Default::default(),
             modern_chat_font: 15.0,
             modern_folded: Default::default(),
@@ -931,6 +1149,9 @@ impl Default for Config {
             modern_favourites: Default::default(),
             modern_fav_strip: true,
             mouse_camera_speed: 100,
+            world_volume: 100,
+            ambient_volume: 100,
+            interface_volume: 100,
             gamepad: true,
             gamepad_deadzone: 0.33,
             gamepad_background: false,
@@ -961,6 +1182,7 @@ impl Default for Config {
             thor_auto_scan: 0,
             gpu: String::new(),
             software_gpu_seen: false,
+            low_spec_seen: false,
             first_start: false,
             loaded_ok: true,
             suspend_baseline: String::new(),
@@ -988,8 +1210,9 @@ fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
 
 /// Command history and favourite lists. The text is something the player typed, including /tell targets.
 const HISTORY_KEYS: &[&str] = &["thor_recent", "thor_pins", "modern_recent", "modern_favourites"];
-/// Maps whose keys are character names. The keys are blanked; the values stay.
-const NAMED_MAPS: &[&str] = &["modern_places", "window_opacity", "modern_folded"];
+/// Maps whose keys are character names, or server addresses (`server_game_dirs`, lower-cased there, so the secret
+/// list would miss them). The keys are blanked; the values stay.
+const NAMED_MAPS: &[&str] = &["modern_places", "window_opacity", "modern_folded", "server_game_dirs"];
 
 /// Drops secrets and command history, blanks character-name keys (a mod's `on` map included),
 /// then redacts secrets inside object keys and string values. Numbers are left alone, so a pol
@@ -1116,6 +1339,20 @@ fn redact_ipv4(text: &str) -> String {
     out
 }
 
+/// What a "FINAL FANTASY XI" folder lacks of the files a login reads first (its file tables, FFXiMain.dll); none:
+/// it can be a server's game folder.
+pub fn game_files_missing(ffxi_dir: &std::path::Path) -> Option<&'static str> {
+    if !ffxi_dir.join("VTABLE.DAT").is_file() {
+        Some("VTABLE.DAT")
+    } else if !ffxi_dir.join("FTABLE.DAT").is_file() {
+        Some("FTABLE.DAT")
+    } else if !crate::dat::ffximain(ffxi_dir).is_file() {
+        Some("FFXiMain.dll")
+    } else {
+        None
+    }
+}
+
 impl Config {
     /// The cursor's on-screen scale for a window `height` pixels high.
     pub fn cursor_scale(&self, height: u32) -> f32 {
@@ -1164,6 +1401,10 @@ impl Config {
             c.remember_login();
         }
         c.modern_modes.split_timers();
+        c.migrate_enhanced();
+        c.migrate_dof();
+        c.migrate_material_maps();
+        c.migrate_bump_default();
         c.follow_applied_version();
         // vana-thor: a config saved with upstream's 300 default renders uncapped on a 60 Hz handheld. Once.
         if cfg!(target_os = "android") && !c.thor_fps_migrated {
@@ -1179,6 +1420,8 @@ impl Config {
         }
         // vana-thor 0.3.9: the auto scan's steps are 15 s / 20 s (the 20 s scan TTL); a saved 30 runs as 20.
         c.thor_auto_scan = crate::client::thor_logic::auto_scan_setting(c.thor_auto_scan);
+        #[cfg(target_os = "android")]
+        Self::migrate_android_paths(&mut c);
         c.suspend_baseline = serde_json::to_string(&c.for_disk()).unwrap_or_default();
         c
     }
@@ -1191,6 +1434,94 @@ impl Config {
         serde_json::to_string(&self.for_disk()).ok().is_some_and(|s| s != self.suspend_baseline)
     }
 
+    /// Game files live on shared storage; configs from desktop builds or older APKs often point at app storage.
+    #[cfg(target_os = "android")]
+    fn migrate_android_paths(c: &mut Self) {
+        if in_app_storage(&c.game_dir) {
+            let to = default_game_dir();
+            log::info!("game_dir was in app storage; using {}", to.display());
+            c.game_dir = to;
+            c.login_game_dir = None;
+            if c.installed && game_files_missing(&c.ffxi_dir()).is_some() {
+                c.installed = false;
+            }
+        }
+    }
+
+    /// Enhanced Graphics from the keys it replaces, once (a config written before it). What the older defaults left
+    /// starts at Retail; what the player chose stays. Lighting: Enhanced only if Light Shading Smooth was turned on
+    /// (Lamp Lights Real was on by default, so it says nothing). Draw Distance: the old default, no limit (0), becomes
+    /// Retail (100); 1.5x, 2x and 3x stay. Shadows: the nearest level to the Real character shadows (their map size:
+    /// 1024 Low, 2048 Medium, 4096 High) or World Shadows (Low, High), the higher of the two. The older keys are no
+    /// longer fields: they are read from `unknown`, where they stay as they were. Whether any came out above Retail.
+    pub fn migrate_enhanced(&mut self) -> bool {
+        if self.enhanced_migrated {
+            return false;
+        }
+        self.enhanced_migrated = true;
+        self.lighting = u32::from(self.unknown.get("smooth_lights").and_then(|v| v.as_bool()).unwrap_or(false));
+        if self.draw_distance == 0 {
+            self.draw_distance = 100;
+        }
+        self.shadows = self.legacy_shadows();
+        log::info!(
+            "Enhanced Graphics from the older keys: Shadows {}, Lighting {}, Draw Distance {}",
+            self.shadows,
+            self.lighting,
+            self.draw_distance
+        );
+        self.shadows != 0 || self.lighting != 0 || self.draw_distance != 100
+    }
+
+    /// Depth of Field from the older `dof` key (0 off, 1 Subtle, 2 Strong), once: Subtle and Strong both become 100,
+    /// the most there is now (Subtle's blur; Strong's was dropped). An older key left with nothing set here moves over;
+    /// it is taken out of `unknown` so a later Off stays off. Whether it moved one.
+    pub fn migrate_dof(&mut self) -> bool {
+        // A hand-set value over the most is the most.
+        self.depth_of_field = self.depth_of_field.min(100);
+        let Some(old) = self.unknown.remove("dof") else { return false };
+        if self.depth_of_field == 0 && old.as_u64().is_some_and(|v| v > 0) {
+            self.depth_of_field = 100;
+            return true;
+        }
+        false
+    }
+
+    /// A config written while bump mapping defaulted to on and left at that default keeps it on (only new configs
+    /// start with FFXiMain's off).
+    pub fn migrate_bump_default(&mut self) {
+        if !self.bump_default_off {
+            if !self.tool.contains_key("0017") {
+                self.tool.insert("0017".into(), 1);
+            }
+            self.bump_default_off = true;
+        }
+    }
+
+    /// Material Maps from before its strengths were dropped: Medium (2) and High (3) are On (1), Low's strength.
+    pub fn migrate_material_maps(&mut self) {
+        self.material_maps = self.material_maps.min(1);
+    }
+
+    /// The Shadows level the older keys stand for: the nearest to the Real character shadows (`actor_shadows` on, by
+    /// their map size `shadow_map`: 1024 Low, 2048 Medium (its default), 4096 High) or World Shadows (`world_shadows`
+    /// 1 Low, 2 High), the higher of the two.
+    fn legacy_shadows(&self) -> u32 {
+        let old = |k: &str, default: u64| self.unknown.get(k).and_then(|v| v.as_u64()).unwrap_or(default);
+        let real = match (old("actor_shadows", 0), old("shadow_map", 2048)) {
+            (0, _) => 0,
+            (_, ..=1024) => 1,
+            (_, ..=2048) => 2,
+            _ => 3,
+        };
+        let world = match old("world_shadows", 0) {
+            0 => 0,
+            1 => 1,
+            _ => 3,
+        };
+        real.max(world)
+    }
+
     /// `language` as the client's (an unknown value is English).
     pub fn client_language(&self) -> crate::dat::items::Lang {
         crate::dat::items::Lang::parse(&self.language).unwrap_or(crate::dat::items::Lang::En)
@@ -1199,7 +1530,7 @@ impl Config {
     /// The lobby version follows the game files, as retail's does: a patch applied here (crate::patch's stamp file)
     /// newer than the saved `client_version` replaces it. A newer or hand-written saved value stays. Whether it moved.
     pub fn follow_applied_version(&mut self) -> bool {
-        let Some(applied) = crate::patch::applied_version_cached(&self.ffxi_dir()) else { return false };
+        let Some(applied) = crate::patch::applied_version_cached(&self.main_ffxi_dir()) else { return false };
         match (crate::patch::version_key(&applied), crate::patch::version_key(&self.client_version)) {
             (Some(a), Some(saved)) if a > saved => {
                 log::info!("client version {} -> {applied} (game files patched)", self.client_version);
@@ -1287,6 +1618,40 @@ impl Config {
     /// Drops a saved login (with its password); with no account, every login of the server.
     pub fn forget_login(&mut self, server: &str, username: Option<&str>) {
         self.logins.retain(|l| !(same_server(&l.server, server) && username.is_none_or(|u| l.username == u)));
+        // The server's last login gone: its game folder too.
+        if !self.logins.iter().any(|l| same_server(&l.server, server)) {
+            self.server_game_dirs.remove(&server_key(server));
+        }
+    }
+
+    /// The server's own game folder (the one holding "FINAL FANTASY XI"), if it has one.
+    pub fn server_game_dir(&self, server: &str) -> Option<&std::path::Path> {
+        self.server_game_dirs.get(&server_key(server)).map(PathBuf::as_path)
+    }
+
+    /// Gives the server its own game folder; none: `game_dir` again.
+    pub fn set_server_game_dir(&mut self, server: &str, dir: Option<PathBuf>) {
+        match dir {
+            Some(d) => self.server_game_dirs.insert(server_key(server), d),
+            None => self.server_game_dirs.remove(&server_key(server)),
+        };
+    }
+
+    /// At login: the form's server's game folder (server_game_dirs, else `game_dir`) is the one ffxi_dir names from here
+    /// on. Err: that folder has no game files left.
+    pub fn enter_server_game_dir(&mut self) -> Result<(), String> {
+        let dir = self.server_game_dir(&self.server).map(PathBuf::from);
+        if let Some(d) = &dir
+            && let Some(missing) = game_files_missing(&d.join("FINAL FANTASY XI"))
+        {
+            return Err(format!(
+                "No game files in {} ({missing} missing), this server's game folder: choose another in Account > Game \
+                 files.",
+                d.display()
+            ));
+        }
+        self.login_game_dir = dir;
+        Ok(())
     }
 
     /// Drops unknown keys that repeat a field this struct owns. A flattened copy is written after the
@@ -1318,7 +1683,13 @@ impl Config {
         atomic_write(path, &bytes)
     }
 
+    /// The game files in use: this login's server's own folder (login_game_dir), else `game_dir`'s.
     pub fn ffxi_dir(&self) -> PathBuf {
+        self.login_game_dir.as_ref().unwrap_or(&self.game_dir).join("FINAL FANTASY XI")
+    }
+
+    /// `game_dir`'s game files, whatever the login: the ones the updater patches and the first start installs.
+    pub fn main_ffxi_dir(&self) -> PathBuf {
         self.game_dir.join("FINAL FANTASY XI")
     }
 
@@ -1339,7 +1710,6 @@ impl Config {
     /// The first start (no config file yet, so every setting is at its default) on a low-spec GPU
     /// (render::GpuClass): cheaper values, the changes as log lines. `window`: the window's size; `monitor`: its
     /// screen's, when known.
-    /// - bump mapping 0017 off: FFXiMain's own default; per-pixel lighting is the costliest fill on these GPUs.
     /// - anisotropy 1 (retail samples without it). The frame limit keeps its default (300).
     /// - Draw Distance Retail (100) rather than Unlimited.
     /// - the background (0003 / 0004): half the window on a software rasterizer, three quarters on a GPU with a
@@ -1356,10 +1726,11 @@ impl Config {
         if class == GpuClass::Capable {
             return out;
         }
-        self.set_tool("0017", 0);
         self.anisotropy = 1;
         self.draw_distance = 100;
-        out.extend(["bump mapping off", "anisotropic filtering 1x", "draw distance Retail"].map(String::from));
+        self.character_distance = crate::enhanced::SAME_DISTANCE;
+        self.voyage_distance = crate::enhanced::SAME_DISTANCE;
+        out.extend(["anisotropic filtering 1x", "draw distance Retail"].map(String::from));
         let mut window = window;
         // Already borderless: the scene's size is the screen's.
         if let Some(m) = monitor.filter(|_| self.window_mode() == 3) {
@@ -1454,6 +1825,27 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    /// New configs start with bump mapping off (FFXiMain's default); one written while ours was on keeps it on, and
+    /// a value saved either way stays.
+    #[test]
+    fn bump_mapping_default() {
+        assert_eq!(Config::default().tool("0017"), 0);
+        let old = |text: &str| {
+            let mut c: Config = serde_json::from_str(text).unwrap();
+            c.migrate_bump_default();
+            c
+        };
+        assert_eq!(old("{}").tool("0017"), 1);
+        assert_eq!(old(r#"{"tool": {"0017": 0}}"#).tool("0017"), 0);
+        let new = old(r#"{"bump_default_off": true}"#);
+        assert_eq!(new.tool("0017"), 0);
+        // Migrated once: a later off sticks.
+        let mut c = old("{}");
+        c.set_tool("0017", 0);
+        c.migrate_bump_default();
+        assert_eq!(c.tool("0017"), 0);
+    }
+
     use super::*;
 
     /// A capable GPU keeps every default; a low-spec one takes the cheaper values, a software rasterizer half the
@@ -1533,6 +1925,21 @@ mod tests {
             v.as_object().unwrap().keys().filter(|k| k.contains("notes") || k.contains("edge")).collect();
         assert!(unknown_keys.iter().any(|k| k.contains("[redacted]")));
         assert!(unknown_keys.iter().all(|k| !k.contains("Keeper") && !k.contains("10.9.8.7")));
+    }
+
+    /// A server's own game folder is keyed by the server's address in lower case: the export blanks the key.
+    #[test]
+    fn export_blanks_server_game_dir_keys() {
+        let mut c = Config::default();
+        c.server = "Secret.Example".into();
+        c.server_game_dirs.insert("secret.example".into(), "/sdcard/Game/Other".into());
+        c.server_game_dirs.insert("other.example".into(), "/sdcard/Game/Third".into());
+        let red = c.redacted_json();
+        let v: serde_json::Value = serde_json::from_str(&red).expect("export is json");
+        assert!(!red.to_ascii_lowercase().contains("secret.example") && !red.contains("other.example"), "{red}");
+        let dirs = v["server_game_dirs"].as_object().unwrap();
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs.keys().all(|k| k.starts_with('c')));
     }
 
     #[test]
@@ -1667,6 +2074,10 @@ mod tests {
     fn lost(a: &serde_json::Value, b: &serde_json::Value, at: &str) -> Option<String> {
         match (a, b) {
             (serde_json::Value::Object(a), serde_json::Value::Object(b)) => a.iter().find_map(|(k, v)| {
+                // A panel's old dock is saved as its anchor.
+                if k == "dock" && (v.is_null() || b.contains_key("anchor")) {
+                    return None;
+                }
                 b.get(k).map_or_else(|| Some(format!("{at}.{k} dropped")), |w| lost(v, w, &format!("{at}.{k}")))
             }),
             (serde_json::Value::Array(a), serde_json::Value::Array(b)) if a.len() == b.len() => {
@@ -1696,6 +2107,132 @@ mod tests {
         assert!(kept(&serde_json::from_str(text).unwrap(), &out), "{out}");
     }
 
+    /// `/updebug`'s view is for this run only: never written, and a saved one (from an older build) is not read.
+    #[test]
+    fn upscale_debug_not_saved() {
+        let c = Config { upscale_debug: 3, ..Config::default() };
+        assert!(written(&c).get("upscale_debug").is_none());
+        let c: Config = serde_json::from_str(r#"{"upscale_debug": 2}"#).unwrap();
+        assert_eq!(c.upscale_debug, 0);
+    }
+
+    /// A server's game folder: named by any spelling of the server, used from its login on (not saved as in use), a
+    /// folder without game files refused, and dropped with the server's last login.
+    #[test]
+    fn server_game_folder() {
+        let base = std::env::temp_dir().join(format!("vana-serverdir-{}", std::process::id()));
+        let own = base.join("own");
+        std::fs::create_dir_all(own.join("FINAL FANTASY XI")).unwrap();
+        let mut c = Config { game_dir: base.join("main"), server: " Catseye.example ".into(), ..Config::default() };
+        c.username = "u".into();
+        c.remember_login();
+        c.set_server_game_dir("catseye.EXAMPLE", Some(own.clone()));
+        assert_eq!(c.server_game_dir("Catseye.example"), Some(own.as_path()));
+        assert!(c.enter_server_game_dir().is_err_and(|e| e.contains("No game files")));
+        assert_eq!(c.ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
+        std::fs::write(own.join("FINAL FANTASY XI").join("VTABLE.DAT"), b"").unwrap();
+        assert!(c.enter_server_game_dir().is_err_and(|e| e.contains("FTABLE.DAT missing")));
+        std::fs::write(own.join("FINAL FANTASY XI").join("FTABLE.DAT"), b"").unwrap();
+        // The DATs without the DLL: refused too, the login's folder unchanged.
+        assert!(c.enter_server_game_dir().is_err_and(|e| e.contains("FFXiMain.dll missing")));
+        assert_eq!(c.ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
+        std::fs::write(own.join("FINAL FANTASY XI").join("FFXiMain.dll"), b"").unwrap();
+        assert_eq!(c.enter_server_game_dir(), Ok(()));
+        assert_eq!(c.ffxi_dir(), own.join("FINAL FANTASY XI"));
+        assert_eq!(c.main_ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
+        let out = written(&c);
+        assert!(out.get("login_game_dir").is_none() && out["server_game_dirs"]["catseye.example"].is_string(), "{out}");
+        // Another server: game_dir's files again.
+        c.server = "127.0.0.1".into();
+        assert_eq!(c.enter_server_game_dir(), Ok(()));
+        assert_eq!(c.ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
+        c.forget_login("CATSEYE.example", Some("u"));
+        assert!(c.server_game_dirs.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The older Depth of Field levels (Subtle, Strong) both become the most there is now, once; Off and a value set
+    /// since stay.
+    #[test]
+    fn dof_from_older_key() {
+        let load = |json: &str| {
+            let mut c: Config = serde_json::from_str(json).unwrap();
+            let moved = c.migrate_dof();
+            (c.depth_of_field, moved, c.unknown.contains_key("dof"))
+        };
+        assert_eq!(load("{}"), (0, false, false));
+        assert_eq!(load(r#"{"dof": 0}"#), (0, false, false));
+        assert_eq!(load(r#"{"dof": 1}"#), (100, true, false));
+        assert_eq!(load(r#"{"dof": 2}"#), (100, true, false));
+        assert_eq!(load(r#"{"dof": 2, "depth_of_field": 40}"#), (40, false, false));
+        assert_eq!(load(r#"{"depth_of_field": 250}"#), (100, false, false));
+        assert_eq!(load(r#"{"dof": "Strong"}"#), (0, false, false));
+        // Saved without the older key: an Off set since stays off at the next load.
+        let mut c: Config = serde_json::from_str(r#"{"dof": 1}"#).unwrap();
+        c.migrate_dof();
+        c.depth_of_field = 0;
+        let mut again: Config = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(!again.migrate_dof());
+        assert_eq!(again.depth_of_field, 0);
+    }
+
+    /// An older config's Material Maps strengths load as On; its last-strength key is kept as it was.
+    #[test]
+    fn material_maps_from_older_strengths() {
+        for (old, now) in [(0, 0), (1, 1), (2, 1), (3, 1)] {
+            let mut c: Config =
+                serde_json::from_str(&format!(r#"{{"material_maps": {old}, "material_maps_last": 2}}"#)).unwrap();
+            c.migrate_material_maps();
+            assert_eq!(c.material_maps, now, "{old}");
+            assert_eq!(c.unknown.get("material_maps_last"), Some(&serde_json::json!(2)));
+        }
+    }
+
+    /// A config from before Enhanced Graphics takes Shadows and Lighting from the keys they replace, once; a new one
+    /// and one already moved keep theirs.
+    #[test]
+    fn enhanced_from_older_keys() {
+        let load = |json: &str| {
+            let mut c: Config = serde_json::from_str(json).unwrap();
+            c.migrate_enhanced();
+            (c.shadows, c.lighting, c.draw_distance, c.enhanced_migrated)
+        };
+        // What the older defaults left starts at Retail; what the player chose stays.
+        assert_eq!(load("{}"), (0, 0, 100, true));
+        assert_eq!(load(r#"{"lamp_lights": true, "smooth_lights": false, "draw_distance": 0}"#), (0, 0, 100, true));
+        assert_eq!(load(r#"{"smooth_lights": true}"#), (0, 1, 100, true));
+        assert_eq!(load(r#"{"draw_distance": 200}"#), (0, 0, 200, true));
+        for (map, level) in [(1024, 1), (2048, 2), (4096, 3)] {
+            let j = format!(r#"{{"actor_shadows": 1, "shadow_map": {map}}}"#);
+            assert_eq!(load(&j), (level, 0, 100, true));
+        }
+        assert_eq!(load(r#"{"actor_shadows": 0, "shadow_map": 4096}"#), (0, 0, 100, true));
+        assert_eq!(load(r#"{"world_shadows": 1}"#), (1, 0, 100, true));
+        assert_eq!(load(r#"{"world_shadows": 2}"#), (3, 0, 100, true));
+        // The higher of the two.
+        assert_eq!(load(r#"{"actor_shadows": 1, "shadow_map": 2048, "world_shadows": 1}"#), (2, 0, 100, true));
+        // Moved already: the keys keep what the player set since.
+        assert_eq!(
+            load(r#"{"enhanced_migrated": true, "world_shadows": 2, "shadows": 0, "lighting": 1, "draw_distance": 0}"#),
+            (0, 1, 0, true)
+        );
+        let mut fresh = Config::default();
+        assert!(!fresh.migrate_enhanced());
+        assert_eq!((fresh.shadows, fresh.lighting, fresh.draw_distance), (0, 0, 100));
+        // The older keys are no longer written by a new config; an old one's are saved back as they were.
+        let out = written(&fresh);
+        for k in ["lamp_lights", "smooth_lights", "actor_shadows", "shadow_map", "world_shadows"] {
+            assert!(out.get(k).is_none(), "{k}: {out}");
+        }
+        let mut old: Config = serde_json::from_str(r#"{"actor_shadows": 1, "world_shadows": 2}"#).unwrap();
+        old.migrate_enhanced();
+        let out = written(&old);
+        assert_eq!(
+            (out["actor_shadows"].as_u64(), out["world_shadows"].as_u64(), out["shadows"].as_u64()),
+            (Some(1), Some(2), Some(3))
+        );
+    }
+
     /// The real config (when there is one) loses nothing through a load and a save (read only).
     #[test]
     fn real_config_round_trips() {
@@ -1719,6 +2256,8 @@ mod tests {
             u,
             "https://raw.githubusercontent.com/arusiasotto/vana-server-catalogue-template/master/catalogue/mods.json"
         );
+        let u = super::expand_server_catalogue("org/repo@main", "mods.json").unwrap();
+        assert_eq!(u, "https://raw.githubusercontent.com/org/repo/main/catalogue/mods.json");
     }
 
     #[test]

@@ -137,7 +137,7 @@ pub fn key(w: &mut World, gu: &GameUi, key: egui::Key) {
 }
 
 /// The mouse on mcres20 (rows and page arrows) or mcresmn; the slot editor's.
-pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), moved: bool, clicked: bool, right: bool) {
+pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
     use super::macroedit::generic;
     // The modern layer draws these and takes their mouse.
     if w.modern {
@@ -145,21 +145,21 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
     }
     let Some(s) = w.macroedit.as_ref().and_then(|m| m.sets.as_ref()) else { return };
     if s.ed.is_some() {
-        super::esedit::pointer(w, gu, sw, sh, p, moved, clicked, right);
+        super::esedit::pointer(w, gu, sw, sh, p, clicked, right);
         return;
     }
     if s.rename.is_some() {
         return;
     }
     match s.opt {
-        Some(o) => generic(w, gu, MENU, o, 1..=8, p, moved, clicked, right, |w, id| {
+        Some(o) => generic(w, gu, MENU, o, 1..=8, p, clicked, right, |w, id| {
             if let Some(s) = list_mut(w) {
                 s.opt = Some(id);
             }
         }),
         None => {
             let sel = s.sel;
-            generic(w, gu, LIST, sel, 1..=22, p, moved, clicked, right, |w, id| {
+            generic(w, gu, LIST, sel, 1..=22, p, clicked, right, |w, id| {
                 if let Some(s) = list_mut(w) {
                     s.sel = id;
                 }

@@ -28,7 +28,7 @@ assert(storage.character.hb_last["RDM:" .. warp] == 2)
 data.load()
 assert(data.resolve("RDM", nil, 1, 9).name == "Warp" and data.get_raw("RDM", nil, 1, 9).ref == warp)
 
--- An edit saved with Sticky ticked while sticky.json cannot be written: the edit stays in the job's file.
+-- An edit saved with Shared on while sticky.json cannot be written: the edit stays in the job's file.
 local id
 id, why = data.save_entry("RDM", warp, { name = "Warp 2", lines = { '/item "Warp Ring" <me>' } }, true)
 assert(id == warp and why)
@@ -77,6 +77,35 @@ deny["sticky.json"] = nil
 data.load()
 assert(one_entry("RDM", s) and data.get_raw("RDM", nil, 1, 9).ref == s)
 
+-- A group saved with its members moved: a last pick moves with its member. A failed shared save puts both back; a
+-- failed job save keeps the edit in memory, for a later save to write, so the pick moves with it.
+local function cure(name, was) return { name = name, action = { kind = "ma", name = name, target = "t" }, was = was } end
+for _, case in ipairs({ { shared = true, file = "sticky.json" }, { shared = false, file = data.file() } }) do
+  local gid = data.save_entry("RDM", nil, { name = "Cures", group = { cure("Cure"), cure("Cure II"),
+    cure("Cure III") } }, case.shared)
+  assert(gid and data.is_sticky(gid) == case.shared)
+  local before = data.get_entry("RDM", gid).group
+  local key = "RDM:" .. gid
+  storage.character.hb_last[key] = 3
+  local edit = { name = "Cures", group = { cure("Cure III", 3), cure("Cure", 1), cure("Cure II", 2) } }
+  deny[case.file] = true
+  local _, failed = data.save_entry("RDM", gid, edit, case.shared, before)
+  local kept, pick = data.get_entry("RDM", gid).group[1].name, storage.character.hb_last[key]
+  assert(failed and kept == (case.shared and "Cure" or "Cure III"), kept)
+  assert(pick == (case.shared and 3 or 1), "last pick after a failed save: " .. pick)
+  deny[case.file] = nil
+  if case.shared then
+    local _, again = data.save_entry("RDM", gid, edit, case.shared, before)
+    assert(not again)
+  else
+    -- Any later save writes the kept edit.
+    assert(data.save())
+  end
+  data.load()
+  kept, pick = data.get_entry("RDM", gid).group[1].name, storage.character.hb_last[key]
+  assert(kept == "Cure III" and pick == 1, kept .. " " .. pick)
+end
+
 -- Each file is written once a change.
 local writes = {}
 data.init({ read = function(f) return files[f] end, decode = json.decode, encode = json.encode,
@@ -86,3 +115,18 @@ data.init({ read = function(f) return files[f] end, decode = json.decode, encode
   end })
 back = data.set_sticky("RDM", s, false)
 assert(back and writes["sticky.json"] == 1 and writes[data.file()] == 1)
+
+-- An edit of a sticky macro while sticky.json cannot be written: not saved (no id), the old one as it was.
+deny = {}
+data.init({ read = function(f) return files[f] end, decode = json.decode, encode = json.encode,
+  write = function(f, t)
+    if deny[f] then error("denied") end
+    files[f] = t
+  end })
+data.load()
+local st = data.save_entry("RDM", nil, { name = "Shared", lines = { "/echo" } }, true)
+assert(st and data.is_sticky(st))
+deny["sticky.json"] = true
+id, why = data.save_entry("RDM", st, { name = "Renamed", lines = { "/echo" } })
+assert(id == nil and why and data.get_entry("RDM", st).name == "Shared")
+deny["sticky.json"] = nil

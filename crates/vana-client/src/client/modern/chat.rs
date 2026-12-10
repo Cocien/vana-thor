@@ -7,9 +7,9 @@ use super::super::combat::is_battle;
 use super::super::{World, cfgapply, event, fep};
 use super::{Modern, Panels, Show, chatsel, paint};
 use crate::dat::font::{CODE_BASE, code_table};
+use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontId, Id, Order, Rect, Sense, Ui, Vec2, pos2, vec2};
-use std::sync::OnceLock;
+use egui::{Color32, CornerRadius, FontId, Id, Order, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 /// The tabs: retail's full log's (FUN_10138700 / FUN_101299f0; MODLOG "The full log's tabs"): every line, then each
 /// channel's chat modes, our echo with the others' (Shout with Yell, Party with the trusts').
@@ -75,6 +75,10 @@ fn default_room(ctx: &egui::Context) -> Vec2 {
 const FONT_SIZES: std::ops::RangeInclusive<f32> = 10.0..=32.0;
 /// The tab row's height and the gap under it.
 const TAB_H: f32 = 26.0;
+/// How far the chat line's box reaches over its row, above and below.
+const LINE_PAD: f32 = 5.0;
+/// How far the chat line's channel tab stands over the box's top edge.
+const TAB_RISE: f32 = TAB_H - 3.0;
 const GAP: f32 = 4.0;
 
 /// An FFXI colour (b, g, r, a at 0x80 = 1.0).
@@ -85,11 +89,8 @@ pub fn colour(c: [u8; 4]) -> Color32 {
 
 /// The colours of `1e 00..10` (FFXiMain's table; 0 = the line's).
 fn codes() -> &'static [u32; 17] {
-    static T: OnceLock<[u32; 17]> = OnceLock::new();
-    T.get_or_init(|| {
-        let dll = std::fs::read(crate::dat::ffximain(&crate::config::Config::load().ffxi_dir())).unwrap_or_default();
-        crate::dat::tables::code_colours(&dll).unwrap_or_default()
-    })
+    static T: crate::dat::DllTable<[u32; 17]> = crate::dat::DllTable::new();
+    T.get(|dll| crate::dat::tables::code_colours(dll).unwrap_or_default())
 }
 
 /// The space a chat icon takes in a laid-out line.
@@ -203,7 +204,7 @@ fn tabs(ui: &mut Ui, m: &Modern, alpha: f32, unread: &[u32; 11], hidden: &[Strin
                 egui::Align2::CENTER_CENTER,
                 text,
                 f,
-                Color32::from_rgb(0x18, 0x14, 0x0c).gamma_multiply(alpha),
+                m.theme.color("badge_text").gamma_multiply(alpha),
             );
         }
         if resp.clicked() {
@@ -276,9 +277,7 @@ fn settings(
                         } else {
                             "controls/button_normal"
                         };
-                        if let Some(s) = m.art.sprite(face) {
-                            ui.painter().add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-                        }
+                        super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
                         let c = if can { m.theme.color("text") } else { m.theme.color("muted") };
                         ui.painter().text(
                             r.center(),
@@ -398,6 +397,8 @@ pub struct ChatView<'a> {
     pub lines: Vec<(String, &'a str, [u8; 4], u16, bool, usize)>,
     pub input: Option<InputView>,
     pub waiting: bool,
+    /// The lines of the message's open page while it waits (their indices in the log): what the key is for.
+    pub held: Vec<usize>,
     /// The lines each tab has had since it was last shown (rChat's unread markers).
     pub unread: [u32; 11],
 }
@@ -497,7 +498,11 @@ fn view_of(w: &World, ks: impl IntoIterator<Item = usize>) -> ChatView<'_> {
             let mode = w.chat.mode(k)?;
             Some((stamp_of(stamps, time, chat), line.as_str(), *c, mode, incoming(mode) && mentions(line, &w.name), k))
         })
-        .collect();
+        .collect::<Vec<(String, &str, [u8; 4], u16, bool, usize)>>();
+    let waiting = event::prompt(w);
+    // The open page's rows are the lines carrying the log's mark 1 (ChatLog `marks`; retail's record +0x12, which it
+    // sets to 1 on lines printed in the event message modes 0x98 / 0xbe).
+    let held = if waiting { lines.iter().map(|l| l.5).filter(|&k| w.chat.mark(k) == 1).collect() } else { Vec::new() };
     let input = w.typing.then(|| InputView {
         channel: channel(super::super::chatctrl::line_mode(&w.chat_input, w.chat_mode)),
         pieces: fep::pieces(w, &w.chat_input),
@@ -507,23 +512,26 @@ fn view_of(w: &World, ks: impl IntoIterator<Item = usize>) -> ChatView<'_> {
         preedit: w.ime_preedit.clone(),
         cmds: super::super::cmdhint::hint(w),
     });
-    ChatView { lines, input, waiting: event::prompt(w), unread: [0; 11] }
+    ChatView { lines, input, waiting, held, unread: [0; 11] }
 }
 
 /// The chat line in the pack's focused input at `r`: the channel, the text (phrases in their blue) at `size` and the
 /// caret.
 fn input(ui: &mut Ui, m: &Modern, v: &InputView, t: f32, size: f32, r: Rect) {
-    if let Some(s) = m.art.sprite("controls/input_focused") {
-        ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(
+        ui.painter(),
+        m,
+        "controls/input_focused",
+        r,
+        super::chrome::Scale::Fit(r.height()),
+        Color32::WHITE,
+    );
     let font = FontId::proportional(size);
     // The channel as a tab on the line's top edge (it takes no click); the line keeps what was typed.
     let tf = FontId::proportional(m.theme.small);
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(v.channel.to_string(), tf.clone(), Color32::WHITE).size().x);
-    let tab = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y - TAB_H + 3.0), vec2(tw + 28.0, TAB_H));
-    if let Some(s) = m.art.sprite("controls/tab_active") {
-        ui.painter().add(paint::nine_slice(&s, tab, tab.height() / s.size.y, Color32::WHITE));
-    }
+    let tab = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y - TAB_RISE), vec2(tw + 28.0, TAB_H));
+    super::chrome::nine(ui.painter(), m, "controls/tab_active", tab, super::chrome::Scale::Stretch, Color32::WHITE);
     ui.painter().text(tab.center() + vec2(0.0, 1.0), egui::Align2::CENTER_CENTER, v.channel, tf, m.theme.color("gold"));
     let p = ui.painter().with_clip_rect(r.shrink(4.0));
     let mut x = r.min.x + 12.0;
@@ -542,7 +550,7 @@ fn input(ui: &mut Ui, m: &Modern, v: &InputView, t: f32, size: f32, r: Rect) {
     }
     let (mut caret_x, mut chars) = (x, 0);
     for (text, phrase) in &v.pieces {
-        let c = if *phrase { Color32::from_rgb(0x80, 0xb0, 0xff) } else { m.theme.color("text") };
+        let c = if *phrase { m.theme.color("phrase") } else { m.theme.color("text") };
         // A phrase is one unit of four chars in the line (fep.rs): the caret stands before or after it.
         let n = if *phrase { 4 } else { text.chars().count() };
         if v.caret >= chars && v.caret <= chars + n {
@@ -693,6 +701,13 @@ pub(super) fn candidates(ui: &mut Ui, m: &Modern, cands: &[String], sel: usize, 
         });
 }
 
+/// Whether the waiting page is pinned: of the lines shown (`shown`, newest first) it is there, and a line newer than
+/// it has come in under it. While it is the newest itself nothing is pinned.
+fn pinned(shown: impl IntoIterator<Item = usize>, held: &[usize]) -> bool {
+    let mut shown = shown.into_iter();
+    shown.next().is_some_and(|k| !held.contains(&k)) && shown.any(|k| held.contains(&k))
+}
+
 /// What the rule gives the window this frame (logwin::LogAnim): its height in rows over its chrome (eased; below 0 the
 /// chrome itself folding away), the rows to draw from the displayed one up, the rows newer than it, and the slide in
 /// 16ths of a row (retail's typing row left out: the chat line takes its row).
@@ -709,6 +724,13 @@ pub struct Shown {
 /// The window's height without lines: its margins, the tab row and the gap under it.
 fn chrome() -> f32 {
     super::ROOM_MARGIN.sum().y + TAB_H + GAP
+}
+
+/// The most rows the window grows to: its room's height in rows (1 to 24), but no more than fit on a screen `screen_h`
+/// tall with the tabs and the frame around them, so its bottom edge and resize corner stay on the screen.
+fn max_rows(room_h: f32, screen_h: f32, row: f32) -> f32 {
+    let row = row.max(1.0);
+    (room_h.min(screen_h - chrome()) / row).floor().clamp(1.0, 24.0)
 }
 
 /// The lines' wrap width for a room: its inside, less a little air at the right.
@@ -741,7 +763,7 @@ pub fn panel(p: &mut Panels, w: &mut World) {
     let wrap = wrap_width(room);
     let row = p.ctx.fonts_mut(|f| f.row_height(&font));
     let mut rule = w.log_rule;
-    rule.cfg.max = (room.y / row).floor().clamp(1.0, 24.0);
+    rule.cfg.max = max_rows(room.y, p.ctx.content_rect().height(), row);
     rule.cfg.min = rule.cfg.min.min(rule.cfg.max);
     rule.focused |= m.arranging.replace(false);
     // The settings popup holds the window as it is (it went with the window when that folded away), and so do the
@@ -899,7 +921,7 @@ fn full(p: &mut Panels, w: &mut World) {
     let place = p.place("chat");
     // Retail's full log starts at 48 of the 448 layout; what rides on the chat window (the location panel ...) keeps
     // its room above it (last frame's stack).
-    let bottom = if place.dock.is_none() && place.b > 0.0 { place.b * sh } else { sh * 0.985 };
+    let bottom = if place.anchor.is_none() && place.b > 0.0 { place.b * sh } else { sh * 0.985 };
     let riders = {
         let rects = m.rects.borrow();
         rects.get("chat").map_or(0.0, |c| {
@@ -961,9 +983,14 @@ fn full(p: &mut Panels, w: &mut World) {
             let area = match &find {
                 Some(f) => {
                     let fr = Rect::from_min_size(area.min, vec2(area.width().min(420.0), 26.0));
-                    if let Some(s) = m.art.sprite("controls/input_focused") {
-                        ui.painter().add(paint::nine_slice(&s, fr, (fr.height() / s.size.y).min(1.0), Color32::WHITE));
-                    }
+                    super::chrome::nine(
+                        ui.painter(),
+                        m,
+                        "controls/input_focused",
+                        fr,
+                        super::chrome::Scale::Fit(fr.height()),
+                        Color32::WHITE,
+                    );
                     if let Some(s) = m.art.sprite("controls/search") {
                         ui.painter().add(paint::image(
                             &s,
@@ -1093,9 +1120,45 @@ fn full(p: &mut Panels, w: &mut World) {
     chatsel::apply(m, w);
 }
 
+/// How far the pinned page's frame reaches around its text (to the right; above and below what is drawn of it, see
+/// `ink`), how far to the left (more: a line naming us has its mention bar there), how far the mention wash reaches
+/// above and below the text, and the gap between the frame and the lines above.
+const PIN_PAD: Vec2 = vec2(6.0, 5.0);
+const PIN_LEFT: f32 = 11.0;
+const PIN_WASH: f32 = 2.0;
+const PIN_GAP: f32 = 3.0;
+
+/// From where to where down a laid out line its text is drawn (from the line's top): the face's own letters' reach
+/// (`band`: a capital's top to a descender's bottom, whatever the line's letters), further where its glyphs go
+/// further (the fallback faces' kanji stand higher in the row).
+fn ink(galley: &egui::Galley, band: (f32, f32)) -> (f32, f32) {
+    let (first, last) = (galley.rows.first().map_or(0.0, |r| r.pos.y), galley.rows.last().map_or(0.0, |r| r.pos.y));
+    ((first + band.0).min(galley.mesh_bounds.min.y), (last + band.1).max(galley.mesh_bounds.max.y))
+}
+
+/// The frame of the pinned page at `r`: a shadow under it, an opaque body, a bronze outline and a light top edge, so
+/// it reads as standing over the log.
+fn pin_frame(m: &Modern, r: Rect) -> Shape {
+    let round = CornerRadius::same(4);
+    let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 12, spread: 1, color: Color32::from_black_alpha(210) };
+    Shape::Vec(vec![
+        Shape::Rect(shadow.as_shape(r, round)),
+        Shape::Rect(RectShape::filled(r, round, m.theme.color("surface"))),
+        Shape::Rect(RectShape::stroke(r, round, Stroke::new(1.0, m.theme.color("bronze")), StrokeKind::Inside)),
+        Shape::line_segment(
+            [pos2(r.min.x + 4.0, r.min.y + 1.5), pos2(r.max.x - 4.0, r.min.y + 1.5)],
+            Stroke::new(1.0, Color32::from_white_alpha(26)),
+        ),
+    ])
+}
+
 /// The chat window for the rule's frame `s`: the tabs, the rows from the displayed one up, the chat line in the bottom
-/// row with an empty row above it as retail leaves (`lift`), the Enter key cap after the newest line while a message
-/// waits (retail's arrow).
+/// row with an empty row above it as retail leaves (`lift`; the channel tab's height where a row is less), the Enter
+/// key cap after the newest line while a message waits (retail's arrow). Once other lines come in under the waiting page it stays at the bottom in a raised frame
+/// with the key cap, and the newer lines run above it. The frame is the modern chat's own, not retail's rem4line:
+/// that shows the page (4 rows of it at most) only once a log at its max lines has drawn down to a row that is
+/// still the page's, at the log's top (MODLOG "rem4line / rem4li2 and spoolmsg / splmsg2"). Ours is at the bottom
+/// from the first newer line, and only while the page waits for a key.
 pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
     let m = p.m;
     let tab = m.chat_tab.get();
@@ -1104,8 +1167,21 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
     let size = *p.chat_font;
     let font = FontId::proportional(size);
     let row = p.ctx.fonts_mut(|f| f.row_height(&font));
-    let total = chrome() + s.rows * row;
-    let full = chrome() + s.full * row;
+    // The space between the chat line's row and the lines over it: the row the log's rule leaves while the line is
+    // open (logwin.rs, LogAnim::step's typing shift). The channel tab is the modern chat's own, not retail's, and as
+    // tall at any font size, so where a row is under `LINE_PAD + TAB_RISE` it stood over the newest line (upstream
+    // issue 408). The space is the tab's then, and the window that much taller (`over`) so no line is cut at its top.
+    let space = if v.input.is_some() { row.max(LINE_PAD + TAB_RISE) } else { row };
+    let over = if lift { space - row } else { 0.0 };
+    let lift = if lift { row + space } else { 0.0 };
+    // The rows the rule holds open from before the screen shrank (the pointer over it keeps them) are cut to the
+    // screen's as well, so the bottom edge and resize corner stay on it.
+    // Only the screen's limit: the room's is already in the rule's max (panel), and rows handed past it (a screenshot's
+    // sample) still show.
+    let cap = ((p.ctx.content_rect().height() - chrome() - over) / row.max(1.0)).floor().max(1.0);
+    let s = Shown { rows: s.rows.min(cap), full: s.full.min(cap), ..s };
+    let total = chrome() + s.rows * row + over;
+    let full = chrome() + s.full * row + over;
     if total < 0.5 {
         // Gone: what sits on it sits on its bottom.
         let at = p.resolve("chat", &p.place("chat"), 0.0);
@@ -1117,7 +1193,7 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
     }
     // Whole pixels: an eased height in fractions moved the bottom edge a pixel back and forth as it changed.
     let ppp = p.ctx.pixels_per_point();
-    let height = ((chrome() + (s.rows * row).max(0.0)) * ppp).round() / ppp;
+    let height = ((chrome() + (s.rows * row).max(0.0) + over) * ppp).round() / ppp;
     // Rounded down, a height with almost no rows can fall a fraction under the chrome.
     let lines_h = (height - chrome()).max(0.0);
     // The lines stand on the window's bottom edge, which stays put while it resizes, on a whole pixel: the layout
@@ -1147,24 +1223,64 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             ui.add_space(GAP);
             let (area, resp) = ui.allocate_exact_size(vec2(ui.available_width(), lines_h), Sense::click_and_drag());
             let wrap = wrap_width(room);
-            let input_r = v
-                .input
-                .as_ref()
-                .map(|_| Rect::from_min_max(pos2(area.min.x, floor - row - 5.0), pos2(area.max.x, floor + 5.0)));
-            let base = floor - if lift { 2.0 * row } else { 0.0 } + s.slide as f32 * row / 16.0;
+            let input_r = v.input.as_ref().map(|_| {
+                Rect::from_min_max(pos2(area.min.x, floor - row - LINE_PAD), pos2(area.max.x, floor + LINE_PAD))
+            });
+            let base = floor - lift + s.slide as f32 * row / 16.0;
             let top = area.min.y.max(base - s.draw_n as f32 * row);
             // Room left of the lines for the mention mark.
             let clip = Rect::from_min_max(
                 pos2(area.min.x - 10.0, top),
                 pos2(area.max.x + 8.0, input_r.map_or(floor + if s.slide == 0 { 4.0 } else { 0.0 }, |r| r.min.y)),
             );
-            let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
-            let mut y = base + s.pending as f32 * row;
-            let mut newest = None;
             let sel = *m.log_sel.borrow();
             let mut drawn: chatsel::Drawn = Vec::new();
+            // The waiting page with newer lines under it: its lines stand where they stood as the newest (not
+            // sliding), in a frame that reaches a little around them.
+            let held: &[usize] = if v.waiting { &v.held } else { &[] };
+            let shown = || v.lines.iter().rev().filter(|l| shows(tab, l.3, battle_in_all));
+            let mut pin = Vec::new();
+            let mut callout = None;
+            let bottom = floor - lift;
+            if pinned(shown().map(|l| l.5), held) {
+                let band = ui.painter().layout_no_wrap("Hg".into(), font.clone(), Color32::WHITE).mesh_bounds;
+                let (mut y, mut reach) = (bottom, (f32::INFINITY, f32::NEG_INFINITY));
+                let snap = |v: f32| (v * ppp).round() / ppp;
+                for (st, line, c, _, named, k) in shown().filter(|l| held.contains(&l.5)) {
+                    let galley = ui.painter().layout_job(line_job((st, m.theme.color("muted")), line, *c, &font, wrap));
+                    y -= galley.size().y;
+                    let ink = ink(&galley, (band.min.y, band.max.y));
+                    let ink = (snap(y + ink.0), snap(y + ink.1));
+                    reach = (reach.0.min(ink.0), reach.1.max(ink.1));
+                    let wash = (ink.0 - snap(PIN_WASH), ink.1 + snap(PIN_WASH));
+                    pin.push((*k, pos2(area.min.x, y), galley, *line, named.then_some(wash)));
+                }
+                // The same space over the text as under it, in whole pixels (fractions rounded one way above and
+                // the other below).
+                let r = Rect::from_min_max(
+                    pos2(area.min.x - PIN_LEFT, reach.0 - snap(PIN_PAD.y)),
+                    pos2(area.max.x + PIN_PAD.x, reach.1 + snap(PIN_PAD.y)),
+                );
+                // In a window of only the page's rows the frame would reach into the tabs: the page stands that much
+                // lower, its frame under them.
+                let down = snap((area.min.y - GAP + 1.0 - r.min.y).max(0.0));
+                for (k, at, galley, _, wash) in &mut pin {
+                    at.y += down;
+                    *wash = wash.map(|(top, bottom)| (top + down, bottom + down));
+                    drawn.push((*k, *at, galley.clone()));
+                }
+                callout = Some(r.translate(vec2(0.0, down)));
+            }
+            // The other lines end above the frame, a gap over it.
+            let (clip, pin_h) = match callout {
+                Some(r) => (Rect::from_min_max(clip.min, pos2(clip.max.x, r.min.y)), bottom - r.min.y + PIN_GAP),
+                None => (clip, 0.0),
+            };
+            let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+            let mut y = base + s.pending as f32 * row - pin_h;
+            let mut newest = None;
             for (st, line, c, mode, named, k) in v.lines.iter().rev() {
-                if !shows(tab, *mode, battle_in_all) {
+                if !shows(tab, *mode, battle_in_all) || (callout.is_some() && held.contains(k)) {
                     continue;
                 }
                 if y <= clip.min.y {
@@ -1197,6 +1313,32 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             if newest.is_none() && tab != 0 {
                 empty_tab(&painter, m, tab, pos2(area.min.x, base - row), size);
             }
+            // The key cap is drawn past the lines' clip when it is the frame's.
+            let mut painter = painter;
+            if let Some(r) = callout {
+                let bottom = input_r.map_or((floor + 4.0).max(r.max.y + 2.0), |r| r.min.y);
+                // As far past the frame's left edge as the lines' clip is past its right one.
+                let left = r.min.x - (clip.max.x - r.max.x);
+                // The frame's top is in the gap under the tabs when the window is the page's rows.
+                let all = Rect::from_min_max(pos2(left, area.min.y.min(r.min.y)), pos2(clip.max.x, bottom));
+                painter = ui.painter().with_clip_rect(all.intersect(ui.clip_rect()));
+                painter.add(pin_frame(m, r));
+                for (k, at, galley, line, named) in &pin {
+                    if let Some((top, bottom)) = *named {
+                        // Over the text as the frame is, not over the row.
+                        let (min, max) = (pos2(at.x, top), pos2(at.x + galley.size().x, bottom));
+                        mention_mark(&painter, m, Rect::from_min_max(min, max));
+                    }
+                    if let Some(span) = sel.and_then(|s| s.span(*k, galley.text().chars().count())) {
+                        chatsel::wash(&painter, m, galley, *at, span);
+                    }
+                    painter.galley(*at, galley.clone(), m.theme.color("text"));
+                    icons(&painter, m, line, galley, *at);
+                }
+                newest = pin.first().and_then(|(_, at, g, _, _)| {
+                    g.rows.last().map(|r| pos2(at.x + r.rect().max.x, at.y + r.rect().center().y))
+                });
+            }
             if v.waiting
                 && let (Some(at), Some(k)) = (newest, m.art.sprite("controls/key_enter"))
             {
@@ -1227,7 +1369,21 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fitting, mentions, tab_shown};
+    use super::{chrome, fitting, max_rows, mentions, pinned, tab_shown};
+
+    /// The rows a room saved taller than the screen grows to leave the tabs, the frame and the resize corner on the
+    /// screen (the window grown to them was 756 points on a 720-point screen); a room that fits keeps its rows.
+    #[test]
+    fn rows_fit_the_screen_with_the_chrome() {
+        for (room_h, screen_h, row) in [(900.0, 720.0, 38.0), (720.0, 720.0, 16.0), (2000.0, 360.0, 20.0)] {
+            let rows = max_rows(room_h, screen_h, row);
+            assert!(chrome() + rows * row <= screen_h, "{rows} rows of {row} on {screen_h}");
+            assert!(chrome() + (rows + 1.0) * row > screen_h || rows == 24.0, "{rows} rows of {row} on {screen_h}");
+        }
+        assert_eq!(max_rows(174.0, 1080.0, 16.0), 10.0);
+        assert_eq!(max_rows(900.0, 1080.0, 16.0), 24.0);
+        assert_eq!(max_rows(900.0, 60.0, 16.0), 1.0);
+    }
 
     /// Tabs past the settings button are left out, but the open one stays (the ones before it give way).
     #[test]
@@ -1240,6 +1396,22 @@ mod tests {
         // All stays whatever is hidden.
         let hidden = vec!["All".to_string(), "Say".to_string()];
         assert!(tab_shown(&hidden, 0) && !tab_shown(&hidden, 1) && tab_shown(&hidden, 2));
+    }
+
+    /// The waiting page is pinned only once a shown line is newer than it (the lines newest first).
+    #[test]
+    fn page_pinned_under_newer_lines() {
+        // Nothing waits.
+        assert!(!pinned([9, 8, 7], &[]));
+        // The page is the newest: as it always was.
+        assert!(!pinned([8, 7, 6], &[7, 8]));
+        // A line came in under it.
+        assert!(pinned([9, 8, 7, 6], &[7, 8]));
+        // The newer line is one the tab doesn't show (left out of `shown`).
+        assert!(!pinned([8, 7, 6], &[7, 8]));
+        // The page is no longer among the lines kept.
+        assert!(!pinned([9, 8], &[2, 3]));
+        assert!(!pinned([], &[2, 3]));
     }
 
     #[test]

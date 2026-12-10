@@ -28,7 +28,12 @@ end
 | [`render.camera_distance()`](#rendercamera_distance) | The camera distance scale (1 the game's). |
 | [`render.set_camera_distance(scale)`](#renderset_camera_distance) | Sets the camera distance scale. |
 | [`render.camera()`](#rendercamera) | The camera's settings and where it is. |
-| [`render.set_camera(camera)`](#renderset_camera) | Changes the camera's distance, limit, speed and battle distance. |
+| [`render.set_camera(camera)`](#renderset_camera) | Changes the camera's distance, limit, speed, battle distance and extras (true zoom, lock, offset, view reset). |
+| [`render.photo()`](#renderphoto) | Photo mode's camera and playback, or `nil` while it is off. |
+| [`render.set_photo(photo)`](#renderset_photo) | Turns photo mode on or off, or moves its camera. |
+| [`render.photo_shots()`](#renderphoto_shots) | Photo mode's saved shots. |
+| [`render.set_photo_shots(shots)`](#renderset_photo_shots) | Replaces photo mode's shots. |
+| [`render.photo_play(play)`](#renderphoto_play) | Plays the shots along a smooth path, or stops. |
 
 ## `render.entity`
 
@@ -312,6 +317,10 @@ The camera's settings and where it is now, as drawn.
 | `speed` | `number` | The scale of how fast the camera keys turn and raise the camera (1 unless a mod set it). |
 | `battle_distance` | `number?` | The distance used while engaged; `nil` when none is set. |
 | `first_person` | `boolean` | Whether the camera is in first person. |
+| `zoom` | `string` | `"game"` or `"distance"`, as set with `render.set_camera`. |
+| `lock` | `boolean` | Whether the camera is locked to the character. |
+| `offset_x`, `offset_y` | `number` | Where the character sits on screen, percent of the screen's height right of and above the middle. |
+| `view_reset` | `boolean` | Whether the controller's Change View button swings the camera behind. |
 | `eye` | `{x, y, z}` | The camera's position, in world coordinates. |
 | `look` | `{x, y, z}` | The point it looks at, in world coordinates. |
 
@@ -348,10 +357,14 @@ camera down, or pull out automatically in battle.
 | `max_distance` | `number` | unchanged | The largest distance scale allowed, clamped to 0.5..10 (3 to start with). A current distance above it is pulled in to it. |
 | `speed` | `number` | unchanged | How fast the camera keys turn and raise the camera, as a scale: clamped to 0.1..5 (1 to start with). |
 | `battle_distance` | `number` or `false` | unchanged | The distance scale while engaged (clamped to 0.5..10, and to `max_distance` when used): the camera moves to it on engaging and back to the earlier distance on disengaging. `false` removes it. |
+| `zoom` | `string` | unchanged | `"distance"`: the mouse wheel and the zoom keys move the camera nearer and farther (a notch is 10 %, within 0.5 .. `max_distance`) and leave the field of view alone; both zoom keys at once ease it back to 1. `"game"` (to start with): they narrow and widen the field of view, as the game does. |
+| `lock` | `boolean` | unchanged | `true`: the camera goes with the character at once as it moves, instead of easing after it and swinging round as it sets off and stops; slopes and stairs don't tilt it. Pulled in by a wall, it eases back out to where it was. `false` (to start with): the game's camera. |
+| `offset_x`, `offset_y` | `number` | unchanged | Where the character sits on screen: percent of the screen's height right of (negative: left of) and above (negative: below) the middle, clamped to -45..45 (0 to start with). The camera moves aside by a share of its distance, so the character keeps its place at any zoom, and stops short of walls. It eases back to the middle in first person, while locked on, in events and in photo mode. |
+| `view_reset` | `boolean` | unchanged | `true`: the controller's Change View button swings the camera round behind the character, as Home does, instead of going to first person (in first person or locked on it still toggles). The keyboard's first-person key is unchanged. `false` (to start with): the game's. |
 
 **Returns** nothing.
 
-**Errors** A conversion error when a field has the wrong type (for example `battle_distance = true`).
+**Errors** A conversion error when a field has the wrong type (for example `battle_distance = true`); `zoom must be "distance" or "game"` for any other `zoom`.
 
 **Example**
 
@@ -362,4 +375,123 @@ render.set_camera({ max_distance = 5, battle_distance = 4, speed = 0.8 })
 
 Queued: applied after the mod phase, limits first, so a `distance` given in the same call is clamped to the new
 `max_distance`. Setting or removing `battle_distance` while engaged moves the camera at once. The settings last until
-logout, also after the mod unloads.
+logout, also after the mod unloads: a mod that turns on `zoom`, `lock`, an offset or `view_reset` should turn them off
+again when it is turned off or unloaded, as the bundled Camera Range mod does.
+
+## Photo mode
+
+Photo mode is a free camera apart from the game's, for screenshots and camera moves. A mod turns it on (the bundled
+Photo Mode mod does with `//photo`). While it is on:
+
+- the movement keys or left stick fly the camera along the view, the camera keys, right stick or a mouse drag turn it,
+  Q / E move it down / up (with the default control type, where Q / E turn), the wheel zooms, and Shift / B held flies
+  at a quarter speed;
+- your character stands where it is: the inputs go to the photo camera, and nothing is sent to the server for it;
+- the eye stays within 50 of your character, so the view stays where the zone is loaded around you.
+
+The game camera keeps running underneath, so it is where it was when photo mode ends. Photo mode ends on its own when
+an event or a talk starts, on zoning, at K.O., when fishing, in the Mog House layout or the garden, and when the mod
+that turned it on is unloaded or suspended. Only that mod can move it; any mod can turn it off. Requests are queued like the
+camera's: applied after the mod phase, so `render.photo()` shows them from the next frame.
+
+Poses use the world's coordinates (Y is down, as `game.player()` gives positions), angles in degrees (yaw as
+`math.atan(x, z)` of the view, pitch up positive, roll), and `focal`, the zoom as the game camera's focal length
+(100..1600; 350 is the game's default, larger is narrower), and `focus`, how far ahead of the eye the view's target
+point is (0.5..50): depth of field focuses there, and the shadows centre on it. It starts at the game camera's distance.
+
+## `render.photo`
+
+```lua
+render.photo() -> table?
+```
+
+Photo mode's state, or `nil` while it is off.
+
+**Returns** `{x, y, z, yaw, pitch, roll, focal, focus, weather, hour, dof, paused, frame, speed, shots, playing, looped,
+at, length, mine}`: the pose, the local looks (`nil` where the server's or the setting's are drawn), whether our
+character's animation is held and how far past the hold it shows (seconds), the flying speed scale, how many shots there are, whether they are playing (and looped), the seconds into playback, playback's
+length in seconds, and whether your mod turned photo mode on.
+
+**Example**
+
+```lua
+local p = render.photo()
+if p then print(("Photo camera at %.1f, %.1f, %.1f"):format(p.x, p.y, p.z)) end
+```
+
+## `render.set_photo`
+
+```lua
+render.set_photo(photo) -> nothing
+```
+
+`true` turns photo mode on, starting from where the game camera is; `false` turns it off. A table changes it: `on`
+first (`true` / `false`), then any of `x`, `y`, `z` (the eye, all three), `yaw`, `pitch`, `roll`, `focal`, `focus` and `speed`
+(the flying speed's scale, 0.1..5). Values are kept in range: pitch within 86 degrees, roll within 45, the eye within
+50 of your character. Setting a pose field stops playback; `speed` alone does not. Photo mode does not start during an event, while K.O., fishing
+or zoning.
+
+Local looks, drawn by this client alone and never sent (`false` gives each back):
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `weather` | `integer` or `false` | A zone weather number (0 clear, 1 sunshine, 2 clouds, 3 fog, 4 hot spells, 5 heat wave, 6 rain, 7 squall, 8 dust storm, 9 sand storm, 10 wind, 11 gales, 12 snow, 13 blizzards, 14 thunder, 15 thunderstorms, 16 auroras, 17 stellar glare, 18 gloom, 19 darkness): the light, sky, wet ground, footsteps, swaying grass and the weather's effects (rain, snow and their sounds) as in that weather; in a zone without that weather's data, as in sunshine. A change is drawn at most once a second. |
+| `hour` | `number` or `false` | A fixed time of day, 0..24: the light, the sky and the effects that follow the hour, as when a cutscene holds the clock. The hour drawn sweeps to a new one (six hours a second) rather than jumping, and back to the real hour when given back (at once when photo mode ends). `render.photo()` gives the weather and hour asked
+for; the ones drawn follow them. The clock, the music and everything else keep the real time. |
+| `dof` | `number` or `false` | A depth of field strength, 0..100, in place of the setting's; only on an adapter that runs Enhanced Graphics. |
+| `pause` | `boolean` | `true` holds your character's animation where it is; `false` lets it go on from there. Other actors keep moving. |
+| `frame` | `number` | While held: shows the pose this many seconds past the hold (0..4), as a frame slider (ignored while not held). |
+
+They all go when photo mode ends. Thunder and thunderstorms bring their lightning, which flashes the screen: the
+bundled Photo Mode mod leaves them out.
+
+**Example**
+
+```lua
+render.set_photo({ on = true, focal = 600, weather = 12, hour = 18 })
+```
+
+## `render.photo_shots`
+
+```lua
+render.photo_shots() -> table
+```
+
+The shots, in order: each a pose as `render.photo()` gives it with `secs`, the time from it to the next shot. Empty
+while photo mode is off.
+
+## `render.set_photo_shots`
+
+```lua
+render.set_photo_shots(shots) -> nothing
+```
+
+Replaces the shots (at most 64): each `{x, y, z, yaw, pitch, roll, focal, focus, secs}` (`focus` default 5, `secs`
+0.5..60, default 4). Stops
+playback. Shots are kept as given, also when they lie farther than 50 from your character (a zone's saved shots,
+for instance): while one plays or is gone to, the eye is held 50 from your character. Shots last while photo mode is
+on; keep them in your mod's storage to bring them back.
+
+**Example**
+
+```lua
+-- Add where the camera is now as a new shot.
+local p = render.photo()
+local shots = render.photo_shots()
+shots[#shots + 1] = { x = p.x, y = p.y, z = p.z, yaw = p.yaw, pitch = p.pitch, roll = p.roll, focal = p.focal,
+  focus = p.focus, secs = 4 }
+render.set_photo_shots(shots)
+```
+
+## `render.photo_play`
+
+```lua
+render.photo_play(play) -> nothing
+```
+
+Plays the shots (two or more): the camera moves along a smooth path through each of them in turn, starting at rest
+and (not looped) ending at rest, the turn, zoom and roll eased with it (yaw the short way round). The path is timed:
+each shot's `secs` is how long the camera takes to the next, and legs of different lengths join without a jump in
+speed. `true` plays from the first shot, `{from = n, loop =
+true}` from shot `n` (1-based), looping from the last back to the first, and `false` stops. Flying the camera stops
+playback too.

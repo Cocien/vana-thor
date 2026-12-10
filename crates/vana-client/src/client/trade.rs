@@ -17,6 +17,7 @@ pub(super) const GIFT: &str = "menu    gift";
 const GIL: u16 = 0xffff;
 const MONEYCTR: &str = "menu    moneyctr";
 const ITEMCTRL: &str = "menu    itemctrl";
+const INVENTOR: &str = "menu    inventor";
 /// FUN_10152490: 6.0 between the two actors (squared 36).
 const REACH: f32 = 6.0;
 const ORANGE: u32 = 0x8080_4020;
@@ -47,12 +48,13 @@ pub fn active(w: &World) -> bool {
 
 /// FUN_1013fe70 (the main menu's Trade): a waiting request or a target that is not us goes to FUN_1013fd30; else the
 /// target prompt (filter 0x5c: PCs, party, alliance, NPCs; title 0xd 10, help 0xe 0x2d), with no candidate group 7
-/// 0x7f "No trade targets in range.".
+/// 0x7f "No trade targets in range.". The arrow's range: 5 flat, less the radii (30261102_0 FUN_10141270 ->
+/// FUN_10141c50(1)).
 pub(super) fn open(w: &mut World, title: String) -> bool {
     if w.p2p.incoming.is_some() || w.target.is_some_and(|t| t != w.my_id) {
         return start(w);
     }
-    if super::target::open_sub(w, 0x5c, super::target::SubThen::Trade, None, title, 0x2d) {
+    if super::target::open_sub(w, 0x5c, super::target::SubThen::Trade, super::target::TRADE_REACH, title, 0x2d) {
         return true;
     }
     super::textcmd::refuse(w, 0x7f);
@@ -245,7 +247,9 @@ fn handover_key(w: &mut World, gu: &GameUi, key: egui::Key) {
     let mut close = false;
     match h.focus {
         // FUN_10139a40: Enter on a slot picks into it, OK sends and closes, Cancel closes, the gil child asks the
-        // amount; Escape puts the cursor on Cancel first.
+        // amount; Escape (message 6, also the right click) only puts the cursor and the pointer on Cancel
+        // (win_handover_onkey 0x1013ae40: FUN_1011a240(10, 1)); the window's registry flag 2 keeps the generic
+        // handler from closing it.
         Focus::Window => match key {
             K::ArrowUp | K::ArrowDown | K::ArrowRight | K::ArrowLeft => {
                 let to = if w.modern {
@@ -259,8 +263,11 @@ fn handover_key(w: &mut World, gu: &GameUi, key: egui::Key) {
                 }
             }
             K::Enter => match h.cursor {
+                // win_handover_onkey: the inventory list raised (FUN_1015f150), which gives it the focus and the
+                // pointer on its cursor row.
                 1..=8 => {
                     h.focus = Focus::Picker;
+                    gu.raise(INVENTOR, false);
                     w.sounds.push(Ui::Select as u32);
                 }
                 9 if send(w, &h) => {
@@ -281,7 +288,10 @@ fn handover_key(w: &mut World, gu: &GameUi, key: egui::Key) {
             },
             K::Escape => {
                 w.sounds.push(Ui::Cancel as u32);
-                if h.cursor == 10 { close = true } else { h.cursor = 10 }
+                if h.cursor != 10 {
+                    h.cursor = 10;
+                    gu.warp_to_cursor(HANDOVER, 10);
+                }
             }
             _ => {}
         },
@@ -312,13 +322,16 @@ fn handover_key(w: &mut World, gu: &GameUi, key: egui::Key) {
                             } else {
                                 place(&mut h, r.index, r.id, 1);
                                 h.focus = Focus::Window;
+                                gu.raise(HANDOVER, false);
                             }
                         }
                     }
                 }
+                // FUN_1013abf0 (the list's handler for the hand-over): Escape raises the hand-over again.
                 K::Escape => {
                     w.sounds.push(Ui::Cancel as u32);
                     h.focus = Focus::Window;
+                    gu.raise(HANDOVER, false);
                 }
                 _ => {}
             }
@@ -342,6 +355,8 @@ fn handover_key(w: &mut World, gu: &GameUi, key: egui::Key) {
                     let item = w.inv.slots.get(&(super::items::INVENTORY, inv)).map_or(0, |x| x.0);
                     place(&mut h, inv, item, v);
                     (h.qty, h.focus) = (None, Focus::Window);
+                    // FUN_1013abb0, itemctrl's callback: the item in, the hand-over raised.
+                    gu.raise(HANDOVER, false);
                 }
                 K::Escape => {
                     w.sounds.push(Ui::Cancel as u32);
@@ -410,7 +425,7 @@ fn handover_bars(gu: &GameUi, w: &World, bars: &mut super::hudtop::BarText) {
             bars.help[1] = gu.menu_msg(0x10c, "");
             bars.title[1] = gu.title_msg(0x3e).unwrap_or_default();
         }
-        Focus::Money => focus(MONEYCTR, 1, bars),
+        Focus::Money => focus(MONEYCTR, super::winhits::ctr_cursor(w, gu, MONEYCTR), bars),
     }
     if bars.title[1].is_empty() {
         bars.title[1] = gu.title_msg(10).unwrap_or_default();
@@ -441,7 +456,15 @@ fn handover_draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> 
         rects.push(win.frame);
     }
     if let Some((_, v, max)) = h.qty
-        && let Some(win) = gu.lobby_window_off(ITEMCTRL, sw, sh, (0.0, 0.0), Some(1), true, &[])
+        && let Some(win) = gu.lobby_window_off(
+            ITEMCTRL,
+            sw,
+            sh,
+            (0.0, 0.0),
+            Some(super::winhits::ctr_cursor(w, gu, ITEMCTRL)),
+            true,
+            &[],
+        )
     {
         super::winhits::record(w, ITEMCTRL, &win);
         let [x, y, ..] = win.frame;
@@ -450,7 +473,15 @@ fn handover_draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> 
         rects.push(win.frame);
     }
     if let Some((step, max, v)) = h.money
-        && let Some(win) = gu.lobby_window_off(MONEYCTR, sw, sh, (0.0, 0.0), Some(1), true, &[])
+        && let Some(win) = gu.lobby_window_off(
+            MONEYCTR,
+            sw,
+            sh,
+            (0.0, 0.0),
+            Some(super::winhits::ctr_cursor(w, gu, MONEYCTR)),
+            true,
+            &[],
+        )
     {
         super::winhits::record(w, MONEYCTR, &win);
         super::post::draw_moneyctr(gu, win.frame, step, max, v);
@@ -651,13 +682,41 @@ pub(super) fn over(gu: &GameUi, name: &str, sw: f32, sh: f32, p: (f32, f32)) -> 
     gu.window_rect(name, sw, sh).is_some_and(|[x, y, ww, hh]| p.0 >= x && p.0 < x + ww && p.1 >= y && p.1 < y + hh)
 }
 
+/// Message 8 between our window and theirs (Num+, and the frame hooks in `pointer`): trade's (win_trade_onkey
+/// 0x10152bb0 case 8) raises gift, gift's (FUN_1013a650 case 8) raises trade, each with SE 0013 (FUN_10037e90) and
+/// the cursors kept; after our OK too.
+pub fn num_plus(w: &mut World) {
+    let Some(u) = w.p2p.ui.as_mut() else { return };
+    u.focus = match u.focus {
+        PFocus::Trade => PFocus::Gift,
+        PFocus::Gift => PFocus::Trade,
+        _ => return,
+    };
+    w.sounds.push(Ui::Close as u32);
+}
+
 /// The mouse on the focused trade window: a child under it takes the cursor, a click on the cursor's child is Enter
-/// and a right click on the window Escape; the picker's rows as the item list's (items::pointer).
-pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), moved: bool, clicked: bool, right: bool) {
+/// and a right click on the window Escape; the picker's rows as the item list's (items::pointer). Then the frame hooks
+/// of player trade (super::winhits::hook): trade's (win_trade_v28 0x10152e80) sends itself message 8 while the
+/// pointer is in gift's frame, gift's (FUN_1013a540) while it is in trade's (`num_plus`).
+pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
     // The modern layer draws these and takes their mouse.
     if w.modern {
         return;
     }
+    hover(w, gu, sw, sh, p, clicked, right);
+    let other = match (&w.handover, w.p2p.ui.as_ref().map(|u| u.focus)) {
+        (None, Some(PFocus::Trade)) => GIFT,
+        (None, Some(PFocus::Gift)) => TRADE,
+        _ => return,
+    };
+    if super::winhits::hook(w, gu, gu.window_rect(other, sw, sh), p) {
+        num_plus(w);
+    }
+}
+
+/// The hover and the buttons on the focused window.
+fn hover(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
     let (window, picker, ctr) = match (&w.handover, &w.p2p.ui) {
         (Some(h), _) => match h.focus {
             Focus::Window => (Some((HANDOVER, h.cursor, 1..=11)), None, None),
@@ -680,8 +739,7 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
             return;
         }
         let Some(id) = child_at(gu, name, sw, sh, p, ids) else { return };
-        gu.hover.set(true);
-        if id != cursor && (moved || clicked) {
+        if super::winhits::takes(gu, name, id, super::winhits::in_frame(gu, name, sw, sh, p)) && id != cursor {
             match (&mut w.handover, &mut w.p2p.ui) {
                 (Some(h), _) => h.cursor = id,
                 (None, Some(u)) if u.focus == PFocus::Gift => u.gift = id,
@@ -690,7 +748,7 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
                 _ => return,
             }
             w.sounds.push(Ui::Cursor as u32);
-        } else if clicked {
+        } else if clicked && id == cursor {
             key(w, gu, egui::Key::Enter);
         }
     } else if let Some((sc, cu)) = picker {
@@ -702,14 +760,13 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
         else {
             return;
         };
-        gu.hover.set(true);
-        if row != cu && (moved || clicked) {
+        if super::winhits::takes(gu, "menu    inventor", row as u16 + 1, true) && row != cu {
             match (&mut w.handover, &mut w.p2p.ui) {
                 (Some(h), _) => h.list.1 = row,
                 (None, Some(u)) => u.list.1 = row,
                 _ => {}
             }
-        } else if clicked {
+        } else if clicked && row == cu {
             key(w, gu, egui::Key::Enter);
         }
     } else if let Some(name) = ctr {
@@ -1021,18 +1078,27 @@ fn p2p_key(w: &mut World, gu: &GameUi, key: egui::Key) {
         // FUN_101515e0: slots pick from the inventory (a filled one is cleared), OK sends Make, Cancel cancels, the gil
         // child asks the amount; after our OK only OK / Cancel take keys. Down from the bottom row moves to the gift.
         PFocus::Trade => match key {
+            // win_trade_onkey message 1 at the bottom edge: gift's cursor under ours, SE 0013 (FUN_10037e90), gift
+            // raised.
             K::ArrowDown if !w.modern && !locked && (5..=8).contains(&u.cursor) => {
                 (u.focus, u.gift) = (PFocus::Gift, u.cursor - 4);
-                w.sounds.push(Ui::Cursor as u32);
+                w.sounds.push(Ui::Close as u32);
             }
             // Modern: their slots are right of ours.
             K::ArrowRight if w.modern && !locked && matches!(u.cursor, 4 | 8) => {
                 (u.focus, u.gift) = (PFocus::Gift, u.cursor - 3);
                 w.sounds.push(Ui::Cursor as u32);
             }
+            // After our OK the window takes no cursor moves (win_trade_v28 clears +0x61); win_trade_onkey 0x10152bb0
+            // steps Down (message 1) from OK to Cancel and Up (message 2) back, each with the pointer
+            // (FUN_1011a240(child, 1)) and 0001.
             K::ArrowDown | K::ArrowUp if locked => {
-                u.cursor = if key == K::ArrowDown { 10 } else { 9 };
-                w.sounds.push(Ui::Cursor as u32);
+                let to = if key == K::ArrowDown { (9, 10) } else { (10, 9) };
+                if u.cursor == to.0 {
+                    u.cursor = to.1;
+                    gu.warp_to_cursor(TRADE, to.1);
+                    w.sounds.push(Ui::Cursor as u32);
+                }
             }
             K::ArrowLeft | K::ArrowRight if locked && w.modern => {
                 u.cursor = if u.cursor == 9 { 10 } else { 9 };
@@ -1061,7 +1127,11 @@ fn p2p_key(w: &mut World, gu: &GameUi, key: egui::Key) {
                     w.sounds.push(Ui::Select as u32);
                 }
                 (9, true) => {}
-                (_, true) => u.cursor = 9,
+                // Enter on any other child after our OK: the cursor and the pointer to OK.
+                (_, true) => {
+                    u.cursor = 9;
+                    gu.warp_to_cursor(TRADE, 9);
+                }
                 (c @ 1..=8, false) => {
                     let e = w.p2p.mine[c as usize];
                     if offered(&e) {
@@ -1079,16 +1149,21 @@ fn p2p_key(w: &mut World, gu: &GameUi, key: egui::Key) {
                 }
                 _ => {}
             },
+            // Message 6: the cursor and the pointer to Cancel (FUN_1011a240(10, 1)).
             K::Escape => {
-                u.cursor = 10;
+                if u.cursor != 10 {
+                    u.cursor = 10;
+                    gu.warp_to_cursor(TRADE, 10);
+                }
                 w.sounds.push(Ui::Cancel as u32);
             }
             _ => {}
         },
         PFocus::Gift => match key {
+            // FUN_1013a650 message 2 at the top edge: our cursor over theirs, SE 0013, trade raised.
             K::ArrowUp if !w.modern && (1..=4).contains(&u.gift) => {
                 (u.focus, u.cursor) = (PFocus::Trade, u.gift + 4);
-                w.sounds.push(Ui::Cursor as u32);
+                w.sounds.push(Ui::Close as u32);
             }
             K::ArrowLeft if w.modern && matches!(u.gift, 1 | 5) => {
                 (u.focus, u.cursor) = (PFocus::Trade, u.gift + 3);
@@ -1102,10 +1177,8 @@ fn p2p_key(w: &mut World, gu: &GameUi, key: egui::Key) {
                     w.sounds.push(Ui::Cursor as u32);
                 }
             }
-            K::Escape => {
-                (u.focus, u.cursor) = (PFocus::Trade, 10);
-                w.sounds.push(Ui::Cancel as u32);
-            }
+            // FUN_1013a650 message 6: trade's cursor to Cancel and trade raised, no sound.
+            K::Escape => (u.focus, u.cursor) = (PFocus::Trade, 10),
             _ => {}
         },
         PFocus::Picker => {
@@ -1240,7 +1313,7 @@ fn p2p_bars(gu: &GameUi, w: &World, bars: &mut super::hudtop::BarText) {
             bars.help[1] = gu.menu_msg(0x10c, "");
             bars.title[1] = gu.title_msg(0x3e).unwrap_or_default();
         }
-        PFocus::Money => focus(MONEYCTR, 1, bars),
+        PFocus::Money => focus(MONEYCTR, super::winhits::ctr_cursor(w, gu, MONEYCTR), bars),
     }
     if bars.title[1].is_empty() {
         bars.title[1] = gu.title_msg(2).unwrap_or_default();
@@ -1296,7 +1369,15 @@ fn p2p_draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> {
         rects.push(win.frame);
     }
     if let Some((_, v, max)) = u.qty
-        && let Some(win) = gu.lobby_window_off(ITEMCTRL, sw, sh, (0.0, 0.0), Some(1), true, &[])
+        && let Some(win) = gu.lobby_window_off(
+            ITEMCTRL,
+            sw,
+            sh,
+            (0.0, 0.0),
+            Some(super::winhits::ctr_cursor(w, gu, ITEMCTRL)),
+            true,
+            &[],
+        )
     {
         super::winhits::record(w, ITEMCTRL, &win);
         let [x, y, ..] = win.frame;
@@ -1305,7 +1386,15 @@ fn p2p_draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> {
         rects.push(win.frame);
     }
     if let Some((step, max, v)) = u.money
-        && let Some(win) = gu.lobby_window_off(MONEYCTR, sw, sh, (0.0, 0.0), Some(1), true, &[])
+        && let Some(win) = gu.lobby_window_off(
+            MONEYCTR,
+            sw,
+            sh,
+            (0.0, 0.0),
+            Some(super::winhits::ctr_cursor(w, gu, MONEYCTR)),
+            true,
+            &[],
+        )
     {
         super::winhits::record(w, MONEYCTR, &win);
         super::post::draw_moneyctr(gu, win.frame, step, max, v);

@@ -1,4 +1,4 @@
-//! Carrier statuses (FUN_1008cd90; docs/modlog/2026-11-10-carrier-statuses-136.md): a door whose state in force is
+//! Carrier statuses (FUN_1008cd90; MODLOG "Carrier statuses"): a door whose state in force is
 //! 0x1a / 0x1b (set 0) or 0x1d / 0x1e (set 1) publishes how far its first part moved since it last did, and every
 //! unbound actor in status 0x1c (set 0) or 0x1f (set 1) moves by that each frame. No event script sets these
 //! statuses (census dat::event::status_census); only the server's status byte can.

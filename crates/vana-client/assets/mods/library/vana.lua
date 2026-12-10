@@ -41,7 +41,10 @@
 ---| "synth_amount" # The synthesis window's count step (client option synth_amount) was answered: the first synthesis has gone out; recipe = {crystal, items (one material id per unit)} for actions.synth.
 ---| "synth_result" # Our synthesis was answered (s2c 0x06F): result 0 and 12 made, 1 failed (materials lost); others refused or cut short (the reason's line printed); item, count, grade (0 normal, 1..3 high quality) of what was made.
 ---| "zone_text" # A zone dialogue line came (s2c 0x036 / 0x02A / 0x027): its id in the install (res.zone_text), its actor, whether MesNum's bit 15 marks it plain, the packet.
+---| "event_start" # An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
+---| "event_end" # The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
 ---| "damage" # A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
+---| "damage_number" # The game asked for a number on screen (a hit, a recovery or a miss over a character), in that frame, whether or not the client option damage_numbers lets the game's own number show.
 ---| "ipc_message" # Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 ---| "item_change" # A bag slot's count changed.
 
@@ -66,6 +69,7 @@
 ---@field sub_job integer?
 ---@field sub_level integer?
 ---@field target integer? our target's server id
+---@field main_target integer? our target as it stands apart from a sub-target prompt: while the prompt's cursor is the target, the one it gives back
 ---@field focus_target integer? the focus target's server id (/focustarget: one of our party, not us)
 ---@field last_target integer? the target before the current one, while it is here and can be targeted
 ---@field pet integer? our pet's server id (an avatar, wyvern, jug pet, automaton or luopan) while it is here
@@ -122,8 +126,8 @@
 ---@field mpp integer
 ---@field zone integer
 ---@field in_zone boolean
----@field main_job integer
----@field main_level integer
+---@field main_job integer if the server sends 0: ours from our stats, a trust's from the client's list
+---@field main_level integer 0 for a trust's jobs from that list
 ---@field sub_job integer
 ---@field sub_level integer
 ---@field leader boolean
@@ -140,6 +144,21 @@
 ---@field extdata string? 24 raw bytes
 ---@field locked integer
 ---@field price integer?
+
+--- An on-screen number the game put up: the `damage_number` event's argument.
+---@class vana.DamageNumber
+---@field kind "damage"|"heal"|"miss"
+---@field value integer
+---@field actor integer who it comes from
+---@field target integer who it shows over
+---@field colour integer[] {r, g, b}, the message's log colour
+---@field crit boolean
+---@field category integer the action's
+---@field param integer the spell, ability or weapon skill id
+---@field message integer
+---@field which integer 0 main, 1 additional effect, 2 reaction
+---@field hit integer
+---@field hits integer
 
 --- An action packet (s2c 0x028) decoded: the `action` event's argument.
 ---@class vana.Action
@@ -347,12 +366,12 @@ function events.off(id) end
 ---@return string[]
 function commands.usage(name) end
 
---- Adds a command: typed as //name or /name, it calls `handler` with the words after it. Declare it in mod.toml ([commands.<name>] help and usage) so the chat line's hint, //mods and the Mods page show it.
+--- Adds a command: typed as //name or /name (//name only when a game or client command has the name), it calls `handler` with the words after it. Declare it in mod.toml ([commands.<name>] help and usage) so the chat line's hint, //mods and the Mods page show it.
 ---@param name string without the slash
 ---@param handler fun(...: string) 
 function commands.register(name, handler) end
 
---- Whether /name is one of the game's text commands (a mod's command may not take such a name; a typed-line filter can leave them alone).
+--- Whether /name is one of the game's (or the client's own) text commands (a mod's command of that name is //name only; a typed-line filter can leave them alone).
 ---@param name string with or without the slash
 ---@return boolean
 function commands.is_game(name) end
@@ -393,7 +412,7 @@ function timers.remove(name) end
 --- Removes every row of the mod's.
 function timers.clear() end
 
---- Creates or replaces a window: title, width, help, and elements in order. Element types: text {id, text, dim, colour}; buttons {id, label, items, marked} (marked makes them options); slider {id, label, steps, at, shown}; list {id, rows, columns, at, height} (a row is a string or {cells..., icon = {kind = 'item' | 'status' | 'spell' | 'ability', id}, colour}; columns {title, width, align = 'right'}, a heading click sends 'sort'); gauge {id, label, value 0..1, text, kind hp|mp|tp|cast|experience|recast, style = 'row' (a list row: the label, the text at the right, a thin bar under, as the training regime's; dim when done)}; separator; tabs {id, items, at} (pages: an element's page = n shows only on page n of the tabs above it); input {id, label, text, max, filter} (filter = true: typing goes into it while the window has the focus, or into the line under the cursor, the other keys work the window) (a typed line: Enter starts and ends it, Escape undoes it); key {id, label, text} (a key combination such as 'ctrl+q': Enter or a click listens, the next key press with its modifiers becomes the text and sends 'change', Backspace clears it, Escape stops; ui.update(window, id, {listen = true}) starts listening); choice {id, label, items, at} (Left / Right turn it); dropdown {id, label, items, at} (a choice whose items open in a list under it, as the login form's combo fields: Enter or a click opens it, Up / Down and Enter or a click pick, sending 'set', Escape or a click elsewhere closes it; Left / Right still turn it); colour {id, label, value = {r, g, b, a}, alpha} (Enter edits it a channel at a time); section {id, label, open} (folds what is under it, to the next section or tabs); map {id, dots} (the zone's map around us in the minimap panel's window, drawn by the client with our marker; dots {x, z, colour = 0xRRGGBB or {r, g, b}, target, tip}; the wheel over it sends 'wheel' {notches}; the zoom is the client option minimap_span); lines {id, lines} (lines of text in tones: each {text, tone = 'text' | 'muted' | 'gold' | 'bronze' | {r, g, b, a}, strong, elements = {element ids, icons after it}} or {spans = {...}, right (a span at the right end), column (the spans after the first from there), indent, bar = 0..1 (a thin gauge in its tone), fold = key (a header with a chevron, open; a click sends 'fold' {key}), heading, big, gap}; the skillchain helper's view); timers {id, section = 'recasts' | 'buffs' | 'debuffs', groups} (timer rows drawn as the Timers' sections, in an edge window with its panel: groups {name?, rows {name, left (seconds, counting down from when given; at or below 0 dimmed), total (the gauge's length; 0 none), fills (toward ready), icon {kind = 'status' (default) | 'spell' | 'ability', id}}}, in the order given; recasts as rows, the others as icon cells by group in the modern UI); canvas {id, w, h, draw} (a region the mod draws in, in its units: draw is a list of {type = 'line', x1, y1, x2, y2, width} | {type = 'rect', x, y, w, h, to (a bottom colour: a gradient), line (outline width), round (corner radius)} | {type = 'circle', x, y, r, line} | {type = 'tri', x1, y1, x2, y2, x3, y3} | {type = 'text', x, y, text, size, align = 'center' | 'right', font = 'bold', outline} | {type = 'tip', x, y, w, h, title, text} (a tooltip region, not drawn) | {type = 'icon', x, y, size, kind = 'item' | 'status' | 'spell' | 'ability', id} (its colour tints it), each with a colour; ui.update(window, canvas, {draw = ...}) redraws it; a click sends 'click' {x, y, button = 'left' | 'right'}, the pointer 'hover' {x, y} as it moves and 'leave', a drag 'drag_start', 'drag' and 'drag_end' {x, y, dx, dy, sx, sy (on screen, window pixels: modern UI), window (the mod's other window whose canvas is under the pointer), covered (whether a window or panel is under the pointer, over the HUD there: any in the modern UI; mod windows and the game windows the mouse works on in the classic UI; nil on clients before it)}, held to the release wherever the pointer goes, crossing the mod's other canvases as a HUD drag does (drag_over, drag_out, drop {from = this canvas}); one of the mod's HUD elements dragged over it sends 'drag_over' {x, y, from = the element} as it moves and 'drag_out' as it leaves, and let go over it 'drop' {x, y, from}, in the modern UI). chip {id, text, note, tone = 'waiting' | 'refused' | 'quiet', detail} (a status line as the pending-action chip's: a dot, the text, the note at the right in the tone's colour, the detail under it; modern UI only); targets {id, rows} (rows {entity (server id), label, tag}: each the label, the entity's name in its colour and its HP, as the focus panel's rows; a click targets it; modern UI only). Tab moves the cursor as Down, Shift+Tab as Up. Every element may have tip (the help shown while the cursor or pointer is on it), page, and hidden (true: not drawn and skipped by the cursor; ui.update changes it). Indexes are 1-based. Window options: opacity (0..1, the whole window: per-window opacity; ui.opacity changes it), hud (never takes the keys), frame = false (no frame), x / y (its place in the classic UI), modal (keeps the keys and the pointer while open; centred unless placed), popup (modal, opened at the pointer or where ui.open says, closed by a click outside it), animate (the modern UI fades it in and grows it up from its bottom edge as it opens, and folds it back as it closes), edge (an edge window, as the Timers and the training regime: on a screen edge, the title its tab when folded, heading a line over the elements whose click folds it; never takes the keys; resize lets it be made wider; fit = true makes it as wide as its lines need (width the least, half the screen the most); grow = 'up' keeps its bottom edge as its canvas grows or shrinks, its top on the top edge, and its handler gets 'dock' {side = 'top' | 'bottom' | 'left' | 'right' | 'free'} when that changes), panel ('regime', 'timers_recasts', 'timers_buffs', 'timers_debuffs', 'skillchains' (the skillchain helper's: its lines element drawn in the Timers' dock in the classic UI), 'minimap' (its map element in a corner, and Wide Scan under it in the modern UI): it stands in for that built-in panel, with its place, fold, ui.native.hide and /uimodes; the classic UI draws only such edge windows in the Timers' dock); an ordinary window's panel 'focus' stands in for the modern focus panel (on the target panel, gone while an event takes the target window down) and 'pending' for the pending-action chip's panel (over the cast bar); neither is drawn in the classic UI. It draws in the active UI's look (classic Config page or modern panel).
+--- Creates or replaces a window: title, width, help, and elements in order. Element types: text {id, text, dim, colour}; buttons {id, label, items, marked} (marked makes them options); slider {id, label, steps, at, shown}; list {id, rows, columns, at, height} (a row is a string or {cells..., icon = {kind = 'item' | 'status' | 'spell' | 'ability', id}, colour, hover = {title, text, icon} (its tooltip by the pointer, modern UI)}; columns {title, width, align = 'right'}, a heading click sends 'sort'); gauge {id, label, value 0..1, text, kind hp|mp|tp|cast|experience|recast, style = 'row' (a list row: the label, the text at the right, a thin bar under, as the training regime's; dim when done)}; separator; tabs {id, items, at} (pages: an element's page = n shows only on page n of the tabs above it); input {id, label, text, max, filter} (filter = true: typing goes into it while the window has the focus, or into the line under the cursor, the other keys work the window) (a typed line: Enter starts and ends it, Escape undoes it); textarea {id, label, text, lines (rows shown, 2..12, default 4), max (default 1024)} (lines of text, \n between them: Enter starts typing and then breaks the line, Up / Down move between lines, Tab or Ctrl+Enter ends it, Escape undoes it); key {id, label, text} (a key combination such as 'ctrl+q': Enter or a click listens, the next key press with its modifiers becomes the text and sends 'change', Backspace clears it, Escape stops; ui.update(window, id, {listen = true}) starts listening); choice {id, label, items, at} (Left / Right turn it); dropdown {id, label, items, at} (a choice whose items open in a list under it, as the login form's combo fields: Enter or a click opens it, Up / Down and Enter or a click pick, sending 'set', Escape or a click elsewhere closes it; Left / Right still turn it); colour {id, label, value = {r, g, b, a}, alpha} (Enter edits it a channel at a time); section {id, label, open} (folds what is under it, to the next section or tabs); map {id, dots} (the zone's map around us in the minimap panel's window, drawn by the client with our marker; dots {x, z, colour = 0xRRGGBB or {r, g, b}, target, tip}; the wheel over it sends 'wheel' {notches}; the zoom is the client option minimap_span); lines {id, lines} (lines of text in tones: each {text, tone = 'text' | 'muted' | 'gold' | 'bronze' | {r, g, b, a}, strong, elements = {element ids, icons after it}} or {spans = {...}, right (a span at the right end), column (the spans after the first from there), indent, bar = 0..1 (a thin gauge in its tone), fold = key (a header with a chevron, open; a click sends 'fold' {key}), heading, big, gap}; the skillchain helper's view); timers {id, section = 'recasts' | 'buffs' | 'debuffs', groups} (timer rows drawn as the Timers' sections, in an edge window with its panel: groups {name?, rows {name, left (seconds, counting down from when given; at or below 0 dimmed), total (the gauge's length; 0 none), fills (toward ready), icon {kind = 'status' (default) | 'spell' | 'ability', id}}}, in the order given; recasts as rows, the others as icon cells by group in the modern UI); canvas {id, w, h, draw, float = 'right' (at the window's right edge, the elements after it narrow beside it until past its bottom)} (a region the mod draws in, in its units: draw is a list of {type = 'line', x1, y1, x2, y2, width} | {type = 'rect', x, y, w, h, to (a bottom colour: a gradient), line (outline width), round (corner radius)} | {type = 'circle', x, y, r, line} | {type = 'tri', x1, y1, x2, y2, x3, y3} | {type = 'text', x, y, text, size, align = 'center' | 'right', font = 'bold', outline} | {type = 'tip', x, y, w, h, title, text, icon} (a tooltip region, not drawn; icon {kind, id} beside the title) | {type = 'icon', x, y, size, kind = 'item' | 'status' | 'spell' | 'ability', id} (its colour tints it), each with a colour; ui.update(window, canvas, {draw = ...}) redraws it; a click sends 'click' {x, y, button = 'left' | 'right'}, the pointer 'hover' {x, y} as it moves and 'leave', a drag 'drag_start', 'drag' and 'drag_end' {x, y, dx, dy, sx, sy (on screen, window pixels: modern UI), window (the mod's other window whose canvas is under the pointer), covered (whether a window or panel is under the pointer, over the HUD there: any in the modern UI; mod windows and the game windows the mouse works on in the classic UI; nil on clients before it)}, held to the release wherever the pointer goes, crossing the mod's other canvases as a HUD drag does (drag_over, drag_out, drop {from = this canvas}); one of the mod's HUD elements dragged over it sends 'drag_over' {x, y, from = the element} as it moves and 'drag_out' as it leaves, and let go over it 'drop' {x, y, from}, in the modern UI). chip {id, text, note, tone = 'waiting' | 'refused' | 'quiet', detail} (a status line as the pending-action chip's: a dot, the text, the note at the right in the tone's colour, the detail under it; modern UI only); targets {id, rows} (rows {entity (server id), label, tag}: each the label, the entity's name in its colour and its HP, as the focus panel's rows; a click targets it; modern UI only). Tab moves the cursor as Down, Shift+Tab as Up. Every element may have tip (the help shown while the cursor or pointer is on it), page, and hidden (true: not drawn and skipped by the cursor; ui.update changes it). Indexes are 1-based. Window options: opacity (0..1, the whole window: per-window opacity; ui.opacity changes it), hud (never takes the keys), frame = false (no frame), x / y (its place in the classic UI), modal (keeps the keys and the pointer while open; centred unless placed), popup (modal, opened at the pointer or where ui.open says, closed by a click outside it), animate (the modern UI fades it in and grows it up from its bottom edge as it opens, and folds it back as it closes), edge (an edge window, as the Timers and the training regime: on a screen edge, the title its tab when folded, heading a line over the elements whose click folds it; never takes the keys; resize lets it be made wider; fit = true makes it as wide as its lines need (width the least, half the screen the most); grow = 'up' keeps its bottom edge as its canvas grows or shrinks, its top on the top edge, and its handler gets 'dock' {side = 'top' | 'bottom' | 'left' | 'right' | 'free'} when that changes), panel ('regime', 'timers_recasts', 'timers_buffs', 'timers_debuffs', 'skillchains' (the skillchain helper's: its lines element drawn in the Timers' dock in the classic UI), 'minimap' (its map element in a corner, and Wide Scan under it in the modern UI): it stands in for that built-in panel, with its place, fold, ui.native.hide and /uimodes; the classic UI draws only such edge windows in the Timers' dock); an ordinary window's panel 'focus' stands in for the modern focus panel (on the target panel, gone while an event takes the target window down) and 'pending' for the pending-action chip's panel (over the cast bar); neither is drawn in the classic UI. It draws in the active UI's look (classic Config page or modern panel).
 ---@param id string 
 ---@param spec vana.WindowSpec 
 function ui.window(id, spec) end
@@ -404,11 +423,12 @@ function ui.window(id, spec) end
 ---@param fields table 
 function ui.update(id, element, fields) end
 
---- A modal question in the UI's look: the text and buttons (default Yes / No); the handler gets the button's 1-based index, or nil when Escape closes it.
+--- A modal question in the UI's look: the text and buttons (default Yes / No); the handler gets the button's 1-based index, or nil when Escape closes it. Centred, or at `at`: "pointer", or {x, y, above} in window pixels as ui.open takes (kept on screen).
 ---@param text string 
 ---@param buttons? string[] 
 ---@param handler fun(index: integer?) 
-function ui.prompt(text, buttons, handler) end
+---@param at? "pointer"|{x: number, y: number, above: boolean?} 
+function ui.prompt(text, buttons, handler, at) end
 
 --- A popup list at the pointer (a right-click menu): the handler gets the row's 1-based index, or nil when it is closed (Escape, a click outside it).
 ---@param items string[] 
@@ -450,7 +470,7 @@ function ui.opacity(window, opacity) end
 ---@return boolean
 function ui.is_open(id) end
 
---- The window's handler: called with the window id and an event {kind, id = element id, ...}: 'press' / 'set' / 'select' {index, 1-based} (buttons, options, slider, list, tabs, choice, dropdown), 'edit' {text} as a line is typed and 'change' {text} when Enter ends it, 'change' {value = {r, g, b, a}} (colour), 'toggle' {open} (section), 'sort' {column} (a list heading), 'click' {x, y} (a canvas), 'close'.
+--- The window's handler: called with the window id and an event {kind, id = element id, ...}: 'press' / 'set' / 'select' {index, 1-based} (buttons, options, slider, list, tabs, choice, dropdown), 'edit' {text} as a line is typed and 'change' {text} when Enter ends it, 'change' {value = {r, g, b, a}} (colour), 'toggle' {open} (section), 'sort' {column} (a list heading), 'click' {x, y} (a canvas), 'close', 'context' {x, y} (a right-click on the window off its elements, window pixels from its top left).
 ---@param id string 
 ---@param handler fun(window: string, event: {kind: string, id: string?, index: integer?, text: string?, value: table?, open: boolean?, column: integer?, x: number?, y: number?}) 
 function ui.on(id, handler) end
@@ -500,7 +520,7 @@ function hud.image(id, spec) end
 ---@param spec table 
 function hud.icon(id, spec) end
 
---- Changes an element's fields (only those given); false clears a colour; an image takes a new path. Every element also takes window: the HUD window it belongs to ('hud' by default; hud.opacity sets a window's opacity); tip: a string or {title, text}, a tooltip shown while the pointer rests on it (false removes it); and anchor: a modern panel's name (ui.native.panels), making x and y signed offsets from one of the panel's corners (corner: top_left (the default), top_right, bottom_left, bottom_right), so the element follows the panel, and stays where a hidden panel last was (false: the window again). HUD elements draw under the panels: place them beside a panel, or where a hidden one was.
+--- Changes an element's fields (only those given); false clears a colour; an image takes a new path. Every element also takes window: the HUD window it belongs to ('hud' by default; hud.opacity sets a window's opacity); tip: a string or {title, text}, a tooltip shown while the pointer rests on it (false removes it); and anchor: a modern panel's name (ui.native.panels), making x and y signed offsets from one of the panel's corners (corner: top_left (the default), top_right, bottom_left, bottom_right), so the element follows the panel, and stays where a hidden panel last was (false: the window again); and top = true: drawn over every window (a drag's ghost), taking no pointer. HUD elements draw under the panels: place them beside a panel, or where a hidden one was.
 ---@param id string 
 ---@param fields table 
 function hud.set(id, fields) end
@@ -582,6 +602,10 @@ function ui.native.place(panel, place) end
 ---@param panel string 
 ---@return {name: string, x: integer, y: integer, w: integer, h: integer, shown: boolean, room: {x: integer, y: integer, w: integer, h: integer}?}?
 function ui.native.rect(panel) end
+
+--- The member rows of the modern party and alliance windows as last drawn, in window pixels, top to bottom: {panel ("party", "alliance1", "alliance2"), slot (the member's party slot from 1: 1-6 the party, 7-12 and 13-18 the alliance parties), name, x, y, w, h}. Empty in the classic UI, and while those windows are hidden.
+---@return table[]
+function ui.native.party_rows() end
 
 --- Every modern panel a mod may name: {name, about, hideable, movable, shown, placed_by (the mod placing it)} with x, y, w, h once it was drawn.
 ---@return table[]
@@ -665,13 +689,33 @@ function render.camera_distance() end
 ---@param scale number 0.5 up to the camera's max_distance (10 at most); no effect while locked on a target
 function render.set_camera_distance(scale) end
 
---- The camera: {distance (the drawn eye's distance as a share of the game's usual one, 1 unless a mod sets it), max_distance, speed (the pan speed's scale), battle_distance, first_person, eye, look (as drawn)}.
+--- The camera: {distance (the drawn eye's distance as a share of the game's usual one, 1 unless a mod sets it), max_distance, speed (the pan speed's scale), battle_distance, first_person, zoom ("game" or "distance"), lock, offset_x, offset_y, view_reset (as set_camera takes them), eye, look (as drawn)}.
 ---@return table
 function render.camera() end
 
---- Changes the camera (only the fields given): distance (the drawn eye's distance as a share of the game's usual one, for this session; the camera keeps the game's distances for its swing, and the eye stops short of walls), max_distance (the most a distance may be, up to 10; 3 by default), speed (the pan speed's scale, 0.1..5), battle_distance (the distance while engaged, back to the player's after; false clears it).
----@param camera {distance: number?, max_distance: number?, speed: number?, battle_distance: number|false|nil} 
+--- Changes the camera (only the fields given): distance (the drawn eye's distance as a share of the game's usual one, for this session; the camera keeps the game's distances for its swing, and the eye stops short of walls), max_distance (the most a distance may be, up to 10; 3 by default), speed (the pan speed's scale, 0.1..5), battle_distance (the distance while engaged, back to the player's after; false clears it); and the extras, each off (the game's) until set: zoom ("distance": the wheel and zoom keys move the camera nearer and farther within distance's range and keep the field of view, both zoom keys put it back to 1; "game": they change the field of view, as the game does), lock (true: the camera goes with the character at once instead of easing after it, and eases back out to where it was after a wall pulls it in), offset_x / offset_y (where the character sits on screen, percent of the screen's height right of and above the middle, -45..45; eased out in first person, the lock-on camera, events and photo mode), view_reset (true: the controller's Change View button swings the camera behind the character as Home does instead of going to first person; the keyboard's key is unchanged). Turn them off again when the mod is turned off or unloaded.
+---@param camera {distance: number?, max_distance: number?, speed: number?, battle_distance: number|false|nil, zoom: string?, lock: boolean?, offset_x: number?, offset_y: number?, view_reset: boolean?} 
 function render.set_camera(camera) end
+
+--- Photo mode, or nil while it is off: the photo camera's pose {x, y, z (the eye), yaw, pitch, roll (degrees; pitch up positive), focal (zoom: the game camera's focal length, 100..1600, 350 the game's default), focus (how far ahead the view's target point is, 0.5..50: depth of field focuses there)}, with the local looks weather (0..19, nil: the server's), hour (0..24, nil: the server's), dof (percent, nil: the setting's), our character's held pose (paused, frame: seconds past the hold), speed (the flying speed's scale), shots (how many), playing, looped, at (seconds into playback), length (playback's seconds) and mine (whether this mod turned it on).
+---@return {x: number, y: number, z: number, yaw: number, pitch: number, roll: number, focal: number, focus: number, weather: integer?, hour: number?, dof: integer?, paused: boolean, frame: number, speed: number, shots: integer, playing: boolean, looped: boolean, at: number, length: number, mine: boolean}?
+function render.photo() end
+
+--- Turns photo mode on (true) or off (false), or changes it (a table: on, then any of x, y, z (all three), yaw, pitch, roll, focal, focus, speed; and the looks only this client draws: weather (a zone weather number 0..19, at most one change drawn a second), hour (0..24, a fixed time of day for the light and sky, swept to rather than jumped), dof (a depth of field strength, 0..100, on adapters with Enhanced Graphics), each false to give the server's or the setting's back; pause (true holds our character's animation, false lets it go) and frame (seconds past the hold, 0..4, the held pose moved on)). Nothing of it is sent; it goes when photo mode ends. While it is on the movement keys or left stick fly a free camera, the camera keys, right stick or a mouse drag turn it, Q / E go down / up (with the default control type), the wheel zooms and Shift / B held flies slowly; the character stands and nothing is sent to the server. The eye stays within 50 of the character. Only the mod that turned it on changes it; any mod may turn it off. Setting a pose field stops playback (the speed alone does not). It ends on its own at an event or talk, zoning, K.O., fishing, the Mog House layout or garden, and when the mod is unloaded or suspended. Applied after the mod's code runs (render.photo() shows it from the next frame on).
+---@param photo boolean|{on: boolean?, x: number?, y: number?, z: number?, yaw: number?, pitch: number?, roll: number?, focal: number?, focus: number?, speed: number?, weather: integer|false|nil, hour: number|false|nil, dof: number|false|nil, pause: boolean?, frame: number?} 
+function render.set_photo(photo) end
+
+--- Photo mode's shots (saved poses) in order: each a pose as render.photo() gives it with secs (the time from it to the next). Empty while photo mode is off.
+---@return {x: number, y: number, z: number, yaw: number, pitch: number, roll: number, focal: number, focus: number, secs: number}[]
+function render.photo_shots() end
+
+--- Replaces photo mode's shots (at most 64): each {x, y, z, yaw, pitch, roll, focal, focus, secs} (degrees; focus default 5; secs 0.5..60, default 4). Kept as given: a shot farther than 50 from the character is drawn with the eye held 50 from it. Stops playback.
+---@param shots {x: number, y: number, z: number, yaw: number?, pitch: number?, roll: number?, focal: number?, focus: number?, secs: number?}[] 
+function render.set_photo_shots(shots) end
+
+--- Plays the shots (two or more): the camera moves along a smooth path through them, starting at rest and, not looped, ending at rest (looped, it goes round from the last to the first). true plays from the first, {from (1-based), loop} from a shot, false stops. Flying the camera stops it too.
+---@param play boolean|{from: integer?, loop: boolean?} 
+function render.photo_play(play) end
 
 --- Plays a sound file from the mod's folder (16-bit PCM WAV, mono or stereo, any rate; or a game SeWave file) at the effects volume.
 ---@param path string 
@@ -723,6 +767,11 @@ function draw.text(id, spec) end
 ---@param id string 
 ---@param spec table 
 function draw.image(id, spec) end
+
+--- Creates or replaces a filled quad: corners (four points {x, y, z} in order around it), colour, colours (one per corner, blended across it; a corner without one takes colour). Seen from both sides, behind what stands in front of it.
+---@param id string 
+---@param spec table 
+function draw.quad(id, spec) end
 
 --- Removes a shape.
 ---@param id string 
@@ -810,7 +859,7 @@ function packets.off(id) end
 ---@param body? string the body after the 4-byte header
 function packets.inject_in(id_or_data, body) end
 
---- Sends a packet to the server (it passes the hooks, injected = true). Needs packets.write.
+--- Sends a packet to the server with the next datagram, as the client's own sends go (it passes the hooks, injected = true, then the client's one-a-second gate for the ids it gates). Needs packets.write. On a PlayOnline login the mods Mod Automation on PlayOnline covers (Synthesis Amount, Event Rules, Loot Rules, Party Tools, Multibox, Auto Advance) send nothing unless it is on.
 ---@param id_or_data integer|string an id, or a whole sub-packet
 ---@param body? string the body after the 4-byte header
 function packets.inject_out(id_or_data, body) end
@@ -861,9 +910,14 @@ function input.on_mouse(handler) end
 ---@return integer
 function input.on_pad(handler) end
 
---- The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1).
----@return {connected: boolean, buttons: table<string, boolean>, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number}
+--- The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1); move_x, move_y, cam_x, cam_y (the movement and camera sticks as the player's button settings and dead zone give them to the game, -1..1, up positive, taken ones too), map {confirm, cancel, menu} (the button each is on, absent when on none).
+---@return {connected: boolean, buttons: table<string, boolean>, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number, move_x: number, move_y: number, cam_x: number, cam_y: number, map: {confirm: string?, cancel: string?, menu: string?}}
 function input.pad() end
+
+--- Takes the game controller's movement and camera sticks from the game, or gives them back: a taken stick reads as centred to the game (input.pad still tells it), and buttons the player's button settings put on its directions are taken with it, until it is given back or the mod unloads. Needs input.capture.
+---@param movement boolean 
+---@param camera boolean 
+function input.take_sticks(movement, camera) end
 
 --- Removes a key, mouse or pad filter.
 ---@param id integer what on_key / on_mouse / on_pad returned
@@ -909,6 +963,11 @@ function binds.unset(key) end
 ---@return {key: string, line: string?, up: boolean, typing: boolean}[]
 function binds.list() end
 
+--- What else takes a key combination: the game's key functions of the field bound to it (as the game's key tables hold them, Key Assignment's changes in; not what a key does in windows and lists), other mods' binds and the client's own keys; each {kind = 'game' | 'mod' | 'client', name} (a mod: its id). The calling mod's own binds are left out.
+---@param key string a combination as binds.set takes it
+---@return {kind: string, name: string}[]
+function binds.users(key) end
+
 --- Calls `handler` once after `seconds`.
 ---@param seconds number 
 ---@param handler function 
@@ -947,7 +1006,7 @@ function game.entities(filter) end
 ---@return vana.Entity?
 function game.target() end
 
---- The party and alliance members (slot 0..5 our party, 6..17 the others).
+--- The party and alliance members (slot 0..5 our party, 6..17 the others; solo, just us).
 ---@return vana.Member[]
 function game.party() end
 
@@ -960,6 +1019,10 @@ function game.items(bag) end
 ---@param bag integer 
 ---@return integer?
 function game.bag_size(bag) end
+
+--- The quest areas the game's quest menu lists (numbered as in game.quests), in order: 0 to 4 always, the others only when the server enables their expansion (Outlands: Zilart, Aht Urhgan: ToAU, Crystal War: WotG, Abyssea: an Abyssea add-on, Adoulin and Coalition: SoA).
+---@return integer[]
+function game.quest_areas() end
 
 --- The quests of each area (0 San d'Oria, 1 Bastok, 2 Windurst, 3 Jeuno, 4 Other Areas, 5 Outlands, 6 Aht Urhgan, 7 Crystal War, 8 Abyssea, 9 Adoulin, 10 Coalition) in the journal's order: {number, name, repeatable, current, completed} each, ours as the server sent them.
 ---@return table<integer, {number: integer, name: string, repeatable: boolean, current: boolean, completed: boolean}[]>
@@ -1038,7 +1101,7 @@ function game.treasure() end
 ---@return table?
 function game.event() end
 
---- The entity a target tag names (t, bt, pet, me, ht, scan, p0..p5, a10..a25, with or without <>), a player's name or a server id; nil when none.
+--- The entity a target tag names (t, st, stpc, stnpc, stpt, stal, bt, pet, me, ht, scan, p0..p5, a10..a25, with or without <>), a player's name or a server id; nil when none.
 ---@param tag string 
 ---@return vana.Entity?
 function game.entity_by_tag(tag) end
@@ -1083,7 +1146,7 @@ function game.job_data() end
 ---@return table?
 function game.macros() end
 
---- The map record where we stand, as the map window shows it: {kind ('map'; 'not_owned': retail's NO MAP shows while we don't have the map, markers where they would be; 'no_map_needed': the record's image, no marker), owned, zone, number (the map's page), file (its DAT id), scale, origin {x, y} (the image's top left in map pixels), size (512), px_per_unit (map pixels per world unit)}; nil where no map exists.
+--- The map record where we stand, as the map window shows it: {kind ('map'; 'not_owned': retail's NO MAP shows while we don't have the map, markers where they would be; 'no_map_needed': the record's image, no marker), owned, zone, number (the map's page), key (the shown record's sub-map key), sub_key (the sub-map key under the player, which the map window shows map points by: those with this key; it differs from key where it has no record and the zone's key-0 map is shown), file (its DAT id), scale, origin {x, y} (the image's top left in map pixels), size (512), px_per_unit (map pixels per world unit)}; nil where no map exists.
 ---@return table?
 function game.map() end
 
@@ -1116,6 +1179,14 @@ function game.raycast(from, to) end
 ---@param y? number 
 ---@return number?
 function game.floor(x, z, y) end
+
+--- True when the client is not blocked by an outstanding action ask, a cast bar, an event timer, or a cutscene event — safe to queue another spell, ability, weapon skill or item.
+---@return boolean
+function game.action_ready() end
+
+--- The outstanding spell, weapon skill, job ability or item use the client is waiting on: {kind, id, target, state ('waiting' | 'casting' | 'refused' | 'quiet'), why?, waiting, age}, or nil when none or still inside the short hide-after-ask window.
+---@return table?
+function game.pending() end
 
 --- Our cast bar while it shows: {spell (none for an event's bar), total and left (seconds), progress 0..1, event}.
 ---@return table?
@@ -1184,6 +1255,11 @@ function actions.macro_set(book, set) end
 ---@param text string 
 function actions.macro_edit(row, n, line, text) end
 
+--- Copies macro books of another character folder (USER/<content id> of a game install, in a folder the player picked or allowed) over this character's: each book's ten sets and its title, /lua lines left out. The books replaced are kept in USER/<content id>/backup/. The result is a line in the chat log.
+---@param folder string a full path
+---@param books integer[]? 1..40; none: all
+function actions.macro_import(folder, books) end
+
 --- Engages a target, or switches to it while engaged (/attack).
 ---@param target integer|string? none: the current target
 function actions.attack(target) end
@@ -1195,7 +1271,7 @@ function actions.disengage() end
 ---@param target integer|string? none: your target
 function actions.assist(target) end
 
---- Sets the current target, or clears it with nil.
+--- Sets the current target, or clears it with nil. An actor the game would not let you target (hidden, out of reach, flagged untargetable, gone) is left alone.
 ---@param id integer? server id
 function actions.target(id) end
 
@@ -1386,6 +1462,10 @@ function actions.stop() end
 ---@param heading number 
 function actions.turn(heading) end
 
+--- Runs the function once after the current `game.pending()` ask completes: answered (finish packet for spells and weapon skills), interrupted, refused, quiet, or replaced. The argument is {state, kind?, id?, target?, why?}: state is answered, interrupted, refused, quiet, replaced, or idle when nothing was pending (also when the client refused the command itself and nothing was sent).
+---@param fn function 
+function actions.when_done(fn) end
+
 --- A zone's dialogue entry by its id in the install, as the file holds it: Shift-JIS bytes with the game's codes (text.from_shift_jis reads it); nil when there is none.
 ---@param zone integer 
 ---@param id integer 
@@ -1571,6 +1651,36 @@ function fs.rename(from, to) end
 ---@return any
 function fs.lock(path, fn) end
 
+--- The retail FINAL FANTASY XI installs on this computer, from the registry (Windows) or Wine and Steam prefixes: {path, source (where it was found), own (the one this client plays from)}. Finding one does not let the mod read it: see fs.open_folder. Needs files.outside.
+---@return {path: string, source: string, own: boolean}[]
+function fs.game_installs() end
+
+--- Shows the system's folder dialog; handler gets the folder picked (which the mod may then read with fs.read_outside) or nil. Needs files.outside.
+---@param title string? the dialog's title
+---@param handler function 
+function fs.pick_folder(title, handler) end
+
+--- Asks the player, in the client's own window, to let the mod read a folder and everything in it; handler gets true or false. A folder already allowed answers true at once. Allowed until the mod unloads. Needs files.outside.
+---@param path string a full path
+---@param reason string why, shown to the player
+---@param handler function 
+function fs.open_folder(path, reason, handler) end
+
+--- A file's bytes in a folder the player picked or allowed (a full path), or nil when it is not there. Needs files.outside.
+---@param path string 
+---@return string?
+function fs.read_outside(path) end
+
+--- Whether a file or folder is there, in a folder the player picked or allowed. Needs files.outside.
+---@param path string 
+---@return boolean
+function fs.exists_outside(path) end
+
+--- The names in a folder the player picked or allowed (folders end in /). Needs files.outside.
+---@param path string 
+---@return string[]
+function fs.list_outside(path) end
+
 --- Plain data as JSON text.
 ---@param value any 
 ---@param options? {pretty: boolean?} 
@@ -1601,6 +1711,10 @@ function mods.provide(name, func) end
 ---@param ... any 
 ---@return any
 function mods.call(mod, name, ...) end
+
+--- Inside a function offered with mods.provide, while a mods.call runs it: the calling mod's id (its own on a self-call); nil anywhere else. Lets a mod offer a function only to the mods it trusts (the id is the one a mod is loaded under, not proof of who wrote it).
+---@return string?
+function mods.caller() end
 
 --- Raises an event in every other mod: their events.on handlers get the values after the running handler (in this frame or the next). Prefix the name with your mod's id.
 ---@param event string 
@@ -1703,7 +1817,7 @@ function client.set_priority(level) end
 ---@return boolean|number|table
 function client.option(name) end
 
---- Sets a behaviour switch while the mod is loaded (the game's usual behaviour back when it unloads): macro_palette_delay (false: the Ctrl / Alt palette opens at once, not at the next whole second), ah_result_delay (false: a bid's result prints at once), equipset_delay (false: no 0.9 s wait between equip sets), log_slide (false: new log lines show at once), cutscene_speed (1..4: events play that much faster), animation_rate (0.25..4: the actors' animation speed), clear_colour and ambient ({r, g, b} 0..255 in place of the zone's background colour and ambient light; false gives the zone's back), minimap_span (the minimap's zoom, map pixels across, 48..512; kept as the minimap's wheel keeps it), map_opacity (0..1: the HUD maps' opacity where a mod gives none, and the minimap marker's shade; the Map Overlay mod's Map Overlay Opacity; kept when the mod unloads and remembered across sessions); rules: move_lock (false: our abilities' and the weapon draw's move lock is lifted), all_maps (true: every map without its key item), dead_commands (true: text commands while K.O.), compass_monsters (true: monster dots on the compass for every job), player_collision (false: moving players never hold a step), occlusion (false: characters behind scenery still draw and target), menu_reach (false: the auction house and the nomad moogle menu stay open as we move away); send_interval (ms between the datagrams we send, 50..1000; the game's is 400); wireframe (true: the scenery drawn as lines, where the GPU draws them); ttf_text (true: the game font's text in the UI's TrueType face in the classic UI too: the log, the windows' text; sprite numbers and captions stay as the game draws them); stamp_all_lines (true: the game's chat timestamps on every log line, not only chat; with them off, hours, minutes and seconds); synth_amount (true: after Synthesize the synthesis window asks how many, 1 to the sets held, and gives the count to the mods' synth_amount event). A value of the wrong type is an error.
+--- Sets a behaviour switch while the mod is loaded (the game's usual behaviour back when it unloads): macro_palette_delay (false: the Ctrl / Alt palette opens at once, not at the next whole second), ah_result_delay (false: a bid's result prints at once), equipset_delay (false: no 0.9 s wait between equip sets), log_slide (false: new log lines show at once), cutscene_speed (1..4: events play that much faster), animation_rate (0.25..4: the actors' animation speed), clear_colour and ambient ({r, g, b} 0..255 in place of the zone's background colour and ambient light; false gives the zone's back), minimap_span (the minimap's zoom, map pixels across, 48..512; kept as the minimap's wheel keeps it), map_opacity (0..1: the HUD maps' opacity where a mod gives none, and the minimap marker's shade; the Map Overlay mod's Map Overlay Opacity; kept when the mod unloads and remembered across sessions); rules: move_lock (false: our abilities' move lock and the engage / sheathe lock are lifted), all_maps (true: every map without its key item), dead_commands (true: text commands while K.O.), compass_monsters (true: monster dots on the compass for every job), player_collision (false: moving players never hold a step), occlusion (false: characters behind scenery still draw and target), menu_reach (false: the auction house and the nomad moogle menu stay open as we move away); send_interval (ms between the datagrams we send to a private server, 50..1000; the game's is 400); wireframe (true: the scenery drawn as lines, where the GPU draws them); ttf_text (true: the game font's text in the UI's TrueType face in the classic UI too: the log, the windows' text; sprite numbers and captions stay as the game draws them); stamp_all_lines (true: the game's chat timestamps on every log line, not only chat; with them off, hours, minutes and seconds); synth_amount (true: after Synthesize the synthesis window asks how many, 1 to the sets held, and gives the count to the mods' synth_amount event). A value of the wrong type is an error. On a PlayOnline login the switches that change what the server sees (dead_commands, move_lock, menu_reach, occlusion, equipset_delay, cutscene_speed, animation_rate, player_collision, send_interval, synth_amount, ah_result_delay, all_maps, compass_monsters) stay as the game has them.
 ---@param name string 
 ---@param value boolean|number|table 
 function client.set_option(name, value) end
@@ -1801,6 +1915,9 @@ function settings.get(key) end
 --   synth_amount(count: integer, recipe: table): The synthesis window's count step (client option synth_amount) was answered: the first synthesis has gone out; recipe = {crystal, items (one material id per unit)} for actions.synth.
 --   synth_result(result: integer, item: integer, count: integer, grade: integer): Our synthesis was answered (s2c 0x06F): result 0 and 12 made, 1 failed (materials lost); others refused or cut short (the reason's line printed); item, count, grade (0 normal, 1..3 high quality) of what was made.
 --   zone_text(id: integer, actor: integer, plain: boolean, packet: integer): A zone dialogue line came (s2c 0x036 / 0x02A / 0x027): its id in the install (res.zone_text), its actor, whether MesNum's bit 15 marks it plain, the packet.
+--   event_start(id: integer, zone: integer, actor: integer): An event (cutscene, NPC talk) is loaded and its script begins (game.event() is non-nil from now): the event's id and zone and the actor it is about, as its start packet has them (s2c 0x032 / 0x033 / 0x034, or the zone-in's 0x00A).
+--   event_end(id: integer, zone: integer, cancelled: boolean): The event that started is over (game.event() is nil): its id and zone, and whether it was cancelled (by the server or the player, or dropped by a zone change or logout) rather than reaching its own end.
 --   damage(actor: integer, target: integer, value: integer, message: integer): A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.
+--   damage_number(n: vana.DamageNumber): The game asked for a number on screen (a hit, a recovery or a miss over a character), in that frame, whether or not the client option damage_numbers lets the game's own number show.
 --   ipc_message(text: string, from: string): Text the same mod sent from another game window on this machine (ipc.send; needs multibox).
 --   item_change(bag: integer, slot: integer, id: integer, count: integer, previous: integer): A bag slot's count changed.

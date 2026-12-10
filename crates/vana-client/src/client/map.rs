@@ -27,7 +27,8 @@ pub const BACKDROP: &str = "menumap m_x36_00";
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Region {
     pub zone: i16,
-    /// Sub-map key (FUN_1017a2d0: the collision map id under the player; not decoded, key 0 is used).
+    /// Sub-map key (+1): the collision map id (FUN_1017a2d0) this record is for. Where the player's sub-key has no
+    /// record the zone's key-0 one is shown (Region::here), so this can differ from the sub-key the points match.
     pub key: i8,
     /// The map number (+3): which records Change Map lists (FUN_101fc970).
     pub num: u8,
@@ -354,6 +355,10 @@ pub struct MapWin {
     /// Sets 2 / 3: the one member of each whose label shows (flag 8 cleared by FUN_101fa6d0; it stays over set changes).
     label_only: [Option<usize>; 2],
     list: Option<List>,
+    /// The map's windows as drawn this frame (name, frame, children, the disabled children drawn by hand), for the
+    /// mouse (winhits::record_all, GameUi::mark_disabled).
+    #[allow(clippy::type_complexity)]
+    pub drawn: std::cell::RefCell<Vec<(&'static str, [f32; 4], Vec<(u16, [f32; 4])>, Vec<u16>)>>,
     /// Change Map's list (maplist) while open.
     pub maplist: Option<MapList>,
     /// Change Map's pick (+0x110 / +0x112): reopened in mode 5 once this map has closed.
@@ -417,6 +422,11 @@ pub struct MapWin {
     rising: bool,
     /// Real ticks not yet run as 2-tick retail frames (fade, zoom-to, scroll-to).
     acc: f32,
+    /// Cursor mode's mouse: where the game's pointer was last set (sprite cursor), the pointer warp asked of the app.
+    anchor: Option<(f32, f32)>,
+    /// Ticks toward the next retail frame for the cursor keys (key_ticks).
+    key_acc: f32,
+    pub warp: Option<(f32, f32)>,
     /// Mode 7 (+0xa4c / +0xa50 / +0xa51): the page's first image file, the image count, the one shown; and what the
     /// close asks next (LAB_101f7b90 the next image, LAB_101f7b40 back to guide01).
     primer: Option<(u32, u8, u8)>,
@@ -424,6 +434,12 @@ pub struct MapWin {
 }
 
 impl MapWin {
+    /// mapv2's Place cursor is up (FUN_101fa130 sets mouse +0x87 until FUN_101fa1a0): a release on no window child
+    /// plays no SE 0004 meanwhile.
+    pub fn placing(&self) -> bool {
+        self.list.as_ref().is_some_and(|l| l.placing.is_some())
+    }
+
     /// Opens the map of the zone (FUN_101f9a50 mode 0). None when the zone has no record (group 7 0x62).
     pub fn open(w: &World, regions: &[Region], sw: f32, sh: f32) -> Option<Self> {
         let region = Region::here(regions, w)?;
@@ -804,6 +820,7 @@ impl MapWin {
             Mode::Illustration | Mode::Primer => false,
         };
         let mut m = Self {
+            drawn: Default::default(),
             region,
             key: region.key as u8,
             no_record: false,
@@ -869,6 +886,9 @@ impl MapWin {
             alpha: 0.0,
             rising: true,
             acc: 0.0,
+            anchor: None,
+            key_acc: 0.0,
+            warp: None,
             primer: None,
             primer_next: None,
         };
@@ -1333,9 +1353,25 @@ impl MapWin {
                 _ => {}
             }
         } else {
+            // Up / Down move by the layout's links in the window's handler (FUN_101196f0 -> FUN_1011c6b0): the rows
+            // wrap, and the set arrows 11 / 12 (the mouse's only) both lead to row 1; SE 0001 (+0x85 kept).
+            // Enter on an arrow is message 5 on it, which re-sends 4 / 3 (the set before / after).
+            let key = match (key, l.cursor) {
+                (K::Enter, 11) => K::ArrowLeft,
+                (K::Enter, 12) => K::ArrowRight,
+                _ => key,
+            };
             match key {
-                K::ArrowUp => l.cursor = if l.cursor <= 1 { 10 } else { l.cursor - 1 },
-                K::ArrowDown => l.cursor = if l.cursor >= 10 { 1 } else { l.cursor + 1 },
+                K::ArrowUp | K::ArrowDown => {
+                    l.cursor = match (key, l.cursor) {
+                        (_, 11 | 12) => 1,
+                        (K::ArrowUp, c) if c <= 1 => 10,
+                        (K::ArrowUp, c) => c - 1,
+                        (_, c) if c >= 10 => 1,
+                        (_, c) => c + 1,
+                    };
+                    self.sounds.push(Ui::Cursor as u32);
+                }
                 // Messages 3 / 4: the positions asked for (once, whatever the set), then the next / previous set.
                 K::ArrowRight | K::ArrowLeft => {
                     self.want_party();
@@ -1420,6 +1456,17 @@ impl MapWin {
         }
     }
 
+    /// The app moved the pointer onto the cursor point (FUN_10124700): the sprite cursor's motion counts from there.
+    pub fn warped(&mut self, at: (f32, f32)) {
+        self.anchor = Some(at);
+    }
+
+    /// The window lost the focus: the sprite cursor's motion counts again from the first pointer seen once it is back,
+    /// not from where it was before (the pointer may have moved over the inactive window).
+    pub fn forget_mouse(&mut self) {
+        self.anchor = None;
+    }
+
     /// Op 0xb4 sub 0x14 (FUN_101fb070): view to (x, y) map pixels at zoom factor zf of the base zoom, `speed` (x 0.005
     /// a tick) in mode flags & 0x7f (1 linear, 2 eases out, 3 eases in); speed 0 jumps; flag 0x80 shows the map at once.
     /// The keys, a fade and the closing all stop (the flags become 0x400).
@@ -1452,7 +1499,13 @@ impl MapWin {
     /// scripted view; the fade, zoom-to and scroll-to on 2-tick retail frames. False once the window is gone.
     /// `drag`: a left drag's offset from its press point in UI pixels (FUN_10126100 / FUN_10125fe0: past W / 21 on an
     /// axis it counts as full scroll that way, the anchor taken as the press point *(inf)*).
-    pub fn update(&mut self, input: &mut super::input::Input, ticks: f32, drag: Option<(f32, f32)>) -> bool {
+    pub fn update(
+        &mut self,
+        input: &mut super::input::Input,
+        ticks: f32,
+        drag: Option<(f32, f32)>,
+        mouse: Option<CursorMouse>,
+    ) -> bool {
         use super::input::mode::{HELD, PRESS};
         if let Some(deadline) = self.closing {
             let idle = self.zoom_to.is_none() && self.scroll_to.is_none() && self.fade.0 == self.fade.1;
@@ -1528,26 +1581,37 @@ impl MapWin {
             self.acc -= 2.0;
             self.frame();
         }
-        // Cursor mode (placing a marker, narrowing a scan): axes 0x9d / 0x9e x the cursor speed 8, inside the cursor
-        // box; past it the view scrolls.
+        // Cursor mode (placing a marker, narrowing a scan): axes 0x9d / 0x9e x the cursor speed 8, else the mouse, by
+        // FUN_101edaf0's cursor rule inside the cursor box (past it the view scrolls); the fast key scrolls the view.
         let cur = self.list.as_ref().and_then(|l| l.placing.map(|p| p.1)).or(self.scan.as_ref().and_then(|s| s.narrow));
-        if let Some(cur) = cur {
+        if let Some(mut cur) = cur {
             let (sw, sh) = self.screen;
             let dead = |v: f32| if (v * fast).abs() < 2.0 { 0.0 } else { v };
-            let v =
-                (dead(input.axis(0x9d) * 8.0) * fast * ticks * 0.5, dead(input.axis(0x9e) * 8.0) * fast * ticks * 0.5);
+            // One retail frame's step (2 ticks); a held direction keeps the mouse out even on updates that step none.
+            let kt = key_ticks(&mut self.key_acc, ticks);
+            let step = (dead(input.axis(0x9d) * 8.0) * fast, dead(input.axis(0x9e) * 8.0) * fast);
             let (bx, by) = ([sw / 512.0 * 40.0, sw - sw / 512.0 * 150.0], [sh / 448.0 * 65.0, sh - sh / 448.0 * 180.0]);
-            let want = (cur.0 + v.0, cur.1 + v.1);
-            let moved = (want.0.clamp(bx[0], bx[1]), want.1.clamp(by[0], by[1]));
-            let over = (want.0 - moved.0, want.1 - moved.1);
-            if over != (0.0, 0.0) {
-                self.scroll_by(over);
+            let steps = match mouse.filter(|_| step == (0.0, 0.0) && live) {
+                Some(ms) => vec![mouse_step(ms, &mut self.anchor, cur, self.zoom)],
+                None => vec![step; (kt / 2.0) as usize],
+            };
+            for d in steps.into_iter().filter(|&d| d != (0.0, 0.0)) {
+                if fast > 1.0 {
+                    self.scroll_by(d);
+                } else {
+                    let over = cursor_move(&mut cur, d, self.zoom, bx, by);
+                    self.view = (self.view.0 + over.0, self.view.1 + over.1);
+                    self.clamp();
+                }
+                self.warp = Some(cur);
             }
             if let Some(p) = self.list.as_mut().and_then(|l| l.placing.as_mut()) {
-                p.1 = moved;
+                p.1 = cur;
             } else if let Some(s) = self.scan.as_mut() {
-                s.narrow = Some(moved);
+                s.narrow = Some(cur);
             }
+        } else {
+            self.anchor = None;
         }
         // The scan's 30 s timer (scanlist +0x62) ends the busy strip.
         if let Some(s) = self.scan.as_mut().filter(|s| s.scanning) {
@@ -1632,6 +1696,7 @@ impl MapWin {
     /// level 0 the player arrow and the grid text under titlewin; then map0.
     /// `modern`: the modern layer draws map0, Markers and Change Map's list (and takes their mouse).
     pub fn draw(&mut self, gu: &mut GameUi, sw: f32, sh: f32, modern: bool) {
+        self.drawn.borrow_mut().clear();
         if let Some(Ok(Some((name, iw, ih, rgba)))) = self.rx.as_ref().map(|r| r.try_recv()) {
             gu.image(&name, iw, ih, rgba);
             self.texture = Some(name);
@@ -1710,7 +1775,11 @@ impl MapWin {
         }
         if self.has_menu() && !modern {
             let hide: &[u16] = if self.scan_ok { &[] } else { &[2] };
-            if let Some(win) = gu.lobby_window_off("menu    map0", sw, sh, (0.0, 0.0), Some(self.cursor), true, hide)
+            let win = gu.lobby_window_off("menu    map0", sw, sh, (0.0, 0.0), Some(self.cursor), true, hide);
+            if let Some(w) = &win {
+                self.drawn.borrow_mut().push(("menu    map0", w.frame, w.children.clone(), hide.to_vec()));
+            }
+            if let Some(win) = win
                 && !self.scan_ok
                 && let Some(&(_, r)) = win.children.iter().find(|c| c.0 == 1)
             {
@@ -1733,8 +1802,10 @@ impl MapWin {
             self.cursor_w = b[2] - b[0];
         }
         self.draw_list(gu, sw, sh, modern);
-        if let Some(l) = self.maplist.as_ref().filter(|_| !modern) {
-            l.draw(gu, sw, sh);
+        if let Some(l) = self.maplist.as_ref().filter(|_| !modern)
+            && let Some(win) = l.draw(gu, sw, sh)
+        {
+            self.drawn.borrow_mut().push(("menu    maplist", win.frame, win.children, Vec::new()));
         }
     }
 
@@ -1770,6 +1841,7 @@ impl MapWin {
             return;
         }
         if let Some(win) = gu.lobby_window_off("menu    scanlist", sw, sh, (0.0, 0.0), None, false, &[]) {
+            self.drawn.borrow_mut().push(("menu    scanlist", win.frame, win.children.clone(), Vec::new()));
             let [x, y, fw, fh] = win.frame;
             gu.scroll_bar(x + fw - 8.0, y, fh, s.rows.len(), SCAN_ROWS, s.scroll);
             if s.mapscan.is_none() {
@@ -1789,7 +1861,11 @@ impl MapWin {
         if let Some(c) = s.mapscan {
             let off = s.rows.get(s.cursor).is_some_and(|r| !r.trackable);
             let hide: &[u16] = if off { &[1] } else { &[] };
-            if let Some(win) = gu.lobby_window_off("menu    mapscan", sw, sh, (0.0, 0.0), Some(c), true, hide)
+            let win = gu.lobby_window_off("menu    mapscan", sw, sh, (0.0, 0.0), Some(c), true, hide);
+            if let Some(w) = &win {
+                self.drawn.borrow_mut().push(("menu    mapscan", w.frame, w.children.clone(), hide.to_vec()));
+            }
+            if let Some(win) = win
                 && off
                 && let Some(&(_, r)) = win.children.iter().find(|ch| ch.0 == 2)
             {
@@ -1920,9 +1996,12 @@ impl MapWin {
         out
     }
 
-    /// helpwind slot 2's place (+0xb4): the map's zone, in mode 6 only while a point shows it.
+    /// helpwind slot 2's place (+0xb4): the map's zone, in mode 6 only while a point shows it. A region map or an
+    /// illustration (zone under 0) has none: FFXiMain 30261102_0's FUN_101f9970 asks FUN_101cd1e0(zone, 1) with the
+    /// zone as the signed short it is at +0x100, both of FUN_101544f0's lookups (FUN_10258ee0, FUN_10154690) give
+    /// nothing for an index under 0, and +0xb4 is written only for a name found.
     pub fn help_zone(&self) -> Option<u16> {
-        self.help.then_some(self.region.zone as u16)
+        u16::try_from(self.region.zone).ok().filter(|_| self.help)
     }
 
     /// The image has loaded (FUN_101f9a20: the last request done).
@@ -1959,7 +2038,8 @@ impl MapWin {
             set: self.set as usize,
             sets,
             rows,
-            cursor: keys.then(|| l.cursor as usize - 1),
+            // The set arrows 11 / 12 (the classic mouse's) are no row of the modern list: its first row then.
+            cursor: keys.then(|| if l.cursor > 10 { 0 } else { l.cursor as usize - 1 }),
             v2,
             placing: l.placing.is_some(),
         })
@@ -1977,6 +2057,10 @@ impl MapWin {
         }
         let sel = if l.v2.is_some() || l.placing.is_some() || self.locked() { 0 } else { l.cursor };
         let Some((x, y)) = gu.menu_sel("menu    mapv3", sw, sh, sel) else { return };
+        if let Some(frame) = gu.window_rect("menu    mapv3", sw, sh) {
+            let kids = super::winhits::layout_at(gu, "menu    mapv3", (x, y));
+            self.drawn.borrow_mut().push(("menu    mapv3", frame, kids, Vec::new()));
+        }
         // Icon at (16, 5 + 16 i), name at (0x1f, 7 + 16 i) fitted into 0x44 px with the ellipsis (FUN_101cb320).
         for i in 0..10 {
             let ry = y + 16.0 * i as f32;
@@ -1996,7 +2080,11 @@ impl MapWin {
             // Child 2's sprite: keytops3 29 "Place", 35 "Remove" (the window's +0x18 / +0x1c).
             let swaps: &[(u16, usize)] = if valid { &[(2, 35)] } else { &[] };
             let hide: &[u16] = if valid { &[] } else { &[1] };
-            if let Some(win) = gu.lobby_window_swaps("menu    mapv2", sw, sh, at, Some(c), true, hide, swaps)
+            let win = gu.lobby_window_swaps("menu    mapv2", sw, sh, at, Some(c), true, hide, swaps);
+            if let Some(w) = &win {
+                self.drawn.borrow_mut().push(("menu    mapv2", w.frame, w.children.clone(), hide.to_vec()));
+            }
+            if let Some(win) = win
                 && !valid
                 && let Some(&(_, r)) = win.children.iter().find(|ch| ch.0 == 2)
             {
@@ -2034,6 +2122,75 @@ pub enum Out {
 }
 
 const SCAN_ROWS: usize = 10;
+
+/// The mouse for a map's cursor mode (FUN_101ef0a0: the mouse object DAT_104e1d4c +4 / +8 while +0x4e, the pointer
+/// shown, and the window's active argument): the pointer in UI pixels and config 0021 (hardware cursor).
+#[derive(Clone, Copy, Debug)]
+pub struct CursorMouse {
+    pub at: (f32, f32),
+    pub hardware: bool,
+}
+
+/// The cursor keys' ticks this update: retail steps the cursor once a retail frame (2 ticks) and keeps the whole
+/// pixels of each step, so at a higher frame rate the steps wait for a whole retail frame instead of being cut to
+/// a fraction of a pixel and lost (right and down never moved at 300 fps).
+pub(super) fn key_ticks(acc: &mut f32, ticks: f32) -> f32 {
+    *acc += ticks;
+    let n = (*acc / 2.0).floor().min(10.0);
+    *acc = (*acc - n * 2.0).min(2.0);
+    n * 2.0
+}
+
+/// FUN_101ef0a0's mouse step once the cursor axes are still: the pointer less the cursor point (hardware cursor), or,
+/// with the game's sprite cursor (config 0021 = 0, DAT_10456bf8 0), its move since the game last put it on the point
+/// times the zoom (+0x58) unless both axes are under 2. Under 2 pixels an axis is dropped.
+///
+/// Retail sets the game's own pointer onto the point every frame (FUN_10124700), so its sprite cursor counts mouse
+/// motion from the point; ours keeps that place in `anchor` (the pointer, or the point once the app has warped it), and
+/// asks for the warp only after a move, so motion under 2 pixels a frame adds up instead of being lost at 60 fps.
+pub(super) fn mouse_step(m: CursorMouse, anchor: &mut Option<(f32, f32)>, point: (f32, f32), zoom: f32) -> (f32, f32) {
+    let d = if m.hardware {
+        (m.at.0 - point.0, m.at.1 - point.1)
+    } else {
+        let a = *anchor.get_or_insert(m.at);
+        let d = (m.at.0 - a.0, m.at.1 - a.1);
+        if d.0.abs() < 2.0 && d.1.abs() < 2.0 { d } else { (d.0 * zoom, d.1 * zoom) }
+    };
+    let z = |v: f32| if v.abs() < 2.0 { 0.0 } else { v };
+    let d = (z(d.0), z(d.1));
+    if d != (0.0, 0.0) {
+        *anchor = Some(m.at);
+    }
+    d
+}
+
+/// FUN_101edaf0 in cursor mode (flag 0x100, not 0x200 / 8): per axis the point (+0x1c / +0x1e, whole pixels) moves by
+/// d when it lands inside the box [lo, hi] (+0x44..+0x50); otherwise it steps by d / zoom rounded half away (at least
+/// one pixel toward d), is put back in the box, and what went past it scrolls the view (map pixels). Returns that
+/// scroll.
+pub(super) fn cursor_move(point: &mut (f32, f32), d: (f32, f32), zoom: f32, bx: [f32; 2], by: [f32; 2]) -> (f32, f32) {
+    let axis = |p: f32, d: f32, b: [f32; 2]| -> (f32, f32) {
+        let (lo, hi) = (b[0].trunc(), b[1].trunc());
+        let n = (p + d).trunc();
+        let p = if (lo..=hi).contains(&n) {
+            n
+        } else {
+            let s = (d / zoom + 0.5f32.copysign(d)).trunc();
+            p.trunc() + if s.abs() <= 1.0 { 1f32.copysign(d) } else { s }
+        };
+        if p < lo {
+            (lo, p - lo)
+        } else if p > hi {
+            (hi, p - hi)
+        } else {
+            (p, 0.0)
+        }
+    };
+    let (x, ox) = axis(point.0, d.0, bx);
+    let (y, oy) = axis(point.1, d.1, by);
+    *point = (x, y);
+    (ox, oy)
+}
 
 /// Wide Scan's list (scanlist) with mapscan and the narrow cursor.
 #[derive(Clone, Debug, Default)]
@@ -2257,13 +2414,11 @@ impl MapList {
     /// cells; MODLOG "Search: arealist"): rows from (+3, +4) 16 apart; names in the game font at y + 2; numbers "[n]"
     /// (type 9) in the shape font right-aligned at the column's end - 2, y + 4; small texts "(s)" (type 0x21) in the
     /// shape font at y + 2; the windowps 75 cursor bar at (+0, +4), nothing recoloured.
-    fn draw(&self, gu: &mut GameUi, sw: f32, sh: f32) {
+    fn draw(&self, gu: &mut GameUi, sw: f32, sh: f32) -> Option<super::game_ui::LobbyWin> {
         const WHITE: u32 = 0x8080_8080;
         let sel = (!self.rows.is_empty()).then(|| (self.cursor - self.scroll + 1) as u16);
-        if gu.lobby_window_off("menu    maplist", sw, sh, (0.0, 0.0), sel, true, &[]).is_none() {
-            return;
-        }
-        let Some((x, y)) = gu.window_xy("menu    maplist", sw, sh) else { return };
+        let win = gu.lobby_window_off("menu    maplist", sw, sh, (0.0, 0.0), sel, true, &[])?;
+        let (x, y) = gu.window_xy("menu    maplist", sw, sh)?;
         if let Some([fx, fy, fw, fh]) = gu.window_rect("menu    maplist", sw, sh) {
             gu.scroll_bar(fx + fw - 8.0, fy, fh, self.rows.len(), ROWS, self.scroll);
             gu.bar_site(super::scrollbar::Owner::MapList, fx + fw - 8.0, fy, fh, self.rows.len(), ROWS, self.scroll);
@@ -2280,6 +2435,7 @@ impl MapList {
         if !self.rows.is_empty() {
             gu.sprite("menu    windowps", 75, x, y + 4.0 + 16.0 * (self.cursor - self.scroll) as f32, WHITE);
         }
+        Some(win)
     }
 }
 
@@ -2416,7 +2572,7 @@ fn marks_dir(w: &World) -> Option<std::path::PathBuf> {
 
 /// FUN_101f78e0 / FUN_101f79e0: a negative key is the sub-key (FUN_101811d0) under the player or the loaded area's
 /// origin, for any zone (neither tests it).
-fn sub_key(w: &World, key: i16, under_player: bool) -> u8 {
+pub(super) fn sub_key(w: &World, key: i16, under_player: bool) -> u8 {
     if key >= 0 {
         return key as u8;
     }
@@ -2749,6 +2905,150 @@ pub fn marker_set_click(w: &mut World, s: usize) {
     m.want_party();
     m.set = s as u8;
     m.sounds.push(crate::audio::Ui::Cursor as u32);
+}
+
+/// The map's window that has the mouse (the focused one, FUN_101267f0).
+enum MouseWin {
+    /// A generic window (mapscan, mapv2, map0) and its cursor child: win_mapframe_onkey_3 0x101fd140,
+    /// win_mapv2_onkey 0x101fda10, win_mapframe_onkey 0x101f9270 take messages 5 / 6 only.
+    Generic(&'static str, u16),
+    /// mapv3 (win_mapframe_onkey_4 0x101fd680) and its cursor child (rows 1..10, the set arrows 11 / 12).
+    MapV3(u16),
+    /// A list of the list base (scanlist, maplist): its cursor child, count and top entry.
+    List(&'static str, u16, usize, usize),
+}
+
+impl MapWin {
+    /// The map's window that has the mouse in ours. Not the event maps that take no keys.
+    fn mouse_window(&self) -> Option<MouseWin> {
+        if self.closing.is_some() || self.primer.is_some() {
+            return None;
+        }
+        if let Some(s) = &self.scan {
+            if s.hidden || s.narrow.is_some() {
+                return None;
+            }
+            return Some(match s.mapscan {
+                Some(c) => MouseWin::Generic("menu    mapscan", c),
+                None => MouseWin::List("menu    scanlist", (s.cursor - s.scroll + 1) as u16, s.rows.len(), s.scroll),
+            });
+        }
+        if let Some(l) = &self.list {
+            if self.locked() || l.placing.is_some() {
+                return None;
+            }
+            return Some(match l.v2 {
+                Some((_, c)) => MouseWin::Generic("menu    mapv2", c),
+                None => MouseWin::MapV3(l.cursor),
+            });
+        }
+        if let Some(l) = &self.maplist {
+            return Some(MouseWin::List("menu    maplist", (l.cursor - l.scroll + 1) as u16, l.rows.len(), l.scroll));
+        }
+        self.has_menu().then_some(MouseWin::Generic("menu    map0", self.cursor))
+    }
+
+    /// The mouse's cursor move onto `child` of the window `mouse_window` names.
+    fn set_mouse_child(&mut self, name: &str, child: u16) {
+        match name {
+            "menu    mapscan" => {
+                if let Some(s) = self.scan.as_mut() {
+                    s.mapscan = Some(child);
+                }
+            }
+            "menu    mapv2" => {
+                if let Some((_, c)) = self.list.as_mut().and_then(|l| l.v2.as_mut()) {
+                    *c = child;
+                }
+            }
+            "menu    scanlist" => {
+                if let Some(s) = self.scan.as_mut() {
+                    s.cursor = s.scroll + child as usize - 1;
+                }
+            }
+            "menu    maplist" => {
+                if let Some(l) = self.maplist.as_mut() {
+                    l.cursor = l.scroll + child as usize - 1;
+                }
+            }
+            _ => self.cursor = child,
+        }
+    }
+
+    /// The name entry's end (FUN_101fd450(1)): the typed text into the slot (FUN_101fa440), changed or not.
+    fn end_rename(&mut self) {
+        let Some((slot, text)) = self.list.as_mut().and_then(|l| l.rename.take()) else { return };
+        self.marks.sets[0][slot].name = text;
+        self.dirty = true;
+    }
+}
+
+/// The mouse on the map's windows:
+/// - map0, mapscan, mapv2 by the shared window steps (winhits::generic): a child takes the cursor (SE 0001), a click on
+///   the cursor's child is Enter, a right click on the window Escape;
+/// - scanlist and maplist by the list base's (winhits::list);
+/// - mapv3 (`mapv3_pointer`).
+pub fn pointer(w: &mut World, gu: &GameUi, p: (f32, f32), clicked: bool, right: bool) {
+    let Some(m) = w.map.as_ref() else { return };
+    let Some(target) = m.mouse_window() else { return };
+    let set = |name: &'static str| {
+        move |w: &mut World, id: u16| {
+            if let Some(m) = w.map.as_mut() {
+                m.set_mouse_child(name, id);
+            }
+        }
+    };
+    match target {
+        MouseWin::Generic(name, cursor) => {
+            let ids = if name == "menu    mapscan" { 1..=2 } else { 1..=3 };
+            super::winhits::generic(w, gu, name, cursor, ids, p, clicked, right, set(name), |w, _, k| key(w, k));
+        }
+        MouseWin::List(name, cursor, count, top) => {
+            let rows = if name == "menu    maplist" { ROWS } else { SCAN_ROWS } as u16;
+            let key = |w: &mut World, _: &GameUi, k| key(w, k);
+            super::winhits::list(w, gu, name, cursor, (count, top), 1..=rows, p, clicked, right, set(name), key);
+        }
+        MouseWin::MapV3(cursor) => mapv3_pointer(w, gu, cursor, p, clicked, right),
+    }
+}
+
+/// The mouse on mapv3 (win_mapframe_onkey_4 0x101fd680 behind the window's handler FUN_101196f0): every child but the
+/// caption takes the cursor as on any window, SE 0001 (+0x85 kept; the arrows 11 / 12 too, state 0xf from
+/// win_mapframe_v04_4). Message 9 does nothing more, but while a name is typed (+0x38) it ends the entry
+/// (FUN_101fd450(1), the text kept). The click on the cursor's child is message 5: 11 / 12 re-send 4 / 3 (the set
+/// before / after, as Left / Right), a row is Enter on it; while typing, a row is the entry's Enter (FUN_101c7ef0(1):
+/// its done callback FUN_101fd390 sends 0x11, the entry's end) and the arrows move the entry's caret, which ours has
+/// not. A right click is message 6: Escape, or while typing the entry's end.
+fn mapv3_pointer(w: &mut World, gu: &GameUi, cursor: u16, p: (f32, f32), clicked: bool, right: bool) {
+    const NAME: &str = "menu    mapv3";
+    let typing = w.map.as_ref().is_some_and(|m| m.typing());
+    let (child, on) = super::winhits::child_under(w, NAME, p, 1..=12, super::winhits::parts(gu, NAME));
+    if right && on {
+        if typing {
+            w.map.as_mut().map(MapWin::end_rename);
+        } else {
+            key(w, egui::Key::Escape);
+        }
+        return;
+    }
+    let Some(id) = child else { return };
+    let takes = super::winhits::takes(gu, NAME, id, on);
+    let Some(m) = w.map.as_mut() else { return };
+    if id != cursor && takes {
+        if let Some(l) = m.list.as_mut() {
+            l.cursor = id;
+        }
+        m.sounds.push(crate::audio::Ui::Cursor as u32);
+        if typing {
+            m.end_rename();
+        }
+    } else if clicked && id == cursor {
+        match (typing, id) {
+            (true, 11 | 12) => {}
+            (true, _) => m.end_rename(),
+            (false, _) => key(w, egui::Key::Enter),
+        }
+    }
 }
 
 /// A key for the map's windows: MapWin::key, and on its false (Escape, a pick) the zoom into config 0x8a and the
@@ -3110,6 +3410,17 @@ fn load_shaded(index: Arc<DatIndex>, file: u32) -> Receiver<ShadedLoaded> {
 mod tests {
     use super::*;
 
+    /// An event's illustration (zone -100) and region map (-1) give helpwind no place; a zone's map gives its own.
+    #[test]
+    fn help_zone_only_for_a_zone() {
+        let open = |zone: i16| {
+            let region = Region { zone, key: 0, num: 0, flags: 0, scale: 0, ki: -1, file: 0, ox: 0, oy: 0 };
+            let mode = Mode::of_event_zone(zone);
+            MapWin::new(region, true, None, (0.0, 0.0), 0.0, 1024.0, 896.0, mode, 0, false).help_zone()
+        };
+        assert_eq!((open(-100), open(-1), open(256)), (None, None, Some(256)));
+    }
+
     /// Windurst Waters (238): two pages and no key 0, north key 1 (file 5501), south key 2 (5502), told apart by the
     /// collision under the player.
     #[test]
@@ -3230,6 +3541,68 @@ mod tests {
         assert_eq!(r.px(-200.0, -1050.0), (-39, 209));
         assert_eq!(r.grid(-39, 209), "(G-15)");
         assert_eq!(r.grid(-264 + 16 + 6 * 32, -256 + 16 + 8 * 32), "(G-9)");
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::{CursorMouse, cursor_move, mouse_step};
+
+    /// At 300 fps (0.2 ticks a frame) the keys step once every 10 frames, a whole retail frame's 2 ticks, so a right
+    /// step of 8 x 2 / 2 = 8 lands in full; at 30 fps every frame steps.
+    #[test]
+    fn keys_step_by_retail_frames() {
+        use super::key_ticks;
+        let mut acc = 0.0;
+        let steps: Vec<f32> = (0..20).map(|_| key_ticks(&mut acc, 0.2)).collect();
+        assert_eq!(steps.iter().filter(|&&t| t == 2.0).count(), 2, "{steps:?}");
+        assert!(steps.iter().all(|&t| t == 0.0 || t == 2.0));
+        let mut acc = 0.0;
+        assert!((0..5).all(|_| key_ticks(&mut acc, 2.0) == 2.0));
+    }
+
+    /// Two retail frames in one update are two cursor steps, not one double step: at the box's right edge each step
+    /// past it scrolls by its own d / zoom rounded (at least one map pixel), so two steps of 2 scroll 2, one of 4 scrolls 1.
+    #[test]
+    fn two_frames_are_two_steps_at_the_edge() {
+        let (bx, by) = ([80.0, 900.0], [100.0, 500.0]);
+        let mut p = (900.0, 300.0);
+        let over: f32 = (0..2).map(|_| cursor_move(&mut p, (2.0, 0.0), 4.6, bx, by).0).sum();
+        let mut q = (900.0, 300.0);
+        assert_eq!((over, cursor_move(&mut q, (4.0, 0.0), 4.6, bx, by).0), (2.0, 1.0));
+    }
+
+    #[test]
+    fn cursor_moves_inside_the_box_and_steps_past_it() {
+        let (bx, by) = ([80.0, 900.0], [100.0, 500.0]);
+        let mut p = (200.0, 300.0);
+        assert_eq!(cursor_move(&mut p, (10.7, -3.0), 4.6, bx, by), (0.0, 0.0));
+        assert_eq!(p, (210.0, 297.0));
+        // Past the right edge: the point steps by d / zoom rounded (at least 1) and the view takes the excess.
+        let mut p = (899.0, 300.0);
+        let over = cursor_move(&mut p, (23.0, 0.0), 4.6, bx, by);
+        assert_eq!(p, (900.0, 300.0));
+        assert_eq!(over, (4.0, 0.0));
+        let mut p = (80.0, 300.0);
+        assert_eq!(cursor_move(&mut p, (-3.0, 0.0), 4.6, bx, by), (-1.0, 0.0));
+        assert_eq!(p, (80.0, 300.0));
+    }
+
+    #[test]
+    fn mouse_hardware_is_absolute_sprite_relative_and_zoomed() {
+        let mut anchor = None;
+        let hw = CursorMouse { at: (250.0, 301.0), hardware: true };
+        assert_eq!(mouse_step(hw, &mut anchor, (200.0, 300.0), 4.6), (50.0, 0.0));
+        let mut anchor = None;
+        let sp = CursorMouse { at: (250.0, 300.0), hardware: false };
+        assert_eq!(mouse_step(sp, &mut anchor, (200.0, 300.0), 4.0), (0.0, 0.0));
+        let sp = CursorMouse { at: (253.0, 300.0), hardware: false };
+        assert_eq!(mouse_step(sp, &mut anchor, (200.0, 300.0), 4.0), (12.0, 0.0));
+        // Under 2 pixels it waits and adds up.
+        let sp = CursorMouse { at: (254.0, 300.0), hardware: false };
+        assert_eq!(mouse_step(sp, &mut anchor, (200.0, 300.0), 4.0), (0.0, 0.0));
+        let sp = CursorMouse { at: (255.0, 300.0), hardware: false };
+        assert_eq!(mouse_step(sp, &mut anchor, (200.0, 300.0), 4.0), (8.0, 0.0));
     }
 }
 
@@ -3424,5 +3797,42 @@ mod marker_tests {
         assert_eq!((l.cursor, m.set, m.outs.len()), (1, 1, 0));
         let look = m.markers_look().unwrap();
         assert_eq!((look.cursor, look.sets[0]), (None, false));
+    }
+
+    /// mapv3's set arrows 11 / 12 (the mouse puts the cursor there): Enter on them is message 5, re-sent as 4 / 3 (the
+    /// set before / after); Left / Right still turn the set; Up / Down lead to row 1 by the links; every cursor move
+    /// plays SE 0001 (+0x85).
+    #[test]
+    fn mapv3_set_arrows() {
+        use crate::audio::Ui;
+        let mut m = win(Mode::Menu);
+        m.set = 1;
+        m.sounds.clear();
+        m.list.as_mut().unwrap().cursor = 12;
+        m.key(K::Enter);
+        // Set 1 to the next shown set (2 / 3 have no members, so set 0), the cursor kept on the arrow.
+        assert_eq!((m.set, m.list.as_ref().unwrap().cursor), (0, 12));
+        m.list.as_mut().unwrap().cursor = 11;
+        m.key(K::Enter);
+        assert_eq!((m.set, m.list.as_ref().unwrap().cursor), (1, 11));
+        assert_eq!(m.markers_look().unwrap().cursor, Some(0));
+        m.key(K::ArrowDown);
+        assert_eq!(m.list.as_ref().unwrap().cursor, 1);
+        m.list.as_mut().unwrap().cursor = 12;
+        m.key(K::ArrowUp);
+        assert_eq!(m.list.as_ref().unwrap().cursor, 1);
+        m.key(K::ArrowUp);
+        assert_eq!(m.list.as_ref().unwrap().cursor, 10);
+        assert_eq!(m.sounds, [Ui::Cursor as u32; 5]);
+    }
+
+    /// FUN_101fd450(1): the name entry's end keeps the typed text in the slot.
+    #[test]
+    fn rename_ends_with_the_text() {
+        let mut m = win(Mode::Menu);
+        m.list.as_mut().unwrap().rename = Some((2, "Gate".into()));
+        m.end_rename();
+        assert!(!m.typing());
+        assert_eq!((m.marks.sets[0][2].name.as_str(), m.dirty), ("Gate", true));
     }
 }

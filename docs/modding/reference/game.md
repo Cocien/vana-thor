@@ -53,6 +53,8 @@ end)
 | [`game.collision_mesh()`](#gamecollision_mesh) | Every collision triangle of the zone, packed into a string. |
 | [`game.raycast(from, to)`](#gameraycast) | Where a line segment first hits the zone's collision. |
 | [`game.floor(x, z, y?)`](#gamefloor) | The height a character standing at a point would stand on. |
+| [`game.action_ready()`](#gameaction_ready) | Whether you can queue another spell, ability, weapon skill or item. |
+| [`game.pending()`](#gamepending) | The action the client is waiting on the server to answer. |
 | [`game.cast()`](#gamecast) | Your cast bar while it shows. |
 | [`game.info()`](#gameinfo) | Session flags: server, Mog House, chat, menus, combat, lock-on and more. |
 | [`game.camera()`](#gamecamera) | The camera's eye and look points. |
@@ -196,7 +198,7 @@ end)
 game.party() -> Member[]
 ```
 
-The members of your party and alliance, in slot order. Slots keep the game's numbers: 0 to 5 are your party (slot 0 is you), 6 to 11 and 12 to 17 the alliance's other two parties.
+The members of your party and alliance, in slot order. Slots keep the game's numbers: 0 to 5 are your party (slot 0 is you), 6 to 11 and 12 to 17 the alliance's other two parties. Solo, you are the only member.
 
 **Returns** `Member[]`: a list (index 1, 2, ...) of [Member](types.md#member) tables, only the slots in use. Never nil.
 
@@ -337,6 +339,30 @@ for _, quest in ipairs(q[0] or {}) do
   if quest.completed then done = done + 1 end
 end
 print(("San d'Oria: %d of %d done"):format(done, #(q[0] or {})))
+```
+
+## `game.quest_areas`
+
+```lua
+game.quest_areas() -> integer[]
+```
+
+The quest areas the game's own quest menu lists, numbered as in `game.quests`, in order. Areas 0 to 4 are always
+there; the others need the expansion the server enables: 5 Outlands Rise of the Zilart, 6 Aht Urhgan Treasures of Aht
+Urhgan, 7 Crystal War Wings of the Goddess, 8 Abyssea one of the Abyssea add-ons, 9 Adoulin and 10 Coalition Seekers of
+Adoulin. An expansion counts only when the server enables it and it is installed. A mod that lists quests by area can
+use it to show what the game shows; check that `game.quest_areas` exists first if the mod should also run on clients
+released before it.
+
+**Errors** "game state is not available here" in the lobby or a chat filter.
+
+**Example**
+
+```lua
+local q = game.quests()
+for _, area in ipairs(game.quest_areas()) do
+  print(area, #(q[area] or {}))
+end
 ```
 
 ## `game.roe`
@@ -753,7 +779,7 @@ The event (a cutscene or NPC conversation) under way, the menu it shows, and its
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `menu.question` | `string` | The menu's question, as the window reads it: the game's curly quotes and full-width forms as ordinary characters, colour codes left out (`Teleport where?(Lower Jeuno)`). |
+| `menu.question` | `string` | The menu's question, as the window reads it: the game's curly quotes, accented letters and full-width forms as ordinary characters, colour codes left out (`Teleport where?(Lower Jeuno)`). |
 | `menu.options` | `string[]` | The options' texts, in order, the same way. |
 | `menu.cursor` | `integer` | The option the cursor is on, from 1. |
 | `text.waiting` | `boolean` | The message waits for a key (Enter, or `actions.advance()`) before it goes on. |
@@ -799,7 +825,7 @@ The entity a target tag names, as text commands understand them, or a player fou
 
 | Parameter | Type | Required | Description |
 | --- | --- | --- | --- |
-| `tag` | `string` | yes | One of: a tag `t` (your target), `me`, `bt` (your party's battle target), `pet`, `ht` (the call-for-help target), `scan` (the Wide Scan tracked entity), with or without `<>`; a party slot `p0` to `p5` or alliance slot `a10` to `a15`, `a20` to `a25` (with or without `<>`); a player's name (any case); or a server id written as a number (decimal, or hex as `0x1A2B`). |
+| `tag` | `string` | yes | One of: a tag `t` (your target), `st` (the sub-target cursor's pick, while a sub-target prompt is up), `stpc`, `stnpc`, `stpt` or `stal` (the same pick, while the prompt up is one a text command or macro opened with that tag: players only, NPCs and monsters only, the party list's cursor, the alliance list's cursor; nil under a prompt a menu opened, where `st` still answers), `me`, `bt` (your party's battle target), `pet`, `ht` (the call-for-help target), `scan` (the Wide Scan tracked entity), with or without `<>`; a party slot `p0` to `p5` or alliance slot `a10` to `a15`, `a20` to `a25` (with or without `<>`); a player's name (any case); or a server id written as a number (decimal, or hex as `0x1A2B`). |
 
 **Returns** `Entity?`: see [Entity](types.md#entity). nil when the tag names nobody, or the entity is not in range. A name finds players (and yours or your party's pets and trusts), not NPCs or monsters.
 
@@ -1131,6 +1157,8 @@ The map record for where you stand, and how the map window shows it. Use it with
 | `owned` | `boolean` | `kind == "map"`. |
 | `zone` | `integer` | The zone the map belongs to. |
 | `number` | `integer` | The map's number within the zone. |
+| `key` | `integer` | The record's sub-map key: in a zone with several map pages, which page this record is. 0 in most zones. |
+| `sub_key` | `integer` | The sub-map key under the player. The map's points of interest (survival guides, home points and the like, in file 55504) each carry a key, and the map window shows those whose key is this one. Equal to `key`, except where the floor's sub-key has no map of its own and the zone's key-0 map is shown: then `key` is 0, and the map window shows no points unless some carry `sub_key`. |
 | `file` | `integer` | The map image's game file id (`res.dat(file)` reads it). |
 | `scale` | `integer` | The map's scale value. |
 | `origin` | `{x: integer, y: integer}` | The image's top left corner, in map pixels. |
@@ -1302,6 +1330,34 @@ if y then
   print(("The ground 5 yalms east is %.2f yalms %s"):format(math.abs(y - p.pos.y), y < p.pos.y and "higher" or "lower"))
 end
 ```
+
+## `game.action_ready`
+
+```lua
+game.action_ready() -> boolean
+```
+
+True when no outstanding action ask (`game.pending()` waiting), cast bar, event timer, or cutscene event is blocking player commands.
+
+## `game.pending`
+
+```lua
+game.pending() -> table?
+```
+
+The outstanding spell, weapon skill, job ability or item use the client asked for (c2s 0x01A / 0x037), using the same rules as the Pending Actions mod. Nil when nothing is outstanding, or for a short moment right after the ask (like the mod chip).
+
+| Field | Description |
+| --- | --- |
+| `kind` | `"spell"`, `"ws"`, `"ability"`, or `"item"`. |
+| `id` | Spell, ability or item id (abilities use the name-table id). |
+| `target` | Target server id. |
+| `state` | `"waiting"`, `"casting"` (accepted, not finished yet), `"refused"`, or `"quiet"` (no answer within the timeout). |
+| `why` | Refusal line text when `state` is `"refused"` (same as `res.message` for the battle message). Omitted when empty (e.g. system message 225). |
+| `waiting` | Whether the ask is still open. |
+| `age` | Seconds since the ask went out. |
+
+Pair with [`actions.when_done`](actions.md#actionswhen_done) to continue a script when the ask finishes.
 
 ## `game.cast`
 

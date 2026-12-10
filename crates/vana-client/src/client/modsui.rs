@@ -27,6 +27,9 @@ pub struct Mods {
     dat_list: Option<Receiver<anyhow::Result<Vec<(Entry, Option<bool>)>>>>,
     server_list: Option<Receiver<anyhow::Result<Vec<(Entry, Option<bool>)>>>>,
     server_dat_list: Option<Receiver<anyhow::Result<Vec<(Entry, Option<bool>)>>>>,
+    /// Server list results waiting until the standard catalogue ids are known (fail closed).
+    pending_server_mods: Option<anyhow::Result<Vec<(Entry, Option<bool>)>>>,
+    pending_server_dats: Option<anyhow::Result<Vec<(Entry, Option<bool>)>>>,
     /// Why the standard mods' list, or the DAT packs', could not be read.
     pub list_error: Option<String>,
     pub dat_error: Option<String>,
@@ -46,6 +49,9 @@ pub struct Mods {
     pub top: usize,
     /// The modern page's file picker, while open.
     pub browse: Option<Browse>,
+    /// The material pack's version when it is installed (`<data>/materials`; "" without the catalogue's mark). It is
+    /// not a DAT pack in `mods`, so the DATs page lists it apart, after them.
+    pub materials: Option<String>,
 }
 
 /// Rows shown at once (a page of 296 px from y 36, 34 px apart).
@@ -69,13 +75,15 @@ pub struct Offer {
 const ALL: usize = usize::MAX;
 
 /// The catalogue's entries, each with what it is here: to install, to update or installed.
-fn statuses(list: Vec<Entry>) -> Vec<(Entry, Option<bool>)> {
+fn statuses(
+    list: Vec<Entry>,
+    source: catalogue::Source,
+    hide_ids: Option<&std::collections::HashSet<String>>,
+    server_keys: &[String],
+) -> Vec<(Entry, Option<bool>)> {
     list.into_iter()
-        .map(|e| {
-            let have = catalogue::installed(&catalogue::root_of(&e), &e.id);
-            let st = catalogue::offer(&e, have.as_deref());
-            (e, st)
-        })
+        .filter(|e| hide_ids.is_none_or(|ids| !ids.contains(&e.id)))
+        .map(|e| (e.clone(), catalogue::entry_status(&e, source, server_keys)))
         .collect()
 }
 
@@ -98,24 +106,32 @@ impl Mods {
         let keys = server_keys.clone();
         let (ltx, lrx) = channel();
         std::thread::spawn(move || {
-            let _ =
-                ltx.send(catalogue::fetch_from(catalogue::Source::Standard, catalogue::List::Mods, &[]).map(statuses));
+            let _ = ltx.send(
+                catalogue::fetch_from(catalogue::Source::Standard, catalogue::List::Mods, &[])
+                    .map(|v| statuses(v, catalogue::Source::Standard, None, &[])),
+            );
         });
         let (dtx, drx) = channel();
         std::thread::spawn(move || {
-            let _ =
-                dtx.send(catalogue::fetch_from(catalogue::Source::Standard, catalogue::List::Dats, &[]).map(statuses));
+            let _ = dtx.send(
+                catalogue::fetch_from(catalogue::Source::Standard, catalogue::List::Dats, &[])
+                    .map(|v| statuses(v, catalogue::Source::Standard, None, &[])),
+            );
         });
         let sk = server_keys.clone();
         let (sltx, slrx) = channel();
         std::thread::spawn(move || {
-            let _ =
-                sltx.send(catalogue::fetch_from(catalogue::Source::Server, catalogue::List::Mods, &sk).map(statuses));
+            let _ = sltx.send(
+                catalogue::fetch_from(catalogue::Source::Server, catalogue::List::Mods, &sk)
+                    .map(|v| statuses(v, catalogue::Source::Server, None, &sk)),
+            );
         });
         let (sdtx, sdrx) = channel();
         std::thread::spawn(move || {
-            let _ =
-                sdtx.send(catalogue::fetch_from(catalogue::Source::Server, catalogue::List::Dats, &keys).map(statuses));
+            let _ = sdtx.send(
+                catalogue::fetch_from(catalogue::Source::Server, catalogue::List::Dats, &keys)
+                    .map(|v| statuses(v, catalogue::Source::Server, None, &keys)),
+            );
         });
         Self {
             packs: Vec::new(),
@@ -127,6 +143,8 @@ impl Mods {
             dat_list: Some(drx),
             server_list: Some(slrx),
             server_dat_list: Some(sdrx),
+            pending_server_mods: None,
+            pending_server_dats: None,
             list_error: None,
             dat_error: None,
             server_list_error: None,
@@ -138,6 +156,7 @@ impl Mods {
             error: None,
             top: 0,
             browse: None,
+            materials: installed_materials(),
         }
     }
 
@@ -153,6 +172,8 @@ impl Mods {
             dat_list: None,
             server_list: None,
             server_dat_list: None,
+            pending_server_mods: None,
+            pending_server_dats: None,
             list_error: None,
             dat_error: None,
             server_list_error: None,
@@ -164,6 +185,7 @@ impl Mods {
             error: None,
             top: 0,
             browse: None,
+            materials: None,
         }
     }
 
@@ -175,16 +197,22 @@ impl Mods {
         for list in [catalogue::List::Mods, catalogue::List::Dats] {
             catalogue::clear_cache(catalogue::Source::Server, list, &keys);
         }
+        self.pending_server_mods = None;
+        self.pending_server_dats = None;
         let sk = keys.clone();
         let (ltx, lrx) = channel();
         std::thread::spawn(move || {
-            let _ =
-                ltx.send(catalogue::fetch_from(catalogue::Source::Server, catalogue::List::Mods, &sk).map(statuses));
+            let _ = ltx.send(
+                catalogue::fetch_from(catalogue::Source::Server, catalogue::List::Mods, &sk)
+                    .map(|v| statuses(v, catalogue::Source::Server, None, &sk)),
+            );
         });
         let (dtx, drx) = channel();
         std::thread::spawn(move || {
-            let _ =
-                dtx.send(catalogue::fetch_from(catalogue::Source::Server, catalogue::List::Dats, &keys).map(statuses));
+            let _ = dtx.send(
+                catalogue::fetch_from(catalogue::Source::Server, catalogue::List::Dats, &keys)
+                    .map(|v| statuses(v, catalogue::Source::Server, None, &keys)),
+            );
         });
         self.server_list = Some(lrx);
         self.server_dat_list = Some(drx);
@@ -203,6 +231,74 @@ impl Mods {
         }
     }
 
+    /// Standard mod/DAT ids for hiding colliding server rows; None while the standard lists load; fail closed on error.
+    fn standard_hide_ids(&self) -> Option<Option<std::collections::HashSet<String>>> {
+        if self.list.is_some() || self.dat_list.is_some() {
+            return None;
+        }
+        if self.list_error.is_some() || self.dat_error.is_some() {
+            return Some(None);
+        }
+        Some(Some(self.entries.iter().map(|(e, _)| e.id.clone()).collect()))
+    }
+
+    fn standard_list_holdback_reason(&self) -> String {
+        match (&self.list_error, &self.dat_error) {
+            (Some(e), _) => format!("the standard mod list could not be read ({e})"),
+            (_, Some(e)) => format!("the standard DAT list could not be read ({e})"),
+            _ => "the standard list could not be read, so server mods are held back".into(),
+        }
+    }
+
+    /// Server catalogue is additive: drop any row whose id is already on the standard (lenonk) list.
+    fn filter_server_rows(&self, rows: Vec<(Entry, Option<bool>)>) -> Vec<(Entry, Option<bool>)> {
+        let Some(hide) = self.standard_hide_ids().flatten() else {
+            return Vec::new();
+        };
+        rows.into_iter().filter(|(e, _)| !hide.contains(&e.id)).collect()
+    }
+
+    fn apply_server_list(&mut self, l: anyhow::Result<Vec<(Entry, Option<bool>)>>, dats: bool) {
+        if self.standard_hide_ids().is_none() {
+            return;
+        }
+        if self.standard_hide_ids() == Some(None) {
+            let msg = self.standard_list_holdback_reason();
+            if dats {
+                self.server_dat_error = Some(msg);
+            } else {
+                self.server_list_error = Some(msg);
+            }
+            return;
+        }
+        let l = l.map(|rows| self.filter_server_rows(rows));
+        self.take_server_list(l, dats);
+    }
+
+    fn ingest_server_list(&mut self, l: anyhow::Result<Vec<(Entry, Option<bool>)>>, dats: bool) {
+        if self.standard_hide_ids().is_none() {
+            if dats {
+                self.pending_server_dats = Some(l);
+            } else {
+                self.pending_server_mods = Some(l);
+            }
+            return;
+        }
+        self.apply_server_list(l, dats);
+    }
+
+    fn flush_pending_server(&mut self) {
+        if self.standard_hide_ids().is_none() {
+            return;
+        }
+        if let Some(l) = self.pending_server_mods.take() {
+            self.apply_server_list(l, false);
+        }
+        if let Some(l) = self.pending_server_dats.take() {
+            self.apply_server_list(l, true);
+        }
+    }
+
     /// A list come in: its entries kept (the DAT packs' first), or why it could not be read.
     fn take_list(&mut self, l: anyhow::Result<Vec<(Entry, Option<bool>)>>, dats: bool) {
         match l {
@@ -216,6 +312,7 @@ impl Mods {
                 *(if dats { &mut self.dat_error } else { &mut self.list_error }) = Some(format!("{e:#}"));
             }
         }
+        self.flush_pending_server();
     }
 
     fn take_server_list(&mut self, l: anyhow::Result<Vec<(Entry, Option<bool>)>>, dats: bool) {
@@ -263,7 +360,19 @@ impl Mods {
                 let by = if e.authors.is_empty() { String::new() } else { format!(" By {}.", e.authors.join(", ")) };
                 let size = if e.size() > 0 { format!(" {}.", bytes(e.size())) } else { String::new() };
                 let what = if e.kind == "lua" { "It starts at the next login." } else { "Takes effect on restart." };
-                let verb = if update { "Update" } else { "Install" };
+                let replace = !server
+                    && !update
+                    && matches!(
+                        catalogue::installed_source(&catalogue::root_of(e), &e.id),
+                        Some(catalogue::Source::Server)
+                    );
+                let verb = if update {
+                    "Update"
+                } else if replace {
+                    "Replace"
+                } else {
+                    "Install"
+                };
                 let help = format!(
                     "{}{by}{size} {verb} downloads version {} from GitHub into the mods folder. {what}",
                     e.description.trim(),
@@ -295,6 +404,15 @@ impl Mods {
             }
         });
         archives.chain(listed).chain(all).collect()
+    }
+
+    /// The heading a catalogue lists mod `id` under: the standard list's, else a server list's (none: neither has one).
+    pub fn category_of(&self, id: &str) -> Option<&str> {
+        [&self.entries, &self.server_entries]
+            .into_iter()
+            .flat_map(|l| l.iter())
+            .find(|(e, _)| e.id.eq_ignore_ascii_case(id) && !e.category.trim().is_empty())
+            .map(|(e, _)| e.category.trim())
     }
 
     /// The standard Lua mods by name: each entry's place in `entries`.
@@ -346,31 +464,26 @@ impl Mods {
         self.install_entry(at, true)
     }
 
-    /// The newer version the catalogue has of installed mod or pack `id` (same source it was installed from).
-    pub fn update_for(&self, id: &str) -> Option<&str> {
-        let src = catalogue::installed_source(&crate::config::mods_dir(), id);
-        let rows = match src {
-            Some(catalogue::Source::Server) => self.server_entries.iter(),
-            Some(catalogue::Source::Standard) | None => self.entries.iter(),
-        };
-        let mut best: Option<&str> = None;
-        for e in rows {
-            if e.1 != Some(true) || !e.0.id.eq_ignore_ascii_case(id) {
-                continue;
-            }
-            let v = e.0.version.as_str();
-            if best.is_none_or(|b| super::updater::newer(v, b)) {
-                best = Some(v);
-            }
+    fn rows_for_installed_source(&self, id: &str) -> &[(Entry, Option<bool>)] {
+        match catalogue::installed_source_for_id(id) {
+            Some(catalogue::Source::Server) => &self.server_entries,
+            Some(catalogue::Source::Standard) | None => &self.entries,
         }
-        best
     }
 
-    /// The installed Lua mods (`lua`) or DAT packs with a newer version in either catalogue.
+    /// The newer version the catalogue has of installed mod or pack `id`.
+    pub fn update_for(&self, id: &str) -> Option<&str> {
+        self.rows_for_installed_source(id)
+            .iter()
+            .find(|e| e.1 == Some(true) && e.0.id.eq_ignore_ascii_case(id))
+            .map(|e| e.0.version.as_str())
+    }
+
+    /// The installed Lua mods (`lua`) or DAT packs with a newer version in their install source's catalogue.
     pub fn updates(&self, lua: bool) -> usize {
         let mut ids = std::collections::HashSet::new();
         for e in self.entries.iter().chain(self.server_entries.iter()) {
-            if e.1 == Some(true) && (e.0.kind == "lua") == lua {
+            if e.1 == Some(true) && (e.0.kind == "lua") == lua && self.update_for(&e.0.id).is_some() {
                 ids.insert(e.0.id.as_str());
             }
         }
@@ -386,6 +499,7 @@ impl Mods {
             .chain(self.server_entries.iter())
             .filter(|e| e.1 == Some(true) && (e.0.kind == "lua") == lua && !busy(&e.0.id))
             .filter(|e| seen.insert(e.0.id.as_str()))
+            .filter(|e| self.update_for(&e.0.id).is_some())
             .count()
     }
 
@@ -397,23 +511,12 @@ impl Mods {
     /// Installed mod or pack `id` updated from the catalogue, now or after the install running; false when it has no
     /// update.
     pub fn update(&mut self, id: &str) -> bool {
-        let at_std = self.entries.iter().position(|e| e.1 == Some(true) && e.0.id.eq_ignore_ascii_case(id));
-        let at_srv = self.server_entries.iter().position(|e| e.1 == Some(true) && e.0.id.eq_ignore_ascii_case(id));
-        let src = catalogue::installed_source(&crate::config::mods_dir(), id);
-        let pick = match (at_std, at_srv, src) {
-            (Some(a), Some(b), Some(catalogue::Source::Server)) => (b, true),
-            (Some(a), Some(b), Some(catalogue::Source::Standard)) => (a, false),
-            (Some(a), Some(b), None) => {
-                if super::updater::newer(&self.server_entries[b].0.version, &self.entries[a].0.version) {
-                    (b, true)
-                } else {
-                    (a, false)
-                }
-            }
-            (Some(a), None, _) => (a, false),
-            (None, Some(b), _) => (b, true),
-            (None, None, _) => return false,
+        let server = matches!(catalogue::installed_source_for_id(id), Some(catalogue::Source::Server));
+        let rows = if server { &self.server_entries } else { &self.entries };
+        let Some(at) = rows.iter().position(|e| e.1 == Some(true) && e.0.id.eq_ignore_ascii_case(id)) else {
+            return false;
         };
+        let pick = (at, server);
         if self.installing.as_ref().is_some_and(|i| i.0.eq_ignore_ascii_case(id)) || self.queued(id) {
             return true;
         }
@@ -446,7 +549,7 @@ impl Mods {
                 push(&mut ids, &mut seen, &self.server_entries);
             }
         }
-        ids.iter().filter(|id| self.update(id)).count()
+        ids.into_iter().filter(|id| self.update(id)).count()
     }
 
     /// Catalogue entry `at` installed off the UI thread; false while another install runs.
@@ -460,9 +563,10 @@ impl Mods {
         let (tx, rx) = channel();
         let pr = progress.clone();
         let id = e.id.clone();
+        let src = if server { catalogue::Source::Server } else { catalogue::Source::Standard };
+        let keys = if server { self.server_keys.clone() } else { Vec::new() };
         std::thread::spawn(move || {
-            let source = if server { catalogue::Source::Server } else { catalogue::Source::Standard };
-            let _ = tx.send(catalogue::install(&e, &catalogue::root_of(&e), &pr, source));
+            let _ = tx.send(catalogue::install(&e, &catalogue::root_of(&e), &pr, src, &keys));
         });
         self.installing = Some((id, progress, rx));
         true
@@ -485,11 +589,11 @@ impl Mods {
         }
         if let Some(Ok(l)) = self.server_list.as_ref().map(|r| r.try_recv()) {
             self.server_list = None;
-            self.take_server_list(l, false);
+            self.ingest_server_list(l, false);
         }
         if let Some(Ok(l)) = self.server_dat_list.as_ref().map(|r| r.try_recv()) {
             self.server_dat_list = None;
-            self.take_server_list(l, true);
+            self.ingest_server_list(l, true);
         }
         let Some((_, _, rx)) = &self.installing else { return false };
         let Ok(res) = rx.try_recv() else { return false };
@@ -497,10 +601,12 @@ impl Mods {
         // The next queued update starts (an error ends none of them).
         while !self.queue.is_empty() {
             let id = self.queue.remove(0);
-            let hit =
-                self.entries.iter().position(|e| e.1 == Some(true) && e.0.id == id).map(|at| (at, false)).or_else(
-                    || self.server_entries.iter().position(|e| e.1 == Some(true) && e.0.id == id).map(|at| (at, true)),
-                );
+            let server = matches!(catalogue::installed_source_for_id(&id), Some(catalogue::Source::Server));
+            let hit = if server {
+                self.server_entries.iter().position(|e| e.1 == Some(true) && e.0.id == id).map(|at| (at, true))
+            } else {
+                self.entries.iter().position(|e| e.1 == Some(true) && e.0.id == id).map(|at| (at, false))
+            };
             if let Some((at, srv)) = hit
                 && self.install_entry(at, srv)
             {
@@ -524,6 +630,7 @@ impl Mods {
                     .any(|e| e.0.id == slug && e.0.kind == "materials")
                 {
                     crate::material::reopen();
+                    self.materials = installed_materials();
                 } else if !mods.iter().any(|m| m.name == slug) {
                     mods.insert(0, ModRef::new(slug, true));
                 }
@@ -592,7 +699,8 @@ impl Mods {
         self.installing.as_ref().filter(|i| i.0 == slug).map(|i| i.1.load(Ordering::Relaxed))
     }
 
-    /// Keeps cursor row `row` (1 = the first entry) in view.
+    /// Keeps cursor row `row` (1 = the first entry) in view; the page name (0) keeps the list where it is (scrolled
+    /// by the wheel or the bar).
     pub fn follow(&mut self, row: usize) {
         if let Some(i) = row.checked_sub(1) {
             if i < self.top {
@@ -600,9 +708,46 @@ impl Mods {
             } else if i >= self.top + VISIBLE {
                 self.top = i + 1 - VISIBLE;
             }
-        } else {
-            self.top = 0;
         }
+    }
+}
+
+/// The installed material pack's version (catalogue::installed), if there is one.
+fn installed_materials() -> Option<String> {
+    catalogue::installed(&crate::config::data_dir(), catalogue::MATERIALS)
+}
+
+impl Mods {
+    /// The material pack uninstalled: its folder moved aside at once (so the pack opened again finds none) and deleted
+    /// off the UI thread; the catalogue rows offer it again. False when it is not installed, or is being updated.
+    pub fn remove_materials(&mut self) -> bool {
+        let root = crate::config::data_dir();
+        let dir = root.join(catalogue::MATERIALS);
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let gone = root.join(format!(".{}-removed-{stamp}", catalogue::MATERIALS));
+        // Not while it is being updated: the new copy would be put back after.
+        let busy = self.installing.as_ref().is_some_and(|i| i.0 == catalogue::MATERIALS)
+            || self.queue.iter().any(|id| id == catalogue::MATERIALS);
+        if self.materials.is_none() || busy || !dir.is_dir() {
+            return false;
+        }
+        if let Err(e) = std::fs::rename(&dir, &gone) {
+            log::warn!("mods: removing {}: {e}", dir.display());
+            return false;
+        }
+        std::thread::spawn(move || match std::fs::remove_dir_all(&gone) {
+            Err(e) => log::warn!("mods: removing {}: {e}", gone.display()),
+            Ok(()) => log::info!("mods: removed {}", dir.display()),
+        });
+        crate::material::reopen();
+        self.materials = None;
+        for e in self.entries.iter_mut().filter(|e| e.0.kind == "materials") {
+            e.1 = catalogue::entry_status(&e.0, catalogue::Source::Standard, &[]);
+        }
+        for e in self.server_entries.iter_mut().filter(|e| e.0.kind == "materials") {
+            e.1 = catalogue::entry_status(&e.0, catalogue::Source::Server, &self.server_keys);
+        }
+        true
     }
 }
 
@@ -650,7 +795,7 @@ pub enum Pick {
 impl Browse {
     /// At the Downloads folder (else home); `mods`: a Lua mod's folder is a pick too.
     pub fn open(mods: bool) -> Self {
-        let dir = crate::config::downloads_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("/"));
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("/"));
         let mut b = Self { dir, entries: Vec::new(), cursor: 0, mods, dll: false };
         b.read();
         b
@@ -658,7 +803,7 @@ impl Browse {
 
     /// For NVIDIA's nvngx_dlssnr.dll or a zip holding it (Neural Rendering), at the Downloads folder.
     pub fn open_dll() -> Self {
-        let dir = crate::config::downloads_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("/"));
+        let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("/"));
         let mut b = Self { dir, entries: Vec::new(), cursor: 0, mods: false, dll: true };
         b.read();
         b
@@ -746,5 +891,24 @@ mod tests {
         assert!(m.update("a"));
         assert_eq!(m.queue, ["a"]);
         assert!(!m.update("b"));
+    }
+
+    /// A mod's category comes from the standard list, else a server list, by id in any case; a blank one is none.
+    #[test]
+    fn category_from_the_lists() {
+        let with = |id: &str, cat: &str| {
+            let mut e = entry(id, "lua");
+            e.category = cat.into();
+            (e, Some(false))
+        };
+        let mut m = Mods::empty();
+        m.entries = vec![with("hotbar", "Macros & Controls"), with("blank", " ")];
+        m.server_entries = vec![with("hotbar", "Server Pick"), with("srv", "Server Mods")];
+        assert_eq!(m.category_of("Hotbar"), Some("Macros & Controls"));
+        assert_eq!(m.category_of("srv"), Some("Server Mods"));
+        assert_eq!(m.category_of("blank"), None);
+        assert_eq!(m.category_of("none"), None);
+        m.entries.push((entry("timers", "lua"), Some(false)));
+        assert_eq!(m.category_of("timers"), None);
     }
 }

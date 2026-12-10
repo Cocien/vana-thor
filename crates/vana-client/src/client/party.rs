@@ -102,13 +102,14 @@ impl Roster {
         (id != 0).then(|| self.recs.iter().position(|r| r.id == id)).flatten()
     }
 
-    /// FUN_100ea140: the first free record past ours, else the one updated longest ago.
+    /// FUN_100ea140: the first free record past ours (zeroed when its member left), else the one updated longest
+    /// ago. A taken record is not wiped: only +0x38..+0x4b are cleared, so the old member's fields stay until the
+    /// caller or a later packet writes them, the Monstrosity word, prefixes and short name (+0x4c..+0x50) included
+    /// until the next 0x0DF.
     fn alloc(&mut self) -> usize {
-        let i = (1..RECORDS)
+        (1..RECORDS)
             .find(|&i| self.recs[i].id == 0)
-            .unwrap_or_else(|| (1..RECORDS).min_by_key(|&i| self.recs[i].time).unwrap_or(1));
-        self.recs[i] = Member::default();
-        i
+            .unwrap_or_else(|| (1..RECORDS).min_by_key(|&i| self.recs[i].time).unwrap_or(1))
     }
 
     /// FUN_100e8b80: record 0 is refreshed with our name, id, ActIndex and the current zone.
@@ -132,8 +133,11 @@ impl Roster {
                     i
                 }
                 None => {
+                    // LAB_100e9ee0 on a new record: MemberNumber and the name cleared (+1, +2 = 0).
                     let i = self.alloc();
-                    (self.recs[i].zone, self.recs[i].away) = (zone, zone);
+                    let r = &mut self.recs[i];
+                    (r.zone, r.away, r.number) = (zone, zone, 0);
+                    r.name.clear();
                     i
                 }
             };
@@ -281,14 +285,21 @@ impl Roster {
         self.members().skip(1).any(|r| r.name.is_empty())
     }
 
-    /// FUN_10201fb0 / FUN_10202b80: the 18 window slots. Ours is slot 0 in party 0; members of our party number join
-    /// it, the first other number makes party 1 (slots 6..11), the next party 2 (12..17).
+    /// The 18 window slots, rebuilt by the window update FUN_10203c80: clear (FUN_10201fb0), then FUN_10202b80 per
+    /// record (30261102: FUN_10205290 / FUN_102035c0 / FUN_10204190). Ours is slot 0 in party 0; members of our party
+    /// number join it, the first other number makes party 1 (slots 6..11), the next party 2 (12..17). Every slot, ours included, takes its party number and leader bits from the record's flags
+    /// (+0x34), which 0x0C8 writes too; our GAttr (G+0x97f8, 0x0DD / 0x0E2 only) is not read here.
     pub fn slots(&self) -> Slots {
+        self.slots_with(&self.recs[0])
+    }
+
+    /// `slots`, with `me` in place of record 0 (a view that lists us from our own state).
+    pub fn slots_with(&self, me: &Member) -> Slots {
         let mut s = Slots::default();
         let mut parties: [Option<u32>; 3] = [None; 3];
         let mut counts = [0usize; 3];
-        for (k, r) in self.members().enumerate() {
-            let num = if k == 0 { self.own_flags & 3 } else { r.flags & 3 };
+        for r in self.order.iter().map(|&i| if i == 0 { me } else { &self.recs[i] }).filter(|r| r.id != 0) {
+            let num = r.flags & 3;
             let p = match parties.iter().position(|n| *n == Some(num)) {
                 Some(p) => p,
                 None => match parties.iter().position(Option::is_none) {
@@ -302,11 +313,10 @@ impl Roster {
             if counts[p] >= 6 {
                 continue;
             }
-            let flags = if k == 0 { self.own_flags } else { r.flags };
-            if flags & 4 != 0 {
+            if r.flags & 4 != 0 {
                 s.leaders[p] = r.id;
             }
-            if flags & 8 != 0 {
+            if r.flags & 8 != 0 {
                 s.alliance_leader = r.id;
             }
             s.slots[p * 6 + counts[p]] = Some(r.clone());
@@ -457,6 +467,30 @@ mod tests {
         assert_eq!(r.slots().window(), "menu    ptw0");
     }
 
+    /// Calling trusts as retail sends it: a 0x0C8 per trust (us flagged leader) and a 0x0E2 about the trust only, never
+    /// a 0x0DD / 0x0E2 about us. The window is the party's, led by us, from our record's flags; our GAttr stays 0.
+    #[test]
+    fn trusts_from_the_table_alone() {
+        let mut r = Roster::default();
+        r.refresh_self(ME, 0x400, "Me", 288);
+        // Logged in solo: a 0x0E2 about us with GAttr 0.
+        r.list(&listed(ME, 0x400, 0, 288, "Me"), ME, true);
+        assert_eq!(r.slots().window(), "menu    ptw0");
+        r.table(&[(ME, 0x400, 4, 288), (0x1120000 | 0x9b5, 0x8b5, 0, 288)]);
+        r.list(&listed(0x1120000 | 0x9b5, 0x8b5, 0, 288, "Valaineral"), ME, true);
+        r.table(&[(ME, 0x400, 4, 288), (0x1120000 | 0x9b5, 0x8b5, 0, 288), (0x1120000 | 0x9b6, 0x8b6, 0, 288)]);
+        r.list(&listed(0x1120000 | 0x9b6, 0x8b6, 0, 288, "Kupipi"), ME, true);
+        let s = r.slots();
+        assert_eq!((s.window().as_str(), s.leaders[0], s.counts[0], s.state()), ("menu    ptw3", ME, 3, 4));
+        assert_eq!(r.own_flags, 0);
+        assert_eq!(r.party().count(), 3);
+        // The trusts go (an empty table): solo again.
+        r.table(&[]);
+        r.refresh_self(ME, 0x400, "Me", 288);
+        let s = r.slots();
+        assert_eq!((s.window().as_str(), s.leaders[0]), ("menu    ptw0", 0));
+    }
+
     /// Event op 0xc2: members in their Mog House (MoghouseFlg) by record bit and by display slot; ours never counts.
     #[test]
     fn mog_house_members() {
@@ -478,6 +512,51 @@ mod tests {
         assert_eq!((r.mog_mask(ME), r.mog_member(ME, 2)), (0, 0));
     }
 
+    /// All 20 records taken (0x0E2 creates without a 0x0C8): a new member takes the oldest record, which keeps the
+    /// old member's Monstrosity word and short name until its own 0x0DF (FUN_100ea140 clears only +0x38..+0x4b).
+    #[test]
+    fn reused_record_keeps_the_monstrosity_word() {
+        let mut r = Roster::default();
+        r.refresh_self(ME, 0x400, "Me", 230);
+        for k in 1..RECORDS as u32 {
+            r.list(&listed(0x1000 + k, k as u16, 0, 230, "X"), ME, true);
+        }
+        let first = r.find(0x1001).unwrap();
+        r.attr(&AttrUpdate { id: 0x1001, mon: 0x8001, mon_ids: [3, 4], ..Default::default() });
+        r.recs[first].mon_short = "A.B. Rabbit".into();
+        for k in 2..RECORDS as u32 {
+            r.attr(&AttrUpdate { id: 0x1000 + k, ..Default::default() });
+        }
+        r.list(&listed(0x2000, 0x99, 0, 230, "New"), ME, true);
+        assert_eq!(r.find(0x2000), Some(first));
+        let m = &r.recs[first];
+        assert_eq!((m.name.as_str(), m.mon, m.mon_ids, m.mon_short.as_str()), ("New", 0x8001, [3, 4], "A.B. Rabbit"));
+        r.attr(&AttrUpdate { id: 0x2000, ..Default::default() });
+        assert_eq!((r.recs[first].mon, r.recs[first].mon_short.as_str()), (0, ""));
+        // A record freed by a 0x0C8 is zeroed, so a member placed there starts clean.
+        r.attr(&AttrUpdate { id: 0x2000, mon: 0x8001, mon_ids: [3, 4], ..Default::default() });
+        assert_eq!(r.recs[first].mon, 0x8001);
+        r.table(&[(ME, 0x400, 0, 230)]);
+        r.table(&[(ME, 0x400, 0, 230), (0x3000, 0x98, 0, 230)]);
+        let m = &r.recs[r.find(0x3000).unwrap()];
+        assert_eq!((m.mon, m.name.as_str(), m.number), (0, "", 0));
+    }
+
+    /// A 0x0C8 that leaves us out zeroes record 0: `slots` starts with the others, `slots_with` puts the given us first.
+    #[test]
+    fn slots_with_us() {
+        let mut r = Roster::default();
+        r.refresh_self(ME, 0x400, "Me", 230);
+        r.table(&[(2, 1, 0, 230), (3, 2, 0, 230)]);
+        let ids = |s: Slots| s.slots[..3].iter().map(|m| m.as_ref().map(|m| m.id)).collect::<Vec<_>>();
+        assert_eq!(ids(r.slots()), [Some(2), Some(3), None]);
+        let mut me = Member::default();
+        (me.id, me.hp) = (ME, 900);
+        let s = r.slots_with(&me);
+        assert_eq!(s.slots[0].as_ref().map(|m| m.hp), Some(900));
+        assert_eq!(ids(s), [Some(ME), Some(2), Some(3)]);
+    }
+
     /// Alliance: members of other party numbers go to slots 6.. and 12.. in order.
     #[test]
     fn alliance_slots() {
@@ -489,6 +568,14 @@ mod tests {
         let ids: Vec<Option<u32>> = s.slots.iter().map(|m| m.as_ref().map(|m| m.id)).collect();
         assert_eq!((ids[0], ids[1], ids[6], ids[7], ids[12]), (Some(ME), Some(5), Some(2), Some(3), Some(4)));
         assert_eq!((s.leaders, s.alliance_leader), ([ME, 3, 4], ME));
+        // A table alone (no 0x0DD about us) moves us to party number 1 and the alliance lead to 3: the window follows
+        // our record, not the stale GAttr.
+        r.table(&[(ME, 0x400, 1, 230), (2, 1, 1, 230), (3, 2, 1 | 4 | 8, 230), (4, 3, 2 | 4, 230), (5, 4, 0, 230)]);
+        assert_eq!(r.own_flags, 0x0c);
+        let s = r.slots();
+        let ids: Vec<Option<u32>> = s.slots.iter().map(|m| m.as_ref().map(|m| m.id)).collect();
+        assert_eq!((ids[0], ids[1], ids[2], ids[6], ids[12]), (Some(ME), Some(2), Some(3), Some(4), Some(5)));
+        assert_eq!((s.leaders, s.alliance_leader), ([3, 4, 0], 3));
     }
 
     /// A +200 max HP buff wears off at 900 HP: 900 / 1200 was 75 %, the server now says 90 %.

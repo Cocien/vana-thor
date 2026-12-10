@@ -13,7 +13,7 @@ use crate::dat::title::{Key, Title, focal_of, fov_y, sample_from};
 use crate::event_vm::{Arg, Busy, Effect, Host, PLAYER, Packet, Runtime, Start};
 use crate::render::Camera;
 use glam::{Mat4, Vec3};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -138,6 +138,18 @@ struct Shot {
     who: [crate::fx::sched::Who; 2],
     /// The frame (task +0x20) the keys are placed in, once the actors have been placed (camera_frame).
     frame: Option<glam::Mat4>,
+    /// The effect task it is the child of (FUN_100747d0): its end deletes the camera task (FUN_10074ad0 ->
+    /// FUN_10074890), which leaves the camera where it was. None for the event runner's own (its stop ends it).
+    owner: Option<u64>,
+    /// Outside an event its last pose has been written to the game camera (game_camera).
+    written: bool,
+}
+
+/// A camera op of an effect task: a path started (its file, the file id, the scheduler's tag, the path, ticks, actors,
+/// the task) or op 0xb0's path ended.
+enum FxShot {
+    Start(Arc<SchedFile>, u32, String, String, f32, [crate::fx::sched::Who; 2], u64),
+    Stop(String),
 }
 
 /// Op 0x10 (0x10057d12, FUN_1005f020): the frame before the cut fades out over `len` ticks.
@@ -170,8 +182,9 @@ pub struct Screen {
     /// the capture, DAT_1045692c = 0).
     blur: ([f32; 5], [f32; 5], f32, f32),
     blur_starts: u32,
-    /// Camera paths an event's effect tasks asked for (fx_camera), started at the next advance.
-    fx_shots: Vec<(Arc<SchedFile>, u32, String, String, f32, [crate::fx::sched::Who; 2])>,
+    /// Camera paths the effect tasks asked for (fx_camera) and ended (op 0xb0, fx_stop), in their order, applied at
+    /// the next advance.
+    fx_shots: Vec<FxShot>,
     /// Crossfades (op 0x10) of an event's effect tasks, their lengths, started at the next advance.
     fx_crosses: Vec<f32>,
     /// The scene is held black after a zone-in with a login event (hold_black) and no 0x0f has raised it yet.
@@ -274,13 +287,22 @@ impl Screen {
         }
     }
 
-    /// Scheduler op 0x04 / 0x81 in a task an event's scheduler started (main's `cut1`..: fx/tasks.rs): the path
-    /// plays from now as this runner's 0x04 does.
+    /// Scheduler op 0x04 / 0x81 in an effect task (an event's sub-scheduler, main's `cut1`..; or any scheduler
+    /// outside an event: fx/tasks.rs): the path plays from now as this runner's 0x04 does, until its scheduler task
+    /// ends.
     pub fn fx_camera(&mut self, index: &DatIndex, c: crate::fx::EventCamera) {
         let four = |v: [u8; 4]| String::from_utf8_lossy(&v).trim_end_matches('\0').to_string();
         if let Some(f) = self.file(index, c.file) {
-            self.fx_shots.push((f, c.file, four(c.tag), four(c.path.to_le_bytes()), c.ticks.max(1.0), c.who));
+            let (tag, path) = (four(c.tag), four(c.path.to_le_bytes()));
+            self.fx_shots.push(FxShot::Start(f, c.file, tag, path, c.ticks.max(1.0), c.who, c.owner));
         }
+    }
+
+    /// Op 0xb0 in an effect task (FUN_1003cbb0): the camera task playing path `name` ends, after the starts asked
+    /// before it.
+    pub fn fx_stop(&mut self, name: u32) {
+        let name = String::from_utf8_lossy(&name.to_le_bytes()).trim_end_matches('\0').to_string();
+        self.fx_shots.push(FxShot::Stop(name));
     }
 
     /// Op 0x10 in an event's effect task (FUN_1005f020 for any task): a crossfade over `ticks`.
@@ -293,6 +315,8 @@ impl Screen {
         let now = self.tick;
         if let Some(s) = self.shot.as_mut().filter(|s| matches(s)) {
             s.ticks = (now - s.start).max(0.0);
+            // A deleted task writes no more (game_camera).
+            s.written = true;
         }
     }
 
@@ -305,6 +329,27 @@ impl Screen {
     /// The camera task is alive (FUN_1003c3e0 ends it with its time).
     fn shot_live(&self) -> bool {
         self.shot.as_ref().is_some_and(|s| self.tick - s.start < s.ticks)
+    }
+
+    /// The camera task's pose for the game camera outside an event (game_camera), framed; the frame it reaches its
+    /// time writes the last one. In an event the event's camera draws it; one that ends there has nothing left to write
+    /// after it.
+    fn game_pose(&mut self, in_event: bool) -> Option<Key> {
+        let s = self.shot.as_mut().filter(|s| !s.written)?;
+        let t = ((self.tick - s.start) / s.ticks).min(1.0);
+        if in_event {
+            s.written = t >= 1.0;
+            return None;
+        }
+        let path = s.file.title.as_ref()?.paths.get(s.path).filter(|p| !p.keys.is_empty())?;
+        let k = sample_from(path, t, s.from, s.follow);
+        let (eye, target) = match (framed(path), s.frame) {
+            (false, _) => (k.eye, k.target),
+            (true, Some(m)) => (m.transform_point3(k.eye), m.transform_point3(k.target)),
+            (true, None) => return None,
+        };
+        s.written = t >= 1.0;
+        Some(Key { eye, target, ..k })
     }
 
     fn lerp<const N: usize>(&self, (from, to, start, len): ([f32; N], [f32; N], f32, f32)) -> [f32; N] {
@@ -413,6 +458,8 @@ impl Screen {
                 follow,
                 who,
                 frame: None,
+                owner: None,
+                written: false,
             });
         }
         for name in stops {
@@ -422,7 +469,14 @@ impl Screen {
             cross = Some(Cross { start: now, len, camera: current, captured: false });
         }
         // The effect tasks' paths after the runner's (they ran this frame).
-        for (f, file_id, tag, name, ticks, who) in std::mem::take(&mut self.fx_shots) {
+        for shot in std::mem::take(&mut self.fx_shots) {
+            let (f, file_id, tag, name, ticks, who, owner) = match shot {
+                FxShot::Start(f, file_id, tag, name, ticks, who, owner) => (f, file_id, tag, name, ticks, who, owner),
+                FxShot::Stop(name) => {
+                    self.stop_path(&name);
+                    continue;
+                }
+            };
             let Some(path) = f.title.as_ref().and_then(|t| t.paths.iter().position(|p| p.name == name)) else {
                 continue;
             };
@@ -445,6 +499,8 @@ impl Screen {
                 follow,
                 who,
                 frame: None,
+                owner: Some(owner),
+                written: false,
             });
         }
         if let Some((to, at, ticks)) = fade {
@@ -462,6 +518,13 @@ impl Screen {
         }
         let tick = self.tick;
         self.scheds.retain(|s| s.len.is_none_or(|l| tick - s.start <= l + 1.0));
+        // The runner's scheduler has run its time: its camera task goes with it (FUN_10074ad0 -> FUN_10074890).
+        let ended = self.shot.as_ref().is_some_and(|s| {
+            s.owner.is_none() && !self.scheds.iter().any(|x| x.file == s.file_id && x.tag == s.tag && x.who == s.who)
+        });
+        if ended {
+            self.end_shot(|s| s.owner.is_none());
+        }
     }
 }
 
@@ -508,6 +571,13 @@ impl Msg {
     pub fn waits_key(&self) -> bool {
         self.prompt || self.pages.as_ref().is_some_and(|(_, p)| self.page + 1 < p.len())
     }
+}
+
+/// A message the script made while another was still up, with the mouth its speaker moves once it shows (the
+/// actor and the text's length).
+struct Queued {
+    msg: Msg,
+    mouth: Option<(u32, usize)>,
 }
 
 /// The open choice menu (op 0x24): options are (index in the message, text).
@@ -583,6 +653,13 @@ impl Input {
 pub struct State {
     pub start: EventStart,
     pub msg: Option<Msg>,
+    /// The messages made while `msg` was up, oldest first: each shows when the one before it closes. Retail's
+    /// message ops (0x1d FUN_100b2100, 0x48 FUN_100b2200) do not replace a message: FUN_100ad5e0 / FUN_100ad660 make
+    /// a new one and FUN_100c3300 -> FUN_100c3260 puts it at the tail of a list (head / tail at DAT_1048b4a8, next
+    /// +0x5c, prev +0x60), which FUN_100c33d0 walks from the head (FUN_10096640 -> FUN_10093e30), handing each
+    /// entry on and taking it off the list (FUN_100c3480, FUN_100c3290). One queue of whole messages is ours:
+    /// retail has that list and then the windows' own.
+    queued: VecDeque<Queued>,
     pub choice: Option<Choice>,
     /// Op 0xb4 6's auto-pick (DAT_104886f4): 1 the open or next choice takes its cursor's option, 2 every choice.
     pub auto_pick: u8,
@@ -640,8 +717,6 @@ pub struct State {
     pub raw_pc_y: bool,
     /// Snapped by 0x36 / 0x37 this frame (FUN_100917e0).
     snap: HashSet<u32>,
-    /// Despawned while bound (0x1009a04d keeps an event participant); removed at the end.
-    despawned: HashSet<u32>,
     /// Actors a slot reset took out of the event: no pose of the VM body is drawn for them any more.
     detached: HashSet<u32>,
     /// 0x46: true = normal camera (FUN_10082b20).
@@ -704,12 +779,58 @@ pub struct Waiting {
 }
 
 impl State {
+    /// A message from the script: it shows now, or after the ones already waiting. Returns the mouth to start when
+    /// it shows now.
+    fn say(&mut self, msg: Msg, mouth: Option<(u32, usize)>) -> Option<(u32, usize)> {
+        if self.msg.is_some() {
+            self.queued.push_back(Queued { msg, mouth });
+            return None;
+        }
+        self.msg = Some(msg);
+        mouth
+    }
+
+    /// The open message is over: the oldest waiting one takes its place. Returns the mouth to start.
+    fn next_msg(&mut self) -> Option<(u32, usize)> {
+        let q = self.queued.pop_front();
+        let (msg, mouth) = q.map_or((None, None), |q| (Some(q.msg), q.mouth));
+        self.msg = msg;
+        mouth
+    }
+
+    /// The open message was cancelled: it is gone, and so are the ones waiting behind it, which are returned for
+    /// the log (`World::cancelled_msgs`: the first page of each is written there and none is shown).
+    ///
+    /// Retail's cancel (FUN_10138030 on key 6 while DAT_10486c20 is 1) empties the window's whole list
+    /// (FUN_10127e90, which closes the window) and sets DAT_104893b8 = 2. Every entry handed to the window had its
+    /// first page written to the log at the hand-over (FUN_10128050 -> FUN_10137a70), so a cancel leaves those
+    /// first pages in the log and shows nothing more. Ours has one message in the window at a time, so the ones
+    /// behind it have not been logged yet: their first pages are written at the cancel instead, which gives the
+    /// log retail's lines in retail's order.
+    ///
+    /// Not reproduced: an entry retail has not handed over yet when the key comes (made within the last frames;
+    /// FUN_100c3480 arms an entry on one call and hands it over on a later one) stays in the DAT_1048b4a8 list and
+    /// is handed over after the event, all its pages shown. Ours logs its first page like the others'.
+    fn cancel_open(&mut self) -> Vec<Msg> {
+        self.msg = None;
+        self.auto_advance = false;
+        self.queued.drain(..).map(|q| q.msg).collect()
+    }
+
+    /// At the event's end: the messages none of whose pages has reached the log, oldest first. The open one is
+    /// among them when the event ended in the tick that made it.
+    fn unshown(&mut self) -> Vec<Msg> {
+        let open = self.msg.take().filter(|m| m.logged == 0);
+        open.into_iter().chain(self.queued.drain(..).map(|q| q.msg)).collect()
+    }
+
     fn new(start: EventStart) -> Self {
         // 0x100952e7..0x1009531f: a zone-in event with Mode bit 0x80 starts in cinema mode at (0, 0).
         let cinema = start.login && start.mode & 0x80 != 0;
         State {
             start,
             msg: None,
+            queued: VecDeque::new(),
             choice: None,
             auto_pick: 0,
             auto_advance: false,
@@ -736,7 +857,6 @@ impl State {
             event_rides: HashMap::new(),
             status_lock: HashSet::new(),
             snap: HashSet::new(),
-            despawned: HashSet::new(),
             detached: HashSet::new(),
             camera_flag: false,
             released: false,
@@ -795,6 +915,13 @@ impl LiveHost<'_> {
         if a == PLAYER { self.w.my_id } else { a }
     }
 
+    /// Entity +0x174, the one field retail's event status (ops 0xac 1, 0x7e) and door states (ops 0x4c..) share: every
+    /// writer sets both our maps, so the pose, ride and door readers and the event end (reserved_status) agree. A 0 is
+    /// kept in the door map so the event end does not bring back an older value.
+    fn set_status(&mut self, id: u32, v: u8) {
+        set_shared_status(&mut self.st.event_status, &mut self.w.doors.event, id, v);
+    }
+
     /// Op 0xb6 (FUN_100b1150) on the event actor's look (0x16: the player's): 0 face (a model NPC's model), 1 race (its
     /// race code), 2..0xa slot sub - 2
     /// (face head body hands legs feet main sub range), 0xb race and slots 0..7, 0xc the fixed model val@2 (type 7),
@@ -832,7 +959,7 @@ impl LiveHost<'_> {
         if model_npc && sub == 0 {
             let source = super::Source::Npc(NpcLook::Model(v(0)));
             if cur.is_none_or(|c| format!("{c:?}") != format!("{source:?}")) {
-                self.w.event_looks.push((id, source));
+                remake_look(self.w, id, source);
             }
             return;
         }
@@ -899,7 +1026,7 @@ impl LiveHost<'_> {
             _ => return,
         };
         if cur.is_none_or(|c| format!("{c:?}") != format!("{source:?}")) {
-            self.w.event_looks.push((id, source));
+            remake_look(self.w, id, source);
         }
     }
 
@@ -933,10 +1060,21 @@ impl LiveHost<'_> {
         }
     }
 
+    /// An entity that is a door: its model is an XiDoorActor (entity kind +0xee 3), which `w.actors` does not hold.
+    fn is_door(&self, id: u32) -> bool {
+        self.w.entities.get(&id).is_some_and(|e| e.door != 0)
+    }
+
     /// FUN_100b6980: `who` looks at `target`'s attach point `point` (look mode 1).
     /// Model vtable +0x29c (FUN_10084cc0 -> FUN_10056ef0) with both actors' models: an event start that has not
     /// begun loses its name, a running one stops where it is, and its effects side stops.
     fn stop_scheduler(&mut self, id: u32, target: u32, name: &str) {
+        // A door's +0x29c is the plain model's too: the zone file's scheduler of that name, as op 0x2c started it.
+        if self.is_door(id) {
+            let cc = u32::from_le_bytes(crate::dat::generator::fourcc(name));
+            self.w.effects.stop_zone_scheduler(id, target, cc);
+            return;
+        }
         let model = |w: &World, id: u32| w.actors.get(&id).is_some_and(|a| a.character.is_some());
         if !model(self.w, id) || !model(self.w, target) {
             return;
@@ -993,16 +1131,12 @@ impl Host for LiveHost<'_> {
                     self.st.place_on = true;
                     self.st.place = self.st.code_xy;
                 }
-                // FUN_100c14d0 -> FUN_10086710: the speaker's mouth moves (chars + 20) / 20 times.
-                if let Some(s) = speaker.filter(|_| op != 0x48) {
-                    let id = self.wid(s);
-                    if let Some(a) = self.w.actors.get_mut(&id) {
-                        a.mouth = Some(super::actmotion::Mouth::new(text.chars().count()));
-                    }
-                }
+                // FUN_100c14d0 -> FUN_10086710: the speaker's mouth moves (chars + 20) / 20 times. Ours: once its
+                // message shows, since a waiting message's mouth would be stopped by the close of the one before it.
+                let mouth = speaker.filter(|_| op != 0x48).map(|s| (self.wid(s), text.chars().count()));
                 let lines = text.split('\n').map(str::to_string).collect();
                 // Inferred: a 7f 34 / 7f 38 wait closes the line by itself, even before a 7f 31.
-                self.st.msg = Some(Msg {
+                let msg = Msg {
                     id,
                     prompt: prompt && wait.is_none(),
                     wait: wait.unwrap_or(0) as f32,
@@ -1013,7 +1147,10 @@ impl Host for LiveHost<'_> {
                     logged: 0,
                     mode,
                     actor: None,
-                });
+                };
+                // A message still up keeps its window: this one waits behind it (`State::queued`).
+                let mouth = self.st.say(msg, mouth);
+                start_mouth(self.w, mouth);
             }
             Effect::Choice { question, options, cursor, .. } => {
                 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1027,7 +1164,7 @@ impl Host for LiveHost<'_> {
                     if a == 0 { crate::fx::sched::Who::None } else { crate::fx::sched::Who::Actor(self.wid(a)) }
                 };
                 let who = [who(actor), who(target)];
-                self.w.effects.on_event_scheduler(
+                self.w.effects.on_runner_scheduler(
                     file,
                     u32::from_le_bytes(crate::dat::generator::fourcc(&tag)),
                     who[0],
@@ -1118,10 +1255,20 @@ impl Host for LiveHost<'_> {
                 let id = self.wid(actor);
                 // FUN_100b5210: 4cc 0 or 'xxxx' only loads the file.
                 let name = if name == "xxxx" || name.trim_matches('\0').is_empty() { String::new() } else { name };
-                // FUN_100b2f80 (op 0x2c): vtable +0x298(4cc, actor@5's model), so the scheduler's second actor is the
+                // FUN_100b4c20 (op 0x2c): vtable +0x298(4cc, actor@5's model), so the scheduler's second actor is the
                 // target: the home point crystal (model 51) runs its 'bind' on the player when a home point is set.
                 if op != 0x2c && !name.is_empty() {
                     self.st.event_sched.insert(id, (name.clone(), self.wid(target)));
+                }
+                // A door's model is its XiDoorActor, whose +0x298 is the plain model's (FUN_10084c30): the scheduler
+                // of that name in the zone's file, on the door. Cutscenes swing a door this way ('open', 'clos')
+                // with its state, and so its box, left as it was.
+                if op == 0x2c && !name.is_empty() && self.is_door(id) {
+                    let cc = u32::from_le_bytes(crate::dat::generator::fourcc(&name));
+                    if !self.w.effects.zone_scheduler(id, self.wid(target), cc) {
+                        log::info!("door {id:#x}: no scheduler {name:?} in the zone's file");
+                    }
+                    return;
                 }
                 let target =
                     (op == 0x2c).then(|| self.wid(target)).filter(|t| *t != id && self.w.actors.contains_key(t));
@@ -1130,7 +1277,7 @@ impl Host for LiveHost<'_> {
                     a.pending =
                         Some(super::actmotion::Pending { files, name, kind: super::actmotion::Kind::Event, target });
                 }
-                // FUN_100b2f80 calls +0x298 at once: op 0x2c plays from files the actor already has, so it starts now.
+                // FUN_100b4c20 calls +0x298 at once: op 0x2c plays from files the actor already has, so it starts now.
                 // The home point's 'bind' is the event's last op before event_end, and finish() drops a motion still
                 // waiting in the pending slot, so a start left to the next frame never ran.
                 if op == 0x2c
@@ -1375,10 +1522,10 @@ impl Host for LiveHost<'_> {
             // ride on its ChocoboIndex / mount id, ride.rs). Unlike the door ops, 0xab 3's lock does not stop it.
             Effect::Op { op: 0xac, sub: Some(1), actor, args } => {
                 let id = self.wid(actor);
+                // No +0x120 bit 2 test here (asm 0x100bb1ee..0x100bb215), unlike op 0x7e and the door ops.
                 if let Some(s) = Self::arg_int(&args, 0) {
-                    self.st.event_status.insert(id, s as u8);
-                    // One field (+0x174) holds door states too.
-                    self.w.doors.event.remove(&id);
+                    // One field (+0x174) holds door states too: the door code reads this value.
+                    self.set_status(id, s as u8);
                 }
             }
             // FUN_100bb180 subs 2 / 3: actor@2's entity +0x138 bit 31 (its schedulers mute while its model is hidden);
@@ -1609,7 +1756,7 @@ impl Host for LiveHost<'_> {
             // FUN_100b8b80 subs 0 / 5 / 8: actor@2's +0x174 = 0 (8 also its mount id).
             Effect::Op { op: 0x7e, sub: Some(s @ (0 | 5 | 8)), args, .. } => {
                 if let Some(id) = self.arg_actor(&args, 0).filter(|id| !self.st.status_lock.contains(id)) {
-                    self.st.event_status.remove(&id);
+                    self.set_status(id, 0);
                     if s == 8 {
                         self.st.event_rides.remove(&id);
                     }
@@ -1637,7 +1784,7 @@ impl Host for LiveHost<'_> {
                             (0x20..=0x24).contains(&look.race).then_some(super::ride::Model::Custom(look))
                         }
                     };
-                    self.st.event_status.insert(id, if s == 7 { 0x55 } else { 5 });
+                    self.set_status(id, if s == 7 { 0x55 } else { 5 });
                     match model {
                         Some(m) => self.st.event_rides.insert(id, m),
                         None => self.st.event_rides.remove(&id),
@@ -1694,7 +1841,9 @@ impl Host for LiveHost<'_> {
                     // FUN_100940b0: the weather's effects switch at once too.
                     if wt != 0xff {
                         self.st.weather = Some(wt as u16);
-                        self.w.effects.set_weather(crate::dat::weather::weather_tag(wt as u16), 0.0);
+                        let tag = self.w.effects.weather_tag(wt as u16);
+                        self.w.effects.set_weather(tag, 0.0);
+                        self.w.weather_off = false;
                     }
                 }
             }
@@ -1718,13 +1867,16 @@ impl Host for LiveHost<'_> {
             Effect::Op { op: op @ (0x78 | 0xc9), .. } => {
                 self.st.clock = None;
                 if op == 0x78 {
-                    let wt = self.w.weather;
-                    let off = self.w.weather_chain.last().is_some_and(|c| c.0 != wt);
+                    // FUN_100940b0 -> FUN_1018d0e0: the server's number through the tag table in force.
+                    let tag = self.w.effects.weather_tag(self.w.weather);
+                    let tag4 = crate::dat::generator::fourcc(tag);
+                    let off = self.w.weather_chain.last().is_none_or(|c| c.0 != tag4);
                     if off {
-                        self.w.weather_chain = vec![(wt, Instant::now(), 0.0)];
+                        self.w.weather_chain = vec![(tag4, Instant::now(), 0.0)];
                     }
                     if self.st.weather.take().is_some() || off {
-                        self.w.effects.set_weather(crate::dat::weather::weather_tag(wt), 0.0);
+                        self.w.effects.set_weather(tag, 0.0);
+                        self.w.weather_off = false;
                     }
                 }
             }
@@ -1734,13 +1886,9 @@ impl Host for LiveHost<'_> {
             Effect::Op { op: 0xae, sub: Some(0), args, .. } => {
                 if let (Some(wt), Some(t)) = (Self::arg_int(&args, 0), Self::arg_int(&args, 1)) {
                     let (wt, secs) = (wt as u16, t.max(0) as f32 / 25.0);
-                    if self.w.weather_chain.last().is_none_or(|c| c.0 != wt) {
-                        if secs <= 0.0 {
-                            self.w.weather_chain.clear();
-                        }
-                        self.w.weather_chain.push((wt, Instant::now(), secs));
-                    }
-                    self.w.effects.set_weather(crate::dat::weather::weather_tag(wt), secs);
+                    let tag = self.w.effects.weather_tag(wt);
+                    weather_object(self.w, crate::dat::generator::fourcc(tag), secs);
+                    self.w.effects.set_weather(tag, secs);
                 }
             }
             // FUN_100b6950 / 6a00 / 69b0 / 6980 / 6a30: the event's door state (+0x174) for the bound actor.
@@ -1752,11 +1900,11 @@ impl Host for LiveHost<'_> {
                     0x8e => Some(0x2d),
                     _ => Some(0x2e),
                 };
-                // FUN_100b6950..: no write while 0xab 3's lock (+0x120 bit 2) is on.
+                // FUN_100b6950..: no write while 0xab 3's lock (+0x120 bit 2) is on. +0x174 is one field: a bound
+                // character poses with it too.
                 let id = self.wid(actor);
                 if let Some(v) = v.filter(|_| !self.st.status_lock.contains(&id)) {
-                    self.w.doors.event.insert(id, v);
-                    self.st.event_status.remove(&id);
+                    self.set_status(id, v);
                 }
             }
             // FUN_10178900(val, 1): the sub-area loads (no 0x0F2); sub 2 tells the server (0x0F2 state 2).
@@ -1789,9 +1937,12 @@ impl Host for LiveHost<'_> {
                     self.action_file(kind, id as u32, self.wid(*a), self.wid(*b));
                 }
             }
-            // FUN_100b8b20: the player runs file 0x13f8 + val's "main" on itself.
+            // FUN_100b8b20: the player runs file 0x13f8 + val's "main" on itself, when its model is up (+0x120 bit 9,
+            // 0x100b8b35); the op is passed either way.
             Effect::Op { op: 0x7d, args, .. } => {
-                if let Some(id) = Self::arg_int(&args, 0) {
+                if let Some(id) = Self::arg_int(&args, 0)
+                    && self.modelled(PLAYER)
+                {
                     let me = crate::fx::sched::Who::Actor(self.w.my_id);
                     self.w.effects.on_event_scheduler(0x13f8 + id as u32, u32::from_le_bytes(*b"main"), me, me);
                 }
@@ -2165,9 +2316,16 @@ impl Host for LiveHost<'_> {
                 super::actmotion::start_pending(self.w, id, &index, posed);
                 false
             }
-            // FUN_10083650: the scheduler task of that name still exists (or its files still load).
+            // FUN_10084d40 (model vtable +0x2a0, op 0x53 through FUN_100b4e10): the scheduler task of that name still
+            // exists (or its files still load).
             Busy::Playing { actor, name } => {
                 let id = self.wid(*actor);
+                // A door: the zone file's scheduler op 0x2c started on it. Retail's test also wants the op's second
+                // actor (@5) as the task's; the wait does not carry it, so any passes.
+                if self.is_door(id) {
+                    let cc = u32::from_le_bytes(crate::dat::generator::fourcc(name));
+                    return self.w.effects.zone_scheduler_running(id, None, cc);
+                }
                 let Some(a) = self.w.actors.get(&id) else { return false };
                 let n = name.trim_end_matches('?');
                 a.pending.as_ref().is_some_and(|p| p.name == *name)
@@ -2220,10 +2378,9 @@ impl Host for LiveHost<'_> {
             // FUN_10178780: a sub-area load is running.
             // FUN_100b8630 (0x98): ends the frame while one runs (DAT_10631f24 +0x44).
             Busy::Op { op: 0x75 | 0x98, .. } => self.w.sub.loading.is_some() || self.w.sub.asked.is_some(),
-            // Op 0xb6 sub 0x10: until the player's model is up.
-            Busy::Op { op: 0xb6, sub: Some(0x10), .. } => {
-                self.w.actors.get(&self.w.my_id).is_none_or(|a| a.character.is_none())
-            }
+            // Op 0xb6 sub 0x10 (FUN_100b1150 0x100b19ef): until the player's model is up (+0x120 bit 9), so also
+            // while an unload mark keeps it freed.
+            Busy::Op { op: 0xb6, sub: Some(0x10), .. } => !self.w.my_model_up(),
             Busy::Op { op: 0x99 | 0x63 | 0x9b, actor, .. } | Busy::Op { op: 0x59, sub: Some(6), actor } => {
                 let id = self.wid(*actor);
                 self.w.actors.get(&id).is_some_and(super::actmotion::emoting)
@@ -2243,8 +2400,14 @@ impl Host for LiveHost<'_> {
         id == self.w.my_id || self.w.entities.contains_key(&id)
     }
 
+    /// +0x120 bit 9. FUN_10092900 clears it with the model FUN_10095900 frees for an unload mark (an actor the event
+    /// neither binds nor reserves, under its Mode's filter or the server's hide / sleep bits): `World::unloaded`
+    /// holds the others', our own keeps its entry and has the mark (`World::unload_marks`).
     fn modelled(&self, actor: u32) -> bool {
-        self.st.models.on() && self.ready(actor)
+        let id = self.wid(actor);
+        let freed =
+            if id == self.w.my_id { self.w.unload_marks.contains(&id) } else { self.w.unloaded.contains_key(&id) };
+        self.st.models.on() && self.ready(actor) && !freed
     }
 
     fn name(&self, actor: u32) -> String {
@@ -2489,8 +2652,9 @@ pub fn queue(w: &mut World, s: EventStart) {
         return;
     }
     log::info!(
-        "event start: zone {} event {:#x} target {:#x} index {} mode {:#x} params {:?}",
+        "event start: zone {} zone2 {} event {:#x} target {:#x} index {} mode {:#x} params {:?}",
         s.zone,
+        s.zone2,
         s.event,
         s.target,
         s.index,
@@ -2548,21 +2712,27 @@ fn resolve(me: (u32, u16), actor: u32) -> Option<(u32, u16)> {
 }
 
 /// FUN_100ad460's walk in block order: the first bound actor that is missing (`true`) or still without its
-/// model (`false`); None once all are ready. Every actor passed takes part (`joined`, +0x120 bit 8).
+/// model (`false`); None once all are ready. Every actor whose slot exists (`slot`) takes part (`joined`, +0x120 bit
+/// 8), also one still despawned or waiting for its full update (not `present`: +0x124 bit 12 or +0x145 = 0), which
+/// is missing all the same (FUN_100aeea0, 0x100af0c6..0x100af0db).
 fn first_waiting(
     blocks: &[Block],
     event: u16,
     me: (u32, u16),
+    slot: &dyn Fn(u32) -> bool,
     present: &dyn Fn(u32) -> bool,
     model: &dyn Fn(u32) -> bool,
     joined: &mut HashSet<u32>,
 ) -> Option<(u32, u16, bool)> {
     for b in blocks.iter().filter(|b| bound_block(b, event)) {
         let Some((id, index)) = resolve(me, b.actor) else { continue };
-        if !present(id) {
+        if !slot(id) {
             return Some((id, index, true));
         }
         joined.insert(id);
+        if !present(id) {
+            return Some((id, index, true));
+        }
         if !model(id) {
             return Some((id, index, false));
         }
@@ -2573,13 +2743,15 @@ fn first_waiting(
 /// +0x120 bit 9: the model is up. Entities that carry no look have no model to wait for, and a model that
 /// failed to load counts as loaded (inferred: retail has every model).
 ///
-/// A model FUN_10095900 freed (`World::unloaded`) is not up: the walk's bit 8 on the actor ends its unload mark and
-/// the loader makes it again, which the start waits for.
+/// A model FUN_10095900 freed (`World::unloaded`; our own keeps its entry and has the mark, `World::unload_marks`) is
+/// not up: the walk's bit 8 on the actor ends its unload mark and the loader makes it again, which the start waits
+/// for.
 ///
 /// `queued`: actors whose first look this frame's updates brought; the loader makes their model records after the
 /// check, so until then they have a model to wait for, not none.
 fn has_model(w: &World, id: u32, queued: &HashSet<u32>) -> bool {
     !w.unloaded.contains_key(&id)
+        && !(id == w.my_id && w.unload_marks.contains(&id))
         && match w.actors.get(&id) {
             Some(a) => a.character.is_some() || a.failed,
             None => !queued.contains(&id),
@@ -2591,10 +2763,11 @@ fn has_model(w: &World, id: u32, queued: &HashSet<u32>) -> bool {
 /// that actor, so the requests go one at a time.
 fn actors_ready(w: &World, wt: &mut Waiting, ticks: f32, queued: &HashSet<u32>) -> bool {
     let ev = wt.start.event;
-    let present = |id: u32| id == w.my_id || w.entities.contains_key(&id);
+    let slot = |id: u32| id == w.my_id || w.entities.contains_key(&id);
+    let present = |id: u32| id == w.my_id || w.entities.get(&id).is_some_and(|e| !e.despawned && !e.awaiting_full);
     let model = |id: u32| has_model(w, id, queued);
     let blocks = wt.blocks.as_deref().unwrap_or_default();
-    let waiting = first_waiting(blocks, ev, (w.my_id, w.my_index), &present, &model, &mut wt.joined);
+    let waiting = first_waiting(blocks, ev, (w.my_id, w.my_index), &slot, &present, &model, &mut wt.joined);
     // Not retail, which asks for the first missing actor and waits for it: every missing one is asked for at
     // once. With LSB answering only the client's 400 ms datagrams, the San d'Oria opening (29 actors across the
     // city) otherwise froze the player for 12 s before the event began.
@@ -2628,7 +2801,7 @@ fn actors_ready(w: &World, wt: &mut Waiting, ticks: f32, queued: &HashSet<u32>) 
 /// 0x1a).
 fn machine_busy(w: &World, id: u32) -> bool {
     let b = w.actors.get(&id).map(|a| &a.battle);
-    b.is_some_and(|b| !b.on.is_empty() || b.leaving)
+    b.is_some_and(|b| !b.on.is_empty() || b.wait || b.leaving)
         || w.rests.contains_key(&id)
         || w.rides.contains_key(&id)
         || super::chair::holding(w, id)
@@ -2721,12 +2894,47 @@ fn actors_idle(w: &mut World, wt: &mut Waiting) -> bool {
     waiting.is_none()
 }
 
+/// Zone number of a server id (0x01000000 | zone << 12 | index); None for players and special ids.
+fn id_zone(id: u32) -> Option<u16> {
+    (id >> 24 == 1).then_some(((id >> 12) & 0xfff) as u16)
+}
+
+/// The current zone passed to `file_zone`, from the player zone, the NPC ids present and a remembered sub-area.
+/// Ours, not retail's: see MODLOG "Odyssey Sheol: Gaol event files".
+fn event_zone_for(
+    zone: u16,
+    entity_ids: impl IntoIterator<Item = u32>,
+    remembered: Option<(u16, u16)>,
+) -> (u16, Option<(u16, u16)>) {
+    if zone >= 1000 {
+        return (zone, remembered);
+    }
+    let mut counts: HashMap<u16, usize> = HashMap::new();
+    for z in entity_ids.into_iter().filter_map(id_zone).filter(|z| (1000..=0x513).contains(z)) {
+        *counts.entry(z).or_default() += 1;
+    }
+    if let Some((area, _)) = counts.into_iter().max_by_key(|&(z, n)| (n, z)) {
+        return (area, Some((zone, area)));
+    }
+    match remembered {
+        Some((z, area)) if z == zone => (area, remembered),
+        _ => (zone, remembered),
+    }
+}
+
+fn event_zone(w: &mut World, fallback: u16) -> u16 {
+    let zone = w.zone.unwrap_or(fallback);
+    let (z, mem) = event_zone_for(zone, w.entities.keys().copied(), w.event_area);
+    w.event_area = mem;
+    z
+}
 fn begin(w: &mut World, mut wt: Box<Waiting>, index: &DatIndex) {
     let s = wt.start.clone();
     let (cancel, event) = (wt.cancel, s.event);
-    let fz = file_zone(&s, w.zone.unwrap_or(s.zone));
+    let (start_zone, start_actor) = (s.zone, s.target);
+    let fz = file_zone(&s, event_zone(w, s.zone));
     let blocks = wt.blocks.take().unwrap_or_default();
-    log::info!("event {:#x}: actors ready after {:.2} s", s.event, wt.since.elapsed().as_secs_f32());
+    log::info!("event {:#x}: actors ready after {:.2} s (file zone {fz})", s.event, wt.since.elapsed().as_secs_f32());
     let dialog = Dialog::load(index, fz).map_err(|e| log::warn!("dialogue of zone {fz}: {e:#}")).ok();
     let start = Start { zone: s.zone, event: s.event, target: s.target, params: s.params, strings: s.strings.clone() };
     let mut st = State::new(s);
@@ -2772,6 +2980,9 @@ fn begin(w: &mut World, mut wt: Box<Waiting>, index: &DatIndex) {
     // the talk request's, a zone-in event under the one `queue` set, and one the server starts on its own under none.
     w.lock_carry = false;
     w.event = Some(Box::new(Live { rt, st }));
+    // The mods' event_start (ours, not retail's), once the event is loaded: where FUN_100aea40 returns 1 to
+    // FUN_10096640 (0x10096866, DAT_104819a5 = 1). The packet came earlier (`queue`).
+    w.lua.event_start(event, start_zone, start_actor);
     if cancel && let Some(l) = &mut w.event {
         // The 0x052 mode 2 that came while it waited cancels it once loaded (0x10096a99).
         l.rt.release(2, event);
@@ -2791,11 +3002,13 @@ pub fn ready(w: &mut World, dt: f32, queued: &HashSet<u32>) {
     if w.event.is_none()
         && let Some(mut wt) = w.event_pending.take()
     {
-        if !zone_ready(w) {
+        // 0x1009677c, 0x10096714: the zone-in event's start and every queued event's check come after the zone
+        // load's waits (`ResRdy`).
+        if !zone_ready(w) || !w.res_rdy.pass {
             w.event_pending = Some(wt);
         } else {
             if wt.blocks.is_none() {
-                let fz = file_zone(&wt.start, w.zone.unwrap_or(wt.start.zone));
+                let fz = file_zone(&wt.start, event_zone(w, wt.start.zone));
                 let blocks = crate::dat::event::load(&index, fz)
                     .map_err(|e| log::warn!("event file of zone {fz}: {e:#}"))
                     .unwrap_or_default();
@@ -2840,12 +3053,12 @@ pub fn update(w: &mut World, dt: f32) {
         m.open += ticks;
         // A message without 7f 31 closes by itself (after its 7f 34 / 7f 38 wait).
         if !m.waits_key() && m.open >= m.wait.max(1.0) {
-            live.rt.close_message();
-            close_msg(&mut live.st, w);
+            close_msg(&mut live.st, &mut live.rt, w);
         }
     }
-    // FUN_10136cd0: under the auto-advance the rem sends message 5 every frame: each waiting page goes on (SE 0015);
-    // the message's close clears it (FUN_10136ab0).
+    // FUN_101380d0 (the message window's update): under the auto-advance (the window's +0x60, set by op 0xb4 5) it
+    // sends itself message 5 every update, so each waiting page goes on (SE 0015). The window's close clears it
+    // (FUN_10137eb0 -> FUN_10137900), which is when its list has emptied or the event ends: `close_msg`.
     if live.st.auto_advance
         && let Some(m) = live.st.msg.as_mut().filter(|m| m.waits_key())
     {
@@ -2854,8 +3067,7 @@ pub fn update(w: &mut World, dt: f32) {
             m.page += 1;
             m.open = 0.0;
         } else {
-            live.rt.close_message();
-            close_msg(&mut live.st, w);
+            close_msg(&mut live.st, &mut live.rt, w);
         }
     }
     // FUN_1014e3e0: a choice under the auto-pick (a timer ran out) takes its cursor's option, with no sound.
@@ -2887,9 +3099,12 @@ pub fn update(w: &mut World, dt: f32) {
         p.since += ticks;
     }
     if !live.rt.done() && live.rt.idle() && live.st.msg.is_none() && live.st.choice.is_none() {
-        // Every thread ended without 0x21: the server ends these (0x052); then the client cancels.
+        // Every thread ended without 0x21. Retail does not idle-end packet-started events (MODLOG mods.md); ours
+        // still does after 10 s so a stuck VM does not lock the player until relog (874+ events can go idle).
         let since = *live.st.idle_since.get_or_insert_with(Instant::now);
-        if live.st.released || since.elapsed().as_secs_f32() > 10.0 {
+        let packet = live.st.start.mode as u32 & mode::PACKET_START != 0;
+        let timeout = since.elapsed().as_secs_f32() > 10.0;
+        if live.st.released || timeout {
             let s = &live.st.start;
             let _ = w.net.commands.send(NetCommand::EventEnd {
                 target: s.target,
@@ -2899,25 +3114,51 @@ pub fn update(w: &mut World, dt: f32) {
                 event: s.event,
                 mode: 0,
             });
-            log::info!("event {:#x}: idle, cancelled", s.event);
-            finish(w, live);
+            if packet {
+                log::warn!(
+                    "event {:#x}: idle for 10 s, cancelled (packet-started; retail waits for s2c 0x052 mode 2)",
+                    s.event
+                );
+            } else {
+                log::info!("event {:#x}: idle, cancelled", s.event);
+            }
+            finish(w, live, true);
             return;
         }
     }
     if live.rt.done() {
         log::info!("event {:#x} done", live.st.start.event);
-        finish(w, live);
+        let cancelled = live.rt.cancelled();
+        finish(w, live, cancelled);
         return;
     }
     w.event = Some(live);
 }
 
-/// The message window closed: its speaker's mouth stops (FUN_100b2dd0 on 0x23: the countdown +0x14e zeroed and
-/// FUN_100ce160's fade of the mouth region).
-fn close_msg(st: &mut State, w: &mut World) {
-    (st.msg, st.auto_advance) = (None, false);
+/// The open message is over: its speaker's mouth stops (FUN_100b2dd0 on 0x23: the countdown +0x14e zeroed and
+/// FUN_100ce160's fade of the mouth region), and the oldest waiting message takes the window. The script's 0x23
+/// goes on only when none is left: FUN_100b2dd0 yields while DAT_104893b8 is 1, and FUN_10127e00, which takes
+/// one entry off a log window's list, zeroes it only once that list is empty.
+fn close_msg(st: &mut State, rt: &mut Runtime, w: &mut World) {
     for a in w.actors.values_mut().filter(|a| a.mouth.is_some()) {
         a.mouth_off();
+    }
+    let mouth = st.next_msg();
+    start_mouth(w, mouth);
+    if st.msg.is_none() {
+        // The window closes with its last message, and the auto-advance with the window (FUN_10137900 from the
+        // close FUN_10137eb0): it holds over the messages that wait behind one another.
+        st.auto_advance = false;
+        rt.close_message();
+    }
+}
+
+/// A shown message's speaker starts talking: `mouth` is the actor and the text's length.
+fn start_mouth(w: &mut World, mouth: Option<(u32, usize)>) {
+    if let Some((id, chars)) = mouth
+        && let Some(a) = w.actors.get_mut(&id)
+    {
+        a.mouth = Some(super::actmotion::Mouth::new(chars));
     }
 }
 
@@ -3037,26 +3278,68 @@ fn keep_pose(w: &mut World, p: Pose) {
 /// FUN_100ae3f0 (0x100ae435): the +0x174 a reserved entity keeps at the event's end. Op 0xac 1 and the door ops
 /// (0x4c / 0x4d / 0x4f / 0x8e / 0x8f) share that field; ours keeps the last write in one of the two maps (each write
 /// takes the id out of the other).
+fn set_shared_status(event: &mut HashMap<u32, u8>, doors: &mut HashMap<u32, u8>, id: u32, v: u8) {
+    if v == 0 {
+        event.remove(&id);
+    } else {
+        event.insert(id, v);
+    }
+    doors.insert(id, v);
+}
+
 fn reserved_status(event: &HashMap<u32, u8>, doors: &HashMap<u32, u8>, id: u32) -> Option<u8> {
     doors.get(&id).or_else(|| event.get(&id)).copied()
 }
 
-fn finish(w: &mut World, live: Box<Live>) {
+/// FUN_1008ee30, the unbind at the event's end: an actor op 0xac 2 reserved (+0x138 bit 31) takes the script's hide
+/// (+0x120 bit 17) as its server one (bit 14: `bit14 = bit17`), so what the script hid stays hidden and what it
+/// showed stays shown until a 0x00E says otherwise. The other bound actors keep the server's bit: the script's
+/// counts only while the event runs (FUN_1008e4d0). A reserved actor's 0x00E does not write the bit (FUN_1009b550
+/// tests +0x138 first; `EntityUpdate::reserved`). Ours is the player's 0x037 / 0x00A bits, not this.
+fn left_hidden(
+    bound: &HashSet<u32>,
+    hidden: &HashSet<u32>,
+    me: u32,
+    reserved: impl Fn(u32) -> bool,
+) -> Vec<(u32, bool)> {
+    bound.iter().filter(|&&id| id != me && reserved(id)).map(|&id| (id, hidden.contains(&id))).collect()
+}
+
+fn finish(w: &mut World, mut live: Box<Live>, cancelled: bool) {
+    // The mods' event_end (ours, not retail's). `cancelled`: the c2s 0x05B went with option 0x40000000, which retail
+    // sends under DAT_104881e4 (FUN_100a0660), or it is our idle ending's.
+    w.lua.event_end(live.st.start.event, live.st.start.zone, cancelled);
     w.screen.release_black();
     // FUN_100ae960: the credits roll closes with the event.
     w.credits = None;
     // FUN_100ae3f0 -> FUN_100ae3a0: the event message queues are cancelled (FUN_10127ea0).
     cancel_queues(w);
+    // The messages the script made that never reached the log are still shown, after the event: a script that says
+    // several lines and ends in the same tick (the Ephemeral Moogle's stored counts, zone 280 event 0x445) is read
+    // in full. FUN_100ae3f0 -> FUN_100ae3a0 -> FUN_10129330 empties the two log windows' lists (FUN_10127e90) but
+    // not the list the message ops fill (DAT_1048b4a8): only the zone's teardown FUN_10093b70 frees that one
+    // (FUN_100c3220), and FUN_100c33d0, which hands its entries on, is not the event VM's (FUN_10096640 ->
+    // FUN_10093e30). Ours shows them as the lines the server sends outside an event, under the event's actor.
+    let target = live.st.start.target;
+    w.loose_msgs.extend(live.st.unshown().into_iter().map(|m| Msg { actor: Some(target), ..m }));
     // FUN_100ae3f0 -> FUN_100ba080: op 0x97's gusts back as they were.
     w.wind.restore();
-    // FUN_100acf20: first person as it was before the event.
-    w.camst.first = live.st.first_saved;
+    // FUN_100ae960 -> FUN_100ae9b0(DAT_1035dfa0): first person as it was before the event, when our model is up
+    // (+0x120 bit 9; with none FUN_100a8cc0 is not called and the view stays as the event left it).
+    if w.my_model_up() {
+        w.camst.first = live.st.first_saved;
+    }
     // FUN_100ae960 (0x100ae98b): the status icons back after op 0x46 sub 1 hid them.
     w.buffs_hidden = false;
     // Op 0x77's weather without its 0x78: the lighting goes back with the event, so the effects do too.
     if live.st.weather.is_some() {
-        let wt = w.weather;
-        w.effects.set_weather(crate::dat::weather::weather_tag(wt), 0.0);
+        let tag = w.effects.weather_tag(w.weather);
+        w.effects.set_weather(tag, 0.0);
+        // A weather object stands again where op 0x7e deleted them all during the hold.
+        if w.weather_chain.is_empty() {
+            w.weather_chain.push((crate::dat::generator::fourcc(tag), Instant::now(), 0.0));
+        }
+        w.weather_off = false;
     }
     // FUN_100ae3f0 (0x100ae452) with flag 0x8000 (LSB GROUND_SNAP_ON_END): an actor's place (+4 and the server's
     // +0x24) becomes where its model is (+0x44) with the height put back on the floor: a player character's by
@@ -3068,6 +3351,22 @@ fn finish(w: &mut World, live: Box<Live>) {
     for (id, e) in w.entities.iter_mut().filter(|(_, e)| e.ev_reserved) {
         if let Some(s) = reserved_status(&live.st.event_status, &w.doors.event, *id) {
             e.motion.status = s;
+        }
+    }
+    // The Mog Garden's zone-in reserves its PlantFurn (sent hidden, at the origin), places and shows the planted
+    // ones, and hides what is not unlocked yet (Chacharoon, the spare veins).
+    let reserved = |id: u32| w.entities.get(&id).is_some_and(|e| e.ev_reserved);
+    for (id, hidden) in left_hidden(&live.st.bound, &live.st.hidden, w.my_id, reserved) {
+        if let Some(e) = w.entities.get_mut(&id) {
+            e.flags = e.flags & !super::Entity::HIDE | if hidden { super::Entity::HIDE } else { 0 };
+            // The same unbind: the script's place and rotation (its context's +0x140 / +0x150) become the actor's
+            // own and its server ones (+4 / +0x24, +0x14 / +0x34), so a plant stays at its furrow.
+            if let Some(p) = live.st.poses.get(&id) {
+                (e.pos, e.slide, e.last_pos, e.target, e.remain) = (p.pos, p.pos, p.pos, p.pos, 0.0);
+                e.drawn = None;
+                (e.server_y, e.raw_y) = (p.pos.y, p.pos.y);
+                e.dir = dir_of(p.yaw);
+            }
         }
     }
     let reseat = live.st.flags() & mode::GROUND_SNAP_ON_END != 0;
@@ -3143,10 +3442,6 @@ fn finish(w: &mut World, live: Box<Live>) {
             a.blink_off = false;
         }
     }
-    for id in &live.st.despawned {
-        w.forget_entity(*id);
-        w.actors.remove(id);
-    }
     w.event_mem = live.rt.mem.clone();
     // FUN_100ae3f0 (0x100ae8a2), only when the zone's reset hasn't run yet (a zone-in cutscene): the ambient and
     // the world effects fade back to full over 30 ticks. After the zone reset an event's end restores nothing, so a
@@ -3160,7 +3455,8 @@ fn finish(w: &mut World, live: Box<Live>) {
         w.control_lock = None;
     }
     w.event_end_at = Some(Instant::now());
-    w.screen.shot = None;
+    // The camera task goes on: the event's end deletes none (FUN_100ae3f0; only op 0x46 does, FUN_1003d5c0), and
+    // outside the event it moves the game camera (game_camera).
     // FUN_100ac9c0: an event map still open closes (FUN_101f14c0(1)), as when an abort skips the script's 0x8a.
     if w.map_open.take().is_some() {
         w.map_cmds.push(super::map::Cmd::CloseEvent);
@@ -3170,8 +3466,9 @@ fn finish(w: &mut World, live: Box<Live>) {
     if live.st.bound.contains(&w.my_id) {
         w.self_lock = Some(300.0);
     }
-    // (DAT_1046df04 | Mode) & 1: the camera goes back behind the player (FUN_1001d950).
-    if live.st.flags() & 1 != 0 {
+    // (DAT_10481aac | Mode) & 1: the camera goes back behind the player (FUN_10021680 on our model), when we have
+    // one (FUN_100ae3f0 0x100ae776: our +0xa0, none while an unload mark has freed it).
+    if live.st.flags() & 1 != 0 && w.my_model_up() {
         let dir = w.net.me.lock().map(|m| m.dir).unwrap_or(0);
         let f = super::forward_from_dir(dir);
         super::camera::face(w, f.x.atan2(f.z));
@@ -3202,6 +3499,34 @@ fn remake_model(w: &mut World, id: u32) {
     }
 }
 
+/// A look an event gives an actor (op 0xb6, FUN_100b1150 subs 0..0xe and 0x16: the changed parts marked in +0xf4 /
+/// +0x120 bit 0, and +0x130 bit 17 set). With bit 17 FUN_10095850 holds nothing back, so FUN_10095dd0 frees the model
+/// and what rides with it at once (FUN_10092900), and FUN_1008f740 makes the next one with +0x128 bits 29 / 31
+/// cleared: the new model's weapon hide bytes start clear and FUN_1008c480 plays its `init` again. A cutscene's
+/// actors depend on it: they start as the blank model 52 and are dressed by op 0xb6 0, and the model's own `init`
+/// puts away the weapons the scene has not shown (Iroha's bow and Balamor's hammer, zone 261 event 0x22, lay at
+/// their feet without it).
+///
+/// What retail keeps on the entity and ours keeps on the actor goes over to the new one: the script's scale
+/// (+0x204), the turn and head-look speeds (+0xdc / +0xe0), the spoken line's face motion (+0x168), the death
+/// scheduler pick (+0x130 bits 5..6) and the InvisFlag colour mark (+0x128 bit 7).
+///
+/// *(Ours, on purpose not retail's.)* Retail rebuilds on every look change, a server's too; ours does it for an
+/// event's only, and a gear change keeps the swap without a blink (see `Actor::adopt`). The player's own look
+/// (sub 0x16, and any sub while `id` is the player) keeps the swap as well: retail marks the player's entity the
+/// same way, but our player's actor is not made again inside an event *(not followed)*.
+fn remake_look(w: &mut World, id: u32, source: super::Source) {
+    let old = w.actors.get(&id).filter(|a| a.character.is_some() && id != w.my_id);
+    if let Some(old) = old {
+        let kept = (old.event_scale, old.turn_pct, old.look_pct, old.mouth_name, old.death_pick, old.invis_colour);
+        free_model(w, id);
+        let mut a = super::Actor::new();
+        (a.event_scale, a.turn_pct, a.look_pct, a.mouth_name, a.death_pick, a.invis_colour) = kept;
+        w.actors.insert(id, a);
+    }
+    w.event_looks.push((id, source));
+}
+
 /// FUN_10092900: the entity's model goes, with what rides with it (its riding animal, chair, Geomancy aura and fishing
 /// rod) and what ran on them. The model made next is a new one, so its `init` runs again (FUN_1008c480).
 fn free_model(w: &mut World, id: u32) {
@@ -3230,7 +3555,8 @@ fn free_riders(w: &mut World, id: u32) {
     }
 }
 
-/// FUN_10095900 on FUN_1008e4d0's unload marks (+0x120 bit 23, `unloaded`), once a frame ahead of the model loader:
+/// FUN_10095900 on FUN_1008e4d0's unload marks (+0x120 bit 23, `unloaded`), and FUN_10096640 on the despawn marks
+/// (`parked`), once a frame ahead of the model loader:
 /// a marked actor's model is freed (FUN_10092900) and none is made while the mark stays; the frame the mark is gone
 /// FUN_1008f740 makes it again as a new model (colour 0x80808080, the load fade from 0, the status motion from its
 /// start). `World::unloaded` holds the look each marked actor comes back with; the loader leaves a newer one there.
@@ -3249,9 +3575,16 @@ pub fn unload_models(w: &mut World) -> Vec<(u32, super::Source)> {
     // Ours keeps its model, so its looks load as ever: only the others' models are held in `World::unloaded`.
     let others: HashSet<u32> = marked.iter().copied().filter(|&id| id != me).collect();
     // The models in play: the marked actors' (freed now) and those of actors whose mark is gone.
+    // A SubKind 5 / 6 / 7 despawn zeroed the look words: its model comes back only from a look an update brings.
+    let gone_looks: Vec<u32> =
+        others.iter().copied().filter(|id| w.entities.get(id).is_some_and(|e| e.look_gone)).collect();
+    for id in &gone_looks {
+        w.unloaded.insert(*id, None);
+    }
     let shown: HashMap<u32, Option<super::Source>> = others
         .iter()
         .chain(w.unloaded.keys())
+        .filter(|id| !gone_looks.contains(id))
         .filter_map(|id| w.actors.get(id).map(|a| (*id, reload_source(w, *id, a))))
         .collect();
     let back = unload_step(&mut w.unloaded, &others, &shown, &|id| w.entities.contains_key(&id));
@@ -3312,14 +3645,39 @@ fn reload_source(w: &World, id: u32, a: &super::Actor) -> Option<super::Source> 
     }
 }
 
-/// The actors FUN_1008e4d0 marks for unloading this frame and FUN_10095900 does not spare (`HideRule::gone`).
+/// The actors FUN_1008e4d0 marks for unloading this frame and FUN_10095900 does not spare (`HideRule::gone`), and the
+/// despawned ones FUN_10096640 frees (`parked`).
 pub fn unloaded(w: &World) -> HashSet<u32> {
     let rule = HideRule::of(w);
-    let mut out: HashSet<u32> = w.entities.iter().filter(|(id, e)| rule.gone(w, **id, e)).map(|(id, _)| *id).collect();
+    let mut out: HashSet<u32> = w
+        .entities
+        .iter()
+        .filter(|(id, e)| rule.gone(w, **id, e) || parked(e.despawned, rule.takes_part(**id), **id == w.my_id))
+        .map(|(id, _)| *id)
+        .collect();
     if rule.gone_me(w) {
         out.insert(w.my_id);
     }
     out
+}
+
+/// FUN_10096640 (0x100968b0..0x100968f9): every frame a slot with the despawn mark (+0x124 bit 12) that is not bound
+/// or taking part (+0x120 bits 7 / 8), not ours and not client-made (+0x130 bit 3; no entity is) has its model freed
+/// (FUN_1008ee30, a no-op without bit 7, then FUN_10092900). The per-actor pass FUN_1008e9a0 skips such a slot too
+/// (0x10096a4a), so nothing makes its model again while the mark stays; the slot itself stays until the zone
+/// changes (FUN_10093b70 frees the slots, 0x10093bad).
+pub fn parked(despawned: bool, takes_part: bool, me: bool) -> bool {
+    despawned && !takes_part && !me
+}
+
+/// Every `parked` entity of the world.
+pub fn parked_set(w: &World) -> HashSet<u32> {
+    w.entities.keys().copied().filter(|id| is_parked(w, *id)).collect()
+}
+
+/// `parked` for one entity of the world.
+pub fn is_parked(w: &World, id: u32) -> bool {
+    w.entities.get(&id).is_some_and(|e| parked(e.despawned, holds(w, id), id == w.my_id))
 }
 
 /// FUN_100ae3f0 (0x100ae452): an NPC goes back on the floor unless a no-snap bit holds it (GroundFlag / HackMove,
@@ -3420,6 +3778,23 @@ pub fn active(w: &World) -> bool {
     w.event.is_some() || w.event_pending.is_some()
 }
 
+/// The event whose script runs (not one that still waits for its actors): its id and zone, the start packet's
+/// EventPara and EventNum (DAT_10480cea and DAT_1048712c, which the c2s 0x05B sends back: FUN_100a0660).
+pub fn running(w: &World) -> Option<(u16, u16)> {
+    w.event.as_ref().map(|l| (l.st.start.event, l.st.start.zone))
+}
+
+/// Leaving the field with an event's script running: the event goes without its c2s 0x05B. Retail ends it in the
+/// teardown (FUN_10093b70 calls FUN_100ae3f0 at 0x10093be1 while DAT_10488ff8 is set, without FUN_100ae960 and so
+/// without FUN_100a0660); ours drops it here, when the next zone's 0x00A comes. An event that still waited for its
+/// actors goes unseen by the mods: it never started for them. The mods' event_end is ours, not retail's.
+pub fn drop_on_zone(w: &mut World) {
+    if let Some((event, zone)) = running(w) {
+        w.lua.event_end(event, zone, true);
+    }
+    (w.event, w.event_pending) = (None, None);
+}
+
 /// DAT_10481aac | DAT_10480cf0: op 0x38's flags and the Mode of the event that runs or still waits for its actors
 /// (the handlers store Mode on receipt); 0 with no event.
 pub fn flags(w: &World) -> u32 {
@@ -3465,32 +3840,22 @@ fn drops_action_in(flags: u32, bound: bool, own: bool, category: u8) -> bool {
         || (own && flags & mode::ALLOW_OWN_ACTION == 0 && crate::net::action::category::by_file(category))
 }
 
-/// An update came for `id`: the despawn mark (entity +0x124 bit 12) is off, so the event's end leaves the actor.
-pub fn respawned(w: &mut World, id: u32) {
-    if let Some(l) = &mut w.event {
-        l.st.despawned.remove(&id);
-    }
-}
-
 /// FUN_1008ee30 from a slot reset: the actor leaves the event (+0x120 bits 7 / 8 off).
 pub fn unbind(w: &mut World, id: u32) {
     if let Some(l) = &mut w.event {
         l.st.bound.remove(&id);
-        l.st.despawned.remove(&id);
         l.st.poses.remove(&id);
         l.st.detached.insert(id);
     }
+    if let Some(p) = &mut w.event_pending {
+        p.joined.remove(&id);
+    }
 }
 
-/// An event holds this actor (bound, or taking part while it waits): a despawn waits for the end.
-pub fn holds(w: &mut World, id: u32) -> bool {
-    if let Some(l) = &mut w.event
-        && l.st.bound.contains(&id)
-    {
-        l.st.despawned.insert(id);
-        return true;
-    }
-    false
+/// An event holds this actor (+0x120 bit 8: bound, or passed by the start's walk while it waits): a despawn leaves it
+/// shown, and the frame pass leaves its model, until the event lets go.
+pub fn holds(w: &World, id: u32) -> bool {
+    HideRule::of(w).takes_part(id)
 }
 
 /// Ops 0x77 / 0xa9: the clock the event holds still.
@@ -3528,10 +3893,39 @@ pub fn weather(w: &World) -> u16 {
     w.event.as_ref().and_then(|l| l.st.weather).unwrap_or(w.weather)
 }
 
-/// Scheduler ops 0x7c / 0x7d (fx::EnvOp) on the clock and weather op 0x77 holds.
+/// FUN_10188ac0 on the client's copy of the weather objects (`World::weather_chain`, the env's side of them): a new
+/// one for `tag` unless the newest has it, blended in over `secs`; with no blend time the older ones go at once.
+pub fn weather_object(w: &mut World, tag: [u8; 4], secs: f32) {
+    if w.weather_chain.last().is_none_or(|c| c.0 != tag) {
+        if secs <= 0.0 {
+            w.weather_chain.clear();
+        }
+        w.weather_chain.push((tag, Instant::now(), secs));
+    }
+    w.weather_off = false;
+}
+
+/// An event's scene load (ops 0x34 / 0x35, FUN_1018c970) on the client's copy of the weather objects: the tag table
+/// is back at 0, so a second-table tag goes back to the first table's, and a weather object stands again (`tag`'s)
+/// where op 0x7e had deleted them all.
+pub fn weather_reloaded(w: &mut World, tag: &str) {
+    use crate::dat::weather::{WEATHER_TAGS, table_find};
+    for c in w.weather_chain.iter_mut() {
+        if let Some(n) = table_find(1, c.0) {
+            c.0 = crate::dat::generator::fourcc(WEATHER_TAGS[n as usize]);
+        }
+    }
+    if w.weather_chain.is_empty() {
+        w.weather_chain.push((crate::dat::generator::fourcc(tag), Instant::now(), 0.0));
+    }
+    w.weather_off = false;
+}
+
+/// The client's side of scheduler ops 0x7c / 0x7d / 0x7e / 0xae (fx::EnvOp): the clock, the env's weather objects and
+/// the static env. The weather's generators and schedulers changed inside the op (Effects::change_weather).
 pub fn env_op(w: &mut World, op: crate::fx::EnvOp) {
     match op {
-        // FUN_1018c210: hour, minute and second of `v`, the day kept. Outside an event ours runs on the server's.
+        // FUN_1018d7e0: hour, minute and second of `v`, the day kept. Outside an event ours runs on the server's.
         crate::fx::EnvOp::Clock(v) => match w.event.as_mut() {
             Some(l) => {
                 let held = l.st.clock;
@@ -3541,31 +3935,28 @@ pub fn env_op(w: &mut World, op: crate::fx::EnvOp) {
             }
             None => log::debug!("scheduler op 0x7d (time {v}) outside an event: not applied"),
         },
-        // FUN_101874f0 with keep 0: a new tag kills the old weather's effects at once; the env blends over `blend`
-        // clock units (1500 a second).
-        crate::fx::EnvOp::Weather { tag, blend } => {
-            let name = String::from_utf8_lossy(&tag.to_le_bytes()).trim_end_matches('\0').to_string();
-            let secs = blend.max(0) as f32 / 1500.0;
-            match crate::dat::weather::WEATHER_TAGS.iter().position(|t| *t == name) {
-                Some(n) => {
-                    let n = n as u16;
-                    match w.event.as_mut().filter(|l| l.st.weather.is_some()) {
-                        Some(l) => l.st.weather = Some(n),
-                        None if w.weather_chain.last().is_none_or(|c| c.0 != n) => {
-                            if secs <= 0.0 {
-                                w.weather_chain.clear();
-                            }
-                            w.weather_chain.push((n, Instant::now(), secs));
-                        }
-                        None => {}
-                    }
-                }
-                None => log::debug!("scheduler op 0x7c: weather {name:?} has no number"),
+        // FUN_10188ac0 made a weather object for `tag`. While op 0x77 holds a weather the hold takes it, as a number
+        // of the tag table in force (a tag the table lacks is left to the hold's number).
+        crate::fx::EnvOp::Weather { tag, seconds } => {
+            let table = w.effects.weather_table();
+            match w.event.as_mut().filter(|l| l.st.weather.is_some()) {
+                Some(l) => match crate::dat::weather::table_find(table, tag) {
+                    Some(n) => l.st.weather = Some(n),
+                    None => log::debug!(
+                        "scheduler weather {:?} under op 0x77's hold is not in tag table {table}",
+                        String::from_utf8_lossy(&tag)
+                    ),
+                },
+                None => weather_object(w, tag, seconds),
             }
-            w.effects.set_weather(&name, 0.0);
-            w.static_env = None;
+            w.weather_off = false;
         }
-        crate::fx::EnvOp::Static(e) => w.static_env = Some(e),
+        // FUN_1018c5e0: the block is the static env from now on, and no weather object is left.
+        crate::fx::EnvOp::Static(e) => {
+            w.static_env = Some(e);
+            w.weather_chain.clear();
+            w.weather_off = true;
+        }
     }
 }
 
@@ -3654,6 +4045,13 @@ fn framed(p: &crate::dat::title::CameraPath) -> bool {
 /// afresh (FUN_1003c970); more move it toward the actors by flags byte 1 / 255 a frame (retail's frame taken as
 /// 1/30 s *(inf)*).
 pub fn camera_frame(screen: &mut Screen, effects: &crate::fx::Effects, actors: &dyn crate::fx::Actors, ticks: f32) {
+    // The scheduler task it is a child of has ended (its last op, or a kill): the camera task goes with it (the
+    // runner's own shots end with its scheduler in advance).
+    if let Some(o) = screen.shot.as_ref().and_then(|s| s.owner)
+        && !effects.task_live(o)
+    {
+        screen.end_shot(|s| s.owner == Some(o));
+    }
     let Some(s) = screen.shot.as_mut() else { return };
     let Some(path) = s.file.title.as_ref().and_then(|t| t.paths.get(s.path)).filter(|p| framed(p)) else { return };
     let Some(fresh) = effects.camera_frame(path.attach, s.who, actors) else { return };
@@ -3697,6 +4095,18 @@ pub fn camera(w: &World) -> Option<Camera> {
     })
 }
 
+/// The camera task outside an event (FUN_1003d220): each update writes its pose into the camera object (+0x8c eye,
+/// +0x98 look, +0xa4 roll with flags +0x88..+0x8a, the focal through FUN_10015290), which FUN_10015510 applies at the
+/// frame's end (FUN_10021900 -> FUN_1001e760 / FUN_1001e780: the look only when it is off the eye) over what the
+/// follow camera (FUN_1001ee60) did. Nothing puts the camera back after it: the follow camera goes on from the last
+/// pose, with its focal and roll. Ours: after camera::step, once more for the pose at the end.
+pub fn game_camera(w: &mut World) {
+    let in_event = w.event.is_some();
+    if let Some(k) = w.screen.game_pose(in_event) {
+        super::camera::set_pose(w, k.eye, k.target, k.focal, k.roll);
+    }
+}
+
 /// The running shot's path name (test drives wait for it).
 pub fn shot_name(w: &World) -> Option<String> {
     w.event.as_ref()?;
@@ -3707,11 +4117,17 @@ pub fn shot_name(w: &World) -> Option<String> {
 /// as FUN_10095900 acts on it: /hidetrust's, then the server's SleepFlag (+0x120 bit 18, tested with the hide bit as
 /// 0x44000 at 0x1008e686) and the event's filter of non-participants by (DAT_10481aac | Mode) & 0x02 for player
 /// characters and & 0x10 for the rest, both of which an event-reserved actor (+0x138 bit 31, op 0xac sub 2) skips.
-/// `server` is that 0x44000 test: the hide bit 14 marks like the sleep bit. Doors, elevators and ships (+0xee 3..5,
-/// FUN_10096200) are never unloaded. Addresses are 30261102_0.
-fn unloads(pc: bool, flags: u32, structure: bool, reserved: bool, trust: bool, server: bool) -> bool {
+/// `server` is that 0x44000 test: the hide bit 14 marks like the sleep bit. `own` is a mark no reservation skips:
+/// /hidetrust's or the PvP one (`HideRule::gone`). Doors, elevators and ships (+0xee 3..5, FUN_10096200) are never
+/// unloaded. Addresses are 30261102_0.
+fn unloads(pc: bool, flags: u32, structure: bool, reserved: bool, own: bool, server: bool) -> bool {
     let filtered = !reserved && (server || flags & if pc { 0x02 } else { 0x10 } != 0);
-    !structure && (trust || filtered)
+    !structure && (own || filtered)
+}
+
+/// FUN_1008e4d0's PvP mark on another actor (`HideRule::gone`): `pvp_only` and `my_team` ours, the rest its.
+fn pvp_unloads(pvp_only: bool, my_team: u8, pc: bool, gm: u8, team: u8) -> bool {
+    pvp_only && super::net::pvp_team(my_team) && pc && gm < 3 && !super::net::pvp_team(team)
 }
 
 /// FUN_1008cdc0, per actor: a bound actor while the event runs is hidden only by the script (+0x120 bit
@@ -3794,14 +4210,20 @@ impl<'a> HideRule<'a> {
     /// stays); the server's hide and sleep bits (0x00D / 0x00E @0x20 bits 1 / 2: +0x120 & 0x44000) and the event's
     /// filter take it from an actor that is not reserved. None for an actor that takes part (bits 7 / 8,
     /// FUN_100961d0).
+    ///
+    /// The PvP mark (0x1008e582..0x1008e5cc): while our 0x037 Flags3 bit 5 is set (`SelfPlate::pvp_only`, +0x130 bit
+    /// 11) and our team byte (+0x1ff) is a PvP team, every other player character (+0x1d0 bit 0) below GM level 3
+    /// (+0x128 bits 11..13) whose team byte is none of them goes, reserved or not.
     fn gone(&self, w: &World, id: u32, e: &super::Entity) -> bool {
+        let pc = id >> 24 == 0;
         let trust = w.game.get(0x99) & 0x20 != 0 && e.marks.trust && !w.party.party().any(|m| m.index == e.index);
-        self.marks(id, id >> 24 == 0, matches!(e.sub_kind, 2..=4), e.ev_reserved, trust, e.server_hidden())
+        let pvp = pvp_unloads(w.my_plate.pvp_only, w.my_team, pc, e.marks.gm, e.marks.alleg);
+        self.marks(id, pc, matches!(e.sub_kind, 2..=4), e.ev_reserved, trust || pvp, e.server_hidden())
     }
 
     /// The unload mark (`unloads`) on an actor that has not taken part (bit 8 skips FUN_1008e4d0's mark block).
-    fn marks(&self, id: u32, pc: bool, structure: bool, reserved: bool, trust: bool, server: bool) -> bool {
-        !self.takes_part(id) && unloads(pc, self.flags, structure, reserved, trust, server)
+    fn marks(&self, id: u32, pc: bool, structure: bool, reserved: bool, own: bool, server: bool) -> bool {
+        !self.takes_part(id) && unloads(pc, self.flags, structure, reserved, own, server)
     }
 
     /// `gone` for our own actor: our 0x037 / 0x00A hide and sleep bits, and the event's filter of player characters.
@@ -4184,14 +4606,17 @@ fn key_live(w: &mut World, l: &mut Live, key: egui::Key) {
                     m.page += 1;
                     m.open = 0.0;
                 } else {
-                    l.rt.close_message();
-                    close_msg(&mut l.st, w);
+                    close_msg(&mut l.st, &mut l.rt, w);
                 }
             }
-            // FUN_101323f0 event 6: only while cancellable; otherwise nothing.
+            // FUN_101323f0 event 6: only while cancellable; otherwise nothing. The messages waiting behind this one
+            // are never shown: their first pages go to the log (`State::cancel_open`).
             _ if cancel && allowed => {
                 l.rt.cancel_message();
-                close_msg(&mut l.st, w);
+                for a in w.actors.values_mut().filter(|a| a.mouth.is_some()) {
+                    a.mouth_off();
+                }
+                w.cancelled_msgs.extend(l.st.cancel_open());
                 w.sounds.push(crate::audio::Ui::Cancel as u32);
             }
             _ => {}
@@ -4246,29 +4671,43 @@ pub fn talk_with(w: &mut World, target: u32, param: u32) -> bool {
         return true;
     }
     let Some(e) = w.entities.get(&target) else { return false };
-    // UniqueNo high byte: NPCs only; a model on the target (+0x120 bit 9); not hidden by the server.
-    // A door's XiDoorActor counts as its model.
-    if target >> 24 == 0 || e.index == 0 || !(w.actors.contains_key(&target) || e.door != 0) || e.server_hidden() {
+    if e.index == 0 {
         return false;
+    }
+    // FUN_1007bf30 in its order (30261102_0). A UniqueNo with no high byte (a player character, 0x1007bfbe): system
+    // message 9 as for a target out of range (LAB_1007c0ec), and the call succeeds.
+    if target >> 24 == 0 {
+        super::textcmd::system_line(w, 9);
+        return true;
     }
     // An index past 0x6ff (pets, trusts) only when talkable (+0x12c bit 30: 0x00E @0x28 bit 6).
     if e.index > 0x6ff && !e.marks.npc_pet {
         return false;
     }
-    // Not while invisible (own +0x128 bit 6 = 0x037 flags1 bit 15): system message 0xac.
-    if w.my_plate.invisible {
-        super::textcmd::system_line(w, 0xac);
+    // 0x1007bfe3: our own model must be up (+0x120 bit 9): nothing while an unload mark has freed it. Then the
+    // target's (0x1007bfff); a door's XiDoorActor counts as its model.
+    if !w.my_model_up() || !(w.actors.contains_key(&target) || e.door != 0) {
         return false;
     }
-    // LAB_1007c0ec: system message 9 "Target out of range." (FUN_100a1ab0, file 7031).
+    // 0x1007c01a: a target whose model is hidden (model +0xb2, the hide pass's bits) is out of range.
+    if hides(w, target) {
+        super::textcmd::system_line(w, 9);
+        return true;
+    }
+    // Not while invisible (own +0x128 bit 6 = 0x037 flags1 bit 15): system message 0xac; the call succeeds.
+    if w.my_plate.invisible {
+        super::textcmd::system_line(w, 0xac);
+        return true;
+    }
+    // LAB_1007c0ec: system message 9 "Target out of range." (FUN_100a1ab0, file 7031) past 6.0 (0x1032df50).
     if (e.pos - w.pos).length() > TALK_RANGE {
         super::textcmd::system_line(w, 9);
-        return false;
+        return true;
     }
     if matches!(e.motion.status, 2 | 3) {
         return false;
     }
-    let index = e.index;
+    let (index, free) = (e.index, e.marks.talk_free);
     let mut body = super::net::action_body(target, index, 0);
     body[8..12].copy_from_slice(&param.to_le_bytes());
     let _ = w.net.commands.send(NetCommand::Packet { id: 0x01A, body });
@@ -4277,7 +4716,10 @@ pub fn talk_with(w: &mut World, target: u32, param: u32) -> bool {
     if !matches!(w.my_motion.status, 2 | 3) {
         w.talked_index = index;
     }
-    w.control_lock = Some((Instant::now(), target));
+    // 0x1007c16d: control locks (DAT_104840c8) unless the target carries +0x128 bit 5.
+    if !free {
+        w.control_lock = Some((Instant::now(), target));
+    }
     log::info!("talk to {target:#x} ({index}), parameter {param}");
     true
 }
@@ -4616,6 +5058,84 @@ pub fn source_line(w: &mut World, source: u16, id: u16, num: [u32; 5], mode: u8,
 mod tests {
     use super::*;
 
+    fn said(id: u32) -> Msg {
+        let lines = vec![format!("line {id}")];
+        Msg { id, prompt: false, wait: 0.0, open: 0.0, lines, pages: None, page: 0, logged: 0, mode: None, actor: None }
+    }
+
+    /// A cancel takes the open message and the ones behind it: none is shown in its place (the next would be up for
+    /// a frame, then lost with the event) and none is left for the event's end. They come back in order, for the log.
+    #[test]
+    fn cancel_takes_the_waiting_messages() {
+        let mut st = State::new(EventStart::default());
+        st.say(said(1), None);
+        st.say(said(2), Some((7, 10)));
+        st.say(said(3), None);
+        assert_eq!(st.cancel_open().iter().map(|m| m.id).collect::<Vec<_>>(), [2, 3]);
+        assert!(st.msg.is_none());
+        assert!(st.unshown().is_empty());
+    }
+
+    /// Messages made while one is up wait behind it and show in the order they were made, each with its own
+    /// speaker's mouth (the Ephemeral Moogle's stored counts, zone 280 event 0x445, were lost: each replaced the last).
+    #[test]
+    fn messages_wait_in_order() {
+        let mut st = State::new(EventStart::default());
+        assert_eq!(st.say(said(1), Some((7, 10))), Some((7, 10)));
+        assert_eq!(st.say(said(2), None), None);
+        assert_eq!(st.say(said(3), Some((9, 30))), None);
+        assert_eq!(st.msg.as_ref().map(|m| m.id), Some(1));
+        assert_eq!(st.next_msg(), None);
+        assert_eq!(st.msg.as_ref().map(|m| m.id), Some(2));
+        assert_eq!(st.next_msg(), Some((9, 30)));
+        assert_eq!(st.msg.as_ref().map(|m| m.id), Some(3));
+        assert_eq!(st.next_msg(), None);
+        assert!(st.msg.is_none());
+    }
+
+    /// Three op 0x48 lines and the event's end in one script, no wait between them: every line is made, and at the
+    /// end the ones the log has not had are handed on in order. A message one of whose pages was logged ends with
+    /// the event.
+    #[test]
+    fn unwaited_lines_outlive_the_event() {
+        // Entry 0xffff (run as the event loads) ends at once; the event's own entry is the three lines.
+        let code = vec![0x00, 0x48, 0x00, 0x80, 0x48, 0x01, 0x80, 0x48, 0x02, 0x80, 0x21, 0x00];
+        let actor = 0x0111_808e;
+        let run = |logged: usize| {
+            let blocks = vec![Block {
+                actor,
+                events: vec![(0xffff, 0), (1, 1)],
+                consts: vec![8808, 8809, 8810],
+                code: code.clone(),
+            }];
+            let mut host = crate::event_vm::Scripted::new(&[]);
+            let start = Start { zone: 280, event: 1, target: actor, ..Default::default() };
+            let mut rt = Runtime::start(blocks, None, start, Default::default(), &mut host);
+            let mut st = State::new(EventStart::default());
+            let mut seen = 0;
+            for _ in 0..60 {
+                rt.tick(&mut host, 1.0);
+                for e in &host.log[seen..] {
+                    if let Effect::Message { id, .. } = e {
+                        st.say(said(*id), None);
+                    }
+                }
+                seen = host.log.len();
+                // The HUD's pass after the tick: the open message's page goes to the log.
+                if let Some(m) = &mut st.msg {
+                    m.logged = logged;
+                }
+                if rt.done() {
+                    break;
+                }
+            }
+            assert!(rt.done());
+            st.unshown().iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(run(0), [8808, 8809, 8810]);
+        assert_eq!(run(1), [8809, 8810]);
+    }
+
     /// FUN_100983f0's bound-actor gate on c2s 0x015 (the lock is `SelfState::locked`).
     #[test]
     fn position_packets_stop_in_events() {
@@ -4625,6 +5145,20 @@ mod tests {
         assert!(!no_position_in(Some((true, 0x87))));
         assert!(!no_position_in(Some((false, 0))));
         assert!(!no_position_in(None));
+    }
+
+    /// FUN_1008ee30: at the event's end only the actors it reserved keep the script's hide.
+    #[test]
+    fn reserved_actors_keep_the_scripts_hide() {
+        // The Mog Garden's zone-in: it reserves the garden's actors and hides what is not unlocked (Chacharoon
+        // 0x1118087, a second vein 0x111802b); a plant it showed (0x111803b, sent hidden) stays shown. An actor it
+        // bound without reserving (0x1118021) keeps the server's bit, and our own hide is the server's (0x037).
+        let me = 0x46d0e;
+        let bound: HashSet<u32> = [0x1118087, 0x111802b, 0x111803b, 0x1118021, me].into();
+        let hidden: HashSet<u32> = [0x1118087, 0x111802b, 0x1118021, me].into();
+        let mut left = left_hidden(&bound, &hidden, me, |id| id != 0x1118021);
+        left.sort();
+        assert_eq!(left, [(0x111802b, true), (0x111803b, false), (0x1118087, true)]);
     }
 
     /// 0x100952e7: only a zone-in event with Mode bit 0x80 starts in cinema mode, at (0, 0).
@@ -4642,11 +5176,22 @@ mod tests {
         assert_eq!(reserved_status(&event, &doors, 7), None);
         event.insert(7, 5);
         assert_eq!(reserved_status(&event, &doors, 7), Some(5));
-        // Op 0x4c on the same entity: +0x174 = 8 (the door op moves the id out of the event map).
-        event.remove(&7);
+        // Op 0x4c on the same entity: +0x174 = 8 (the door op writes both maps, one field in retail).
+        event.insert(7, 8);
         doors.insert(7, 8);
         assert_eq!(reserved_status(&event, &doors, 7), Some(8));
         assert_eq!(reserved_status(&event, &doors, 9), None);
+    }
+
+    /// Op 0xac 1 sets a reserved actor riding (5), then op 0x7e 0 dismounts it: the event end sees 0, not the old 5.
+    #[test]
+    fn shared_status_reset_survives_event_end() {
+        let (mut event, mut doors) = (HashMap::new(), HashMap::new());
+        set_shared_status(&mut event, &mut doors, 7, 5);
+        assert_eq!(reserved_status(&event, &doors, 7), Some(5));
+        set_shared_status(&mut event, &mut doors, 7, 0);
+        assert_eq!(reserved_status(&event, &doors, 7), Some(0));
+        assert_eq!(event.get(&7), None);
     }
 
     /// FUN_1008e4d0 / FUN_10095900: the event filter takes non-participants (PCs by 0x02, others by 0x10) except doors,
@@ -4658,6 +5203,21 @@ mod tests {
         assert!(!unloads(false, 0x10, true, false, false, false), "a door keeps its model");
         assert!(!unloads(false, 0x10, false, true, false, false), "op 0xac sub 2 holds it");
         assert!(unloads(false, 0, false, true, true, false) && !unloads(false, 0, true, false, true, false));
+    }
+
+    #[test]
+    fn pvp_mark_takes_outsiders() {
+        // Our flag on and our team a PvP one: a player below GM level 3 on no PvP team goes.
+        assert!(pvp_unloads(true, 2, true, 0, 0));
+        assert!(pvp_unloads(true, 0x2b, true, 2, 1));
+        assert!(pvp_unloads(true, 4, true, 0, 7), "team 7 is no PvP team");
+        assert!(!pvp_unloads(true, 2, true, 0, 3), "another PvP team stays");
+        assert!(!pvp_unloads(true, 2, true, 0, 0x28));
+        assert!(!pvp_unloads(true, 2, true, 3, 0), "GM level 3 stays");
+        assert!(!pvp_unloads(true, 2, false, 0, 0), "an NPC stays");
+        assert!(!pvp_unloads(false, 2, true, 0, 0), "flag off");
+        assert!(!pvp_unloads(true, 1, true, 0, 0), "our team no PvP one");
+        assert!(!pvp_unloads(true, 7, true, 0, 0));
     }
 
     /// FUN_10095900: a marked actor's model is freed and its look kept; a look the loader leaves while the mark stays
@@ -4729,13 +5289,13 @@ mod tests {
 
         // The file loaded and walked ahead of the marks (`ready` before `unload_models`).
         let mut joined = HashSet::new();
-        assert_eq!(first_waiting(&blocks, 993, me, &present, &model, &mut joined), None);
+        assert_eq!(first_waiting(&blocks, 993, me, &present, &present, &model, &mut joined), None);
         assert_eq!(joined, [vendor, me.0].into());
         assert_eq!(filter(&joined), [bystander, npc]);
 
         // A walk with the file still to load (`Waiting::blocks` None) passes nobody: both talkers are marked.
         let mut empty = HashSet::new();
-        assert_eq!(first_waiting(&[], 993, me, &present, &model, &mut empty), None);
+        assert_eq!(first_waiting(&[], 993, me, &present, &present, &model, &mut empty), None);
         assert_eq!(filter(&empty), [me.0, bystander, npc, vendor]);
     }
 
@@ -4994,7 +5554,22 @@ mod tests {
         assert_eq!(file_zone(&s, 230), 1012);
         let s = EventStart { zone: 50, zone2: 0, ..Default::default() };
         assert_eq!(file_zone(&s, 50), 1000);
+        assert_eq!(id_zone(0x0140_1064), Some(1025));
+        assert_eq!(id_zone(0x156), None);
         assert_eq!(dir_of(rad_of(200)), 200);
+    }
+
+    #[test]
+    fn event_zone_for_sub_areas() {
+        assert_eq!(event_zone_for(1025, [], None), (1025, None));
+        let prep = [0x0140_1064u32, 0x0140_1066];
+        assert_eq!(event_zone_for(298, prep, None), (1025, Some((298, 1025))));
+        // Ties go to the higher sub-area id.
+        let tie = [0x0140_0001u32, 0x0140_1001u32];
+        assert_eq!(event_zone_for(298, tie, None).0, 1025);
+        assert_eq!(event_zone_for(298, [], Some((298, 1025))), (1025, Some((298, 1025))));
+        assert_eq!(event_zone_for(298, [], Some((247, 1025))), (298, Some((247, 1025))));
+        assert_eq!(event_zone_for(247, [0x00f7_0001], None), (247, None));
     }
 
     fn view(id: u32, status: u8, busy: bool, hidden: bool, acting: bool) -> IdleView {
@@ -5070,6 +5645,30 @@ mod tests {
         assert!(!release_allowed(0x2100));
     }
 
+    /// FUN_10096640: only a despawned slot no event holds, and not ours, loses its model.
+    #[test]
+    fn parked_slots() {
+        assert!(parked(true, false, false));
+        assert!(!parked(true, true, false) && !parked(true, false, true) && !parked(false, false, false));
+    }
+
+    /// FUN_100aeea0: a despawned slot (or one waiting for its full update) takes part (bit 8) but is missing, so the
+    /// start asks for it; no slot at all is missing without taking part.
+    #[test]
+    fn despawned_participant_is_missing() {
+        let block = |actor| Block { actor, events: vec![(7, 0)], consts: Vec::new(), code: Vec::new() };
+        let blocks = [block(0x0100_0010), block(0x0100_0011)];
+        let me = (0x0001_0001, 0x401);
+        let mut joined = HashSet::new();
+        let w = first_waiting(&blocks, 7, me, &|_| true, &|id| id != 0x0100_0010, &|_| true, &mut joined);
+        assert_eq!(w, Some((0x0100_0010, 0x10, true)));
+        assert_eq!(joined, HashSet::from([0x0100_0010]));
+        let mut joined = HashSet::new();
+        let w = first_waiting(&blocks, 7, me, &|id| id != 0x0100_0010, &|_| true, &|_| true, &mut joined);
+        assert_eq!(w, Some((0x0100_0010, 0x10, true)));
+        assert!(joined.is_empty());
+    }
+
     /// LSB's "cutscene only" NPCs bound by 0x1f7 (npcs.yaml status 6), per the validation report.
     const CUTSCENE_ONLY: [u32; 23] = [
         0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0x67, 0x4d,
@@ -5089,9 +5688,15 @@ mod tests {
         let mut have: HashSet<u32> = HashSet::from([me.0]);
         let mut asked = Vec::new();
         let mut joined = HashSet::new();
-        while let Some((id, idx, missing)) =
-            first_waiting(&blocks, 0x1f7, me, &|id| have.contains(&id), &|_| true, &mut joined)
-        {
+        while let Some((id, idx, missing)) = first_waiting(
+            &blocks,
+            0x1f7,
+            me,
+            &|id| have.contains(&id),
+            &|id| have.contains(&id),
+            &|_| true,
+            &mut joined,
+        ) {
             assert!(missing && !asked.contains(&idx), "{id:#x} asked twice");
             asked.push(idx);
             have.insert(id);
@@ -5102,7 +5707,7 @@ mod tests {
         }
         // With the model of Curilla still loading the walk stops at her.
         let mut j = HashSet::new();
-        let w = first_waiting(&blocks, 0x1f7, me, &|_| true, &|id| id != 0x010e_60d5, &mut j);
+        let w = first_waiting(&blocks, 0x1f7, me, &|_| true, &|_| true, &|id| id != 0x010e_60d5, &mut j);
         assert_eq!(w, Some((0x010e_60d5, 0xd5, false)));
 
         let mut host = Scripted::new(&[]);
@@ -5187,6 +5792,63 @@ mod tests {
         assert!((sc.ui_level() - 1.0).abs() < 1e-2 && (sc.multiply()[0] - 0.502).abs() < 1e-2, "{:?}", sc.multiply());
     }
 
+    /// Row 190: outside an event the camera task writes its pose over the game camera each frame, the last one at its
+    /// time, then nothing; its scheduler task's end deletes it where it is (FUN_10074ad0 -> FUN_10074890); in an event
+    /// the event's camera draws it.
+    #[test]
+    fn camera_task_outside_an_event() {
+        use crate::dat::title::{CameraPath, Key};
+        let key =
+            |x: f32, focal: f32, roll: f32| Key { eye: Vec3::new(x, -2.0, 0.0), focal, target: Vec3::X * x, roll };
+        let path = CameraPath {
+            name: "cm01".into(),
+            attach: 0,
+            flags: 2,
+            ease: 0,
+            ease_key: None,
+            keys: vec![key(0.0, 350.0, 0.0), key(10.0, 450.0, 0.5)],
+        };
+        let file =
+            Arc::new(SchedFile { bytes: Vec::new(), title: Some(Title { schedulers: Vec::new(), paths: vec![path] }) });
+        let who = [crate::fx::sched::Who::None; 2];
+        let start = |sc: &mut Screen, owner: u64| {
+            sc.fx_shots.push(FxShot::Start(file.clone(), 7, "main".into(), "cm01".into(), 20.0, who, owner));
+            sc.advance(None, None);
+        };
+        let mut sc = Screen::default();
+        start(&mut sc, 1);
+        sc.tick = 5.0;
+        let k = sc.game_pose(false).unwrap();
+        assert_eq!((k.eye.x, k.target.x, k.focal, k.roll), (2.5, 2.5, 375.0, 0.125));
+        sc.tick = 25.0;
+        let k = sc.game_pose(false).unwrap();
+        assert_eq!((k.eye.x, k.focal, k.roll), (10.0, 450.0, 0.5), "the last pose at its time");
+        assert!(sc.game_pose(false).is_none(), "then nothing");
+        // Its scheduler ends first: no more writes.
+        let mut sc = Screen::default();
+        start(&mut sc, 1);
+        sc.tick = 5.0;
+        assert!(sc.game_pose(false).is_some());
+        let fx = crate::fx::Effects::new();
+        camera_frame(&mut sc, &fx, &crate::fx::NoActors, 1.0);
+        assert!(!sc.shot_live() && sc.game_pose(false).is_none());
+        // Op 0xb0 after the start in the same walk ends it; before the start it does not.
+        let mut sc = Screen::default();
+        sc.fx_shots.push(FxShot::Start(file.clone(), 7, "main".into(), "cm01".into(), 20.0, who, 1));
+        sc.fx_stop(u32::from_le_bytes(*b"cm01"));
+        sc.advance(None, None);
+        assert!(!sc.shot_live() && sc.game_pose(false).is_none());
+        let mut sc = Screen::default();
+        sc.fx_stop(u32::from_le_bytes(*b"cm01"));
+        start(&mut sc, 1);
+        assert!(sc.shot_live());
+        // In an event: the event's camera; ended there, nothing after it.
+        let mut sc = Screen::default();
+        start(&mut sc, 1);
+        sc.tick = 25.0;
+        assert!(sc.game_pose(true).is_none() && sc.game_pose(false).is_none());
+    }
+
     /// A camera task lives for its ticks; op 0xb0 naming its path, or a stop of its scheduler, ends it there.
     #[test]
     fn shot_lifetime() {
@@ -5201,6 +5863,7 @@ mod tests {
             path: u32::from_le_bytes(crate::dat::generator::fourcc(path)),
             ticks: 50.0,
             who,
+            owner: 1,
         };
         let mut sc = Screen::default();
         sc.fx_camera(&index, cam("d000"));

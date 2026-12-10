@@ -114,11 +114,11 @@ Some things hold for all of them:
 | [Lifecycle](#lifecycle) | [`load`](#load), [`unload`](#unload), [`login`](#login), [`logout`](#logout), [`lobby_screen`](#lobby_screen), [`frame`](#frame) |
 | [Character](#character) | [`hp_change`](#hp_change), [`mp_change`](#mp_change), [`tp_change`](#tp_change), [`hpp_change`](#hpp_change), [`mpp_change`](#mpp_change), [`status_change`](#status_change), [`job_change`](#job_change), [`level_up`](#level_up), [`level_down`](#level_down), [`buff_gain`](#buff_gain), [`buff_lose`](#buff_lose), [`target_change`](#target_change) |
 | [Party](#party) | [`party_change`](#party_change), [`party_buffs`](#party_buffs), [`party_invite`](#party_invite) |
-| [Combat](#combat) | [`action`](#action), [`battle_message`](#battle_message), [`damage`](#damage), [`suggestions`](#suggestions) |
+| [Combat](#combat) | [`action`](#action), [`battle_message`](#battle_message), [`damage`](#damage), [`damage_number`](#damage_number), [`suggestions`](#suggestions) |
 | [Chat](#chat) | [`chat_message`](#chat_message), [`emote`](#emote), [`examined`](#examined) |
 | [Crafting](#crafting) | [`synth_amount`](#synth_amount), [`synth_result`](#synth_result) |
 | [Items](#items) | [`item_add`](#item_add), [`item_remove`](#item_remove), [`item_change`](#item_change) |
-| [World](#world) | [`zone_change`](#zone_change), [`zone_text`](#zone_text), [`time_change`](#time_change), [`day_change`](#day_change), [`moon_change`](#moon_change), [`weather_change`](#weather_change) |
+| [World](#world) | [`zone_change`](#zone_change), [`zone_text`](#zone_text), [`event_start`](#event_start), [`event_end`](#event_end), [`time_change`](#time_change), [`day_change`](#day_change), [`moon_change`](#moon_change), [`weather_change`](#weather_change) |
 | [Input and UI](#input-and-ui) | [`focus_change`](#focus_change), [`settings_changed`](#settings_changed) |
 | [Network](#network) | [`ipc_message`](#ipc_message), [events from other mods](#events-from-other-mods) |
 
@@ -507,6 +507,46 @@ events.on("damage", function(actor, target, value)
 end)
 ```
 
+## `damage_number`
+
+The game asked for a number on screen: a hit, a recovery or a miss over a character. It fires in the frame the game
+asks for it, which is the frame its own number appears or the one before: each hit of a melee round, a weapon skill's
+or a spell's number on every target, an additional effect's, a reaction's (spikes, a counter). It does not fire when
+the game shows no number, for example when the game's own settings keep battle numbers off the screen. Rarely the
+game's number never appears after all (its effect file still loading after a zone change); the event has fired by
+then.
+
+It fires whether or not the client option [`damage_numbers`](client.md#clientset_option) lets the game draw its own
+number, so a mod can draw its numbers in their place. A hit's log line can print a moment after, or not at all (the
+chat filters); this event does not wait for it.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `n` | `table` | The number (below). |
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `kind` | `string` | `"damage"`, `"heal"` (HP, MP or TP restored) or `"miss"`. |
+| `value` | `integer` | The number shown with it (a miss shows none). |
+| `actor` | `integer` | The server id of who it comes from: the action's actor, or for a reaction (spikes, a counter) its target. |
+| `target` | `integer` | The server id of who it shows over. |
+| `colour` | `{r, g, b}` | The colour the game draws it in: its log line's colour (0..255 each), ready for `hud.text`. |
+| `crit` | `boolean` | A critical hit: a critical-hit message (melee or ranged), or the result's critical flag in a melee round, a ranged attack or a weapon skill. |
+| `category` | `integer` | The action's kind, as the `action` event's `category`. |
+| `param` | `integer` | The spell, ability or weapon skill id, as the `action` event's `param` (for a melee round, a four-character code). |
+| `message` | `integer` | The battle message id of the line it belongs to (`res.message` expands it). |
+| `which` | `integer` | Which of the result's messages: 0 the main one, 1 an additional effect, 2 a reaction. |
+| `hit` | `integer` | Which hit of a melee round or multi-hit action on this target it is (1 for the first). |
+| `hits` | `integer` | How many hits the action has on this target (1 for an action on several targets). |
+
+```lua
+events.on("damage_number", function(n)
+  if n.kind == "damage" and n.actor == game.player().id then
+    log.info(("hit %d of %d for %d%s"):format(n.hit, n.hits, n.value, n.crit and "!" or ""))
+  end
+end)
+```
+
 ## `suggestions`
 
 The Battle Suggestions mod's rules picked new rows for the modern battle menu: a spell, ability or weapon skill worth
@@ -717,6 +757,55 @@ log. The id is the entry's in the installed game files (the server's id mapped t
 ```lua
 events.on("zone_text", function(id, actor, plain)
   log.info(("zone text %d about %d"):format(id, actor))
+end)
+```
+
+## `event_start`
+
+An event (a cutscene or an NPC conversation) has loaded and its script begins. From now until
+[`event_end`](#event_end), [`game.event()`](game.md#gameevent) returns a table.
+
+It does not fire when the server's packet arrives but a little later, once the event's file and the actors it uses
+are ready. An event the client never begins (it has no script in the zone's files, or a zone change comes while it
+still loads) raises neither `event_start` nor `event_end`.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `id` | `integer` | The event's id (the number a private server's `!cs` takes). |
+| `zone` | `integer` | The zone id the server started it with. This is usually the zone we are in. |
+| `actor` | `integer` | The server id of the entity the event is about: the NPC talked to, or our own id for an event the server starts on us (a zone-in cutscene, for one). |
+
+```lua
+events.on("event_start", function(id, zone, actor)
+  local e = game.entity(actor)
+  log.info(("event %d in zone %d on %s"):format(id, zone, e and e.name or actor))
+end)
+```
+
+## `event_end`
+
+The event that [`event_start`](#event_start) announced is over, and [`game.event()`](game.md#gameevent) is nil
+again. Each `event_start` is followed by exactly one `event_end`.
+
+The reverse does not hold for a mod that is enabled or reloaded while an event runs: it missed that event's
+`event_start` and still gets its `event_end`. A mod that needs to know at load whether an event is running reads
+[`game.event()`](game.md#gameevent) then.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `id` | `integer` | The event's id, as `event_start` gave it. |
+| `zone` | `integer` | Its zone id, as `event_start` gave it. |
+| `cancelled` | `boolean` | False when the event's script ran to its own end. True when it was cut short: the server cancelled it, the player cancelled it (Escape on a menu or message that allows it), the client gave up on a script that stopped without ending, or a zone change or logout came while it ran. |
+
+When a zone change ends the event, `event_end` comes before [`zone_change`](#zone_change). At logout it comes just
+before `logout`.
+
+```lua
+local playing
+events.on("event_start", function(id) playing = id end)
+events.on("event_end", function(id, zone, cancelled)
+  playing = nil
+  if cancelled then log.info("event " .. id .. " was cut short") end
 end)
 ```
 

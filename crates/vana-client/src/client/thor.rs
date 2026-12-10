@@ -504,12 +504,13 @@ fn auto_scan_tick(
     }
 }
 
+/// How long an unconfirmed track ask keeps auto scans off.
+#[cfg(any(test, target_os = "android"))]
+const TRACK_ASK_HOLD_SECS: f32 = 10.0;
+
 /// For the auto scan only: a track asked for or running. An ask the server has not confirmed within 2 s is gone
 /// (it refuses silently; the same 2 s rule as the modern panel), so it no longer holds auto scans until zoning.
 #[cfg(any(test, target_os = "android"))]
-/// How long an unconfirmed track ask keeps auto scans off.
-const TRACK_ASK_HOLD_SECS: f32 = 10.0;
-
 fn track_held(scan: &super::widescan::Scan, now: std::time::Instant) -> bool {
     scan.track.index != 0
         && (scan.tracking().is_some()

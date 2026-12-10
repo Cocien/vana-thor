@@ -9,6 +9,9 @@ struct U {
     prev_vp: mat4x4<f32>,
     // Render size, then (reactive scale, composition scale).
     size: vec4<f32>,
+    // x 1: the scene is Tone Mapping's float one (render/tonemap.rs): the colour goes in as c / (1 + max(c)), inside
+    // the 0..1 FSR 3.1's LDR permutation takes; the scaling pass undoes it (render/scale.rs, lcd.w 2).
+    hdr: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var scene: texture_2d<f32>;
@@ -35,7 +38,12 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= size.x || id.y >= size.y) { return; }
     let p = vec2<i32>(id.xy);
     let c = textureLoad(scene, p, 0).rgb;
-    textureStore(out_color, p, vec4<f32>(pow(c, vec3<f32>(2.2)), 1.0));
+    if (u.hdr.x > 0.5) {
+        let l = pow(clamp(c, vec3<f32>(0.0), vec3<f32>(64.0)), vec3<f32>(2.2));
+        textureStore(out_color, p, vec4<f32>(l / (1.0 + max(l.r, max(l.g, l.b))), 1.0));
+    } else {
+        textureStore(out_color, p, vec4<f32>(pow(c, vec3<f32>(2.2)), 1.0));
+    }
 
     let d = textureLoad(depth, p, 0);
     let uv = (vec2<f32>(id.xy) + 0.5) / u.size.xy;

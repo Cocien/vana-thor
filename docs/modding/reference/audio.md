@@ -4,7 +4,7 @@
 can take over the background music (hold a track of your choice, or silence it). No permission is needed. Every call
 is queued and the sound starts after the mod phase (in the lobby a call raises `not available in the lobby (before login)`); nothing plays without an audio device, and a sound is skipped
 when the game is already playing as many sounds at once as it allows. Sounds play at the player's effects volume, so
-a `volume` of 1 is as loud as the game's effects. A mod's hold on the music ends when it gives it back or unloads.
+a `volume` of 1 is as loud as the game's effects. The client's mixer (Settings > Sound in game) scales a mod's own file by its Interface Volume and a game effect by its World Effects Volume. A mod's hold on the music ends when it gives it back or unloads.
 
 ```lua
 -- A chime from the mod's folder when we gain a status effect.

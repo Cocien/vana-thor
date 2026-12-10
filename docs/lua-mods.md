@@ -27,15 +27,17 @@ Built (client/lua/, modern/modwin.rs), each checked live:
   - Windower's change events from a per-frame diff: vitals, status, job, level, buffs, target, time, day, moon,
     weather, party, items
   - from packets: `chat_message`, `action` (0x028 decoded), `battle_message`
+  - `event_start` / `event_end`: an event (cutscene, NPC talk) begins its script / is over, with whether it was cut
+    short (unit-tested; seen in game 2026-12-01)
   - `settings_changed`
 - **State:**
   - `game.player`, `entity` / `entities` / `target` (ourselves included; race, model, look, party flags), `party`,
     `items`, `bag_size`, `equipment`, `buffs`, `recasts`, `time`, `weather`, `key_items`
-  - `game.entity_by_tag` (t, st, bt, pet, ht, scan, p0..p5, a10..a25, names), `skills`, `jobs` (levels, master
-    levels), `stats` (base and bonus, attack, defense, resists, item level, rank, nation, experience, merit and limit
-    points), `merits`, `job_points`, `gil`, `spells` (learned), `abilities` (usable), `job_data` (BLU spells, PUP head,
-    frame, attachments, raw), `info` (server, Mog House, chat / menu open, combat, lock, autorun, follow, pet, map
-    grid), `camera`, `npc_names` (the zone list); checked live
+  - `game.entity_by_tag` (t, st, stpc, stnpc, stpt, stal, bt, pet, ht, scan, p0..p5, a10..a25, names), `skills`, `jobs`
+    (levels, master levels), `stats` (base and bonus, attack, defense, resists, item level, rank, nation, experience,
+    merit and limit points), `merits`, `job_points`, `gil`, `spells` (learned), `abilities` (usable), `job_data` (BLU
+    spells, PUP head, frame, attachments, raw), `info` (server, Mog House, chat / menu open, combat, lock, autorun,
+    follow, pet, map grid), `camera`, `npc_names` (the zone list); checked live
   - an entity's `target_index` / `target_id` (its face target from 0x00D / 0x00E; ours our target; LSB fills it for
     players only, never a monster's battle target), our pet's `mpp` / `tp` (s2c 0x068), `game.cast` (our cast bar:
     spell, total, left, progress); checked live (our target, a Cure's bar)
@@ -126,12 +128,13 @@ Built (client/lua/, modern/modwin.rs), each checked live:
 - **Audio** (`audio`): the mod's WAV files (16-bit PCM, any rate) through our mixer at the effects volume, the game's
   sound effects and interface sounds by id; the music held on a track or silenced and given back (`audio.music`,
   `mute_music`). Checked live (a WAV, a game effect, an 8-bit file refused; track 115 over the zone's, muted, back).
-- **World space** (`draw`): lines, rings (outline or filled) and wire boxes in entity coordinates, drawn after the
-  effects and tested against the scene's depth (no writes); `draw.to_screen` for labels (window pixels, as `hud` takes).
-  Checked live (rings at our feet, a line and a box at an NPC, a label over her head). `draw.text` (text at a world
-  point) and `draw.image` (a PNG of the mod's on a world quad: on the ground, upright toward a yaw, or turned to the
-  camera; in 8 x 8 pieces for its perspective), both drawn with the HUD behind what stands in front; checked live (a
-  circle under us, a label over us, an upright and a camera-facing panel).
+- **World space** (`draw`): lines, rings (outline or filled), wire boxes and filled quads (`draw.quad`, a colour per
+  corner) in entity coordinates, drawn after the effects and tested against the scene's depth (no writes);
+  `draw.to_screen` for labels (window pixels, as `hud` takes). Checked live (rings at our feet, a line and a box at an
+  NPC, a label over her head). `draw.text` (text at a world point) and `draw.image` (a PNG of the mod's on a world quad:
+  on the ground, upright toward a yaw, or turned to the camera; in 8 x 8 pieces for its perspective), both drawn with
+  the HUD behind what stands in front; checked live (a circle under us, a label over us, an upright and a camera-facing
+  panel).
 - **Network and other windows:** `net.request` (HTTP(S) on a separate thread, the answer to a callback in a later mod
   phase; `net`), `net.open_url`; `ipc.send` and the `ipc_message` event between game windows on one machine (local
   UDP, ports listed in the runtime folder; `multibox`). Checked live against a local server and a stand-in window.
@@ -161,7 +164,7 @@ Built (client/lua/, modern/modwin.rs), each checked live:
     pass with depth outlines; an error reported)
   - `client.process` / `set_affinity` / `set_priority` (`process`): the cores every thread may run on and the
     scheduling priority; checked live on Linux (cores 0-3, low, back to normal).
-  - Rules as switches too: `move_lock` (our abilities' and the weapon draw's move lock, scheduler op 0x2e), `all_maps`
+  - Rules as switches too: `move_lock` (our abilities' move lock, scheduler op 0x2e, and the engage / sheathe lock of the walk gate), `all_maps`
     (every map without its key item), `dead_commands`, `compass_monsters` (monster dots for every job),
     `player_collision`, `occlusion` (characters behind scenery), `menu_reach` (the AH and the nomad moogle menu
     closing 6 away), `send_interval` (ms between our datagrams, retail 400; checked live: 10 in 4 s at 400, 38 at
@@ -198,6 +201,10 @@ Built (client/lua/, modern/modwin.rs), each checked live:
   - `input.on_key` / `on_mouse` see every key edge and mouse event before egui and the game, as a chain across
     mods; returning true takes it (needs `input.capture`; a taken press takes its repeats and release). They are the
     player's input, so `actions` may act there.
+  - `input.on_pad` sees the game controller's button edges the same way; `input.pad` tells its buttons, raw sticks
+    and triggers, the movement and camera sticks as the button settings and dead zone give them to the game, and the
+    buttons of confirm, cancel and menu; `input.take_sticks` centres the movement and camera sticks for the game,
+    buttons on their slots too (`input.capture`)
   - `input.held`, `modifiers`, `mouse` (window pixels), `typing`; `input.press` ("ctrl+f1") and `send` (one edge),
     which reach the key functions and the UI as the keyboard's do (`input.capture`)
   - `binds.set` (exact modifiers, Windower's `^!~@` too) to a line run as typed or a function, on press or release,
@@ -342,6 +349,7 @@ through the main thread, only while some mod hooks that direction (an atomic fla
   - A folder may also carry DAT overlays (one mod can ship both).
 - **`mod.toml`:**
   - Identity: `id`, `name`, `version`, `api` (integer), `authors`, `description`.
+  - `category`: the Mods window heading it is listed under when no catalogue gives it one (none: Other).
   - Loading: `dependencies` (required / optional, with version ranges), `load_after`, `lobby` (the VM lives from
     process start instead of from login), `entry`.
   - `permissions`, `settings`, and localised strings.
@@ -384,8 +392,9 @@ and revoke them there.
 | `automation` | game actions on the mod's initiative: cast, target, move, trade, lot, NPC menus | GearSwap, AutoRA, Treasury, HealBot, FastFollow |
 | `packets.read` | raw packet hooks, read only | 58 / 106 add-ons |
 | `packets.write` | modify, block, inject | battlemod, DressUp, organizer, GearSwap |
-| `input.capture` | swallow keys and mouse, synthesise keys | Tab, Yush, autoenterkey |
+| `input.capture` | swallow keys, mouse and the game controller, synthesise keys | Tab, Yush, autoenterkey |
 | `files.shared` | read and write outside the mod's folder, in a shared data area | Logger, findAll, organizer |
+| `files.outside` | read folders the player picks or allows (a game install), read only | Retail Macros |
 | `net` | HTTP(S), UDP and TCP, open URLs | Pricer, CurePlease, Guildwork-style tools |
 | `exec` | run programs | Rich Presence helpers, update |
 | `multibox` | the local bus between clients, window focus, moving and sizing the game window | send, switch_focus, FastFollow, WinControl |
@@ -394,6 +403,8 @@ and revoke them there.
 | `process` | CPU affinity and scheduling priority of the client | Affinity |
 | `devices` | HID devices by their raw reports | Binder, GBinder, Stream Deck tools |
 | `mods` | `/lua load`, `unload`, `reload`, `hide`, `show` from the mod's lines (`commands.run`, binds) | add-on managers, per-job or per-zone loaders |
+
+On a PlayOnline (retail) login, the bundled mods that play for the player (Synthesis Amount, Event Rules, Loot Rules, Party Tools, Multibox, Auto Advance) lose `automation` and `packets.write` unless Settings' Mod Automation on PlayOnline is on (off by default). There `automation` counts as `actions`: they still act on the player's input (a typed command, a bind, a click in their window), and anything they would do on their own, inject or change does nothing (no error, one notice). Other mods keep their permissions. The behaviour switches that change what the server sees (`client.set_option`: dead_commands, move_lock, menu_reach, occlusion, equipset_delay, cutscene_speed, animation_rate, player_collision, send_interval, synth_amount, ah_result_delay, all_maps, compass_monsters) always stay as the game has them there, and injected packets go with the next timed datagram through the client's send gate, as the game's own sends do.
 
 Never exposed to any mod, not even read-only: the password, the 2FA secret, `secret.key`, session keys and the
 Blowfish state. Outgoing chat, commands and packets are rate-limited per mod. There is no WoW-style taint or combat

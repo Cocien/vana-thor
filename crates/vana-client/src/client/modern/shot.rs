@@ -118,10 +118,15 @@ fn kit_sample(p: &mut Panels) {
         640.0,
         |ui| {
             ui.set_width(440.0);
-            kit::slider_setting(ui, m, "Resolution", false, false, 17, 16, "2560x1440");
-            kit::slider_setting(ui, m, "GPU", true, false, 3, 1, "AMD Radeon RX 6800 XT (RADV NAVI21)");
+            kit::slider_setting(ui, m, "Music Volume", false, false, 21, 16, "80%");
+            let gpus = ["Default".to_string(), "AMD Radeon RX 6800 XT (RADV NAVI21)".to_string()];
+            kit::setting(ui, m, "GPU", true, true, false, |ui| kit::dropdown(ui, m, &gpus, &gpus[1], 1));
             kit::setting(ui, m, "3D Aspect", false, true, false, |ui| {
-                kit::choice(ui, m, &["Window".to_string(), "Config".to_string()], 1, 0)
+                kit::picker(ui, m, &["Window".to_string(), "Config".to_string()], 1, 0, false)
+            });
+            let aniso: Vec<String> = ["Off", "2x", "4x", "8x", "16x"].map(String::from).to_vec();
+            kit::setting(ui, m, "Anisotropic Filtering", false, true, false, |ui| {
+                kit::picker(ui, m, &aniso, 4, 0, false)
             });
             kit::line(
                 ui,
@@ -496,7 +501,6 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         mail: None,
         gm_reply: false,
     };
-    super::topbar::draw(m, ctx, &top);
     let (mut changed, mut chat_font) = (false, opts.chat_font);
     let mut p = Panels {
         m,
@@ -513,12 +517,17 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         scan_kinds: &mut 7,
         this: Default::default(),
         rooms: Default::default(),
+        party_rows: Vec::new(),
         retail: Default::default(),
         focus: Some("target"),
         hidden: Vec::new(),
         placed: Default::default(),
         opacity: Default::default(),
+        editing: false,
+        fixed: Default::default(),
+        edges: Default::default(),
     };
+    super::topbar::draw(&mut p, &top);
     // The chat window first, as the layer draws it: the location panel sits on it.
     let wh = [0x80, 0x80, 0x80, 0x80];
     let lines = vec![
@@ -559,6 +568,7 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
                 cmds: None,
             }),
             waiting: false,
+            held: Vec::new(),
             unread,
         },
         shown,
@@ -700,6 +710,12 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
     if opts.titles {
         titles_sample(&mut p);
     }
+    if opts.top_edge {
+        p.layout.insert("regime".into(), super::Place { x: 0.3, edge: 1, ..Default::default() });
+        p.layout.insert("widescan".into(), super::Place { x: 0.55, edge: 1, ..Default::default() });
+        super::extras::edge_sample(&mut p, "regime", "Training", false);
+        super::extras::edge_sample(&mut p, "widescan", "Wide Scan", true);
+    }
     if opts.list {
         list_sample(&mut p);
     }
@@ -728,7 +744,9 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
         super::modmgr::sample(&mut p);
     }
     if opts.settings {
-        let s = super::super::settings::SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        let mut s = super::super::settings::SettingsUi::open(&crate::config::Config::default(), [1920, 1080]);
+        // Enhanced Graphics' group shows unless FFXI_EG_GATED (the shot's adapter is not the player's).
+        s.enhanced = std::env::var_os("FFXI_EG_GATED").is_none();
         super::config::sample(&mut p, &s);
     }
     if opts.menus {
@@ -757,6 +775,10 @@ fn sample(m: &Modern, ctx: &egui::Context, layout: &mut Layout, opts: &Opts) {
     }
     if opts.rows.is_some() || opts.borders.is_some() {
         menu_sample(&mut p);
+    }
+    if opts.edit {
+        p.editing = true;
+        super::edit::draw(&mut p, &mut true, &mut Default::default(), super::modes::Mode::Exploration, &[], &[], &[]);
     }
     *m.rects.borrow_mut() = std::mem::take(&mut p.this);
     if opts.borders.is_some() {
@@ -816,6 +838,10 @@ pub struct Opts {
     pub rows: Option<String>,
     /// A window border style by name (borders.rs): the panels, the menu and an edge window drawn in it.
     pub borders: Option<String>,
+    /// A theme by name.
+    pub theme: Option<String>,
+    /// The layout editor over the panels.
+    pub edit: bool,
     /// The windows' background opacity.
     pub opacity: f32,
     /// A panel of the kit's controls.
@@ -838,6 +864,8 @@ pub struct Opts {
     pub alliance: bool,
     /// Title rows with long notes.
     pub titles: bool,
+    /// Edge windows on the top edge under the top bar.
+    pub top_edge: bool,
 }
 
 pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &Path, opts: &Opts) -> Result<()> {
@@ -860,7 +888,10 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
     let mut warm = ctx.run_ui(egui::RawInput { max_texture_side: side, ..Default::default() }, |_| {});
     let mut deltas: Vec<_> = warm.textures_delta.set.drain().collect();
     warm.textures_delta.clear();
-    let m = Modern::new(&ctx);
+    let mut m = Modern::new(&ctx);
+    if let Some(name) = &opts.theme {
+        m.set_theme(&ctx, name);
+    }
     m.set_opacity(opts.opacity);
     if let Some(name) = &opts.rows {
         m.row_style.set(super::rows::Style::from_name(name).with_context(|| format!("no row style {name}"))?);
@@ -869,7 +900,7 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
         m.border_style.set(super::borders::Style::from_name(name).with_context(|| format!("no border style {name}"))?);
     }
     if let Some((r, s)) = &opts.font {
-        super::theme::install_fonts_with(&ctx, Some((std::fs::read(r)?, std::fs::read(s)?)));
+        super::theme::install_fonts_with(&ctx, &m.theme, Some((std::fs::read(r)?, std::fs::read(s)?)));
     }
     let zoom = m.theme.zoom(height as f32, scale);
     ctx.set_zoom_factor(zoom);
@@ -890,6 +921,7 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
             max_texture_side: side,
             ..Default::default()
         };
+        m.now.set(frame as f64 * 0.5);
         let mut output = ctx.run_ui(raw, |ui| {
             let ctx = ui.ctx();
             if frame == 0 {

@@ -52,6 +52,28 @@ pub const TITLE_DEFAULT: u32 = 0x6c;
 /// The music change task: fade out, stop, start, optionally switch to a follow-up track.
 /// An event volume fade (FUN_10035a00 / tick FUN_10035940): the channel goes linearly from `from` to `to` over `total`
 /// ticks, and lands on `to` when it ends or a new fade replaces it (FUN_10035b00).
+/// Our mixer's shares of the Sound Effects volume, 0..1 (not retail; all 1.0 sounds as retail does).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mix {
+    pub world: f32,
+    pub ambient: f32,
+    pub ui: f32,
+}
+
+impl Default for Mix {
+    fn default() -> Self {
+        Self { world: 1.0, ambient: 1.0, ui: 1.0 }
+    }
+}
+
+impl Mix {
+    /// From the config's percentages.
+    pub fn of(cfg: &crate::config::Config) -> Self {
+        let f = |p: u32| p.min(100) as f32 / 100.0;
+        Self { world: f(cfg.world_volume), ambient: f(cfg.ambient_volume), ui: f(cfg.interface_volume) }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Fade {
     from: f32,
@@ -98,6 +120,9 @@ pub struct Audio {
     /// Music volume multipliers (DAT_10346650 x DAT_10346654) and the effects level factor (DAT_10346568).
     music: f32,
     effects: f32,
+    /// Our mixer (not retail; 1.0 each is retail): shares of `effects` for world effects (spells, steps, combat, the
+    /// scheduler's stream), the zone's ambient loop, and interface sounds (menus, targeting, chat calls, Lua mods).
+    mix: Mix,
     tick_acc: f32,
     /// Event sound volumes (ops 0x69 / 0x6a): music (DAT_10346570) and effects (DAT_1034656c).
     event_se: f32,
@@ -122,8 +147,9 @@ pub struct Audio {
     applied: (f32, f32, f32),
     /// Level of the track playing, for re-applying the event volume.
     cur_vol: i32,
-    /// Config-tool 0029: effects at once; a new one is dropped while that many play (FUN_10037510).
-    pub max_se: u32,
+    /// Config-tool 0029: effects at once; a new one is dropped while that many play (FUN_10037510). Set with
+    /// `set_max_se`, which also gives the mixer its slots.
+    max_se: u32,
     /// Voices asked for and not yet taken by the mixer: they count as playing.
     pending: std::cell::RefCell<std::collections::HashSet<u32>>,
     /// The last op 0x5c 0xb1 restart sent: another waits until the mixer has the track or 2 s pass (the loader reads
@@ -155,6 +181,7 @@ impl Audio {
                     task: None,
                     music,
                     effects,
+                    mix: Mix::default(),
                     tick_acc: 0.0,
                     event_se: 1.0,
                     event_stream: 1.0,
@@ -270,6 +297,22 @@ impl Audio {
         self.effects = effects;
     }
 
+    /// Our mixer's shares (not retail). Running voices take them on the next update.
+    pub fn set_mix(&mut self, mix: Mix) {
+        self.mix =
+            Mix { world: mix.world.clamp(0.0, 1.0), ambient: mix.ambient.clamp(0.0, 1.0), ui: mix.ui.clamp(0.0, 1.0) };
+    }
+
+    /// Config-tool 0029 (retail 12..20; ours up to mixer::VOICES, not retail). The mixer keeps retail's 20 slots
+    /// unless more are asked for, so a full table steals at 20 as retail's does.
+    pub fn set_max_se(&mut self, n: u32) {
+        let n = n.clamp(1, mixer::VOICES as u32);
+        if n != self.max_se {
+            self.max_se = n;
+            self.send(Cmd::Slots((n as usize).max(mixer::RETAIL_VOICES)));
+        }
+    }
+
     pub fn stop_music(&mut self, ticks: i32) {
         self.task = None;
         self.wanted = 0;
@@ -278,12 +321,12 @@ impl Audio {
 
     /// Unpositioned world effect at a level 0..127 before the config factor.
     pub fn play_se(&mut self, id: u32, level: i32) {
-        self.se_at(id, level, self.event_se);
+        self.se_at(id, level, self.event_se * self.mix.world);
     }
 
     /// An interface sound (menus, targeting): the event volume's mask 2 / 8 level (DAT_10346568).
     pub fn play_ui_se(&mut self, id: u32) {
-        self.se_at(id, 127, self.event_ui);
+        self.se_at(id, 127, self.event_ui * self.mix.ui);
     }
 
     /// A chat `<call>` sound (FUN_100380f0): volume = DAT_10351710 x 127, its level (event op 0x69 mask 0x10), not
@@ -293,7 +336,7 @@ impl Audio {
         if self.call_level <= 0.0 || self.status.voices.load(std::sync::atomic::Ordering::Relaxed) >= self.max_se {
             return;
         }
-        let level = ((127.0 * self.effects * self.call_level) as i32).clamp(0, 127) as u8;
+        let level = ((127.0 * self.effects * self.mix.ui * self.call_level) as i32).clamp(0, 127) as u8;
         self.pending.borrow_mut().insert(CALL);
         let _ = self.tx.send(Req::Voice { id, level, pan: 0x40, handle: CALL, limit: 0 });
     }
@@ -317,7 +360,7 @@ impl Audio {
         if self.status.voices.load(std::sync::atomic::Ordering::Relaxed) >= self.max_se {
             return;
         }
-        let lv = ((level as f32 * self.effects) as i32).clamp(0, 127) as u8;
+        let lv = ((level as f32 * self.effects * self.mix.ui) as i32).clamp(0, 127) as u8;
         log::debug!("mod sound: {} bytes at level {lv}", bytes.len());
         let Some(dec) = decoder(bytes, "mod sound", 0) else { return };
         let _ = self.tx.send(Req::Cmd(Cmd::PlaySe { dec, level: lv, pan: 0x40, priority: 0, handle: 0, limit: 0 }));
@@ -341,7 +384,7 @@ impl Audio {
     /// A voice's level: world effects take the event's effect volume, the stream only mask 8.
     fn voice_level_of(&self, handle: u32, level: i32) -> u8 {
         if self.streams.contains(&handle) {
-            ((level as f32 * self.effects * self.event_stream) as i32).clamp(0, 127) as u8
+            ((level as f32 * self.effects * self.mix.world * self.event_stream) as i32).clamp(0, 127) as u8
         } else {
             self.se_level(level)
         }
@@ -378,7 +421,7 @@ impl Audio {
     }
 
     fn se_level(&self, level: i32) -> u8 {
-        ((level as f32 * self.effects * self.event_se) as i32).clamp(0, 127) as u8
+        ((level as f32 * self.effects * self.mix.world * self.event_se) as i32).clamp(0, 127) as u8
     }
 
     /// Event volume (0x69 set / 0x6a fade, FUN_100b5c30 / FUN_10034be0): mask 1 world effects, 2 interface, 4 the zone's
@@ -518,7 +561,7 @@ impl Audio {
     }
 
     fn zone_level(&self) -> u8 {
-        ((127.0 * self.effects * self.event_zone) as i32).clamp(0, 127) as u8
+        ((127.0 * self.effects * self.mix.ambient * self.event_zone) as i32).clamp(0, 127) as u8
     }
 
     /// Advances the music task by real time at the client's 60 Hz tick.
@@ -528,7 +571,7 @@ impl Audio {
         }
         self.step_fades(dt * 60.0);
         // Running effect voices follow the effects factor and the event channels.
-        let factors = (self.effects, self.event_se, self.event_stream);
+        let factors = (self.effects * self.mix.world, self.event_se, self.event_stream);
         if factors != self.applied {
             self.applied = factors;
             let alive = self.alive();
@@ -915,6 +958,16 @@ mod tests {
         assert!(!c.files.contains_key(&1) && c.files.contains_key(&3));
         assert!(c.get(2, || panic!("read again")).is_none());
         assert!(c.bytes <= SE_BUDGET);
+    }
+
+    /// The mixer's shares start at 100% (retail) and read the config's percentages.
+    #[test]
+    fn mix_from_config() {
+        let mut c = crate::config::Config::default();
+        assert_eq!(Mix::of(&c), Mix::default());
+        assert_eq!(Mix::default(), Mix { world: 1.0, ambient: 1.0, ui: 1.0 });
+        (c.world_volume, c.ambient_volume, c.interface_volume) = (50, 0, 250);
+        assert_eq!(Mix::of(&c), Mix { world: 0.5, ambient: 0.0, ui: 1.0 });
     }
 
     #[test]

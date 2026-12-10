@@ -1,6 +1,7 @@
 /target
 /CLAUDE.md
 __pycache__/
+.idea/
 
 # Android Gradle / APK build outputs (sources under android/ are tracked)
 android/.gradle/

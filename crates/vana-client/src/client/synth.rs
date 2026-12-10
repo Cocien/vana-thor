@@ -843,15 +843,32 @@ pub fn key(w: &mut World, gu: &GameUi, key: egui::Key) {
 }
 
 /// The mouse (winhits.rs): cmbmenu, cmbhwin, cmbhlst's rows and tskill1 as the generic window; the crystal list and
-/// the picker as the item list (hover moves the row, a click on it is Enter, a right click Escape); itemctrl as
+/// the picker as the item list (a row takes the cursor by winhits::takes, a click on it is Enter, a right click
+/// Escape); itemctrl as
 /// retail's (winhits::ctr).
-pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), moved: bool, clicked: bool, right: bool) {
+pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
+    if w.modern {
+        return;
+    }
+    hover(w, gu, sw, sh, p, clicked, right);
+    // cmbhlst's frame hook (win_cmbhlst_v50 0x101e4200): while it has the focus, the pointer in cmbhwin's frame is
+    // the list's message 8 (Num+: cmbhwin takes the focus, SE 0013; super::winhits::hook). cmbhwin's asks nothing of
+    // the mouse.
+    let away = w.synth.win.as_ref().is_some_and(|s| s.focus == Focus::Away);
+    let list = w.synth.menu.as_ref().is_some_and(|m| matches!(m.history, Some((_, None))));
+    if away && list && w.confirm.is_none() && super::winhits::hook(w, gu, super::winhits::frame_of(w, CMBHWIN), p) {
+        num_plus(w);
+    }
+}
+
+/// The hover and the buttons on the focused window.
+fn hover(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
     use super::winhits::generic;
     if w.modern {
         return;
     }
     let keys = |w: &mut World, gu: &GameUi, k: egui::Key| key(w, gu, k);
-    // A picker row: hover moves the cursor, a click on it is Enter.
+    // A picker row: it takes the cursor by winhits::takes, a click on it is Enter.
     let list = |w: &mut World, (scroll, cursor): (usize, usize), n: usize, set: fn(&mut World, usize)| {
         let row = super::post::picker_row(gu, sw, sh, p);
         if right && row.is_some() {
@@ -859,11 +876,10 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
             return;
         }
         let Some(r) = row.filter(|r| scroll + r < n) else { return };
-        gu.hover.set(true);
-        if r != cursor && (moved || clicked) {
+        if super::winhits::takes(gu, "menu    inventor", r as u16 + 1, true) && r != cursor {
             set(w, r);
             w.sounds.push(Ui::Cursor as u32);
-        } else if clicked {
+        } else if clicked && r == cursor {
             key(w, gu, egui::Key::Enter);
         }
     };
@@ -875,7 +891,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
             cursor,
             1..=10,
             p,
-            moved,
             clicked,
             right,
             |w, id| {
@@ -905,7 +920,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
                     f,
                     1..=2,
                     p,
-                    moved,
                     clicked,
                     right,
                     |w, id| {
@@ -922,7 +936,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
                     cur,
                     1..=n.max(1),
                     p,
-                    moved,
                     clicked,
                     right,
                     |w, id| {
@@ -950,7 +963,6 @@ pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), move
                         sel,
                         1..=2,
                         p,
-                        moved,
                         clicked,
                         right,
                         |w, id| {
@@ -1121,6 +1133,11 @@ pub fn on_effect(w: &mut World, id: u32, index: u16, effect: i16, kind: i8, stat
     w.synth.anims.insert(id, Anim { file, kind: kind.clamp(0, 2) as u8, timer: timer as f32, state: 0 });
     if id == w.my_id {
         w.my_motion.status = status as u8;
+        // FUN_1009f430 (0x1009f489): ours with our model up (+0x120 bit 9) gets FUN_100a6070(0): autorun and /follow
+        // end (the frame's walk prints "Follow canceled."). Not while an unload mark has freed our model.
+        if w.my_model_up() {
+            w.autorun = false;
+        }
     } else if let Some(e) = w.entities.get_mut(&id) {
         e.motion.status = status as u8;
     }
@@ -1624,7 +1641,8 @@ pub fn draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Vec<[f32; 4]> {
         _ => (0.0, 0.0),
     };
     if let Some((_, _, v, max)) = s.qty.or(amount)
-        && let Some(win) = gu.lobby_window_off(ITEMCTRL, sw, sh, off, Some(1), true, &[])
+        && let Some(win) =
+            gu.lobby_window_off(ITEMCTRL, sw, sh, off, Some(super::winhits::ctr_cursor(w, gu, ITEMCTRL)), true, &[])
     {
         super::winhits::record(w, ITEMCTRL, &win);
         let [x, y, ..] = win.frame;

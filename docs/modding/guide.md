@@ -54,6 +54,7 @@ Every key is optional:
 | `api` | The API version it was written for. A mod asking for a newer API than the client has is not loaded. | `1` |
 | `authors` | A list of names. | none |
 | `description` | One line about it. | none |
+| `category` | The heading the Mods window lists it under, such as `Combat` or `Chat & Party` (a catalogue's category comes first). | Other |
 | `entry` | The file that runs at load. | `init.lua` |
 | `permissions` | What it asks to do (see [Permissions](#permissions)). | none |
 | `lobby` | `true` to run before login, from the login screen on (see [below](#mods-that-run-before-login)). | `false` |
@@ -248,8 +249,9 @@ forms = [                           # its other forms, each with a separate line
 ]
 ```
 
-Leave `args` out when the command does nothing alone and only its `forms` are used. A command name may not be `lua`,
-`mods` or one of the game's commands: the mod then does not load.
+Leave `args` out when the command does nothing alone and only its `forms` are used. A command name may not be `lua` or
+`mods`: the mod then does not load. A game command's name (or one of the client's own, such as `favs`) is allowed, but
+the command then answers to `//name` only.
 
 A placeholder can be typed, so the Mods window's form for it offers choices: `params` on the command (its main form)
 or on a form, each naming the placeholder by its first word.
@@ -366,8 +368,9 @@ permissions = ["actions", "net"]
 | `automation` | Game actions at any time: from events, timers, or your logic. |
 | `packets.read` | Hooks that read packets. |
 | `packets.write` | Changing, blocking and sending packets. |
-| `input.capture` | Taking keys and the mouse away from the game, and pressing keys. |
+| `input.capture` | Taking keys, the mouse and the game controller's buttons and sticks away from the game, and pressing keys. |
 | `files.shared` | A folder shared by every mod with this permission. |
+| `files.outside` | Reads folders the player picks or allows (`fs.pick_folder`, `fs.open_folder`), read only. |
 | `net` | The internet and local connections: web requests, TCP, UDP, opening links. |
 | `exec` | Starting programs, and recording the game window to video. |
 | `multibox` | Talking to your other game windows on this computer, and moving or focusing the game window. |

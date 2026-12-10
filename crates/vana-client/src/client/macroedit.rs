@@ -1201,13 +1201,16 @@ fn draw_editor(gu: &mut GameUi, w: &World, d: &Editor, sw: f32, sh: f32, free: b
     gu.text(&label, x0 + 34.0, y0 + 36.0, 0, WHITE.to_le_bytes());
     let text = |f: usize| shown(w, &d.fields[f]);
     if let Some(&(_, r)) = win.children.iter().find(|(id, _)| *id == 3) {
-        // The title as it is (FUN_10191db0); the live field takes German's quotation marks (FUN_101c76b0).
-        let title = if d.editing == Some(0) { german_quotes_str(&text(0), 0x41a).into_owned() } else { text(0) };
-        gu.text_fit(&title, r[0] + 2.0, r[1] + 5.0, 120.0, WHITE);
+        // The title as it is, not cut (FUN_10191db0); the live field takes German's quotation marks (FUN_101c76b0).
+        if d.editing == Some(0) {
+            gu.text_fit(&german_quotes_str(&text(0), 0x41a), r[0] + 2.0, r[1] + 5.0, 120.0, WHITE);
+        } else {
+            gu.text(&text(0), r[0] + 2.0, r[1] + 5.0, 0, WHITE.to_le_bytes());
+        }
         if d.editing == Some(0) {
             caret_at(gu, w, &d.fields[0], d.caret, r[0] + 2.0, r[1] + 5.0, 120.0);
             if let Some(f) = &w.field_fep {
-                rects.push(super::fep::draw_list(gu, &f.cands, f.sel, r[0] - 6.0, r[1] + 3.0));
+                rects.push(super::fep::draw_list(gu, &f.cands, f.sel, &f.win, r[0] - 6.0, r[1] + 3.0));
             }
         }
     }
@@ -1217,11 +1220,14 @@ fn draw_editor(gu: &mut GameUi, w: &World, d: &Editor, sw: f32, sh: f32, free: b
             gu.text_fit(&german_quotes_str(&text(k + 1), 0x41a), x, y, 325.0, WHITE);
             caret_at(gu, w, &d.fields[k + 1], d.caret, x, y, 325.0);
             if let Some(f) = &w.field_fep {
-                rects.push(super::fep::draw_list(gu, &f.cands, f.sel, x - 8.0, y - 2.0));
+                rects.push(super::fep::draw_list(gu, &f.cands, f.sel, &f.win, x - 8.0, y - 2.0));
             }
         } else {
-            // A line not edited: FUN_10191710 on its 0x98-byte buffer.
-            gu.text_fit(&german_quotes_str(&text(k + 1), 0x98), x, y, 315.0, WHITE);
+            // A line not edited (win_macro_v10 FUN_101a70c0): its bytes expanded with the auto-translate brackets
+            // into a 0x98-byte buffer (FUN_101b8850(.., 0x98, 1, 0)), German's quotation marks on it (FUN_10191710),
+            // cut at 315 (FUN_10191c70(x, y, .., 0x13b, 0)).
+            let line = super::fep::braced_cap(w, &crate::dat::font::decode_sjis(&d.fields[k + 1]), 0x98);
+            gu.text_cut(&german_quotes_str(&line, 0x98), x, y, 315.0, WHITE);
         }
     }
     rects.push(win.frame);
@@ -1241,8 +1247,6 @@ pub(super) fn hit(w: &World, name: &str, win: &super::game_ui::LobbyWin) {
     super::winhits::record(w, name, win);
 }
 
-pub(super) use super::winhits::child_under;
-
 /// The generic window mouse with this chain's keys.
 pub(super) fn generic(
     w: &mut World,
@@ -1251,28 +1255,62 @@ pub(super) fn generic(
     cursor: u16,
     ids: std::ops::RangeInclusive<u16>,
     p: (f32, f32),
-    moved: bool,
     clicked: bool,
     right: bool,
     set: impl FnOnce(&mut World, u16),
 ) {
-    super::winhits::generic(w, gu, name, cursor, ids, p, moved, clicked, right, set, key);
+    super::winhits::generic(w, gu, name, cursor, ids, p, clicked, right, set, key);
 }
 
-/// The mouse on the chain (no typing field open). Over the other palette the focus moves there at that column
-/// *(inf: retail's window focus on a click)*.
-pub fn pointer(w: &mut World, gu: &GameUi, _sw: f32, _sh: f32, p: (f32, f32), moved: bool, clicked: bool, right: bool) {
+/// The mouse on the chain (no typing field open): the focused window's children as the generic window, then the
+/// focused window's frame hook (super::winhits::hook, after the hover as FUN_10160fd0 runs them):
+/// - a palette's (win_mcr1edit_v28 0x101a61d0 / win_mcr2edit_v28 0x101a68b0): the pointer in the other palette's frame
+///   is FUN_101a5b10 with the palette's own column (both palettes' columns set to it, the focus to the other palette,
+///   SE 0001); in mcrbedit's frame, message 8 (Num+: mcrbedit takes the focus);
+/// - macro's (win_macro_v28 0x101a6fd0): with the cursor on lines 4..9, the pointer in mcrledit's frame is message 8;
+/// - mcrbedit's (FUN_101a7510) and mcrledit's (FUN_101a78b0): the pointer in macro's frame is message 8 (the menu
+///   closes, SE 0013).
+pub fn pointer(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
     if w.modern {
         return;
     }
+    hover(w, gu, sw, sh, p, clicked, right);
+    let Some(e) = w.macroedit.as_ref().filter(|m| m.sets.is_none()).and_then(|m| m.book.as_ref()?.edit.as_ref()) else {
+        return;
+    };
+    let hook = |name: &str| super::winhits::hook(w, gu, super::winhits::frame_of(w, name), p);
+    let (flip, plus) = match (&e.editor, e.bopt) {
+        (Some(d), _) if d.editing.is_some() => (None, false),
+        (Some(d), _) if d.lopt.is_some() => (None, hook(MACRO)),
+        (Some(d), _) => (None, (4..=9).contains(&d.sel) && hook(LEDIT)),
+        (None, Some(_)) => (None, hook(MACRO)),
+        (None, None) => {
+            let (focus, col) = (e.focus, e.cols[e.focus as usize - 1]);
+            (hook(&format!("palette{}", 3 - focus)).then_some((3 - focus, col)), hook(BEDIT))
+        }
+    };
+    if let Some((other, col)) = flip {
+        if let Some(e) = edit_mut(w) {
+            e.focus = other;
+            e.cols = [col; 2];
+        }
+        w.sounds.push(Ui::Cursor as u32);
+    }
+    if plus {
+        num_plus(w);
+    }
+}
+
+/// The hover and the buttons on the focused window of the chain.
+fn hover(w: &mut World, gu: &GameUi, sw: f32, sh: f32, p: (f32, f32), clicked: bool, right: bool) {
     let Some(me) = w.macroedit.as_ref() else { return };
     if me.sets.is_some() {
-        super::esmenu::pointer(w, gu, _sw, _sh, p, moved, clicked, right);
+        super::esmenu::pointer(w, gu, sw, sh, p, clicked, right);
         return;
     }
     let Some(b) = me.book.as_ref() else {
         let sel = me.menu_sel;
-        generic(w, gu, MENU, sel, 1..=2, p, moved, clicked, right, |w, id| {
+        generic(w, gu, MENU, sel, 1..=2, p, clicked, right, |w, id| {
             if let Some(m) = w.macroedit.as_mut() {
                 m.menu_sel = id;
             }
@@ -1285,13 +1323,13 @@ pub fn pointer(w: &mut World, gu: &GameUi, _sw: f32, _sh: f32, p: (f32, f32), mo
     let (sel, opt) = (b.sel, b.opt);
     let Some(e) = b.edit.as_ref() else {
         match opt {
-            Some(o) => generic(w, gu, SELOP, o, 1..=5, p, moved, clicked, right, |w, id| {
+            Some(o) => generic(w, gu, SELOP, o, 1..=5, p, clicked, right, |w, id| {
                 if let Some(b) = w.macroedit.as_mut().and_then(|m| m.book.as_mut()) {
                     b.opt = Some(id);
                 }
             }),
             // The rows and the page arrows (21 / 22): the arrows are parts like the rows (mcres20's too, esmenu.rs).
-            None => generic(w, gu, SELEC, sel, 1..=22, p, moved, clicked, right, |w, id| {
+            None => generic(w, gu, SELEC, sel, 1..=22, p, clicked, right, |w, id| {
                 if let Some(b) = w.macroedit.as_mut().and_then(|m| m.book.as_mut()) {
                     b.sel = id;
                 }
@@ -1302,54 +1340,29 @@ pub fn pointer(w: &mut World, gu: &GameUi, _sw: f32, _sh: f32, p: (f32, f32), mo
     match (&e.editor, e.bopt) {
         (Some(d), _) if d.editing.is_some() => {}
         (Some(d), _) => match d.lopt {
-            Some(o) => generic(w, gu, LEDIT, o, 1..=3, p, moved, clicked, right, |w, id| {
+            Some(o) => generic(w, gu, LEDIT, o, 1..=3, p, clicked, right, |w, id| {
                 if let Some(d) = edit_mut(w).and_then(|e| e.editor.as_mut()) {
                     d.lopt = Some(id);
                 }
             }),
             None => {
-                // The editor's twin of the same hover (0x101a62f4): the pointer over mcrledit is Num+.
-                if super::winhits::over(w, LEDIT, p) && (moved || clicked) && (4..=9).contains(&d.sel) {
-                    gu.hover.set(true);
-                    num_plus(w);
-                    return;
-                }
                 let sel = d.sel;
-                generic(w, gu, MACRO, sel, 1..=9, p, moved, clicked, right, |w, id| {
+                generic(w, gu, MACRO, sel, 1..=9, p, clicked, right, |w, id| {
                     if let Some(d) = edit_mut(w).and_then(|e| e.editor.as_mut()) {
                         d.sel = id;
                     }
                 });
             }
         },
-        (None, Some(o)) => generic(w, gu, BEDIT, o, 1..=3, p, moved, clicked, right, |w, id| {
+        (None, Some(o)) => generic(w, gu, BEDIT, o, 1..=3, p, clicked, right, |w, id| {
             if let Some(e) = edit_mut(w) {
                 e.bopt = Some(id);
             }
         }),
         (None, None) => {
             let (focus, cols) = (e.focus, e.cols);
-            // FUN_101a47e0: while the mouse drives the menus, the pointer over mcrbedit is the palette sending itself
-            // message 8, i.e. Num+.
-            if super::winhits::over(w, BEDIT, p) && (moved || clicked) {
-                gu.hover.set(true);
-                num_plus(w);
-                return;
-            }
-            let other = 3 - focus;
-            if let (Some(id), _) = child_under(w, &format!("palette{other}"), p, 1..=10, |_| Some((0.0, 0.0)))
-                && (moved || clicked)
-            {
-                gu.hover.set(true);
-                if let Some(e) = edit_mut(w) {
-                    e.focus = other;
-                    e.cols[other as usize - 1] = id - 1;
-                }
-                w.sounds.push(Ui::Cursor as u32);
-                return;
-            }
             let p_name = format!("palette{focus}");
-            generic(w, gu, &p_name, cols[focus as usize - 1] + 1, 1..=10, p, moved, clicked, right, |w, id| {
+            generic(w, gu, &p_name, cols[focus as usize - 1] + 1, 1..=10, p, clicked, right, |w, id| {
                 if let Some(e) = edit_mut(w) {
                     e.cols[focus as usize - 1] = id - 1;
                 }

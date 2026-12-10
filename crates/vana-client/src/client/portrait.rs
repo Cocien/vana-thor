@@ -27,6 +27,8 @@ struct Slot {
 pub struct Portraits {
     slots: Vec<Slot>,
     finish: Option<crate::render::portrait::PortraitFinish>,
+    /// The scene format the slots and the finish were made for (Tone Mapping's float world, render/tonemap.rs).
+    format: Option<wgpu::TextureFormat>,
 }
 
 /// The game UI's image name of slot `k`.
@@ -50,7 +52,7 @@ fn premul(c: [u8; 4]) -> [f32; 4] {
 pub(super) fn camera(w: &World, places: &HashMap<u32, Place>, id: u32, oval: bool) -> Option<Camera> {
     let p = places.get(&id)?;
     let a = w.actors.get(&id)?;
-    let head = super::attach_point(w, places, id, 3)?;
+    let head = super::rest_attach_point(w, places, id, 3)?;
     // y is down: the model's top is above the head point.
     let top = p.pos.y + a.top;
     let span = (head.y - top).abs().max(0.05);
@@ -75,6 +77,13 @@ impl Portraits {
         want: &[(Wanted, Camera, &ActorGpu)],
     ) -> HashMap<u32, (String, egui::TextureId)> {
         let mut out = HashMap::new();
+        if self.format != Some(format) {
+            for s in self.slots.drain(..) {
+                egui.free_texture(&s.egui);
+            }
+            self.finish = None;
+            self.format = Some(format);
+        }
         let wanted: Vec<u32> = want.iter().map(|w| w.0.entity).collect();
         for &(p, cam, a) in want.iter().take(SLOTS) {
             let size = target_size(p.size);

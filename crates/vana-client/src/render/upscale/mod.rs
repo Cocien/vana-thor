@@ -4,10 +4,11 @@
 //! scalars), runs the upscaler, and hands the scaling pass its output at background size. The UI draws after, at
 //! window size. Off, none of it runs and the scaling pass reads the scene as before.
 //!
-//! Upscalers: AMD FSR 3.1 (fsr.rs, FidelityFX SDK, MIT) and an external engine fed the same inputs through raw
-//! Vulkan handles (external.rs). `capture` dumps one frame's inputs for offline work.
+//! Upscalers: AMD FSR 3.1 (fsr.rs, FidelityFX SDK, MIT), NVIDIA DLSS (dlss.rs, cargo feature `dlss`) and an
+//! external engine fed the same inputs through raw Vulkan handles (external.rs). `capture` dumps one frame's inputs for offline work.
 
 pub mod capture;
+pub mod dlss;
 pub mod external;
 pub mod fsr;
 #[cfg(any(target_os = "linux", windows))]
@@ -66,11 +67,29 @@ pub fn set_status(fsr: Result<(), String>) {
     }
 }
 
-/// Whether config `upscaler` `kind` (1 FSR, 2 External) can run here; else why not, for Settings.
+/// Whether config `upscaler` `kind` (1 FSR, 2 External, 4 DLSS) can run here; else why not, for Settings. DLSS's is
+/// read live: NGX may refuse the GPU only once the runtime is in, after the device was made.
 pub fn status(kind: u32) -> Result<(), String> {
     let s = STATUS.lock().ok().and_then(|n| n.clone());
     let Some((fsr, ext)) = s else { return Err("no device yet".into()) };
-    if kind == 2 { ext } else { fsr }
+    match kind {
+        2 => ext,
+        dlss::DLSS => fsr.and_then(|()| dlss::status()),
+        _ => fsr,
+    }
+}
+
+/// Whether config `upscaler` `kind` is a temporal upscaler (jittered, run by `Upscale`): FSR 3.1, the external engine,
+/// DLSS. FSR 1 (3) is spatial, in the scaling pass.
+pub fn temporal(kind: u32) -> bool {
+    matches!(kind, 1 | 2 | dlss::DLSS)
+}
+
+/// The texture LOD bias for a render width below the display's, as AMD's guides give it: log2(render / display) - 1
+/// for a temporal upscaler (FSR 3.1, DLSS, the external engine; they rebuild the detail from the frames before, so the extra
+/// -1), log2(render / display) for FSR 1. Textures then keep about the display size's mip level.
+pub fn lod_bias(render: u32, display: u32, temporal: bool) -> f32 {
+    (render.max(1) as f32 / display.max(1) as f32).log2() - if temporal { 1.0 } else { 0.0 }
 }
 
 /// Output-to-render ratio by quality mode (config `upscale_quality`): Native AA, Quality, Balanced, Performance,
@@ -291,6 +310,8 @@ pub struct Upscale {
     lib: Option<Result<std::sync::Arc<external::Engine>, String>>,
     /// Neural rendering's output (render size).
     nr_out: Option<wgpu::Texture>,
+    /// The neural rendering pass's views (its own: the upscale's inputs differ).
+    nr_views: Option<external::Views>,
     /// This frame's camera and jitter, from the world.
     pub frame_camera: Option<FrameCamera>,
     pub jitter_px: [f32; 2],
@@ -347,6 +368,7 @@ impl Upscale {
             engine: None,
             lib: None,
             nr_out: None,
+            nr_views: None,
             frame_camera: None,
             jitter_px: [0.0; 2],
             render: [1, 1],
@@ -371,7 +393,10 @@ impl Upscale {
         temporal: bool,
     ) -> ([u32; 2], Vec2) {
         let render = if temporal { render_size(output, quality) } else { output };
-        if self.targets.as_ref().is_none_or(|t| t.size != render) || self.output != output {
+        // A new scene format too (Tone Mapping's float world, render/tonemap.rs): the snapshots are copies of it.
+        if self.targets.as_ref().is_none_or(|t| t.size != render || t.snap_opaque.format() != scene)
+            || self.output != output
+        {
             self.targets = Some(Targets::new(gpu, render, scene));
             self.reset = true;
         }
@@ -411,6 +436,11 @@ impl Upscale {
         }
     }
 
+    /// Neural rendering is off: its output and views would hold their sizes' targets past a resize.
+    pub fn drop_neural(&mut self) {
+        (self.nr_views, self.nr_out) = (None, None);
+    }
+
     /// The engine library, loaded once.
     fn lib(&mut self, gpu: &Gpu) -> Option<std::sync::Arc<external::Engine>> {
         let lib = self.lib.get_or_insert_with(|| {
@@ -419,7 +449,7 @@ impl Upscale {
         lib.as_ref().ok().cloned()
     }
 
-    /// The upscaler for config `kind` (1 FSR, 2 external), made when it changes.
+    /// The upscaler for config `kind` (1 FSR, 2 external, 4 DLSS), made when it changes.
     fn engine(&mut self, gpu: &Gpu, kind: u32) -> Option<&mut Box<dyn Upscaler>> {
         if self.kind != kind {
             self.failed = None;
@@ -434,6 +464,7 @@ impl Upscale {
                     Some(lib) => external::External::new(lib).map(|e| Box::new(e) as Box<dyn Upscaler>),
                     None => Err("no engine library".into()),
                 },
+                dlss::DLSS => dlss::new(gpu),
                 _ => Err("off".into()),
             }
             .inspect(|e| log::info!("upscaler: {}", e.name()))
@@ -466,14 +497,22 @@ impl Upscale {
     ) -> Option<(wgpu::TextureView, [u32; 2])> {
         let depth_tex = depth.texture();
         let fc = self.frame_camera?;
+        let nr = if neural && debug == 0 { self.lib(gpu).filter(|l| l.nr.is_some()) } else { None };
+        if nr.is_none() {
+            self.drop_neural();
+        }
         // The upscaler is made first: one that cannot run leaves the frame to the scaling pass.
         let mut engine = if debug == 0 && kind != 0 {
             self.engine(gpu, kind)?;
             Some(self.engine.take()?)
         } else {
+            // Upscaling off: the upscaler goes, with the textures it holds (made anew when turned on again), and an
+            // upscaler's failure stays with its own kind.
+            if kind == 0 {
+                (self.engine, self.kind, self.failed) = (None, 0, None);
+            }
             None
         };
-        let nr = if neural && debug == 0 { self.lib(gpu).filter(|l| l.nr.is_some()) } else { None };
         let mut nr_out = self.nr_out.take();
         let now = std::time::Instant::now();
         let dt_ms = (now - self.last).as_secs_f32() * 1000.0;
@@ -498,6 +537,8 @@ impl Upscale {
         u.extend_from_slice(&vp.to_cols_array());
         u.extend_from_slice(&prev_vp.to_cols_array());
         u.extend_from_slice(&[size[0] as f32, size[1] as f32, REACTIVE_SCALE, COMPOSITION_SCALE]);
+        let hdr = scene.texture().format() == crate::render::tonemap::HDR_FORMAT;
+        u.extend_from_slice(&[hdr as u32 as f32, 0.0, 0.0, 0.0]);
         gpu.queue.put(&self.prep_uniform, 0, bytemuck::cast_slice(&u));
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -570,7 +611,7 @@ impl Upscale {
                 nr_out = Some(external::output_texture(gpu, "neural rendering output", size));
             }
             if let Some(o) = &nr_out {
-                neural_done = lib.run(gpu, encoder, &Inputs { output: size, ..inputs }, o, f);
+                neural_done = lib.run(gpu, encoder, &Inputs { output: size, ..inputs }, o, f, &mut self.nr_views);
             }
         }
         let inputs = match (&nr_out, neural_done) {
@@ -645,6 +686,19 @@ mod tests {
         assert_eq!(halton(3, 2), 0.75);
         assert!((halton(1, 3) - 1.0 / 3.0).abs() < 1e-6);
         assert!((halton(2, 3) - 2.0 / 3.0).abs() < 1e-6);
+    }
+
+    /// AMD's biases: FSR 3.1 -1 at Native AA, about -1.58 at Quality, -2 at Performance, -2.58 at Ultra
+    /// Performance; FSR 1 the same without the -1; none at the display size.
+    #[test]
+    fn texture_lod_bias() {
+        let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+        assert!(near(lod_bias(1920, 1920, true), -1.0));
+        assert!(near(lod_bias(1280, 1920, true), -1.585));
+        assert!(near(lod_bias(960, 1920, true), -2.0));
+        assert!(near(lod_bias(640, 1920, true), -2.585));
+        assert!(near(lod_bias(960, 1920, false), -1.0));
+        assert!(near(lod_bias(1920, 1920, false), 0.0));
     }
 
     #[test]

@@ -68,7 +68,7 @@ data.assign("RDM", nil, 1, 1, lib_id)
 data.assign("RDM", nil, 1, 3, grp_id)
 
 local bar = require("src.bar")
-bar.hooks = { changed = function() end, open_manager = function() end, palette = function() end }
+bar.hooks = { changed = function() end, open_manager = function() end }
 bar.rebuild()
 
 assert(HUD.elems["ovb_1_1"], "overlay draws slot 1:1")
@@ -140,7 +140,7 @@ local mode = require("src.mode")
 input.pad = function() return { connected = true, buttons = {} } end
 mode.set("gamepad")
 local pad = require("src.pad")
-pad.hooks = { changed = function() end, open_manager = function() end, palette = function() end,
+pad.hooks = { changed = function() end, open_manager = function() end,
   editing = function() return false end }
 bar.rebuild()
 pad.rebuild()
@@ -155,3 +155,28 @@ OVER.pad_autohide = true
 mode.set("gamepad")
 pad.rebuild()
 assert(HUD.elems["ovp_idle"], "folded crossbars show an Open Manager HUD button in overlay mode")
+-- A screen narrower than the crossbars: the block scales down to fit, every slot on screen.
+OVER.pad_autohide = false
+local wide = hud.screen
+hud.screen = function() return { width = 300, height = 600, ui_scale = 1 } end
+HUD.elems = {}
+pad.rebuild()
+local n = 0
+for id, el in pairs(HUD.elems) do
+  if el.kind == "rect" and id:match("^ovp_[^_]+_[^_]+$") then
+    n = n + 1
+    assert(el.spec.x >= 0 and el.spec.x + el.spec.w <= 300, ("%s off screen at x %s w %s"):format(id, el.spec.x, el.spec.w))
+  end
+end
+assert(n > 0, "no crossbar slots drawn on the narrow screen")
+-- Their text scales with them: the key hints are smaller than at full size.
+local HINT = require("src.slotview").HINT_SIZE
+local hints = 0
+for id, el in pairs(HUD.elems) do
+  if el.kind == "text" and id:match("^ovp_[^_]+_[^_]+_k$") then
+    hints = hints + 1
+    assert(el.spec.size < HINT, ("%s hint size %s, not scaled below %s"):format(id, el.spec.size, HINT))
+  end
+end
+assert(hints > 0, "no crossbar key hints drawn on the narrow screen")
+hud.screen = wide

@@ -4,6 +4,7 @@
 
 use super::game_ui::GameUi;
 use crate::audio::Ui as Se;
+use crate::lock::Locked;
 use anyhow::{Context, Result, bail};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -116,7 +117,9 @@ pub type Shared = Arc<Mutex<Status>>;
 /// The PlayOnline Viewer's check in the background, into `s` (a player who picks PlayOnline after start gets its
 /// row without the other checks running again).
 pub fn start_viewer(s: &Shared) {
-    s.lock().unwrap().viewer = Some(Game::Checking);
+    // The retail builds merged since this release (a PlayOnline sign-in refuses one it doesn't know).
+    std::thread::spawn(crate::net::lobby::refresh_known_builds);
+    s.locked().viewer = Some(Game::Checking);
     let v = s.clone();
     std::thread::spawn(move || {
         let root = crate::config::viewer_dir();
@@ -124,7 +127,7 @@ pub fn start_viewer(s: &Shared) {
         // when every file is current).
         let viewer = match crate::patch::viewer_behind(&root) {
             Ok(Some(server)) => {
-                v.lock().unwrap().viewer = Some(Game::Behind(server.version.clone()));
+                v.locked().viewer = Some(Game::Behind(server.version.clone()));
                 match crate::patch::plan_viewer(&root, server) {
                     Ok(plan) => Game::Available(Box::new(plan)),
                     Err(e) => Game::Failed(format!("{e:#}")),
@@ -140,7 +143,7 @@ pub fn start_viewer(s: &Shared) {
             Game::Failed(e) => log::warn!("update check: PlayOnline Viewer: {e}"),
             _ => log::info!("update check: PlayOnline Viewer current"),
         }
-        v.lock().unwrap().viewer = Some(viewer);
+        v.locked().viewer = Some(viewer);
     });
 }
 
@@ -155,7 +158,7 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
         // The button shows as soon as the version says so; the file check sizes it afterwards.
         let game = match crate::patch::behind(&root) {
             Ok(Some(server)) => {
-                g.lock().unwrap().game = Game::Behind(server.version.clone());
+                g.locked().game = Game::Behind(server.version.clone());
                 match crate::patch::plan_against(&root, server) {
                     Ok(plan) if !plan.todo.is_empty() => Game::Available(Box::new(plan)),
                     // Every file is current (a reinstall the Viewer then patched): the version is recorded, so the
@@ -184,7 +187,7 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
                 Game::Checking | Game::Behind(_) => String::new(),
             }
         );
-        g.lock().unwrap().game = game;
+        g.locked().game = game;
     });
     let c = s.clone();
     std::thread::spawn(move || {
@@ -193,7 +196,7 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
         #[cfg(target_os = "android")]
         {
             log::info!("update check: vana-thor does not install upstream APKs");
-            c.lock().unwrap().client = Client::Current;
+            c.locked().client = Client::Current;
             return;
         }
         #[cfg(not(target_os = "android"))]
@@ -215,7 +218,7 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
                 Client::Available(r) => log::info!("update check: client {} -> {}", running, r.tag),
                 _ => {}
             }
-            c.lock().unwrap().client = client;
+            c.locked().client = client;
         }
     });
     s
@@ -300,7 +303,7 @@ fn signed_by(key: &str, text: &str, sig: &[u8]) -> bool {
 /// The release tagged `tag`: its asset `name` and that asset's signature, as (url, size, sig url); None when there is
 /// no such release or asset (an older release without it).
 pub(super) fn tagged_asset(tag: &str, name: &str) -> Result<Option<(String, u64, Option<String>)>> {
-    let url = format!("https://api.github.com/repos/{RELEASE_REPO}/releases/tags/{tag}");
+    let url = format!("https://api.github.com/repos/{}/releases/tags/{tag}", client_release_repo());
     let mut resp = match agent().get(&url).header("Accept", "application/vnd.github+json").call() {
         Ok(r) => r,
         Err(ureq::Error::StatusCode(404)) => return Ok(None),
@@ -507,7 +510,7 @@ pub struct UpdateUi {
 impl UpdateUi {
     pub fn open(status: Shared, root: PathBuf) -> Self {
         let pick = {
-            let s = status.lock().unwrap();
+            let s = status.locked();
             [0, 1, 2].map(|r| offered(&s, r))
         };
         let cursor = if pick.iter().any(|&p| p) { UPDATE } else { CLOSE };
@@ -515,15 +518,15 @@ impl UpdateUi {
     }
 
     fn available(&self, row: usize) -> bool {
-        offered(&self.status.lock().unwrap(), row)
+        offered(&self.status.locked(), row)
     }
 
     fn running(&self) -> bool {
-        self.job.as_ref().is_some_and(|j| matches!(*j.lock().unwrap(), Job::Running(_)))
+        self.job.as_ref().is_some_and(|j| matches!(*j.locked(), Job::Running(_)))
     }
 
     fn start(&mut self) {
-        let s = self.status.lock().unwrap();
+        let s = self.status.locked();
         let game = self.pick[0] && s.game.offered();
         let viewer = self.pick[1] && offered(&s, 1);
         let release = match (&s.client, self.pick[2]) {
@@ -535,7 +538,7 @@ impl UpdateUi {
         self.job = Some(job.clone());
         let (root, status) = (self.root.clone(), self.status.clone());
         std::thread::spawn(move || {
-            let set = |p: Progress| *job.lock().unwrap() = Job::Running(p);
+            let set = |p: Progress| *job.locked() = Job::Running(p);
             let mut lines = Vec::new();
             let mut restart = false;
             let result = (|| -> Result<()> {
@@ -558,7 +561,7 @@ impl UpdateUi {
                             ),
                         });
                     })?;
-                    status.lock().unwrap().game = Game::Current;
+                    status.locked().game = Game::Current;
                     lines.push(format!("Game files updated to {version} ({total_files} files)."));
                 }
                 let plan = if viewer {
@@ -584,7 +587,7 @@ impl UpdateUi {
                             ),
                         });
                     })?;
-                    status.lock().unwrap().viewer = Some(Game::Current);
+                    status.locked().viewer = Some(Game::Current);
                     lines.push(format!("PlayOnline Viewer updated to {version} ({total_files} files)."));
                 }
                 if let Some(r) = release {
@@ -600,7 +603,7 @@ impl UpdateUi {
                             })
                         })?;
                         crate::android_fs::install_apk(&dest)?;
-                        status.lock().unwrap().client = Client::Current;
+                        status.locked().client = Client::Current;
                         lines.push(format!("vana-client {} downloaded; confirm install in the system prompt.", r.tag));
                     }
                     #[cfg(not(target_os = "android"))]
@@ -616,18 +619,16 @@ impl UpdateUi {
                         })?;
                         verify(&r, &dest)?;
                         replace_self(&dest)?;
-                        status.lock().unwrap().client = Client::Current;
+                        status.locked().client = Client::Current;
                         lines.push(format!("vana-client {} is installed; restart to use it.", r.tag));
                         restart = true;
                         // The notes since this version, for the restarted client to show (none if GitHub won't say).
-                        let from = env!("CARGO_PKG_VERSION");
-                        match super::notes::fetch(from, &r.tag) {
+                        let from = running_client_version();
+                        match super::notes::fetch(&from, &r.tag) {
                             Ok(notes) if !notes.is_empty() => {
-                                if let Err(e) = super::notes::save(&super::notes::Saved {
-                                    from: from.into(),
-                                    to: r.tag.clone(),
-                                    notes,
-                                }) {
+                                if let Err(e) =
+                                    super::notes::save(&super::notes::Saved { from, to: r.tag.clone(), notes })
+                                {
                                     log::warn!("update: can't keep the release notes: {e:#}");
                                 }
                             }
@@ -638,7 +639,7 @@ impl UpdateUi {
                 }
                 Ok(())
             })();
-            *job.lock().unwrap() = match result {
+            *job.locked() = match result {
                 Ok(()) => Job::Done(lines, restart),
                 Err(e) => Job::Failed(format!("{e:#}")),
             };
@@ -648,7 +649,7 @@ impl UpdateUi {
     /// A key; Out says what the app should do.
     pub fn key(&mut self, key: egui::Key) -> Out {
         let mut out = Out::default();
-        let finished = self.job.as_ref().map(|j| match &*j.lock().unwrap() {
+        let finished = self.job.as_ref().map(|j| match &*j.locked() {
             Job::Running(_) => None,
             Job::Done(_, r) => Some(*r),
             Job::Failed(_) => Some(false),
@@ -715,7 +716,7 @@ impl UpdateUi {
     pub fn poll(&mut self) -> Out {
         let mut out = Out::default();
         if !self.reloaded
-            && let Some(Job::Done(lines, _)) = self.job.as_ref().map(|j| j.lock().unwrap()).as_deref()
+            && let Some(Job::Done(lines, _)) = self.job.as_ref().map(|j| j.locked()).as_deref()
         {
             self.reloaded = true;
             out.reload = lines.iter().any(|l| l.starts_with("Game files"));
@@ -795,7 +796,7 @@ impl UpdateUi {
                 v.buttons.push((Self::button_rect(x, y, h, i), label, cursor == UPDATE + i));
             }
         };
-        let job = self.job.as_ref().map(|j| match &*j.lock().unwrap() {
+        let job = self.job.as_ref().map(|j| match &*j.locked() {
             Job::Running(p) => Job::Running(p.clone()),
             Job::Done(l, r) => Job::Done(l.clone(), *r),
             Job::Failed(e) => Job::Failed(e.clone()),
@@ -827,7 +828,7 @@ impl UpdateUi {
                 buttons(&mut v, &["OK"], UPDATE);
             }
             None => {
-                let s = self.status.lock().unwrap();
+                let s = self.status.locked();
                 let rows: [(&str, String, bool); ROWS] = [
                     ("Game files", files_line(&s.game), s.game.offered()),
                     (
@@ -941,7 +942,7 @@ fn wait_plan(
     what: &str,
 ) -> Result<Option<crate::patch::Plan>> {
     loop {
-        let mut s = status.lock().unwrap();
+        let mut s = status.locked();
         let g = row(&mut s);
         match std::mem::replace(g, Game::Checking) {
             Game::Available(p) => return Ok(Some(*p)),
@@ -1015,19 +1016,10 @@ mod tests {
             "vana-client-linux-x86_64"
         } else if cfg!(all(windows, target_arch = "x86_64")) {
             "vana-client-windows-x86_64.exe"
-        } else if cfg!(all(target_os = "android", target_arch = "aarch64")) {
-            "vana-client-android-aarch64.apk"
         } else {
             return assert!(!["vana-client-linux-x86_64", "vana-client-windows-x86_64.exe"].contains(&asset_name()));
         };
         assert_eq!(asset_name(), want);
-    }
-
-    #[test]
-    fn android_release_tags_compare() {
-        assert_eq!(release_tag_version("android-v1.0.14-rc4"), "1.0.14-rc4");
-        assert!(newer_client("android-v1.0.14-rc4", "1.0.14-rc3"));
-        assert!(!newer_client("android-v1.0.14-rc3", "1.0.14-rc4"));
     }
 
     /// A signature covers the tag, the asset's name and its bytes; openssl's Ed25519 (pkeyutl -sign -rawin) checks.
@@ -1085,5 +1077,12 @@ mod tests {
             (thousands(5321), thousands(452), thousands(1_234_567)),
             ("5,321".into(), "452".into(), "1,234,567".into())
         );
+    }
+
+    #[test]
+    fn android_release_tags_compare() {
+        assert_eq!(release_tag_version("android-v1.0.14-rc4"), "1.0.14-rc4");
+        assert!(newer_client("android-v1.0.14-rc4", "1.0.14-rc3"));
+        assert!(!newer_client("android-v1.0.14-rc3", "1.0.14-rc4"));
     }
 }

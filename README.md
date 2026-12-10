@@ -9,8 +9,9 @@ usual and turns the bottom screen into an FFXI companion that reads the game's o
 no extra lag.
 
 vana-thor is built on [arusiasotto/vana-client](https://github.com/arusiasotto/vana-client), the Android port of
-lenonk's client (branch `android`). Everything the client itself does (login, zones, menus, mods, controls) is
-documented in the upstream README, kept here as [docs/vana-client-README.md](docs/vana-client-README.md).
+lenonk's client (branch `android`; vana-thor 0.4.0 is based on vana-client 1.0.16, tag `android-v1.0.16-rc7`).
+Everything the client itself does (login, zones, menus, mods, controls) is documented in the upstream README, kept
+here as [docs/vana-client-README.md](docs/vana-client-README.md).
 
 It is meant for LandSandBoat servers, not for Square Enix's retail servers.
 
@@ -96,7 +97,7 @@ Point the build at them with the standard environment variables: `ANDROID_HOME` 
 
 ```
 release/build-android-apk.sh                                   # debug-signed, for quick tests
-VANA_ANDROID_APK_VARIANT=release VANA_ANDROID_RELEASE_TAG=thor-0.3.10 \
+VANA_ANDROID_APK_VARIANT=release VANA_ANDROID_RELEASE_TAG=thor-0.4.0 \
   release/build-android-apk.sh                                 # release build
 ```
 
