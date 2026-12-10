@@ -73,9 +73,9 @@ pub struct Settings {
     pub thor_gm_tab: bool,
     /// Names on the companion's map (config `thor_map_names`). On by default.
     pub thor_map_names: bool,
-    /// Shade where each kind has been seen (config `thor_map_habitats`). Off by default.
+    /// Shade where each kind has been seen (config `thor_map_habitats`). Off hides the shade. Off by default.
     pub thor_map_habitats: bool,
-    /// A straight guide line on the companion's map (config `thor_map_guide`). On by default.
+    /// A guide line along walkable ground (config `thor_map_guide`). On by default.
     pub thor_map_guide: bool,
     /// 0 Select+R3, 1 Select held (config `thor_focus_combo`).
     pub thor_focus_combo: u8,
@@ -972,7 +972,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Map habitats",
-            "Shades the area where each monster kind has been seen on the companion's map. Off draws no shade and records nothing. A dot's Habitat button shows one kind. The marks are kept per zone.",
+            "Shades the area where each monster kind has been seen on the companion's map. Off hides the shade. The marks are still kept, per zone, either way. A dot's Habitat button shows one kind.",
             MapHabitats,
             OFF_ON,
             Now,
@@ -980,7 +980,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Reset habitats",
-            "Forgets where monsters have been seen. This zone clears the map that is open. All zones clears every saved map.",
+            "Forgets where monsters have been seen. This zone clears the zone you are standing in. All zones clears every saved map.",
             HabitatReset,
             &[(1, "This zone"), (2, "All zones")],
             Now,
@@ -988,7 +988,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Guide line",
-            "Draws a straight line on the companion's map from you to a pin or a tracked target, with the distance and the compass point. The phone has no walkable path, so the line does not follow the ground. It clears when you arrive, or when you tap empty map. Off draws no line.",
+            "Draws a line on the companion's map from you to a pin or a tracked target, along walkable ground when a path is found. Otherwise a straight line, and the map says so, with the distance and the compass point. It clears when you arrive, or when you tap empty map. Off draws no line.",
             MapGuide,
             OFF_ON,
             Now,
