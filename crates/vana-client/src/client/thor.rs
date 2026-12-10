@@ -696,9 +696,7 @@ fn state_hash(
             // or the edge arrow freezes until something else on screen moves.
             if let Some((how, id, name)) = model.track_wake() {
                 h = mix(h, how as u64 ^ id as u64);
-                let step = |h: u64, x: f32, z: f32| {
-                    mix(mix(h, (x * 10.0) as i32 as u64), (z * 10.0) as i32 as u64)
-                };
+                let step = |h: u64, x: f32, z: f32| mix(mix(h, (x * 10.0) as i32 as u64), (z * 10.0) as i32 as u64);
                 h = match how {
                     1 => w.entities.get(&id).map(|e| step(h, e.pos.x, e.pos.z)).unwrap_or(h),
                     2 | 3 => {
@@ -763,8 +761,9 @@ fn hash_map(
     h = mix(h, (face * 8.0) as i32 as u64);
     h = mix(h, w.target.unwrap_or(0) as u64);
     h = mix(h, w.party.own_flags as u64);
+    h = mix(h, super::thor_map::party_gen());
     for m in w.party.members() {
-        h = mix(h, m.id as u64 ^ (m.flags as u64) << 32);
+        h = mix(h, m.id as u64 ^ (m.flags as u64) << 32 ^ (m.zone as u64) << 48 ^ (m.away as u64) << 40);
     }
     let Some(region) = region else { return h };
     let Some(half) = map_halves(span, region, screen, density) else { return h };

@@ -13,7 +13,12 @@ pub enum Square {
     Hidden,
     Unknown,
     /// Column index (`'A'` + n) and row index (the printed number is `row + 1`).
-    At { col: i32, row: i32, ox: i16, oy: i16 },
+    At {
+        col: i32,
+        row: i32,
+        ox: i16,
+        oy: i16,
+    },
 }
 
 impl Square {
@@ -41,18 +46,17 @@ fn blank_region() -> Region {
 
 /// `exact` is the record for the sub-key under the player, and only when that record needs a map
 /// (`grid_text`'s filter). `show` is false without ground or in a room.
+///
+/// The column and row use the same toward-zero division as `Region::grid`. The 16 px border
+/// (offsets -31..=-1) stays in column A / row 1, which is what the game prints there. A pixel a full
+/// cell past that border is the `@` column, also matching `Region::grid`.
 pub fn square(show: bool, exact: Option<Region>, x: f32, z: f32) -> Square {
     if !show {
         return Square::Hidden;
     }
     let Some(r) = exact else { return Square::Unknown };
     let (px, py) = r.px(x, z);
-    Square::At {
-        col: (px - r.ox as i32 - 16) / 32,
-        row: (py - r.oy as i32 - 16) / 32,
-        ox: r.ox,
-        oy: r.oy,
-    }
+    Square::At { col: (px - r.ox as i32 - 16) / 32, row: (py - r.oy as i32 - 16) / 32, ox: r.ox, oy: r.oy }
 }
 
 /// How the Map tab places the picture. The same numbers `map_page` used before the grid, kept here so
@@ -113,8 +117,8 @@ pub struct AxisLabel {
 }
 
 const LETTERS: [&str; 26] = [
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V",
-    "W", "X", "Y", "Z",
+    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W",
+    "X", "Y", "Z",
 ];
 const NUMBERS: [&str; 32] = [
     "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20",
@@ -122,31 +126,42 @@ const NUMBERS: [&str; 32] = [
 ];
 
 /// Column letters along the top of `area`, row numbers down the left. A label is kept when its cell centre
-/// is inside the area (8 px in, so a glyph is not cut in half). Pan and zoom move the centres with the picture.
-pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], out: &mut Vec<AxisLabel>) {
+/// is inside the area (8 px in, so a glyph is not cut in half) and on the 512-pixel picture. Pan and zoom
+/// move the centres with the picture. `show` is false in a room or without ground, where the game draws no grid.
+pub fn place_axes(region: &Region, xf: &Xform, area: [f32; 4], show: bool, out: &mut Vec<AxisLabel>) {
     out.clear();
+    if !show {
+        return;
+    }
     let (left, top, right, bottom) = (area[0] + 8.0, area[1] + 8.0, area[0] + area[2] - 8.0, area[1] + area[3] - 8.0);
-    for n in 0..LETTERS.len() as i32 {
+    // The picture is 512 px. Cells run A–P and 1–16; Q–Z and 17–32 sit in the margin past the image.
+    for n in 0..16 {
         let mpx = region.ox as i32 + 16 + n * 32 + 16;
+        if !on_sheet(region.ox as i32, mpx) {
+            continue;
+        }
         let at = xf.screen(mpx as f32, region.oy as f32);
         if at[0] < left || at[0] > right {
             continue;
         }
         out.push(AxisLabel { text: LETTERS[n as usize], at: [at[0], area[1] + 1.0], cell: (n, 0), column: true });
     }
-    for n in 0..NUMBERS.len() as i32 {
+    for n in 0..16 {
         let mpy = region.oy as i32 + 16 + n * 32 + 16;
+        if !on_sheet(region.oy as i32, mpy) {
+            continue;
+        }
         let at = xf.screen(region.ox as f32, mpy as f32);
         if at[1] < top || at[1] > bottom {
             continue;
         }
-        out.push(AxisLabel {
-            text: NUMBERS[n as usize],
-            at: [area[0] + 1.0, at[1]],
-            cell: (0, n),
-            column: false,
-        });
+        out.push(AxisLabel { text: NUMBERS[n as usize], at: [area[0] + 1.0, at[1]], cell: (0, n), column: false });
     }
+}
+
+/// A cell centre lies on the 512-pixel map picture, including the last pixel of column P / row 16.
+fn on_sheet(origin: i32, centre: i32) -> bool {
+    (0..=512).contains(&(centre - origin))
 }
 
 /// How many kind-names the map labels. The nearest kind wins a slot; the rest wait.
@@ -238,8 +253,7 @@ pub fn nearest_monsters(dots: &[DotSeen], cap: usize, order: &mut Vec<usize>, ou
 
 /// Copies the chosen dots into `slots`. The strings are replaced only when the set of names changes.
 pub fn assign_kinds(dots: &[DotSeen], picked: &[usize], slots: &mut Vec<KindSlot>) {
-    let same = slots.len() == picked.len()
-        && picked.iter().zip(slots.iter()).all(|(i, s)| dots[*i].name == s.name);
+    let same = slots.len() == picked.len() && picked.iter().zip(slots.iter()).all(|(i, s)| dots[*i].name == s.name);
     if same {
         for (slot, i) in slots.iter_mut().zip(picked) {
             slot.dist = dots[*i].dist;
@@ -306,10 +320,9 @@ pub fn pin_name(raw: &str) -> String {
 }
 
 /// A missing file, a non-UTF8 file, or a file of junk is an empty list. A bad line is skipped.
+/// A file larger than [`FILE_CAP`] is read only up to that cap.
 pub fn load_pins(dir: &std::path::Path, zone: u16) -> Vec<Pin> {
-    let Ok(text) = std::fs::read(zone_file(dir, zone, "pins")).and_then(|b| {
-        String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    }) else {
+    let Some(text) = read_text(&zone_file(dir, zone, "pins")) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -336,22 +349,14 @@ pub fn load_pins(dir: &std::path::Path, zone: u16) -> Vec<Pin> {
 pub fn save_pins(dir: &std::path::Path, zone: u16, pins: &[Pin]) -> bool {
     let mut text = String::new();
     for p in pins.iter().take(PIN_CAP) {
-        text.push_str(&format!(
-            "{} {} {} {}\n",
-            p.x,
-            p.z,
-            p.colour as usize % PALETTE.len(),
-            pin_name(&p.name)
-        ));
+        text.push_str(&format!("{} {} {} {}\n", p.x, p.z, p.colour as usize % PALETTE.len(), pin_name(&p.name)));
     }
     write_text(&zone_file(dir, zone, "pins"), &text)
 }
 
 /// `S <colour>` starts a stroke. Following `x z` lines are its points. Junk lines are skipped.
 pub fn load_strokes(dir: &std::path::Path, zone: u16) -> Vec<Stroke> {
-    let Ok(text) = std::fs::read(zone_file(dir, zone, "draw")).and_then(|b| {
-        String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    }) else {
+    let Some(text) = read_text(&zone_file(dir, zone, "draw")) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -417,15 +422,14 @@ pub struct Habitat {
 
 /// `K name` starts a kind. Following `x z` lines are places it stood. Junk is skipped.
 pub fn load_habitat(dir: &std::path::Path, zone: u16) -> Vec<Habitat> {
-    let Ok(text) = std::fs::read(zone_file(dir, zone, "habitat")).and_then(|b| {
-        String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
-    }) else {
+    let Some(text) = read_text(&zone_file(dir, zone, "habitat")) else {
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut cur: Option<Habitat> = None;
     let finish = |out: &mut Vec<Habitat>, mut h: Habitat| {
-        if h.name.is_empty() || out.len() >= HAB_KINDS {
+        // A kind with no points would take a slot and never draw. Drop it.
+        if h.name.is_empty() || h.points.is_empty() || out.len() >= HAB_KINDS {
             return;
         }
         rebuild_hull(&mut h);
@@ -439,7 +443,7 @@ pub fn load_habitat(dir: &std::path::Path, zone: u16) -> Vec<Habitat> {
             if out.len() >= HAB_KINDS {
                 break;
             }
-            cur = Some(Habitat { name: name.trim().to_string(), points: Vec::new(), hull: Vec::new() });
+            cur = Some(Habitat { name: clip_name(name, 48), points: Vec::new(), hull: Vec::new() });
             continue;
         }
         let Some(h) = cur.as_mut() else { continue };
@@ -462,11 +466,12 @@ pub fn load_habitat(dir: &std::path::Path, zone: u16) -> Vec<Habitat> {
 pub fn save_habitat(dir: &std::path::Path, zone: u16, kinds: &[Habitat]) -> bool {
     let mut text = String::new();
     for k in kinds.iter().take(HAB_KINDS) {
-        if k.name.is_empty() {
+        let name = clip_name(&k.name, 48);
+        if name.is_empty() {
             continue;
         }
         text.push_str("K ");
-        text.push_str(k.name.trim());
+        text.push_str(&name);
         text.push('\n');
         for &(x, z) in k.points.iter().take(HAB_POINTS) {
             text.push_str(&format!("{x} {z}\n"));
@@ -493,24 +498,60 @@ pub fn forget_habitat(dir: &std::path::Path, zone: Option<u16>) {
 
 /// Remembers a place a kind stood. A point within eight yalms of one already kept is not a new point.
 pub fn note_habitat(kinds: &mut Vec<Habitat>, name: &str, x: f32, z: f32) -> bool {
-    if name.is_empty() || !x.is_finite() || !z.is_finite() {
+    note_habitats(kinds, &[(name, x, z)])
+}
+
+/// Remembers every spot from one look at the zone. A kind that is in `spots` is not evicted to make
+/// room for another, so a full list of visible kinds does not rewrite the file every frame. A point
+/// that a visible mob is still standing on is not the one dropped when a kind is full.
+pub fn note_habitats(kinds: &mut Vec<Habitat>, spots: &[(&str, f32, f32)]) -> bool {
+    let mut changed = false;
+    for &(name, x, z) in spots {
+        if note_one(kinds, name, x, z, spots) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// `stored` is already clipped. True when `raw`, trimmed and with controls removed, is that name.
+fn clipped_eq(stored: &str, raw: &str) -> bool {
+    stored.chars().eq(raw.trim().chars().filter(|c| !c.is_control()).take(48))
+}
+
+fn note_one(kinds: &mut Vec<Habitat>, name: &str, x: f32, z: f32, spots: &[(&str, f32, f32)]) -> bool {
+    if !x.is_finite() || !z.is_finite() || !name.trim().chars().any(|c| !c.is_control()) {
         return false;
     }
-    let slot = if let Some(i) = kinds.iter().position(|k| k.name == name) {
+    let present = |n: &str| spots.iter().any(|s| clipped_eq(n, s.0));
+    let idx = if let Some(i) = kinds.iter().position(|k| clipped_eq(&k.name, name)) {
         i
+    } else if kinds.len() >= HAB_KINDS {
+        let Some(drop) = kinds.iter().position(|k| !present(&k.name)) else {
+            return false;
+        };
+        kinds.remove(drop);
+        kinds.push(Habitat { name: clip_name(name, 48), points: Vec::new(), hull: Vec::new() });
+        kinds.len() - 1
     } else {
-        if kinds.len() >= HAB_KINDS {
-            kinds.remove(0);
-        }
-        kinds.push(Habitat { name: name.to_string(), points: Vec::new(), hull: Vec::new() });
+        kinds.push(Habitat { name: clip_name(name, 48), points: Vec::new(), hull: Vec::new() });
         kinds.len() - 1
     };
-    let k = &mut kinds[slot];
+    // Most recently seen at the end, so the next eviction takes the oldest kind that is not on screen.
+    if idx + 1 != kinds.len() {
+        let k = kinds.remove(idx);
+        kinds.push(k);
+    }
+    let k = kinds.last_mut().unwrap();
     if k.points.iter().any(|p| (p.0 - x).hypot(p.1 - z) < HAB_MERGE) {
         return false;
     }
     if k.points.len() >= HAB_POINTS {
-        k.points.remove(0);
+        let near = |p: &(f32, f32)| spots.iter().any(|s| s.0 == name && (s.1 - p.0).hypot(s.2 - p.1) < HAB_MERGE);
+        let Some(drop) = k.points.iter().position(|p| !near(p)) else {
+            return false;
+        };
+        k.points.remove(drop);
     }
     k.points.push((x, z));
     rebuild_hull(k);
@@ -526,6 +567,11 @@ fn rebuild_hull(h: &mut Habitat) {
     let mut pts = h.points.clone();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup_by(|a, b| (a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05);
+    // Three copies of one point used to fall through and pop an empty hull.
+    if pts.len() < 3 {
+        h.hull.extend(pts);
+        return;
+    }
     let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
     let mut lower = Vec::new();
     for p in &pts {
@@ -560,13 +606,46 @@ pub fn take_habitat_reset() -> u8 {
     HABITAT_RESET.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn write_text(path: &std::path::Path, text: &str) -> bool {
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
+/// Bytes read from a marks file. The save side is already capped; this stops a huge or corrupt file
+/// from being pulled into memory on the UI thread.
+const FILE_CAP: u64 = 64 * 1024;
+
+fn clip_name(raw: &str, n: usize) -> String {
+    raw.trim().chars().filter(|c| !c.is_control()).take(n).collect()
+}
+
+fn read_text(path: &std::path::Path) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(FILE_CAP).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 >= FILE_CAP
+        && let Some(i) = buf.iter().rposition(|b| *b == b'\n')
     {
+        buf.truncate(i);
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Writes `text` to a sibling temp file and renames it over `path`, so a kill mid-write leaves the
+/// previous file instead of a truncated one.
+fn write_text(path: &std::path::Path, text: &str) -> bool {
+    let Some(parent) = path.parent() else { return false };
+    if std::fs::create_dir_all(parent).is_err() {
         return false;
     }
-    std::fs::write(path, text).is_ok()
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = std::path::PathBuf::from(tmp_name);
+    if std::fs::write(&tmp, text).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
 }
 
 /// The minimap already builds a dot list each frame. Pins are a few more entries on that list.
@@ -615,9 +694,9 @@ pub struct TrackSpot {
 
 /// `from` is the player arrow, `to` is the target, both in layout pixels. `dist` is the yalms already measured.
 pub fn track_spot(from: [f32; 2], to: [f32; 2], area: [f32; 4], dist: f32) -> TrackSpot {
-    let dx = to[0] - from[0];
-    let dy = to[1] - from[1];
-    let dir = {
+    let aim = |a: [f32; 2], b: [f32; 2]| {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
         let len = dx.hypot(dy).max(0.001);
         [dx / len, dy / len]
     };
@@ -626,17 +705,27 @@ pub fn track_spot(from: [f32; 2], to: [f32; 2], area: [f32; 4], dist: f32) -> Tr
         && to[0] <= area[0] + area[2] - 4.0
         && to[1] <= area[1] + area[3] - 4.0;
     if inside {
-        return TrackSpot { dist, at: Some(to), edge: None, dir };
+        return TrackSpot { dist, at: Some(to), edge: None, dir: aim(from, to) };
     }
     let inset = 12.0;
     let (left, top) = (area[0] + inset, area[1] + inset);
     let (right, bottom) = (area[0] + area[2] - inset, area[1] + area[3] - inset);
-    let mut t_hit = f32::MAX;
+    // A map shorter than the inset has no box to hit. The arrow still has to be a finite point.
+    if left > right || top > bottom {
+        let c = [area[0] + area[2] * 0.5, area[1] + area[3] * 0.5];
+        return TrackSpot { dist, at: None, edge: Some(c), dir: aim(from, to) };
+    }
+    // Cast from inside the box. A player arrow already off the same side as the target used to
+    // miss every edge and then treat `f32::MAX` as a hit, which is infinite.
+    let origin = [from[0].clamp(left, right), from[1].clamp(top, bottom)];
+    let dx = to[0] - origin[0];
+    let dy = to[1] - origin[1];
+    let mut t_hit = f32::INFINITY;
     if dx.abs() > 1e-4 {
         for edge_x in [left, right] {
-            let t = (edge_x - from[0]) / dx;
+            let t = (edge_x - origin[0]) / dx;
             if t > 0.0 {
-                let y = from[1] + t * dy;
+                let y = origin[1] + t * dy;
                 if y >= top && y <= bottom {
                     t_hit = t_hit.min(t);
                 }
@@ -645,9 +734,9 @@ pub fn track_spot(from: [f32; 2], to: [f32; 2], area: [f32; 4], dist: f32) -> Tr
     }
     if dy.abs() > 1e-4 {
         for edge_y in [top, bottom] {
-            let t = (edge_y - from[1]) / dy;
+            let t = (edge_y - origin[1]) / dy;
             if t > 0.0 {
-                let x = from[0] + t * dx;
+                let x = origin[0] + t * dx;
                 if x >= left && x <= right {
                     t_hit = t_hit.min(t);
                 }
@@ -655,11 +744,11 @@ pub fn track_spot(from: [f32; 2], to: [f32; 2], area: [f32; 4], dist: f32) -> Tr
         }
     }
     let edge = if t_hit.is_finite() {
-        Some([from[0] + t_hit * dx, from[1] + t_hit * dy])
+        [origin[0] + t_hit * dx, origin[1] + t_hit * dy]
     } else {
-        Some([to[0].clamp(left, right.max(left)), to[1].clamp(top, bottom.max(top))])
+        [to[0].clamp(left, right), to[1].clamp(top, bottom)]
     };
-    TrackSpot { dist, at: None, edge, dir }
+    TrackSpot { dist, at: None, edge: Some(edge), dir: aim(origin, to) }
 }
 
 struct PartyFix {
@@ -667,12 +756,31 @@ struct PartyFix {
     zone: u16,
     x: f32,
     z: f32,
+    at: std::time::Instant,
 }
+
+/// How long a MapGroup position is drawn after it arrives. Older than this, it is not a position.
+pub const PARTY_FIX_SECS: u64 = 30;
 
 /// World positions from s2c 0x0A0. The companion never asks for them.
 static PARTY_FIX: std::sync::Mutex<Vec<PartyFix>> = std::sync::Mutex::new(Vec::new());
 
+/// Bumped when the cache changes, so an idle map redraws a new position.
+static PARTY_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn bump_party() {
+    PARTY_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn party_gen() -> u64 {
+    PARTY_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn note_party(id: u32, zone: u16, x: f32, z: f32) {
+    note_party_at(id, zone, x, z, std::time::Instant::now());
+}
+
+pub fn note_party_at(id: u32, zone: u16, x: f32, z: f32, at: std::time::Instant) {
     if !x.is_finite() || !z.is_finite() {
         return;
     }
@@ -681,16 +789,56 @@ pub fn note_party(id: u32, zone: u16, x: f32, z: f32) {
         p.zone = zone;
         p.x = x;
         p.z = z;
+        p.at = at;
+        bump_party();
         return;
     }
     if g.len() >= 18 {
         g.remove(0);
     }
-    g.push(PartyFix { id, zone, x, z });
+    g.push(PartyFix { id, zone, x, z, at });
+    bump_party();
 }
 
 pub fn party_at(id: u32, zone: u16) -> Option<(f32, f32)> {
-    PARTY_FIX.lock().ok().and_then(|g| g.iter().find(|p| p.id == id && p.zone == zone).map(|p| (p.x, p.z)))
+    party_at_by(id, zone, std::time::Instant::now())
+}
+
+/// The cached spot, unless it is older than [`PARTY_FIX_SECS`] at `now`.
+pub fn party_at_by(id: u32, zone: u16, now: std::time::Instant) -> Option<(f32, f32)> {
+    let age = std::time::Duration::from_secs(PARTY_FIX_SECS);
+    PARTY_FIX.lock().ok().and_then(|g| {
+        g.iter()
+            .find(|p| p.id == id && p.zone == zone && now.saturating_duration_since(p.at) <= age)
+            .map(|p| (p.x, p.z))
+    })
+}
+
+/// Serialises tests that share [`PARTY_FIX`].
+#[cfg(test)]
+pub(crate) fn party_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drops every cached position. A zone change, a relog, and leaving the world all call this.
+pub fn clear_party() {
+    let Ok(mut g) = PARTY_FIX.lock() else { return };
+    if g.is_empty() {
+        return;
+    }
+    g.clear();
+    bump_party();
+}
+
+/// Drops fixes whose id is gone, or whose zone is no longer that member's zone.
+pub fn prune_party(live: &[(u32, u16)]) {
+    let Ok(mut g) = PARTY_FIX.lock() else { return };
+    let before = g.len();
+    g.retain(|p| live.iter().any(|&(id, zone)| id == p.id && zone == p.zone));
+    if g.len() != before {
+        bump_party();
+    }
 }
 
 /// Pins, and the tracked point drawn larger (`target`).
@@ -703,6 +851,202 @@ pub fn publish_marks(zone: u16, pins: &[Pin], track: Option<(f32, f32)>) {
     if let Ok(mut g) = MINI_PINS.lock() {
         g.zone = zone;
         g.dots = dots;
+    }
+}
+
+/// The pins list over a short map. `f32::clamp` panics when its lower bound is above its upper bound,
+/// which a map under 40 px tall used to hit.
+pub fn pin_panel_rect(area: [f32; 4]) -> [f32; 4] {
+    let w = area[2].min(300.0).max(40.0);
+    let room = (area[3] - 20.0).max(1.0);
+    let h = (area[3] * 0.7).clamp(36.0_f32.min(room), room);
+    [area[0] + 2.0, area[1] + 18.0, w, h]
+}
+
+/// How a walk search ended. `Working` means another step can run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathEnd {
+    Working,
+    Found,
+    Blocked,
+    Capped,
+}
+
+/// Cells expanded on one guide line, and how long one step may run. The search is the same A* as
+/// `entry::zone_path` (1-unit cells, `Ground::walk` as the edge test) with a much smaller cap.
+pub const GUIDE_NODE_CAP: usize = 800;
+pub const GUIDE_STEP_NODES: usize = 40;
+pub const GUIDE_STEP_MS: u128 = 2;
+/// The cached path is kept until the player or the target moves this many yalms.
+pub const GUIDE_MOVE: f32 = 4.0;
+
+const WALK_DIRS: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
+
+fn cell_of(x: f32, z: f32) -> (i32, i32) {
+    (x.round() as i32, z.round() as i32)
+}
+
+fn cell_dist(a: (i32, i32), b: (i32, i32)) -> f32 {
+    ((a.0 - b.0) as f32).hypot((a.1 - b.1) as f32)
+}
+
+/// A* over 1-unit cells. `walk(from, to)` is `Ground::walk`: the step is open when it lands within
+/// 0.15 of `to`. Spread `step` across frames. A cap or a wall leaves [`PathEnd::Capped`] or
+/// [`PathEnd::Blocked`] and an empty path, which the map draws as a straight line.
+pub struct WalkSearch {
+    goal: (i32, i32),
+    pos: std::collections::HashMap<(i32, i32), [f32; 3]>,
+    cost: std::collections::HashMap<(i32, i32), f32>,
+    came: std::collections::HashMap<(i32, i32), (i32, i32)>,
+    open: std::collections::BinaryHeap<(std::cmp::Reverse<i64>, (i32, i32))>,
+    closed: std::collections::HashSet<(i32, i32)>,
+    expanded: usize,
+    node_cap: usize,
+    end: Option<PathEnd>,
+    path: Vec<(f32, f32)>,
+}
+
+impl WalkSearch {
+    pub fn begin(from: [f32; 3], to: [f32; 2], node_cap: usize) -> Self {
+        let s0 = cell_of(from[0], from[2]);
+        let goal = cell_of(to[0], to[1]);
+        let mut pos = std::collections::HashMap::new();
+        pos.insert(s0, from);
+        let mut cost = std::collections::HashMap::new();
+        cost.insert(s0, 0.0);
+        let mut open = std::collections::BinaryHeap::new();
+        open.push((std::cmp::Reverse((cell_dist(s0, goal) * 100.0) as i64), s0));
+        let mut s = Self {
+            goal,
+            pos,
+            cost,
+            came: std::collections::HashMap::new(),
+            open,
+            closed: std::collections::HashSet::new(),
+            expanded: 0,
+            node_cap: node_cap.max(1),
+            end: None,
+            path: Vec::new(),
+        };
+        if s0 == goal || cell_dist(s0, goal) < 1.5 {
+            s.path = vec![(from[0], from[2]), (to[0], to[1])];
+            s.end = Some(PathEnd::Found);
+        }
+        s
+    }
+
+    pub fn path(&self) -> &[(f32, f32)] {
+        &self.path
+    }
+
+    pub fn step(
+        &mut self,
+        nodes: usize,
+        millis: u128,
+        walk: &mut dyn FnMut([f32; 3], [f32; 3]) -> [f32; 3],
+    ) -> PathEnd {
+        if let Some(end) = self.end {
+            return end;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis.max(1) as u64);
+        let budget = nodes.max(1);
+        let mut n = 0usize;
+        let mut stale = 0usize;
+        while n < budget {
+            if n > 0 && std::time::Instant::now() >= deadline {
+                return PathEnd::Working;
+            }
+            if self.expanded >= self.node_cap {
+                self.end = Some(PathEnd::Capped);
+                self.path.clear();
+                return PathEnd::Capped;
+            }
+            let Some((_, c)) = self.open.pop() else {
+                self.end = Some(PathEnd::Blocked);
+                self.path.clear();
+                return PathEnd::Blocked;
+            };
+            if !self.closed.insert(c) {
+                stale += 1;
+                if stale > budget.saturating_mul(4) {
+                    return PathEnd::Working;
+                }
+                continue;
+            }
+            if c == self.goal || cell_dist(c, self.goal) < 1.5 {
+                self.finish(c, walk);
+                return PathEnd::Found;
+            }
+            self.expanded += 1;
+            n += 1;
+            let p = self.pos[&c];
+            let g0 = self.cost[&c];
+            for (dx, dz) in WALK_DIRS {
+                let next = (c.0 + dx, c.1 + dz);
+                let want = [next.0 as f32, p[1], next.1 as f32];
+                let got = walk(p, want);
+                if !got[0].is_finite() || !got[2].is_finite() {
+                    continue;
+                }
+                if (got[0] - want[0]).hypot(got[2] - want[2]) > 0.15 {
+                    continue;
+                }
+                let g = g0 + ((dx * dx + dz * dz) as f32).sqrt();
+                if self.cost.get(&next).is_some_and(|&old| g >= old - 1e-3) {
+                    continue;
+                }
+                self.cost.insert(next, g);
+                self.pos.insert(next, got);
+                self.came.insert(next, c);
+                let key = ((g + cell_dist(next, self.goal)) * 100.0) as i64;
+                self.open.push((std::cmp::Reverse(key), next));
+            }
+        }
+        PathEnd::Working
+    }
+
+    fn finish(&mut self, end_cell: (i32, i32), walk: &mut dyn FnMut([f32; 3], [f32; 3]) -> [f32; 3]) {
+        let mut cells = vec![end_cell];
+        let mut c = end_cell;
+        for _ in 0..=self.node_cap {
+            let Some(&p) = self.came.get(&c) else { break };
+            cells.push(p);
+            c = p;
+        }
+        cells.reverse();
+        let mut keep = vec![0usize];
+        let mut i = 0usize;
+        let mut checks = 0usize;
+        while i + 1 < cells.len() {
+            let mut j = i + 1;
+            while j + 1 < cells.len() && checks < 48 {
+                checks += 1;
+                let (a, b) = (self.pos[&cells[i]], self.pos[&cells[j + 1]]);
+                let got = walk(a, b);
+                if (got[0] - b[0]).hypot(got[2] - b[2]) > 0.15 {
+                    break;
+                }
+                j += 1;
+            }
+            keep.push(j);
+            i = j;
+            if checks >= 48 {
+                break;
+            }
+        }
+        if i + 1 < cells.len() {
+            for k in (i + 1)..cells.len() {
+                keep.push(k);
+            }
+        }
+        self.path = keep
+            .into_iter()
+            .map(|k| {
+                let p = self.pos[&cells[k]];
+                (p[0], p[2])
+            })
+            .collect();
+        self.end = Some(PathEnd::Found);
     }
 }
 
@@ -738,7 +1082,7 @@ mod tests {
         // Whole map, no pan: every cell centre of the 512 image is on the picture.
         let xf = xform(&r, area, 512.0, [0.0, 0.0], (0.0, 0.0));
         let mut labels = Vec::new();
-        place_axes(&r, &xf, area, &mut labels);
+        place_axes(&r, &xf, area, true, &mut labels);
         let g = labels.iter().find(|l| l.column && l.text == "G").expect("column G");
         assert_eq!(g.cell.0, 6);
         assert_eq!(cell_centre(&r, 6, true), -264 + 16 + 6 * 32 + 16);
@@ -767,15 +1111,15 @@ mod tests {
         let mut moved = Vec::new();
         let a = xform(&r, area, 512.0, [0.0, 0.0], (-200.0, -1050.0));
         let b = xform(&r, area, 512.0, [30.0, -12.0], (-200.0, -1050.0));
-        place_axes(&r, &a, area, &mut still);
-        place_axes(&r, &b, area, &mut moved);
+        place_axes(&r, &a, area, true, &mut still);
+        place_axes(&r, &b, area, true, &mut moved);
         let ga = still.iter().find(|l| l.text == "G" && l.column).unwrap();
         let gb = moved.iter().find(|l| l.text == "G" && l.column).unwrap();
         assert!((ga.at[0] - gb.at[0] - 30.0).abs() < 0.01, "pan slides the letter");
         // A closer zoom (half the span) doubles the gap between G and H.
         let close = xform(&r, area, 256.0, [0.0, 0.0], (-200.0, -1050.0));
         let mut near = Vec::new();
-        place_axes(&r, &close, area, &mut near);
+        place_axes(&r, &close, area, true, &mut near);
         let gap = |ls: &[AxisLabel]| {
             let g = ls.iter().find(|l| l.text == "G" && l.column).unwrap().at[0];
             let h = ls.iter().find(|l| l.text == "H" && l.column).unwrap().at[0];
@@ -790,8 +1134,22 @@ mod tests {
         assert_eq!(dot_rgba("Leech"), dot_rgba("Leech"));
         let mut seen = std::collections::BTreeSet::new();
         for name in [
-            "Goblin", "Leech", "Crab", "Bee", "Bat", "Rabbit", "Sheep", "Worm", "Funguar", "Sapling", "Orc",
-            "Yagudo", "Quadav", "Antica", "Gigas", "Mandragora",
+            "Goblin",
+            "Leech",
+            "Crab",
+            "Bee",
+            "Bat",
+            "Rabbit",
+            "Sheep",
+            "Worm",
+            "Funguar",
+            "Sapling",
+            "Orc",
+            "Yagudo",
+            "Quadav",
+            "Antica",
+            "Gigas",
+            "Mandragora",
         ] {
             seen.insert(colour_index(name));
             assert_eq!(colour_index(name), colour_index(&name.to_string()));
@@ -799,9 +1157,7 @@ mod tests {
         assert!(seen.len() >= 8, "the names spread across the palette, got {}", seen.len());
         for i in 0..PALETTE.len() {
             for j in i + 1..PALETTE.len() {
-                let d = (0..3)
-                    .map(|c| (PALETTE[i][c] - PALETTE[j][c]).abs())
-                    .fold(0.0f32, f32::max);
+                let d = (0..3).map(|c| (PALETTE[i][c] - PALETTE[j][c]).abs()).fold(0.0f32, f32::max);
                 assert!(d >= 0.12, "palette {i} and {j} are too close ({d})");
             }
         }
@@ -876,6 +1232,7 @@ mod tests {
 
     #[test]
     fn a_party_position_is_remembered_for_that_zone() {
+        let _hold = party_test_lock();
         note_party(0xabc, 104, 12.0, -4.0);
         assert_eq!(party_at(0xabc, 104), Some((12.0, -4.0)));
         assert_eq!(party_at(0xabc, 105), None);
@@ -967,6 +1324,147 @@ mod tests {
         assert_eq!(drawn[0].pts.len(), 2);
         std::fs::write(dir.join("z0104-draw.txt"), b"\xff").unwrap();
         assert!(load_strokes(&dir, 104).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// World point whose map pixel is `(px, py)` on a scale-1 region (`px_of`'s inverse).
+    fn world_at(px: i32, py: i32) -> (f32, f32) {
+        let k = 2560.0;
+        ((px as f32 - 0.5) * k / 512.0, (-py as f32 - 0.5) * k / 512.0)
+    }
+
+    #[test]
+    fn the_border_matches_the_games_square() {
+        let r = jugner();
+        let (bx, by) = (r.ox as i32 + 8, r.oy as i32 + 8);
+        let (x, z) = world_at(bx, by);
+        assert_eq!(r.px(x, z), (bx, by));
+        let border = square(true, Some(r), x, z);
+        assert_eq!(border.text(), r.grid(bx, by));
+        assert_eq!(border.text(), r.grid(r.ox as i32 + 16, r.oy as i32 + 16), "the 16 px border is column A");
+        let (px, py) = (r.ox as i32 - 16, r.oy as i32 + 16);
+        let (x, z) = world_at(px, py);
+        assert_eq!(square(true, Some(r), x, z).text(), r.grid(px, py));
+        assert!(r.grid(px, py).starts_with("(@-"), "a full cell past the border is @");
+    }
+
+    #[test]
+    fn axes_stay_on_the_picture_and_off_in_a_room() {
+        let r = jugner();
+        let area = [0.0, 0.0, 800.0, 800.0];
+        // Pan so column Q and row 17 would sit on the panel if the picture did not stop at 512.
+        let xf = xform(&r, area, 512.0, [400.0, 400.0], (0.0, 0.0));
+        let q = r.ox as i32 + 16 + 16 * 32 + 16;
+        let at = xf.screen(q as f32, r.oy as f32);
+        assert!(
+            at[0] >= area[0] && at[0] <= area[0] + area[2],
+            "Q would land on the panel without the picture limit: {}",
+            at[0]
+        );
+        let mut labels = Vec::new();
+        place_axes(&r, &xf, area, true, &mut labels);
+        assert!(labels.iter().all(|l| l.text != "Q"), "Q is past the 512 px picture");
+        for l in &labels {
+            if l.column {
+                assert!(l.text.as_bytes()[0] < b'Q', "{}", l.text);
+            } else {
+                let n: i32 = l.text.parse().unwrap();
+                assert!(n <= 16, "{n}");
+            }
+        }
+        place_axes(&r, &xf, area, false, &mut labels);
+        assert!(labels.is_empty(), "a room draws no axes");
+    }
+
+    #[test]
+    fn a_short_map_does_not_panic_the_pins_list() {
+        let area = [0.0, 10.0, 120.0, 30.0];
+        let panel = pin_panel_rect(area);
+        assert!(panel[3].is_finite() && panel[3] >= 1.0, "{panel:?}");
+        assert!(panel[3] <= 30.0, "{panel:?}");
+        let tall = pin_panel_rect([0.0, 0.0, 200.0, 400.0]);
+        assert!((tall[3] - 280.0).abs() < 0.1, "{tall:?}");
+    }
+
+    #[test]
+    fn an_off_screen_arrow_stays_on_the_map() {
+        let area = [0.0, 0.0, 200.0, 100.0];
+        let same = track_spot([-40.0, 50.0], [-180.0, 50.0], area, 20.0);
+        let e = same.edge.expect("edge");
+        assert!(e[0].is_finite() && e[1].is_finite(), "{e:?}");
+        assert!((e[0] - 12.0).abs() < 1.0, "{e:?}");
+        assert!(same.dir[0] < -0.5, "points toward the target");
+        let opp = track_spot([-40.0, 50.0], [400.0, 50.0], area, 40.0);
+        let e = opp.edge.expect("edge");
+        assert!(e[0].is_finite() && (e[0] - 188.0).abs() < 1.0, "the exit edge, {e:?}");
+        let tiny = track_spot([5.0, 5.0], [80.0, 5.0], [0.0, 0.0, 10.0, 10.0], 8.0);
+        let e = tiny.edge.expect("edge");
+        assert!(e[0].is_finite() && e[1].is_finite(), "{e:?}");
+    }
+
+    #[test]
+    fn a_party_fix_ages_out_and_leaves_with_the_member() {
+        let _hold = party_test_lock();
+        let t0 = std::time::Instant::now();
+        note_party_at(0x111, 104, 8.0, -2.0, t0);
+        assert_eq!(party_at_by(0x111, 104, t0), Some((8.0, -2.0)));
+        let later = t0 + std::time::Duration::from_secs(PARTY_FIX_SECS + 1);
+        assert_eq!(party_at_by(0x111, 104, later), None, "a stale fix is not drawn");
+        note_party_at(0x222, 104, 1.0, 1.0, t0);
+        prune_party(&[(0x222, 104)]);
+        assert_eq!(party_at_by(0x111, 104, t0), None, "a member who left is dropped");
+        assert_eq!(party_at_by(0x222, 104, t0), Some((1.0, 1.0)));
+        prune_party(&[(0x222, 105)]);
+        assert_eq!(party_at_by(0x222, 104, t0), None, "a member in another zone is dropped");
+        note_party_at(0x333, 104, 4.0, 4.0, t0);
+        clear_party();
+        assert_eq!(party_at_by(0x333, 104, t0), None);
+    }
+
+    #[test]
+    fn a_walk_finds_a_path_caps_and_falls_back() {
+        let mut open = |_: [f32; 3], to: [f32; 3]| to;
+        let mut found = WalkSearch::begin([0.0, 5.0, 0.0], [4.0, 0.0], 100);
+        let end = found.step(200, 2_000, &mut open);
+        assert_eq!(end, PathEnd::Found);
+        let path = found.path();
+        assert!(path.len() >= 2, "{path:?}");
+        let last = path[path.len() - 1];
+        assert!((last.0 - 4.0).hypot(last.1) < 1.5, "{last:?}");
+
+        let mut capped = WalkSearch::begin([0.0, 5.0, 0.0], [80.0, 0.0], 4);
+        let end = capped.step(200, 2_000, &mut open);
+        assert_eq!(end, PathEnd::Capped);
+        assert!(capped.path().is_empty());
+
+        let mut wall = |from: [f32; 3], _: [f32; 3]| from;
+        let mut blocked = WalkSearch::begin([0.0, 5.0, 0.0], [6.0, 0.0], 100);
+        let end = blocked.step(200, 2_000, &mut wall);
+        assert_eq!(end, PathEnd::Blocked);
+        assert!(blocked.path().is_empty());
+    }
+
+    #[test]
+    fn a_huge_or_empty_kind_file_stays_bounded() {
+        let dir = scratch();
+        let mut huge = vec![b'x'; 2 * 1024 * 1024];
+        huge.extend(b"\n1.0 2.0 1 Kept\n");
+        std::fs::write(dir.join("z0104-pins.txt"), &huge).unwrap();
+        let started = std::time::Instant::now();
+        let pins = load_pins(&dir, 104);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(pins.len() <= PIN_CAP);
+        assert!(pins.iter().all(|p| p.name != "Kept"), "bytes past the cap are not read");
+
+        std::fs::write(dir.join("z0104-habitat.txt"), "K Ghost\nK Goblin\n1 1\n1 1\n1 1\nK \nnot a point\nK Empty\n")
+            .unwrap();
+        let hab = load_habitat(&dir, 104);
+        assert_eq!(hab.len(), 1, "an empty kind is dropped: {hab:?}");
+        assert_eq!(hab[0].name, "Goblin");
+        assert_eq!(hab[0].hull.len(), 1, "duplicate points do not empty the outline");
+        assert!(save_habitat(&dir, 104, &hab));
+        assert!(!dir.join("z0104-habitat.txt.tmp").exists(), "the temp file is renamed away");
+        assert_eq!(load_habitat(&dir, 104)[0].name, "Goblin");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -160,6 +160,8 @@ enum Kind {
     MapPinDone,
     /// 0 track this dot, 1 track its kind, 2 stop tracking.
     MapTrack(u8),
+    /// A kind or notable monster in this zone's list. The index is into `zone_kinds`.
+    MapSeen(u8),
     /// Show this dot's kind as a habitat outline.
     MapHabitat,
     /// A straight line from you to this pin or tracked target.
@@ -264,6 +266,14 @@ pub(super) struct Tracked {
     x: f32,
     z: f32,
     known: bool,
+}
+
+/// A monster kind or notable monster the map has plotted in this zone. The list tracks from these.
+struct ZoneKind {
+    name: String,
+    nm: bool,
+    x: f32,
+    z: f32,
 }
 
 pub struct Model {
@@ -429,16 +439,18 @@ pub struct Model {
     /// Config `thor_map_names`. On shows one name per monster kind, and notable-monster names.
     show_names: bool,
     names_tapped: bool,
-    /// Config `thor_map_habitats`. Off records nothing and draws no shade.
+    /// Config `thor_map_habitats`. Off hides the shade. Marks are still kept.
     show_habitats: bool,
     habitats_tapped: bool,
     habitats: Vec<super::thor_map::Habitat>,
     /// When set, only this kind's outline is drawn.
     habitat_focus: Option<String>,
     habitat_dirty: bool,
+    /// When the habitat file was last due. A dirty set waits a minute, then this, between writes.
+    habitat_at: Option<std::time::Instant>,
     /// Screen points of the outline being drawn. Cleared and refilled; capacity stays.
     hab_screen: Vec<[f32; 2]>,
-    /// Config `thor_map_guide`. A straight line; the phone has no walkable path.
+    /// Config `thor_map_guide`. A line along walkable ground, or straight when no path is found.
     show_guide: bool,
     guide_tapped: bool,
     /// World point of the guide line. None when there is no line.
@@ -448,8 +460,21 @@ pub struct Model {
     guide_dist: i32,
     guide_bear: &'static str,
     guide_text: String,
+    /// World points of the walk. Empty when the line is straight.
+    guide_path: Vec<(f32, f32)>,
+    guide_search: Option<super::thor_map::WalkSearch>,
+    /// Player and target where the current search was started.
+    guide_anchor: Option<(f32, f32)>,
+    guide_target: Option<(f32, f32)>,
+    /// No walk was found, so the map says so and draws a straight line.
+    guide_straight: bool,
+    guide_said: bool,
+    /// Steps taken while a search is still running, so an idle panel keeps working on it.
+    guide_steps: u32,
     /// Dots from the last paint, so a tap can name one without building the list again.
     seen: Vec<super::thor_map::DotSeen>,
+    /// Kinds and notable monsters plotted in this zone, for the track list.
+    zone_kinds: Vec<ZoneKind>,
     kind_order: Vec<usize>,
     kind_pick: Vec<usize>,
     kinds: Vec<super::thor_map::KindSlot>,
@@ -457,6 +482,9 @@ pub struct Model {
     popup: Option<MapPopup>,
     /// Pins and freehand lines for `pins_zone`, loaded when that zone changes.
     pins_zone: u16,
+    /// The zone and character last seen on a tick. `u16::MAX` and 0 mean none yet.
+    world_zone: u16,
+    world_char: u32,
     marks_loaded: bool,
     map_pins: Vec<super::thor_map::Pin>,
     strokes: Vec<super::thor_map::Stroke>,
@@ -545,6 +573,12 @@ pub struct Model {
     /// How many times this frame's slot pass has reclaimed. Tests check it stays at one per pass.
     #[cfg(test)]
     reclaim_n: u32,
+    /// Keys handed to the game. A pin rename must not bump this.
+    #[cfg(test)]
+    keys_sent: u32,
+    /// The zone a "this zone" habitat reset chose.
+    #[cfg(test)]
+    reset_zone: Option<u16>,
 }
 
 /// Camps/GM status while a queued say waits for the player to finish their chat line.
@@ -562,6 +596,12 @@ struct PickChoice {
     label: String,
     nm: bool,
     act: PickAct,
+}
+
+impl Drop for Model {
+    fn drop(&mut self) {
+        self.save_habitats();
+    }
 }
 
 impl Model {
@@ -682,6 +722,7 @@ impl Model {
             habitats: Vec::new(),
             habitat_focus: None,
             habitat_dirty: false,
+            habitat_at: None,
             hab_screen: Vec::new(),
             show_guide: true,
             guide_tapped: false,
@@ -690,12 +731,22 @@ impl Model {
             guide_dist: -1,
             guide_bear: "",
             guide_text: String::new(),
+            guide_path: Vec::new(),
+            guide_search: None,
+            guide_anchor: None,
+            guide_target: None,
+            guide_straight: false,
+            guide_said: false,
+            guide_steps: 0,
             seen: Vec::new(),
+            zone_kinds: Vec::new(),
             kind_order: Vec::new(),
             kind_pick: Vec::new(),
             kinds: Vec::new(),
             popup: None,
             pins_zone: u16::MAX,
+            world_zone: u16::MAX,
+            world_char: 0,
             marks_loaded: false,
             map_pins: Vec::new(),
             strokes: Vec::new(),
@@ -760,6 +811,10 @@ impl Model {
             camp_note_row: false,
             #[cfg(test)]
             reclaim_n: 0,
+            #[cfg(test)]
+            keys_sent: 0,
+            #[cfg(test)]
+            reset_zone: None,
         }
     }
 
@@ -798,9 +853,33 @@ impl Model {
             h ^= (x * 10.0) as i32 as u64 ^ ((z * 10.0) as i32 as u64) << 16;
         }
         h ^= self.guide_dist as u64 ^ (self.guide_text.len() as u64) << 8;
+        h ^= self.guide_path.len() as u64 ^ (self.guide_straight as u64) << 3 ^ (self.guide_said as u64) << 5;
+        h ^= self.guide_steps as u64;
+        if let Some(p) = self.guide_path.last() {
+            h ^= (p.0 * 10.0) as i32 as u64 ^ ((p.1 * 10.0) as i32 as u64) << 12;
+        }
         h ^= self.habitats.iter().map(|k| k.points.len() as u64).sum::<u64>() << 4;
-        h ^= self.habitat_focus.as_ref().map(|s| s.len() as u64).unwrap_or(0) << 16;
-        h ^= self.kinds.len() as u64 ^ (self.popup.as_ref().map(|p| p.name.len() as u64).unwrap_or(0) << 4);
+        if let Some(s) = &self.habitat_focus {
+            let mut acc = 0u64;
+            for b in s.bytes() {
+                acc = acc.wrapping_mul(131).wrapping_add(b as u64);
+            }
+            h ^= acc << 16;
+        }
+        h ^= self.kinds.len() as u64;
+        if let Some(p) = &self.popup {
+            let mut name_h = 0u64;
+            for b in p.name.bytes().take(48) {
+                name_h = name_h.wrapping_mul(131).wrapping_add(b as u64);
+            }
+            h ^= p.id as u64
+                ^ ((p.x * 10.0) as i32 as u64) << 8
+                ^ ((p.z * 10.0) as i32 as u64) << 24
+                ^ name_h << 4
+                ^ (p.nm as u64) << 3;
+        }
+        let note_up = self.map_note_until.is_some_and(|t| std::time::Instant::now() < t);
+        h ^= (note_up as u64) << 15;
         h ^= self.map_pins.len() as u64 ^ (self.strokes.len() as u64) << 8 ^ (self.stroke_n as u64) << 16;
         h ^= (self.draw_on as u64) << 1 ^ (self.pins_open as u64) << 2 ^ (self.pin_edit.is_some() as u64) << 3;
         h ^= self.pin_name.len() as u64 ^ (self.map_note.len() as u64) << 8 ^ (self.pins_scroll as u32 as u64) << 20;
@@ -988,7 +1067,9 @@ impl Model {
         if !self.guide_tapped {
             self.show_guide = cfg.thor_map_guide;
         }
-        self.take_habitat_reset();
+        self.expire_note(now);
+        self.note_world(w.as_deref(), now);
+        self.take_habitat_reset(w.as_ref().map(|world| world.pos_zone));
         for (i, ev) in events.iter().enumerate() {
             self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
             match *ev {
@@ -1048,18 +1129,28 @@ impl Model {
         }
     }
 
-    fn take_habitat_reset(&mut self) {
+    fn take_habitat_reset(&mut self, here: Option<u16>) {
         let which = super::thor_map::take_habitat_reset();
         if which == 0 {
             return;
         }
-        self.habitats.clear();
-        self.habitat_focus = None;
-        self.habitat_dirty = false;
+        // "This zone" is the zone the player is standing in, not the map tab's last file.
+        let zone = if which == 1 { here } else { None };
+        #[cfg(test)]
+        {
+            self.reset_zone = zone;
+        }
+        if which == 1 && here.is_none() {
+            return;
+        }
+        if which == 2 || here.is_some_and(|z| z == self.pins_zone) {
+            self.habitats.clear();
+            self.habitat_focus = None;
+            self.habitat_dirty = false;
+        }
         if cfg!(test) {
             return;
         }
-        let zone = (which == 1).then_some(self.pins_zone);
         super::thor_map::forget_habitat(&super::thor_map::marks_dir(), zone);
     }
 
@@ -1956,7 +2047,9 @@ impl Model {
             } else if self.tab == 0 && self.press.is_none() {
                 self.map_pan[0] = (self.map_pan[0] - dx).clamp(-400.0, 400.0);
                 self.map_pan[1] = (self.map_pan[1] - dy).clamp(-400.0, 400.0);
-            } else if self.pins_open && matches!(self.press, Some(Kind::MapPin(_, _) | Kind::MapPinList)) {
+            } else if self.pins_open
+                && matches!(self.press, Some(Kind::MapPin(_, _) | Kind::MapPinList | Kind::MapSeen(_)))
+            {
                 self.pins_scroll = (self.pins_scroll - dy).clamp(0.0, self.pins_max);
             }
         }
@@ -2683,6 +2776,7 @@ impl Model {
             Kind::MapTrack(0) => self.arm_track(false),
             Kind::MapTrack(1) => self.arm_track(true),
             Kind::MapTrack(_) => self.stop_track(),
+            Kind::MapSeen(i) => self.track_listed(i),
             Kind::MapHabitat => self.toggle_habitat(),
             Kind::MapGuide => self.arm_guide(),
             Kind::AutoScan => {
@@ -3180,6 +3274,10 @@ impl Model {
     }
 
     fn backspace(&mut self, w: Option<&mut super::World>) {
+        if self.pin_edit.is_some() {
+            self.pin_name.pop();
+            return;
+        }
         self.forget_bare();
         if self.ask.is_some() {
             self.ask_text.pop();
@@ -3290,6 +3388,10 @@ impl Model {
     }
 
     fn key(&mut self, w: Option<&mut super::World>, key: egui::Key) {
+        #[cfg(test)]
+        {
+            self.keys_sent = self.keys_sent.wrapping_add(1);
+        }
         let Some(world) = w else { return };
         world.typing = true;
         let ev = |pressed| egui::Event::Key {
@@ -3640,7 +3742,12 @@ impl Model {
 
     /// A still finger on the map for half a second drops a pin. A drag stays a pan.
     fn maybe_pin(&mut self, now: std::time::Instant) {
-        if self.long_armed || self.draw_on || self.tab != 0 || self.press.is_some() || self.help.is_some() || self.menu_open
+        if self.long_armed
+            || self.draw_on
+            || self.tab != 0
+            || self.press.is_some()
+            || self.help.is_some()
+            || self.menu_open
         {
             return;
         }
@@ -3708,34 +3815,37 @@ impl Model {
             return;
         }
         self.habitat_dirty = false;
+        self.habitat_at = None;
         if !super::thor_map::save_habitat(&super::thor_map::marks_dir(), self.pins_zone, &self.habitats) {
             log::warn!("thor map: could not save habitats");
+            self.habitat_dirty = true;
         }
     }
 
     fn record_habitats(&mut self) {
-        let mut changed = false;
-        for i in 0..self.seen.len() {
-            let (x, z, name) = {
-                let s = &self.seen[i];
-                if !s.monster || s.name.is_empty() {
-                    continue;
-                }
-                let merged = self.habitats.iter().any(|k| {
-                    k.name == s.name && k.points.iter().any(|p| (p.0 - s.x).hypot(p.1 - s.z) < 8.0)
-                });
-                if merged {
-                    continue;
-                }
-                (s.x, s.z, s.name.clone())
-            };
-            if super::thor_map::note_habitat(&mut self.habitats, &name, x, z) {
-                changed = true;
+        let mut spots = Vec::new();
+        for s in &self.seen {
+            if s.monster && !s.name.is_empty() {
+                spots.push((s.name.as_str(), s.x, s.z));
             }
         }
-        if changed {
+        if super::thor_map::note_habitats(&mut self.habitats, &spots) {
             self.habitat_dirty = true;
-            self.save_habitats();
+        }
+    }
+
+    /// Writes habitats at most once a minute. Zone changes and exit call [`Self::save_habitats`] themselves.
+    fn flush_habitats_later(&mut self, now: std::time::Instant) {
+        if !self.habitat_dirty {
+            return;
+        }
+        match self.habitat_at {
+            None => self.habitat_at = Some(now),
+            Some(t) if now.saturating_duration_since(t) >= std::time::Duration::from_secs(60) => {
+                self.save_habitats();
+                self.habitat_at = Some(now);
+            }
+            _ => {}
         }
     }
 
@@ -3771,14 +3881,19 @@ impl Model {
         self.guide_dist = -1;
         self.guide_bear = "";
         self.guide_text.clear();
+        self.guide_path.clear();
+        self.guide_search = None;
+        self.guide_anchor = None;
+        self.guide_target = None;
+        self.guide_straight = false;
+        self.guide_said = false;
     }
 
     /// The line goes to this popup. A tracked target keeps moving; a pin stays put.
     fn arm_guide(&mut self) {
         let Some((x, z, follow)) = self.popup.as_ref().map(|p| {
-            let follow = self.track.as_ref().is_some_and(|t| {
-                t.known && ((p.id != 0 && t.id == p.id) || t.name == p.name)
-            });
+            let follow =
+                self.track.as_ref().is_some_and(|t| t.known && ((p.id != 0 && t.id == p.id) || t.name == p.name));
             (p.x, p.z, follow)
         }) else {
             return;
@@ -3787,6 +3902,12 @@ impl Model {
         self.guide_follow = follow;
         self.guide_dist = -1;
         self.guide_bear = "";
+        self.guide_path.clear();
+        self.guide_search = None;
+        self.guide_anchor = None;
+        self.guide_target = None;
+        self.guide_straight = false;
+        self.guide_said = false;
     }
 
     fn refresh_guide(&mut self, me: (f32, f32)) {
@@ -3803,10 +3924,12 @@ impl Model {
         }
         let whole = dist.round() as i32;
         let bear = super::thor_map::bearing(x - me.0, z - me.1);
-        if whole != self.guide_dist || bear != self.guide_bear {
+        let said = self.guide_text.ends_with("no path");
+        if whole != self.guide_dist || bear != self.guide_bear || said != self.guide_said {
             self.guide_dist = whole;
             self.guide_bear = bear;
-            self.guide_text = format!("{whole} {bear}");
+            self.guide_text =
+                if self.guide_said { format!("{whole} {bear}, no path") } else { format!("{whole} {bear}") };
         }
     }
 
@@ -3816,23 +3939,29 @@ impl Model {
         }
         let Some((x, z)) = self.guide else { return };
         let from = [area[0] + area[2] * 0.5 - self.map_pan[0], area[1] + area[3] * 0.5 - self.map_pan[1]];
-        let to = xf.world(x, z);
-        let spot = super::thor_map::track_spot(from, to, area, 0.0);
-        let end = spot.at.or(spot.edge).unwrap_or(to);
         let ink = [0.95, 0.78, 0.25, 0.9];
-        trail_segment(gu, from, end, ink, ink, 1.4);
+        if self.guide_path.len() >= 2 && !self.guide_straight {
+            let mut prev: Option<[f32; 2]> = None;
+            for &(px, pz) in &self.guide_path {
+                let at = xf.world(px, pz);
+                if let Some(a) = prev {
+                    trail_segment(gu, a, at, ink, ink, 1.4);
+                }
+                prev = Some(at);
+            }
+        } else {
+            let to = xf.world(x, z);
+            let spot = super::thor_map::track_spot(from, to, area, 0.0);
+            let end = spot.at.or(spot.edge).unwrap_or(to);
+            trail_segment(gu, from, end, ink, ink, 1.4);
+        }
         if !self.guide_text.is_empty() {
             gu.companion_text(&self.guide_text, from[0] + 12.0, from[1] - 16.0, 0, YELLOW);
         }
     }
 
     fn toggle_habitat(&mut self) {
-        let Some(name) = self
-            .popup
-            .as_ref()
-            .filter(|p| p.monster && !p.name.is_empty())
-            .map(|p| p.name.clone())
-        else {
+        let Some(name) = self.popup.as_ref().filter(|p| p.monster && !p.name.is_empty()).map(|p| p.name.clone()) else {
             return;
         };
         if self.habitat_focus.as_deref() == Some(name.as_str()) {
@@ -3961,9 +4090,7 @@ impl Model {
             self.pins_panel = [0.0; 4];
             return;
         }
-        let w = area[2].min(300.0).max(40.0);
-        let h = (area[3] * 0.7).clamp(36.0, area[3] - 4.0);
-        let panel = [area[0] + 2.0, area[1] + 18.0, w, h.max(1.0)];
+        let panel = super::thor_map::pin_panel_rect(area);
         self.pins_panel = panel;
         gu.rect(panel[0], panel[1], panel[2], panel[3], [0.10, 0.08, 0.05, 0.94]);
         self.hits.push((panel, Kind::MapPinList));
@@ -3979,40 +4106,58 @@ impl Model {
             Kind::MapDraw,
             if self.draw_on { YELLOW } else { WHITE },
         );
-        self.key_face(
-            gu,
-            [panel[0] + 4.0 + half, panel[1] + 2.0, half, 20.0],
-            "Clear",
-            Kind::MapClear,
-            WHITE,
-        );
+        self.key_face(gu, [panel[0] + 4.0 + half, panel[1] + 2.0, half, 20.0], "Clear", Kind::MapClear, WHITE);
         let list_top = panel[1] + 24.0;
         let list_h = (panel[3] - keys_h - 26.0).max(1.0);
         let row_h = 22.0;
-        let n = self.map_pins.len();
+        let pins_n = self.map_pins.len();
+        let kinds_n = self.zone_kinds.len();
+        let n = pins_n + kinds_n;
         self.pins_max = (n as f32 * row_h - list_h).max(0.0);
         self.pins_scroll = self.pins_scroll.clamp(0.0, self.pins_max);
         if n == 0 {
             gu.companion_text("Long-press the map to drop a pin.", panel[0] + 4.0, list_top, 0, WHITE);
         }
-        gu.parts().0.set_clip(Some([panel[0], list_top, panel[2], list_h]));
-        for (i, p) in self.map_pins.iter().enumerate() {
+        let list = [panel[0], list_top, panel[2], list_h];
+        gu.parts().0.set_clip(Some(list));
+        for i in 0..n {
             let y = list_top + i as f32 * row_h - self.pins_scroll;
             if y + row_h < list_top || y > list_top + list_h {
                 continue;
             }
-            let del = [panel[0] + panel[2] - 40.0, y, 36.0, 20.0];
-            let swatch = [del[0] - 24.0, y, 20.0, 20.0];
-            let name_w = (swatch[0] - panel[0] - 8.0).max(8.0);
-            let name_r = [panel[0] + 2.0, y, name_w, 20.0];
-            gu.companion_text(&p.name, name_r[0], name_r[1], 0, WHITE);
-            let rgba = super::thor_map::PALETTE[p.colour as usize % super::thor_map::PALETTE.len()];
-            gu.rect(swatch[0], swatch[1] + 2.0, swatch[2], swatch[3] - 4.0, rgba);
-            gu.companion_text("Del", del[0], del[1], 0, WHITE);
-            if let Some(i) = u8::try_from(i).ok() {
-                self.hits.push((name_r, Kind::MapPin(i, 0)));
-                self.hits.push((swatch, Kind::MapPin(i, 1)));
-                self.hits.push((del, Kind::MapPin(i, 2)));
+            if i < pins_n {
+                let p = &self.map_pins[i];
+                let del = [panel[0] + panel[2] - 40.0, y, 36.0, 20.0];
+                let swatch = [del[0] - 24.0, y, 20.0, 20.0];
+                let name_w = (swatch[0] - panel[0] - 8.0).max(8.0);
+                let name_r = [panel[0] + 2.0, y, name_w, 20.0];
+                gu.companion_text(&p.name, name_r[0], name_r[1], 0, WHITE);
+                let rgba = super::thor_map::PALETTE[p.colour as usize % super::thor_map::PALETTE.len()];
+                gu.rect(swatch[0], swatch[1] + 2.0, swatch[2], swatch[3] - 4.0, rgba);
+                gu.companion_text("Del", del[0], del[1], 0, WHITE);
+                if let Some(pi) = u8::try_from(i).ok() {
+                    if let Some(r) = menu_hit(list, name_r) {
+                        self.hits.push((r, Kind::MapPin(pi, 0)));
+                    }
+                    if let Some(r) = menu_hit(list, swatch) {
+                        self.hits.push((r, Kind::MapPin(pi, 1)));
+                    }
+                    if let Some(r) = menu_hit(list, del) {
+                        self.hits.push((r, Kind::MapPin(pi, 2)));
+                    }
+                }
+            } else if let Some(ki) = u8::try_from(i - pins_n).ok() {
+                let k = &self.zone_kinds[i - pins_n];
+                let mut tx = panel[0] + 4.0;
+                if k.nm {
+                    gu.companion_text("NM", tx, y, 0, YELLOW);
+                    tx += gu.text_width("NM") + 4.0;
+                }
+                gu.companion_text(&k.name, tx, y, 0, WHITE);
+                let row = [panel[0] + 2.0, y, panel[2] - 4.0, 20.0];
+                if let Some(r) = menu_hit(list, row) {
+                    self.hits.push((r, Kind::MapSeen(ki)));
+                }
             }
         }
         if let Some(i) = self.pin_edit {
@@ -4076,12 +4221,14 @@ impl Model {
         let placed = thor_logic::map_layout(layout);
         let area = placed.map;
         if w.is_none() {
+            self.clear_unmapped();
             self.watch_map(gu, "");
             gu.companion_text("The map is here once you are in game.", area[0] + 4.0, area[1] + 4.0, 0, WHITE);
             self.zoom_controls(gu, &placed, span, false);
             return;
         }
         let Some(map) = map else {
+            self.clear_unmapped();
             self.watch_map(gu, "");
             gu.companion_text("No map for this area.", area[0] + 4.0, area[1] + 4.0, 0, WHITE);
             self.zoom_controls(gu, &placed, span, false);
@@ -4153,16 +4300,17 @@ impl Model {
                 draw_mark(gu, at, d.kind, d.target, nm, tint);
             }
             self.note_seen(d.id, name, dist, at, d.x, d.z, monster, nm);
-            if self.show_names && let Some(nm_name) = d.nm {
+            if self.show_names
+                && let Some(nm_name) = d.nm
+            {
                 // Wide Scan's distance: flat (x / z), whole yalms, from where we stand now.
                 let text = thor_logic::nm_label(nm_name, dist);
                 labels.push((at[0], at[1], dist, gu.text_width(&text), text, d.scan));
             }
         }
         self.seen.retain(|s| s.live);
-        if self.show_habitats {
-            self.record_habitats();
-        }
+        // The toggle only hides the shade. Marks are kept either way, with the same cap.
+        self.record_habitats();
         if self.show_names {
             super::thor_map::nearest_monsters(
                 &self.seen,
@@ -4218,7 +4366,9 @@ impl Model {
         if name.is_empty() {
             return;
         }
-        if let Some(s) = self.seen.iter_mut().find(|s| s.id == id && s.nm == nm) {
+        let found = self.seen.iter().position(|s| s.id == id && s.nm == nm);
+        if let Some(i) = found {
+            let s = &mut self.seen[i];
             s.live = true;
             s.dist = dist;
             s.at = at;
@@ -4228,6 +4378,9 @@ impl Model {
             if s.name != name {
                 s.name = name.to_string();
             }
+        }
+        self.remember_kind(name, nm, monster, x, z);
+        if found.is_some() {
             return;
         }
         self.seen.push(super::thor_map::DotSeen {
@@ -4251,9 +4404,7 @@ impl Model {
             .seen
             .iter()
             .filter(|s| (s.at[0] - p[0]).hypot(s.at[1] - p[1]) <= REACH)
-            .min_by(|a, b| {
-                (a.at[0] - p[0]).hypot(a.at[1] - p[1]).total_cmp(&(b.at[0] - p[0]).hypot(b.at[1] - p[1]))
-            })
+            .min_by(|a, b| (a.at[0] - p[0]).hypot(a.at[1] - p[1]).total_cmp(&(b.at[0] - p[0]).hypot(b.at[1] - p[1])))
             .map(|s| (s.name.clone(), s.at, s.id, s.monster, s.nm, s.x, s.z));
         let Some((name, at, id, monster, nm, x, z)) = best else {
             self.popup = self.pin_popup(p);
@@ -4294,13 +4445,13 @@ impl Model {
         let Some(pop) = &self.popup else { return };
         let kind_ok = pop.monster && !pop.nm;
         let hab = pop.monster && !pop.name.is_empty();
-        let tw = gu
-            .text_width(&pop.name)
-            .max(if pop.extra.is_empty() { 0.0 } else { gu.text_width(&pop.extra) })
-            .max(96.0);
+        let stop = self.track.is_some();
+        let tw =
+            gu.text_width(&pop.name).max(if pop.extra.is_empty() { 0.0 } else { gu.text_width(&pop.extra) }).max(96.0);
         let text_h = if pop.extra.is_empty() { 18.0 } else { 34.0 };
         let h = text_h + 22.0 + if hab { 22.0 } else { 0.0 };
-        let w = tw + 10.0;
+        // Stop sits to the right of the name, not on top of it.
+        let w = tw + 10.0 + if stop { 40.0 } else { 0.0 };
         let mut x = pop.at[0] + 10.0;
         let mut y = pop.at[1] - h - 4.0;
         if x + w > area[0] + area[2] {
@@ -4324,10 +4475,10 @@ impl Model {
             self.hits.push(([x + 6.0 + bw, by, bw, 20.0], Kind::MapGuide));
             gu.companion_text("Guide", x + 8.0 + bw, by, 0, YELLOW);
         }
-        if self.track.is_some() {
-            let stop = [x + w - 36.0, y + 1.0, 32.0, 16.0];
-            self.hits.push((stop, Kind::MapTrack(2)));
-            gu.companion_text("Stop", stop[0], stop[1], 0, GREY);
+        if stop {
+            let stop_r = [x + w - 38.0, y + 1.0, 34.0, 16.0];
+            self.hits.push((stop_r, Kind::MapTrack(2)));
+            gu.companion_text("Stop", stop_r[0], stop_r[1], 0, GREY);
         }
         if hab {
             let hy = by + 22.0;
@@ -4411,9 +4562,12 @@ impl Model {
     fn scan_at(&self, w: Option<&super::World>) -> Option<(f32, f32)> {
         let world = w?;
         let t = self.track.as_ref().filter(|t| t.how == 3)?;
-        world.scan.entries.values().find(|e| e.name.eq_ignore_ascii_case(&t.name)).map(|e| {
-            (world.scan.origin.0 + e.dx as f32, world.scan.origin.1 + e.dz as f32)
-        })
+        world
+            .scan
+            .entries
+            .values()
+            .find(|e| e.name.eq_ignore_ascii_case(&t.name))
+            .map(|e| (world.scan.origin.0 + e.dx as f32, world.scan.origin.1 + e.dz as f32))
     }
 
     fn notice_nm(&mut self, w: Option<&super::World>) {
@@ -4441,14 +4595,7 @@ impl Model {
         } else {
             4
         };
-        self.track = Some(Tracked {
-            how,
-            id: pop.id,
-            name: pop.name.clone(),
-            x: pop.x,
-            z: pop.z,
-            known: true,
-        });
+        self.track = Some(Tracked { how, id: pop.id, name: pop.name.clone(), x: pop.x, z: pop.z, known: true });
         self.track_dist = -1;
         self.track_gen = u64::MAX;
         self.publish_mini();
@@ -4459,6 +4606,148 @@ impl Model {
         self.track_label.clear();
         self.track_dist = -1;
         self.publish_mini();
+    }
+
+    /// Tracks a kind or notable monster from the zone list.
+    fn track_listed(&mut self, i: u8) {
+        let Some(k) = self.zone_kinds.get(i as usize) else { return };
+        self.track =
+            Some(Tracked { how: if k.nm { 3 } else { 2 }, id: 0, name: k.name.clone(), x: k.x, z: k.z, known: true });
+        self.track_dist = -1;
+        self.track_gen = u64::MAX;
+        self.publish_mini();
+    }
+
+    fn remember_kind(&mut self, name: &str, nm: bool, monster: bool, x: f32, z: f32) {
+        if name.is_empty() || !(monster || nm) {
+            return;
+        }
+        if let Some(k) = self.zone_kinds.iter_mut().find(|k| k.nm == nm && k.name == name) {
+            k.x = x;
+            k.z = z;
+            return;
+        }
+        if self.zone_kinds.len() >= 32 {
+            self.zone_kinds.remove(0);
+        }
+        self.zone_kinds.push(ZoneKind { name: name.to_string(), nm, x, z });
+    }
+
+    fn expire_note(&mut self, now: std::time::Instant) {
+        if self.map_note_until.is_some_and(|t| now >= t) {
+            self.map_note_until = None;
+            self.map_note.clear();
+        }
+    }
+
+    /// Zone, party and character changes, the guide search, and the habitat timer. Not the paint.
+    fn note_world(&mut self, world: Option<&super::World>, now: std::time::Instant) {
+        let Some(world) = world else {
+            if self.world_zone != u16::MAX {
+                self.left_zone();
+                self.world_zone = u16::MAX;
+                self.world_char = 0;
+            }
+            return;
+        };
+        if self.world_char != 0 && world.my_id != 0 && self.world_char != world.my_id {
+            self.left_zone();
+        }
+        if world.my_id != 0 {
+            self.world_char = world.my_id;
+        }
+        if self.world_zone != u16::MAX && self.world_zone != world.pos_zone {
+            self.left_zone();
+        }
+        self.world_zone = world.pos_zone;
+        let mut live = [(0u32, 0u16); 18];
+        let mut n = 0usize;
+        for m in world.party.members() {
+            if n >= live.len() {
+                break;
+            }
+            live[n] = (m.id, m.zone);
+            n += 1;
+        }
+        super::thor_map::prune_party(&live[..n]);
+        self.step_guide(world);
+        self.flush_habitats_later(now);
+    }
+
+    /// Drops tracking, the guide, the popup and the notice, and forgets party positions.
+    fn left_zone(&mut self) {
+        self.save_habitats();
+        self.stop_track();
+        self.clear_guide();
+        self.popup = None;
+        self.seen.clear();
+        self.zone_kinds.clear();
+        self.map_note.clear();
+        self.map_note_until = None;
+        self.map_xf = None;
+        self.map_area = [0.0; 4];
+        self.habitat_focus = None;
+        super::thor_map::clear_party();
+    }
+
+    /// A room or an unmapped zone must not keep the previous picture's dots or pins.
+    fn clear_unmapped(&mut self) {
+        self.map_xf = None;
+        self.map_area = [0.0; 4];
+        self.seen.clear();
+        self.popup = None;
+    }
+
+    /// One slice of the walk search. The paint only draws whatever this has already cached.
+    fn step_guide(&mut self, world: &super::World) {
+        if !self.show_guide || self.guide.is_none() {
+            self.guide_search = None;
+            return;
+        }
+        let (tx, tz) = self.guide.unwrap();
+        let me = (world.pos.x, world.pos.z);
+        let moved = self.guide_anchor.is_none_or(|p| super::thor_map::yalms(p, me) > super::thor_map::GUIDE_MOVE);
+        let target_moved =
+            self.guide_target.is_none_or(|p| super::thor_map::yalms(p, (tx, tz)) > super::thor_map::GUIDE_MOVE);
+        let fresh = self.guide_search.is_none() && self.guide_path.is_empty() && !self.guide_straight;
+        if moved || target_moved || fresh {
+            self.guide_anchor = Some(me);
+            self.guide_target = Some((tx, tz));
+            self.guide_said = false;
+            if world.ground.is_none() {
+                self.guide_search = None;
+                self.guide_path.clear();
+                self.guide_straight = true;
+                self.guide_said = true;
+            } else {
+                let from = [world.pos.x, world.pos.y, world.pos.z];
+                self.guide_search =
+                    Some(super::thor_map::WalkSearch::begin(from, [tx, tz], super::thor_map::GUIDE_NODE_CAP));
+            }
+        }
+        let Some(ground) = world.ground.as_ref() else { return };
+        let end = {
+            let Some(search) = self.guide_search.as_mut() else { return };
+            search.step(super::thor_map::GUIDE_STEP_NODES, super::thor_map::GUIDE_STEP_MS, &mut |a, b| {
+                let got = ground.walk(glam::Vec3::new(a[0], a[1], a[2]), glam::Vec3::new(b[0], b[1], b[2]), 1.2);
+                [got.x, got.y, got.z]
+            })
+        };
+        match end {
+            super::thor_map::PathEnd::Working => self.guide_steps = self.guide_steps.wrapping_add(1),
+            super::thor_map::PathEnd::Found => {
+                let path = self.guide_search.take().map(|s| s.path().to_vec()).unwrap_or_default();
+                self.guide_straight = path.len() < 2;
+                self.guide_said = self.guide_straight;
+                self.guide_path = path;
+            }
+            super::thor_map::PathEnd::Blocked | super::thor_map::PathEnd::Capped => {
+                self.guide_path.clear();
+                self.guide_straight = true;
+                self.guide_said = true;
+                self.guide_search = None;
+            }
+        }
     }
 
     fn sync_party(&mut self, world: &super::World) {
@@ -4492,13 +4781,7 @@ impl Model {
         }
     }
 
-    fn draw_party(
-        &mut self,
-        gu: &mut GameUi,
-        w: Option<&super::World>,
-        xf: &super::thor_map::Xform,
-        area: [f32; 4],
-    ) {
+    fn draw_party(&mut self, gu: &mut GameUi, w: Option<&super::World>, xf: &super::thor_map::Xform, area: [f32; 4]) {
         let Some(world) = w else { return };
         self.sync_party(world);
         let own = world.party.own_flags;
@@ -4560,8 +4843,10 @@ impl Model {
         if let Some(at) = spot.at {
             ring(gu, at, 11.0, 1.6, gold);
             gu.companion_text(&self.track_label, at[0] + 12.0, at[1] - 16.0, 0, YELLOW);
+            self.hits.push(([at[0] - 14.0, at[1] - 14.0, 28.0, 28.0], Kind::MapTrack(2)));
         }
         if let Some(edge) = spot.edge {
+            self.hits.push(([edge[0] - 14.0, edge[1] - 14.0, 28.0, 28.0], Kind::MapTrack(2)));
             let dir = spot.dir;
             let tip = [edge[0] + dir[0] * 9.0, edge[1] + dir[1] * 9.0];
             let left = [edge[0] - dir[0] * 4.0 + dir[1] * 5.0, edge[1] - dir[1] * 4.0 - dir[0] * 5.0];
@@ -4581,16 +4866,14 @@ impl Model {
         xf: &super::thor_map::Xform,
         area: [f32; 4],
     ) {
-        super::thor_map::place_axes(shown, xf, area, &mut self.axis);
+        let show = w.is_some_and(|world| world.ground.is_some() && !world.room_flag);
+        super::thor_map::place_axes(shown, xf, area, show, &mut self.axis);
         const PAPER: [f32; 4] = [0.93, 0.86, 0.68, 0.88];
         const INK: [u8; 4] = [0x18, 0x12, 0x0c, 0x80];
         for label in &self.axis {
             let w = gu.text_width(label.text);
-            let (x, y) = if label.column {
-                (label.at[0] - w * 0.5, label.at[1])
-            } else {
-                (label.at[0], label.at[1] - 8.0)
-            };
+            let (x, y) =
+                if label.column { (label.at[0] - w * 0.5, label.at[1]) } else { (label.at[0], label.at[1] - 8.0) };
             gu.rect(x - 1.0, y - 1.0, w + 2.0, 15.0, PAPER);
             gu.companion_text(label.text, x, y, 0, INK);
         }
@@ -6684,7 +6967,9 @@ fn draw_mark(gu: &mut GameUi, at: [f32; 2], kind: Mark, target: bool, nm: bool, 
         Mark::Aggro => Some([1.0, 0.52, 0.12, 1.0]),
         _ => None,
     };
-    if tint.is_some() && let Some(c) = claim {
+    if tint.is_some()
+        && let Some(c) = claim
+    {
         gu.rect(x + 1.0, y - 7.0 * k, 5.0, 2.2, c);
     }
 }
@@ -7099,9 +7384,164 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 mod tests {
     use super::super::thor_page;
     use super::thor_logic;
-    use super::{ImeLine, Kind, Mark, Model, PickAct, PickChoice, Touch, YELLOW, dot_shown, nm_ink};
+    use super::{ImeLine, Kind, Mark, Model, PickAct, PickChoice, Touch, YELLOW, dot_shown, menu_hit, nm_ink};
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
+
+    #[test]
+    fn renaming_a_pin_backspaces_the_name_only() {
+        let mut m = Model::new();
+        m.pin_edit = Some(0);
+        m.pin_name = "Camp".into();
+        m.backspace(None);
+        assert_eq!(m.pin_name, "Cam");
+        assert_eq!(m.keys_sent, 0, "Back while renaming does not reach the game");
+        m.hits.push(([0.0, 0.0, 20.0, 20.0], Kind::Back));
+        m.tab = 0;
+        let mut cfg = crate::config::Config::default();
+        let mut span = 1.0;
+        let box_ = [100u32, 100];
+        let t0 = std::time::Instant::now();
+        let down = Touch::Down { id: 1, pos: [2.0, 2.0], tool: 1 };
+        m.apply_at(None, &mut cfg, &[down], box_, box_, &mut span, t0);
+        m.apply_at(None, &mut cfg, &[], box_, box_, &mut span, t0 + std::time::Duration::from_millis(500));
+        assert_eq!(m.pin_name, "Ca", "a held Back repeats on the pin name");
+        assert_eq!(m.keys_sent, 0);
+    }
+
+    #[test]
+    fn a_zone_change_clears_follow_state() {
+        let _hold = super::super::thor_map::party_test_lock();
+        let mut m = Model::new();
+        m.world_zone = 104;
+        m.track = Some(super::Tracked { how: 4, id: 1, name: "Pin".into(), x: 1.0, z: 2.0, known: true });
+        m.guide = Some((1.0, 2.0));
+        m.guide_path.push((0.0, 0.0));
+        m.popup = Some(super::MapPopup {
+            name: "A".into(),
+            extra: String::new(),
+            at: [0.0; 2],
+            id: 1,
+            monster: false,
+            nm: false,
+            x: 1.0,
+            z: 2.0,
+        });
+        m.seen.push(super::super::thor_map::DotSeen {
+            id: 1,
+            name: "Goblin".into(),
+            dist: 1.0,
+            at: [0.0; 2],
+            x: 1.0,
+            z: 2.0,
+            monster: true,
+            nm: false,
+            live: true,
+        });
+        m.zone_kinds.push(super::ZoneKind { name: "Goblin".into(), nm: false, x: 1.0, z: 2.0 });
+        m.map_note = "Goblin is on Wide Scan.".into();
+        m.map_note_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+        m.map_area = [1.0, 2.0, 3.0, 4.0];
+        m.map_xf = Some(super::super::thor_map::xform(
+            &super::super::map::Region { zone: 104, key: 0, num: 0, flags: 0, scale: 1, ki: 1, file: 5, ox: 0, oy: 0 },
+            [0.0, 0.0, 100.0, 100.0],
+            512.0,
+            [0.0, 0.0],
+            (0.0, 0.0),
+        ));
+        super::super::thor_map::note_party(0x55, 104, 3.0, 4.0);
+        m.left_zone();
+        assert!(m.track.is_none());
+        assert!(m.guide.is_none());
+        assert!(m.guide_path.is_empty());
+        assert!(m.popup.is_none());
+        assert!(m.seen.is_empty());
+        assert!(m.zone_kinds.is_empty());
+        assert!(m.map_note.is_empty());
+        assert!(m.map_note_until.is_none());
+        assert!(m.map_xf.is_none());
+        assert_eq!(m.map_area, [0.0; 4]);
+        assert_eq!(super::super::thor_map::party_at(0x55, 104), None);
+        m.world_zone = u16::MAX;
+        m.map_xf = Some(super::super::thor_map::xform(
+            &super::super::map::Region { zone: 104, key: 0, num: 0, flags: 0, scale: 1, ki: 1, file: 5, ox: 0, oy: 0 },
+            [0.0, 0.0, 40.0, 40.0],
+            512.0,
+            [0.0, 0.0],
+            (0.0, 0.0),
+        ));
+        m.seen.push(super::super::thor_map::DotSeen {
+            id: 2,
+            name: "Bee".into(),
+            dist: 1.0,
+            at: [0.0; 2],
+            x: 0.0,
+            z: 0.0,
+            monster: true,
+            nm: false,
+            live: true,
+        });
+        m.popup = Some(super::MapPopup {
+            name: "Bee".into(),
+            extra: String::new(),
+            at: [0.0; 2],
+            id: 2,
+            monster: true,
+            nm: false,
+            x: 0.0,
+            z: 0.0,
+        });
+        m.clear_unmapped();
+        assert!(m.map_xf.is_none() && m.seen.is_empty() && m.popup.is_none());
+    }
+
+    #[test]
+    fn this_zone_reset_uses_the_zone_you_are_in() {
+        let mut m = Model::new();
+        m.pins_zone = 50;
+        m.habitats.push(super::super::thor_map::Habitat {
+            name: "Goblin".into(),
+            points: vec![(0.0, 0.0)],
+            hull: Vec::new(),
+        });
+        super::super::thor_map::ask_habitat_reset(1);
+        m.take_habitat_reset(Some(104));
+        assert_eq!(m.reset_zone, Some(104));
+        assert_eq!(m.habitats.len(), 1, "another zone's open file is not wiped");
+    }
+
+    #[test]
+    fn the_track_list_follows_a_kind_and_habitats_record_while_hidden() {
+        let mut m = Model::new();
+        m.show_habitats = false;
+        m.zone_kinds.push(super::ZoneKind { name: "Bee".into(), nm: true, x: 3.0, z: 4.0 });
+        m.track_listed(0);
+        let t = m.track.as_ref().unwrap();
+        assert_eq!(t.how, 3);
+        assert_eq!(t.name, "Bee");
+        m.seen.push(super::super::thor_map::DotSeen {
+            id: 9,
+            name: "Goblin".into(),
+            dist: 2.0,
+            at: [0.0; 2],
+            x: 10.0,
+            z: 12.0,
+            monster: true,
+            nm: false,
+            live: true,
+        });
+        m.record_habitats();
+        assert!(m.habitats.iter().any(|k| k.name == "Goblin"), "the shade toggle does not stop recording");
+    }
+
+    #[test]
+    fn a_scrolled_pin_row_does_not_cover_the_header() {
+        let list = [0.0, 24.0, 200.0, 100.0];
+        let row = [2.0, 14.0, 80.0, 20.0];
+        let hit = menu_hit(list, row).expect("partial row");
+        assert!(hit[1] >= list[1], "the hit starts at the list, not in the header");
+        assert!(menu_hit(list, [2.0, 0.0, 80.0, 20.0]).is_none());
+    }
 
     #[test]
     fn wiki_hides_while_the_menu_or_help_is_open() {
