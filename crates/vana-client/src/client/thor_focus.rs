@@ -98,6 +98,8 @@ pub enum Wid {
     PromptBack,
     /// A survival-guide row. `sub` is 0 for the star and 1 for travel.
     Guide(u16, u8),
+    /// A Progress section or its all/missing filter. 0..6 sections, 7 all, 8 missing.
+    Prog(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

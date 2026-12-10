@@ -984,7 +984,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Progress tab",
-            "Shows the Progress tab on the companion: survival guides, and whether you have unlocked each one. Off, that tab is not in the row.",
+            "Shows the Progress tab on the companion: survival guides, and checklists of warps, spells, trusts, maps, key items and skills. Off, that tab is not in the row.",
             ProgressTab,
             OFF_ON,
             Now,

@@ -203,6 +203,10 @@ enum Kind {
     GuideStar(u16),
     /// Travel to a guide the open menu already offered.
     GuideGo(u16),
+    /// A Progress section: 0 guides, then the checklists.
+    ListSec(u8),
+    /// 0 shows every row of a checklist, 1 only the missing ones.
+    ListShow(u8),
 }
 
 /// One cached Progress row. Built when the guide list changes, then drawn as-is.
@@ -430,6 +434,15 @@ pub struct Model {
     guide_btns: Vec<(u16, u8, [f32; 4])>,
     /// Button specs for the paint in progress. Kept so a frame does not allocate a new list.
     guide_paint: Vec<(u16, u8, [f32; 4], bool)>,
+    /// Which Progress section is open. 0 is the guide list. The rest are checklists.
+    list_sec: u8,
+    /// A checklist shows only its missing rows.
+    list_missing: bool,
+    /// Cached checklist rows for `list_sec`. Rebuilt when the checklist bits change, not when you walk.
+    check_rows: Vec<GRow>,
+    check_key: u64,
+    /// Section and filter buttons from the last paint, for the pad. `sub` 0..6 is a section, 7 all, 8 missing.
+    list_btns: Vec<(u8, [f32; 4])>,
     /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
     swipe: bool,
     /// Config `thor_android_keyboard`. The Keyboard tab shows Android's text box instead of the keys.
@@ -736,6 +749,11 @@ impl Model {
             guide_rows: Vec::new(),
             guide_btns: Vec::new(),
             guide_paint: Vec::new(),
+            list_sec: 0,
+            list_missing: false,
+            check_rows: Vec::new(),
+            check_key: 0,
+            list_btns: Vec::new(),
             swipe: true,
             android_kb: false,
             ime_rect: [0.0; 4],
@@ -2898,6 +2916,22 @@ impl Model {
                     let _ = super::event::choose_guide(world, id);
                 }
             }
+            Kind::ListSec(i) => {
+                let i = i.min(6);
+                if self.list_sec != i {
+                    self.list_sec = i;
+                    self.scroll = 0.0;
+                    self.hits_stale = true;
+                }
+            }
+            Kind::ListShow(i) => {
+                let missing = i != 0;
+                if self.list_missing != missing {
+                    self.list_missing = missing;
+                    self.scroll = 0.0;
+                    self.hits_stale = true;
+                }
+            }
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -3835,12 +3869,22 @@ impl Model {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Guide(id, sub), rect });
                 }
             }
+            for &(sub, rect) in &self.list_btns {
+                if rect[2] > 1.0 && rect[3] > 1.0 {
+                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Prog(sub), rect });
+                }
+            }
         }
         ws
     }
 
     /// What the Progress tab is showing, besides the cached rows. The dirty hash uses this.
+    /// A checklist does not follow where you stand, so walking does not redraw it.
     pub(super) fn progress_wake(&self, w: &super::World) -> u64 {
+        let view = self.guide_meta ^ list_view(self.list_sec, self.list_missing);
+        if self.list_sec != 0 {
+            return view ^ list_bits(w);
+        }
         let offers = w.event.as_ref().map(|l| &l.st.option_points);
         super::thor_guides::world_key(
             w.pos_zone,
@@ -3850,7 +3894,7 @@ impl Model {
             w.point_masks.as_ref(),
             offers,
             super::thor_guides::fav_key(&self.guide_favs),
-        ) ^ self.guide_meta
+        ) ^ view
             ^ (self.guides.len() as u64) << 32
     }
 
@@ -3867,36 +3911,55 @@ impl Model {
         self.hits_stale = true;
     }
 
-    /// Survival guides. The rows are rebuilt when [`Self::progress_wake`] changes, then drawn as-is.
+    /// Guides, then the checklists. Rows are rebuilt when [`Self::progress_key`] changes, then drawn as-is.
     fn progress_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let body = layout.body;
         let t = layout.target;
-        self.hits.push((body, Kind::List));
-        self.ensure_guides(w);
-        let key = self.progress_key(w, gu);
-        if self.guide_rows.is_empty() || self.guide_key != key {
-            self.guide_key = key;
-            self.guide_rows = guide_rows(w, gu, &self.guides, self.guides_ready);
-        }
-        gu.parts().0.set_clip(Some(body));
-        let scroll = self.scroll;
         let row = (t * 0.72).max(16.0);
+        self.list_btns.clear();
+        let mut y = self.list_bar(gu, body, body[1], row);
+        if self.list_sec != 0 {
+            y = self.list_filter(gu, body, y + 2.0, row);
+        }
+        let top = (y + 4.0).min(body[1] + body[3]);
+        let list = [body[0], top, body[2], (body[1] + body[3] - top).max(0.0)];
+        self.hits.push((list, Kind::List));
+        self.ensure_guides(w);
+        self.guide_meta = gu.region_groups().len() as u64 ^ (gu.map_regions().len() as u64) << 16;
+        if self.list_sec == 0 {
+            let key = self.progress_key(w);
+            if self.guide_rows.is_empty() || self.guide_key != key {
+                self.guide_key = key;
+                self.guide_rows = guide_rows(w, gu, &self.guides, self.guides_ready);
+            }
+        } else {
+            let key = self.check_cache_key(w);
+            if self.check_rows.is_empty() || self.check_key != key {
+                self.check_key = key;
+                self.check_rows = check_rows(self.list_sec, self.list_missing, w, gu);
+            }
+        }
+        gu.parts().0.set_clip(Some(list));
+        let scroll = self.scroll;
         let star = row.min(t);
+        let guides = self.list_sec == 0;
         let mut cy = 0.0_f32;
         let mut paints = std::mem::take(&mut self.guide_paint);
         paints.clear();
-        for line in &self.guide_rows {
-            if row_in(body, cy, row, scroll) {
-                let y = body[1] + cy - scroll;
-                let mut x = body[0] + 4.0;
+        let n = if guides { self.guide_rows.len() } else { self.check_rows.len() };
+        for i in 0..n {
+            let line = if guides { &self.guide_rows[i] } else { &self.check_rows[i] };
+            if row_in(list, cy, row, scroll) {
+                let y = list[1] + cy - scroll;
+                let mut x = list[0] + 4.0;
                 if let Some(id) = line.star {
-                    let r = [x, y, star, row.min(body[3])];
+                    let r = [x, y, star, row.min(list[3])];
                     paints.push((id, 0, r, self.guide_favs.contains(&id)));
                     x += star + 4.0;
                 }
                 if let Some(id) = line.go {
-                    let go_w = (star * 1.6).min(body[2] * 0.25);
-                    let r = [body[0] + body[2] - go_w - 4.0, y, go_w, row.min(body[3])];
+                    let go_w = (star * 1.6).min(list[2] * 0.25);
+                    let r = [list[0] + list[2] - go_w - 4.0, y, go_w, row.min(list[3])];
                     paints.push((id, 1, r, false));
                 }
                 let ty = y + (row - 16.0).max(0.0) / 2.0;
@@ -3904,7 +3967,7 @@ impl Model {
             }
             cy += row;
         }
-        let page_max = (cy - body[3]).max(0.0);
+        let page_max = (cy - list[3]).max(0.0);
         self.guide_btns.clear();
         for &(id, sub, r, on) in &paints {
             let (label, kind) = if sub == 0 {
@@ -3921,6 +3984,39 @@ impl Model {
         self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
+    /// The section buttons. They stay put while the list below them scrolls.
+    fn list_bar(&mut self, gu: &mut GameUi, body: [f32; 4], y0: f32, row: f32) -> f32 {
+        const LISTS: [&str; 7] = ["Guides", "Warps", "Spells", "Trusts", "Maps", "Keys", "Skills"];
+        let mut x = body[0];
+        let mut y = y0;
+        let gap = 4.0;
+        for (i, label) in LISTS.iter().enumerate() {
+            let w = (8.0 * label.len() as f32 + 16.0).clamp(24.0, body[2]);
+            if x > body[0] && x + w > body[0] + body[2] {
+                x = body[0];
+                y += row + 2.0;
+            }
+            let r = [x, y, w, row];
+            let ink = if self.list_sec == i as u8 { YELLOW } else { WHITE };
+            self.key_face(gu, r, label, Kind::ListSec(i as u8), ink);
+            self.list_btns.push((i as u8, r));
+            x += w + gap;
+        }
+        y + row
+    }
+
+    fn list_filter(&mut self, gu: &mut GameUi, body: [f32; 4], y: f32, row: f32) -> f32 {
+        for (i, (label, sub)) in [("All", 7u8), ("Missing", 8u8)].into_iter().enumerate() {
+            let w = (8.0 * label.len() as f32 + 16.0).clamp(24.0, body[2] / 2.0);
+            let r = [body[0] + i as f32 * (w + 4.0), y, w, row];
+            let on = if sub == 7 { !self.list_missing } else { self.list_missing };
+            let show = if sub == 7 { 0 } else { 1 };
+            self.key_face(gu, r, label, Kind::ListShow(show), if on { YELLOW } else { WHITE });
+            self.list_btns.push((sub, r));
+        }
+        y + row
+    }
+
     fn ensure_guides(&mut self, w: Option<&super::World>) {
         if self.guides_ready {
             return;
@@ -3930,8 +4026,7 @@ impl Model {
         self.guides_ready = true;
     }
 
-    fn progress_key(&mut self, w: Option<&super::World>, gu: &GameUi) -> u64 {
-        self.guide_meta = gu.region_groups().len() as u64 ^ (gu.map_regions().len() as u64) << 16;
+    fn progress_key(&mut self, w: Option<&super::World>) -> u64 {
         self.load_guide_favs();
         let Some(world) = w else {
             return self.guide_meta ^ super::thor_guides::fav_key(&self.guide_favs);
@@ -3948,6 +4043,13 @@ impl Model {
         ) ^ self.guide_meta
             ^ (self.guides.len() as u64) << 32
             ^ (world.names.is_some() as u64) << 62
+    }
+
+    /// Checklists ignore where you stand. A new spell or key item changes this. Walking does not.
+    fn check_cache_key(&self, w: Option<&super::World>) -> u64 {
+        let view = list_view(self.list_sec, self.list_missing) ^ self.guide_meta;
+        let Some(world) = w else { return view };
+        view ^ list_bits(world) ^ (world.names.is_some() as u64) << 62
     }
 
     /// The favourites file sits beside the config. Tests do not touch that folder.
@@ -7141,6 +7243,272 @@ fn chat_ready(w: &super::World, now: std::time::Instant) -> bool {
     time_ok && waiting < 21
 }
 
+fn list_view(sec: u8, missing: bool) -> u64 {
+    (sec as u64) << 8 ^ (missing as u64) << 3
+}
+
+/// Spell bits, key-item words and skill slots. Mixed into the Progress dirty hash only.
+fn list_bits(w: &super::World) -> u64 {
+    let mut h = super::thor_lists::fold(&w.spells_known);
+    h ^= super::thor_lists::fold_words(&w.key_items);
+    h ^= match w.skill_base {
+        None => 1 << 62,
+        Some(b) => {
+            let mut s = 0u64;
+            for (i, v) in b.iter().enumerate() {
+                s ^= (*v as u64).wrapping_mul(0x9E37).rotate_left((i as u32) & 15);
+            }
+            s
+        }
+    };
+    h ^= (w.actions.is_some() as u64) << 61;
+    h ^= (w.item_info.is_some() as u64) << 59;
+    h ^= w.point_masks.as_ref().map(|m| super::thor_lists::fold(m)).unwrap_or(1 << 58);
+    h
+}
+
+fn check_head(text: String, ink: [u8; 4]) -> GRow {
+    GRow { text, ink, star: None, go: None }
+}
+
+fn push_gates(rows: &mut Vec<GRow>) {
+    rows.push(check_head(super::thor_lists::TITLES.line(), GREY));
+    rows.push(check_head(super::thor_lists::FISH.line(), GREY));
+}
+
+fn check_rows(sec: u8, missing: bool, w: Option<&super::World>, gu: &GameUi) -> Vec<GRow> {
+    let mut rows = Vec::new();
+    let Some(world) = w else {
+        rows.push(check_head("Waiting for the game.".into(), GREY));
+        push_gates(&mut rows);
+        return rows;
+    };
+    match sec {
+        1 => warp_rows(&mut rows, missing, world, gu),
+        2 => spell_rows(&mut rows, missing, world, false),
+        3 => spell_rows(&mut rows, missing, world, true),
+        4 => map_rows(&mut rows, missing, world, gu),
+        5 => key_rows(&mut rows, missing, world),
+        _ => skill_list(&mut rows, missing, world),
+    }
+    push_gates(&mut rows);
+    rows
+}
+
+fn warp_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, gu: &GameUi) {
+    let Some(info) = w.item_info.as_ref() else {
+        rows.push(check_head("Waiting for the warp table.".into(), GREY));
+        return;
+    };
+    let Some(masks) = w.point_masks.as_ref() else {
+        rows.push(check_head("Waiting for your warp list.".into(), GREY));
+        return;
+    };
+    let pts = info.points();
+    let mut idx: Vec<usize> = (0..pts.len()).filter(|&i| pts[i].kind <= 3).collect();
+    idx.sort_by_key(|&i| (pts[i].kind, pts[i].zone, pts[i].id));
+    const NAMES: [&str; 4] = ["Home points", "Outposts", "Survival guides", "Waypoints"];
+    let mut shown = 0usize;
+    for kind in 0..4u16 {
+        let mine: Vec<usize> = idx.iter().copied().filter(|&i| pts[i].kind == kind).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let open = |i: usize| crate::dat::tpoints::registered(masks, kind, pts[i].bit);
+        let count = super::thor_lists::Count::of(mine.iter().copied().filter(|&i| open(i)).count(), mine.len());
+        rows.push(check_head(super::thor_lists::count_text(NAMES[kind as usize], count), YELLOW));
+        for i in mine {
+            let on = open(i);
+            if missing && on {
+                continue;
+            }
+            shown += 1;
+            let p = &pts[i];
+            let place = zone_label(Some(w), p.zone);
+            let grid = point_grid(gu.map_regions(), p.zone, p.x, p.z);
+            let state = if on { "unlocked" } else { "locked" };
+            let text = if grid.is_empty() {
+                format!("{place}  {state}")
+            } else {
+                format!("{place}  {grid}  {state}")
+            };
+            rows.push(check_head(text, if on { WHITE } else { GREY }));
+        }
+    }
+    if idx.is_empty() {
+        rows.push(check_head("No warps in the table.".into(), GREY));
+    } else if missing && shown == 0 {
+        rows.push(check_head("Nothing missing.".into(), GREY));
+    }
+}
+
+fn spell_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, trust: bool) {
+    let title = if trust { "Trusts" } else { "Spells" };
+    let word = if trust { "trusts" } else { "spells" };
+    let Some(acts) = w.actions.as_ref() else {
+        rows.push(check_head("Waiting for the spell table.".into(), GREY));
+        return;
+    };
+    if w.spells_known.is_empty() {
+        rows.push(check_head(format!("Waiting for your {word}."), GREY));
+        return;
+    }
+    let mut ids = Vec::new();
+    for s in &acts.spells {
+        if s.id == 0 || (s.kind == 8) != trust {
+            continue;
+        }
+        ids.push(s.id);
+    }
+    let count = super::thor_lists::bits(&w.spells_known, &ids);
+    rows.push(check_head(super::thor_lists::count_text(title, count), YELLOW));
+    if ids.is_empty() {
+        rows.push(check_head(format!("No {word} in the table."), GREY));
+        return;
+    }
+    let mut shown = 0usize;
+    for id in ids {
+        let on = super::thor_lists::bit(&w.spells_known, id);
+        if missing && on {
+            continue;
+        }
+        shown += 1;
+        let name = w
+            .names
+            .as_ref()
+            .and_then(|n| crate::dat::names::NameSource::spell(&**n, id as u32))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Spell {id}"));
+        let text = if on || missing { name } else { format!("{name}  missing") };
+        rows.push(check_head(text, if on { WHITE } else { GREY }));
+    }
+    if shown == 0 {
+        rows.push(check_head("Nothing missing.".into(), GREY));
+    }
+}
+
+fn map_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, gu: &GameUi) {
+    let regions = gu.map_regions();
+    if regions.is_empty() {
+        rows.push(check_head("Waiting for the map table.".into(), GREY));
+        return;
+    }
+    if w.key_items.is_empty() {
+        rows.push(check_head("Waiting for your key items.".into(), GREY));
+        return;
+    }
+    let needs: Vec<super::thor_lists::MapNeed> = regions
+        .iter()
+        .map(|r| match r.need() {
+            super::map::Need::Always => super::thor_lists::MapNeed::Always,
+            super::map::Need::Nothing => super::thor_lists::MapNeed::Nothing,
+            super::map::Need::Item(id) => super::thor_lists::MapNeed::Item(id),
+        })
+        .collect();
+    let owned = |id: u16| w.has_key_item(id);
+    let count = super::thor_lists::maps(&needs, owned);
+    rows.push(check_head(super::thor_lists::count_text("Maps", count), YELLOW));
+    let mut shown = 0usize;
+    for (r, n) in regions.iter().zip(needs) {
+        let on = match n {
+            super::thor_lists::MapNeed::Nothing => continue,
+            super::thor_lists::MapNeed::Always => true,
+            super::thor_lists::MapNeed::Item(id) => owned(id),
+        };
+        if missing && on {
+            continue;
+        }
+        shown += 1;
+        let place = if r.zone >= 0 { zone_label(Some(w), r.zone as u16) } else { format!("Zone {}", r.zone) };
+        let state = if on { "owned" } else { "missing" };
+        rows.push(check_head(format!("{place}  map {}  {state}", r.num), if on { WHITE } else { GREY }));
+    }
+    if shown == 0 {
+        rows.push(check_head(if missing { "Nothing missing." } else { "No maps in the table." }.into(), GREY));
+    }
+}
+
+fn key_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World) {
+    if w.names.is_none() {
+        rows.push(check_head("Waiting for the key item names.".into(), GREY));
+        return;
+    }
+    if w.key_items.is_empty() {
+        rows.push(check_head("Waiting for your key items.".into(), GREY));
+        return;
+    }
+    let cats = super::keyitems::all(w);
+    let mut ids = Vec::new();
+    for (_, items) in cats.iter() {
+        ids.extend(items.iter().map(|(id, _)| *id).filter(|id| *id != 0));
+    }
+    let owned = |id: u16| w.has_key_item(id);
+    let count = super::thor_lists::keys(&ids, owned);
+    rows.push(check_head(super::thor_lists::count_text("Key items", count), YELLOW));
+    let mut shown = 0usize;
+    for (title, items) in cats.iter() {
+        let mut block = Vec::new();
+        for (id, name) in items {
+            if *id == 0 {
+                continue;
+            }
+            let on = owned(*id);
+            if missing && on {
+                continue;
+            }
+            let text = if on || missing { name.clone() } else { format!("{name}  missing") };
+            block.push(check_head(text, if on { WHITE } else { GREY }));
+        }
+        if block.is_empty() {
+            continue;
+        }
+        let sub_ids: Vec<u16> = items.iter().map(|(id, _)| *id).filter(|id| *id != 0).collect();
+        let sub = super::thor_lists::keys(&sub_ids, owned);
+        rows.push(check_head(super::thor_lists::count_text(title, sub), YELLOW));
+        shown += block.len();
+        rows.extend(block);
+    }
+    if ids.is_empty() {
+        rows.push(check_head("No key items in the table.".into(), GREY));
+    } else if shown == 0 {
+        rows.push(check_head("Nothing missing.".into(), GREY));
+    }
+}
+
+fn skill_list(rows: &mut Vec<GRow>, missing: bool, w: &super::World) {
+    let Some(base) = w.skill_base else {
+        rows.push(check_head("Waiting for your skills.".into(), GREY));
+        return;
+    };
+    let count = super::thor_lists::skills(&base);
+    rows.push(check_head(super::thor_lists::count_text("Skills", count), YELLOW));
+    let mut shown = 0usize;
+    for (i, v) in base.iter().enumerate().take(64) {
+        if i == 0 || *v == 0xffff {
+            continue;
+        }
+        let on = v & 0x7fff != 0;
+        if missing && on {
+            continue;
+        }
+        shown += 1;
+        let label = super::thor_lists::skill_label(i);
+        let name = if label == "Skill" { format!("Skill {i}") } else { label.to_string() };
+        let num = if i >= 48 {
+            format!("rank {} ({})", v & 0x1f, (v >> 5) & 0x3ff)
+        } else {
+            (v & 0x7fff).to_string()
+        };
+        let cap = if v & 0x8000 != 0 { " capped" } else { "" };
+        rows.push(check_head(format!("{name}  {num}{cap}"), if on { WHITE } else { GREY }));
+    }
+    if count.total == 0 {
+        rows.push(check_head("No skills in the list.".into(), GREY));
+    } else if shown == 0 {
+        rows.push(check_head("Nothing missing.".into(), GREY));
+    }
+}
+
 fn guide_rows(
     w: Option<&super::World>,
     gu: &GameUi,
@@ -7151,6 +7519,7 @@ fn guide_rows(
     let head = |text: String, ink: [u8; 4]| GRow { text, ink, star: None, go: None };
     if !ready {
         rows.push(head("Waiting for the guide table.".into(), GREY));
+        push_gates(&mut rows);
         return rows;
     }
     let masks = w.and_then(|world| world.point_masks.as_ref());
@@ -7177,6 +7546,8 @@ fn guide_rows(
             None => rows.push(head("No unlocked guide in this zone.".into(), GREY)),
         }
     }
+    let status_n = rows.len();
+    push_gates(&mut rows);
     let groups = gu.region_groups();
     let mut claimed = vec![false; guides.len()];
     for (name_id, zones) in groups {
@@ -7204,7 +7575,7 @@ fn guide_rows(
             rows.push(guide_line(gu, &guides[i], masks, &offered));
         }
     }
-    if rows.len() == 1 {
+    if rows.len() == status_n + 2 {
         rows.push(head("No survival guides in the table.".into(), GREY));
     }
     rows
@@ -7240,8 +7611,12 @@ fn region_label(gu: &GameUi, id: u8) -> String {
 }
 
 fn guide_grid(regions: &[super::map::Region], g: &super::thor_guides::Guide) -> String {
-    let Some(r) = super::map::Region::find(regions, g.zone) else { return String::new() };
-    let (px, py) = r.px(g.x, g.z);
+    point_grid(regions, g.zone, g.x, g.z)
+}
+
+fn point_grid(regions: &[super::map::Region], zone: u16, x: f32, z: f32) -> String {
+    let Some(r) = super::map::Region::find(regions, zone) else { return String::new() };
+    let (px, py) = r.px(x, z);
     r.grid(px, py)
 }
 
@@ -7574,6 +7949,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::GmBack => 44 << 16,
         Wid::GmFallback => 45 << 16,
         Wid::Guide(id, sub) => 49 << 16 | (id as u64) << 8 | sub as u64,
+        Wid::Prog(i) => 50 << 16 | i as u64,
     }
 }
 
@@ -7628,6 +8004,9 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::GmFallback => Kind::GmFallback,
         Wid::Guide(id, 0) => Kind::GuideStar(id),
         Wid::Guide(id, _) => Kind::GuideGo(id),
+        Wid::Prog(i) if i < 7 => Kind::ListSec(i),
+        Wid::Prog(7) => Kind::ListShow(0),
+        Wid::Prog(_) => Kind::ListShow(1),
         _ => return None,
     })
 }
