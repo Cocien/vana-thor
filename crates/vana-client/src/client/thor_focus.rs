@@ -96,6 +96,8 @@ pub enum Wid {
     Prompt(u8),
     /// That menu's Back, which cancels.
     PromptBack,
+    /// A survival-guide row. `sub` is 0 for the star and 1 for travel.
+    Guide(u16, u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -186,6 +188,8 @@ pub struct FocusIn {
     pub gm_tab: bool,
     /// The Time tab is in the row. Tests that build a page with `..default()` keep it on.
     pub time_tab: bool,
+    /// The Progress tab is in the row. Tests that build a page with `..default()` keep it on.
+    pub progress_tab: bool,
     /// A GM picker is using the keyboard page: keys sit under the list.
     pub picker: bool,
     /// The monster picker shows a zone button above the list.
@@ -232,6 +236,7 @@ impl Default for FocusIn {
             camp_note_row: false,
             gm_tab: true,
             time_tab: true,
+            progress_tab: true,
             picker: false,
             picker_zone: false,
             picker_rows: 0,
@@ -919,7 +924,10 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         push(&mut out, Wid::PromptBack, split.back);
         return out;
     }
-    let frame = thor_logic::bars_shown(layout, thor_logic::Shown { gm: page.gm_tab, time: page.time_tab });
+    let frame = thor_logic::bars_shown(
+        layout,
+        thor_logic::Shown { gm: page.gm_tab, time: page.time_tab, progress: page.progress_tab },
+    );
     if let Some(r) = frame.menu_button {
         push(&mut out, Wid::Menu, r);
     }
@@ -959,6 +967,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::GM_TAB => gm_widgets(&mut out, layout, page),
         thor_logic::CAMPS_TAB => camp_widgets(&mut out, layout, page, spots),
         thor_logic::TIME_TAB => push(&mut out, Wid::List, layout.body),
+        thor_logic::PROGRESS_TAB => push(&mut out, Wid::List, layout.body),
         _ => {}
     }
     out

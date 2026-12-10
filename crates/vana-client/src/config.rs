@@ -658,6 +658,10 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_time_tab: bool,
+    /// The companion's Progress tab. On, the tab is in the row. Default on, including a config saved
+    /// before this field existed. Off leaves it out of the row.
+    #[serde(default = "default_on")]
+    pub thor_progress_tab: bool,
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
@@ -1211,6 +1215,7 @@ impl Default for Config {
             second_screen_user: false,
             thor_gm_tab: false,
             thor_time_tab: true,
+            thor_progress_tab: true,
             thor_fps_migrated: true,
             thor_pins: Vec::new(),
             thor_pins_ready: false,
@@ -2054,6 +2059,16 @@ mod tests {
         assert!(!off.thor_time_tab);
         let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.thor_time_tab);
+    }
+
+    /// The Progress tab is on unless the setting says off, including a config saved before the field existed.
+    #[test]
+    fn progress_tab_defaults_on() {
+        assert!(Config::default().thor_progress_tab);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_progress_tab);
+        let off: Config = serde_json::from_str(r#"{"thor_progress_tab": false}"#).unwrap();
+        assert!(!off.thor_progress_tab);
     }
 
     /// A config saved when handwriting existed still loads. The keys are not acted on.

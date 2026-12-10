@@ -21,7 +21,8 @@ const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
 const CAMP_TAB_LABEL: &str = "Camps";
 #[cfg(not(feature = "dev-tools"))]
 const CAMP_TAB_LABEL: &str = "";
-const TABS: [&str; 10] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", CAMP_TAB_LABEL, "Time"];
+const TABS: [&str; 11] =
+    ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", CAMP_TAB_LABEL, "Time", "Progress"];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -198,6 +199,18 @@ enum Kind {
     MenuPick(u8),
     /// Cancel that menu (the same answer as Escape on the top screen).
     MenuBack,
+    /// Star a survival guide. The id is the point id.
+    GuideStar(u16),
+    /// Travel to a guide the open menu already offered.
+    GuideGo(u16),
+}
+
+/// One cached Progress row. Built when the guide list changes, then drawn as-is.
+struct GRow {
+    text: String,
+    ink: [u8; 4],
+    star: Option<u16>,
+    go: Option<u16>,
 }
 
 /// The row under a long-pressed chip. Nothing is edited or pinned until a button is tapped.
@@ -403,6 +416,20 @@ pub struct Model {
     /// redraw when the clock ticks.
     time_key: u64,
     time_lines: Vec<super::thor_time::Line>,
+    /// Config `thor_progress_tab`. Off, the Progress tab is not in the row.
+    progress_tab: bool,
+    guides_ready: bool,
+    guides: Vec<super::thor_guides::Guide>,
+    guide_favs: std::collections::BTreeSet<u16>,
+    guide_favs_loaded: bool,
+    guide_key: u64,
+    /// Region-table size last seen, so a late load wakes the tab once.
+    guide_meta: u64,
+    guide_rows: Vec<GRow>,
+    /// Star (0) and travel (1) buttons from the last paint, for the pad.
+    guide_btns: Vec<(u16, u8, [f32; 4])>,
+    /// Button specs for the paint in progress. Kept so a frame does not allocate a new list.
+    guide_paint: Vec<(u16, u8, [f32; 4], bool)>,
     /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
     swipe: bool,
     /// Config `thor_android_keyboard`. The Keyboard tab shows Android's text box instead of the keys.
@@ -699,6 +726,16 @@ impl Model {
             time_tab: true,
             time_key: 0,
             time_lines: Vec::new(),
+            progress_tab: true,
+            guides_ready: false,
+            guides: Vec::new(),
+            guide_favs: std::collections::BTreeSet::new(),
+            guide_favs_loaded: false,
+            guide_key: 0,
+            guide_meta: 0,
+            guide_rows: Vec::new(),
+            guide_btns: Vec::new(),
+            guide_paint: Vec::new(),
             swipe: true,
             android_kb: false,
             ime_rect: [0.0; 4],
@@ -855,6 +892,7 @@ impl Model {
         h ^= (self.ime_note.len() as u64) << 26 ^ (self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64) << 34;
         h ^= (self.gm_tab as u64) << 33;
         h ^= (self.time_tab as u64) << 35;
+        h ^= (self.progress_tab as u64) << 36;
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -1063,6 +1101,7 @@ impl Model {
         self.expire_chip_undo(now);
         self.note_gm_tab(cfg.thor_gm_tab);
         self.note_time_tab(cfg.thor_time_tab);
+        self.note_progress_tab(cfg.thor_progress_tab);
         self.note_server_menu(w.as_deref());
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
@@ -1829,7 +1868,7 @@ impl Model {
             return false;
         }
         let spots = self.spot_hits();
-        let ws = super::thor_focus::widgets_at(layout, &self.focus_in(), &spots);
+        let ws = self.page_widgets(layout, &self.focus_in(), &spots);
         let mut release = false;
         let mut stick = false;
         for c in cmds {
@@ -2048,7 +2087,10 @@ impl Model {
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
             } else if matches!(
                 self.tab,
-                super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB | super::thor_logic::TIME_TAB
+                super::thor_logic::GM_TAB
+                    | super::thor_logic::CAMPS_TAB
+                    | super::thor_logic::TIME_TAB
+                    | super::thor_logic::PROGRESS_TAB
             ) && matches!(self.press, None | Some(Kind::List))
             {
                 // GM and Camps scroll in pixels. The item list below counts rows.
@@ -2186,7 +2228,10 @@ impl Model {
             }
             4 => self.key_scroll = (self.key_scroll + dy).clamp(0.0, self.key_max),
             5 if self.search_on => self.key_scroll = (self.key_scroll + dy).clamp(0.0, self.key_max),
-            super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB | super::thor_logic::TIME_TAB => {
+            super::thor_logic::GM_TAB
+            | super::thor_logic::CAMPS_TAB
+            | super::thor_logic::TIME_TAB
+            | super::thor_logic::PROGRESS_TAB => {
                 self.scroll = (self.scroll + dy).clamp(0.0, self.page_max)
             }
             5 => {
@@ -2260,7 +2305,7 @@ impl Model {
         // The Camps page lays its spot rows out from the stable slots, as its paint does (`spot_hits`), so a spot
         // tap in the same batch as a tab change still lands.
         let spots = if self.tab == super::thor_logic::CAMPS_TAB { self.spot_hits() } else { Vec::new() };
-        let ws = super::thor_focus::widgets_at(&layout, &page, &spots);
+        let ws = self.page_widgets(&layout, &page, &spots);
         let id = ws.iter().rev().find(|w| in_rect(p, w.rect)).map(|w| w.id)?;
         use super::thor_focus::Wid;
         match id {
@@ -2524,6 +2569,9 @@ impl Model {
             return;
         }
         if t == super::thor_logic::TIME_TAB && !self.time_tab {
+            return;
+        }
+        if t == super::thor_logic::PROGRESS_TAB && !self.progress_tab {
             return;
         }
         self.hits_stale = true;
@@ -2844,6 +2892,12 @@ impl Model {
             }
             Kind::Pick(i) => self.pick_name(i),
             Kind::ChipEdit | Kind::ChipPinToggle | Kind::ChipDismiss | Kind::ChipUndoPin => {}
+            Kind::GuideStar(id) => self.toggle_guide(id),
+            Kind::GuideGo(id) => {
+                if let Some(world) = w.as_deref_mut() {
+                    let _ = super::event::choose_guide(world, id);
+                }
+            }
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -3627,6 +3681,7 @@ impl Model {
                 self.camps_page(gu, w, layout);
             }
             super::thor_logic::TIME_TAB => self.time_page(gu, w, layout),
+            super::thor_logic::PROGRESS_TAB => self.progress_page(gu, w, layout),
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -3680,6 +3735,7 @@ impl Model {
             camp_note_row: self.camp_note_row,
             gm_tab: self.gm_tab,
             time_tab: self.time_tab,
+            progress_tab: self.progress_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
             picker_rows: if self.picker_open() { self.pick_rows.len() } else { 0 },
@@ -3710,7 +3766,7 @@ impl Model {
     }
 
     fn shown(&self) -> thor_logic::Shown {
-        thor_logic::Shown { gm: self.gm_tab, time: self.time_tab }
+        thor_logic::Shown { gm: self.gm_tab, time: self.time_tab, progress: self.progress_tab }
     }
 
     /// Config `thor_time_tab`. Turning it off while that page is showing goes back to the map.
@@ -3721,6 +3777,19 @@ impl Model {
         self.time_tab = on;
         self.hits_stale = true;
         if !on && self.tab == super::thor_logic::TIME_TAB {
+            self.tab = 0;
+            self.scroll = 0.0;
+        }
+    }
+
+    /// Config `thor_progress_tab`. Turning it off while that page is showing goes back to the map.
+    fn note_progress_tab(&mut self, on: bool) {
+        if self.progress_tab == on {
+            return;
+        }
+        self.progress_tab = on;
+        self.hits_stale = true;
+        if !on && self.tab == super::thor_logic::PROGRESS_TAB {
             self.tab = 0;
             self.scroll = 0.0;
         }
@@ -3753,9 +3822,156 @@ impl Model {
         self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
+    fn page_widgets(
+        &self,
+        layout: &thor_logic::ScreenLayout,
+        page: &super::thor_focus::FocusIn,
+        spots: &[super::thor_page::SpotHit],
+    ) -> Vec<super::thor_focus::Widget> {
+        let mut ws = super::thor_focus::widgets_at(layout, page, spots);
+        if page.tab == super::thor_logic::PROGRESS_TAB {
+            for &(id, sub, rect) in &self.guide_btns {
+                if rect[2] > 1.0 && rect[3] > 1.0 {
+                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Guide(id, sub), rect });
+                }
+            }
+        }
+        ws
+    }
+
+    /// What the Progress tab is showing, besides the cached rows. The dirty hash uses this.
+    pub(super) fn progress_wake(&self, w: &super::World) -> u64 {
+        let offers = w.event.as_ref().map(|l| &l.st.option_points);
+        super::thor_guides::world_key(
+            w.pos_zone,
+            w.pos.x,
+            w.pos.z,
+            &self.guides,
+            w.point_masks.as_ref(),
+            offers,
+            super::thor_guides::fav_key(&self.guide_favs),
+        ) ^ self.guide_meta
+            ^ (self.guides.len() as u64) << 32
+    }
+
+    fn toggle_guide(&mut self, id: u16) {
+        self.load_guide_favs();
+        if !self.guide_favs.remove(&id) {
+            if self.guide_favs.len() >= super::thor_guides::FAV_CAP {
+                return;
+            }
+            self.guide_favs.insert(id);
+        }
+        self.store_guide_favs();
+        self.guide_key = 0;
+        self.hits_stale = true;
+    }
+
+    /// Survival guides. The rows are rebuilt when [`Self::progress_wake`] changes, then drawn as-is.
+    fn progress_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let body = layout.body;
+        let t = layout.target;
+        self.hits.push((body, Kind::List));
+        self.ensure_guides(w);
+        let key = self.progress_key(w, gu);
+        if self.guide_rows.is_empty() || self.guide_key != key {
+            self.guide_key = key;
+            self.guide_rows = guide_rows(w, gu, &self.guides, self.guides_ready);
+        }
+        gu.parts().0.set_clip(Some(body));
+        let scroll = self.scroll;
+        let row = (t * 0.72).max(16.0);
+        let star = row.min(t);
+        let mut cy = 0.0_f32;
+        let mut paints = std::mem::take(&mut self.guide_paint);
+        paints.clear();
+        for line in &self.guide_rows {
+            if row_in(body, cy, row, scroll) {
+                let y = body[1] + cy - scroll;
+                let mut x = body[0] + 4.0;
+                if let Some(id) = line.star {
+                    let r = [x, y, star, row.min(body[3])];
+                    paints.push((id, 0, r, self.guide_favs.contains(&id)));
+                    x += star + 4.0;
+                }
+                if let Some(id) = line.go {
+                    let go_w = (star * 1.6).min(body[2] * 0.25);
+                    let r = [body[0] + body[2] - go_w - 4.0, y, go_w, row.min(body[3])];
+                    paints.push((id, 1, r, false));
+                }
+                let ty = y + (row - 16.0).max(0.0) / 2.0;
+                gu.companion_text(&line.text, x, ty, 0, line.ink);
+            }
+            cy += row;
+        }
+        let page_max = (cy - body[3]).max(0.0);
+        self.guide_btns.clear();
+        for &(id, sub, r, on) in &paints {
+            let (label, kind) = if sub == 0 {
+                (if on { "★" } else { "☆" }, Kind::GuideStar(id))
+            } else {
+                ("Go", Kind::GuideGo(id))
+            };
+            self.key_face(gu, r, label, kind, YELLOW);
+            self.guide_btns.push((id, sub, r));
+        }
+        self.guide_paint = paints;
+        gu.parts().0.set_clip(None);
+        self.page_max = page_max;
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+    }
+
+    fn ensure_guides(&mut self, w: Option<&super::World>) {
+        if self.guides_ready {
+            return;
+        }
+        let Some(info) = w.and_then(|w| w.item_info.as_ref()) else { return };
+        self.guides = super::thor_guides::from_points(&info.points());
+        self.guides_ready = true;
+    }
+
+    fn progress_key(&mut self, w: Option<&super::World>, gu: &GameUi) -> u64 {
+        self.guide_meta = gu.region_groups().len() as u64 ^ (gu.map_regions().len() as u64) << 16;
+        self.load_guide_favs();
+        let Some(world) = w else {
+            return self.guide_meta ^ super::thor_guides::fav_key(&self.guide_favs);
+        };
+        let offers = world.event.as_ref().map(|l| &l.st.option_points);
+        super::thor_guides::world_key(
+            world.pos_zone,
+            world.pos.x,
+            world.pos.z,
+            &self.guides,
+            world.point_masks.as_ref(),
+            offers,
+            super::thor_guides::fav_key(&self.guide_favs),
+        ) ^ self.guide_meta
+            ^ (self.guides.len() as u64) << 32
+            ^ (world.names.is_some() as u64) << 62
+    }
+
+    /// The favourites file sits beside the config. Tests do not touch that folder.
+    fn load_guide_favs(&mut self) {
+        if self.guide_favs_loaded {
+            return;
+        }
+        self.guide_favs_loaded = true;
+        #[cfg(not(test))]
+        {
+            self.guide_favs = super::thor_guides::load_favs(&super::thor_guides::fav_path());
+        }
+    }
+
+    fn store_guide_favs(&self) {
+        #[cfg(not(test))]
+        {
+            let _ = super::thor_guides::save_favs(&super::thor_guides::fav_path(), &self.guide_favs);
+        }
+    }
+
     fn draw_hand(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout) {
         let spots = self.spot_hits();
-        let ws = super::thor_focus::widgets_at(layout, &self.focus_in(), &spots);
+        let ws = self.page_widgets(layout, &self.focus_in(), &spots);
         let known = self.focus.is_some_and(|id| ws.iter().any(|w| w.id == id));
         if !known {
             self.focus = ws.first().map(|w| w.id);
@@ -6925,6 +7141,110 @@ fn chat_ready(w: &super::World, now: std::time::Instant) -> bool {
     time_ok && waiting < 21
 }
 
+fn guide_rows(
+    w: Option<&super::World>,
+    gu: &GameUi,
+    guides: &[super::thor_guides::Guide],
+    ready: bool,
+) -> Vec<GRow> {
+    let mut rows = Vec::new();
+    let head = |text: String, ink: [u8; 4]| GRow { text, ink, star: None, go: None };
+    if !ready {
+        rows.push(head("Waiting for the guide table.".into(), GREY));
+        return rows;
+    }
+    let masks = w.and_then(|world| world.point_masks.as_ref());
+    let offered: Vec<(u32, u16, u16)> = w
+        .and_then(|world| world.event.as_ref())
+        .map(|l| l.st.option_points.iter().map(|(p, (k, id))| (*p, *k, *id)).collect())
+        .unwrap_or_default();
+    let menu = offered.iter().any(|(_, k, _)| *k == super::thor_guides::KIND);
+    if menu {
+        rows.push(head("Tap Go on a guide this menu lists.".into(), YELLOW));
+    } else if masks.is_none() {
+        rows.push(head("Waiting for your guide list.".into(), GREY));
+    } else {
+        let zone = w.map(|world| world.pos_zone).unwrap_or(0);
+        let (x, z) = w.map(|world| (world.pos.x, world.pos.z)).unwrap_or((0.0, 0.0));
+        let open = |g: &super::thor_guides::Guide| super::thor_guides::unlocked(masks, g.bit) == Some(true);
+        match super::thor_guides::nearest(zone, x, z, guides, open) {
+            Some(id) => {
+                let g = guides.iter().find(|g| g.id == id);
+                let place = g.map(|g| zone_label(w, g.zone)).unwrap_or_default();
+                let grid = g.map(|g| guide_grid(gu.map_regions(), g)).unwrap_or_default();
+                rows.push(head(format!("Nearest unlocked: {place} {grid}"), YELLOW));
+            }
+            None => rows.push(head("No unlocked guide in this zone.".into(), GREY)),
+        }
+    }
+    let groups = gu.region_groups();
+    let mut claimed = vec![false; guides.len()];
+    for (name_id, zones) in groups {
+        let any = guides.iter().any(|g| zones.contains(&g.zone));
+        if !any {
+            continue;
+        }
+        rows.push(head(region_label(gu, *name_id), YELLOW));
+        for z in zones {
+            let mine: Vec<usize> = guides.iter().enumerate().filter(|(_, g)| g.zone == *z).map(|(i, _)| i).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            rows.push(head(zone_label(w, *z), WHITE));
+            for i in mine {
+                claimed[i] = true;
+                rows.push(guide_line(gu, &guides[i], masks, &offered));
+            }
+        }
+    }
+    let rest: Vec<usize> = claimed.iter().enumerate().filter(|(_, on)| !**on).map(|(i, _)| i).collect();
+    if !rest.is_empty() {
+        rows.push(head("Other".into(), YELLOW));
+        for i in rest {
+            rows.push(guide_line(gu, &guides[i], masks, &offered));
+        }
+    }
+    if rows.len() == 1 {
+        rows.push(head("No survival guides in the table.".into(), GREY));
+    }
+    rows
+}
+
+fn guide_line(
+    gu: &GameUi,
+    g: &super::thor_guides::Guide,
+    masks: Option<&[u8; 64]>,
+    offered: &[(u32, u16, u16)],
+) -> GRow {
+    let state = match super::thor_guides::unlocked(masks, g.bit) {
+        Some(true) => "unlocked",
+        Some(false) => "locked",
+        None => "not yet",
+    };
+    let grid = guide_grid(gu.map_regions(), g);
+    let text = if grid.is_empty() { state.into() } else { format!("{grid}  {state}") };
+    let ink = if state == "unlocked" { WHITE } else { GREY };
+    let go = super::thor_guides::travel_option(offered, g.id).map(|_| g.id);
+    GRow { text, ink, star: Some(g.id), go }
+}
+
+fn zone_label(w: Option<&super::World>, zone: u16) -> String {
+    w.and_then(|world| world.names.as_ref())
+        .and_then(|n| crate::dat::names::NameSource::place(&**n, zone as u32))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Zone {zone}"))
+}
+
+fn region_label(gu: &GameUi, id: u8) -> String {
+    gu.item_msg(0x13, id as usize).unwrap_or_else(|| format!("Region {id}"))
+}
+
+fn guide_grid(regions: &[super::map::Region], g: &super::thor_guides::Guide) -> String {
+    let Some(r) = super::map::Region::find(regions, g.zone) else { return String::new() };
+    let (px, py) = r.px(g.x, g.z);
+    r.grid(px, py)
+}
+
 fn time_now(w: Option<&super::World>) -> super::thor_time::Now {
     let (local_hour, local_minute) = super::thor_time::local_hm();
     let Some(w) = w else {
@@ -7253,6 +7573,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::GmZone => 43 << 16,
         Wid::GmBack => 44 << 16,
         Wid::GmFallback => 45 << 16,
+        Wid::Guide(id, sub) => 49 << 16 | (id as u64) << 8 | sub as u64,
     }
 }
 
@@ -7305,6 +7626,8 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::GmZone => Kind::GmZone,
         Wid::GmBack => Kind::GmBack,
         Wid::GmFallback => Kind::GmFallback,
+        Wid::Guide(id, 0) => Kind::GuideStar(id),
+        Wid::Guide(id, _) => Kind::GuideGo(id),
         _ => return None,
     })
 }
@@ -10131,12 +10454,12 @@ mod tests {
         #[cfg(feature = "dev-tools")]
         {
             assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), thor_logic::TIME_TAB, "Camps R1 is Time");
-            assert_eq!(shoulder(0, 8), thor_logic::TIME_TAB, "Map L1 is Time");
+            assert_eq!(shoulder(0, 8), thor_logic::PROGRESS_TAB, "Map L1 is Progress");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::CAMPS_TAB, "GM R1 is Camps when the tab is on");
         }
         #[cfg(not(feature = "dev-tools"))]
         {
-            assert_eq!(shoulder(0, 8), thor_logic::TIME_TAB, "Map L1 is Time");
+            assert_eq!(shoulder(0, 8), thor_logic::PROGRESS_TAB, "Map L1 is Progress");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::TIME_TAB, "GM R1 is Time");
         }
         let mut m = Model::new();

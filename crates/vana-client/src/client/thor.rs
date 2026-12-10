@@ -732,6 +732,7 @@ fn state_hash(
             mix(h, s.finish())
         }
         // The GM page shows the target's name as the prefill.
+        super::thor_logic::PROGRESS_TAB => mix(h, model.progress_wake(w)),
         super::thor_logic::TIME_TAB => {
             let (local_hour, local_minute) = super::thor_time::local_hm();
             let now = super::thor_time::Now {

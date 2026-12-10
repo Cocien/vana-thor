@@ -4631,6 +4631,36 @@ fn key_live(w: &mut World, l: &mut Live, key: egui::Key) {
     }
 }
 
+/// Pick the survival-guide option the open menu already named. This is the Enter path for that
+/// row: the option's message index, then the choice closes. A guide the menu did not list is not sent.
+pub fn choose_guide(w: &mut World, id: u16) -> bool {
+    let Some(mut l) = w.event.take() else { return false };
+    let ok = choose_guide_live(w, &mut l, id);
+    w.event = Some(l);
+    ok
+}
+
+fn choose_guide_live(w: &mut World, l: &mut Live, id: u16) -> bool {
+    if l.st.choice.is_some() && l.st.place_on {
+        return false;
+    }
+    let Some(c) = l.st.choice.as_ref() else { return false };
+    if !l.rt.choice_open() {
+        return false;
+    }
+    let Some(pos) = c.options.iter().map(|o| o.0).find(|&pos| {
+        pos < 0x20
+            && l.st.option_points.get(&pos).is_some_and(|&(kind, pid)| kind == super::thor_guides::KIND && pid == id)
+    }) else {
+        return false;
+    };
+    w.sounds.push(crate::audio::Ui::Select as u32);
+    l.rt.choose(Some(pos));
+    l.st.choice = None;
+    choice_done(w, l);
+    true
+}
+
 /// A click: advances a prompt, or picks choice row `row` (None = not on a row).
 pub fn click(w: &mut World, row: Option<usize>) {
     let mut enter = true;

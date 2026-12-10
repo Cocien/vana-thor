@@ -4,7 +4,7 @@
 const TEXT_MM: f32 = 2.6;
 /// Smallest control, in millimetres. 7 mm is about 48 dp.
 const MIN_MM: f32 = 7.0;
-pub const TAB_COUNT: u32 = 10;
+pub const TAB_COUNT: u32 = 11;
 /// Chat sits on the bottom edge, next to Keyboard.
 pub const CHAT_TAB: u8 = 7;
 /// GM commands, in the bottom row's old "GM" slot.
@@ -13,6 +13,8 @@ pub const GM_TAB: u8 = 6;
 pub const CAMPS_TAB: u8 = 8;
 /// Vana'diel clock, weather and the fixed departure and guild hours.
 pub const TIME_TAB: u8 = 9;
+/// Survival guides, and the checklists. On the bottom row after Time.
+pub const PROGRESS_TAB: u8 = 10;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
@@ -29,20 +31,21 @@ pub fn chip_slop_px(density: f32) -> f32 {
     8.0 * d
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
-pub const BOTTOM_TABS: [u8; 6] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB];
+pub const BOTTOM_TABS: [u8; 7] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB, PROGRESS_TAB];
 
-/// Which optional tabs are in the row. Time is on unless its setting hides it.
+/// Which optional tabs are in the row. Time and Progress are on unless a setting hides them.
 #[derive(Clone, Copy, Debug)]
 pub struct Shown {
     pub gm: bool,
     pub time: bool,
+    pub progress: bool,
 }
 
 impl Shown {
     pub fn with_gm(gm: bool) -> Self {
-        Self { gm, time: true }
+        Self { gm, time: true, progress: true }
     }
 }
 
@@ -51,6 +54,9 @@ fn tab_shown(id: u8, shown: Shown) -> bool {
         return false;
     }
     if id == TIME_TAB && !shown.time {
+        return false;
+    }
+    if id == PROGRESS_TAB && !shown.progress {
         return false;
     }
     #[cfg(not(feature = "dev-tools"))]
@@ -156,7 +162,7 @@ pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
     let (lw, lh) = (size[0] as f32, size[1] as f32);
     let portrait = ph > pw + 1.0;
     // Two bars of `target` leave a page only when the panel is at least four targets tall, and the
-    // tabs of the fuller bar (six on the bottom: Keyboard, Chat, Wiki, GM, Camps, Time) are each at least a
+    // tabs of the fuller bar (seven on the bottom: Keyboard, Chat, Wiki, GM, Camps, Time, Progress) are each at least a
     // target wide. Otherwise one Menu button, and the list fits in the page.
     let per_bar = TOP_TABS.len().max(BOTTOM_TABS.len()) as f32;
     let menu = lh < target * 4.0 || lw < target * per_bar;
@@ -232,7 +238,7 @@ fn fully_inside(r: [f32; 4], clip: [f32; 4]) -> bool {
 }
 
 pub fn bars(layout: &ScreenLayout) -> Bars {
-    bars_shown(layout, Shown { gm: true, time: true })
+    bars_shown(layout, Shown { gm: true, time: true, progress: true })
 }
 
 /// Tab buttons for this layout. `gm` false leaves the GM tab out of the row and the menu. Time stays.
@@ -2102,7 +2108,7 @@ mod tests {
             assert_eq!(step_frame(GM_TAB, 1, true), TIME_TAB);
             assert!(!bottom_tabs(true).contains(&CAMPS_TAB));
             assert!(!menu_ids(true).contains(&CAMPS_TAB));
-            assert_eq!(step_shown(GM_TAB, 1, Shown { gm: true, time: false }), 0);
+            assert_eq!(step_shown(GM_TAB, 1, Shown { gm: true, time: false, progress: false }), 0);
         }
         let wide = screen_layout([1920, 1080], 2.5);
         let row = bars_with(&wide, false);

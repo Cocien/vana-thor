@@ -73,6 +73,8 @@ pub struct Settings {
     pub thor_gm_tab: bool,
     /// The companion's Time tab (config `thor_time_tab`). On by default.
     pub thor_time_tab: bool,
+    /// The companion's Progress tab (config `thor_progress_tab`). On by default.
+    pub thor_progress_tab: bool,
     /// Names on the companion's map (config `thor_map_names`). On by default.
     pub thor_map_names: bool,
     /// Shade where each kind has been seen (config `thor_map_habitats`). Off hides the shade. Off by default.
@@ -178,6 +180,7 @@ impl Settings {
             second_screen: c.second_screen,
             thor_gm_tab: c.thor_gm_tab,
             thor_time_tab: c.thor_time_tab,
+            thor_progress_tab: c.thor_progress_tab,
             thor_map_names: c.thor_map_names,
             thor_map_habitats: c.thor_map_habitats,
             thor_map_guide: c.thor_map_guide,
@@ -211,6 +214,7 @@ impl Settings {
         c.second_screen = self.second_screen;
         c.thor_gm_tab = self.thor_gm_tab;
         c.thor_time_tab = self.thor_time_tab;
+        c.thor_progress_tab = self.thor_progress_tab;
         c.thor_map_names = self.thor_map_names;
         c.thor_map_habitats = self.thor_map_habitats;
         c.thor_map_guide = self.thor_map_guide;
@@ -442,6 +446,8 @@ enum Val {
     GmTab,
     /// The companion's Time tab (config `thor_time_tab`).
     TimeTab,
+    /// The companion's Progress tab (config `thor_progress_tab`).
+    ProgressTab,
     /// Names on the companion's map (config `thor_map_names`).
     MapNames,
     /// Shade where each monster kind has been seen (config `thor_map_habitats`).
@@ -972,6 +978,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Time tab",
             "Shows the Time tab on the companion: Vana'diel time, the moon, this zone's weather, and the fixed boat, airship and guild hours. Off, that tab is not in the row.",
             TimeTab,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Progress tab",
+            "Shows the Progress tab on the companion: survival guides, and whether you have unlocked each one. Off, that tab is not in the row.",
+            ProgressTab,
             OFF_ON,
             Now,
         ),
@@ -2150,6 +2164,7 @@ impl SettingsUi {
             Val::SecondScreen => self.s.second_screen as u32,
             Val::GmTab => self.s.thor_gm_tab as u32,
             Val::TimeTab => self.s.thor_time_tab as u32,
+            Val::ProgressTab => self.s.thor_progress_tab as u32,
             Val::MapNames => self.s.thor_map_names as u32,
             Val::MapHabitats => self.s.thor_map_habitats as u32,
             Val::HabitatReset => 0,
@@ -2291,6 +2306,7 @@ impl SettingsUi {
             Val::SecondScreen => self.s.second_screen = x != 0,
             Val::GmTab => self.s.thor_gm_tab = x != 0,
             Val::TimeTab => self.s.thor_time_tab = x != 0,
+            Val::ProgressTab => self.s.thor_progress_tab = x != 0,
             Val::MapNames => self.s.thor_map_names = x != 0,
             Val::MapHabitats => self.s.thor_map_habitats = x != 0,
             Val::HabitatReset => super::thor_map::ask_habitat_reset(x as u8),
