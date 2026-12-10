@@ -4641,24 +4641,64 @@ pub fn choose_guide(w: &mut World, id: u16) -> bool {
 }
 
 fn choose_guide_live(w: &mut World, l: &mut Live, id: u16) -> bool {
-    if l.st.choice.is_some() && l.st.place_on {
+    let mut found = None;
+    let open = each_open_guide(l, |pos, pid| {
+        if pid == id && found.is_none() {
+            found = Some(pos);
+        }
+    });
+    let Some(pos) = found.filter(|_| open) else { return false };
+    w.sounds.push(crate::audio::Ui::Select as u32);
+    l.rt.choose(Some(pos));
+    l.st.choice = None;
+    choice_done(w, l);
+    true
+}
+
+/// Guides the open menu can send. The same checks as [`choose_guide`]: the choice is open, cinema
+/// mode is off, and the option is one of that menu's own points under 0x20.
+fn each_open_guide(l: &Live, mut f: impl FnMut(u32, u16)) -> bool {
+    if l.st.place_on {
         return false;
     }
     let Some(c) = l.st.choice.as_ref() else { return false };
     if !l.rt.choice_open() {
         return false;
     }
-    let Some(pos) = c.options.iter().map(|o| o.0).find(|&pos| {
-        pos < 0x20
-            && l.st.option_points.get(&pos).is_some_and(|&(kind, pid)| kind == super::thor_guides::KIND && pid == id)
-    }) else {
-        return false;
-    };
-    w.sounds.push(crate::audio::Ui::Select as u32);
-    l.rt.choose(Some(pos));
-    l.st.choice = None;
-    choice_done(w, l);
+    for &(pos, _) in &c.options {
+        if pos >= 0x20 {
+            continue;
+        }
+        if let Some(&(kind, id)) = l.st.option_points.get(&pos) {
+            if kind == super::thor_guides::KIND {
+                f(pos, id);
+            }
+        }
+    }
     true
+}
+
+/// `(option position, guide id)` for the menu [`choose_guide`] would accept. Empty when it would refuse.
+pub fn open_guides(w: &World) -> Vec<(u32, u16)> {
+    let mut out = Vec::new();
+    if let Some(l) = w.event.as_ref() {
+        let _ = each_open_guide(l, |pos, id| out.push((pos, id)));
+    }
+    out
+}
+
+/// The open-menu state, for the Progress dirty hash. No allocation. A closed choice, cinema mode,
+/// and an open menu hash apart, so the Go row leaves when the menu does.
+pub fn open_guides_key(w: &World) -> u64 {
+    let Some(l) = w.event.as_ref() else { return 0 };
+    let mut h = 0u64;
+    let open = each_open_guide(l, |pos, id| {
+        h ^= (pos as u64).wrapping_mul(0x9E37) ^ (id as u64) << 8;
+    });
+    if !open {
+        return 1 ^ (l.st.place_on as u64) << 1 ^ (l.st.choice.is_some() as u64) << 2;
+    }
+    8 ^ h
 }
 
 /// A click: advances a prompt, or picks choice row `row` (None = not on a row).

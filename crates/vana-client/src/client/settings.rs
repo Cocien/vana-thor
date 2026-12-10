@@ -976,7 +976,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Time tab",
-            "Shows the Time tab on the companion: Vana'diel time, the moon, this zone's weather, and the fixed boat, airship and guild hours. Off, that tab is not in the row.",
+            "Shows the Time tab on the companion: Vana'diel time, the moon, this zone's weather, and the fixed boat, airship (each way) and guild hours. Off, that tab is not in the row.",
             TimeTab,
             OFF_ON,
             Now,

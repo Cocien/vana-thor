@@ -2295,7 +2295,7 @@ impl Model {
 
     /// Painted hits, or the layout this batch has already changed.
     fn resolve(&mut self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
-        let layout = thor_logic::screen_layout(screen, self.density);
+        let layout = thor_logic::screen_for(screen, self.density, self.shown());
         if let Some(k) = self.menu_touch(p, &layout, w) {
             return Some(k);
         }
@@ -2304,7 +2304,7 @@ impl Model {
 
     /// Keys and controls from the current tab, shift, and symbol layer. Not the last paint.
     fn fresh_hit(&mut self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
-        let layout = thor_logic::screen_layout(screen, self.density);
+        let layout = thor_logic::screen_for(screen, self.density, self.shown());
         if self.tab == 4 && self.picker_open() {
             return self.picker_touch(p, &layout, w);
         }
@@ -2922,6 +2922,8 @@ impl Model {
                     self.list_sec = i;
                     self.scroll = 0.0;
                     self.hits_stale = true;
+                    // The guide stars stay until the next paint. A checklist tap must not hit them.
+                    self.guide_btns.clear();
                 }
             }
             Kind::ListShow(i) => {
@@ -3799,7 +3801,7 @@ impl Model {
         }
     }
 
-    fn shown(&self) -> thor_logic::Shown {
+    pub(super) fn shown(&self) -> thor_logic::Shown {
         thor_logic::Shown { gm: self.gm_tab, time: self.time_tab, progress: self.progress_tab }
     }
 
@@ -3863,10 +3865,15 @@ impl Model {
         spots: &[super::thor_page::SpotHit],
     ) -> Vec<super::thor_focus::Widget> {
         let mut ws = super::thor_focus::widgets_at(layout, page, spots);
-        if page.tab == super::thor_logic::PROGRESS_TAB {
-            for &(id, sub, rect) in &self.guide_btns {
-                if rect[2] > 1.0 && rect[3] > 1.0 {
-                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Guide(id, sub), rect });
+        // A server prompt, the help card, or the collapsed Menu returns before the page's list.
+        // Buttons from the page underneath would take the tap and the pad.
+        let page_open = ws.iter().any(|w| w.id == super::thor_focus::Wid::List);
+        if page.tab == super::thor_logic::PROGRESS_TAB && page_open {
+            if self.list_sec == 0 {
+                for &(id, sub, rect) in &self.guide_btns {
+                    if rect[2] > 1.0 && rect[3] > 1.0 {
+                        ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Guide(id, sub), rect });
+                    }
                 }
             }
             for &(sub, rect) in &self.list_btns {
@@ -3878,24 +3885,30 @@ impl Model {
         ws
     }
 
+    /// Region and map tables live on the menu UI, which the world hash cannot see. Recorded before
+    /// the dirty hash so a table that finishes loading wakes the Progress tab.
+    pub(super) fn note_region_tables(&mut self, groups: usize, maps: usize) {
+        self.guide_meta = groups as u64 ^ (maps as u64) << 16;
+    }
+
     /// What the Progress tab is showing, besides the cached rows. The dirty hash uses this.
     /// A checklist does not follow where you stand, so walking does not redraw it.
     pub(super) fn progress_wake(&self, w: &super::World) -> u64 {
-        let view = self.guide_meta ^ list_view(self.list_sec, self.list_missing);
+        let view = self.guide_meta ^ list_view(self.list_sec, self.list_missing) ^ loaded(w);
         if self.list_sec != 0 {
             return view ^ list_bits(w);
         }
-        let offers = w.event.as_ref().map(|l| &l.st.option_points);
         super::thor_guides::world_key(
             w.pos_zone,
             w.pos.x,
             w.pos.z,
             &self.guides,
             w.point_masks.as_ref(),
-            offers,
+            None,
             super::thor_guides::fav_key(&self.guide_favs),
         ) ^ view
             ^ (self.guides.len() as u64) << 32
+            ^ super::event::open_guides_key(w)
     }
 
     fn toggle_guide(&mut self, id: u16) {
@@ -3930,7 +3943,7 @@ impl Model {
             let key = self.progress_key(w);
             if self.guide_rows.is_empty() || self.guide_key != key {
                 self.guide_key = key;
-                self.guide_rows = guide_rows(w, gu, &self.guides, self.guides_ready);
+                self.guide_rows = guide_rows(w, gu, &self.guides, self.guides_ready, &self.guide_favs);
             }
         } else {
             let key = self.check_cache_key(w);
@@ -3971,7 +3984,7 @@ impl Model {
         self.guide_btns.clear();
         for &(id, sub, r, on) in &paints {
             let (label, kind) = if sub == 0 {
-                (if on { "★" } else { "☆" }, Kind::GuideStar(id))
+                (star_glyph(on), Kind::GuideStar(id))
             } else {
                 ("Go", Kind::GuideGo(id))
             };
@@ -3991,7 +4004,7 @@ impl Model {
         let mut y = y0;
         let gap = 4.0;
         for (i, label) in LISTS.iter().enumerate() {
-            let w = (8.0 * label.len() as f32 + 16.0).clamp(24.0, body[2]);
+            let w = button_w(label, body[2]);
             if x > body[0] && x + w > body[0] + body[2] {
                 x = body[0];
                 y += row + 2.0;
@@ -4006,13 +4019,20 @@ impl Model {
     }
 
     fn list_filter(&mut self, gu: &mut GameUi, body: [f32; 4], y: f32, row: f32) -> f32 {
-        for (i, (label, sub)) in [("All", 7u8), ("Missing", 8u8)].into_iter().enumerate() {
-            let w = (8.0 * label.len() as f32 + 16.0).clamp(24.0, body[2] / 2.0);
-            let r = [body[0] + i as f32 * (w + 4.0), y, w, row];
+        let mut x = body[0];
+        let mut y = y;
+        for (label, sub) in [("All", 7u8), ("Missing", 8u8)] {
+            let w = button_w(label, body[2]);
+            if x > body[0] && x + w > body[0] + body[2] {
+                x = body[0];
+                y += row + 2.0;
+            }
+            let r = [x, y, w, row];
             let on = if sub == 7 { !self.list_missing } else { self.list_missing };
             let show = if sub == 7 { 0 } else { 1 };
             self.key_face(gu, r, label, Kind::ListShow(show), if on { YELLOW } else { WHITE });
             self.list_btns.push((sub, r));
+            x += w + 4.0;
         }
         y + row
     }
@@ -4031,25 +4051,25 @@ impl Model {
         let Some(world) = w else {
             return self.guide_meta ^ super::thor_guides::fav_key(&self.guide_favs);
         };
-        let offers = world.event.as_ref().map(|l| &l.st.option_points);
         super::thor_guides::world_key(
             world.pos_zone,
             world.pos.x,
             world.pos.z,
             &self.guides,
             world.point_masks.as_ref(),
-            offers,
+            None,
             super::thor_guides::fav_key(&self.guide_favs),
         ) ^ self.guide_meta
             ^ (self.guides.len() as u64) << 32
-            ^ (world.names.is_some() as u64) << 62
+            ^ loaded(world)
+            ^ super::event::open_guides_key(world)
     }
 
     /// Checklists ignore where you stand. A new spell or key item changes this. Walking does not.
     fn check_cache_key(&self, w: Option<&super::World>) -> u64 {
         let view = list_view(self.list_sec, self.list_missing) ^ self.guide_meta;
         let Some(world) = w else { return view };
-        view ^ list_bits(world) ^ (world.names.is_some() as u64) << 62
+        view ^ list_bits(world) ^ loaded(world)
     }
 
     /// The favourites file sits beside the config. Tests do not touch that folder.
@@ -7247,6 +7267,37 @@ fn list_view(sec: u8, missing: bool) -> u64 {
     (sec as u64) << 8 ^ (missing as u64) << 3
 }
 
+/// Names and the warp/guide table. Both finish loading after the tab can already be open.
+fn loaded(w: &super::World) -> u64 {
+    (w.names.is_some() as u64) << 62 ^ (w.item_info.is_some() as u64) << 60
+}
+
+/// Label width, never wider than `cap` and never using a floor above `cap`.
+/// `f32::clamp` panics when the floor is above the cap, which a zero-width surface would do.
+fn button_w(label: &str, cap: f32) -> f32 {
+    let cap = if cap.is_finite() { cap.max(0.0) } else { 0.0 };
+    let raw = 8.0 * label.len() as f32 + 16.0;
+    let floor = 24.0_f32.min(cap);
+    raw.min(cap).max(floor)
+}
+
+/// Favourite mark. The game font's Shift-JIS has both stars; ASCII is the fallback if a build does not.
+fn star_glyph(on: bool) -> &'static str {
+    static STARS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ok = *STARS.get_or_init(|| {
+        let star = crate::dat::font::encode_sjis("★");
+        let open = crate::dat::font::encode_sjis("☆");
+        !star.contains(&b'?') && !open.contains(&b'?')
+    });
+    if ok {
+        if on { "★" } else { "☆" }
+    } else if on {
+        "*"
+    } else {
+        "-"
+    }
+}
+
 /// Spell bits, key-item words and skill slots. Mixed into the Progress dirty hash only.
 fn list_bits(w: &super::World) -> u64 {
     let mut h = super::thor_lists::fold(&w.spells_known);
@@ -7271,16 +7322,10 @@ fn check_head(text: String, ink: [u8; 4]) -> GRow {
     GRow { text, ink, star: None, go: None }
 }
 
-fn push_gates(rows: &mut Vec<GRow>) {
-    rows.push(check_head(super::thor_lists::TITLES.line(), GREY));
-    rows.push(check_head(super::thor_lists::FISH.line(), GREY));
-}
-
 fn check_rows(sec: u8, missing: bool, w: Option<&super::World>, gu: &GameUi) -> Vec<GRow> {
     let mut rows = Vec::new();
     let Some(world) = w else {
         rows.push(check_head("Waiting for the game.".into(), GREY));
-        push_gates(&mut rows);
         return rows;
     };
     match sec {
@@ -7291,7 +7336,6 @@ fn check_rows(sec: u8, missing: bool, w: Option<&super::World>, gu: &GameUi) -> 
         5 => key_rows(&mut rows, missing, world),
         _ => skill_list(&mut rows, missing, world),
     }
-    push_gates(&mut rows);
     rows
 }
 
@@ -7358,6 +7402,10 @@ fn spell_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, trust: bool
         if s.id == 0 || (s.kind == 8) != trust {
             continue;
         }
+        // A spell no job can learn stays out. Trust level rows are not that table, so trusts stay.
+        if !trust && !super::thor_lists::spell_learnable(&s.levels) {
+            continue;
+        }
         ids.push(s.id);
     }
     let count = super::thor_lists::bits(&w.spells_known, &ids);
@@ -7409,19 +7457,31 @@ fn map_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, gu: &GameUi) 
     let count = super::thor_lists::maps(&needs, owned);
     rows.push(check_head(super::thor_lists::count_text("Maps", count), YELLOW));
     let mut shown = 0usize;
-    for (r, n) in regions.iter().zip(needs) {
-        let on = match n {
-            super::thor_lists::MapNeed::Nothing => continue,
-            super::thor_lists::MapNeed::Always => true,
-            super::thor_lists::MapNeed::Item(id) => owned(id),
-        };
+    let mut seen = Vec::<u16>::new();
+    for n in &needs {
+        let super::thor_lists::MapNeed::Item(id) = n else { continue };
+        if seen.contains(id) {
+            continue;
+        }
+        seen.push(*id);
+        let on = owned(*id);
         if missing && on {
             continue;
         }
         shown += 1;
-        let place = if r.zone >= 0 { zone_label(Some(w), r.zone as u16) } else { format!("Zone {}", r.zone) };
+        let mut places = Vec::new();
+        for (r, n2) in regions.iter().zip(&needs) {
+            let super::thor_lists::MapNeed::Item(other) = n2 else { continue };
+            if other != id {
+                continue;
+            }
+            let place = if r.zone >= 0 { zone_label(Some(w), r.zone as u16) } else { format!("Zone {}", r.zone) };
+            if !places.contains(&place) {
+                places.push(place);
+            }
+        }
         let state = if on { "owned" } else { "missing" };
-        rows.push(check_head(format!("{place}  map {}  {state}", r.num), if on { WHITE } else { GREY }));
+        rows.push(check_head(format!("{}  {state}", places.join(", ")), if on { WHITE } else { GREY }));
     }
     if shown == 0 {
         rows.push(check_head(if missing { "Nothing missing." } else { "No maps in the table." }.into(), GREY));
@@ -7484,7 +7544,7 @@ fn skill_list(rows: &mut Vec<GRow>, missing: bool, w: &super::World) {
     rows.push(check_head(super::thor_lists::count_text("Skills", count), YELLOW));
     let mut shown = 0usize;
     for (i, v) in base.iter().enumerate().take(64) {
-        if i == 0 || *v == 0xffff {
+        if !super::thor_lists::skill_in_list(i, *v) {
             continue;
         }
         let on = v & 0x7fff != 0;
@@ -7514,21 +7574,17 @@ fn guide_rows(
     gu: &GameUi,
     guides: &[super::thor_guides::Guide],
     ready: bool,
+    favs: &std::collections::BTreeSet<u16>,
 ) -> Vec<GRow> {
     let mut rows = Vec::new();
     let head = |text: String, ink: [u8; 4]| GRow { text, ink, star: None, go: None };
     if !ready {
         rows.push(head("Waiting for the guide table.".into(), GREY));
-        push_gates(&mut rows);
         return rows;
     }
     let masks = w.and_then(|world| world.point_masks.as_ref());
-    let offered: Vec<(u32, u16, u16)> = w
-        .and_then(|world| world.event.as_ref())
-        .map(|l| l.st.option_points.iter().map(|(p, (k, id))| (*p, *k, *id)).collect())
-        .unwrap_or_default();
-    let menu = offered.iter().any(|(_, k, _)| *k == super::thor_guides::KIND);
-    if menu {
+    let offered = w.map(super::event::open_guides).unwrap_or_default();
+    if !offered.is_empty() {
         rows.push(head("Tap Go on a guide this menu lists.".into(), YELLOW));
     } else if masks.is_none() {
         rows.push(head("Waiting for your guide list.".into(), GREY));
@@ -7547,17 +7603,31 @@ fn guide_rows(
         }
     }
     let status_n = rows.len();
-    push_gates(&mut rows);
     let groups = gu.region_groups();
     let mut claimed = vec![false; guides.len()];
+    let fav_idx: Vec<usize> = guides.iter().enumerate().filter(|(_, g)| favs.contains(&g.id)).map(|(i, _)| i).collect();
+    if !fav_idx.is_empty() {
+        rows.push(head("Favourites".into(), YELLOW));
+        let mut last = None;
+        for i in fav_idx {
+            claimed[i] = true;
+            let zone = guides[i].zone;
+            if last != Some(zone) {
+                rows.push(head(zone_label(w, zone), WHITE));
+                last = Some(zone);
+            }
+            rows.push(guide_line(gu, &guides[i], masks, &offered));
+        }
+    }
     for (name_id, zones) in groups {
-        let any = guides.iter().any(|g| zones.contains(&g.zone));
+        let any = guides.iter().enumerate().any(|(i, g)| !claimed[i] && zones.contains(&g.zone));
         if !any {
             continue;
         }
         rows.push(head(region_label(gu, *name_id), YELLOW));
         for z in zones {
-            let mine: Vec<usize> = guides.iter().enumerate().filter(|(_, g)| g.zone == *z).map(|(i, _)| i).collect();
+            let mine: Vec<usize> =
+                guides.iter().enumerate().filter(|(i, g)| !claimed[*i] && g.zone == *z).map(|(i, _)| i).collect();
             if mine.is_empty() {
                 continue;
             }
@@ -7571,11 +7641,17 @@ fn guide_rows(
     let rest: Vec<usize> = claimed.iter().enumerate().filter(|(_, on)| !**on).map(|(i, _)| i).collect();
     if !rest.is_empty() {
         rows.push(head("Other".into(), YELLOW));
+        let mut last = None;
         for i in rest {
+            let zone = guides[i].zone;
+            if last != Some(zone) {
+                rows.push(head(zone_label(w, zone), WHITE));
+                last = Some(zone);
+            }
             rows.push(guide_line(gu, &guides[i], masks, &offered));
         }
     }
-    if rows.len() == status_n + 2 {
+    if rows.len() == status_n {
         rows.push(head("No survival guides in the table.".into(), GREY));
     }
     rows
@@ -7585,7 +7661,7 @@ fn guide_line(
     gu: &GameUi,
     g: &super::thor_guides::Guide,
     masks: Option<&[u8; 64]>,
-    offered: &[(u32, u16, u16)],
+    offered: &[(u32, u16)],
 ) -> GRow {
     let state = match super::thor_guides::unlocked(masks, g.bit) {
         Some(true) => "unlocked",
@@ -7595,7 +7671,7 @@ fn guide_line(
     let grid = guide_grid(gu.map_regions(), g);
     let text = if grid.is_empty() { state.into() } else { format!("{grid}  {state}") };
     let ink = if state == "unlocked" { WHITE } else { GREY };
-    let go = super::thor_guides::travel_option(offered, g.id).map(|_| g.id);
+    let go = offered.iter().find(|(_, id)| *id == g.id).map(|_| g.id);
     GRow { text, ink, star: Some(g.id), go }
 }
 
@@ -7948,7 +8024,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::GmZone => 43 << 16,
         Wid::GmBack => 44 << 16,
         Wid::GmFallback => 45 << 16,
-        Wid::Guide(id, sub) => 49 << 16 | (id as u64) << 8 | sub as u64,
+        Wid::Guide(id, sub) => 49u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Prog(i) => 50 << 16 | i as u64,
     }
 }
@@ -10994,6 +11070,14 @@ mod tests {
         assert_ne!(super::wid_bits(Wid::ChatLine(256)), super::wid_bits(Wid::ChatReply));
         assert_eq!(super::wid_bits(Wid::ChatLine(256)) >> 16, 28);
         assert_ne!(super::wid_bits(Wid::ChatLine(512)), super::wid_bits(Wid::ChatJump));
+        assert_ne!(super::wid_bits(Wid::Guide(0, 0)), super::wid_bits(Wid::Guide(256, 0)));
+        assert_ne!(super::wid_bits(Wid::Guide(144, 1)), super::wid_bits(Wid::Guide(400, 1)));
+        assert_ne!(super::wid_bits(Wid::Guide(400, 0)), super::wid_bits(Wid::Prog(0)));
+        assert_eq!(super::star_glyph(true), "★");
+        assert_eq!(super::star_glyph(false), "☆");
+        assert_eq!(super::button_w("All", 0.0), 0.0);
+        assert_eq!(super::button_w("Missing", 10.0), 10.0);
+        assert!(super::button_w("Guides", 400.0) > 24.0);
         let mut m = Model::new();
         m.focus = Some(Wid::ChatLine(256));
         let line = m.stamp();

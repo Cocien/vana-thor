@@ -130,10 +130,12 @@ pub fn load_favs(path: &Path) -> BTreeSet<u16> {
 }
 
 /// One id per line, temp file then rename. At most [`FAV_CAP`] ids.
+/// A bare filename has an empty parent. Creating that directory fails, so it is skipped.
 pub fn save_favs(path: &Path, favs: &BTreeSet<u16>) -> bool {
-    let Some(parent) = path.parent() else { return false };
-    if std::fs::create_dir_all(parent).is_err() {
-        return false;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
     }
     let mut text = String::new();
     for id in favs.iter().take(FAV_CAP) {
@@ -199,5 +201,11 @@ mod tests {
         assert!(load_favs(&path).is_empty(), "a non-UTF8 file is empty");
         assert!(load_favs(&dir.join("missing.txt")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+        let bare = PathBuf::from(format!("thor-guides-bare-{}.txt", std::process::id()));
+        let mut one = BTreeSet::new();
+        one.insert(12);
+        assert!(save_favs(&bare, &one), "a bare filename still saves");
+        assert!(load_favs(&bare).contains(&12));
+        let _ = std::fs::remove_file(&bare);
     }
 }

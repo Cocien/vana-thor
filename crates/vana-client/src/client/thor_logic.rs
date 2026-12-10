@@ -151,7 +151,14 @@ pub struct ScreenLayout {
 
 /// Layout for a panel of `px` device pixels at `density`. Any second display: the scale comes from
 /// the density and a readable text size, and controls stay at least 7 mm.
+/// Every optional tab is treated as showing. Callers that know the settings use [`screen_for`].
 pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
+    screen_for(px, density, Shown { gm: true, time: true, progress: true })
+}
+
+/// [`screen_layout`] for the tabs that are actually in the row. The menu fallback's width check
+/// uses that count, so hiding GM, Time and Progress can keep the tab bar.
+pub fn screen_for(px: [u32; 2], density: f32, shown: Shown) -> ScreenLayout {
     let density = if density.is_finite() && density >= 0.5 { density } else { 1.0 };
     let (pw, ph) = (px[0].max(1) as f32, px[1].max(1) as f32);
     let text_px = mm_to_px(TEXT_MM, density).max(12.0);
@@ -162,9 +169,9 @@ pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
     let (lw, lh) = (size[0] as f32, size[1] as f32);
     let portrait = ph > pw + 1.0;
     // Two bars of `target` leave a page only when the panel is at least four targets tall, and the
-    // tabs of the fuller bar (seven on the bottom: Keyboard, Chat, Wiki, GM, Camps, Time, Progress) are each at least a
-    // target wide. Otherwise one Menu button, and the list fits in the page.
-    let per_bar = TOP_TABS.len().max(BOTTOM_TABS.len()) as f32;
+    // tabs of the fuller bar that are actually showing are each at least a target wide. Otherwise
+    // one Menu button, and the list fits in the page.
+    let per_bar = TOP_TABS.len().max(bottom_shown(shown).len()) as f32;
     let menu = lh < target * 4.0 || lw < target * per_bar;
     let top = [0.0, 0.0, lw, target];
     let (bottom, body) = if menu {
@@ -2167,6 +2174,18 @@ mod tests {
         assert!(tall.portrait && !tall.rails && !tall.menu, "{tall:?}");
         let phone = screen_layout([800, 480], 3.0);
         assert!(phone.menu, "a short panel uses the menu {phone:?}");
+        let full = Shown { gm: true, time: true, progress: true };
+        let bare = Shown { gm: false, time: false, progress: false };
+        let mut kept = false;
+        for w in (200u32..1600).step_by(16) {
+            let wide = screen_for([w, 1200], 2.0, full);
+            let slim = screen_for([w, 1200], 2.0, bare);
+            if wide.menu && !slim.menu {
+                kept = true;
+                break;
+            }
+        }
+        assert!(kept, "hiding tabs keeps the row on a width that cannot hold every tab");
         for density in [2.0_f32, 2.5, 3.0] {
             for px in sizes {
                 let l = screen_layout(px, density);

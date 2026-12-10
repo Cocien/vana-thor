@@ -338,6 +338,9 @@ pub(super) fn after_frame(
     let span_now = g.span_hold.unwrap_or_else(|| companion_span(stored));
     let screen = [width, height];
     let region = g.view.as_ref().and_then(|v| v.map_region);
+    if let Some(ui) = gu.as_deref() {
+        g.model.note_region_tables(ui.region_groups().len(), ui.map_regions().len());
+    }
     let hash = state_hash(phase, &g.model, span_now, region, screen, g.density) ^ view_key(g.view.as_ref());
     let dirty = pending || hot || finger || g.view.as_ref().is_none_or(|v| v.hash != Some(hash));
     let interval = if pending || hot || finger {
@@ -360,7 +363,7 @@ pub(super) fn after_frame(
     if !events.is_empty() {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
-    let layout = super::thor_logic::screen_layout([width, height], g.density);
+    let layout = super::thor_logic::screen_for([width, height], g.density, g.model.shown());
     let noted = drain_noted();
     g.model.absorb(noted, cfg);
     // Which Android keyboard lines were taken. Java empties its box only for those.
@@ -731,7 +734,6 @@ fn state_hash(
             super::thor_ui::quest_titles(Some(w)).hash(&mut s);
             mix(h, s.finish())
         }
-        // The GM page shows the target's name as the prefill.
         super::thor_logic::PROGRESS_TAB => mix(h, model.progress_wake(w)),
         super::thor_logic::TIME_TAB => {
             let (local_hour, local_minute) = super::thor_time::local_hm();
@@ -743,6 +745,7 @@ fn state_hash(
             };
             mix(h, super::thor_time::minute_key(&now))
         }
+        // The GM page shows the target's name as the prefill.
         super::thor_logic::GM_TAB => {
             let mut h = h;
             if let Some(name) = w.target.and_then(|id| w.entities.get(&id)).map(|e| e.name.as_str()) {
@@ -1569,7 +1572,7 @@ pub(super) fn on_pad(
         return false;
     }
     g.model.note_screen(true);
-    let layout = super::thor_logic::screen_layout([g.width, g.height], g.density);
+    let layout = super::thor_logic::screen_for([g.width, g.height], g.density, g.model.shown());
     let stored = stored_span(phase, cfg);
     let outside = !span_in_range(stored);
     let mut span = if outside { g.span_hold.unwrap_or_else(|| companion_span(stored)) } else { companion_span(stored) };
