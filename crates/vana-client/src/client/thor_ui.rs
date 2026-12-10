@@ -203,10 +203,16 @@ enum Kind {
     GuideStar(u16),
     /// Travel to a guide the open menu already offered.
     GuideGo(u16),
-    /// A Progress section: 0 guides, then the checklists.
+    /// A Progress section: 0 guides, 1 quests, then the checklists.
     ListSec(u8),
     /// 0 shows every row of a checklist, 1 only the missing ones.
     ListShow(u8),
+    /// Opens one quest or mission. The index is into the loaded book.
+    QuestOpen(u16),
+    /// Starts the guide line. The index is into `quest_go` from the last paint.
+    QuestGuide(u16),
+    /// Current, Missions, Completed, Back, Pin, or the completed-list fold.
+    QuestBar(u8),
 }
 
 /// One cached Progress row. Built when the guide list changes, then drawn as-is.
@@ -434,15 +440,31 @@ pub struct Model {
     guide_btns: Vec<(u16, u8, [f32; 4])>,
     /// Button specs for the paint in progress. Kept so a frame does not allocate a new list.
     guide_paint: Vec<(u16, u8, [f32; 4], bool)>,
-    /// Which Progress section is open. 0 is the guide list. The rest are checklists.
+    /// Which Progress section is open. 0 guides, 1 quests, then the checklists.
     list_sec: u8,
     /// A checklist shows only its missing rows.
     list_missing: bool,
     /// Cached checklist rows for `list_sec`. Rebuilt when the checklist bits change, not when you walk.
     check_rows: Vec<GRow>,
     check_key: u64,
-    /// Section and filter buttons from the last paint, for the pad. `sub` 0..6 is a section, 7 all, 8 missing.
+    /// Section and filter buttons from the last paint, for the pad.
+    /// 0..7 is a section, 8 all, 9 missing, 10..15 the quest bar.
     list_btns: Vec<(u8, [f32; 4])>,
+    /// 0 current quests, 1 current missions, 2 completed.
+    quest_view: u8,
+    quest_open: Option<u16>,
+    /// The open record, so Pin does not look the book up again while the page sits.
+    quest_open_pin: Option<super::thor_quests::Pin>,
+    /// Completed starts folded.
+    quest_fold: bool,
+    quest_built: bool,
+    quest_key: u64,
+    quest_rows: Vec<super::thor_quests::ViewRow>,
+    /// Guide targets from the last paint. The button's index points here.
+    quest_go: Vec<(u16, f32, f32)>,
+    /// Open (sub 0) and Guide (sub 1) hits for the pad.
+    quest_btns: Vec<(u16, u8, [f32; 4])>,
+    quest_paint: Vec<(super::thor_quests::RowAct, [f32; 4])>,
     /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
     swipe: bool,
     /// Config `thor_android_keyboard`. The Keyboard tab shows Android's text box instead of the keys.
@@ -754,6 +776,16 @@ impl Model {
             check_rows: Vec::new(),
             check_key: 0,
             list_btns: Vec::new(),
+            quest_view: 0,
+            quest_open: None,
+            quest_open_pin: None,
+            quest_fold: true,
+            quest_built: false,
+            quest_key: 0,
+            quest_rows: Vec::new(),
+            quest_go: Vec::new(),
+            quest_btns: Vec::new(),
+            quest_paint: Vec::new(),
             swipe: true,
             android_kb: false,
             ime_rect: [0.0; 4],
@@ -1135,6 +1167,7 @@ impl Model {
         if !self.guide_tapped {
             self.show_guide = cfg.thor_map_guide;
         }
+        super::thor_quests::set_shown(cfg.thor_quest_pin);
         self.expire_note(now);
         self.note_world(w.as_deref(), now);
         self.take_habitat_reset(w.as_ref().map(|world| world.pos_zone));
@@ -2917,13 +2950,16 @@ impl Model {
                 }
             }
             Kind::ListSec(i) => {
-                let i = i.min(6);
+                let i = i.min(7);
                 if self.list_sec != i {
                     self.list_sec = i;
+                    self.quest_open = None;
+                    self.quest_open_pin = None;
                     self.scroll = 0.0;
                     self.hits_stale = true;
                     // The guide stars stay until the next paint. A checklist tap must not hit them.
                     self.guide_btns.clear();
+                    self.quest_btns.clear();
                 }
             }
             Kind::ListShow(i) => {
@@ -2934,6 +2970,14 @@ impl Model {
                     self.hits_stale = true;
                 }
             }
+            Kind::QuestOpen(i) => {
+                self.quest_open = Some(i);
+                self.quest_open_pin = super::thor_quests::book().and_then(|book| super::thor_quests::identity(&book, i));
+                self.scroll = 0.0;
+                self.hits_stale = true;
+            }
+            Kind::QuestGuide(i) => self.aim_quest(w.as_deref(), i),
+            Kind::QuestBar(i) => self.quest_bar_press(i),
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -3876,6 +3920,13 @@ impl Model {
                     }
                 }
             }
+            if self.list_sec == 1 {
+                for &(id, sub, rect) in &self.quest_btns {
+                    if rect[2] > 1.0 && rect[3] > 1.0 {
+                        ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::QuestStep(id, sub), rect });
+                    }
+                }
+            }
             for &(sub, rect) in &self.list_btns {
                 if rect[2] > 1.0 && rect[3] > 1.0 {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Prog(sub), rect });
@@ -3895,6 +3946,9 @@ impl Model {
     /// A checklist does not follow where you stand, so walking does not redraw it.
     pub(super) fn progress_wake(&self, w: &super::World) -> u64 {
         let view = self.guide_meta ^ list_view(self.list_sec, self.list_missing) ^ loaded(w);
+        if self.list_sec == 1 {
+            return view ^ self.quest_wake(w);
+        }
         if self.list_sec != 0 {
             return view ^ list_bits(w);
         }
@@ -3930,8 +3984,11 @@ impl Model {
         let t = layout.target;
         let row = (t * 0.72).max(16.0);
         self.list_btns.clear();
+        self.quest_btns.clear();
         let mut y = self.list_bar(gu, body, body[1], row);
-        if self.list_sec != 0 {
+        if self.list_sec == 1 {
+            y = self.quest_bar(gu, body, y + 2.0, row);
+        } else if self.list_sec != 0 {
             y = self.list_filter(gu, body, y + 2.0, row);
         }
         let top = (y + 4.0).min(body[1] + body[3]);
@@ -3945,12 +4002,16 @@ impl Model {
                 self.guide_key = key;
                 self.guide_rows = guide_rows(w, gu, &self.guides, self.guides_ready, &self.guide_favs);
             }
-        } else {
+        } else if self.list_sec != 1 {
             let key = self.check_cache_key(w);
             if self.check_rows.is_empty() || self.check_key != key {
                 self.check_key = key;
                 self.check_rows = check_rows(self.list_sec, self.list_missing, w, gu);
             }
+        }
+        if self.list_sec == 1 {
+            self.paint_quests(gu, w, list, row);
+            return;
         }
         gu.parts().0.set_clip(Some(list));
         let scroll = self.scroll;
@@ -3999,7 +4060,7 @@ impl Model {
 
     /// The section buttons. They stay put while the list below them scrolls.
     fn list_bar(&mut self, gu: &mut GameUi, body: [f32; 4], y0: f32, row: f32) -> f32 {
-        const LISTS: [&str; 7] = ["Guides", "Warps", "Spells", "Trusts", "Maps", "Keys", "Skills"];
+        const LISTS: [&str; 8] = ["Guides", "Quests", "Warps", "Spells", "Trusts", "Maps", "Keys", "Skills"];
         let mut x = body[0];
         let mut y = y0;
         let gap = 4.0;
@@ -4021,15 +4082,15 @@ impl Model {
     fn list_filter(&mut self, gu: &mut GameUi, body: [f32; 4], y: f32, row: f32) -> f32 {
         let mut x = body[0];
         let mut y = y;
-        for (label, sub) in [("All", 7u8), ("Missing", 8u8)] {
+        for (label, sub) in [("All", 8u8), ("Missing", 9u8)] {
             let w = button_w(label, body[2]);
             if x > body[0] && x + w > body[0] + body[2] {
                 x = body[0];
                 y += row + 2.0;
             }
             let r = [x, y, w, row];
-            let on = if sub == 7 { !self.list_missing } else { self.list_missing };
-            let show = if sub == 7 { 0 } else { 1 };
+            let on = if sub == 8 { !self.list_missing } else { self.list_missing };
+            let show = if sub == 8 { 0 } else { 1 };
             self.key_face(gu, r, label, Kind::ListShow(show), if on { YELLOW } else { WHITE });
             self.list_btns.push((sub, r));
             x += w + 4.0;
@@ -4070,6 +4131,200 @@ impl Model {
         let view = list_view(self.list_sec, self.list_missing) ^ self.guide_meta;
         let Some(world) = w else { return view };
         view ^ list_bits(world) ^ loaded(world)
+    }
+
+    /// Journal, bags and, while a quest is open, where you stand. The list itself does not follow you.
+    fn quest_wake(&self, w: &super::World) -> u64 {
+        let mut h = super::thor_quests::book_stamp() ^ super::thor_quests::pin_stamp() ^ super::thor_quests::state_bits(w);
+        h ^= self.quest_view as u64;
+        h ^= self.quest_open.map(|i| (i as u64).wrapping_add(1)).unwrap_or(0) << 8;
+        h ^= u64::from(self.quest_fold) << 24;
+        if self.quest_open.is_some() {
+            h ^= (w.pos.x.round() as i32 as u32 as u64) << 1;
+            h ^= (w.pos.z.round() as i32 as u32 as u64) << 32;
+        }
+        h
+    }
+
+    fn quest_cache_key(&self, w: Option<&super::World>) -> u64 {
+        match w {
+            Some(world) => self.quest_wake(world) ^ self.guide_meta,
+            None => {
+                super::thor_quests::book_stamp()
+                    ^ self.quest_view as u64
+                    ^ self.quest_open.unwrap_or(u16::MAX) as u64
+                    ^ u64::from(self.quest_fold) << 24
+                    ^ self.guide_meta
+            }
+        }
+    }
+
+    fn quest_bar(&mut self, gu: &mut GameUi, body: [f32; 4], y0: f32, row: f32) -> f32 {
+        let unpin = self.quest_open_pin.is_some() && self.quest_open_pin == super::thor_quests::current_pin();
+        let pin = if unpin { "Unpin" } else { "Pin" };
+        let chips: [(&str, u8, bool); 3] = if self.quest_open.is_some() {
+            [("Back", 13, false), (pin, 14, unpin), ("", 0, false)]
+        } else {
+            [
+                ("Current", 10, self.quest_view == 0),
+                ("Missions", 11, self.quest_view == 1),
+                ("Completed", 12, self.quest_view == 2),
+            ]
+        };
+        let mut x = body[0];
+        let mut y = y0;
+        for (label, sub, on) in chips {
+            if label.is_empty() {
+                continue;
+            }
+            let w = button_w(label, body[2]);
+            if x > body[0] && x + w > body[0] + body[2] {
+                x = body[0];
+                y += row + 2.0;
+            }
+            let r = [x, y, w, row];
+            self.key_face(gu, r, label, Kind::QuestBar(sub.saturating_sub(10)), if on { YELLOW } else { WHITE });
+            self.list_btns.push((sub, r));
+            x += w + 4.0;
+        }
+        y + row
+    }
+
+    fn quest_bar_press(&mut self, i: u8) {
+        match i {
+            0..=2 => {
+                if self.quest_view != i || self.quest_open.is_some() {
+                    self.quest_view = i;
+                    self.quest_open = None;
+                    self.quest_open_pin = None;
+                    self.scroll = 0.0;
+                    self.hits_stale = true;
+                }
+            }
+            3 => {
+                self.quest_open = None;
+                self.quest_open_pin = None;
+                self.scroll = 0.0;
+                self.hits_stale = true;
+            }
+            4 => self.toggle_quest_pin(),
+            5 => {
+                self.quest_fold = !self.quest_fold;
+                self.scroll = 0.0;
+                self.hits_stale = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn toggle_quest_pin(&mut self) {
+        let Some(pin) = self.quest_open_pin else { return };
+        let next = if super::thor_quests::current_pin() == Some(pin) { None } else { Some(pin) };
+        super::thor_quests::set_pin(next);
+        #[cfg(not(test))]
+        {
+            let _ = super::thor_quests::save_pin(&super::thor_quests::pin_path(), next);
+        }
+        self.hits_stale = true;
+    }
+
+    /// The guide line only starts in the NPC's zone. Leaving the zone clears it.
+    fn aim_quest(&mut self, world: Option<&super::World>, i: u16) {
+        let Some(world) = world else { return };
+        let Some(&(zone, x, z)) = self.quest_go.get(i as usize) else { return };
+        if world.pos_zone != zone {
+            return;
+        }
+        self.guide = Some((x, z));
+        self.guide_follow = false;
+        self.guide_dist = -1;
+        self.guide_bear = "";
+        self.guide_text.clear();
+        self.guide_path.clear();
+        self.guide_search = None;
+        self.guide_anchor = None;
+        self.guide_target = None;
+        self.guide_straight = false;
+        self.guide_said = false;
+    }
+
+    fn quest_lines(&self, w: Option<&super::World>, gu: &GameUi) -> Vec<super::thor_quests::ViewRow> {
+        let Some(book) = super::thor_quests::book() else {
+            return vec![super::thor_quests::ViewRow {
+                text: "quest data not found, see README".into(),
+                tone: 2,
+                act: super::thor_quests::RowAct::None,
+            }];
+        };
+        let seen = w.map(super::thor_quests::Seen::from_world).unwrap_or_default();
+        if let Some(index) = self.quest_open {
+            let (zone, pos) = w.map(|world| (world.pos_zone, (world.pos.x, world.pos.z))).unwrap_or((0, (0.0, 0.0)));
+            return super::thor_quests::detail_rows(&book, &seen, index, zone, pos, gu.map_regions());
+        }
+        super::thor_quests::list_rows(&book, &seen, self.quest_view, self.quest_fold)
+    }
+
+    fn paint_quests(&mut self, gu: &mut GameUi, w: Option<&super::World>, list: [f32; 4], row: f32) {
+        // The press reads the indices from the previous paint. Clear here, after that press, so the vec stays bounded.
+        self.quest_go.clear();
+        let key = self.quest_cache_key(w);
+        if !self.quest_built || self.quest_key != key {
+            self.quest_built = true;
+            self.quest_key = key;
+            self.quest_rows = self.quest_lines(w, gu);
+        }
+        gu.parts().0.set_clip(Some(list));
+        let scroll = self.scroll;
+        let mut paints = std::mem::take(&mut self.quest_paint);
+        paints.clear();
+        let mut cy = 0.0_f32;
+        let go_w = (row * 3.4).min((list[2] * 0.34).max(0.0));
+        for i in 0..self.quest_rows.len() {
+            let act = self.quest_rows[i].act;
+            let ink = match self.quest_rows[i].tone {
+                1 => YELLOW,
+                2 => GREY,
+                _ => WHITE,
+            };
+            if row_in(list, cy, row, scroll) {
+                let y = list[1] + cy - scroll;
+                let ty = y + (row - 16.0).max(0.0) / 2.0;
+                gu.companion_text(&self.quest_rows[i].text, list[0] + 4.0, ty, 0, ink);
+                let rect = [list[0], y, list[2], row.min(list[3])];
+                match act {
+                    super::thor_quests::RowAct::Guide(_, _, _) if go_w > 1.0 => {
+                        paints.push((act, [list[0] + list[2] - go_w - 4.0, y, go_w, row.min(list[3])]));
+                    }
+                    super::thor_quests::RowAct::None => {}
+                    other => paints.push((other, rect)),
+                }
+            }
+            cy += row;
+        }
+        let page_max = (cy - list[3]).max(0.0);
+        for (act, rect) in &paints {
+            match *act {
+                super::thor_quests::RowAct::Open(i) => {
+                    self.hits.push((*rect, Kind::QuestOpen(i)));
+                    self.quest_btns.push((i, 0, *rect));
+                }
+                super::thor_quests::RowAct::Fold => {
+                    self.hits.push((*rect, Kind::QuestBar(5)));
+                    self.list_btns.push((15, *rect));
+                }
+                super::thor_quests::RowAct::Guide(zone, x, z) => {
+                    let n = self.quest_go.len() as u16;
+                    self.quest_go.push((zone, x as f32, z as f32));
+                    self.key_face(gu, *rect, "Guide", Kind::QuestGuide(n), YELLOW);
+                    self.quest_btns.push((n, 1, *rect));
+                }
+                super::thor_quests::RowAct::None => {}
+            }
+        }
+        self.quest_paint = paints;
+        gu.parts().0.set_clip(None);
+        self.page_max = page_max;
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
     /// The favourites file sits beside the config. Tests do not touch that folder.
@@ -7329,12 +7584,13 @@ fn check_rows(sec: u8, missing: bool, w: Option<&super::World>, gu: &GameUi) -> 
         return rows;
     };
     match sec {
-        1 => warp_rows(&mut rows, missing, world, gu),
-        2 => spell_rows(&mut rows, missing, world, false),
-        3 => spell_rows(&mut rows, missing, world, true),
-        4 => map_rows(&mut rows, missing, world, gu),
-        5 => key_rows(&mut rows, missing, world),
-        _ => skill_list(&mut rows, missing, world),
+        2 => warp_rows(&mut rows, missing, world, gu),
+        3 => spell_rows(&mut rows, missing, world, false),
+        4 => spell_rows(&mut rows, missing, world, true),
+        5 => map_rows(&mut rows, missing, world, gu),
+        6 => key_rows(&mut rows, missing, world),
+        7 => skill_list(&mut rows, missing, world),
+        _ => rows.push(check_head("Nothing in this list.".into(), GREY)),
     }
     rows
 }
@@ -8026,6 +8282,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::GmFallback => 45 << 16,
         Wid::Guide(id, sub) => 49u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Prog(i) => 50 << 16 | i as u64,
+        Wid::QuestStep(id, sub) => 51u64 << 32 | (id as u64) << 8 | sub as u64,
     }
 }
 
@@ -8080,9 +8337,12 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::GmFallback => Kind::GmFallback,
         Wid::Guide(id, 0) => Kind::GuideStar(id),
         Wid::Guide(id, _) => Kind::GuideGo(id),
-        Wid::Prog(i) if i < 7 => Kind::ListSec(i),
-        Wid::Prog(7) => Kind::ListShow(0),
-        Wid::Prog(_) => Kind::ListShow(1),
+        Wid::Prog(i) if i < 8 => Kind::ListSec(i),
+        Wid::Prog(8) => Kind::ListShow(0),
+        Wid::Prog(9) => Kind::ListShow(1),
+        Wid::Prog(i) => Kind::QuestBar(i.saturating_sub(10)),
+        Wid::QuestStep(id, 1) => Kind::QuestGuide(id),
+        Wid::QuestStep(id, _) => Kind::QuestOpen(id),
         _ => return None,
     })
 }
@@ -11073,6 +11333,8 @@ mod tests {
         assert_ne!(super::wid_bits(Wid::Guide(0, 0)), super::wid_bits(Wid::Guide(256, 0)));
         assert_ne!(super::wid_bits(Wid::Guide(144, 1)), super::wid_bits(Wid::Guide(400, 1)));
         assert_ne!(super::wid_bits(Wid::Guide(400, 0)), super::wid_bits(Wid::Prog(0)));
+        assert_ne!(super::wid_bits(Wid::QuestStep(256, 0)), super::wid_bits(Wid::QuestStep(0, 1)));
+        assert_ne!(super::wid_bits(Wid::QuestStep(1, 0)), super::wid_bits(Wid::Guide(1, 0)));
         assert_eq!(super::star_glyph(true), "★");
         assert_eq!(super::star_glyph(false), "☆");
         assert_eq!(super::button_w("All", 0.0), 0.0);

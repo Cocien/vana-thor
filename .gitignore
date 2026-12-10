@@ -4,6 +4,9 @@
 __pycache__/
 .idea/
 
+# Generated on this machine from a LandSandBoat checkout. Not part of vana-thor.
+quest-data.txt
+
 # Android Gradle / APK build outputs (sources under android/ are tracked)
 android/.gradle/
 android/build/

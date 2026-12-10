@@ -712,6 +712,10 @@ pub struct Config {
     /// path is found. Otherwise a straight line, and the map says so. Default on.
     #[serde(default = "default_on")]
     pub thor_map_guide: bool,
+    /// The pinned quest's next step, under the help line on the top screen. Default on.
+    /// Off hides the line. The pin itself is kept.
+    #[serde(default = "default_on")]
+    pub thor_quest_pin: bool,
     /// The companion's Map tab runs Wide Scan by itself every this many seconds while it shows (0 Off, 15, 20; an old 30 loads as 20).
     /// Default Off (0) for a fresh config, since some servers treat automatic scanning as botting. A saved
     /// config keeps the value it holds.
@@ -1229,6 +1233,7 @@ impl Default for Config {
             thor_map_names: true,
             thor_map_habitats: false,
             thor_map_guide: true,
+            thor_quest_pin: true,
             thor_auto_scan: 0,
             thor_update_check: true,
             thor_update_prerelease: false,
@@ -2069,6 +2074,16 @@ mod tests {
         assert!(old.thor_progress_tab);
         let off: Config = serde_json::from_str(r#"{"thor_progress_tab": false}"#).unwrap();
         assert!(!off.thor_progress_tab);
+    }
+
+    /// The quest pin line is on unless the setting says off, including a config saved before the field existed.
+    #[test]
+    fn quest_pin_defaults_on() {
+        assert!(Config::default().thor_quest_pin);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_quest_pin);
+        let off: Config = serde_json::from_str(r#"{"thor_quest_pin": false}"#).unwrap();
+        assert!(!off.thor_quest_pin);
     }
 
     /// A config saved when handwriting existed still loads. The keys are not acted on.

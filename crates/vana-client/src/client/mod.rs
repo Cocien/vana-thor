@@ -192,6 +192,7 @@ mod thor_focus;
 mod thor_time;
 mod thor_guides;
 mod thor_lists;
+mod thor_quests;
 pub(crate) mod thor_logic;
 mod thor_page;
 mod thor_ui;
@@ -6064,6 +6065,14 @@ fn world_hud(
     // FUN_10220f60's gauges ease after its draw.
     if let Some(t) = sidebar_eases {
         world.battlefield.ease(t, std::time::Instant::now());
+    }
+    thor_quests::tick_live(world);
+    if !world.modern {
+        thor_quests::with_line(|line| {
+            if !line.is_empty() {
+                gu.text(line, 16.0, 52.0, 0, [0x30, 0x78, 0x80, 0x80]);
+            }
+        });
     }
     blockers
 }
@@ -19186,6 +19195,7 @@ impl App {
                         .map(|r| [r[0] / (k * uk.0), r[1] / (k * uk.1), r[2] / (k * uk.0), r[3] / (k * uk.1)])
                         .collect();
                     let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
+                    thor_quests::tick_live(world);
                     gu.modern_order.borrow_mut().clear();
                     save |= m.ui(ctx, gu, world, window, &mut self.cfg);
                     // Its chat window in UI pixels for next frame's stacked windows.

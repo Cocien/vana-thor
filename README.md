@@ -29,7 +29,7 @@ The bottom screen has these tabs:
 | **Chat** | The chat log with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts, a find filter and Reply. |
 | **Wiki** | [BG-Wiki](https://www.bg-wiki.com/) in a page on this screen, with the quests and missions from your log as quick links. Ads and trackers are filtered out. BG-Wiki describes retail; your server can differ. |
 | **Time** | Vana'diel time and date, the day's element, the moon, this zone's weather and your local time. Below that, the next boat and airship, and whether each guild is open. Airships are one row each way. Those hours are a fixed timetable: the client is not sent one. The tab updates once a Vana'diel minute. Companion settings can hide it. |
-| **Progress** | Survival guides by region and zone, unlocked or not, from the list the client already receives. A star is kept in the config folder, and starred guides are listed first. Travel is offered only while you are in a survival guide's own menu, and it sends that menu's option. Otherwise the page names the nearest unlocked guide in this zone. The same tab lists warps, spells, trusts, maps, key items and skills, each as done out of total, with all or missing. Those fill from state the client already has. Companion settings can hide the tab. |
+| **Progress** | Survival guides by region and zone, unlocked or not, from the list the client already receives. A star is kept in the config folder, and starred guides are listed first. Travel is offered only while you are in a survival guide's own menu, and it sends that menu's option. Otherwise the page names the nearest unlocked guide in this zone. The same tab lists warps, spells, trusts, maps, key items and skills, each as done out of total, with all or missing. Quests and missions are there too: current, by nation or expansion, and completed. A step ticks when the game can already see that it is done. Tap one for its NPCs, with distance and a guide line while you are in that zone. One pin is kept beside the config, and its next step is one line under the help text on the top screen. Those lists fill from state the client already has. Companion settings can hide the tab, and can hide the pin line. |
 | **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. The tab is off until Companion settings → GM tab is on, including on an install that already used it. Zone, Spawn and Goto id pick by name when `gm-data.txt` is in the data folder (see Building); without it they still take an id. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. A server menu (`!menu`, `!quest`, `!mission`) opens on this screen while the companion is up. |
 The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen, and are drawn
 like the game's own menus. Taps on the bottom screen stay there: they never move your character or reach the game.
@@ -171,7 +171,29 @@ Put `gm-data.txt` in the client's data folder. That folder is tried first. On An
 `Download/gm-data.txt` and `vana-thor/gm-data.txt`, which use the same All files access the game files already
 need. The file is read again at most once a minute, and only when its modified time or size changed, so adding
 or replacing it does not need a restart. A file over 8 MB is ignored. A malformed line is skipped. Without the
-file the pickers say so and the id fields remain. After a dependency change, run
+file the pickers say so and the id fields remain.
+
+The Progress tab's quest list is the same kind of file. LandSandBoat is GPL-3.0, so `quest-data.txt` is built
+on your machine and is not part of vana-thor: it is not committed and it is not in the APK. The step list is
+the idea used by FFXI-Questlog and PhoenixQuest; none of their text or code is included.
+
+```
+python3 tools/gen_questdata.py /path/to/land-sandboat --out quest-data.txt
+```
+
+Put `quest-data.txt` in the client's data folder. On Android it is also read from `Download/quest-data.txt`
+and `vana-thor/quest-data.txt`. A file over 8 MB, or one that is not quest data, is ignored and the tab says
+to see this page. A quest the scripts do not describe is listed by name only.
+
+Optional one-line walkthroughs come from a local checkout of
+[jintawk/ffxi-chronicle](https://github.com/jintawk/ffxi-chronicle) (BSD-3). That text is BG-Wiki's
+(CC BY-NC-SA). It is written only into your local `quest-data.txt` and is never committed or shipped:
+
+```
+python3 tools/gen_questdata.py /path/to/land-sandboat --chronicle /path/to/ffxi-chronicle --out quest-data.txt
+```
+
+Without that checkout, each step is the NPC, item or key item the script names. After a dependency change, run
 `tools/gen_crate_licenses.py` to refresh the crate licence list and texts.
 
 ## Testing on the device

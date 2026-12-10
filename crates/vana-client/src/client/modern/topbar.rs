@@ -77,6 +77,20 @@ pub(super) fn draw(p: &mut Panels, v: &TopView) {
     let span = drawn.into_iter().filter(|r| r.min.y <= screen.min.y + PAD + 1.0).reduce(|a, b| a.union(b));
     m.top_bar
         .set(span.filter(|_| alpha > 0.0).map(|r| (Rect::from_min_max(pos2(r.min.x, screen.min.y), r.max), alpha)));
+    // The pinned quest sits under the help line. The game already redraws this bar; the text is cached.
+    super::super::thor_quests::with_line(|line| {
+        if line.is_empty() {
+            return;
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("thor_quest_pin")));
+        painter.text(
+            pos2(PAD, PAD + H + 12.0),
+            Align2::LEFT_CENTER,
+            line,
+            FontId::proportional(SMALL),
+            Color32::from_rgb(0xe0, 0xc8, 0x60),
+        );
+    });
 }
 
 /// One box `width` wide, H tall: its frame faded by `alpha`, `paint` given the frame's rect.
