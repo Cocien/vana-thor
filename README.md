@@ -65,7 +65,12 @@ players have no use for them.
 </tr>
 </table>
 
-<p align="center"><img src="docs/screenshots/thor/items-scroll.gif" alt="Items tab: the inventory list scrolling down and back up" width="45%"><br><sub><b>Items</b>: the list scrolls with a swipe</sub></p>
+<table>
+<tr>
+<td align="center" width="50%"><img src="docs/screenshots/thor/map-nm.gif" alt="Map tab: the map follows the player toward a notorious monster labelled with its name and distance" width="100%"><br><sub><b>Map</b>: follows you as you move; a notorious monster is labelled with its name and distance</sub></td>
+<td align="center" width="50%"><img src="docs/screenshots/thor/items-scroll.gif" alt="Items tab: the inventory list scrolling down and back up" width="100%"><br><sub><b>Items</b>: the list scrolls with a swipe</sub></td>
+</tr>
+</table>
 
 Also:
 
