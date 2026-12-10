@@ -2899,30 +2899,35 @@ fn id_zone(id: u32) -> Option<u16> {
     (id >> 24 == 1).then_some(((id >> 12) & 0xfff) as u16)
 }
 
-/// The current zone for `file_zone`. Ours, not retail's: retail's own zone number is 1000.. in the instanced
-/// sub-areas (Odyssey's Sheol: Gaol is 1025 / 1026, its scripts and dialogue file 2025 / 2026), but a server may
-/// zone us in by the parent zone (298) while its NPC ids still carry the sub-area. The most common sub-area among
-/// the NPCs present then stands in for it, and is kept for the zone: its battle areas hold only the parent zone's
-/// monsters.
-fn event_zone(w: &mut World, fallback: u16) -> u16 {
-    let zone = w.zone.unwrap_or(fallback);
+/// The current zone passed to `file_zone`, from the player zone, the NPC ids present and a remembered sub-area.
+/// Ours, not retail's: see MODLOG "Odyssey Sheol: Gaol event files".
+fn event_zone_for(
+    zone: u16,
+    entity_ids: impl IntoIterator<Item = u32>,
+    remembered: Option<(u16, u16)>,
+) -> (u16, Option<(u16, u16)>) {
     if zone >= 1000 {
-        return zone;
+        return (zone, remembered);
     }
     let mut counts: HashMap<u16, usize> = HashMap::new();
-    for z in w.entities.keys().filter_map(|&id| id_zone(id)).filter(|z| (1000..=0x513).contains(z)) {
+    for z in entity_ids.into_iter().filter_map(id_zone).filter(|z| (1000..=0x513).contains(z)) {
         *counts.entry(z).or_default() += 1;
     }
     if let Some((area, _)) = counts.into_iter().max_by_key(|&(z, n)| (n, z)) {
-        w.event_area = Some((zone, area));
-        return area;
+        return (area, Some((zone, area)));
     }
-    match w.event_area {
-        Some((z, area)) if z == zone => area,
-        _ => zone,
+    match remembered {
+        Some((z, area)) if z == zone => (area, remembered),
+        _ => (zone, remembered),
     }
 }
 
+fn event_zone(w: &mut World, fallback: u16) -> u16 {
+    let zone = w.zone.unwrap_or(fallback);
+    let (z, mem) = event_zone_for(zone, w.entities.keys().copied(), w.event_area);
+    w.event_area = mem;
+    z
+}
 fn begin(w: &mut World, mut wt: Box<Waiting>, index: &DatIndex) {
     let s = wt.start.clone();
     let (cancel, event) = (wt.cancel, s.event);
@@ -3094,13 +3099,12 @@ pub fn update(w: &mut World, dt: f32) {
         p.since += ticks;
     }
     if !live.rt.done() && live.rt.idle() && live.st.msg.is_none() && live.st.choice.is_none() {
-        // Every thread ended without 0x21. Packet-started events (0x032 / 0x033 / 0x034, Mode 0x2000) wait
-        // for the server (0x052); retail does not time them out with a client-side 0x05B. The 10 s path remains
-        // for events we start locally without that bit (login and similar).
+        // Every thread ended without 0x21. Retail does not idle-end packet-started events (MODLOG mods.md); ours
+        // still does after 10 s so a stuck VM does not lock the player until relog (874+ events can go idle).
         let since = *live.st.idle_since.get_or_insert_with(Instant::now);
         let packet = live.st.start.mode as u32 & mode::PACKET_START != 0;
         let timeout = since.elapsed().as_secs_f32() > 10.0;
-        if live.st.released || (!packet && timeout) {
+        if live.st.released || timeout {
             let s = &live.st.start;
             let _ = w.net.commands.send(NetCommand::EventEnd {
                 target: s.target,
@@ -3110,7 +3114,14 @@ pub fn update(w: &mut World, dt: f32) {
                 event: s.event,
                 mode: 0,
             });
-            log::info!("event {:#x}: idle, cancelled", s.event);
+            if packet {
+                log::warn!(
+                    "event {:#x}: idle for 10 s, cancelled (packet-started; retail waits for s2c 0x052 mode 2)",
+                    s.event
+                );
+            } else {
+                log::info!("event {:#x}: idle, cancelled", s.event);
+            }
             finish(w, live, true);
             return;
         }
@@ -5543,12 +5554,22 @@ mod tests {
         assert_eq!(file_zone(&s, 230), 1012);
         let s = EventStart { zone: 50, zone2: 0, ..Default::default() };
         assert_eq!(file_zone(&s, 50), 1000);
-        // Sheol: Gaol's conflux (0x1401064) names sub-area 1025, whose scripts are file 2025.
         assert_eq!(id_zone(0x0140_1064), Some(1025));
         assert_eq!(id_zone(0x156), None);
-        let s = EventStart { zone: 298, zone2: 298, event: 0x3e9, ..Default::default() };
-        assert_eq!(file_zone(&s, 1025), 2025);
         assert_eq!(dir_of(rad_of(200)), 200);
+    }
+
+    #[test]
+    fn event_zone_for_sub_areas() {
+        assert_eq!(event_zone_for(1025, [], None), (1025, None));
+        let prep = [0x0140_1064u32, 0x0140_1066];
+        assert_eq!(event_zone_for(298, prep, None), (1025, Some((298, 1025))));
+        // Ties go to the higher sub-area id.
+        let tie = [0x0140_0001u32, 0x0140_1001u32];
+        assert_eq!(event_zone_for(298, tie, None).0, 1025);
+        assert_eq!(event_zone_for(298, [], Some((298, 1025))), (1025, Some((298, 1025))));
+        assert_eq!(event_zone_for(298, [], Some((247, 1025))), (298, Some((247, 1025))));
+        assert_eq!(event_zone_for(247, [0x00f7_0001], None), (247, None));
     }
 
     fn view(id: u32, status: u8, busy: bool, hidden: bool, acting: bool) -> IdleView {
