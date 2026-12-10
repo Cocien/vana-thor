@@ -17,7 +17,11 @@ const PIN_FULL: &str = "16 pins: unpin one first";
 const WHITE: [u8; 4] = [0x80, 0x80, 0x80, 0x80];
 const YELLOW: [u8; 4] = [0x30, 0x78, 0x80, 0x80];
 const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
-const TABS: [&str; 9] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", "Camps"];
+#[cfg(feature = "dev-tools")]
+const CAMP_TAB_LABEL: &str = "Camps";
+#[cfg(not(feature = "dev-tools"))]
+const CAMP_TAB_LABEL: &str = "";
+const TABS: [&str; 9] = ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", CAMP_TAB_LABEL];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -2300,13 +2304,12 @@ impl Model {
         matched
     }
 
-    /// A tab change: every page's transient state reset, the prompt kept, Camps refreshed when it opens.
+    /// A tab change: every page's transient state reset, the prompt kept. Opening Camps does not send a list.
     fn change_tab(&mut self, t: u8, w: Option<&mut super::World>) {
         if t == super::thor_logic::GM_TAB && !self.gm_tab {
             return;
         }
         self.hits_stale = true;
-        let open_camps = t == super::thor_logic::CAMPS_TAB && self.tab != super::thor_logic::CAMPS_TAB;
         if self.tab == 4 && t != 4 {
             self.keep_ask();
         }
@@ -2335,9 +2338,7 @@ impl Model {
         if t != 5 {
             self.wiki_url = None;
         }
-        if open_camps {
-            self.refresh_camps(w);
-        }
+        let _ = w;
     }
 
     fn act(&mut self, kind: Kind, mut w: Option<&mut super::World>, span: &mut f32) {
@@ -2552,8 +2553,18 @@ impl Model {
                     super::gmtell::choose(world, None);
                 }
             }
-            Kind::Camp(id) => self.press_camp(w, id),
-            Kind::Spot(i, action) => self.press_spot(w, i, action),
+            Kind::Camp(id) => {
+                #[cfg(feature = "dev-tools")]
+                self.press_camp(w, id);
+                #[cfg(not(feature = "dev-tools"))]
+                let _ = (id, &mut w);
+            }
+            Kind::Spot(i, action) => {
+                #[cfg(feature = "dev-tools")]
+                self.press_spot(w, i, action);
+                #[cfg(not(feature = "dev-tools"))]
+                let _ = (i, action, &mut w);
+            }
             Kind::Pick(i) => self.pick_name(i),
             Kind::Cand(i) => {
                 if let Some(t) = self.cands.get(i as usize).cloned() {
@@ -3741,7 +3752,10 @@ impl Model {
             5 => self.wiki_page(gu, w, layout, external),
             super::thor_logic::CHAT_TAB => self.chat_page(gu, w, layout),
             super::thor_logic::GM_TAB => self.gm_page(gu, w, layout),
-            super::thor_logic::CAMPS_TAB => self.camps_page(gu, w, layout),
+            super::thor_logic::CAMPS_TAB => {
+                #[cfg(feature = "dev-tools")]
+                self.camps_page(gu, w, layout);
+            }
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -5279,8 +5293,13 @@ impl Model {
         if !super::thor_page::take_refresh(&mut self.refresh_wait, reply_ops, now) {
             return false;
         }
-        self.enqueue(&[super::thor_page::REFRESH.to_string()], false);
-        true
+        #[cfg(feature = "dev-tools")]
+        {
+            self.enqueue(&[super::thor_page::REFRESH.to_string()], false);
+            return true;
+        }
+        #[cfg(not(feature = "dev-tools"))]
+        false
     }
 
     /// Sends the next queued line once the chat gate will take it. Called every frame, including idle ones.
@@ -5288,10 +5307,6 @@ impl Model {
         let Some(world) = w else { return false };
         self.fire_refresh(&[], now);
         self.pump(world, now)
-    }
-
-    fn refresh_camps(&mut self, w: Option<&mut super::World>) {
-        self.send_lines(w, &[super::thor_page::REFRESH.to_string()], false);
     }
 
     fn press_gm(&mut self, w: Option<&mut super::World>, id: u8) {
@@ -5324,6 +5339,7 @@ impl Model {
         }
     }
 
+    #[cfg(feature = "dev-tools")]
     fn press_camp(&mut self, w: Option<&mut super::World>, id: u8) {
         let out = super::thor_page::press_camp(id, self.pending.clone(), self.camp_lo, self.camp_hi, &self.camp_name);
         self.camp_lo = out.lo;
@@ -5411,6 +5427,7 @@ impl Model {
         out
     }
 
+    #[cfg(feature = "dev-tools")]
     fn press_spot(&mut self, w: Option<&mut super::World>, slot: u8, action: u8) {
         let Some(spot) = super::thor_page::spot_by_slot(&self.spot_slots, &self.camp.spots, slot).cloned() else {
             return;
@@ -5844,6 +5861,7 @@ impl Model {
         cy + t + gap
     }
 
+    #[cfg(feature = "dev-tools")]
     fn camps_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         self.ensure_band(w);
         let body = layout.body;
@@ -5857,7 +5875,7 @@ impl Model {
         gu.parts().0.set_clip(Some(view));
         let scroll = self.scroll;
         let mut cy = 0.0_f32;
-        let band = format!("Levels {}–{}", self.camp_lo, self.camp_hi);
+        let band = format!("Levels {}-{}", self.camp_lo, self.camp_hi);
         // Camps works only on a server with the lsb-bots module: the note sits beside the band when it fits whole,
         // else on its own row below it (camp_buttons is told, so the buttons' hits move with it).
         let band = fit_label(gu, &band, view[2] - 8.0);
@@ -7637,7 +7655,7 @@ mod tests {
         assert_eq!(m.tab, thor_logic::CAMPS_TAB);
         assert_eq!(m.camp_name, "creek");
         assert_eq!(m.scroll, 0.0, "not GM's scroll");
-        assert_eq!(m.camp.status, "Commands send once you are in game.", "the refresh was asked for");
+        assert!(m.camp.status.is_empty(), "opening Camps does not send the list");
         assert!(m.hits_stale);
         // Asked on Camps: back where it was, as before (no second refresh, the scroll kept).
         let mut m = Model::new();
@@ -7658,6 +7676,7 @@ mod tests {
         assert_eq!((m.tab, m.scroll), (thor_logic::GM_TAB, 30.0));
     }
 
+    #[cfg(feature = "dev-tools")]
     #[test]
     fn a_spot_tap_in_a_stale_batch_lands() {
         let screen = [1240u32, 1080];
@@ -7698,6 +7717,7 @@ mod tests {
         assert!(matches!(m.hit([200.0, r[1] - 2.0]), Some(Kind::Item(0, 5))));
     }
 
+    #[cfg(feature = "dev-tools")]
     #[test]
     fn a_spot_button_keeps_the_id_it_was_drawn_with() {
         let mut m = Model::new();
@@ -7756,6 +7776,7 @@ mod tests {
         assert_eq!(m.reclaim_n, 1);
     }
 
+    #[cfg(feature = "dev-tools")]
     #[test]
     fn a_manual_refresh_clears_the_wait_and_only_the_actions_reply_fires_it() {
         let t0 = std::time::Instant::now();
@@ -9910,11 +9931,19 @@ mod tests {
     fn shoulders_follow_the_bars_and_can_leave_chat() {
         assert_eq!(shoulder(4, 11), thor_logic::CHAT_TAB, "Keyboard R1 is Chat");
         assert_eq!(shoulder(6, 11), 0, "the GM tab is off, so that page is not in the row");
-        assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), 0, "Camps R1 wraps to Map");
-        assert_eq!(shoulder(0, 8), thor_logic::CAMPS_TAB, "Map L1 is Camps");
         assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, 1, false), 5);
         assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, -1, false), 4);
-        assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::CAMPS_TAB, "GM R1 is Camps when the tab is on");
+        #[cfg(feature = "dev-tools")]
+        {
+            assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), 0, "Camps R1 wraps to Map");
+            assert_eq!(shoulder(0, 8), thor_logic::CAMPS_TAB, "Map L1 is Camps");
+            assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::CAMPS_TAB, "GM R1 is Camps when the tab is on");
+        }
+        #[cfg(not(feature = "dev-tools"))]
+        {
+            assert_eq!(shoulder(0, 8), 5, "Map L1 is Wiki");
+            assert_eq!(thor_logic::step_frame(6, 1, true), 0, "GM is the last tab");
+        }
         let mut m = Model::new();
         m.tab = thor_logic::CHAT_TAB;
         let mut span = 48.0;

@@ -29,8 +29,6 @@ The bottom screen has these tabs:
 | **Chat** | The chat log with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts, a find filter and Reply. |
 | **Wiki** | [BG-Wiki](https://www.bg-wiki.com/) in a page on this screen, with the quests and missions from your log as quick links. Ads and trackers are filtered out. BG-Wiki describes retail; your server can differ. |
 | **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. The tab is off until Companion settings → GM tab is on, including on an install that already used it. Zone, Spawn and Goto id pick by name when `gm-data.txt` is in the data folder (see Building); without it they still take an id. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. A server menu (`!menu`, `!quest`, `!mission`) opens on this screen while the companion is up. |
-| **Camps** | Mark, list and switch bot camp spots. **Needs a server running the [lsb-bots](https://github.com/lenonk/lsb-bots) module**: it sends `!botcamp` commands, which standard LandSandBoat does not have. |
-
 The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen, and are drawn
 like the game's own menus. Taps on the bottom screen stay there: they never move your character or reach the game.
 
@@ -39,8 +37,7 @@ like the game's own menus. Taps on the bottom screen stay there: they never move
 The top screen is the game; the bottom screen is the companion. These are from a Thor running 0.3.10.
 
 The **GM** tab is off until Companion settings → GM tab is turned on, including on an install that already used it.
-**Camps** is always shown today. That will change: **Camps** is a development tool and will be left out of public
-releases.
+**Camps** is not in this build. It is a development tool (see Building).
 
 <p align="center"><img src="docs/screenshots/thor/top.jpg" alt="Top screen: the game, with the character standing in Konschtat Highlands" width="70%"><br><sub>Top screen: the game itself, unchanged</sub></p>
 
@@ -159,6 +156,9 @@ falls back to the debug key. A build you sign yourself installs as a different a
 releases, so uninstall the official one first (which removes its settings).
 
 Host tests for the companion: `cargo test -p vana-client --lib --no-default-features thor`.
+
+The Camps tab is a development tool and is left out unless the crate is built with `--features dev-tools`.
+`release/build-android-apk.sh` does that only when `VANA_DEV_TOOLS=1`.
 
 The generated data files can be rebuilt with `tools/gen_nmcat.py` and `tools/gen_swipe_words.py --lsb <checkout>`;
 each needs LandSandBoat data passed on the command line (see `--help`). The GM tab's name lists are a separate

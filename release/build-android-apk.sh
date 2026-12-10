@@ -47,7 +47,11 @@ echo "Fetching dependencies..."
 cargo fetch --target aarch64-linux-android --locked
 
 echo "Building libvana_client.so (release, arm64, no pipewire)..."
-cargo ndk -t arm64-v8a rustc -p vana-client --lib --release --no-default-features --crate-type cdylib
+DEV_FEATURES=()
+if [[ "${VANA_DEV_TOOLS:-}" == 1 ]]; then
+  DEV_FEATURES=(--features dev-tools)
+fi
+cargo ndk -t arm64-v8a rustc -p vana-client --lib --release --no-default-features "${DEV_FEATURES[@]}" --crate-type cdylib
 
 SO="$ROOT/target/aarch64-linux-android/release/libvana_client.so"
 JNI="$ROOT/android/app/src/main/jniLibs/arm64-v8a"

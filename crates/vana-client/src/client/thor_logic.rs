@@ -31,14 +31,25 @@ pub fn chip_slop_px(density: f32) -> f32 {
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
 pub const BOTTOM_TABS: [u8; 5] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB];
 
-/// Bottom-row tabs. The GM tab is absent while its setting is off.
-pub fn bottom_tabs(gm: bool) -> Vec<u8> {
-    BOTTOM_TABS.iter().copied().filter(|&id| gm || id != GM_TAB).collect()
+fn tab_shown(id: u8, gm: bool) -> bool {
+    if id == GM_TAB && !gm {
+        return false;
+    }
+    #[cfg(not(feature = "dev-tools"))]
+    if id == CAMPS_TAB {
+        return false;
+    }
+    true
 }
 
-/// Menu order is the tab index order, without a hidden GM tab.
+/// Bottom-row tabs. The GM tab is absent while its setting is off. Camps is a dev-tools tab.
+pub fn bottom_tabs(gm: bool) -> Vec<u8> {
+    BOTTOM_TABS.iter().copied().filter(|&id| tab_shown(id, gm)).collect()
+}
+
+/// Menu order is the tab index order, without a hidden tab.
 pub fn menu_ids(gm: bool) -> Vec<u8> {
-    (0..TAB_COUNT as u8).filter(|&id| gm || id != GM_TAB).collect()
+    (0..TAB_COUNT as u8).filter(|&id| tab_shown(id, gm)).collect()
 }
 
 /// L1/R1 steps along the bars: top row left to right, then the bottom row. A tab that is not in the
@@ -2044,7 +2055,14 @@ mod tests {
         assert_eq!(step_frame(CHAT_TAB, 1, false), 5);
         assert_eq!(step_frame(CHAT_TAB, -1, false), 4);
         assert_eq!(step_frame(GM_TAB, 1, false), 0);
+        #[cfg(feature = "dev-tools")]
         assert_eq!(step_frame(GM_TAB, 1, true), CAMPS_TAB);
+        #[cfg(not(feature = "dev-tools"))]
+        {
+            assert_eq!(step_frame(GM_TAB, 1, true), 0);
+            assert!(!bottom_tabs(true).contains(&CAMPS_TAB));
+            assert!(!menu_ids(true).contains(&CAMPS_TAB));
+        }
         let wide = screen_layout([1920, 1080], 2.5);
         let row = bars_with(&wide, false);
         assert!(row.tabs.iter().all(|(id, _)| *id != GM_TAB));
@@ -2052,7 +2070,8 @@ mod tests {
         let phone = screen_layout([800, 480], 3.0);
         let menu = bars_with(&phone, false);
         assert!(menu.menu.iter().all(|(id, _)| *id != GM_TAB));
-        assert_eq!(menu.menu.len(), TAB_COUNT as usize - 1);
+        let hidden = 1 + usize::from(!cfg!(feature = "dev-tools"));
+        assert_eq!(menu.menu.len(), TAB_COUNT as usize - hidden);
     }
 
     #[test]

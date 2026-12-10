@@ -28,6 +28,8 @@ pipewire = ["cpal/pipewire"]
 # absolute path, VULKAN_SDK to the Vulkan headers' prefix (/usr on Linux) and clang. At run time the DLSS runtime
 # (the SDK's lib/<platform>/rel/nvngx_dlss.dll or libnvidia-ngx-dlss.so.310.9.1) sits beside the executable.
 dlss = ["dep:dlss_wgpu", "dep:uuid"]
+# The companion's Camps tab and the !botcamp lines it sends. Public builds leave it out.
+dev-tools = []
 
 [dependencies]
 anyhow = "1.0.104"

@@ -79,10 +79,24 @@ impl CampView {
 
 /// Open and Refresh. `near` is the command the page sends; it returns the closest spot.
 /// Current-zone camps. `near` returns only the closest spot, so the tab asks for `list`.
+#[cfg(feature = "dev-tools")]
 pub const REFRESH: &str = "!botcamp list --json";
 
 /// The Camps tab's label: `!botcamp` is not standard LandSandBoat; it needs the lsb-bots server module.
+#[cfg(feature = "dev-tools")]
 pub const CAMPS_NEEDS: &str = "Needs a server with the lsb-bots module (!botcamp)";
+
+fn line_is_refresh(line: &str) -> bool {
+    #[cfg(feature = "dev-tools")]
+    {
+        line.contains(REFRESH)
+    }
+    #[cfg(not(feature = "dev-tools"))]
+    {
+        let _ = line;
+        false
+    }
+}
 
 const RADIUS_MIN: i32 = 15;
 const RADIUS_MAX: i32 = 120;
@@ -302,6 +316,7 @@ fn clean_camp_name(text: &str) -> String {
     text.split_whitespace().filter(|w| *w != "--json").collect::<Vec<_>>().join(" ")
 }
 
+#[cfg(feature = "dev-tools")]
 pub fn cmd_add(lo: i32, hi: i32, name: &str) -> String {
     let (lo, hi) = step_band(lo, hi, false, 0);
     let name = clean_camp_name(name);
@@ -312,11 +327,13 @@ pub fn cmd_add(lo: i32, hi: i32, name: &str) -> String {
     }
 }
 
+#[cfg(feature = "dev-tools")]
 pub fn cmd_toggle(spot: &Spot) -> String {
     let verb = if spot.on { "off" } else { "on" };
     format!("!botcamp {verb} {} --json", spot.id)
 }
 
+#[cfg(feature = "dev-tools")]
 pub fn cmd_radius(spot: &Spot, dir: i32) -> Option<String> {
     let next = stepped_radius(spot.r, dir);
     if next == spot.r.round() as i32 {
@@ -325,6 +342,7 @@ pub fn cmd_radius(spot: &Spot, dir: i32) -> Option<String> {
     Some(format!("!botcamp radius {} {next} --json", spot.id))
 }
 
+#[cfg(feature = "dev-tools")]
 pub fn cmd_remove(id: &str) -> String {
     format!("!botcamp remove {id} --json")
 }
@@ -537,6 +555,7 @@ fn camp_base(lo: i32, hi: i32) -> CampOut {
 }
 
 /// Header buttons: 0 refresh, 1 mark, 2 lo −, 3 lo +, 4 hi −, 5 hi +, 6 name.
+#[cfg(feature = "dev-tools")]
 pub fn press_camp(id: u8, pending: Option<Pending>, lo: i32, hi: i32, name: &str) -> CampOut {
     let _ = pending;
     let mut out = camp_base(lo, hi);
@@ -575,6 +594,7 @@ pub fn press_camp(id: u8, pending: Option<Pending>, lo: i32, hi: i32, name: &str
 }
 
 /// 0 on/off, 1 radius −, 2 radius +, 3 remove.
+#[cfg(feature = "dev-tools")]
 pub fn press_spot(action: u8, spot: &Spot, pending: Option<Pending>) -> CampOut {
     let mut out = camp_base(0, 0);
     match action {
@@ -719,13 +739,13 @@ pub fn enqueue_says(queued: &mut Vec<PendingSay>, lines: &[String], listen: bool
     let mut cmds = Vec::new();
     let mut want_refresh = false;
     for line in lines {
-        if line == REFRESH {
+        if line_is_refresh(line) {
             want_refresh = true;
         } else {
             cmds.push(PendingSay { line: say_line(line), listen, tries: 0 });
         }
     }
-    if queued.last().is_some_and(|l| l.line.contains(REFRESH)) {
+    if queued.last().is_some_and(|l| line_is_refresh(&l.line)) {
         let at = queued.len() - 1;
         for (i, line) in cmds.into_iter().enumerate() {
             queued.insert(at + i, line);
@@ -733,6 +753,7 @@ pub fn enqueue_says(queued: &mut Vec<PendingSay>, lines: &[String], listen: bool
     } else {
         queued.extend(cmds);
         if want_refresh {
+            #[cfg(feature = "dev-tools")]
             queued.push(PendingSay { line: say_line(REFRESH), listen: false, tries: 0 });
         }
     }
@@ -754,7 +775,7 @@ pub fn couldnt_send(line: &str) -> String {
 pub fn on_say(line: &str, listen: bool, tries: u8, said: Said) -> SayStep {
     let done = SayStep { dequeue: true, sent: false, fresh: false, arm: false, retry: false, give_up: false };
     match said {
-        Said::Sent => SayStep { sent: true, fresh: line.contains(REFRESH), arm: listen, ..done },
+        Said::Sent => SayStep { sent: true, fresh: line_is_refresh(line), arm: listen, ..done },
         Said::Handled => done,
         Said::Blocked => SayStep { give_up: true, ..done },
         Said::Full if tries >= SAY_RETRIES => SayStep { give_up: true, ..done },
@@ -765,12 +786,20 @@ pub fn on_say(line: &str, listen: bool, tries: u8, said: Said) -> SayStep {
 /// The op of a `!botcamp` command other than the list itself (`add`, `on`, `off`, `radius`,
 /// `remove`). The server tags its replies with that op. Sending one arms a single later refresh.
 pub fn camp_action(line: &str) -> Option<String> {
-    let body = say_body(line);
-    if body == REFRESH {
+    #[cfg(not(feature = "dev-tools"))]
+    {
+        let _ = line;
         return None;
     }
-    let op = body.strip_prefix("!botcamp ")?.split_whitespace().next()?.to_ascii_lowercase();
-    if op == "list" || op == "near" { None } else { Some(op) }
+    #[cfg(feature = "dev-tools")]
+    {
+        let body = say_body(line);
+        if body == REFRESH {
+            return None;
+        }
+        let op = body.strip_prefix("!botcamp ")?.split_whitespace().next()?.to_ascii_lowercase();
+        if op == "list" || op == "near" { None } else { Some(op) }
+    }
 }
 
 /// When the follow-up list is due if no reply to the action arrives first, and that action's op.
@@ -1254,6 +1283,7 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
+    #[cfg(feature = "dev-tools")]
     #[test]
     fn camps_label_names_the_server_module_its_commands_need() {
         assert!(CAMPS_NEEDS.contains("lsb-bots"));
@@ -1436,7 +1466,7 @@ mod tests {
         assert!(hidden.is_empty());
         assert_eq!(kept, said);
         assert!(hide_from_log(SPOT));
-        assert!(!hide_from_log("Alice : !botcamp list --json"));
+        assert!(!hide_from_log("Alice : !pos"));
         assert!(!hide_from_log("BC hello"), "BC plus ordinary text is not a wire line");
         assert!(hide_from_log("BC {not json"), "a cut that does not parse still stays out of the log");
         // Name is last, so a 150-byte cut keeps bots and shortens the name.
@@ -1506,30 +1536,36 @@ mod tests {
 
     #[test]
     fn every_button_builds_the_chat_line() {
-        assert_eq!(press_camp(0, None, 18, 22, "").lines, vec![REFRESH]);
-        let marked = press_camp(1, None, 18, 22, "creek");
-        assert_eq!(marked.lines, vec!["!botcamp add 18 22 creek --json".to_string()]);
-        assert!(marked.fresh, "the list follows the BC reply, it is not sent with the add");
-        assert_eq!(press_camp(1, None, 18, 22, "").lines[0], "!botcamp add 18 22 --json");
-        assert_eq!(press_camp(1, None, 18, 22, "creek --json camp").lines[0], "!botcamp add 18 22 creek camp --json");
+        #[cfg(feature = "dev-tools")]
+        {
+            assert_eq!(press_camp(0, None, 18, 22, "").lines, vec![REFRESH]);
+            let marked = press_camp(1, None, 18, 22, "creek");
+            assert_eq!(marked.lines, vec!["!botcamp add 18 22 creek --json".to_string()]);
+            assert!(marked.fresh, "the list follows the BC reply, it is not sent with the add");
+            assert_eq!(press_camp(1, None, 18, 22, "").lines[0], "!botcamp add 18 22 --json");
+            assert_eq!(
+                press_camp(1, None, 18, 22, "creek --json camp").lines[0],
+                "!botcamp add 18 22 creek camp --json"
+            );
 
-        let on = sample_spot(true, 40.0);
-        let toggle = press_spot(0, &on, None);
-        assert_eq!(toggle.lines, vec!["!botcamp off gm-3 --json".to_string()]);
-        assert!(toggle.fresh);
-        let off = sample_spot(false, 40.0);
-        assert_eq!(press_spot(0, &off, None).lines[0], "!botcamp on gm-3 --json");
-        assert_eq!(press_spot(2, &on, None).lines[0], "!botcamp radius gm-3 45 --json");
-        assert_eq!(press_spot(1, &on, None).lines[0], "!botcamp radius gm-3 35 --json");
-        assert!(press_spot(1, &sample_spot(true, 15.0), None).lines.is_empty(), "15 yalms is the floor");
-        assert_eq!(press_spot(2, &sample_spot(true, 118.0), None).lines[0], "!botcamp radius gm-3 120 --json");
+            let on = sample_spot(true, 40.0);
+            let toggle = press_spot(0, &on, None);
+            assert_eq!(toggle.lines, vec!["!botcamp off gm-3 --json".to_string()]);
+            assert!(toggle.fresh);
+            let off = sample_spot(false, 40.0);
+            assert_eq!(press_spot(0, &off, None).lines[0], "!botcamp on gm-3 --json");
+            assert_eq!(press_spot(2, &on, None).lines[0], "!botcamp radius gm-3 45 --json");
+            assert_eq!(press_spot(1, &on, None).lines[0], "!botcamp radius gm-3 35 --json");
+            assert!(press_spot(1, &sample_spot(true, 15.0), None).lines.is_empty(), "15 yalms is the floor");
+            assert_eq!(press_spot(2, &sample_spot(true, 118.0), None).lines[0], "!botcamp radius gm-3 120 --json");
 
-        let armed = press_spot(3, &on, None);
-        assert!(armed.lines.is_empty());
-        assert_eq!(armed.pending, Some(Pending::Remove("gm-3".into())));
-        let gone = press_spot(3, &on, armed.pending);
-        assert_eq!(gone.lines[0], "!botcamp remove gm-3 --json");
-        assert!(gone.fresh);
+            let armed = press_spot(3, &on, None);
+            assert!(armed.lines.is_empty());
+            assert_eq!(armed.pending, Some(Pending::Remove("gm-3".into())));
+            let gone = press_spot(3, &on, armed.pending);
+            assert_eq!(gone.lines[0], "!botcamp remove gm-3 --json");
+            assert!(gone.fresh);
+        }
 
         assert_eq!(press_gm(0, None, 50, 0).line.as_deref(), Some("!pos"));
         assert_eq!(press_gm(1, None, 50, 0).line.as_deref(), Some("!time"));
@@ -1560,9 +1596,12 @@ mod tests {
         assert_eq!(weather.weather, 19);
         assert!(weather.line.is_none(), "stepping the id does not change the zone");
 
-        let (now, later) = paced(&press_camp(1, None, 18, 22, "creek").lines);
-        assert_eq!(now.as_deref(), Some("/say !botcamp add 18 22 creek --json"));
-        assert!(later.is_none(), "the list is not the next packet");
+        #[cfg(feature = "dev-tools")]
+        {
+            let (now, later) = paced(&press_camp(1, None, 18, 22, "creek").lines);
+            assert_eq!(now.as_deref(), Some("/say !botcamp add 18 22 creek --json"));
+            assert!(later.is_none(), "the list is not the next packet");
+        }
         assert_eq!(paced(&["!pos".into()]).0.as_deref(), Some("/say !pos"));
         assert!(paced(&["!pos".into()]).1.is_none());
     }
@@ -1602,14 +1641,17 @@ mod tests {
         assert_eq!(press_gm(14, weather.pending, 50, 2).line.as_deref(), Some("!setweather 2"));
         assert!(press_gm(14, Some(Pending::Weather(1)), 50, 2).line.is_none(), "the id changed");
 
-        let spot = sample_spot(true, 40.0);
-        let once = press_spot(3, &spot, None);
-        assert!(once.lines.is_empty());
-        let twice = press_spot(3, &spot, once.pending.clone());
-        assert_eq!(twice.lines[0], "!botcamp remove gm-3 --json");
-        let elsewhere = press_camp(0, once.pending, 1, 3, "");
-        assert!(elsewhere.pending.is_none());
-        assert_eq!(elsewhere.lines, vec![REFRESH]);
+        #[cfg(feature = "dev-tools")]
+        {
+            let spot = sample_spot(true, 40.0);
+            let once = press_spot(3, &spot, None);
+            assert!(once.lines.is_empty());
+            let twice = press_spot(3, &spot, once.pending.clone());
+            assert_eq!(twice.lines[0], "!botcamp remove gm-3 --json");
+            let elsewhere = press_camp(0, once.pending, 1, 3, "");
+            assert!(elsewhere.pending.is_none());
+            assert_eq!(elsewhere.lines, vec![REFRESH]);
+        }
     }
 
     #[test]
@@ -1653,13 +1695,11 @@ mod tests {
     #[test]
     fn a_full_gate_retries_then_drops_and_blocked_or_handled_lines_never_retry() {
         let mut q = Vec::new();
-        enqueue_says(&mut q, &["!pos".into(), REFRESH.into()], true);
-        assert_eq!(q.len(), 2);
+        enqueue_says(&mut q, &["!pos".into()], true);
+        assert_eq!(q.len(), 1);
         assert!(q[0].listen);
         assert_eq!(q[0].tries, 0);
         assert!(q[0].line.starts_with("/say !pos"));
-        assert!(!q[1].listen);
-        assert!(q[1].line.contains(REFRESH));
         // A full gate leaves the line. The first three still retry; the fourth drops it.
         let held = on_say(&q[0].line, q[0].listen, 0, Said::Full);
         assert!(held.retry && !held.dequeue && !held.sent && !held.fresh && !held.arm && !held.give_up);
@@ -1670,28 +1710,40 @@ mod tests {
         assert_eq!(couldnt_send(&q[0].line), "Couldn't send: !pos");
         let sent = on_say(&q[0].line, q[0].listen, 0, Said::Sent);
         assert!(sent.dequeue && sent.sent && sent.arm && !sent.fresh && !sent.retry && !sent.give_up);
-        let list = on_say(&q[1].line, q[1].listen, 0, Said::Sent);
-        assert!(list.dequeue && list.fresh && !list.arm);
-        let full_list = on_say(&q[1].line, false, 0, Said::Full);
-        assert!(!full_list.fresh && full_list.retry, "a refresh that did not go out does not wipe the spots");
+        #[cfg(feature = "dev-tools")]
+        {
+            let mut listed = Vec::new();
+            enqueue_says(&mut listed, &[REFRESH.into()], false);
+            let list = on_say(&listed[0].line, listed[0].listen, 0, Said::Sent);
+            assert!(list.dequeue && list.fresh && !list.arm);
+            let full_list = on_say(&listed[0].line, false, 0, Said::Full);
+            assert!(!full_list.fresh && full_list.retry, "a refresh that did not go out does not wipe the spots");
+        }
         // A filter that blocks the line: gone at once with 'Couldn't send', no retries.
         let blocked = on_say(&q[0].line, true, 0, Said::Blocked);
         assert!(blocked.dequeue && blocked.give_up && !blocked.retry && !blocked.sent && !blocked.arm);
         // A mod that took the line acted on it: done, no retry, no error, no GM window, no refresh.
         let handled = on_say(&q[0].line, true, 0, Said::Handled);
         assert!(handled.dequeue && !handled.give_up && !handled.retry && !handled.sent && !handled.arm);
-        let handled_list = on_say(&q[1].line, false, 0, Said::Handled);
-        assert!(!handled_list.fresh, "a list a mod took never reached the server");
+        #[cfg(feature = "dev-tools")]
+        {
+            let handled_list = on_say(&say_line(REFRESH), false, 0, Said::Handled);
+            assert!(!handled_list.fresh, "a list a mod took never reached the server");
+        }
         assert_eq!(say_body("/say !pos"), "!pos");
         assert!(!pump_open(true, true, false), "a sub-target prompt refuses the say");
         assert!(pump_open(true, false, false));
         assert!(!pump_open(true, false, true), "an open chat line holds the queue");
         assert!(!pump_open(false, false, false));
         // A second command waits in front of a refresh that is still queued.
-        enqueue_says(&mut q, &["!hide".into()], true);
-        assert_eq!(q.len(), 3);
-        assert!(q[1].line.contains("!hide"));
-        assert!(q[2].line.contains(REFRESH));
+        #[cfg(feature = "dev-tools")]
+        {
+            let mut q = vec![PendingSay { line: say_line(REFRESH), listen: false, tries: 0 }];
+            enqueue_says(&mut q, &["!hide".into()], true);
+            assert_eq!(q.len(), 2);
+            assert!(q[0].line.contains("!hide"));
+            assert!(q[1].line.contains(REFRESH));
+        }
     }
 
     #[test]
@@ -1728,6 +1780,7 @@ mod tests {
         assert_eq!(take_chat_gate(), Some(true));
     }
 
+    #[cfg(feature = "dev-tools")]
     #[test]
     fn a_camp_action_refreshes_once_after_its_own_reply_or_three_seconds() {
         let on = sample_spot(true, 40.0);
