@@ -1,11 +1,11 @@
 //! The desktop binary links this crate as an rlib and calls [`entry`]. Android's APK build turns
 //! the same crate into `libvana_client.so` (`NativeActivity`'s `android.app.lib_name`).
 
+mod actorshot;
 #[cfg(target_os = "android")]
 mod android_fs;
 #[cfg(target_os = "android")]
 mod android_log;
-mod actorshot;
 mod audio;
 mod cabx;
 mod client;

@@ -2235,11 +2235,13 @@ impl SettingsUi {
                     return name.1.to_string();
                 }
                 match cur {
-                    [0, _] | [_, 0] => if cfg!(target_os = "android") && k == Sizes::Background {
-                        "100%".into()
-                    } else {
-                        "Window".into()
-                    },
+                    [0, _] | [_, 0] => {
+                        if cfg!(target_os = "android") && k == Sizes::Background {
+                            "100%".into()
+                        } else {
+                            "Window".into()
+                        }
+                    }
                     [x, y] => format!("{x}x{y}"),
                 }
             }
@@ -3033,10 +3035,7 @@ fn range(r: &Row) -> bool {
 /// A row the modern pages draw as a dropdown however few its choices: sizes, the machine's monitors and graphics
 /// cards, the upscalers, UI Setup's saved setups.
 fn listed(r: &Row) -> bool {
-    matches!(
-        r.val,
-        Val::Size(..) | Val::Monitor | Val::Gpu | Val::Upscaler | Val::ResetPlaces | Val::ModernTheme
-    )
+    matches!(r.val, Val::Size(..) | Val::Monitor | Val::Gpu | Val::Upscaler | Val::ResetPlaces | Val::ModernTheme)
 }
 
 impl SettingsUi {
@@ -3831,17 +3830,9 @@ mod tests {
             assert_eq!(kind(&ui, l), "slider", "{l}");
         }
         assert!(ui.item("Music Volume").is_none() && ui.item("World Effects Volume").is_some());
-        for l in [
-            "Resolution",
-            "Monitor",
-            "GPU",
-            "Upscaling",
-            "UI Setup",
-            "Background",
-            "Menu Size",
-            "Frame Limit",
-            "Theme",
-        ] {
+        for l in
+            ["Resolution", "Monitor", "GPU", "Upscaling", "UI Setup", "Background", "Menu Size", "Frame Limit", "Theme"]
+        {
             assert_eq!(kind(&ui, l), "dropdown", "{l}");
         }
         for l in ["Window Mode", "Draw Distance", "Anisotropic Filtering", "Mouse Camera Speed", "3D Aspect", "Sound"] {

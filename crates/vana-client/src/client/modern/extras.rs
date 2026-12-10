@@ -1940,6 +1940,7 @@ mod tests {
                     scan_kinds: &mut 7,
                     this: Default::default(),
                     rooms: Default::default(),
+                    party_rows: Vec::new(),
                     retail: Default::default(),
                     focus: None,
                     hidden: Vec::new(),
@@ -1979,7 +1980,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod edge_layout_tests {
     use super::super::{Layout, Modern, Panels, Place};
     use super::*;
     use crate::client::egui_pass;
@@ -2039,11 +2040,14 @@ mod tests {
                         placed: Default::default(),
                         opacity: Default::default(),
                         party_rows: Vec::new(),
+                        editing: false,
+                        fixed: Default::default(),
+                        edges: Default::default(),
                     };
                     for k in 0..saved.len() {
                         let key = format!("edge{k}");
                         // A map 900 points square, as a resize on the large screen leaves it.
-                        edge_window(&mut p, &key, 930.0, false, false, "Map", |ui, _, _| {
+                        edge_window(&mut p, &key, 930.0, false, false, "Map", |ui, _, _, _| {
                             let d = ui.available_width();
                             ui.allocate_exact_size(
                                 vec2(d, d.min(ui.ctx().content_rect().height() * 0.7)),
