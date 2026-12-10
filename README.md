@@ -82,7 +82,8 @@ described in the upstream README):
 - The **update check** (on by default; Config → Screen → Update check): at most once a day, one request to GitHub's
   public API for this repository's release list (`api.github.com/repos/Cocien/vana-thor/releases`). It carries no
   account, token or device detail, only what any web request shows (your IP address and the client's user agent,
-  `vana-client/<version>`). If it fails, nothing happens.
+  `vana-client/<version>`). A new install first asks five minutes after the title screen has come up, so the switch
+  can be turned off before anything is sent. A check that fails is tried again an hour later, a few times.
 - The **Wiki** tab loads BG-Wiki live (www.bg-wiki.com and the sites its pages load from), only while the tab is
   open; the page is paused when you leave the tab or switch the second screen off.
 - **Handwriting** (beta, off by default): when it is on and you first open Write, the recognition model is downloaded

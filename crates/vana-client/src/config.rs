@@ -703,14 +703,20 @@ pub struct Config {
     /// them either way. Default off.
     #[serde(default)]
     pub thor_update_prerelease: bool,
-    /// When the update check last asked (Unix seconds; 0 never).
+    /// When the update check last asked (Unix seconds; 0 never), and how many requests have failed since an answer
+    /// (a failed one is tried again an hour later, a few times).
     #[serde(default)]
     pub thor_update_last: u64,
-    /// The newer release the last check found (its tag and title; empty: none), shown until it is installed.
+    #[serde(default)]
+    pub thor_update_fails: u8,
+    /// The newer release the last check found (its tag and title; empty: none), shown until it is installed, and
+    /// whether it was a pre-release (GitHub's flag), so turning Test builds off withdraws it.
     #[serde(default)]
     pub thor_update_tag: String,
     #[serde(default)]
     pub thor_update_title: String,
+    #[serde(default)]
+    pub thor_update_tag_pre: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -1199,8 +1205,10 @@ impl Default for Config {
             thor_update_check: true,
             thor_update_prerelease: false,
             thor_update_last: 0,
+            thor_update_fails: 0,
             thor_update_tag: String::new(),
             thor_update_title: String::new(),
+            thor_update_tag_pre: false,
             gpu: String::new(),
             software_gpu_seen: false,
             low_spec_seen: false,

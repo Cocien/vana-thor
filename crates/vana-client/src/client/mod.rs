@@ -21540,7 +21540,9 @@ impl App {
             let Some(gfx) = gfx.as_mut() else { return };
             thor::after_frame(phase, cfg, gfx, game_ui.as_mut(), main_up)
         };
-        thor_update::tick(&mut self.cfg, self.updates.as_ref());
+        // Not before the title screen can draw: the first-start window is over and Config is reachable.
+        let at_title = self.first_run.is_none() && self.game_ui.is_some() && self.opening.is_none();
+        thor_update::tick(&mut self.cfg, self.updates.as_ref(), at_title);
         if !main_up && let Some(due) = due {
             self.next_frame = Some(due);
         }

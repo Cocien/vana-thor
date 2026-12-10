@@ -855,7 +855,7 @@ impl UpdateUi {
                         if cfg!(target_os = "android") { "vana-thor" } else { "vana-client" },
                         match &s.client {
                             Client::Available(Release { tag, page: Some(title), .. }) => {
-                                format!("{} to {tag}: {title}", running_client_version())
+                                super::thor_update::row(&running_client_version(), tag, title)
                             }
                             Client::Available(r) => {
                                 format!("{} to {} ({:.1} MB)", running_client_version(), r.tag, r.size as f64 / 1e6)
