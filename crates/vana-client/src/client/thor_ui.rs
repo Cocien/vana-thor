@@ -4000,13 +4000,13 @@ impl Model {
         if w.is_none() {
             self.watch_map(gu, "");
             gu.companion_text("The map is here once you are in game.", area[0] + 4.0, area[1] + 4.0, 0, WHITE);
-            self.zoom_controls(gu, &placed, span);
+            self.zoom_controls(gu, &placed, span, false);
             return;
         }
         let Some(map) = map else {
             self.watch_map(gu, "");
             gu.companion_text("No map for this area.", area[0] + 4.0, area[1] + 4.0, 0, WHITE);
-            self.zoom_controls(gu, &placed, span);
+            self.zoom_controls(gu, &placed, span, false);
             return;
         };
         self.watch_map(gu, map.name);
@@ -4083,16 +4083,19 @@ impl Model {
             let (b, _, _, _) = gu.parts();
             b.set_clip(None);
         }
-        self.zoom_controls(gu, &placed, span);
+        self.zoom_controls(gu, &placed, span, true);
     }
 
-    fn zoom_controls(&mut self, gu: &mut GameUi, placed: &thor_logic::MapLayout, span: f32) {
+    fn zoom_controls(&mut self, gu: &mut GameUi, placed: &thor_logic::MapLayout, span: f32, show_label: bool) {
         // Retail zoom is a factor of the whole map (fit = ×1, closest = ×4), not a raw pixel span.
         self.button(gu, placed.zoom[0], "−", Kind::Zoom(-1));
         self.button(gu, placed.zoom[1], "+", Kind::Zoom(1));
-        let label = format!("×{:.1}", 512.0 / span.max(1.0));
         let map = placed.map;
-        gu.companion_text(&label, map[0] + 4.0, map[1] + 4.0, 0, WHITE);
+        // The factor sits where the empty-map message is drawn. Leave that message alone until a map exists.
+        if show_label {
+            let label = format!("×{:.1}", 512.0 / span.max(1.0));
+            gu.companion_text(&label, map[0] + 4.0, map[1] + 4.0, 0, WHITE);
+        }
         for (i, r) in placed.filters.iter().enumerate() {
             let on = self.filters & (1 << i) != 0;
             self.key_face(gu, *r, FILTERS[i], Kind::Filter(i as u8), if on { YELLOW } else { GREY });
