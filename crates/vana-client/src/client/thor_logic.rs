@@ -1915,6 +1915,63 @@ pub fn scan_fresh(age: std::time::Duration) -> bool {
 /// Extra seconds a list stays drawn past [`SCAN_TTL_SECS`] (the next scan's round trip).
 pub const SCAN_GRACE_SECS: u64 = 6; // Covers a slow mobile round trip plus a late IDLE frame
 
+/// The GM picker's list, its footer, and the search keyboard under them.
+pub struct PickerSplit {
+    /// Height 0 when the monster list is not showing a zone button.
+    pub zone: [f32; 4],
+    pub list: [f32; 4],
+    pub back: [f32; 4],
+    pub fallback: [f32; 4],
+    pub keys: [f32; 4],
+}
+
+pub fn picker_split(body: [f32; 4], target: f32, gap: f32, zone_button: bool) -> PickerSplit {
+    let t = target.max(1.0);
+    let zone_h = if zone_button { t } else { 0.0 };
+    let zone_gap = if zone_button { gap } else { 0.0 };
+    let min_keys = t * 3.0;
+    let chrome = zone_h + zone_gap + t + gap + t;
+    let keys_h = (body[3] * 0.46).clamp(min_keys, (body[3] - chrome).max(min_keys)).min(body[3].max(1.0));
+    let keys = [body[0], body[1] + body[3] - keys_h, body[2], keys_h];
+    let zone = [body[0], body[1], body[2], zone_h];
+    let foot_y = (keys[1] - gap - t).max(body[1]);
+    let list_y = body[1] + zone_h + zone_gap;
+    let list_h = (foot_y - gap - list_y).max(1.0);
+    let half = ((body[2] - gap) / 2.0).max(1.0);
+    PickerSplit {
+        zone,
+        list: [body[0], list_y, body[2], list_h],
+        back: [body[0], foot_y, half, t],
+        fallback: [body[0] + half + gap, foot_y, half, t],
+        keys,
+    }
+}
+
+/// A server custom menu on the companion: a title, one row per option, and Back.
+pub struct MenuSplit {
+    pub title: [f32; 4],
+    pub rows: Vec<[f32; 4]>,
+    pub back: [f32; 4],
+}
+
+pub fn menu_split(body: [f32; 4], target: f32, gap: f32, options: usize) -> MenuSplit {
+    let t = target.max(1.0);
+    let back = [body[0], (body[1] + body[3] - t).max(body[1]), body[2], t.min(body[3]).max(1.0)];
+    let title = [body[0], body[1], body[2], t.min(body[3]).max(1.0)];
+    let list_y = title[1] + title[3] + gap;
+    let list_h = (back[1] - gap - list_y).max(0.0);
+    let mut rows = Vec::new();
+    let mut y = list_y;
+    for _ in 0..options {
+        if y + t > list_y + list_h + 0.4 {
+            break;
+        }
+        rows.push([body[0], y, body[2], (t - 1.0).max(1.0)]);
+        y += t + gap;
+    }
+    MenuSplit { title, rows, back }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1959,6 +2016,19 @@ mod tests {
         }
         out.push(max);
         out
+    }
+
+    #[test]
+    fn a_custom_menu_is_a_row_per_option_and_back() {
+        let menu = menu_split([0.0, 0.0, 400.0, 600.0], 40.0, 4.0, 3);
+        assert_eq!(menu.rows.len(), 3);
+        assert!(menu.back[3] >= 40.0);
+        assert!(menu.rows[0][1] >= menu.title[1] + menu.title[3]);
+        let split = picker_split([0.0, 0.0, 400.0, 800.0], 40.0, 4.0, true);
+        assert!(split.zone[3] >= 40.0);
+        assert!(split.list[3] > 40.0);
+        assert!(split.keys[3] > 40.0);
+        assert!(split.fallback[0] > split.back[0]);
     }
 
     #[test]

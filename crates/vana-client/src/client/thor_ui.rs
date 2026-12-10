@@ -164,6 +164,18 @@ enum Kind {
     Spot(u8, u8),
     /// A recent name on the GM page.
     Pick(u8),
+    /// One row of a GM picker. The index is into the filtered list.
+    GmRow(u16),
+    /// "Type an id" or "Type a name" under a picker.
+    GmFallback,
+    /// The monster picker's zone button.
+    GmZone,
+    /// Leave the picker, or return from the zone list to the monsters.
+    GmBack,
+    /// One row of a server custom menu on the companion.
+    MenuPick(u8),
+    /// Cancel that menu (the same answer as Escape on the top screen).
+    MenuBack,
 }
 
 /// The row under a long-pressed chip. Nothing is edited or pinned until a button is tapped.
@@ -421,6 +433,12 @@ pub struct Model {
     pending: Option<super::thor_page::Pending>,
     ask: Option<super::thor_page::Ask>,
     ask_text: String,
+    /// Zone the monster picker lists. Set from the zone you are in when Spawn or Goto id opens.
+    mob_zone: u16,
+    /// The open monster picker sends `!spawnmob` (else `!gotoid`).
+    mob_spawn: bool,
+    /// The zone list is choosing `mob_zone`, not sending `!zone`.
+    zone_for_mob: bool,
     /// The tab the open prompt was asked from (a prompt over a prompt keeps the first one's).
     ask_from: u8,
     page_max: f32,
@@ -504,6 +522,18 @@ fn line_fits(world: &mut super::World, text: &str) -> bool {
 
 /// Camps/GM status while a queued say waits for the player to finish their chat line.
 const WAIT_TYPING: &str = "Waiting: chat line open";
+
+enum PickAct {
+    Zone(u16),
+    Mob { spawn: bool, id: u32 },
+    Name { bring: bool, name: String },
+}
+
+struct PickChoice {
+    label: String,
+    nm: bool,
+    act: PickAct,
+}
 
 impl Model {
     pub const fn new() -> Self {
@@ -652,6 +682,9 @@ impl Model {
             pending: None,
             ask: None,
             ask_text: String::new(),
+            mob_zone: 0,
+            mob_spawn: false,
+            zone_for_mob: false,
             ask_from: super::thor_logic::GM_TAB,
             page_max: 0.0,
             queued: Vec::new(),
@@ -713,6 +746,14 @@ impl Model {
         h ^= self.ask_text.len() as u64 ^ self.camp_name.len() as u64;
         h ^= self.camp_lo as u64 ^ (self.camp_hi as u64) << 8;
         h ^= (self.pending.is_some() as u64) ^ (self.ask.is_some() as u64) << 1;
+        h ^= self.mob_zone as u64 ^ (self.zone_for_mob as u64) << 20 ^ (self.mob_spawn as u64) << 21;
+        h ^= match self.ask {
+            Some(super::thor_page::Ask::Zones) => 3,
+            Some(super::thor_page::Ask::Mobs { spawn }) => 4 + u64::from(spawn),
+            Some(super::thor_page::Ask::Names { bring }) => 6 + u64::from(bring),
+            Some(_) => 1,
+            None => 0,
+        };
         for (i, s) in self.camp.spots.iter().enumerate().take(12) {
             let mut idh = 0u64;
             for b in s.id.bytes() {
@@ -1749,7 +1790,7 @@ impl Model {
     }
 
     fn key_kind_at(&self, layout: &thor_logic::ScreenLayout, index: u16) -> Option<Kind> {
-        let (area, search) = if self.finding() {
+        let (mut area, mut search) = if self.finding() {
             (super::thor_chat::find_keys(layout.body, layout.target), true)
         } else if self.tab == 5 && self.search_on {
             let wiki = thor_logic::wiki_layout(layout, self.links.len(), true, false);
@@ -1759,6 +1800,11 @@ impl Model {
         } else {
             (layout.body, false)
         };
+        if self.picker_open() {
+            let split = thor_logic::picker_split(area, layout.target, layout.gap, self.show_zone_button());
+            area = split.keys;
+            search = true;
+        }
         let chips = if search { 0 } else { self.pins.len() + self.recent.len() };
         let placed = thor_logic::keys_layout(layout, area, search, self.sym, chips);
         let (id, _) = placed.keys.get(index as usize)?;
@@ -1779,6 +1825,8 @@ impl Model {
         if self.help.is_none() {
             if self.tab == 2 && matches!(self.press, Some(Kind::List)) {
                 self.party_scroll = (self.party_scroll - dy).clamp(0.0, self.party_max);
+            } else if self.picker_open() && matches!(self.press, Some(Kind::List)) {
+                self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
             } else if matches!(self.tab, super::thor_logic::GM_TAB | super::thor_logic::CAMPS_TAB)
                 && matches!(self.press, None | Some(Kind::List))
             {
@@ -1959,12 +2007,19 @@ impl Model {
 
     /// Painted hits, or the layout this batch has already changed.
     fn resolve(&mut self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
+        let layout = thor_logic::screen_layout(screen, self.density);
+        if let Some(k) = self.menu_touch(p, &layout, w) {
+            return Some(k);
+        }
         if self.hits_stale { self.fresh_hit(p, screen, w) } else { self.hit(p) }
     }
 
     /// Keys and controls from the current tab, shift, and symbol layer. Not the last paint.
     fn fresh_hit(&mut self, p: [f32; 2], screen: [u32; 2], w: Option<&super::World>) -> Option<Kind> {
         let layout = thor_logic::screen_layout(screen, self.density);
+        if self.tab == 4 && self.picker_open() {
+            return self.picker_touch(p, &layout, w);
+        }
         let mut page = self.focus_in();
         // Item rows are counted at paint. A tab in this batch has not painted, so read the inventory.
         if self.tab == 3
@@ -2277,7 +2332,7 @@ impl Model {
         }
     }
 
-    fn act(&mut self, kind: Kind, w: Option<&mut super::World>, span: &mut f32) {
+    fn act(&mut self, kind: Kind, mut w: Option<&mut super::World>, span: &mut f32) {
         // The row is only its own buttons. A key, a chip tap, or a pad confirm dismisses it.
         if !is_chip_button(kind) {
             self.close_chip_menu();
@@ -2470,6 +2525,25 @@ impl Model {
             Kind::Clear => self.clear_ink(),
             Kind::Swipe(i) => self.replace_swipe(w, i),
             Kind::Gm(id) => self.press_gm(w, id),
+            Kind::GmRow(i) => {
+                let _ = self.choose_pick(w, i as usize);
+            }
+            Kind::GmFallback => self.picker_fallback(),
+            Kind::GmZone => self.open_zone_for_mobs(),
+            Kind::GmBack => self.picker_back(),
+            Kind::MenuPick(i) => {
+                if let Some(world) = w.as_deref_mut() {
+                    let n = world.gmtell.open.as_ref().map(|p| p.options.len()).unwrap_or(0);
+                    if (i as usize) < n {
+                        super::gmtell::choose(world, Some(i as usize));
+                    }
+                }
+            }
+            Kind::MenuBack => {
+                if let Some(world) = w.as_deref_mut() {
+                    super::gmtell::choose(world, None);
+                }
+            }
             Kind::Camp(id) => self.press_camp(w, id),
             Kind::Spot(i, action) => self.press_spot(w, i, action),
             Kind::Pick(i) => self.pick_name(i),
@@ -3342,6 +3416,15 @@ impl Model {
     }
 
     fn enter(&mut self, mut w: Option<&mut super::World>) {
+        if self.ask.is_some_and(super::thor_page::picker_ask) {
+            if self.ask_ink_pending() {
+                self.ink_note = self.hold_note();
+                return;
+            }
+            self.take_ink_for_ask();
+            let _ = self.choose_pick(w, 0);
+            return;
+        }
         if self.ask.is_some() {
             if self.ask_ink_pending() {
                 self.ink_note = self.hold_note();
@@ -3663,6 +3746,9 @@ impl Model {
             self.tab_menu(gu, &frame);
         }
         self.help_window(gu, w, layout);
+        if self.companion_up {
+            self.paint_gm_menu(gu, w, layout);
+        }
         if self.hand {
             self.draw_hand(gu, layout);
         }
@@ -3702,6 +3788,8 @@ impl Model {
             chat_find: self.chat.find,
             chat_tab_scroll: self.chat.tab_scroll,
             camp_note_row: self.camp_note_row,
+            picker: self.picker_open(),
+            picker_zone: self.show_zone_button(),
         }
     }
 
@@ -4342,6 +4430,10 @@ impl Model {
         }
         if self.write && self.ink_on() {
             self.write_page(gu, w, layout, area);
+        } else if self.picker_open() {
+            let split = thor_logic::picker_split(area, layout.target, layout.gap, self.show_zone_button());
+            self.paint_picker(gu, w, layout, &split);
+            self.keys_page(gu, w, layout, split.keys, true);
         } else if self.android_kb && self.ask.is_none() {
             // A GM/Camps prompt (name, id, camp name) is typed on the companion keys: the Android box
             // only ever feeds the chat line.
@@ -4943,6 +5035,9 @@ impl Model {
         self.close_chip_menu();
         self.ask = Some(ask);
         self.ask_text = prefill;
+        if super::thor_page::picker_ask(ask) {
+            self.scroll = 0.0;
+        }
         if !carried.is_empty() {
             // In place of the prefill, as far as this prompt takes it (an id prompt keeps digits only).
             let prefill = std::mem::take(&mut self.ask_text);
@@ -5056,6 +5151,9 @@ impl Model {
             return;
         }
         self.ask_text.push(ch);
+        if self.ask.is_some_and(super::thor_page::picker_ask) {
+            self.scroll = 0.0;
+        }
     }
 
     fn note_sent_name(&mut self, line: &str) {
@@ -5180,6 +5278,16 @@ impl Model {
         self.speed = out.speed;
         self.weather = out.weather;
         if let Some(ask) = out.ask {
+            if let super::thor_page::Ask::Mobs { spawn } = ask {
+                self.mob_spawn = spawn;
+                self.zone_for_mob = false;
+                if let Some(world) = w.as_deref() {
+                    self.mob_zone = world.pos_zone;
+                }
+            }
+            if matches!(ask, super::thor_page::Ask::Zones) {
+                self.zone_for_mob = false;
+            }
             let prefill = match ask {
                 super::thor_page::Ask::CampName => self.camp_name.clone(),
                 super::thor_page::Ask::Goto | super::thor_page::Ask::Bring => self.name_for(w.as_deref()),
@@ -5313,6 +5421,278 @@ impl Model {
             _ => false,
         };
         if hot { format!("Confirm {plain}") } else { plain.to_string() }
+    }
+
+    fn picker_open(&self) -> bool {
+        self.ask.is_some_and(super::thor_page::picker_ask)
+    }
+
+    fn show_zone_button(&self) -> bool {
+        matches!(self.ask, Some(super::thor_page::Ask::Mobs { .. }))
+    }
+
+    fn pick_choices(&self, w: Option<&super::World>) -> Vec<PickChoice> {
+        let q = self.ask_text.as_str();
+        match self.ask {
+            Some(super::thor_page::Ask::Zones) => {
+                let Some(cat) = super::gmdata::catalog() else { return Vec::new() };
+                cat.zones_matching(q)
+                    .into_iter()
+                    .map(|z| PickChoice { label: z.name.clone(), nm: false, act: PickAct::Zone(z.id) })
+                    .collect()
+            }
+            Some(super::thor_page::Ask::Mobs { spawn }) => {
+                let Some(cat) = super::gmdata::catalog() else { return Vec::new() };
+                let up = |id: u32| w.is_some_and(|world| world.entities.contains_key(&id));
+                cat.mobs_in(self.mob_zone, q)
+                    .into_iter()
+                    .filter_map(|m| {
+                        let id = super::gmdata::pick_id(&m.ids, &up)?;
+                        let level = super::gmdata::level_span(m.lo, m.hi);
+                        let label =
+                            if m.nm { format!("NM  {}  {level}", m.name) } else { format!("{}  {level}", m.name) };
+                        Some(PickChoice { label, nm: m.nm, act: PickAct::Mob { spawn, id } })
+                    })
+                    .collect()
+            }
+            Some(super::thor_page::Ask::Names { bring }) => {
+                let names = w.map(people_here).unwrap_or_default();
+                super::gmdata::filter_names(&names, q)
+                    .into_iter()
+                    .map(|name| PickChoice { label: name.clone(), nm: false, act: PickAct::Name { bring, name } })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn choose_pick(&mut self, mut w: Option<&mut super::World>, index: usize) -> bool {
+        let choices = self.pick_choices(w.as_deref());
+        let Some(choice) = choices.get(index) else { return false };
+        match &choice.act {
+            PickAct::Zone(id) => {
+                let id = *id;
+                if self.zone_for_mob {
+                    self.mob_zone = id;
+                    self.zone_for_mob = false;
+                    self.ask = Some(super::thor_page::Ask::Mobs { spawn: self.mob_spawn });
+                    self.ask_text.clear();
+                    self.scroll = 0.0;
+                    self.hits_stale = true;
+                } else {
+                    let line = super::thor_page::zone_command(id);
+                    self.close_picker();
+                    self.send_lines(w.as_deref_mut(), &[line], true);
+                }
+            }
+            PickAct::Mob { spawn, id } => {
+                let line =
+                    if *spawn { super::thor_page::spawn_command(*id) } else { super::thor_page::gotoid_command(*id) };
+                self.close_picker();
+                self.send_lines(w.as_deref_mut(), &[line], true);
+            }
+            PickAct::Name { bring, name } => {
+                let name = name.clone();
+                if *bring {
+                    super::thor_page::remember_name(&mut self.gm_names, &name);
+                    self.picked = name.clone();
+                    self.pending = Some(super::thor_page::Pending::Bring(name));
+                    self.close_picker();
+                } else {
+                    let line = super::thor_page::goto_command(&name);
+                    self.close_picker();
+                    self.note_sent_name(&line);
+                    self.send_lines(w.as_deref_mut(), &[line], true);
+                }
+            }
+        }
+        true
+    }
+
+    fn close_picker(&mut self) {
+        self.ask = None;
+        self.ask_text.clear();
+        self.zone_for_mob = false;
+        self.tab = self.ask_from;
+        self.scroll = 0.0;
+        self.hits_stale = true;
+        self.restore_chat_word();
+        self.discard_swipe();
+    }
+
+    fn picker_back(&mut self) {
+        if self.zone_for_mob {
+            self.zone_for_mob = false;
+            self.ask = Some(super::thor_page::Ask::Mobs { spawn: self.mob_spawn });
+            self.ask_text.clear();
+            self.scroll = 0.0;
+            self.hits_stale = true;
+            return;
+        }
+        self.close_picker();
+    }
+
+    fn open_zone_for_mobs(&mut self) {
+        self.zone_for_mob = true;
+        self.ask = Some(super::thor_page::Ask::Zones);
+        self.ask_text.clear();
+        self.scroll = 0.0;
+        self.hits_stale = true;
+    }
+
+    fn picker_fallback(&mut self) {
+        let Some(ask) = self.ask else { return };
+        let Some(next) = super::thor_page::picker_fallback(ask) else { return };
+        self.zone_for_mob = false;
+        self.ask = Some(next);
+        self.ask_text.clear();
+        self.scroll = 0.0;
+        self.hits_stale = true;
+    }
+
+    fn picker_touch(
+        &mut self,
+        p: [f32; 2],
+        layout: &thor_logic::ScreenLayout,
+        w: Option<&super::World>,
+    ) -> Option<Kind> {
+        let area = if self.ink_on() { thor_logic::key_mode_row(layout).2 } else { layout.body };
+        let split = thor_logic::picker_split(area, layout.target, layout.gap, self.show_zone_button());
+        if split.zone[3] > 1.0 && in_rect(p, split.zone) {
+            return Some(Kind::GmZone);
+        }
+        if in_rect(p, split.back) {
+            return Some(Kind::GmBack);
+        }
+        if in_rect(p, split.fallback) {
+            return Some(Kind::GmFallback);
+        }
+        if in_rect(p, split.list) {
+            let choices = self.pick_choices(w);
+            let row_h = layout.target.max(1.0);
+            let start = (self.scroll / row_h).floor() as usize;
+            let mut y = split.list[1] - (self.scroll % row_h);
+            for i in start..choices.len() {
+                let r = [split.list[0], y, split.list[2], row_h - 1.0];
+                if in_rect(p, r) {
+                    return u16::try_from(i).ok().map(Kind::GmRow);
+                }
+                y += row_h;
+                if y > split.list[1] + split.list[3] {
+                    break;
+                }
+            }
+            return Some(Kind::List);
+        }
+        if in_rect(p, split.keys) {
+            let placed = thor_logic::keys_layout(layout, split.keys, true, self.sym, 0);
+            let scroll = self.key_scroll;
+            for (id, r) in placed.visible(scroll) {
+                if in_rect(p, r) {
+                    return Some(key_kind(id, self.shift || self.caps));
+                }
+            }
+        }
+        None
+    }
+
+    fn paint_picker(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        layout: &thor_logic::ScreenLayout,
+        split: &thor_logic::PickerSplit,
+    ) {
+        let choices = self.pick_choices(w);
+        if split.zone[3] > 1.0 {
+            let name = super::gmdata::catalog().and_then(|c| c.zone_name(self.mob_zone)).unwrap_or("this zone");
+            let label = format!("Zone  {name}");
+            self.button(gu, split.zone, &fit_label(gu, &label, split.zone[2] - 8.0), Kind::GmZone);
+        }
+        self.hits.push((split.list, Kind::List));
+        gu.parts().0.set_clip(Some(split.list));
+        let row_h = layout.target.max(1.0);
+        self.page_max = (choices.len() as f32 * row_h - split.list[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+        if choices.is_empty() {
+            let msg = match self.ask {
+                Some(super::thor_page::Ask::Names { .. }) if w.is_none() => "Names are here once you are in game.",
+                Some(super::thor_page::Ask::Names { .. }) => "No one in this zone.",
+                _ if super::gmdata::catalog().is_none() => super::gmdata::MISSING,
+                _ => "No matches.",
+            };
+            gu.companion_text(msg, split.list[0] + 4.0, split.list[1] + 4.0, 0, GREY);
+        } else {
+            let start = (self.scroll / row_h).floor() as usize;
+            let mut y = split.list[1] - (self.scroll % row_h);
+            let bottom = split.list[1] + split.list[3];
+            for (i, choice) in choices.iter().enumerate().skip(start) {
+                if y >= bottom {
+                    break;
+                }
+                let r = [split.list[0], y, split.list[2], row_h - 1.0];
+                let top = r[1].max(split.list[1]);
+                let hit = [r[0], top, r[2], (r[1] + r[3]).min(bottom) - top];
+                if hit[3] > 1.0 {
+                    if let Ok(id) = u16::try_from(i) {
+                        self.hits.push((hit, Kind::GmRow(id)));
+                    }
+                }
+                if r[1] + 4.0 < bottom && r[1] + row_h > split.list[1] {
+                    let ink = if choice.nm { YELLOW } else { WHITE };
+                    let text_y = r[1] + (row_h - 16.0).max(0.0) / 2.0;
+                    gu.companion_text(&fit_label(gu, &choice.label, r[2] - 8.0), r[0] + 4.0, text_y, 0, ink);
+                }
+                y += row_h;
+            }
+        }
+        gu.parts().0.set_clip(None);
+        self.button(gu, split.back, "Back", Kind::GmBack);
+        let fallback =
+            if matches!(self.ask, Some(super::thor_page::Ask::Names { .. })) { "Type a name" } else { "Type an id" };
+        self.button(gu, split.fallback, fallback, Kind::GmFallback);
+    }
+
+    fn menu_touch(&self, p: [f32; 2], layout: &thor_logic::ScreenLayout, w: Option<&super::World>) -> Option<Kind> {
+        if !self.companion_up {
+            return None;
+        }
+        let prompt = w?.gmtell.open.as_ref()?;
+        let split = thor_logic::menu_split(layout.body, layout.target, layout.gap, prompt.options.len());
+        if in_rect(p, split.back) {
+            return Some(Kind::MenuBack);
+        }
+        for (i, r) in split.rows.iter().enumerate() {
+            if in_rect(p, *r) {
+                return u8::try_from(i).ok().map(Kind::MenuPick);
+            }
+        }
+        if in_rect(p, layout.body) {
+            return Some(Kind::List);
+        }
+        None
+    }
+
+    fn paint_gm_menu(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let Some(world) = w else { return };
+        let Some(prompt) = world.gmtell.open.as_ref() else { return };
+        let title = prompt.question.clone();
+        let options = prompt.options.clone();
+        let split = thor_logic::menu_split(layout.body, layout.target, layout.gap, options.len());
+        gu.rect(layout.body[0], layout.body[1], layout.body[2], layout.body[3], [0.05, 0.04, 0.03, 0.92]);
+        gu.companion_text(
+            &fit_label(gu, &title, split.title[2] - 8.0),
+            split.title[0] + 4.0,
+            split.title[1] + 4.0,
+            0,
+            YELLOW,
+        );
+        for (i, (r, label)) in split.rows.iter().zip(options.iter()).enumerate() {
+            if let Ok(id) = u8::try_from(i) {
+                self.button(gu, *r, &fit_label(gu, label, r[2] - 8.0), Kind::MenuPick(id));
+            }
+        }
+        self.button(gu, split.back, "Back", Kind::MenuBack);
     }
 
     fn gm_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
@@ -5656,6 +6036,31 @@ fn chat_ready(w: &super::World, now: std::time::Instant) -> bool {
 fn row_in(view: [f32; 4], cy: f32, h: f32, scroll: f32) -> bool {
     let y = view[1] + cy - scroll;
     y >= view[1] - 0.4 && y + h <= view[1] + view[3] + 0.4
+}
+
+/// Players in the entity list, and party members standing in this zone.
+fn people_here(w: &super::World) -> Vec<String> {
+    let me = super::monstrosity::my_name(w);
+    let mut names = Vec::new();
+    for e in w.entities.values() {
+        if e.kind == super::net::EntityKind::Player {
+            let n = e.name.trim();
+            if !n.is_empty() && n != me {
+                names.push(n.to_string());
+            }
+        }
+    }
+    for m in w.party.members() {
+        if m.id != 0 && m.away == 0 && m.zone == w.pos_zone {
+            let n = m.name.trim();
+            if !n.is_empty() && n != me {
+                names.push(n.to_string());
+            }
+        }
+    }
+    names.sort_by(|a, b| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()));
+    names.dedup();
+    names
 }
 
 fn target_name(w: &super::World) -> Option<String> {

@@ -101,6 +101,25 @@ fn reply(w: &World, to: &str, id: usize, args: &[&str]) {
     let _ = w.net.commands.send(NetCommand::Tell { name: to.to_string(), text });
 }
 
+/// The companion's list uses the same answer as the top-screen window: a row is 0x86, Back is 0x85.
+pub fn choose(w: &mut World, pick: Option<usize>) {
+    answer(w, pick);
+}
+
+/// True when the top screen should draw the prompt. The companion draws it instead while it is up.
+pub fn top_draws(companion_up: bool) -> bool {
+    !companion_up
+}
+
+/// LSB's custom menu (`!menu`, `!quest`, `!mission`, `!afkcheck`): the first word is the title, the rest
+/// the rows. Same split `step` opens the prompt with.
+pub fn menu_from_text(text: &str) -> Option<(String, Vec<String>)> {
+    let mut it = words(text).into_iter();
+    let title = it.next().unwrap_or_default();
+    let options: Vec<String> = it.take(ANSWERS).collect();
+    if title.is_empty() || options.is_empty() { None } else { Some((title, options)) }
+}
+
 /// The answer (Enter: the cursor's, 0x86) or the cancel (Escape, 0x85); the window closes.
 fn answer(w: &mut World, pick: Option<usize>) {
     let Some(p) = w.gmtell.open.take() else { return };
@@ -163,5 +182,15 @@ mod tests {
         assert_eq!(words("Title  a\tb"), ["Title", "a", "b"]);
         assert_eq!(words("\"open"), ["open"]);
         assert_eq!(words(" x"), ["", "x"]);
+    }
+
+    #[test]
+    fn a_custom_menu_becomes_a_title_and_rows() {
+        let (title, options) = super::menu_from_text("\"Which quest?\"\"One\"\"Two thanks\"").unwrap();
+        assert_eq!(title, "Which quest?");
+        assert_eq!(options, ["One", "Two thanks"]);
+        assert!(super::menu_from_text("only-a-title").is_none());
+        assert!(!super::top_draws(true), "the companion has the list");
+        assert!(super::top_draws(false));
     }
 }

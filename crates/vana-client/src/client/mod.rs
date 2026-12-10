@@ -132,6 +132,7 @@ mod fishrod;
 mod furniture;
 mod garden;
 mod gauge;
+mod gmdata;
 mod helpdesk;
 mod indi;
 mod inspect;
@@ -181,9 +182,9 @@ mod searchmenu;
 mod servmes;
 mod shop;
 mod status;
+mod swipe;
 mod synth;
 mod textcmd;
-mod swipe;
 mod thor;
 mod thor_chat;
 mod thor_focus;
@@ -3444,7 +3445,12 @@ fn world_hud(
                         thor::note_command(&text);
                         let text = fep::outgoing(world, text);
                         if world.lua.synth_enter {
-                            lua::run_line(world, &text, textcmd::Mode::Typed, lua::From::Mod { mods: false, input: false });
+                            lua::run_line(
+                                world,
+                                &text,
+                                textcmd::Mode::Typed,
+                                lua::From::Mod { mods: false, input: false },
+                            );
                         } else {
                             textcmd::run(world, &text, textcmd::Mode::Typed);
                         }
@@ -3547,7 +3553,7 @@ fn world_hud(
                 _ if event::active(world) => event::key(world, *key),
                 // An s2c 0x03B line waiting for a key outside an event: Enter pages it (FUN_10126840).
                 egui::Key::Enter if event::loose_waits(world) => event::loose_key(world),
-                _ if gmtell::open(world) => gmtell::key(world, *key),
+                _ if gmtell::open(world) && gmtell::top_draws(thor::companion_showing()) => gmtell::key(world, *key),
                 // charlnk over the full log, and the prompts it opens (the comyn arm below).
                 _ if world.charlnk.is_some() && world.confirm.is_none() => charlnk::key(world, *key),
                 egui::Key::ArrowUp
@@ -4464,8 +4470,9 @@ fn world_hud(
         target::party_cursor_pointer(world, gu, sw, sh, p, input.released, input.right_clicked);
     }
     // The GM prompt's rows: hovering moves the cursor, a click picks.
-    if let Some(p) = input.pointer.filter(|_| gmtell::open(world) && !world.modern && world.confirm.is_none())
-        && let Some(r) = gu.window_rect(gmtell::WINDOW, sw, sh)
+    if let Some(p) = input.pointer.filter(|_| {
+        gmtell::open(world) && !world.modern && world.confirm.is_none() && gmtell::top_draws(thor::companion_showing())
+    }) && let Some(r) = gu.window_rect(gmtell::WINDOW, sw, sh)
         && let Some(k) = gu
             .children(gmtell::WINDOW)
             .iter()
@@ -5527,7 +5534,9 @@ fn world_hud(
         ));
     }
     // A GM prompt (gmtell, the query's class): its bar takes no messages (FUN_1014e550).
-    if let Some(p) = world.gmtell.open.as_ref().filter(|_| !world.modern) {
+    if let Some(p) =
+        world.gmtell.open.as_ref().filter(|_| !world.modern && gmtell::top_draws(thor::companion_showing()))
+    {
         let (question, options, scroll, cursor) = (p.question.clone(), p.options.clone(), p.scroll, p.cursor);
         blockers.extend(draw_choice(gu, gmtell::WINDOW, &question, &options, scroll, cursor, sw, sh, None));
     }
@@ -20313,6 +20322,7 @@ impl App {
         let screen_up = thor::has_window() && self.cfg.second_screen;
         #[cfg(not(target_os = "android"))]
         let screen_up = false;
+        thor::set_showing(screen_up);
         let (chord_slots, select_slots) = if pad.di {
             (gamepad::bit(14) | gamepad::bit(16), gamepad::bit(16))
         } else {

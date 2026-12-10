@@ -28,7 +28,7 @@ The bottom screen has these tabs:
 | **Keyboard** | An on-screen keyboard that types into the chat line on the top screen: say, party, linkshell, shout and tell channels, swipe typing with word guesses, quick-command chips (`/sea all`, `/pcmd leave`, …) you can edit and pin, and recent commands. Optional handwriting input (beta, off by default). It can also show a text box for Android's own keyboard (Gboard etc.). |
 | **Chat** | The chat log with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts, a find filter and Reply. |
 | **Wiki** | [BG-Wiki](https://www.bg-wiki.com/) in a page on this screen, with the quests and missions from your log as quick links. Ads and trackers are filtered out. BG-Wiki describes retail; your server can differ. |
-| **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. |
+| **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. Zone, Spawn and Goto id pick by name when `gm-data.txt` is in the data folder (see Building); without it they still take an id. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. A server menu (`!menu`, `!quest`, `!mission`) opens on this screen while the companion is up. |
 | **Camps** | Mark, list and switch bot camp spots. **Needs a server running the [lsb-bots](https://github.com/lenonk/lsb-bots) module**: it sends `!botcamp` commands, which standard LandSandBoat does not have. |
 
 The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen, and are drawn
@@ -160,7 +160,15 @@ releases, so uninstall the official one first (which removes its settings).
 Host tests for the companion: `cargo test -p vana-client --lib --no-default-features thor`.
 
 The generated data files can be rebuilt with `tools/gen_nmcat.py` and `tools/gen_swipe_words.py --lsb <checkout>`;
-each needs LandSandBoat data passed on the command line (see `--help`). After a dependency change, run
+each needs LandSandBoat data passed on the command line (see `--help`). The GM tab's name lists are a separate
+file, not committed (it is that server's data):
+
+```
+python3 tools/gen_gmdata.py /path/to/land-sandboat --out gm-data.txt
+```
+
+Put `gm-data.txt` in the client's data folder. On Android it is also read from `Download/gm-data.txt`. Without
+it the pickers say so and the id fields remain. After a dependency change, run
 `tools/gen_crate_licenses.py` to refresh the crate licence list and texts.
 
 ## Testing on the device

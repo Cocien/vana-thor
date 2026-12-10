@@ -172,6 +172,10 @@ pub struct FocusIn {
     pub chat_tab_scroll: f32,
     /// The Camps page's lsb-bots note has a row of its own (it did not fit beside the level band).
     pub camp_note_row: bool,
+    /// A GM picker is using the keyboard page: keys sit under the list.
+    pub picker: bool,
+    /// The monster picker shows a zone button above the list.
+    pub picker_zone: bool,
 }
 
 impl Default for FocusIn {
@@ -209,6 +213,8 @@ impl Default for FocusIn {
             chat_find: false,
             chat_tab_scroll: 0.0,
             camp_note_row: false,
+            picker: false,
+            picker_zone: false,
         }
     }
 }
@@ -1035,7 +1041,11 @@ fn key_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         push(out, Wid::Mode(0), keys);
         push(out, Wid::Mode(1), write);
     }
-    let area = key_area(layout, page);
+    let area = if page.picker {
+        thor_logic::picker_split(key_area(layout, page), layout.target, layout.gap, page.picker_zone).keys
+    } else {
+        key_area(layout, page)
+    };
     if page.write && page.ink {
         let preview = thor_logic::keys_layout(layout, area, false, false, 0).preview;
         let below = [area[0], preview[1] + preview[3], area[2], (area[1] + area[3] - preview[1] - preview[3]).max(1.0)];
@@ -1056,7 +1066,7 @@ fn key_widgets(out: &mut Vec<Widget>, layout: &ScreenLayout, page: &FocusIn) {
         }
         return;
     }
-    let placed = thor_logic::keys_layout(layout, area, false, page.sym, page.chips);
+    let placed = thor_logic::keys_layout(layout, area, page.picker, page.sym, if page.picker { 0 } else { page.chips });
     let scroll = page.key_scroll;
     for (i, r) in placed.visible_channels(scroll) {
         push(out, Wid::Channel(i as u8), r);

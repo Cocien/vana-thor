@@ -13,6 +13,16 @@ pub enum Ask {
     GotoId,
     Spawn,
     Zone,
+    /// Every zone by name. `Model::zone_for_mob` means the tap chooses the monster list's zone.
+    Zones,
+    /// Monsters in `Model::mob_zone`. `spawn` sends `!spawnmob`, otherwise `!gotoid`.
+    Mobs {
+        spawn: bool,
+    },
+    /// Players and party members in the zone. `bring` arms Bring; otherwise the tap sends `!goto`.
+    Names {
+        bring: bool,
+    },
 }
 
 /// A destructive tap waiting for a second tap on the same button.
@@ -339,6 +349,39 @@ pub fn id_ask(ask: Ask) -> bool {
     matches!(ask, Ask::GotoId | Ask::Spawn | Ask::Zone)
 }
 
+/// The searchable list, as opposed to the typed id or name fallback.
+pub fn picker_ask(ask: Ask) -> bool {
+    matches!(ask, Ask::Zones | Ask::Mobs { .. } | Ask::Names { .. })
+}
+
+/// The small typed field under a picker.
+pub fn picker_fallback(ask: Ask) -> Option<Ask> {
+    match ask {
+        Ask::Zones => Some(Ask::Zone),
+        Ask::Mobs { spawn: true } => Some(Ask::Spawn),
+        Ask::Mobs { spawn: false } => Some(Ask::GotoId),
+        Ask::Names { bring: true } => Some(Ask::Bring),
+        Ask::Names { bring: false } => Some(Ask::Goto),
+        _ => None,
+    }
+}
+
+pub fn zone_command(id: u16) -> String {
+    format!("!zone {id}")
+}
+
+pub fn spawn_command(id: u32) -> String {
+    format!("!spawnmob {id}")
+}
+
+pub fn gotoid_command(id: u32) -> String {
+    format!("!gotoid {id}")
+}
+
+pub fn goto_command(name: &str) -> String {
+    format!("!goto {name}")
+}
+
 /// The chat line to run. A leading `/say` keeps the current channel (tell, party, linkshell)
 /// from swallowing a `!` command. The say text is still `!…`, which the server treats as GM.
 pub fn say_line(line: &str) -> String {
@@ -360,6 +403,9 @@ pub fn ask_label(ask: Ask) -> &'static str {
         Ask::GotoId => "Mob or NPC id: ",
         Ask::Spawn => "Spawn id: ",
         Ask::Zone => "Zone id: ",
+        Ask::Zones => "Zone: ",
+        Ask::Mobs { .. } => "Monster: ",
+        Ask::Names { .. } => "Name: ",
     }
 }
 
@@ -387,19 +433,19 @@ pub fn press_gm(id: u8, pending: Option<Pending>, speed: i32, weather: i32) -> G
         1 => send(&mut out, "!time".into()),
         2 => send(&mut out, "!hide".into()),
         3 => send(&mut out, "!godmode".into()),
-        4 => out.ask = Some(Ask::Goto),
+        4 => out.ask = Some(Ask::Names { bring: false }),
         5 => match pending {
             Some(Pending::Bring(n)) if !n.is_empty() => send(&mut out, format!("!bring {n}")),
-            _ => out.ask = Some(Ask::Bring),
+            _ => out.ask = Some(Ask::Names { bring: true }),
         },
-        6 => out.ask = Some(Ask::GotoId),
+        6 => out.ask = Some(Ask::Mobs { spawn: false }),
         7 => match pending {
             Some(Pending::Spawn(n)) if parse_id(&n).is_some() => send(&mut out, format!("!spawnmob {n}")),
-            _ => out.ask = Some(Ask::Spawn),
+            _ => out.ask = Some(Ask::Mobs { spawn: true }),
         },
         8 => match pending {
             Some(Pending::Zone(n)) if parse_id(&n).is_some() => send(&mut out, format!("!zone {n}")),
-            _ => out.ask = Some(Ask::Zone),
+            _ => out.ask = Some(Ask::Zones),
         },
         9 => match pending {
             Some(Pending::Maps) => send(&mut out, "!addallmaps".into()),
@@ -471,6 +517,7 @@ pub fn finish_ask(ask: Ask, text: &str) -> AskDone {
                 done.pending = Some(Pending::Zone(id.to_string()));
             }
         }
+        Ask::Zones | Ask::Mobs { .. } | Ask::Names { .. } => {}
     }
     done
 }
@@ -1488,8 +1535,14 @@ mod tests {
         assert_eq!(press_gm(1, None, 50, 0).line.as_deref(), Some("!time"));
         assert_eq!(press_gm(2, None, 50, 0).line.as_deref(), Some("!hide"));
         assert_eq!(press_gm(3, None, 50, 0).line.as_deref(), Some("!godmode"));
-        assert_eq!(press_gm(4, None, 50, 0).ask, Some(Ask::Goto));
-        assert_eq!(press_gm(6, None, 50, 0).ask, Some(Ask::GotoId));
+        assert_eq!(press_gm(4, None, 50, 0).ask, Some(Ask::Names { bring: false }));
+        assert_eq!(press_gm(6, None, 50, 0).ask, Some(Ask::Mobs { spawn: false }));
+        assert_eq!(picker_fallback(Ask::Mobs { spawn: false }), Some(Ask::GotoId));
+        assert_eq!(picker_fallback(Ask::Zones), Some(Ask::Zone));
+        assert_eq!(zone_command(230), "!zone 230");
+        assert_eq!(gotoid_command(12345), "!gotoid 12345");
+        assert_eq!(spawn_command(99), "!spawnmob 99");
+        assert_eq!(goto_command("Alice"), "!goto Alice");
         assert_eq!(finish_ask(Ask::Goto, "Alice").line.as_deref(), Some("!goto Alice"));
         assert_eq!(finish_ask(Ask::GotoId, "12345").line.as_deref(), Some("!gotoid 12345"));
         assert!(finish_ask(Ask::Goto, "").line.is_none());
@@ -1518,7 +1571,7 @@ mod tests {
     fn destructive_buttons_wait_for_a_second_tap() {
         let bring = press_gm(5, None, 50, 0);
         assert!(bring.line.is_none());
-        assert_eq!(bring.ask, Some(Ask::Bring));
+        assert_eq!(bring.ask, Some(Ask::Names { bring: true }));
         let armed = finish_ask(Ask::Bring, "Alice");
         assert!(armed.line.is_none());
         assert_eq!(armed.pending, Some(Pending::Bring("Alice".into())));

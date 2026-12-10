@@ -188,6 +188,18 @@ pub(super) fn touch_pending() -> bool {
     q.reset || !q.ev.is_empty()
 }
 
+/// Set from the game frame before the top screen draws. The bottom screen is up, so a GM menu opens there.
+pub(super) fn set_showing(up: bool) {
+    SHOWING.store(up, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The bottom screen is drawing this frame.
+pub(super) fn companion_showing() -> bool {
+    SHOWING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static SHOWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The companion has a native window of non-zero size. While the main surface is gone, the loop schedules a
 /// frame only when this is true and `second_screen` is on.
 #[cfg(target_os = "android")]
