@@ -172,6 +172,8 @@ pub struct FocusIn {
     pub chat_tab_scroll: f32,
     /// The Camps page's lsb-bots note has a row of its own (it did not fit beside the level band).
     pub camp_note_row: bool,
+    /// The GM tab is in the row. Tests that build a page with `..default()` keep it on.
+    pub gm_tab: bool,
     /// A GM picker is using the keyboard page: keys sit under the list.
     pub picker: bool,
     /// The monster picker shows a zone button above the list.
@@ -213,6 +215,7 @@ impl Default for FocusIn {
             chat_find: false,
             chat_tab_scroll: 0.0,
             camp_note_row: false,
+            gm_tab: true,
             picker: false,
             picker_zone: false,
         }
@@ -890,7 +893,7 @@ pub fn widgets(layout: &ScreenLayout, page: &FocusIn) -> Vec<Widget> {
 /// `spots` carries each camp button's stable slot. An empty slice draws the header only.
 pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_page::SpotHit]) -> Vec<Widget> {
     let mut out = Vec::new();
-    let frame = thor_logic::bars(layout);
+    let frame = thor_logic::bars_with(layout, page.gm_tab);
     if let Some(r) = frame.menu_button {
         push(&mut out, Wid::Menu, r);
     }

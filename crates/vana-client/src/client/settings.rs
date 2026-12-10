@@ -69,6 +69,8 @@ pub struct Settings {
     pub monitor: String,
     /// The Thor's companion view (config `second_screen`).
     pub second_screen: bool,
+    /// The companion's GM tab (config `thor_gm_tab`). Off by default.
+    pub thor_gm_tab: bool,
     /// 0 Select+R3, 1 Select held (config `thor_focus_combo`).
     pub thor_focus_combo: u8,
     /// Handwriting on the companion (config `thor_handwriting`). Off by default.
@@ -170,6 +172,7 @@ impl Settings {
             retail_aspect: c.retail_aspect,
             monitor: c.monitor.clone(),
             second_screen: c.second_screen,
+            thor_gm_tab: c.thor_gm_tab,
             thor_focus_combo: c.thor_focus_combo,
             thor_handwriting: c.thor_handwriting,
             thor_ink_wifi: c.thor_ink_wifi,
@@ -200,6 +203,7 @@ impl Settings {
     pub fn store(&self, c: &mut Config) {
         c.monitor = self.monitor.clone();
         c.second_screen = self.second_screen;
+        c.thor_gm_tab = self.thor_gm_tab;
         c.thor_focus_combo = self.thor_focus_combo;
         c.thor_handwriting = self.thor_handwriting;
         c.thor_ink_wifi = self.thor_ink_wifi;
@@ -426,6 +430,8 @@ enum Val {
     Monitor,
     /// The Thor's second display (config `second_screen`).
     SecondScreen,
+    /// The companion's GM tab (config `thor_gm_tab`).
+    GmTab,
     /// Select+R3, or Select held, moves the pad to the companion.
     FocusCombo,
     /// Handwriting on the companion keyboard (config `thor_handwriting`).
@@ -936,6 +942,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Second screen",
             "Draws the map, equipment and party on another display, such as the bottom screen. Off leaves this app as a single screen (not retail).",
             SecondScreen,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "GM tab",
+            "Shows the GM tab on the companion. Off, that tab is not in the row. The commands only work for a character with GM rights on the server.",
+            GmTab,
             OFF_ON,
             Now,
         ),
@@ -2096,6 +2110,7 @@ impl SettingsUi {
             Val::CursorSize => self.s.cursor_size,
             Val::KeysHideCursor => self.s.keys_hide_cursor as u32,
             Val::SecondScreen => self.s.second_screen as u32,
+            Val::GmTab => self.s.thor_gm_tab as u32,
             Val::FocusCombo => self.s.thor_focus_combo as u32,
             Val::Handwriting => self.s.thor_handwriting as u32,
             Val::InkWifi => self.s.thor_ink_wifi as u32,
@@ -2233,6 +2248,7 @@ impl SettingsUi {
             Val::CursorSize => self.s.cursor_size = x,
             Val::KeysHideCursor => self.s.keys_hide_cursor = x != 0,
             Val::SecondScreen => self.s.second_screen = x != 0,
+            Val::GmTab => self.s.thor_gm_tab = x != 0,
             Val::FocusCombo => self.s.thor_focus_combo = if x == 0 { 0 } else { 1 },
             Val::Handwriting => self.s.thor_handwriting = x != 0,
             Val::InkWifi => self.s.thor_ink_wifi = x != 0,

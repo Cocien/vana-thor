@@ -650,6 +650,10 @@ pub struct Config {
     /// missing display. Default off, so an older config (the feature already on) stays quiet.
     #[serde(default)]
     pub second_screen_user: bool,
+    /// The companion's GM tab. Off, the tab is not in the row. Default off, including a config saved before
+    /// this field existed and an install that already used the tab.
+    #[serde(default)]
+    pub thor_gm_tab: bool,
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
@@ -1191,6 +1195,7 @@ impl Default for Config {
             monitor: String::new(),
             second_screen: true,
             second_screen_user: false,
+            thor_gm_tab: false,
             thor_fps_migrated: true,
             thor_pins: Vec::new(),
             thor_pins_ready: false,
@@ -1997,6 +2002,18 @@ mod tests {
         assert!(!off.thor_update_check && off.thor_update_prerelease);
         let back: Config = serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
         assert!(!back.thor_update_check && back.thor_update_prerelease);
+    }
+
+    /// The GM tab is off unless the setting says so, including a config saved before the field existed.
+    #[test]
+    fn gm_tab_defaults_off_and_a_saved_on_stays_on() {
+        assert!(!Config::default().thor_gm_tab);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(!old.thor_gm_tab);
+        let on: Config = serde_json::from_str(r#"{"thor_gm_tab": true}"#).unwrap();
+        assert!(on.thor_gm_tab);
+        let back: Config = serde_json::from_str(&serde_json::to_string(&on).unwrap()).unwrap();
+        assert!(back.thor_gm_tab);
     }
 
     /// A server's own game folder is keyed by the server's address in lower case: the export blanks the key.

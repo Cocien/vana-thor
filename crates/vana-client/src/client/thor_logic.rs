@@ -31,11 +31,22 @@ pub fn chip_slop_px(density: f32) -> f32 {
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
 pub const BOTTOM_TABS: [u8; 5] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB];
 
-/// L1/R1 steps along the bars: top row left to right, then the bottom row.
-pub fn step_frame(tab: u8, delta: i8) -> u8 {
-    let mut order = [0u8; TOP_TABS.len() + BOTTOM_TABS.len()];
-    order[..TOP_TABS.len()].copy_from_slice(&TOP_TABS);
-    order[TOP_TABS.len()..].copy_from_slice(&BOTTOM_TABS);
+/// Bottom-row tabs. The GM tab is absent while its setting is off.
+pub fn bottom_tabs(gm: bool) -> Vec<u8> {
+    BOTTOM_TABS.iter().copied().filter(|&id| gm || id != GM_TAB).collect()
+}
+
+/// Menu order is the tab index order, without a hidden GM tab.
+pub fn menu_ids(gm: bool) -> Vec<u8> {
+    (0..TAB_COUNT as u8).filter(|&id| gm || id != GM_TAB).collect()
+}
+
+/// L1/R1 steps along the bars: top row left to right, then the bottom row. A tab that is not in the
+/// row (the GM tab while it is off) steps to Map.
+pub fn step_frame(tab: u8, delta: i8, gm: bool) -> u8 {
+    let mut order = Vec::with_capacity(TOP_TABS.len() + BOTTOM_TABS.len());
+    order.extend_from_slice(&TOP_TABS);
+    order.extend(bottom_tabs(gm));
     let Some(i) = order.iter().position(|&t| t == tab) else {
         return order[0];
     };
@@ -179,36 +190,44 @@ fn fully_inside(r: [f32; 4], clip: [f32; 4]) -> bool {
 }
 
 pub fn bars(layout: &ScreenLayout) -> Bars {
+    bars_with(layout, true)
+}
+
+/// Tab buttons for this layout. `gm` false leaves the GM tab out of the row and the menu.
+pub fn bars_with(layout: &ScreenLayout, gm: bool) -> Bars {
     let t = layout.target;
     let (lw, lh) = (layout.size[0] as f32, layout.size[1] as f32);
+    let bottom = bottom_tabs(gm);
     if !layout.menu {
-        let mut tabs = Vec::with_capacity(TAB_COUNT as usize);
+        let mut tabs = Vec::with_capacity(TOP_TABS.len() + bottom.len());
         let top_w = lw / TOP_TABS.len() as f32;
         for (i, id) in TOP_TABS.iter().enumerate() {
             tabs.push((*id, [i as f32 * top_w, 0.0, top_w, t]));
         }
-        let bot_w = lw / BOTTOM_TABS.len() as f32;
+        let bot_w = lw / bottom.len().max(1) as f32;
         let y = lh - t;
-        for (i, id) in BOTTOM_TABS.iter().enumerate() {
+        for (i, id) in bottom.iter().enumerate() {
             tabs.push((*id, [i as f32 * bot_w, y, bot_w, t]));
         }
         return Bars { tabs, menu_button: None, menu: Vec::new(), menu_clip: layout.body, menu_max: 0.0 };
     }
+    let ids = menu_ids(gm);
+    let n = ids.len() as u32;
     let button = [0.0, 0.0, (t * 4.0).min(lw), t];
     let body = layout.body;
-    let cols = ((body[2] / t).floor() as u32).clamp(1, TAB_COUNT);
+    let cols = ((body[2] / t).floor() as u32).clamp(1, n.max(1));
     let mut cols = cols;
-    while cols < TAB_COUNT && TAB_COUNT.div_ceil(cols) as f32 * t > body[3] + 0.5 {
+    while cols < n && n.div_ceil(cols) as f32 * t > body[3] + 0.5 {
         cols += 1;
     }
     let cell_w = body[2] / cols as f32;
-    let mut menu = Vec::with_capacity(TAB_COUNT as usize);
-    for i in 0..TAB_COUNT {
-        let col = i % cols;
-        let row = i / cols;
-        menu.push((i as u8, [body[0] + col as f32 * cell_w, body[1] + row as f32 * t, cell_w, t]));
+    let mut menu = Vec::with_capacity(ids.len());
+    for (i, id) in ids.iter().enumerate() {
+        let col = i as u32 % cols;
+        let row = i as u32 / cols;
+        menu.push((*id, [body[0] + col as f32 * cell_w, body[1] + row as f32 * t, cell_w, t]));
     }
-    let rows = TAB_COUNT.div_ceil(cols);
+    let rows = n.div_ceil(cols);
     let block = rows as f32 * t;
     let menu_max = (block - body[3]).max(0.0);
     Bars { tabs: Vec::new(), menu_button: Some(button), menu, menu_clip: body, menu_max }
@@ -2019,6 +2038,24 @@ mod tests {
     }
 
     #[test]
+    fn the_gm_tab_leaves_the_row_and_the_menu_when_it_is_off() {
+        assert!(!bottom_tabs(false).contains(&GM_TAB));
+        assert!(bottom_tabs(true).contains(&GM_TAB));
+        assert_eq!(step_frame(CHAT_TAB, 1, false), 5);
+        assert_eq!(step_frame(CHAT_TAB, -1, false), 4);
+        assert_eq!(step_frame(GM_TAB, 1, false), 0);
+        assert_eq!(step_frame(GM_TAB, 1, true), CAMPS_TAB);
+        let wide = screen_layout([1920, 1080], 2.5);
+        let row = bars_with(&wide, false);
+        assert!(row.tabs.iter().all(|(id, _)| *id != GM_TAB));
+        assert!(bars_with(&wide, true).tabs.iter().any(|(id, _)| *id == GM_TAB));
+        let phone = screen_layout([800, 480], 3.0);
+        let menu = bars_with(&phone, false);
+        assert!(menu.menu.iter().all(|(id, _)| *id != GM_TAB));
+        assert_eq!(menu.menu.len(), TAB_COUNT as usize - 1);
+    }
+
+    #[test]
     fn a_custom_menu_is_a_row_per_option_and_back() {
         let menu = menu_split([0.0, 0.0, 400.0, 600.0], 40.0, 4.0, 3);
         assert_eq!(menu.rows.len(), 3);
@@ -2092,10 +2129,13 @@ mod tests {
                     no_overlap(&rects);
                 }
                 if !frame.menu.is_empty() {
+                    // Index by the menu row, not the tab id: a hidden tab leaves a gap in the ids.
                     let mut seen = vec![false; frame.menu.len()];
                     for s in scrolls(frame.menu_max, t * 0.5) {
                         for (id, _) in frame.visible_menu(s) {
-                            seen[id as usize] = true;
+                            if let Some(i) = frame.menu.iter().position(|(tab, _)| *tab == id) {
+                                seen[i] = true;
+                            }
                         }
                     }
                     assert!(seen.iter().all(|on| *on), "menu entries reachable {px:?} d={density} {seen:?}");

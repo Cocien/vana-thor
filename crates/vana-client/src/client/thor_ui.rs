@@ -346,6 +346,8 @@ pub struct Model {
     write: bool,
     /// Config `thor_handwriting`. Off skips every ink path.
     pub(super) handwriting: bool,
+    /// Config `thor_gm_tab`. Off, the GM tab is not in the row.
+    gm_tab: bool,
     /// Config `thor_swipe`. A drag across letters enters a word. A short tap still types.
     swipe: bool,
     /// Config `thor_android_keyboard`. The Keyboard tab shows Android's text box instead of the keys.
@@ -622,6 +624,7 @@ impl Model {
             web_focus: false,
             write: false,
             handwriting: false,
+            gm_tab: false,
             swipe: true,
             android_kb: false,
             ime_rect: [0.0; 4],
@@ -725,6 +728,7 @@ impl Model {
         h ^= (self.android_kb as u64) << 25;
         h ^= (self.ime_note.len() as u64) << 26 ^ (self.ime_tell_to.as_ref().map_or(0, |n| n.len() + 1) as u64) << 34;
         h ^= (self.handwriting as u64) << 23 ^ self.ink_note.len() as u64;
+        h ^= (self.gm_tab as u64) << 33;
         h ^= self.ink_text.len() as u64
             ^ (self.cands.len() as u64) << 8
             ^ self.strokes.len() as u64
@@ -888,6 +892,7 @@ impl Model {
         }
         self.expire_chip_undo(now);
         self.note_handwriting(cfg.thor_handwriting);
+        self.note_gm_tab(cfg.thor_gm_tab);
         self.ink_wifi = cfg.thor_ink_wifi;
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
@@ -1667,7 +1672,7 @@ impl Model {
     }
 
     fn shift_tab(&mut self, d: i8, w: Option<&mut super::World>, span: &mut f32) {
-        let n = super::thor_logic::step_frame(self.tab, d);
+        let n = super::thor_logic::step_frame(self.tab, d, self.gm_tab);
         self.act(Kind::Tab(n), w, span);
     }
 
@@ -2297,6 +2302,9 @@ impl Model {
 
     /// A tab change: every page's transient state reset, the prompt kept, Camps refreshed when it opens.
     fn change_tab(&mut self, t: u8, w: Option<&mut super::World>) {
+        if t == super::thor_logic::GM_TAB && !self.gm_tab {
+            return;
+        }
         self.hits_stale = true;
         let open_camps = t == super::thor_logic::CAMPS_TAB && self.tab != super::thor_logic::CAMPS_TAB;
         if self.tab == 4 && t != 4 {
@@ -3722,7 +3730,7 @@ impl Model {
             self.layout_chip_buttons();
         }
         gu.plain_frame(0.0, 0.0, lw, lh);
-        let frame = thor_logic::bars(layout);
+        let frame = thor_logic::bars_with(layout, self.gm_tab);
         self.draw_bars(gu, &frame);
         match self.tab {
             0 => self.map_page(gu, w, layout, span, map),
@@ -3788,6 +3796,7 @@ impl Model {
             chat_find: self.chat.find,
             chat_tab_scroll: self.chat.tab_scroll,
             camp_note_row: self.camp_note_row,
+            gm_tab: self.gm_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
         }
@@ -3813,6 +3822,19 @@ impl Model {
             self.ink_wait = false;
             // The stroke ended and nothing was sent. A note from Enter during the stroke is stale.
             self.ink_note = "";
+        }
+    }
+
+    /// Config `thor_gm_tab`. Turning it off while that page is showing goes back to the map.
+    fn note_gm_tab(&mut self, on: bool) {
+        if self.gm_tab == on {
+            return;
+        }
+        self.gm_tab = on;
+        self.hits_stale = true;
+        if !on && self.tab == super::thor_logic::GM_TAB {
+            self.tab = 0;
+            self.scroll = 0.0;
         }
     }
 
@@ -9887,11 +9909,12 @@ mod tests {
     #[test]
     fn shoulders_follow_the_bars_and_can_leave_chat() {
         assert_eq!(shoulder(4, 11), thor_logic::CHAT_TAB, "Keyboard R1 is Chat");
-        assert_eq!(shoulder(6, 11), thor_logic::CAMPS_TAB, "GM R1 is Camps");
+        assert_eq!(shoulder(6, 11), 0, "the GM tab is off, so that page is not in the row");
         assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), 0, "Camps R1 wraps to Map");
         assert_eq!(shoulder(0, 8), thor_logic::CAMPS_TAB, "Map L1 is Camps");
-        assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, 1), 5);
-        assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, -1), 4);
+        assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, 1, false), 5);
+        assert_eq!(thor_logic::step_frame(thor_logic::CHAT_TAB, -1, false), 4);
+        assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::CAMPS_TAB, "GM R1 is Camps when the tab is on");
         let mut m = Model::new();
         m.tab = thor_logic::CHAT_TAB;
         let mut span = 48.0;

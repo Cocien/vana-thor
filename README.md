@@ -28,7 +28,7 @@ The bottom screen has these tabs:
 | **Keyboard** | An on-screen keyboard that types into the chat line on the top screen: say, party, linkshell, shout and tell channels, swipe typing with word guesses, quick-command chips (`/sea all`, `/pcmd leave`, …) you can edit and pin, and recent commands. Optional handwriting input (beta, off by default). It can also show a text box for Android's own keyboard (Gboard etc.). |
 | **Chat** | The chat log with channel tabs (All, Say, Shout, Party, Linkshells, Tell, Emote, System, Battle), unread counts, a find filter and Reply. |
 | **Wiki** | [BG-Wiki](https://www.bg-wiki.com/) in a page on this screen, with the quests and missions from your log as quick links. Ads and trackers are filtered out. BG-Wiki describes retail; your server can differ. |
-| **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. Zone, Spawn and Goto id pick by name when `gm-data.txt` is in the data folder (see Building); without it they still take an id. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. A server menu (`!menu`, `!quest`, `!mission`) opens on this screen while the companion is up. |
+| **GM** | Buttons for standard LandSandBoat GM commands (`!pos`, `!goto`, `!bring`, `!zone`, `!speed`, …), sent as chat lines. The tab is off until Companion settings → GM tab is on, including on an install that already used it. Zone, Spawn and Goto id pick by name when `gm-data.txt` is in the data folder (see Building); without it they still take an id. They only work for a character with GM rights on the server. World-changing commands ask for a second tap. A server menu (`!menu`, `!quest`, `!mission`) opens on this screen while the companion is up. |
 | **Camps** | Mark, list and switch bot camp spots. **Needs a server running the [lsb-bots](https://github.com/lenonk/lsb-bots) module**: it sends `!botcamp` commands, which standard LandSandBoat does not have. |
 
 The tabs wrap to the width of the panel, or collapse to a Menu button on a narrow or portrait screen, and are drawn
@@ -38,8 +38,9 @@ like the game's own menus. Taps on the bottom screen stay there: they never move
 
 The top screen is the game; the bottom screen is the companion. These are from a Thor running 0.3.10.
 
-The **GM** and **Camps** tabs are always shown today. That will change: **Camps** is a development tool and will be
-left out of public releases, and the **GM** tab will be behind a toggle.
+The **GM** tab is off until Companion settings → GM tab is turned on, including on an install that already used it.
+**Camps** is always shown today. That will change: **Camps** is a development tool and will be left out of public
+releases.
 
 <p align="center"><img src="docs/screenshots/thor/top.jpg" alt="Top screen: the game, with the character standing in Konschtat Highlands" width="70%"><br><sub>Top screen: the game itself, unchanged</sub></p>
 
