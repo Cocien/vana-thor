@@ -699,6 +699,10 @@ pub struct Config {
     /// Shade where each monster kind has been seen on the companion's map. Default off.
     #[serde(default)]
     pub thor_map_habitats: bool,
+    /// A straight line on the companion's map to a pin or a tracked target. Default on.
+    /// The phone has no walkable-path data, so the line is straight.
+    #[serde(default = "default_on")]
+    pub thor_map_guide: bool,
     /// The companion's Map tab runs Wide Scan by itself every this many seconds while it shows (0 Off, 15, 20; an old 30 loads as 20).
     /// Default Off (0) for a fresh config, since some servers treat automatic scanning as botting. A saved
     /// config keeps the value it holds.
@@ -1213,6 +1217,7 @@ impl Default for Config {
             thor_android_keyboard: false,
             thor_map_names: true,
             thor_map_habitats: false,
+            thor_map_guide: true,
             thor_auto_scan: 0,
             thor_update_check: true,
             thor_update_prerelease: false,

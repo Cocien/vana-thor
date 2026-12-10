@@ -588,6 +588,17 @@ pub fn mini_pins(zone: u16) -> Vec<(f32, f32, u32, bool)> {
     MINI_PINS.lock().ok().filter(|g| g.zone == zone).map(|g| g.dots.clone()).unwrap_or_default()
 }
 
+/// North is -z, the same way the map picture is drawn. Eight names, 45 degrees each.
+pub fn bearing(dx: f32, dz: f32) -> &'static str {
+    if !dx.is_finite() || !dz.is_finite() || (dx == 0.0 && dz == 0.0) {
+        return "";
+    }
+    let deg = dx.atan2(-dz).to_degrees();
+    const NAMES: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let i = ((deg + 22.5).rem_euclid(360.0) / 45.0) as usize % 8;
+    NAMES[i]
+}
+
 /// Flat distance in yalms, the same (x, z) distance Wide Scan prints.
 pub fn yalms(from: (f32, f32), to: (f32, f32)) -> f32 {
     (to.0 - from.0).hypot(to.1 - from.1)
@@ -852,6 +863,15 @@ mod tests {
         assert!(off.at.is_none());
         assert!((edge[0] - 188.0).abs() < 0.5 && (edge[1] - 50.0).abs() < 0.5, "{edge:?}");
         assert!(off.dir[0] > 0.9, "the arrow points toward the target");
+    }
+
+    #[test]
+    fn a_bearing_uses_north_as_minus_z() {
+        assert_eq!(bearing(0.0, -10.0), "N");
+        assert_eq!(bearing(10.0, 0.0), "E");
+        assert_eq!(bearing(0.0, 10.0), "S");
+        assert_eq!(bearing(-10.0, 0.0), "W");
+        assert_eq!(bearing(10.0, -10.0), "NE");
     }
 
     #[test]

@@ -75,6 +75,8 @@ pub struct Settings {
     pub thor_map_names: bool,
     /// Shade where each kind has been seen (config `thor_map_habitats`). Off by default.
     pub thor_map_habitats: bool,
+    /// A straight guide line on the companion's map (config `thor_map_guide`). On by default.
+    pub thor_map_guide: bool,
     /// 0 Select+R3, 1 Select held (config `thor_focus_combo`).
     pub thor_focus_combo: u8,
     /// Swipe to type on the companion keyboard (config `thor_swipe`). On by default.
@@ -175,6 +177,7 @@ impl Settings {
             thor_gm_tab: c.thor_gm_tab,
             thor_map_names: c.thor_map_names,
             thor_map_habitats: c.thor_map_habitats,
+            thor_map_guide: c.thor_map_guide,
             thor_focus_combo: c.thor_focus_combo,
             thor_swipe: c.thor_swipe,
             thor_android_keyboard: c.thor_android_keyboard,
@@ -206,6 +209,7 @@ impl Settings {
         c.thor_gm_tab = self.thor_gm_tab;
         c.thor_map_names = self.thor_map_names;
         c.thor_map_habitats = self.thor_map_habitats;
+        c.thor_map_guide = self.thor_map_guide;
         c.thor_focus_combo = self.thor_focus_combo;
         c.thor_swipe = self.thor_swipe;
         c.thor_android_keyboard = self.thor_android_keyboard;
@@ -438,6 +442,8 @@ enum Val {
     MapHabitats,
     /// Clears habitat marks. Not stored. 1 this zone, 2 every zone.
     HabitatReset,
+    /// A straight line to a pin or a tracked target (config `thor_map_guide`).
+    MapGuide,
     /// Select+R3, or Select held, moves the pad to the companion.
     FocusCombo,
     /// Swipe to type on the companion keyboard (config `thor_swipe`).
@@ -977,6 +983,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Forgets where monsters have been seen. This zone clears the map that is open. All zones clears every saved map.",
             HabitatReset,
             &[(1, "This zone"), (2, "All zones")],
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Guide line",
+            "Draws a straight line on the companion's map from you to a pin or a tracked target, with the distance and the compass point. The phone has no walkable path, so the line does not follow the ground. It clears when you arrive, or when you tap empty map. Off draws no line.",
+            MapGuide,
+            OFF_ON,
             Now,
         ),
         #[cfg(target_os = "android")]
@@ -2124,6 +2138,7 @@ impl SettingsUi {
             Val::MapNames => self.s.thor_map_names as u32,
             Val::MapHabitats => self.s.thor_map_habitats as u32,
             Val::HabitatReset => 0,
+            Val::MapGuide => self.s.thor_map_guide as u32,
             Val::FocusCombo => self.s.thor_focus_combo as u32,
             Val::Swipe => self.s.thor_swipe as u32,
             Val::AndroidKeyboard => self.s.thor_android_keyboard as u32,
@@ -2263,6 +2278,7 @@ impl SettingsUi {
             Val::MapNames => self.s.thor_map_names = x != 0,
             Val::MapHabitats => self.s.thor_map_habitats = x != 0,
             Val::HabitatReset => super::thor_map::ask_habitat_reset(x as u8),
+            Val::MapGuide => self.s.thor_map_guide = x != 0,
             Val::FocusCombo => self.s.thor_focus_combo = if x == 0 { 0 } else { 1 },
             Val::Swipe => self.s.thor_swipe = x != 0,
             Val::AndroidKeyboard => self.s.thor_android_keyboard = x != 0,

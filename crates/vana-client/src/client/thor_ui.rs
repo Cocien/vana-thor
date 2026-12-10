@@ -162,6 +162,8 @@ enum Kind {
     MapTrack(u8),
     /// Show this dot's kind as a habitat outline.
     MapHabitat,
+    /// A straight line from you to this pin or tracked target.
+    MapGuide,
     Status,
     /// One of the three swipe suggestions.
     Swipe(u8),
@@ -436,6 +438,16 @@ pub struct Model {
     habitat_dirty: bool,
     /// Screen points of the outline being drawn. Cleared and refilled; capacity stays.
     hab_screen: Vec<[f32; 2]>,
+    /// Config `thor_map_guide`. A straight line; the phone has no walkable path.
+    show_guide: bool,
+    guide_tapped: bool,
+    /// World point of the guide line. None when there is no line.
+    guide: Option<(f32, f32)>,
+    /// The line follows the tracked target instead of a fixed pin.
+    guide_follow: bool,
+    guide_dist: i32,
+    guide_bear: &'static str,
+    guide_text: String,
     /// Dots from the last paint, so a tap can name one without building the list again.
     seen: Vec<super::thor_map::DotSeen>,
     kind_order: Vec<usize>,
@@ -671,6 +683,13 @@ impl Model {
             habitat_focus: None,
             habitat_dirty: false,
             hab_screen: Vec::new(),
+            show_guide: true,
+            guide_tapped: false,
+            guide: None,
+            guide_follow: false,
+            guide_dist: -1,
+            guide_bear: "",
+            guide_text: String::new(),
             seen: Vec::new(),
             kind_order: Vec::new(),
             kind_pick: Vec::new(),
@@ -774,7 +793,11 @@ impl Model {
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
-        h ^= self.show_names as u64 ^ (self.show_habitats as u64) << 1;
+        h ^= self.show_names as u64 ^ (self.show_habitats as u64) << 1 ^ (self.show_guide as u64) << 2;
+        if let Some((x, z)) = self.guide {
+            h ^= (x * 10.0) as i32 as u64 ^ ((z * 10.0) as i32 as u64) << 16;
+        }
+        h ^= self.guide_dist as u64 ^ (self.guide_text.len() as u64) << 8;
         h ^= self.habitats.iter().map(|k| k.points.len() as u64).sum::<u64>() << 4;
         h ^= self.habitat_focus.as_ref().map(|s| s.len() as u64).unwrap_or(0) << 16;
         h ^= self.kinds.len() as u64 ^ (self.popup.as_ref().map(|p| p.name.len() as u64).unwrap_or(0) << 4);
@@ -962,6 +985,9 @@ impl Model {
         if !self.habitats_tapped {
             self.show_habitats = cfg.thor_map_habitats;
         }
+        if !self.guide_tapped {
+            self.show_guide = cfg.thor_map_guide;
+        }
         self.take_habitat_reset();
         for (i, ev) in events.iter().enumerate() {
             self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
@@ -990,7 +1016,22 @@ impl Model {
         self.persist_auto_scan(cfg);
         self.persist_names(cfg);
         self.persist_habitats(cfg);
+        self.persist_guide(cfg);
         self.tick_hold(now, w.as_deref_mut(), cfg)
+    }
+
+    /// Writes a tapped guide setting. Tests skip the file so they cannot replace the player's config.
+    fn persist_guide(&mut self, cfg: &mut crate::config::Config) {
+        if !std::mem::take(&mut self.guide_tapped) {
+            return;
+        }
+        cfg.thor_map_guide = self.show_guide;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving the guide line: {e:#}");
+        }
     }
 
     /// Writes a tapped habitat setting. Tests skip the file so they cannot replace the player's config.
@@ -2643,6 +2684,7 @@ impl Model {
             Kind::MapTrack(1) => self.arm_track(true),
             Kind::MapTrack(_) => self.stop_track(),
             Kind::MapHabitat => self.toggle_habitat(),
+            Kind::MapGuide => self.arm_guide(),
             Kind::AutoScan => {
                 let was_on = thor_logic::auto_scan_every(self.auto_scan).is_some();
                 self.auto_scan = thor_logic::auto_scan_next(self.auto_scan);
@@ -3723,6 +3765,67 @@ impl Model {
         }
     }
 
+    fn clear_guide(&mut self) {
+        self.guide = None;
+        self.guide_follow = false;
+        self.guide_dist = -1;
+        self.guide_bear = "";
+        self.guide_text.clear();
+    }
+
+    /// The line goes to this popup. A tracked target keeps moving; a pin stays put.
+    fn arm_guide(&mut self) {
+        let Some((x, z, follow)) = self.popup.as_ref().map(|p| {
+            let follow = self.track.as_ref().is_some_and(|t| {
+                t.known && ((p.id != 0 && t.id == p.id) || t.name == p.name)
+            });
+            (p.x, p.z, follow)
+        }) else {
+            return;
+        };
+        self.guide = Some((x, z));
+        self.guide_follow = follow;
+        self.guide_dist = -1;
+        self.guide_bear = "";
+    }
+
+    fn refresh_guide(&mut self, me: (f32, f32)) {
+        if self.guide_follow
+            && let Some((x, z)) = self.track.as_ref().filter(|t| t.known).map(|t| (t.x, t.z))
+        {
+            self.guide = Some((x, z));
+        }
+        let Some((x, z)) = self.guide else { return };
+        let dist = super::thor_map::yalms(me, (x, z));
+        if dist < 3.0 {
+            self.clear_guide();
+            return;
+        }
+        let whole = dist.round() as i32;
+        let bear = super::thor_map::bearing(x - me.0, z - me.1);
+        if whole != self.guide_dist || bear != self.guide_bear {
+            self.guide_dist = whole;
+            self.guide_bear = bear;
+            self.guide_text = format!("{whole} {bear}");
+        }
+    }
+
+    fn draw_guide(&self, gu: &mut GameUi, xf: &super::thor_map::Xform, area: [f32; 4]) {
+        if !self.show_guide {
+            return;
+        }
+        let Some((x, z)) = self.guide else { return };
+        let from = [area[0] + area[2] * 0.5 - self.map_pan[0], area[1] + area[3] * 0.5 - self.map_pan[1]];
+        let to = xf.world(x, z);
+        let spot = super::thor_map::track_spot(from, to, area, 0.0);
+        let end = spot.at.or(spot.edge).unwrap_or(to);
+        let ink = [0.95, 0.78, 0.25, 0.9];
+        trail_segment(gu, from, end, ink, ink, 1.4);
+        if !self.guide_text.is_empty() {
+            gu.companion_text(&self.guide_text, from[0] + 12.0, from[1] - 16.0, 0, YELLOW);
+        }
+    }
+
     fn toggle_habitat(&mut self) {
         let Some(name) = self
             .popup
@@ -4096,6 +4199,8 @@ impl Model {
         self.draw_map_pins(gu, &xf);
         self.refresh_track(w, map.pos);
         self.draw_track(gu, &xf, area, map.pos);
+        self.refresh_guide(map.pos);
+        self.draw_guide(gu, &xf, area);
         self.draw_party(gu, w, &xf, area);
         self.draw_grid(gu, w, &map.region, &xf, area);
         {
@@ -4152,6 +4257,9 @@ impl Model {
             .map(|s| (s.name.clone(), s.at, s.id, s.monster, s.nm, s.x, s.z));
         let Some((name, at, id, monster, nm, x, z)) = best else {
             self.popup = self.pin_popup(p);
+            if self.popup.is_none() {
+                self.clear_guide();
+            }
             return;
         };
         let extra = w
@@ -4189,7 +4297,7 @@ impl Model {
         let tw = gu
             .text_width(&pop.name)
             .max(if pop.extra.is_empty() { 0.0 } else { gu.text_width(&pop.extra) })
-            .max(if kind_ok { 96.0 } else { 52.0 });
+            .max(96.0);
         let text_h = if pop.extra.is_empty() { 18.0 } else { 34.0 };
         let h = text_h + 22.0 + if hab { 22.0 } else { 0.0 };
         let w = tw + 10.0;
@@ -4206,12 +4314,15 @@ impl Model {
             gu.companion_text(&pop.extra, x + 4.0, y + 16.0, 0, YELLOW);
         }
         let by = y + text_h;
-        let bw = if kind_ok { (w - 8.0) / 2.0 } else { w - 8.0 };
+        let bw = (w - 8.0) / 2.0;
         self.hits.push(([x + 4.0, by, bw, 20.0], Kind::MapTrack(0)));
         gu.companion_text("Track", x + 6.0, by, 0, YELLOW);
         if kind_ok {
             self.hits.push(([x + 6.0 + bw, by, bw, 20.0], Kind::MapTrack(1)));
             gu.companion_text("Kind", x + 8.0 + bw, by, 0, YELLOW);
+        } else {
+            self.hits.push(([x + 6.0 + bw, by, bw, 20.0], Kind::MapGuide));
+            gu.companion_text("Guide", x + 8.0 + bw, by, 0, YELLOW);
         }
         if self.track.is_some() {
             let stop = [x + w - 36.0, y + 1.0, 32.0, 16.0];
@@ -4220,8 +4331,13 @@ impl Model {
         }
         if hab {
             let hy = by + 22.0;
-            self.hits.push(([x + 4.0, hy, (w - 8.0).max(20.0), 20.0], Kind::MapHabitat));
+            let hw = if kind_ok { bw } else { w - 8.0 };
+            self.hits.push(([x + 4.0, hy, hw.max(20.0), 20.0], Kind::MapHabitat));
             gu.companion_text(if hab_on { "Habitat on" } else { "Habitat" }, x + 6.0, hy, 0, YELLOW);
+            if kind_ok {
+                self.hits.push(([x + 6.0 + bw, hy, bw, 20.0], Kind::MapGuide));
+                gu.companion_text("Guide", x + 8.0 + bw, hy, 0, YELLOW);
+            }
         }
     }
 
