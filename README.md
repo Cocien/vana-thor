@@ -65,6 +65,8 @@ players have no use for them.
 </tr>
 </table>
 
+<p align="center"><img src="docs/screenshots/thor/items-scroll.gif" alt="Items tab: the inventory list scrolling down and back up" width="45%"><br><sub><b>Items</b>: the list scrolls with a swipe</sub></p>
+
 Also:
 
 - **Controller control of the bottom screen**: Select + R3 (by default) moves a hand cursor over the companion; the
