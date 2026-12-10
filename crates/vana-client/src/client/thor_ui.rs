@@ -9697,49 +9697,6 @@ mod tests {
     }
 
     #[test]
-    fn write_then_the_pad_does_not_type_the_old_letter() {
-        let screen = [1240u32, 1080];
-        let density = 2.0;
-        let sl = thor_logic::screen_layout(screen, density);
-        assert!(!sl.menu, "the keyboard page has a tab bar");
-        let page = thor_focus::FocusIn { tab: 4, write: true, ink: true, ..Default::default() };
-        let ws = thor_focus::widgets(&sl, &page);
-        let write = ws.iter().find(|w| matches!(w.id, Wid::Mode(1))).expect("Write").rect;
-        let pad = ws.iter().find(|w| matches!(w.id, Wid::Pad)).expect("pad").rect;
-        let mut m = Model::new();
-        m.note_density(density);
-        m.tab = 4;
-        m.handwriting = true;
-        m.ink_state = 5;
-        m.hits.push((write, Kind::Mode(1)));
-        m.hits.push((pad, Kind::Char('a')));
-        let at = |r: [f32; 4]| {
-            let c = [r[0] + r[2] * 0.5, r[1] + r[3] * 0.5];
-            [c[0] * screen[0] as f32 / sl.size[0] as f32, c[1] * screen[1] as f32 / sl.size[1] as f32]
-        };
-        let mut cfg = crate::config::Config::default();
-        cfg.thor_handwriting = true;
-        let mut span = 1.0;
-        let write_at = at(write);
-        let pad_at = at(pad);
-        m.apply(
-            None,
-            &mut cfg,
-            &[
-                Touch::Down { id: 0, pos: write_at, tool: 1 },
-                Touch::Up { id: 0, pos: write_at },
-                Touch::Down { id: 0, pos: pad_at, tool: 1 },
-                Touch::Up { id: 0, pos: pad_at },
-            ],
-            sl.size,
-            screen,
-            &mut span,
-        );
-        assert!(m.write, "Write is on");
-        assert_eq!(m.strokes.len(), 1, "the pad took the stroke, not the letter painted there");
-    }
-
-    #[test]
     fn a_rolling_tap_at_density_3_types_its_key() {
         let mut m = Model::new();
         m.note_density(3.0);

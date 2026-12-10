@@ -1367,8 +1367,13 @@ mod tests {
         assert_eq!(ws[step(&ws, at(Wid::Tab(4)), Dir::Right).unwrap()].id, Wid::Tab(7));
         assert_eq!(ws[step(&ws, at(Wid::Tab(7)), Dir::Right).unwrap()].id, Wid::Tab(5));
         assert_eq!(ws[step(&ws, at(Wid::Tab(5)), Dir::Right).unwrap()].id, Wid::Tab(6));
-        assert_eq!(ws[step(&ws, at(Wid::Tab(6)), Dir::Right).unwrap()].id, Wid::Tab(8));
-        assert!(step(&ws, at(Wid::Tab(8)), Dir::Right).is_none(), "the last bottom tab does not wrap");
+        #[cfg(feature = "dev-tools")]
+        {
+            assert_eq!(ws[step(&ws, at(Wid::Tab(6)), Dir::Right).unwrap()].id, Wid::Tab(8));
+            assert!(step(&ws, at(Wid::Tab(8)), Dir::Right).is_none(), "the last bottom tab does not wrap");
+        }
+        #[cfg(not(feature = "dev-tools"))]
+        assert!(step(&ws, at(Wid::Tab(6)), Dir::Right).is_none(), "the last bottom tab does not wrap");
     }
 
     #[test]
