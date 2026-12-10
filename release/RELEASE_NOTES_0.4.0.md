@@ -17,8 +17,8 @@ Wiki, GM and Camps tabs. It is for [LandSandBoat](https://github.com/LandSandBoa
   also offers pre-releases.
 - The companion (bottom screen) keeps every tab and setting from 0.3.10. Settings and logins carry over when 0.4.0
   is installed over 0.3.x.
-- The config export (Config → Export diagnostics → Config) also blanks the server names that upstream's new
-  per-server game folders are stored under.
+- The config export (Config → Export diagnostics → Config) also leaves out the server names and folder paths of
+  upstream's new per-server game folders, and matches server names whatever their letters' case.
 
 ## Earlier: 0.3.x
 
@@ -106,7 +106,8 @@ same key, so they install over this one.
 ## Privacy
 
 - The **update check** (on by default, Config → Screen → Update check): at most once a day, one request to GitHub's
-  public API for this repository's releases. No account, token or device detail is sent.
+  public API for this repository's releases. No account, token or device detail is sent. A new install first asks
+  five minutes after the title screen has come up.
 - The **Wiki** tab loads [BG-Wiki](https://www.bg-wiki.com/) live, only while the tab is open.
 - **Handwriting** (off by default): when you turn it on and first open Write, the recognition model is downloaded
   from Google (ML Kit), on Wi-Fi by default. Ink is recognised on the device; Google Play services may report

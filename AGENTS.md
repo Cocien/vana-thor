@@ -1,3 +1,17 @@
+<!-- vana-thor: start (this block is the fork's; everything below it is upstream's file, kept as it is) -->
+> **vana-thor.** This repository is vana-thor, the AYN Thor fork of vana-client (origin `Cocien/vana-thor`).
+>
+> - **Never push to, or open pull requests or issues on, `arusiasotto/vana-client` or `lenonk/vana-client`.** The
+>   `upstream` remote is for fetching only. Where the text below says to open a PR into `master`, that is upstream's
+>   rule for upstream's repository and does not apply here.
+> - The working branch is **`thor`**. Releases are the `thor-x.y.z` tags.
+> - Push only when the owner asks. The hook under `.claude/hooks/` is upstream's and is not enabled here
+>   (`.claude/settings.json` is empty).
+>
+> The rest of this file is upstream's contributor guide, kept unchanged so merges from upstream stay clean. Its notes
+> on retail parity, MODLOG and code style describe the client code this fork builds on.
+<!-- vana-thor: end -->
+
 # Agent rules for vana-client
 
 vana-client is retail-parity first. Read the topic you are working on:

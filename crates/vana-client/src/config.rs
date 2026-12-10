@@ -1259,6 +1259,14 @@ fn redact_value(v: &mut serde_json::Value, secrets: &[String]) {
                 if NAMED_MAPS.contains(&k.as_str()) || (mod_switch && k == "on") {
                     blank_keys(&mut child);
                 }
+                // A server's own game folder: the path can name the server too, so it goes as well.
+                if k == "server_game_dirs"
+                    && let Some(dirs) = child.as_object_mut()
+                {
+                    for dir in dirs.values_mut() {
+                        *dir = serde_json::Value::String("[redacted]".into());
+                    }
+                }
                 if k == "game"
                     && let Some(chars) = child.get_mut("characters")
                 {
@@ -1313,18 +1321,35 @@ fn secret_key(k: &str) -> bool {
         || k == "logins"
 }
 
-/// Replaces known secrets and IPv4 addresses. Short secrets are left alone so they cannot eat ordinary words.
+/// Replaces known secrets, whatever their letters' case (a server name is saved in lower case in places and logged
+/// as typed in others), and IPv4 addresses. Short secrets are left alone so they cannot eat ordinary words.
 pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
     let mut out = text.to_string();
-    let mut secrets: Vec<&str> = secrets.iter().map(String::as_str).filter(|s| s.len() >= 3).collect();
+    let mut secrets: Vec<&str> = secrets.iter().map(|s| s.trim()).filter(|s| s.len() >= 3).collect();
     secrets.sort_by_key(|s| std::cmp::Reverse(s.len()));
     secrets.dedup();
     for s in secrets {
-        if out.contains(s) {
-            out = out.replace(s, "[redacted]");
-        }
+        out = replace_ignoring_case(&out, s, "[redacted]");
     }
     redact_ipv4(&out)
+}
+
+/// `text` with every `what` replaced by `with`, ASCII letters matching in either case.
+fn replace_ignoring_case(text: &str, what: &str, with: &str) -> String {
+    // ASCII lower-casing keeps every byte offset, so the matches found in the copies are places in `text`.
+    let (low, what) = (text.to_ascii_lowercase(), what.to_ascii_lowercase());
+    if what.is_empty() || !low.contains(&what) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(i) = low[at..].find(&what) {
+        out.push_str(&text[at..at + i]);
+        out.push_str(with);
+        at += i + what.len();
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 fn redact_ipv4(text: &str) -> String {
@@ -1842,7 +1867,10 @@ impl Config {
             out.push(l.saved_password.clone());
             out.push(l.trust_token.clone());
         }
-        out.retain(|s| s.trim().len() >= 3);
+        // Servers with a game folder of their own, which need not be among the logins.
+        out.extend(self.server_game_dirs.keys().cloned());
+        let mut out: Vec<String> = out.iter().map(|s| s.trim().to_string()).collect();
+        out.retain(|s| s.len() >= 3);
         out
     }
 
@@ -1984,6 +2012,32 @@ mod tests {
         let dirs = v["server_game_dirs"].as_object().unwrap();
         assert_eq!(dirs.len(), 2);
         assert!(dirs.keys().all(|k| k.starts_with('c')));
+    }
+
+    /// Server names are matched in either case, in keys, values and log text, and a server's game folder path is
+    /// not exported: it can name the server, also one that is not among the logins.
+    #[test]
+    fn export_redacts_server_names_in_any_case_and_folder_paths() {
+        let mut c = Config::default();
+        c.server = " MyServer.Example ".into();
+        c.server_game_dirs.insert("myserver.example".into(), "/storage/emulated/0/Game/myserver.example".into());
+        c.server_game_dirs.insert("other.example".into(), "/storage/emulated/0/Game/Other.Example".into());
+        c.unknown.insert("note".into(), serde_json::json!("last seen on MYSERVER.EXAMPLE and other.EXAMPLE"));
+        let red = c.redacted_json();
+        let low = red.to_ascii_lowercase();
+        assert!(!low.contains("myserver.example") && !low.contains("other.example"), "{red}");
+        assert!(!red.contains("/storage/emulated/0/Game/"), "{red}");
+        let v: serde_json::Value = serde_json::from_str(&red).expect("export is json");
+        let dirs = v["server_game_dirs"].as_object().unwrap();
+        assert_eq!(dirs.len(), 2);
+        assert!(dirs.values().all(|d| d == "[redacted]"));
+        assert_eq!(v["note"], "last seen on [redacted] and [redacted]");
+        // The diagnostics text goes through the same list (client/thor.rs).
+        let log = redact_secrets("login to MyServer.example:54231 (OTHER.example folder)", &c.secret_strings());
+        assert_eq!(log, "login to [redacted]:54231 ([redacted] folder)");
+        // Text around a match is kept as it was; nothing matches inside ordinary words by case alone.
+        assert_eq!(redact_secrets("Abc ABC abc", &["abc".to_string()]), "[redacted] [redacted] [redacted]");
+        assert_eq!(redact_secrets("Ünïcode ok", &["zzz".to_string()]), "Ünïcode ok");
     }
 
     #[test]
