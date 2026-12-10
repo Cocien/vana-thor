@@ -20309,9 +20309,6 @@ impl App {
         if let Phase::World(w) = &mut self.phase {
             Self::controller_window(&mut self.cfg, &mut self.gamepad, w, pad.capture.as_ref(), dt);
         }
-        if let Phase::World(w) = &mut self.phase {
-            lua::input::pad_mapped(w, pad.mapped, pad.slots);
-        }
         #[cfg(target_os = "android")]
         let screen_up = thor::has_window() && self.cfg.second_screen;
         #[cfg(not(target_os = "android"))]
@@ -20355,6 +20352,12 @@ impl App {
                 thor_focus::give_back();
                 thor_focus::note_exit_holds(&pad.buttons, pad.axes, self.cfg.gamepad_deadzone);
             }
+        }
+        // Mods' input.pad, after the routing: nothing while the companion has the pad, and a stick held on the way
+        // back stays centred until it is let go (as their button and axis filter above).
+        if let Phase::World(w) = &mut self.phase {
+            let (mapped, slots) = thor_focus::mods_mapped(pad.mapped, pad.slots);
+            lua::input::pad_mapped(w, mapped, slots);
         }
         self.input.set_pad(routed.pad);
         self.input.set_stick(routed.stick);

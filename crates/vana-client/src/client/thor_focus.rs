@@ -474,6 +474,23 @@ impl Gate {
     }
 }
 
+impl Gate {
+    /// What mods read through `input.pad` (the sticks as the button settings map them: movement X / Y, camera X / Y;
+    /// and the buttons on the confirm, cancel and menu slots). While the companion has the pad they read as with no
+    /// pad at all: centred sticks and no slots. A stick still held from the companion (the latch `mods_axes`
+    /// clears once it is let go) keeps all four centred, since the settings decide which stick moves and which
+    /// turns the camera.
+    pub fn mods_mapped(&self, mapped: [f32; 4], slots: [Option<u8>; 3]) -> ([f32; 4], [Option<u8>; 3]) {
+        if self.focused() {
+            ([0.0; 4], [None; 3])
+        } else if self.mod_axes[..4].iter().any(|&held| held) {
+            ([0.0; 4], slots)
+        } else {
+            (mapped, slots)
+        }
+    }
+}
+
 /// Round stick dead zone, the same shape as `gamepad`. The band is at least 0.05 so a stick that
 /// rests a hair off centre still counts as released when the configured zone is 0.
 fn pair_neutral(x: f32, y: f32, dead: f32) -> bool {
@@ -526,6 +543,10 @@ pub fn mods_see(buttons: &[u8], on: bool) -> Vec<u8> {
 
 pub fn mods_axes(axes: [f32; 6], on: bool, dead: f32) -> [f32; 6] {
     gate().mods_axes(axes, on, dead)
+}
+
+pub fn mods_mapped(mapped: [f32; 4], slots: [Option<u8>; 3]) -> ([f32; 4], [Option<u8>; 3]) {
+    gate().mods_mapped(mapped, slots)
 }
 
 pub fn route(
@@ -1394,6 +1415,44 @@ mod tests {
         assert!(!a.focused && !a.drop_events);
         assert_eq!(a.pad, gamepad::bit(0));
         assert_eq!(a.stick[0], 0.3);
+    }
+
+    /// Mods' `input.pad` gets no sticks and no slot buttons while the companion has the pad, and a stick held on the
+    /// way back stays centred until it is let go.
+    #[test]
+    fn companion_focus_gives_mods_no_mapped_pad() {
+        let mut g = Gate::new();
+        let slots = gamepad::bit(SLOT_R3) | gamepad::bit(SLOT_SELECT);
+        let (mapped, map) = ([0.8, -0.4, 0.2, 0.1], [Some(3), Some(0), Some(2)]);
+        let dead = 0.33;
+        // The game has the pad: mods read it.
+        assert_eq!(g.mods_mapped(mapped, map), (mapped, map));
+        let chord = [SELECT, R3];
+        let on =
+            g.step(&chord, false, slots, mapped, slots, gamepad::bit(SLOT_SELECT), Combo::SelectR3, 16, true, false);
+        assert!(on.focused && on.entered);
+        // From the frame the focus moves, and while it stays: centred, no slots (what a mod held is cleared).
+        assert_eq!(g.mods_mapped(mapped, map), ([0.0; 4], [None; 3]));
+        let held = g.step(&[], false, 0, mapped, slots, gamepad::bit(SLOT_SELECT), Combo::SelectR3, 16, true, false);
+        assert!(held.focused);
+        assert_eq!(g.mods_mapped(mapped, map), ([0.0; 4], [None; 3]));
+        // Back to the game with the left stick still pushed: the slots are the settings again, the sticks stay
+        // centred for mods until the stick is let go.
+        let back =
+            g.step(&chord, false, slots, mapped, slots, gamepad::bit(SLOT_SELECT), Combo::SelectR3, 16, true, false);
+        assert!(!back.focused && back.exited);
+        let axes = [0.8, -0.4, 0.0, 0.0, 0.0, 0.0];
+        g.note_exit_holds(&chord, axes, dead);
+        assert_eq!(g.mods_mapped(mapped, map), ([0.0; 4], map));
+        assert_eq!(g.mods_axes(axes, true, dead), [0.0; 6]);
+        assert_eq!(g.mods_mapped(mapped, map), ([0.0; 4], map));
+        // Let go: the next push is the mods' again.
+        assert_eq!(g.mods_axes([0.0; 6], true, dead), [0.0; 6]);
+        assert_eq!(g.mods_mapped(mapped, map), (mapped, map));
+        // A trigger held on the way out does not centre the sticks.
+        let mut g = Gate::new();
+        g.note_exit_holds(&[], [0.0, 0.0, 0.0, 0.0, 0.9, 0.0], dead);
+        assert_eq!(g.mods_mapped(mapped, map), (mapped, map));
     }
 
     #[test]
