@@ -37,6 +37,9 @@ like the game's own menus. Taps on the bottom screen stay there: they never move
 
 The top screen is the game; the bottom screen is the companion. These are from a Thor running 0.3.10.
 
+The **GM** and **Camps** tabs are always shown today. A later version will put both behind a toggle, since most
+players have no use for them.
+
 <p align="center"><img src="docs/screenshots/thor/top.jpg" alt="Top screen: the game, with the character standing in Konschtat Highlands" width="70%"><br><sub>Top screen: the game itself, unchanged</sub></p>
 
 <table>
