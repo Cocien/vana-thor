@@ -14258,7 +14258,12 @@ impl App {
                     }
                 }
                 // FUN_100f07b0: handled where the map records are.
-                NetEvent::MapGroup { id, zone, pos } => world.map_cmds.push(map::Cmd::Party { id, zone, pos }),
+                NetEvent::MapGroup { id, zone, pos } => {
+                    // The companion map reads this cache. It does not send c2s 0x0D2; the position arrives
+                    // only when the player's own map already asked.
+                    thor_map::note_party(id, zone, pos[0], pos[2]);
+                    world.map_cmds.push(map::Cmd::Party { id, zone, pos });
+                }
                 NetEvent::EventAnswer { id, data } => {
                     if let Some(l) = world.event.as_mut() {
                         l.rt.answer(id, &data);

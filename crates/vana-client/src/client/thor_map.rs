@@ -494,6 +494,37 @@ pub fn track_spot(from: [f32; 2], to: [f32; 2], area: [f32; 4], dist: f32) -> Tr
     TrackSpot { dist, at: None, edge, dir }
 }
 
+struct PartyFix {
+    id: u32,
+    zone: u16,
+    x: f32,
+    z: f32,
+}
+
+/// World positions from s2c 0x0A0. The companion never asks for them.
+static PARTY_FIX: std::sync::Mutex<Vec<PartyFix>> = std::sync::Mutex::new(Vec::new());
+
+pub fn note_party(id: u32, zone: u16, x: f32, z: f32) {
+    if !x.is_finite() || !z.is_finite() {
+        return;
+    }
+    let Ok(mut g) = PARTY_FIX.lock() else { return };
+    if let Some(p) = g.iter_mut().find(|p| p.id == id) {
+        p.zone = zone;
+        p.x = x;
+        p.z = z;
+        return;
+    }
+    if g.len() >= 18 {
+        g.remove(0);
+    }
+    g.push(PartyFix { id, zone, x, z });
+}
+
+pub fn party_at(id: u32, zone: u16) -> Option<(f32, f32)> {
+    PARTY_FIX.lock().ok().and_then(|g| g.iter().find(|p| p.id == id && p.zone == zone).map(|p| (p.x, p.z)))
+}
+
 /// Pins, and the tracked point drawn larger (`target`).
 pub fn publish_marks(zone: u16, pins: &[Pin], track: Option<(f32, f32)>) {
     let mut dots: Vec<(f32, f32, u32, bool)> =
@@ -664,6 +695,15 @@ mod tests {
         assert!(off.at.is_none());
         assert!((edge[0] - 188.0).abs() < 0.5 && (edge[1] - 50.0).abs() < 0.5, "{edge:?}");
         assert!(off.dir[0] > 0.9, "the arrow points toward the target");
+    }
+
+    #[test]
+    fn a_party_position_is_remembered_for_that_zone() {
+        note_party(0xabc, 104, 12.0, -4.0);
+        assert_eq!(party_at(0xabc, 104), Some((12.0, -4.0)));
+        assert_eq!(party_at(0xabc, 105), None);
+        note_party(0xabc, 104, 3.0, 5.0);
+        assert_eq!(party_at(0xabc, 104), Some((3.0, 5.0)));
     }
 
     fn scratch() -> std::path::PathBuf {

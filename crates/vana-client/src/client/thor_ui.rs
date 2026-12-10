@@ -460,6 +460,9 @@ pub struct Model {
     track_label: String,
     /// Wide Scan generation already checked for the tracked NM.
     track_gen: u64,
+    /// Away members' lines, rebuilt only when the roster's zones change.
+    party_sig: u64,
+    party_away: Vec<String>,
     party_n: usize,
     bag_n: usize,
     bag_ids: Vec<u8>,
@@ -679,6 +682,8 @@ impl Model {
             track_dist: -1,
             track_label: String::new(),
             track_gen: u64::MAX,
+            party_sig: u64::MAX,
+            party_away: Vec::new(),
             party_n: 0,
             bag_n: 1,
             bag_ids: Vec::new(),
@@ -762,6 +767,7 @@ impl Model {
             h ^= (t.x * 10.0) as i32 as u64 ^ ((t.z * 10.0) as i32 as u64) << 20;
         }
         h ^= self.track_dist as u64 ^ (self.track_label.len() as u64) << 12;
+        h ^= self.party_sig ^ (self.party_away.len() as u64) << 8;
         h ^= match self.grid_key {
             super::thor_map::Square::Hidden => 1,
             super::thor_map::Square::Unknown => 2,
@@ -3939,6 +3945,7 @@ impl Model {
         self.draw_map_pins(gu, &xf);
         self.refresh_track(w, map.pos);
         self.draw_track(gu, &xf, area, map.pos);
+        self.draw_party(gu, w, &xf, area);
         self.draw_grid(gu, w, &map.region, &xf, area);
         {
             let (b, _, _, _) = gu.parts();
@@ -4175,6 +4182,84 @@ impl Model {
         self.track_label.clear();
         self.track_dist = -1;
         self.publish_mini();
+    }
+
+    fn sync_party(&mut self, world: &super::World) {
+        let mut sig = world.pos_zone as u64;
+        for m in world.party.members() {
+            if m.id == 0 || m.id == world.my_id {
+                continue;
+            }
+            sig = sig.wrapping_mul(0x9E37).wrapping_add(m.id as u64 ^ (m.zone as u64) << 32 ^ (m.away as u64) << 48);
+            for b in m.name.bytes() {
+                sig = sig.wrapping_mul(0x9E37).wrapping_add(b as u64);
+            }
+        }
+        if sig == self.party_sig {
+            return;
+        }
+        self.party_sig = sig;
+        self.party_away.clear();
+        for m in world.party.members() {
+            if m.id == 0 || m.id == world.my_id || (m.away == 0 && m.zone == world.pos_zone) {
+                continue;
+            }
+            let zone = world
+                .names
+                .as_deref()
+                .and_then(|n| crate::dat::names::NameSource::place(n, m.zone as u32))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| m.zone.to_string());
+            let name = if m.name.is_empty() { format!("{:#x}", m.id) } else { m.name.clone() };
+            self.party_away.push(format!("{name}  {zone}"));
+        }
+    }
+
+    fn draw_party(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        xf: &super::thor_map::Xform,
+        area: [f32; 4],
+    ) {
+        let Some(world) = w else { return };
+        self.sync_party(world);
+        let own = world.party.own_flags;
+        for m in world.party.members() {
+            if m.id == 0 || m.id == world.my_id || m.away != 0 || m.zone != world.pos_zone {
+                continue;
+            }
+            let pos = world
+                .entities
+                .get(&m.id)
+                .map(|e| (e.pos.x, e.pos.z))
+                .or_else(|| super::thor_map::party_at(m.id, world.pos_zone));
+            let Some((x, z)) = pos else { continue };
+            let at = xf.world(x, z);
+            if at[0] < area[0] - 8.0
+                || at[1] < area[1] - 8.0
+                || at[0] > area[0] + area[2] + 8.0
+                || at[1] > area[1] + area[3] + 8.0
+            {
+                continue;
+            }
+            let alliance = (m.flags ^ own) & 3 != 0;
+            let rgba = if alliance { [0.30, 0.45, 0.92, 1.0] } else { [0.20, 0.78, 0.86, 1.0] };
+            diamond(gu, at[0], at[1], 5.5, rgba, [0.05, 0.04, 0.03, 1.0]);
+            if !m.name.is_empty() {
+                gu.companion_text(&m.name, at[0] + 8.0, at[1] - 14.0, 0, WHITE);
+            }
+        }
+        for (i, line) in self.party_away.iter().enumerate() {
+            let y = area[1] + 36.0 + i as f32 * 16.0;
+            if y > area[1] + area[3] - 18.0 {
+                break;
+            }
+            let tw = gu.text_width(line);
+            let x = area[0] + area[2] - tw - 4.0;
+            gu.rect(x - 2.0, y - 1.0, tw + 4.0, 15.0, [0.10, 0.08, 0.05, 0.8]);
+            gu.companion_text(line, x, y, 0, WHITE);
+        }
     }
 
     fn draw_track(&mut self, gu: &mut GameUi, xf: &super::thor_map::Xform, area: [f32; 4], me: (f32, f32)) {
