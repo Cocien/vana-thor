@@ -241,11 +241,7 @@ impl App {
             .as_ref()
             .map_or(1.0, |g| {
                 let from_ctx = g.egui_ctx.pixels_per_point() as f64;
-                if from_ctx > 0.01 {
-                    from_ctx
-                } else {
-                    g.window.scale_factor()
-                }
+                if from_ctx > 0.01 { from_ctx } else { g.window.scale_factor() }
             })
             .max(0.01);
         let pos = egui::pos2((physical.0 / ppp) as f32, (physical.1 / ppp) as f32);

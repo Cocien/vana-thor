@@ -76,11 +76,7 @@ pub fn install_incomplete_detail(ffxi_dir: &Path) -> String {
             parts.push("installer volumes are staged under .download");
         }
     }
-    if parts.is_empty() {
-        "The install could not be verified.".into()
-    } else {
-        parts.join("; ")
-    }
+    if parts.is_empty() { "The install could not be verified.".into() } else { parts.join("; ") }
 }
 
 /// Partial or interrupted install under `game_dir` (parent of `FINAL FANTASY XI`).
@@ -106,11 +102,7 @@ pub fn needs_recovery(game_dir: &Path) -> bool {
 pub fn sync_config(cfg: &mut crate::config::Config) {
     let ffxi = cfg.ffxi_dir();
     let game_dir = &cfg.game_dir;
-    if crate::android_fs::setup_done()
-        && !interrupted_install(game_dir)
-        && !incomplete(&ffxi)
-        && !cfg.installed
-    {
+    if crate::android_fs::setup_done() && !interrupted_install(game_dir) && !incomplete(&ffxi) && !cfg.installed {
         log::info!("restoring installed from app setup marker");
         cfg.installed = true;
         if let Err(e) = cfg.save() {

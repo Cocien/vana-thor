@@ -9147,6 +9147,8 @@ struct World {
     /// target going, s2c 0x052, a zone change or 10 s (inf) do.
     control_lock: Option<(Instant, u32)>,
     lock_carry: bool,
+    /// Ours: (zone, instanced sub-area) last read from the NPC ids for event files (event::event_zone).
+    event_area: Option<(u16, u16)>,
     /// Mog House layout mode (client/layout.rs), and its view kept for the house visit (myroom +0x24).
     layout: Option<layout::Layout>,
     layout_view: u8,
@@ -10984,31 +10986,33 @@ impl App {
             }
             #[cfg(not(target_os = "android"))]
             {
-            // Everything read into locals first: a folder whose DLL cannot be read leaves the open files and the
-            // tables as they were (index none: the next call tries again).
-            let dir = self.cfg.ffxi_dir();
-            let index = Arc::new(DatIndex::open(&dir)?);
-            let dll_path = crate::dat::ffximain(&dir);
-            let dll = std::fs::read(&dll_path).map_err(|e| anyhow::anyhow!("reading {}: {e}", dll_path.display()))?;
-            let keys = Arc::new(zone::Keys::from_ffximain(&dll)?);
-            // The expansions these files hold (character select, the creator, the world).
-            self.installed = crate::dat::installed(&dir);
-            self.keys_table = Some(keys);
-            self.knock_table = crate::dat::tables::knockback(&dll).ok();
-            self.search_words =
-                crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            let lang = crate::dat::lang::files() as u8;
-            let blu_desc = crate::dat::msg::current_slot_file(&dll, lang, 0x1a);
-            self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc)));
-            self.cnq_tables = crate::dat::tables::conquest(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            self.point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
-                .map(|slot| crate::dat::msg::current_slot_file(&dll, lang, slot));
-            self.msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
-                .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, lang, slot)).flatten());
-            self.input.load(&dll);
-            // The DLL tables built outside the client (text commands, chat colours, Monstrosity) follow.
-            crate::dat::use_ffxi_dir(&dir);
-            self.index = Some(index);
+                // Everything read into locals first: a folder whose DLL cannot be read leaves the open files and the
+                // tables as they were (index none: the next call tries again).
+                let dir = self.cfg.ffxi_dir();
+                let index = Arc::new(DatIndex::open(&dir)?);
+                let dll_path = crate::dat::ffximain(&dir);
+                let dll =
+                    std::fs::read(&dll_path).map_err(|e| anyhow::anyhow!("reading {}: {e}", dll_path.display()))?;
+                let keys = Arc::new(zone::Keys::from_ffximain(&dll)?);
+                // The expansions these files hold (character select, the creator, the world).
+                self.installed = crate::dat::installed(&dir);
+                self.keys_table = Some(keys);
+                self.knock_table = crate::dat::tables::knockback(&dll).ok();
+                self.search_words =
+                    crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
+                let lang = crate::dat::lang::files() as u8;
+                let blu_desc = crate::dat::msg::current_slot_file(&dll, lang, 0x1a);
+                self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc)));
+                self.cnq_tables =
+                    crate::dat::tables::conquest(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
+                self.point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
+                    .map(|slot| crate::dat::msg::current_slot_file(&dll, lang, slot));
+                self.msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
+                    .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, lang, slot)).flatten());
+                self.input.load(&dll);
+                // The DLL tables built outside the client (text commands, chat colours, Monstrosity) follow.
+                crate::dat::use_ffxi_dir(&dir);
+                self.index = Some(index);
             }
         }
         Ok((self.index.clone().unwrap(), self.keys_table.clone().unwrap()))
@@ -11291,8 +11295,7 @@ impl App {
             {
                 true
             }
-        }
-        {
+        } {
             self.busy = false;
         }
         match task {
@@ -11338,7 +11341,7 @@ impl App {
                     }
                     Err(e) => log::warn!("game data: {e:#}"),
                 }
-            },
+            }
             Task::Ship(res) => match (res, &mut self.phase) {
                 (Ok(l), Phase::World(w)) => w.ships.ready.push(l),
                 (Err(e), _) => log::warn!("ship: {e:#}"),
@@ -12002,6 +12005,7 @@ impl App {
                             event_end_at: None,
                             control_lock: None,
                             lock_carry: false,
+                            event_area: None,
                             layout: None,
                             layout_view: 0,
                             garden: None,
@@ -18061,7 +18065,15 @@ impl App {
                                         if input.clicked {
                                             lu.press_at(p);
                                         }
-                                        outs.push(c.pointer(lu, &mut self.lobby_values, p, input.moved, input.clicked, sw, sh));
+                                        outs.push(c.pointer(
+                                            lu,
+                                            &mut self.lobby_values,
+                                            p,
+                                            input.moved,
+                                            input.clicked,
+                                            sw,
+                                            sh,
+                                        ));
                                     }
                                     for out in outs {
                                         if let Some(a) = self.audio.as_mut() {
@@ -19787,8 +19799,11 @@ impl App {
             }
         }
         if std::mem::take(&mut self.present_dirty) {
-            gfx.config.present_mode =
-                present_mode(&gfx.surface.as_ref().expect("surface").get_capabilities(&gfx.gpu.adapter), self.frame_limit, &gfx.window);
+            gfx.config.present_mode = present_mode(
+                &gfx.surface.as_ref().expect("surface").get_capabilities(&gfx.gpu.adapter),
+                self.frame_limit,
+                &gfx.window,
+            );
             gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
         }
         self.perf.limit = format!(
@@ -23588,7 +23603,8 @@ impl ApplicationHandler for App {
             self.shown = true;
             window.set_visible(true);
         }
-        self.gfx = Some(Gfx { window, gpu, surface: Some(surface), config, depth, egui_ctx, egui_state, egui_renderer });
+        self.gfx =
+            Some(Gfx { window, gpu, surface: Some(surface), config, depth, egui_ctx, egui_state, egui_renderer });
     }
 
     /// The raw motion while a look drag holds the pointer locked.
@@ -23685,11 +23701,7 @@ impl ApplicationHandler for App {
             WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
                 if gfx.window.fullscreen().is_none() {
                     let lock = if self.first_run.is_some() {
-                        if cfg!(target_os = "android") {
-                            None
-                        } else {
-                            Some(firstrun::WINDOW)
-                        }
+                        if cfg!(target_os = "android") { None } else { Some(firstrun::WINDOW) }
                     } else {
                         Some(self.cfg.window_size())
                     };

@@ -2652,8 +2652,9 @@ pub fn queue(w: &mut World, s: EventStart) {
         return;
     }
     log::info!(
-        "event start: zone {} event {:#x} target {:#x} index {} mode {:#x} params {:?}",
+        "event start: zone {} zone2 {} event {:#x} target {:#x} index {} mode {:#x} params {:?}",
         s.zone,
+        s.zone2,
         s.event,
         s.target,
         s.index,
@@ -2893,13 +2894,47 @@ fn actors_idle(w: &mut World, wt: &mut Waiting) -> bool {
     waiting.is_none()
 }
 
+/// Zone number of a server id (0x01000000 | zone << 12 | index); None for players and special ids.
+fn id_zone(id: u32) -> Option<u16> {
+    (id >> 24 == 1).then_some(((id >> 12) & 0xfff) as u16)
+}
+
+/// The current zone passed to `file_zone`, from the player zone, the NPC ids present and a remembered sub-area.
+/// Ours, not retail's: see MODLOG "Odyssey Sheol: Gaol event files".
+fn event_zone_for(
+    zone: u16,
+    entity_ids: impl IntoIterator<Item = u32>,
+    remembered: Option<(u16, u16)>,
+) -> (u16, Option<(u16, u16)>) {
+    if zone >= 1000 {
+        return (zone, remembered);
+    }
+    let mut counts: HashMap<u16, usize> = HashMap::new();
+    for z in entity_ids.into_iter().filter_map(id_zone).filter(|z| (1000..=0x513).contains(z)) {
+        *counts.entry(z).or_default() += 1;
+    }
+    if let Some((area, _)) = counts.into_iter().max_by_key(|&(z, n)| (n, z)) {
+        return (area, Some((zone, area)));
+    }
+    match remembered {
+        Some((z, area)) if z == zone => (area, remembered),
+        _ => (zone, remembered),
+    }
+}
+
+fn event_zone(w: &mut World, fallback: u16) -> u16 {
+    let zone = w.zone.unwrap_or(fallback);
+    let (z, mem) = event_zone_for(zone, w.entities.keys().copied(), w.event_area);
+    w.event_area = mem;
+    z
+}
 fn begin(w: &mut World, mut wt: Box<Waiting>, index: &DatIndex) {
     let s = wt.start.clone();
     let (cancel, event) = (wt.cancel, s.event);
     let (start_zone, start_actor) = (s.zone, s.target);
-    let fz = file_zone(&s, w.zone.unwrap_or(s.zone));
+    let fz = file_zone(&s, event_zone(w, s.zone));
     let blocks = wt.blocks.take().unwrap_or_default();
-    log::info!("event {:#x}: actors ready after {:.2} s", s.event, wt.since.elapsed().as_secs_f32());
+    log::info!("event {:#x}: actors ready after {:.2} s (file zone {fz})", s.event, wt.since.elapsed().as_secs_f32());
     let dialog = Dialog::load(index, fz).map_err(|e| log::warn!("dialogue of zone {fz}: {e:#}")).ok();
     let start = Start { zone: s.zone, event: s.event, target: s.target, params: s.params, strings: s.strings.clone() };
     let mut st = State::new(s);
@@ -2973,7 +3008,7 @@ pub fn ready(w: &mut World, dt: f32, queued: &HashSet<u32>) {
             w.event_pending = Some(wt);
         } else {
             if wt.blocks.is_none() {
-                let fz = file_zone(&wt.start, w.zone.unwrap_or(wt.start.zone));
+                let fz = file_zone(&wt.start, event_zone(w, wt.start.zone));
                 let blocks = crate::dat::event::load(&index, fz)
                     .map_err(|e| log::warn!("event file of zone {fz}: {e:#}"))
                     .unwrap_or_default();
@@ -3064,9 +3099,12 @@ pub fn update(w: &mut World, dt: f32) {
         p.since += ticks;
     }
     if !live.rt.done() && live.rt.idle() && live.st.msg.is_none() && live.st.choice.is_none() {
-        // Every thread ended without 0x21: the server ends these (0x052); then the client cancels.
+        // Every thread ended without 0x21. Retail does not idle-end packet-started events (MODLOG mods.md); ours
+        // still does after 10 s so a stuck VM does not lock the player until relog (874+ events can go idle).
         let since = *live.st.idle_since.get_or_insert_with(Instant::now);
-        if live.st.released || since.elapsed().as_secs_f32() > 10.0 {
+        let packet = live.st.start.mode as u32 & mode::PACKET_START != 0;
+        let timeout = since.elapsed().as_secs_f32() > 10.0;
+        if live.st.released || timeout {
             let s = &live.st.start;
             let _ = w.net.commands.send(NetCommand::EventEnd {
                 target: s.target,
@@ -3076,7 +3114,14 @@ pub fn update(w: &mut World, dt: f32) {
                 event: s.event,
                 mode: 0,
             });
-            log::info!("event {:#x}: idle, cancelled", s.event);
+            if packet {
+                log::warn!(
+                    "event {:#x}: idle for 10 s, cancelled (packet-started; retail waits for s2c 0x052 mode 2)",
+                    s.event
+                );
+            } else {
+                log::info!("event {:#x}: idle, cancelled", s.event);
+            }
             finish(w, live, true);
             return;
         }
@@ -5509,7 +5554,22 @@ mod tests {
         assert_eq!(file_zone(&s, 230), 1012);
         let s = EventStart { zone: 50, zone2: 0, ..Default::default() };
         assert_eq!(file_zone(&s, 50), 1000);
+        assert_eq!(id_zone(0x0140_1064), Some(1025));
+        assert_eq!(id_zone(0x156), None);
         assert_eq!(dir_of(rad_of(200)), 200);
+    }
+
+    #[test]
+    fn event_zone_for_sub_areas() {
+        assert_eq!(event_zone_for(1025, [], None), (1025, None));
+        let prep = [0x0140_1064u32, 0x0140_1066];
+        assert_eq!(event_zone_for(298, prep, None), (1025, Some((298, 1025))));
+        // Ties go to the higher sub-area id.
+        let tie = [0x0140_0001u32, 0x0140_1001u32];
+        assert_eq!(event_zone_for(298, tie, None).0, 1025);
+        assert_eq!(event_zone_for(298, [], Some((298, 1025))), (1025, Some((298, 1025))));
+        assert_eq!(event_zone_for(298, [], Some((247, 1025))), (298, Some((247, 1025))));
+        assert_eq!(event_zone_for(247, [0x00f7_0001], None), (247, None));
     }
 
     fn view(id: u32, status: u8, busy: bool, hidden: bool, acting: bool) -> IdleView {

@@ -242,9 +242,8 @@ fn release_from_json(v: &serde_json::Value) -> Option<Release> {
 fn latest_release() -> Result<Option<Release>> {
     #[cfg(target_os = "android")]
     {
-        let url = std::env::var("VANA_RELEASES_API").unwrap_or_else(|_| {
-            format!("https://api.github.com/repos/{}/releases?per_page=30", client_release_repo())
-        });
+        let url = std::env::var("VANA_RELEASES_API")
+            .unwrap_or_else(|_| format!("https://api.github.com/repos/{}/releases?per_page=30", client_release_repo()));
         let v: serde_json::Value = serde_json::from_str(&get_text(&url)?)?;
         let mut best: Option<Release> = None;
         for r in v
@@ -594,10 +593,7 @@ impl UpdateUi {
                         })?;
                         crate::android_fs::install_apk(&dest)?;
                         status.locked().client = Client::Current;
-                        lines.push(format!(
-                            "vana-client {} downloaded; confirm install in the system prompt.",
-                            r.tag
-                        ));
+                        lines.push(format!("vana-client {} downloaded; confirm install in the system prompt.", r.tag));
                     }
                     #[cfg(not(target_os = "android"))]
                     {
@@ -619,11 +615,9 @@ impl UpdateUi {
                         let from = running_client_version();
                         match super::notes::fetch(&from, &r.tag) {
                             Ok(notes) if !notes.is_empty() => {
-                                if let Err(e) = super::notes::save(&super::notes::Saved {
-                                    from,
-                                    to: r.tag.clone(),
-                                    notes,
-                                }) {
+                                if let Err(e) =
+                                    super::notes::save(&super::notes::Saved { from, to: r.tag.clone(), notes })
+                                {
                                     log::warn!("update: can't keep the release notes: {e:#}");
                                 }
                             }
@@ -1002,7 +996,7 @@ impl View {
 
 #[cfg(test)]
 mod tests {
-    use super::{SIGNING_KEY, asset_name, newer, signed_by, signed_text, thousands};
+    use super::{SIGNING_KEY, asset_name, newer, newer_client, release_tag_version, signed_by, signed_text, thousands};
 
     /// Each platform asks for its asset; only the published ones carry the release names.
     #[test]
