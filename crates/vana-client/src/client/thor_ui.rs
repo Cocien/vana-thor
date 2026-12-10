@@ -160,6 +160,8 @@ enum Kind {
     MapPinDone,
     /// 0 track this dot, 1 track its kind, 2 stop tracking.
     MapTrack(u8),
+    /// Show this dot's kind as a habitat outline.
+    MapHabitat,
     Status,
     /// One of the three swipe suggestions.
     Swipe(u8),
@@ -425,6 +427,15 @@ pub struct Model {
     /// Config `thor_map_names`. On shows one name per monster kind, and notable-monster names.
     show_names: bool,
     names_tapped: bool,
+    /// Config `thor_map_habitats`. Off records nothing and draws no shade.
+    show_habitats: bool,
+    habitats_tapped: bool,
+    habitats: Vec<super::thor_map::Habitat>,
+    /// When set, only this kind's outline is drawn.
+    habitat_focus: Option<String>,
+    habitat_dirty: bool,
+    /// Screen points of the outline being drawn. Cleared and refilled; capacity stays.
+    hab_screen: Vec<[f32; 2]>,
     /// Dots from the last paint, so a tap can name one without building the list again.
     seen: Vec<super::thor_map::DotSeen>,
     kind_order: Vec<usize>,
@@ -654,6 +665,12 @@ impl Model {
             axis: Vec::new(),
             show_names: true,
             names_tapped: false,
+            show_habitats: false,
+            habitats_tapped: false,
+            habitats: Vec::new(),
+            habitat_focus: None,
+            habitat_dirty: false,
+            hab_screen: Vec::new(),
             seen: Vec::new(),
             kind_order: Vec::new(),
             kind_pick: Vec::new(),
@@ -757,7 +774,9 @@ impl Model {
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
-        h ^= self.show_names as u64;
+        h ^= self.show_names as u64 ^ (self.show_habitats as u64) << 1;
+        h ^= self.habitats.iter().map(|k| k.points.len() as u64).sum::<u64>() << 4;
+        h ^= self.habitat_focus.as_ref().map(|s| s.len() as u64).unwrap_or(0) << 16;
         h ^= self.kinds.len() as u64 ^ (self.popup.as_ref().map(|p| p.name.len() as u64).unwrap_or(0) << 4);
         h ^= self.map_pins.len() as u64 ^ (self.strokes.len() as u64) << 8 ^ (self.stroke_n as u64) << 16;
         h ^= (self.draw_on as u64) << 1 ^ (self.pins_open as u64) << 2 ^ (self.pin_edit.is_some() as u64) << 3;
@@ -940,6 +959,10 @@ impl Model {
         if !self.names_tapped {
             self.show_names = cfg.thor_map_names;
         }
+        if !self.habitats_tapped {
+            self.show_habitats = cfg.thor_map_habitats;
+        }
+        self.take_habitat_reset();
         for (i, ev) in events.iter().enumerate() {
             self.ev_at = stamps.get(i).copied().flatten().filter(|t| *t <= now);
             match *ev {
@@ -966,7 +989,37 @@ impl Model {
         }
         self.persist_auto_scan(cfg);
         self.persist_names(cfg);
+        self.persist_habitats(cfg);
         self.tick_hold(now, w.as_deref_mut(), cfg)
+    }
+
+    /// Writes a tapped habitat setting. Tests skip the file so they cannot replace the player's config.
+    fn persist_habitats(&mut self, cfg: &mut crate::config::Config) {
+        if !std::mem::take(&mut self.habitats_tapped) {
+            return;
+        }
+        cfg.thor_map_habitats = self.show_habitats;
+        if cfg!(test) {
+            return;
+        }
+        if let Err(e) = cfg.save() {
+            log::warn!("thor: saving map habitats: {e:#}");
+        }
+    }
+
+    fn take_habitat_reset(&mut self) {
+        let which = super::thor_map::take_habitat_reset();
+        if which == 0 {
+            return;
+        }
+        self.habitats.clear();
+        self.habitat_focus = None;
+        self.habitat_dirty = false;
+        if cfg!(test) {
+            return;
+        }
+        let zone = (which == 1).then_some(self.pins_zone);
+        super::thor_map::forget_habitat(&super::thor_map::marks_dir(), zone);
     }
 
     /// Writes a tapped names setting. Tests skip the file so they cannot replace the player's config.
@@ -2589,6 +2642,7 @@ impl Model {
             Kind::MapTrack(0) => self.arm_track(false),
             Kind::MapTrack(1) => self.arm_track(true),
             Kind::MapTrack(_) => self.stop_track(),
+            Kind::MapHabitat => self.toggle_habitat(),
             Kind::AutoScan => {
                 let was_on = thor_logic::auto_scan_every(self.auto_scan).is_some();
                 self.auto_scan = thor_logic::auto_scan_next(self.auto_scan);
@@ -3579,23 +3633,114 @@ impl Model {
         if self.marks_loaded && self.pins_zone == zone {
             return;
         }
+        if self.marks_loaded {
+            self.save_habitats();
+        }
         if self.stroke_open {
             self.finish_stroke();
         }
         self.pin_edit = None;
         self.pins_zone = zone;
         self.marks_loaded = true;
+        self.habitat_focus = None;
         // Tests must not read or write the owner's config folder.
         if cfg!(test) {
             self.map_pins.clear();
             self.strokes.clear();
+            self.habitats.clear();
+            self.habitat_dirty = false;
             self.publish_mini();
             return;
         }
         let dir = super::thor_map::marks_dir();
         self.map_pins = super::thor_map::load_pins(&dir, zone);
         self.strokes = super::thor_map::load_strokes(&dir, zone);
+        self.habitats = super::thor_map::load_habitat(&dir, zone);
+        self.habitat_dirty = false;
         self.publish_mini();
+    }
+
+    fn save_habitats(&mut self) {
+        if !self.habitat_dirty || cfg!(test) {
+            self.habitat_dirty = false;
+            return;
+        }
+        self.habitat_dirty = false;
+        if !super::thor_map::save_habitat(&super::thor_map::marks_dir(), self.pins_zone, &self.habitats) {
+            log::warn!("thor map: could not save habitats");
+        }
+    }
+
+    fn record_habitats(&mut self) {
+        let mut changed = false;
+        for i in 0..self.seen.len() {
+            let (x, z, name) = {
+                let s = &self.seen[i];
+                if !s.monster || s.name.is_empty() {
+                    continue;
+                }
+                let merged = self.habitats.iter().any(|k| {
+                    k.name == s.name && k.points.iter().any(|p| (p.0 - s.x).hypot(p.1 - s.z) < 8.0)
+                });
+                if merged {
+                    continue;
+                }
+                (s.x, s.z, s.name.clone())
+            };
+            if super::thor_map::note_habitat(&mut self.habitats, &name, x, z) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.habitat_dirty = true;
+            self.save_habitats();
+        }
+    }
+
+    fn draw_habitats(&mut self, gu: &mut GameUi, xf: &super::thor_map::Xform) {
+        for i in 0..self.habitats.len() {
+            if self.habitat_focus.as_ref().is_some_and(|n| n != &self.habitats[i].name) {
+                continue;
+            }
+            let rgba = super::thor_map::dot_rgba(&self.habitats[i].name);
+            let n = self.habitats[i].hull.len();
+            self.hab_screen.clear();
+            for k in 0..n {
+                let (x, z) = self.habitats[i].hull[k];
+                self.hab_screen.push(xf.world(x, z));
+            }
+            let edge = [rgba[0], rgba[1], rgba[2], 0.9];
+            if self.hab_screen.len() == 1 {
+                disc(gu, self.hab_screen[0], 6.0, edge);
+                continue;
+            }
+            let count = self.hab_screen.len();
+            let segs = if count == 2 { 1 } else { count };
+            for a in 0..segs {
+                let b = (a + 1) % count;
+                trail_segment(gu, self.hab_screen[a], self.hab_screen[b], edge, edge, 1.4);
+            }
+        }
+    }
+
+    fn toggle_habitat(&mut self) {
+        let Some(name) = self
+            .popup
+            .as_ref()
+            .filter(|p| p.monster && !p.name.is_empty())
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        if self.habitat_focus.as_deref() == Some(name.as_str()) {
+            self.habitat_focus = None;
+            return;
+        }
+        self.habitat_focus = Some(name);
+        if !self.show_habitats {
+            self.show_habitats = true;
+            self.habitats_tapped = true;
+        }
     }
 
     fn store_marks(&mut self) {
@@ -3912,6 +4057,9 @@ impl Model {
             }
         }
         self.seen.retain(|s| s.live);
+        if self.show_habitats {
+            self.record_habitats();
+        }
         if self.show_names {
             super::thor_map::nearest_monsters(
                 &self.seen,
@@ -3941,6 +4089,9 @@ impl Model {
                 gu.rect(x - 1.0, y - 1.0, tw + 2.0, 15.0, [0.93, 0.86, 0.68, 0.9]);
                 gu.companion_text(&slot.name, x, y, 0, ink);
             }
+        }
+        if self.show_habitats {
+            self.draw_habitats(gu, &xf);
         }
         self.draw_map_pins(gu, &xf);
         self.refresh_track(w, map.pos);
@@ -4028,14 +4179,19 @@ impl Model {
     }
 
     fn draw_popup(&mut self, gu: &mut GameUi, area: [f32; 4]) {
+        let hab_on = match (&self.habitat_focus, &self.popup) {
+            (Some(n), Some(p)) => p.monster && n == &p.name,
+            _ => false,
+        };
         let Some(pop) = &self.popup else { return };
         let kind_ok = pop.monster && !pop.nm;
+        let hab = pop.monster && !pop.name.is_empty();
         let tw = gu
             .text_width(&pop.name)
             .max(if pop.extra.is_empty() { 0.0 } else { gu.text_width(&pop.extra) })
             .max(if kind_ok { 96.0 } else { 52.0 });
         let text_h = if pop.extra.is_empty() { 18.0 } else { 34.0 };
-        let h = text_h + 22.0;
+        let h = text_h + 22.0 + if hab { 22.0 } else { 0.0 };
         let w = tw + 10.0;
         let mut x = pop.at[0] + 10.0;
         let mut y = pop.at[1] - h - 4.0;
@@ -4061,6 +4217,11 @@ impl Model {
             let stop = [x + w - 36.0, y + 1.0, 32.0, 16.0];
             self.hits.push((stop, Kind::MapTrack(2)));
             gu.companion_text("Stop", stop[0], stop[1], 0, GREY);
+        }
+        if hab {
+            let hy = by + 22.0;
+            self.hits.push(([x + 4.0, hy, (w - 8.0).max(20.0), 20.0], Kind::MapHabitat));
+            gu.companion_text(if hab_on { "Habitat on" } else { "Habitat" }, x + 6.0, hy, 0, YELLOW);
         }
     }
 

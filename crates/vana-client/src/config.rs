@@ -696,6 +696,9 @@ pub struct Config {
     /// Names on the companion's map: one label per monster kind, and notable-monster names. Default on.
     #[serde(default = "default_on")]
     pub thor_map_names: bool,
+    /// Shade where each monster kind has been seen on the companion's map. Default off.
+    #[serde(default)]
+    pub thor_map_habitats: bool,
     /// The companion's Map tab runs Wide Scan by itself every this many seconds while it shows (0 Off, 15, 20; an old 30 loads as 20).
     /// Default Off (0) for a fresh config, since some servers treat automatic scanning as botting. A saved
     /// config keeps the value it holds.
@@ -1209,6 +1212,7 @@ impl Default for Config {
             thor_swipe: true,
             thor_android_keyboard: false,
             thor_map_names: true,
+            thor_map_habitats: false,
             thor_auto_scan: 0,
             thor_update_check: true,
             thor_update_prerelease: false,

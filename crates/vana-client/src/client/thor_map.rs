@@ -403,6 +403,163 @@ pub fn save_strokes(dir: &std::path::Path, zone: u16, strokes: &[Stroke]) -> boo
     write_text(&zone_file(dir, zone, "draw"), &text)
 }
 
+pub const HAB_KINDS: usize = 24;
+pub const HAB_POINTS: usize = 40;
+const HAB_MERGE: f32 = 8.0;
+
+/// Where one monster kind has been seen. `hull` is the outline, rebuilt only when a point is added.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Habitat {
+    pub name: String,
+    pub points: Vec<(f32, f32)>,
+    pub hull: Vec<(f32, f32)>,
+}
+
+/// `K name` starts a kind. Following `x z` lines are places it stood. Junk is skipped.
+pub fn load_habitat(dir: &std::path::Path, zone: u16) -> Vec<Habitat> {
+    let Ok(text) = std::fs::read(zone_file(dir, zone, "habitat")).and_then(|b| {
+        String::from_utf8(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut cur: Option<Habitat> = None;
+    let finish = |out: &mut Vec<Habitat>, mut h: Habitat| {
+        if h.name.is_empty() || out.len() >= HAB_KINDS {
+            return;
+        }
+        rebuild_hull(&mut h);
+        out.push(h);
+    };
+    for line in text.lines() {
+        if let Some(name) = line.strip_prefix("K ") {
+            if let Some(h) = cur.take() {
+                finish(&mut out, h);
+            }
+            if out.len() >= HAB_KINDS {
+                break;
+            }
+            cur = Some(Habitat { name: name.trim().to_string(), points: Vec::new(), hull: Vec::new() });
+            continue;
+        }
+        let Some(h) = cur.as_mut() else { continue };
+        if h.points.len() >= HAB_POINTS {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(xs), Some(zs)) = (parts.next(), parts.next()) else { continue };
+        let (Ok(x), Ok(z)) = (xs.parse::<f32>(), zs.parse::<f32>()) else { continue };
+        if x.is_finite() && z.is_finite() {
+            h.points.push((x, z));
+        }
+    }
+    if let Some(h) = cur {
+        finish(&mut out, h);
+    }
+    out
+}
+
+pub fn save_habitat(dir: &std::path::Path, zone: u16, kinds: &[Habitat]) -> bool {
+    let mut text = String::new();
+    for k in kinds.iter().take(HAB_KINDS) {
+        if k.name.is_empty() {
+            continue;
+        }
+        text.push_str("K ");
+        text.push_str(k.name.trim());
+        text.push('\n');
+        for &(x, z) in k.points.iter().take(HAB_POINTS) {
+            text.push_str(&format!("{x} {z}\n"));
+        }
+    }
+    write_text(&zone_file(dir, zone, "habitat"), &text)
+}
+
+/// Drops one zone's file, or every habitat file when `zone` is none. A missing directory is fine.
+pub fn forget_habitat(dir: &std::path::Path, zone: Option<u16>) {
+    if let Some(z) = zone {
+        let _ = std::fs::remove_file(zone_file(dir, z, "habitat"));
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with('z') && s.ends_with("-habitat.txt") {
+            let _ = std::fs::remove_file(ent.path());
+        }
+    }
+}
+
+/// Remembers a place a kind stood. A point within eight yalms of one already kept is not a new point.
+pub fn note_habitat(kinds: &mut Vec<Habitat>, name: &str, x: f32, z: f32) -> bool {
+    if name.is_empty() || !x.is_finite() || !z.is_finite() {
+        return false;
+    }
+    let slot = if let Some(i) = kinds.iter().position(|k| k.name == name) {
+        i
+    } else {
+        if kinds.len() >= HAB_KINDS {
+            kinds.remove(0);
+        }
+        kinds.push(Habitat { name: name.to_string(), points: Vec::new(), hull: Vec::new() });
+        kinds.len() - 1
+    };
+    let k = &mut kinds[slot];
+    if k.points.iter().any(|p| (p.0 - x).hypot(p.1 - z) < HAB_MERGE) {
+        return false;
+    }
+    if k.points.len() >= HAB_POINTS {
+        k.points.remove(0);
+    }
+    k.points.push((x, z));
+    rebuild_hull(k);
+    true
+}
+
+fn rebuild_hull(h: &mut Habitat) {
+    h.hull.clear();
+    if h.points.len() < 3 {
+        h.hull.extend(h.points.iter().copied());
+        return;
+    }
+    let mut pts = h.points.clone();
+    pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05);
+    let cross = |o: (f32, f32), a: (f32, f32), b: (f32, f32)| (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0);
+    let mut lower = Vec::new();
+    for p in &pts {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], *p) <= 0.0 {
+            lower.pop();
+        }
+        lower.push(*p);
+    }
+    let mut upper = Vec::new();
+    for p in pts.iter().rev() {
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], *p) <= 0.0 {
+            upper.pop();
+        }
+        upper.push(*p);
+    }
+    lower.pop();
+    upper.pop();
+    h.hull = lower;
+    h.hull.extend(upper);
+}
+
+/// 1 clears the zone on screen, 2 clears every zone. The map reads it once.
+static HABITAT_RESET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn ask_habitat_reset(which: u8) {
+    if which == 1 || which == 2 {
+        HABITAT_RESET.store(which, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn take_habitat_reset() -> u8 {
+    HABITAT_RESET.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 fn write_text(path: &std::path::Path, text: &str) -> bool {
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
@@ -704,6 +861,41 @@ mod tests {
         assert_eq!(party_at(0xabc, 105), None);
         note_party(0xabc, 104, 3.0, 5.0);
         assert_eq!(party_at(0xabc, 104), Some((3.0, 5.0)));
+    }
+
+    #[test]
+    fn habitats_round_trip_and_a_bad_file_is_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "thor-hab-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut kinds = Vec::new();
+        assert!(note_habitat(&mut kinds, "Goblin", 0.0, 0.0));
+        assert!(!note_habitat(&mut kinds, "Goblin", 3.0, 1.0), "inside eight yalms merges");
+        assert!(note_habitat(&mut kinds, "Goblin", 40.0, 0.0));
+        assert!(note_habitat(&mut kinds, "Goblin", 40.0, 40.0));
+        assert!(note_habitat(&mut kinds, "Goblin", 0.0, 40.0));
+        assert!(note_habitat(&mut kinds, "Goblin", 20.0, 20.0), "the middle is kept as a point");
+        assert_eq!(kinds[0].hull.len(), 4, "the middle is inside the outline");
+        assert!(save_habitat(&dir, 104, &kinds));
+        let loaded = load_habitat(&dir, 104);
+        assert_eq!(loaded[0].name, "Goblin");
+        assert_eq!(loaded[0].points.len(), 5);
+        assert_eq!(loaded[0].hull.len(), 4);
+        std::fs::write(zone_file(&dir, 104, "habitat"), [0xff, 0xfe]).unwrap();
+        assert!(load_habitat(&dir, 104).is_empty(), "a non-UTF8 file loads empty");
+        std::fs::write(zone_file(&dir, 104, "habitat"), "not a habitat\n").unwrap();
+        assert!(load_habitat(&dir, 104).is_empty());
+        assert!(save_habitat(&dir, 104, &kinds));
+        assert!(save_habitat(&dir, 105, &kinds));
+        forget_habitat(&dir, Some(104));
+        assert!(load_habitat(&dir, 104).is_empty());
+        assert!(!load_habitat(&dir, 105).is_empty());
+        forget_habitat(&dir, None);
+        assert!(load_habitat(&dir, 105).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn scratch() -> std::path::PathBuf {

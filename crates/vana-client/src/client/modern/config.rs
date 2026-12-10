@@ -123,6 +123,10 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             #[cfg(target_os = "android")]
             Ours("Map names"),
             #[cfg(target_os = "android")]
+            Ours("Map habitats"),
+            #[cfg(target_os = "android")]
+            Ours("Reset habitats"),
+            #[cfg(target_os = "android")]
             Ours("Update check"),
             #[cfg(target_os = "android")]
             Ours("Test builds"),

@@ -73,6 +73,8 @@ pub struct Settings {
     pub thor_gm_tab: bool,
     /// Names on the companion's map (config `thor_map_names`). On by default.
     pub thor_map_names: bool,
+    /// Shade where each kind has been seen (config `thor_map_habitats`). Off by default.
+    pub thor_map_habitats: bool,
     /// 0 Select+R3, 1 Select held (config `thor_focus_combo`).
     pub thor_focus_combo: u8,
     /// Swipe to type on the companion keyboard (config `thor_swipe`). On by default.
@@ -172,6 +174,7 @@ impl Settings {
             second_screen: c.second_screen,
             thor_gm_tab: c.thor_gm_tab,
             thor_map_names: c.thor_map_names,
+            thor_map_habitats: c.thor_map_habitats,
             thor_focus_combo: c.thor_focus_combo,
             thor_swipe: c.thor_swipe,
             thor_android_keyboard: c.thor_android_keyboard,
@@ -202,6 +205,7 @@ impl Settings {
         c.second_screen = self.second_screen;
         c.thor_gm_tab = self.thor_gm_tab;
         c.thor_map_names = self.thor_map_names;
+        c.thor_map_habitats = self.thor_map_habitats;
         c.thor_focus_combo = self.thor_focus_combo;
         c.thor_swipe = self.thor_swipe;
         c.thor_android_keyboard = self.thor_android_keyboard;
@@ -430,6 +434,10 @@ enum Val {
     GmTab,
     /// Names on the companion's map (config `thor_map_names`).
     MapNames,
+    /// Shade where each monster kind has been seen (config `thor_map_habitats`).
+    MapHabitats,
+    /// Clears habitat marks. Not stored. 1 this zone, 2 every zone.
+    HabitatReset,
     /// Select+R3, or Select held, moves the pad to the companion.
     FocusCombo,
     /// Swipe to type on the companion keyboard (config `thor_swipe`).
@@ -953,6 +961,22 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Names on the companion's map. On shows one name for each kind of monster, on the nearest of its dots, and keeps notable-monster names. Off leaves the dots. A tap on a dot still shows its name.",
             MapNames,
             OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Map habitats",
+            "Shades the area where each monster kind has been seen on the companion's map. Off draws no shade and records nothing. A dot's Habitat button shows one kind. The marks are kept per zone.",
+            MapHabitats,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Reset habitats",
+            "Forgets where monsters have been seen. This zone clears the map that is open. All zones clears every saved map.",
+            HabitatReset,
+            &[(1, "This zone"), (2, "All zones")],
             Now,
         ),
         #[cfg(target_os = "android")]
@@ -2098,6 +2122,8 @@ impl SettingsUi {
             Val::SecondScreen => self.s.second_screen as u32,
             Val::GmTab => self.s.thor_gm_tab as u32,
             Val::MapNames => self.s.thor_map_names as u32,
+            Val::MapHabitats => self.s.thor_map_habitats as u32,
+            Val::HabitatReset => 0,
             Val::FocusCombo => self.s.thor_focus_combo as u32,
             Val::Swipe => self.s.thor_swipe as u32,
             Val::AndroidKeyboard => self.s.thor_android_keyboard as u32,
@@ -2235,6 +2261,8 @@ impl SettingsUi {
             Val::SecondScreen => self.s.second_screen = x != 0,
             Val::GmTab => self.s.thor_gm_tab = x != 0,
             Val::MapNames => self.s.thor_map_names = x != 0,
+            Val::MapHabitats => self.s.thor_map_habitats = x != 0,
+            Val::HabitatReset => super::thor_map::ask_habitat_reset(x as u8),
             Val::FocusCombo => self.s.thor_focus_combo = if x == 0 { 0 } else { 1 },
             Val::Swipe => self.s.thor_swipe = x != 0,
             Val::AndroidKeyboard => self.s.thor_android_keyboard = x != 0,
