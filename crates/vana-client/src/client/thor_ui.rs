@@ -6107,7 +6107,7 @@ impl Model {
             trail_segment(gu, from, end, ink, ink, 1.4);
         }
         if !self.guide_text.is_empty() {
-            gu.companion_text(&self.guide_text, from[0] + 12.0, from[1] - 16.0, 0, YELLOW);
+            map_chip(gu, &self.guide_text, from[0] + 12.0, from[1] - 16.0, super::thor_map::MAP_INK);
         }
     }
 
@@ -6221,17 +6221,7 @@ impl Model {
             }
             let rgba = super::thor_map::PALETTE[p.colour as usize % super::thor_map::PALETTE.len()];
             diamond(gu, at[0], at[1], 6.0, rgba, [0.05, 0.04, 0.03, 1.0]);
-            let x = at[0] + 8.0;
-            let y = at[1] - 14.0;
-            let tw = gu.text_width(&p.name);
-            let ink = [
-                (rgba[0] * 128.0).round() as u8,
-                (rgba[1] * 128.0).round() as u8,
-                (rgba[2] * 128.0).round() as u8,
-                0x80,
-            ];
-            gu.rect(x - 1.0, y - 1.0, tw + 2.0, 15.0, [0.93, 0.86, 0.68, 0.9]);
-            gu.companion_text(&p.name, x, y, 0, ink);
+            map_chip(gu, &p.name, at[0] + 8.0, at[1] - 14.0, super::thor_map::ink_rgba(rgba));
         }
     }
 
@@ -6243,7 +6233,7 @@ impl Model {
         }
         let panel = super::thor_map::pin_panel_rect(area);
         self.pins_panel = panel;
-        gu.rect(panel[0], panel[1], panel[2], panel[3], [0.10, 0.08, 0.05, 0.94]);
+        gu.rect(panel[0], panel[1], panel[2], panel[3], super::thor_map::card(0.96));
         self.hits.push((panel, Kind::MapPinList));
         let editing = self.pin_edit.is_some();
         let keys_h = if editing { 88.0 } else { 0.0 };
@@ -6267,7 +6257,13 @@ impl Model {
         self.pins_max = (n as f32 * row_h - list_h).max(0.0);
         self.pins_scroll = self.pins_scroll.clamp(0.0, self.pins_max);
         if n == 0 {
-            gu.companion_text("Long-press the map to drop a pin.", panel[0] + 4.0, list_top, 0, WHITE);
+            gu.companion_text(
+                "Long-press the map to drop a pin.",
+                panel[0] + 4.0,
+                list_top,
+                0,
+                super::thor_map::MAP_INK,
+            );
         }
         let list = [panel[0], list_top, panel[2], list_h];
         gu.parts().0.set_clip(Some(list));
@@ -6282,10 +6278,10 @@ impl Model {
                 let swatch = [del[0] - 24.0, y, 20.0, 20.0];
                 let name_w = (swatch[0] - panel[0] - 8.0).max(8.0);
                 let name_r = [panel[0] + 2.0, y, name_w, 20.0];
-                gu.companion_text(&p.name, name_r[0], name_r[1], 0, WHITE);
+                gu.companion_text(&p.name, name_r[0], name_r[1], 0, super::thor_map::MAP_INK);
                 let rgba = super::thor_map::PALETTE[p.colour as usize % super::thor_map::PALETTE.len()];
                 gu.rect(swatch[0], swatch[1] + 2.0, swatch[2], swatch[3] - 4.0, rgba);
-                gu.companion_text("Del", del[0], del[1], 0, WHITE);
+                gu.companion_text("Del", del[0], del[1], 0, super::thor_map::MAP_INK);
                 if let Some(pi) = u8::try_from(i).ok() {
                     if let Some(r) = menu_hit(list, name_r) {
                         self.hits.push((r, Kind::MapPin(pi, 0)));
@@ -6301,10 +6297,10 @@ impl Model {
                 let k = &self.zone_kinds[i - pins_n];
                 let mut tx = panel[0] + 4.0;
                 if k.nm {
-                    gu.companion_text("NM", tx, y, 0, YELLOW);
+                    gu.companion_text("NM", tx, y, 0, super::thor_map::NM_INK);
                     tx += gu.text_width("NM") + 4.0;
                 }
-                gu.companion_text(&k.name, tx, y, 0, WHITE);
+                gu.companion_text(&k.name, tx, y, 0, super::thor_map::MAP_INK);
                 let row = [panel[0] + 2.0, y, panel[2] - 4.0, 20.0];
                 if let Some(r) = menu_hit(list, row) {
                     self.hits.push((r, Kind::MapSeen(ki)));
@@ -6314,8 +6310,8 @@ impl Model {
         if let Some(i) = self.pin_edit {
             let y = list_top + i as f32 * row_h - self.pins_scroll;
             if y + row_h >= list_top && y <= list_top + list_h {
-                gu.rect(panel[0] + 2.0, y, (panel[2] - 70.0).max(8.0), 20.0, [0.10, 0.08, 0.05, 1.0]);
-                gu.companion_text(&self.pin_name, panel[0] + 2.0, y, 0, YELLOW);
+                gu.rect(panel[0] + 2.0, y, (panel[2] - 70.0).max(8.0), 20.0, [0.99, 0.98, 0.94, 1.0]);
+                gu.companion_text(&self.pin_name, panel[0] + 2.0, y, 0, super::thor_map::MAP_INK);
             }
         }
         gu.parts().0.set_clip(None);
@@ -6479,17 +6475,14 @@ impl Model {
         );
         for (i, (_, _, _, _, text, scan)) in labels.iter().enumerate() {
             if let Some((x, y)) = label_at.get(i).copied().flatten() {
-                gu.companion_text(text, x, y, 0, nm_ink(*scan));
+                map_chip(gu, text, x, y, nm_ink(*scan));
             }
         }
         if self.show_names {
             for slot in &self.kinds {
-                let ink = super::thor_map::label_ink(&slot.name);
-                let tw = gu.text_width(&slot.name);
                 let x = slot.at[0] + 8.0;
                 let y = slot.at[1] - 14.0;
-                gu.rect(x - 1.0, y - 1.0, tw + 2.0, 15.0, [0.93, 0.86, 0.68, 0.9]);
-                gu.companion_text(&slot.name, x, y, 0, ink);
+                map_chip(gu, &slot.name, x, y, super::thor_map::label_ink(&slot.name));
             }
         }
         if self.show_habitats {
@@ -6610,35 +6603,43 @@ impl Model {
         }
         x = x.clamp(area[0] + 2.0, (area[0] + area[2] - w - 2.0).max(area[0] + 2.0));
         y = y.clamp(area[1] + 2.0, (area[1] + area[3] - h - 2.0).max(area[1] + 2.0));
-        gu.rect(x, y, w, h, [0.10, 0.08, 0.05, 0.92]);
-        gu.companion_text(&pop.name, x + 4.0, y + 1.0, 0, WHITE);
+        let name_ink = if pop.nm {
+            nm_ink(false)
+        } else if pop.monster {
+            super::thor_map::label_ink(&pop.name)
+        } else {
+            super::thor_map::MAP_INK
+        };
+        let ink = super::thor_map::MAP_INK;
+        gu.rect(x, y, w, h, super::thor_map::card(0.96));
+        gu.companion_text(&pop.name, x + 4.0, y + 1.0, 0, name_ink);
         if !pop.extra.is_empty() {
-            gu.companion_text(&pop.extra, x + 4.0, y + 16.0, 0, YELLOW);
+            gu.companion_text(&pop.extra, x + 4.0, y + 16.0, 0, ink);
         }
         let by = y + text_h;
         let bw = (w - 8.0) / 2.0;
         self.hits.push(([x + 4.0, by, bw, 20.0], Kind::MapTrack(0)));
-        gu.companion_text("Track", x + 6.0, by, 0, YELLOW);
+        gu.companion_text("Track", x + 6.0, by, 0, ink);
         if kind_ok {
             self.hits.push(([x + 6.0 + bw, by, bw, 20.0], Kind::MapTrack(1)));
-            gu.companion_text("Kind", x + 8.0 + bw, by, 0, YELLOW);
+            gu.companion_text("Kind", x + 8.0 + bw, by, 0, ink);
         } else {
             self.hits.push(([x + 6.0 + bw, by, bw, 20.0], Kind::MapGuide));
-            gu.companion_text("Guide", x + 8.0 + bw, by, 0, YELLOW);
+            gu.companion_text("Guide", x + 8.0 + bw, by, 0, ink);
         }
         if stop {
             let stop_r = [x + w - 38.0, y + 1.0, 34.0, 16.0];
             self.hits.push((stop_r, Kind::MapTrack(2)));
-            gu.companion_text("Stop", stop_r[0], stop_r[1], 0, GREY);
+            gu.companion_text("Stop", stop_r[0], stop_r[1], 0, ink);
         }
         if hab {
             let hy = by + 22.0;
             let hw = if kind_ok { bw } else { w - 8.0 };
             self.hits.push(([x + 4.0, hy, hw.max(20.0), 20.0], Kind::MapHabitat));
-            gu.companion_text(if hab_on { "Habitat on" } else { "Habitat" }, x + 6.0, hy, 0, YELLOW);
+            gu.companion_text(if hab_on { "Habitat on" } else { "Habitat" }, x + 6.0, hy, 0, ink);
             if kind_ok {
                 self.hits.push(([x + 6.0 + bw, hy, bw, 20.0], Kind::MapGuide));
-                gu.companion_text("Guide", x + 8.0 + bw, hy, 0, YELLOW);
+                gu.companion_text("Guide", x + 8.0 + bw, hy, 0, ink);
             }
         }
     }
@@ -6958,7 +6959,7 @@ impl Model {
             let rgba = if alliance { [0.30, 0.45, 0.92, 1.0] } else { [0.20, 0.78, 0.86, 1.0] };
             diamond(gu, at[0], at[1], 5.5, rgba, [0.05, 0.04, 0.03, 1.0]);
             if !m.name.is_empty() {
-                gu.companion_text(&m.name, at[0] + 8.0, at[1] - 14.0, 0, WHITE);
+                map_chip(gu, &m.name, at[0] + 8.0, at[1] - 14.0, super::thor_map::ink_rgba(rgba));
             }
         }
         for (i, line) in self.party_away.iter().enumerate() {
@@ -6968,8 +6969,8 @@ impl Model {
             }
             let tw = gu.text_width(line);
             let x = area[0] + area[2] - tw - 4.0;
-            gu.rect(x - 2.0, y - 1.0, tw + 4.0, 15.0, [0.10, 0.08, 0.05, 0.8]);
-            gu.companion_text(line, x, y, 0, WHITE);
+            gu.rect(x - 2.0, y - 1.0, tw + 4.0, 15.0, super::thor_map::paper(0.9));
+            gu.companion_text(line, x, y, 0, super::thor_map::MAP_INK);
         }
     }
 
@@ -6993,7 +6994,7 @@ impl Model {
         let gold = [0.95, 0.78, 0.25, 1.0];
         if let Some(at) = spot.at {
             ring(gu, at, 11.0, 1.6, gold);
-            gu.companion_text(&self.track_label, at[0] + 12.0, at[1] - 16.0, 0, YELLOW);
+            map_chip(gu, &self.track_label, at[0] + 12.0, at[1] - 16.0, super::thor_map::MAP_INK);
             self.hits.push(([at[0] - 14.0, at[1] - 14.0, 28.0, 28.0], Kind::MapTrack(2)));
         }
         if let Some(edge) = spot.edge {
@@ -7003,7 +7004,7 @@ impl Model {
             let left = [edge[0] - dir[0] * 4.0 + dir[1] * 5.0, edge[1] - dir[1] * 4.0 - dir[0] * 5.0];
             let right = [edge[0] - dir[0] * 4.0 - dir[1] * 5.0, edge[1] - dir[1] * 4.0 + dir[0] * 5.0];
             gu.quad([tip, left, right, right], [gold; 4]);
-            gu.companion_text(&self.track_label, edge[0] + 8.0, edge[1] - 14.0, 0, YELLOW);
+            map_chip(gu, &self.track_label, edge[0] + 8.0, edge[1] - 14.0, super::thor_map::MAP_INK);
         }
     }
 
@@ -7019,14 +7020,13 @@ impl Model {
     ) {
         let show = w.is_some_and(|world| world.ground.is_some() && !world.room_flag);
         super::thor_map::place_axes(shown, xf, area, show, &mut self.axis);
-        const PAPER: [f32; 4] = [0.93, 0.86, 0.68, 0.88];
-        const INK: [u8; 4] = [0x18, 0x12, 0x0c, 0x80];
+        let chip = super::thor_map::paper(0.88);
         for label in &self.axis {
             let w = gu.text_width(label.text);
             let (x, y) =
                 if label.column { (label.at[0] - w * 0.5, label.at[1]) } else { (label.at[0], label.at[1] - 8.0) };
-            gu.rect(x - 1.0, y - 1.0, w + 2.0, 15.0, PAPER);
-            gu.companion_text(label.text, x, y, 0, INK);
+            gu.rect(x - 1.0, y - 1.0, w + 2.0, 15.0, chip);
+            gu.companion_text(label.text, x, y, 0, super::thor_map::MAP_INK);
         }
         let key = match w {
             Some(world) => {
@@ -7048,8 +7048,8 @@ impl Model {
         }
         let tw = gu.text_width(&self.grid_text);
         let at = super::thor_map::square_at(area, tw);
-        gu.rect(at[0] - 3.0, at[1] - 1.0, tw + 6.0, 16.0, [0.12, 0.09, 0.06, 0.82]);
-        gu.companion_text(&self.grid_text, at[0], at[1], 0, YELLOW);
+        gu.rect(at[0] - 3.0, at[1] - 1.0, tw + 6.0, 16.0, super::thor_map::paper(0.88));
+        gu.companion_text(&self.grid_text, at[0], at[1], 0, super::thor_map::MAP_INK);
     }
 
     fn zoom_controls(&mut self, gu: &mut GameUi, placed: &thor_logic::MapLayout, span: f32, show_label: bool) {
@@ -7060,7 +7060,7 @@ impl Model {
         // The factor sits where the empty-map message is drawn. Leave that message alone until a map exists.
         if show_label {
             let label = format!("×{:.1}", 512.0 / span.max(1.0));
-            gu.companion_text(&label, map[0] + 4.0, map[1] + 4.0, 0, WHITE);
+            map_chip(gu, &label, map[0] + 4.0, map[1] + 4.0, super::thor_map::MAP_INK);
         }
         for (i, r) in placed.filters.iter().enumerate() {
             let on = self.filters & (1 << i) != 0;
@@ -9586,9 +9586,19 @@ fn draw_scan_mark(gu: &mut GameUi, at: [f32; 2]) {
     gu.rect(x + s - b, y - s, b, s * 2.0, gold);
 }
 
-/// NM label ink: yellow for a live NM, a dimmer gold for a Wide Scan position.
+/// A short line on the map: a parchment chip, then the ink, so it reads on water and on walls.
+fn map_chip(gu: &mut GameUi, text: &str, x: f32, y: f32, ink: [u8; 4]) {
+    if text.is_empty() {
+        return;
+    }
+    let tw = gu.text_width(text);
+    gu.rect(x - 1.0, y - 1.0, tw + 2.0, 15.0, super::thor_map::paper(0.9));
+    gu.companion_text(text, x, y, 0, ink);
+}
+
+/// NM label ink: dark red for a live NM, a step darker for a Wide Scan position.
 fn nm_ink(scan: bool) -> [u8; 4] {
-    if scan { [0x24, 0x58, 0x60, 0x60] } else { YELLOW }
+    if scan { super::thor_map::NM_SCAN_INK } else { super::thor_map::NM_INK }
 }
 
 fn square(gu: &mut GameUi, x: f32, y: f32, s: f32, rgba: [f32; 4], edge: [f32; 4]) {
@@ -10304,7 +10314,7 @@ pub(super) fn quest_titles(w: Option<&super::World>) -> Vec<String> {
 mod tests {
     use super::super::thor_page;
     use super::thor_logic;
-    use super::{ImeLine, Kind, Mark, Model, PickAct, PickChoice, Touch, YELLOW, dot_shown, menu_hit, nm_ink};
+    use super::{ImeLine, Kind, Mark, Model, PickAct, PickChoice, Touch, dot_shown, menu_hit, nm_ink};
     use crate::client::swipe;
     use crate::client::thor_focus::{self, Wid};
 
@@ -14073,8 +14083,12 @@ mod tests {
 
     #[test]
     fn nm_label_ink_is_dimmer_for_scan_dots() {
-        assert_eq!(nm_ink(false), YELLOW);
+        let live = nm_ink(false);
         let dim = nm_ink(true);
-        assert!(dim.iter().zip(YELLOW.iter()).all(|(a, b)| a <= b) && dim != YELLOW);
+        assert_eq!(live, super::super::thor_map::NM_INK);
+        assert!(dim.iter().zip(live.iter()).all(|(a, b)| a <= b) && dim != live);
+        assert!(super::super::thor_map::contrast_on(live, super::super::thor_map::PAPER_RGB) >= 4.5);
+        assert!(super::super::thor_map::contrast_on(dim, super::super::thor_map::PAPER_RGB) >= 4.5);
+        assert!(live[2] > live[0] && live[2] > live[1], "an NM stays red");
     }
 }

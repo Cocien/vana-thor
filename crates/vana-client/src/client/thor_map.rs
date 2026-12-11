@@ -197,10 +197,72 @@ pub fn dot_rgba(name: &str) -> [f32; 4] {
     PALETTE[colour_index(name)]
 }
 
-/// Companion font ink (0x80 is full) for a kind's colour.
+/// Parchment behind a short label. Grid letters and names are read against this.
+pub const PAPER_RGB: [f32; 3] = [0.93, 0.86, 0.68];
+
+/// A light card for legend text that used to sit on a dark panel.
+pub const CARD_RGB: [f32; 3] = [0.96, 0.94, 0.88];
+
+/// Near-black companion ink, about #111. Channel order is BGRA; 0x80 is full.
+pub const MAP_INK: [u8; 4] = [0x09, 0x09, 0x09, 0x80];
+
+/// Notable-monster name: dark red, so it stays apart from a kind.
+pub const NM_INK: [u8; 4] = [0x0a, 0x0a, 0x46, 0x80];
+
+/// Wide Scan's copy of that name. The same red, a step darker, still clear of the parchment.
+pub const NM_SCAN_INK: [u8; 4] = [0x08, 0x08, 0x33, 0x80];
+
+pub fn paper(alpha: f32) -> [f32; 4] {
+    [PAPER_RGB[0], PAPER_RGB[1], PAPER_RGB[2], alpha]
+}
+
+pub fn card(alpha: f32) -> [f32; 4] {
+    [CARD_RGB[0], CARD_RGB[1], CARD_RGB[2], alpha]
+}
+
+fn srgb_lin(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
+
+fn luminance(rgb: [f32; 3]) -> f32 {
+    0.2126 * srgb_lin(rgb[0]) + 0.7152 * srgb_lin(rgb[1]) + 0.0722 * srgb_lin(rgb[2])
+}
+
+/// WCAG contrast of companion ink (BGRA, 0x80 = full) on an sRGB background.
+pub fn contrast_on(ink: [u8; 4], bg: [f32; 3]) -> f32 {
+    let rgb = [ink[2] as f32 / 128.0, ink[1] as f32 / 128.0, ink[0] as f32 / 128.0];
+    let a = luminance(rgb);
+    let b = luminance(bg);
+    let (hi, lo) = if a > b { (a, b) } else { (b, a) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn ink_byte(v: f32) -> u8 {
+    (v * 128.0).round().clamp(0.0, 128.0) as u8
+}
+
+fn to_bgra(rgb: [f32; 3]) -> [u8; 4] {
+    [ink_byte(rgb[2]), ink_byte(rgb[1]), ink_byte(rgb[0]), 0x80]
+}
+
+/// The dot colour as companion ink. Scaled toward black until it clears about 4.5:1 on [`PAPER_RGB`].
+pub fn ink_rgba(rgba: [f32; 4]) -> [u8; 4] {
+    let mut rgb = [rgba[0], rgba[1], rgba[2]];
+    let mut ink = to_bgra(rgb);
+    for _ in 0..8 {
+        if contrast_on(ink, PAPER_RGB) >= 4.5 {
+            return ink;
+        }
+        rgb = [rgb[0] * 0.82, rgb[1] * 0.82, rgb[2] * 0.82];
+        ink = to_bgra(rgb);
+    }
+    ink
+}
+
+/// Companion ink for a kind's name: the same colour as its dot, darkened for the parchment.
 pub fn label_ink(name: &str) -> [u8; 4] {
-    let c = dot_rgba(name);
-    [(c[0] * 128.0).round() as u8, (c[1] * 128.0).round() as u8, (c[2] * 128.0).round() as u8, 0x80]
+    ink_rgba(dot_rgba(name))
 }
 
 /// A dot the map can label or tap. `live` is cleared at the start of a paint and set when the dot is still there,
@@ -1162,6 +1224,35 @@ mod tests {
                 assert!(d >= 0.12, "palette {i} and {j} are too close ({d})");
             }
         }
+    }
+
+    #[test]
+    fn map_ink_clears_the_parchment() {
+        let shown = |ink: [u8; 4]| [ink[2] as f32 / 128.0, ink[1] as f32 / 128.0, ink[0] as f32 / 128.0];
+        for (i, dot) in PALETTE.iter().enumerate() {
+            let ink = ink_rgba(*dot);
+            let rgb = shown(ink);
+            for c in 0..3 {
+                assert!(rgb[c] <= dot[c] + 1.0 / 128.0, "palette {i} ink is lighter than the dot");
+            }
+            let k = contrast_on(ink, PAPER_RGB);
+            assert!(k >= 4.5, "palette {i} contrast {k}");
+        }
+        // The party dots are brighter than the kind palette. They still have to read.
+        let party = ink_rgba([0.20, 0.78, 0.86, 1.0]);
+        let alliance = ink_rgba([0.30, 0.45, 0.92, 1.0]);
+        assert!(contrast_on(party, PAPER_RGB) >= 4.5);
+        assert!(contrast_on(alliance, PAPER_RGB) >= 4.5);
+        assert!(contrast_on(ink_rgba([1.0, 1.0, 1.0, 1.0]), PAPER_RGB) >= 4.5);
+        assert!(contrast_on(MAP_INK, PAPER_RGB) >= 4.5);
+        assert!(contrast_on(MAP_INK, CARD_RGB) >= 4.5);
+        assert!(contrast_on(NM_INK, PAPER_RGB) >= 4.5);
+        assert!(contrast_on(NM_SCAN_INK, PAPER_RGB) >= 4.5);
+        assert!(NM_INK[2] > NM_INK[0] && NM_INK[2] > NM_INK[1], "an NM stays red");
+        assert!(NM_SCAN_INK.iter().zip(NM_INK.iter()).all(|(a, b)| a <= b) && NM_SCAN_INK != NM_INK);
+        assert_eq!(label_ink("Goblin"), ink_rgba(dot_rgba("Goblin")));
+        // About #111: 0x09 / 0x80 of full is just under 18/255.
+        assert!(MAP_INK[0] <= 0x12 && MAP_INK[1] <= 0x12 && MAP_INK[2] <= 0x12);
     }
 
     fn seen(name: &str, dist: f32) -> DotSeen {
