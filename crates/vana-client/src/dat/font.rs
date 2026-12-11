@@ -362,6 +362,20 @@ impl Font {
         glyphs(sjis).into_iter().map(|g| self.advance(g)).sum()
     }
 
+    /// Fixed advance for every glyph. Tests lay a line out without the installed client.
+    #[cfg(test)]
+    pub fn mono(advance: i8) -> Self {
+        Self {
+            atlas: Texture::new(String::new(), 0, 16, 16, vec![0; 16 * 16 * 4]),
+            cell_px: 16,
+            widths: vec![advance; WIDTHS_LEN],
+            gaiji: Vec::new(),
+            textures: HashMap::new(),
+            lang: 1,
+            codes: [0; 17],
+        }
+    }
+
     /// The colour a `1e xx` (kind 0) or `1f xx` (kind 1) code sets, keeping `base`'s alpha (layout_line's rule).
     pub fn code_colour(&self, kind: u8, xx: u8, base: [u8; 4]) -> [u8; 4] {
         let tables = Some(CODE_TABLES.read_locked());

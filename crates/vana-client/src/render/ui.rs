@@ -114,6 +114,24 @@ impl UiBatch {
         self.runs.iter().any(|r| r.texture.as_deref() == Some(name))
     }
 
+    /// Textured quads in draw order: blend, top-left, and vertex colour. A solid rect has no texture.
+    #[cfg(test)]
+    pub fn glyph_quads(&self) -> Vec<(Blend, [f32; 2], [f32; 4])> {
+        let mut out = Vec::new();
+        for r in &self.runs {
+            if r.texture.is_none() {
+                continue;
+            }
+            let n = r.count as usize / 6;
+            let base = r.first as usize;
+            for i in 0..n {
+                let v = &self.vertices[base + i * 6];
+                out.push((r.blend, v.pos, v.color));
+            }
+        }
+        out
+    }
+
     /// The game font's text is drawn in the TrueType face (the modern skin, or a mod's switch).
     pub fn ttf_text(&self) -> bool {
         self.modern.is_some() || self.ttf

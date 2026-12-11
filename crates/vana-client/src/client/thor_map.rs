@@ -197,23 +197,42 @@ pub fn dot_rgba(name: &str) -> [f32; 4] {
     PALETTE[colour_index(name)]
 }
 
+/// A party member's diamond. Cyan, kept off the kind palette.
+pub const PARTY_DOT_RGBA: [f32; 4] = [0.20, 0.78, 0.86, 1.0];
+
+/// An alliance member's diamond.
+pub const ALLIANCE_DOT_RGBA: [f32; 4] = [0.30, 0.45, 0.92, 1.0];
+
 /// Parchment behind a short label. Grid letters and names are read against this.
 pub const PAPER_RGB: [f32; 3] = [0.93, 0.86, 0.68];
 
 /// A light card for legend text that used to sit on a dark panel.
 pub const CARD_RGB: [f32; 3] = [0.96, 0.94, 0.88];
 
+/// Pale gold behind an NM name, so the chip is not the parchment a kind uses.
+pub const NM_CHIP_RGB: [f32; 3] = [0.98, 0.90, 0.58];
+
+/// A label chip's height in pixels. The dark-red NM edge adds one pixel on each side.
+pub const CHIP_H: f32 = 15.0;
+
+/// Stacked NM labels step by this, so one chip (and its edge) does not cover the name above.
+pub const NM_ROW: f32 = CHIP_H + 2.0;
+
 /// Near-black companion ink, about #111. Channel order is BGRA; 0x80 is full.
 pub const MAP_INK: [u8; 4] = [0x09, 0x09, 0x09, 0x80];
 
-/// Notable-monster name: dark red, so it stays apart from a kind.
-pub const NM_INK: [u8; 4] = [0x0a, 0x0a, 0x46, 0x80];
+/// Notable-monster name: a strong dark red, about #661010. The gold chip and its edge keep it apart from a kind.
+pub const NM_INK: [u8; 4] = [0x08, 0x08, 0x33, 0x80];
 
-/// Wide Scan's copy of that name. The same red, a step darker, still clear of the parchment.
-pub const NM_SCAN_INK: [u8; 4] = [0x08, 0x08, 0x33, 0x80];
+/// Wide Scan's copy of that name. The same red, lighter, still clear of the parchment.
+pub const NM_SCAN_INK: [u8; 4] = [0x12, 0x0e, 0x50, 0x80];
 
 pub fn paper(alpha: f32) -> [f32; 4] {
     [PAPER_RGB[0], PAPER_RGB[1], PAPER_RGB[2], alpha]
+}
+
+pub fn nm_paper() -> [f32; 4] {
+    [NM_CHIP_RGB[0], NM_CHIP_RGB[1], NM_CHIP_RGB[2], 1.0]
 }
 
 pub fn card(alpha: f32) -> [f32; 4] {
@@ -262,7 +281,12 @@ pub fn ink_rgba(rgba: [f32; 4]) -> [u8; 4] {
 
 /// Companion ink for a kind's name: the same colour as its dot, darkened for the parchment.
 pub fn label_ink(name: &str) -> [u8; 4] {
-    ink_rgba(dot_rgba(name))
+    palette_ink()[colour_index(name)]
+}
+
+fn palette_ink() -> &'static [[u8; 4]; 12] {
+    static INKS: std::sync::LazyLock<[[u8; 4]; 12]> = std::sync::LazyLock::new(|| PALETTE.map(ink_rgba));
+    &INKS
 }
 
 /// A dot the map can label or tap. `live` is cleared at the start of a paint and set when the dot is still there,
@@ -1229,28 +1253,49 @@ mod tests {
     #[test]
     fn map_ink_clears_the_parchment() {
         let shown = |ink: [u8; 4]| [ink[2] as f32 / 128.0, ink[1] as f32 / 128.0, ink[0] as f32 / 128.0];
+        let lead = |rgb: [f32; 3]| (0..3).max_by(|&a, &b| rgb[a].total_cmp(&rgb[b])).unwrap();
+        let margin = |rgb: [f32; 3]| {
+            let i = lead(rgb);
+            rgb[i] - (0..3).filter(|&k| k != i).map(|k| rgb[k]).fold(0.0, f32::max)
+        };
         for (i, dot) in PALETTE.iter().enumerate() {
             let ink = ink_rgba(*dot);
+            assert_eq!(ink[3], 0x80, "palette {i} alpha");
             let rgb = shown(ink);
             for c in 0..3 {
                 assert!(rgb[c] <= dot[c] + 1.0 / 128.0, "palette {i} ink is lighter than the dot");
             }
+            let src = [dot[0], dot[1], dot[2]];
+            assert!(margin(src) > 0.05, "palette {i} is chromatic");
+            assert_eq!(lead(rgb), lead(src), "palette {i} keeps its strongest channel");
             let k = contrast_on(ink, PAPER_RGB);
             assert!(k >= 4.5, "palette {i} contrast {k}");
         }
         // The party dots are brighter than the kind palette. They still have to read.
-        let party = ink_rgba([0.20, 0.78, 0.86, 1.0]);
-        let alliance = ink_rgba([0.30, 0.45, 0.92, 1.0]);
-        assert!(contrast_on(party, PAPER_RGB) >= 4.5);
-        assert!(contrast_on(alliance, PAPER_RGB) >= 4.5);
-        assert!(contrast_on(ink_rgba([1.0, 1.0, 1.0, 1.0]), PAPER_RGB) >= 4.5);
+        for (name, dot) in [("party", PARTY_DOT_RGBA), ("alliance", ALLIANCE_DOT_RGBA)] {
+            let ink = ink_rgba(dot);
+            assert_eq!(ink[3], 0x80, "{name}");
+            let src = [dot[0], dot[1], dot[2]];
+            assert_eq!(lead(shown(ink)), lead(src), "{name} keeps its strongest channel");
+            assert!(contrast_on(ink, PAPER_RGB) >= 4.5, "{name}");
+        }
+        let white = ink_rgba([1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(white[3], 0x80);
+        assert!(contrast_on(white, PAPER_RGB) >= 4.5);
+        for ink in [MAP_INK, NM_INK, NM_SCAN_INK] {
+            assert_eq!(ink[3], 0x80);
+        }
         assert!(contrast_on(MAP_INK, PAPER_RGB) >= 4.5);
         assert!(contrast_on(MAP_INK, CARD_RGB) >= 4.5);
-        assert!(contrast_on(NM_INK, PAPER_RGB) >= 4.5);
-        assert!(contrast_on(NM_SCAN_INK, PAPER_RGB) >= 4.5);
+        let live_k = contrast_on(NM_INK, PAPER_RGB);
+        let scan_k = contrast_on(NM_SCAN_INK, PAPER_RGB);
+        assert!(live_k >= 4.5 && scan_k >= 4.5, "{live_k} {scan_k}");
+        assert!(scan_k < live_k, "Wide Scan is the quieter red: {scan_k} vs {live_k}");
+        assert!(contrast_on(NM_INK, NM_CHIP_RGB) >= 4.5);
+        assert!(contrast_on(NM_SCAN_INK, NM_CHIP_RGB) >= 4.5);
         assert!(NM_INK[2] > NM_INK[0] && NM_INK[2] > NM_INK[1], "an NM stays red");
-        assert!(NM_SCAN_INK.iter().zip(NM_INK.iter()).all(|(a, b)| a <= b) && NM_SCAN_INK != NM_INK);
-        assert_eq!(label_ink("Goblin"), ink_rgba(dot_rgba("Goblin")));
+        assert!(NM_SCAN_INK[2] > NM_SCAN_INK[0] && NM_SCAN_INK[2] > NM_SCAN_INK[1], "a scan stays red");
+        assert_ne!(NM_INK, NM_SCAN_INK);
         // About #111: 0x09 / 0x80 of full is just under 18/255.
         assert!(MAP_INK[0] <= 0x12 && MAP_INK[1] <= 0x12 && MAP_INK[2] <= 0x12);
     }

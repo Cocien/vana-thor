@@ -352,6 +352,8 @@ pub struct GameUi {
     companion: bool,
     /// Scale for that companion line. 1 is the retail size. A narrow chip uses less.
     companion_scale: f32,
+    /// Dark companion ink is alpha blended. Additive glyphs can only lighten, so near-black ink would vanish.
+    companion_ink: bool,
     /// The lobby's help line for the modern layer's help bar (the login form sets it).
     pub modern_help: Option<(String, [u8; 4])>,
     started: Instant,
@@ -536,6 +538,10 @@ pub struct WorldView<'a> {
 impl GameUi {
     pub fn new(data: GameUiData) -> Self {
         crate::render::ui::set_caption_words(caption_words(&data));
+        Self::from_data(data)
+    }
+
+    fn from_data(data: GameUiData) -> Self {
         Self {
             data,
             renderer: None,
@@ -550,6 +556,7 @@ impl GameUi {
             ttf_text: false,
             companion: false,
             companion_scale: 1.0,
+            companion_ink: false,
             modern_help: None,
             started: Instant::now(),
             pending: Vec::new(),
@@ -588,6 +595,43 @@ impl GameUi {
             part_warp: Default::default(),
             raises: Default::default(),
         }
+    }
+
+    /// A font and an empty batch, for tests of companion text. Does not touch the caption-word table.
+    #[cfg(test)]
+    pub fn with_font(font: crate::dat::font::Font) -> Self {
+        Self::from_data(GameUiData {
+            lobby: crate::dat::ui::UiFile::default(),
+            style: crate::dat::ui::SpriteLib { name: String::new(), textures: Vec::new(), sprites: Vec::new() },
+            font,
+            menu_msgs: None,
+            title_msgs: None,
+            cmd_help: Vec::new(),
+            map_regions: Vec::new(),
+            region_groups: Vec::new(),
+            item_fmt: None,
+            aug_text: None,
+            servers: None,
+            aug_tables: None,
+            mnc2: None,
+            mon_order: Vec::new(),
+            lobby_msgs: Default::default(),
+            stats: Vec::new(),
+            area_names: None,
+            errors: Vec::new(),
+            count_fmt: Default::default(),
+            styles: Vec::new(),
+            status: [None, None],
+            registry: Default::default(),
+            groups: Default::default(),
+            layers: Default::default(),
+        })
+    }
+
+    /// Textured quads pushed so far. Tests read the blend a companion label actually drew.
+    #[cfg(test)]
+    pub fn glyph_quads(&self) -> Vec<(crate::render::ui::Blend, [f32; 2], [f32; 4])> {
+        self.batch.glyph_quads()
     }
 
     /// FUN_1015e530 / FUN_101177d0 for a window drawn this frame with frame rect `r`: false while it opens (only the
@@ -1150,6 +1194,9 @@ impl GameUi {
         let sjis = encode_sjis(s);
         let x = if align == 1 { x - self.data.font.text_width(&sjis) as f32 / 2.0 } else { x };
         let mut quads = Vec::new();
+        // Alpha-blended glyphs are MODULATE2X with PS2 alpha (0x80 opaque): colour and alpha double, as text_in does.
+        let ink = self.companion && self.companion_ink;
+        let color = if ink { color.map(|v| v.saturating_mul(2)) } else { color };
         if self.companion {
             self.data.font.layout_line_blank_space(
                 &sjis,
@@ -1162,25 +1209,37 @@ impl GameUi {
         } else {
             self.data.font.layout_line(&sjis, x.round() as i32, y.round() as i32, color, [1.0, 1.0], &mut quads);
         }
-        self.batch.push_text(&quads, ATLAS);
+        self.batch.push_text_as(&quads, ATLAS, ink);
     }
 
     /// Companion labels. A space advances and paints nothing: the retail atlas draws byte 0x20 as the cursor bar.
     pub fn companion_text(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4]) {
-        self.companion_text_scaled(s, x, y, align, color, 1.0);
+        self.companion_line(s, x, y, align, color, 1.0, false);
+    }
+
+    /// Dark ink on a light chip. The glyphs are alpha blended; additive blend can only lighten.
+    pub fn companion_text_ink(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4]) {
+        self.companion_line(s, x, y, align, color, 1.0, true);
     }
 
     /// `companion_text` at `scale`. A centered label stays centered when the glyphs shrink.
     pub fn companion_text_scaled(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4], scale: f32) {
+        self.companion_line(s, x, y, align, color, scale, false);
+    }
+
+    fn companion_line(&mut self, s: &str, x: f32, y: f32, align: u8, color: [u8; 4], scale: f32, ink: bool) {
         let scale = if scale.is_finite() { scale.clamp(0.45, 1.0) } else { 1.0 };
         let was = self.companion;
         let was_scale = self.companion_scale;
+        let was_ink = self.companion_ink;
         self.companion = true;
         self.companion_scale = scale;
+        self.companion_ink = ink;
         let x = if align == 1 { x + self.text_width(s) * (1.0 - scale) / 2.0 } else { x };
         self.text(s, x, y, align, color);
         self.companion = was;
         self.companion_scale = was_scale;
+        self.companion_ink = was_ink;
     }
 
     /// One equipment-window slot frame, scaled into the cell. An empty slot is that frame and nothing else.
@@ -3869,5 +3928,44 @@ mod tests {
         let f: Vec<usize> = (0..26).map(|n| faq_hand_frame(n as f32)).collect();
         assert_eq!(&f[..9], &[0, 0, 0, 0, 1, 1, 1, 1, 2]);
         assert_eq!((f[23], f[24], f[25]), (5, 0, 0));
+    }
+
+    /// Dark map ink is alpha blended and doubled (MODULATE2X). A light button label stays additive.
+    #[test]
+    fn dark_companion_ink_is_alpha_and_a_button_label_stays_additive() {
+        use crate::render::ui::Blend;
+        let ink = [0x09u8, 0x09, 0x09, 0x80];
+        let mut gu = super::GameUi::with_font(crate::dat::font::Font::mono(8));
+        gu.companion_text_ink("Map", 2.0, 3.0, 0, ink);
+        let dark = gu.glyph_quads();
+        assert!(!dark.is_empty());
+        assert!(dark.iter().all(|(b, _, _)| *b == Blend::Alpha), "{dark:?}");
+        let doubled = |b: u8| b.saturating_mul(2) as f32 / 128.0;
+        let c = dark[0].2;
+        assert!((c[0] - doubled(ink[2])).abs() < 1e-4, "ink is doubled for MODULATE2X: {c:?}");
+        assert!((c[3] - doubled(ink[3])).abs() < 1e-4, "{c:?}");
+        gu.clear();
+        gu.companion_text_scaled("Scan", 40.0, 8.0, 1, super::WHITE, 1.0);
+        let light = gu.glyph_quads();
+        assert_eq!(light.len(), 4, "{light:?}");
+        assert!(light.iter().all(|(b, _, _)| *b == Blend::Glyph), "{light:?}");
+        assert!((light[0].2[0] - 1.0).abs() < 1e-4, "a light label is not doubled: {:?}", light[0].2);
+    }
+
+    /// A space in dark ink advances the pen and paints no glyph. The atlas cell for 0x20 is the cursor bar.
+    #[test]
+    fn a_space_in_dark_companion_ink_paints_no_glyph() {
+        use crate::render::ui::Blend;
+        let ink = [0x09u8, 0x09, 0x09, 0x80];
+        let mut gu = super::GameUi::with_font(crate::dat::font::Font::mono(8));
+        gu.companion_text_ink("AB", 10.0, 4.0, 0, ink);
+        let ab = gu.glyph_quads();
+        gu.clear();
+        gu.companion_text_ink("A B", 10.0, 4.0, 0, ink);
+        let spaced = gu.glyph_quads();
+        assert_eq!(ab.len(), 2, "{ab:?}");
+        assert_eq!(spaced.len(), ab.len(), "the space paints nothing: {spaced:?}");
+        assert!(spaced.iter().all(|(b, _, _)| *b == Blend::Alpha));
+        assert!(spaced[1].1[0] > ab[1].1[0], "the space still advances the pen");
     }
 }

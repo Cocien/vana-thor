@@ -2866,6 +2866,23 @@ mod tests {
         assert!(!overlap, "label {label:?} sits on the player arrow {arrow:?}");
     }
 
+    #[test]
+    fn chip_rows_do_not_cover_the_label_above() {
+        let h = crate::client::thor_map::NM_ROW;
+        let w = 40.0;
+        let dots = [(0.0, 0.0, 1.0, w), (0.0, 0.0, 2.0, w), (0.0, 0.0, 3.0, w), (0.0, 0.0, 4.0, w)];
+        let at = place_labels(&dots, h);
+        let boxes: Vec<[f32; 4]> = at.iter().flatten().map(|(x, y)| [*x, *y, w, h]).collect();
+        assert_eq!(boxes.len(), 4, "each name finds a row");
+        for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                let (a, b) = (boxes[i], boxes[j]);
+                let hit = a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3];
+                assert!(!hit, "{a:?} covers {b:?}");
+            }
+        }
+    }
+
     fn ms(t0: std::time::Instant, n: u64) -> std::time::Instant {
         t0 + std::time::Duration::from_millis(n)
     }
