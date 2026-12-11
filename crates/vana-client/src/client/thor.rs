@@ -741,8 +741,13 @@ fn state_hash(
             mix(mix(mix(h, w.bestiary.generation() ^ w.bestiary.mark() << 32), stamp), w.pos_zone as u64)
         }
         super::thor_logic::CROSSBAR_TAB => {
-            let (lt, rt) = w.lua.pad_triggers();
-            let mut h = mix(h, super::thor_cross::layer(lt, rt).map(|s| s as u64 + 1).unwrap_or(0));
+            let world = &**w as *const super::World;
+            let mut h = mix(h, w.lua.hotbar_held(world) as u64);
+            h = mix(h, (w.my_pet != 0) as u64);
+            if let Some(s) = w.stats.as_ref() {
+                h = mix(h, s.main.0 as u64);
+                h = mix(h, s.sub.0 as u64);
+            }
             h = mix(h, model.cross_stamp);
             h = mix(h, model.cross_edit_bits());
             if model.cross_recast {

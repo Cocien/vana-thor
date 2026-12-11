@@ -1,15 +1,12 @@
 //! The companion's crossbar, on Hotbars' gamepad sets.
 //!
-//! Slots are that mod's `pads` in `macros-<world>.json`. Nothing here sends a packet: a slot still
-//! fires from the mod when a trigger and a button are held. This module only chooses a layer, dims
-//! a slot, and reads or writes the mod's file.
+//! Slots come from the mod (`pad_slots` / `pad_put`). Nothing here sends a packet, and nothing
+//! here reads or writes the mod's macro files: a slot still fires when Hotbars' filter runs it.
 
 use std::path::{Path, PathBuf};
 
 /// Hotbars' folder name and manifest id.
 pub const MOD_ID: &str = "hotbar";
-/// A macros file larger than this is left alone.
-const FILE_CAP: u64 = 2 * 1024 * 1024;
 
 pub const SIDES: [Side; 3] = [Side::Lt, Side::Rt, Side::Both];
 pub const SIDE_NAME: [&str; 3] = ["LT", "RT", "LT + RT"];
@@ -22,6 +19,9 @@ const JOBS: [&str; 23] = [
     "-", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG", "SAM", "NIN", "DRG", "SMN",
     "BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
 ];
+
+/// Shown while Hotbars still reports that its macro file could not be read.
+pub const BAD_FILE: &str = "Hotbars' macro file could not be read.";
 
 /// One trigger layer. Both held is the third set, as Hotbars' `lr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,13 +46,23 @@ impl Side {
     }
 }
 
-/// The layer a pair of triggers selects. Neither held is none: the buttons stay the game's.
+/// The layer a pair of triggers selects. Neither held is none.
 pub fn layer(lt: bool, rt: bool) -> Option<Side> {
     match (lt, rt) {
         (true, true) => Some(Side::Both),
         (true, false) => Some(Side::Lt),
         (false, true) => Some(Side::Rt),
         (false, false) => None,
+    }
+}
+
+/// `pad_held`'s answer: `"lt"`, `"rt"` or `"lr"`. Anything else is no layer.
+pub fn side_named(name: &str) -> Option<Side> {
+    match name {
+        "lt" => Some(Side::Lt),
+        "rt" => Some(Side::Rt),
+        "lr" => Some(Side::Both),
+        _ => None,
     }
 }
 
@@ -67,7 +77,7 @@ pub enum Dim {
 }
 
 /// `recast_secs` is what is left. `tp_need` is 0 when the action does not spend TP. `can` is false
-/// when the job cannot cast it, the ability is not known, or a pet command has no pet.
+/// when the job cannot cast it, or a pet command has no pet.
 pub fn dim(recast_secs: f32, mp_cost: u32, mp: u32, tp_need: u32, tp: u32, can: bool) -> Dim {
     if recast_secs > 0.0 {
         let secs = recast_secs.ceil().clamp(1.0, 5999.0) as u32;
@@ -119,6 +129,15 @@ pub enum Put {
     Ref(String),
 }
 
+/// The value `pad_put` takes. Null clears the slot.
+pub fn put_json(put: &Put) -> serde_json::Value {
+    match put {
+        Put::Clear => serde_json::Value::Null,
+        Put::Ref(id) => serde_json::json!({ "ref": id }),
+        Put::Macro { name, lines } => serde_json::json!({ "name": name, "lines": lines }),
+    }
+}
+
 /// One diamond slot after a read. `face` is filled by [`bind_face`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slot {
@@ -139,19 +158,28 @@ pub struct Face {
     pub pet: bool,
 }
 
-/// The active set, and the library the picker lists.
+/// What `pad_slots` reported.
 #[derive(Clone, Debug)]
 pub struct Book {
     pub slots: Vec<Slot>,
     pub library: Vec<LibRow>,
     pub missing: bool,
-    /// A file that could not be read. The bytes were kept aside when `aside` is set.
     pub bad: Option<&'static str>,
+    pub rev: u64,
+    /// `"gamepad"` or `"hotbars"`, the mode the mod is actually using.
+    pub mode: String,
 }
 
 impl Book {
-    fn empty(missing: bool, bad: Option<&'static str>) -> Self {
-        Self { slots: empty_slots(), library: Vec::new(), missing, bad }
+    fn empty() -> Self {
+        Self {
+            slots: empty_slots(),
+            library: Vec::new(),
+            missing: true,
+            bad: None,
+            rev: 0,
+            mode: String::new(),
+        }
     }
 }
 
@@ -162,12 +190,92 @@ pub struct LibRow {
 }
 
 fn empty_slots() -> Vec<Slot> {
-    (0..24)
-        .map(|_| Slot { name: String::new(), lines: Vec::new(), face: Face::default() })
-        .collect()
+    (0..24).map(|_| Slot { name: String::new(), lines: Vec::new(), face: Face::default() }).collect()
 }
 
-/// `mod-data/hotbar`, beside the config the same way the mod host writes.
+/// `pad_slots`' table. A missing table is an empty set. A reported read failure keeps [`BAD_FILE`].
+pub fn book_of(v: &serde_json::Value) -> Book {
+    let Some(obj) = v.as_object() else { return Book::empty() };
+    let mut book = Book {
+        slots: empty_slots(),
+        library: Vec::new(),
+        missing: false,
+        bad: obj.get("bad").and_then(|b| b.as_str()).filter(|s| !s.is_empty()).map(|_| BAD_FILE),
+        rev: obj.get("rev").and_then(|n| n.as_u64()).unwrap_or(0),
+        mode: obj.get("mode").and_then(|m| m.as_str()).unwrap_or("").to_string(),
+    };
+    if let Some(slots) = obj.get("slots").and_then(|s| s.as_array()) {
+        for (slot, cell) in book.slots.iter_mut().zip(slots.iter()) {
+            *slot = slot_of(cell);
+        }
+    }
+    if let Some(lib) = obj.get("library").and_then(|l| l.as_array()) {
+        for row in lib.iter().take(200) {
+            let id = row.get("id").and_then(|i| i.as_str()).unwrap_or("").trim();
+            let name = row.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
+            if id.is_empty() || name.is_empty() {
+                continue;
+            }
+            book.library.push(LibRow {
+                id: id.chars().take(16).collect(),
+                name: name.chars().take(48).collect(),
+            });
+        }
+    }
+    book
+}
+
+fn slot_of(cell: &serde_json::Value) -> Slot {
+    if cell.get("empty").and_then(|e| e.as_bool()) == Some(true) {
+        return Slot { name: String::new(), lines: Vec::new(), face: Face::default() };
+    }
+    let name = cell.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
+    let lines: Vec<String> = cell
+        .get("lines")
+        .and_then(|l| l.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|l| l.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .map(|s| s.chars().take(160).collect())
+                .collect()
+        })
+        .unwrap_or_default();
+    let name = if name.is_empty() { lines.first().cloned().unwrap_or_default() } else { name.chars().take(80).collect() };
+    Slot { name, lines, face: Face::default() }
+}
+
+/// Order-sensitive mix of the view, so a same-length swap still counts as a change.
+pub fn view_stamp(book: &Book) -> u64 {
+    let mut h = book.rev;
+    for slot in &book.slots {
+        h = mix_str(h, &slot.name);
+        for line in &slot.lines {
+            h = mix_str(h, line);
+        }
+    }
+    for row in &book.library {
+        h = mix_str(h, &row.id);
+        h = mix_str(h, &row.name);
+    }
+    h = mix_str(h, &book.mode);
+    if book.bad.is_some() {
+        h ^= 0x51;
+    }
+    h
+}
+
+fn mix_str(mut h: u64, text: &str) -> u64 {
+    h = h.wrapping_mul(0x100000001b3).wrapping_add(0xff);
+    for b in text.bytes() {
+        h = h.wrapping_mul(0x100000001b3).wrapping_add(b as u64);
+    }
+    h
+}
+
+/// `mod-data/hotbar`, where the host writes the mod's settings.
 pub fn hotbar_dir() -> PathBuf {
     let root = match std::env::var_os("FFXI_CONFIG") {
         Some(p) => PathBuf::from(p).with_file_name("mod-data"),
@@ -176,237 +284,71 @@ pub fn hotbar_dir() -> PathBuf {
     root.join(MOD_ID)
 }
 
-/// The world's macros file. A blank world is `macros.json`, matching Hotbars before the server name arrives.
-pub fn macros_path(dir: &Path, world: &str) -> PathBuf {
-    if world.is_empty() {
-        return dir.join("macros.json");
-    }
-    let clean: String = world
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .take(64)
-        .collect();
-    dir.join(format!("macros-{clean}.json"))
-}
-
-pub fn sticky_path(dir: &Path) -> PathBuf {
-    dir.join("sticky.json")
-}
-
-/// Hotbars' character settings file (`settings-character-<world>-<name>.json`).
+/// Hotbars' character settings file. The name matches the host's `char_file`: letters and digits, no length cut.
 pub fn mode_path(dir: &Path, world: &str, name: &str) -> PathBuf {
-    let clean = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).take(32).collect::<String>();
+    let clean = |s: &str| s.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
     dir.join(format!("settings-character-{}-{}.json", clean(world), clean(name)))
 }
 
 /// The Mode setting in that file. None when the file is missing or has no mode.
 pub fn read_mode(path: &Path) -> Option<String> {
-    let v = read_value(path).ok()?;
+    let v = read_settings(path)?;
     v.get("mode").and_then(|m| m.as_str()).map(str::to_string)
 }
 
 /// A bool in a settings file. None when the file or the key is missing.
 pub fn read_bool(path: &Path, key: &str) -> Option<bool> {
-    read_value(path).ok()?.get(key).and_then(|v| v.as_bool())
+    read_settings(path)?.get(key).and_then(|v| v.as_bool())
+}
+
+fn read_settings(path: &Path) -> Option<serde_json::Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > 64 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// What the Crossbar tab says while the triggers belong to Hotbars.
 pub const HOLD: &str = "Hold LT, RT, or both, then a button. Those triggers belong to the crossbar.";
 
-/// Seconds and size, for the dirty hash. A missing file is 0. This does not read the bytes.
-pub fn file_stamp(path: &Path) -> u64 {
-    let Ok(meta) = std::fs::metadata(path) else { return 0 };
-    let secs = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    secs.wrapping_shl(32) | (meta.len() & 0xffff_ffff)
+/// The installed mod declares the companion's game-screen switch. The catalogue's Hotbars does not.
+pub fn has_crossbar_setting() -> bool {
+    let path = crate::config::mods_dir().join(MOD_ID).join("mod.toml");
+    let Ok(meta) = std::fs::metadata(&path) else { return false };
+    if meta.len() > 256 * 1024 {
+        return false;
+    }
+    std::fs::read_to_string(path)
+        .is_ok_and(|text| text.contains("\n[settings.show_crossbar]") || text.starts_with("[settings.show_crossbar]"))
 }
 
-fn read_value(path: &Path) -> Result<serde_json::Value, &'static str> {
-    let meta = std::fs::metadata(path).map_err(|_| "missing")?;
-    if meta.len() > FILE_CAP {
-        return Err("large");
-    }
-    let bytes = std::fs::read(path).map_err(|_| "unreadable")?;
-    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(serde_json::json!({}));
-    }
-    serde_json::from_slice(&bytes).map_err(|_| "corrupt")
-}
-
-/// Reads one job pair's crossbar and its library. A missing file is an empty set. A corrupt file
-/// is renamed `.bad` and comes back empty, so a later edit does not overwrite the copy.
-pub fn load(dir: &Path, world: &str, main: &str, sub: &str) -> Book {
-    let path = macros_path(dir, world);
-    let root = match read_value(&path) {
-        Ok(v) => v,
-        Err("missing") => return Book::empty(true, None),
-        Err("large") => return Book::empty(false, Some("Hotbars' macro file is too large to read.")),
-        Err(_) => {
-            let aside = path.with_extension("json.bad");
-            let kept = std::fs::rename(&path, &aside).is_ok();
-            return Book::empty(
-                false,
-                Some(if kept {
-                    "Hotbars' macro file could not be read. A copy was kept aside."
-                } else {
-                    "Hotbars' macro file could not be read."
-                }),
-            );
-        }
-    };
-    let sticky = read_value(&sticky_path(dir)).unwrap_or(serde_json::Value::Null);
-    let mut book = Book { slots: empty_slots(), library: library_of(&root, &sticky, main), missing: false, bad: None };
-    let Some(pads) = root.get(main).and_then(|j| j.get("pads")).and_then(|p| p.get(sub)).and_then(|s| s.as_object())
-    else {
-        return book;
-    };
-    for (i, slot) in book.slots.iter_mut().enumerate() {
-        let side = SIDE_KEY[i / 8];
-        let button = BUTTONS[i % 8];
-        let Some(cell) = pads.get(side).and_then(|s| s.get(button)) else { continue };
-        if let Some(filled) = slot_of(cell, &root, &sticky, main) {
-            *slot = filled;
-        }
-    }
-    book
-}
-
-fn library_of(root: &serde_json::Value, sticky: &serde_json::Value, main: &str) -> Vec<LibRow> {
-    let mut out = Vec::new();
-    let mut push = |id: &str, entry: &serde_json::Value| {
-        if out.len() >= 200 {
-            return;
-        }
-        let name = entry.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
-        if name.is_empty() {
-            return;
-        }
-        out.push(LibRow { id: id.to_string(), name: name.chars().take(48).collect() });
-    };
-    if let Some(lib) = root.get(main).and_then(|j| j.get("library")).and_then(|l| l.as_object()) {
-        let mut ids: Vec<&String> = lib.keys().collect();
-        ids.sort_by(|a, b| id_order(a, b));
-        for id in ids {
-            if let Some(entry) = lib.get(id) {
-                push(id, entry);
-            }
-        }
-    }
-    if let Some(lib) = sticky.get("library").and_then(|l| l.as_object()) {
-        let mut ids: Vec<&String> = lib.keys().filter(|id| id.starts_with('s')).collect();
-        ids.sort();
-        for id in ids {
-            if let Some(entry) = lib.get(id) {
-                push(id, entry);
-            }
-        }
-    }
-    out
-}
-
-fn id_order(a: &str, b: &str) -> std::cmp::Ordering {
-    match (a.parse::<u64>(), b.parse::<u64>()) {
-        (Ok(x), Ok(y)) => x.cmp(&y),
-        _ => a.cmp(b),
-    }
-}
-
-fn slot_of(cell: &serde_json::Value, root: &serde_json::Value, sticky: &serde_json::Value, main: &str) -> Option<Slot> {
-    let obj = cell.as_object()?;
-    if let Some(id) = obj.get("ref").and_then(|r| r.as_str()) {
-        let entry = entry_of(root, sticky, main, id)?;
-        let lines = entry_lines(&entry);
-        let name = entry.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().to_string();
-        return Some(Slot { name: if name.is_empty() { lines.first().cloned().unwrap_or_default() } else { name }, lines, face: Face::default() });
-    }
-    let lines = string_list(obj.get("lines"));
-    let name = obj.get("name").and_then(|n| n.as_str()).unwrap_or("").trim().to_string();
-    if name.is_empty() && lines.is_empty() {
-        return None;
-    }
-    Some(Slot { name: if name.is_empty() { lines.first().cloned().unwrap_or_default() } else { name }, lines, face: Face::default() })
-}
-
-fn entry_of(root: &serde_json::Value, sticky: &serde_json::Value, main: &str, id: &str) -> Option<serde_json::Value> {
-    if id.starts_with('s') {
-        return sticky.get("library").and_then(|l| l.get(id)).cloned();
-    }
-    root.get(main).and_then(|j| j.get("library")).and_then(|l| l.get(id)).cloned()
-}
-
-fn entry_lines(entry: &serde_json::Value) -> Vec<String> {
-    if let Some(group) = entry.get("group").and_then(|g| g.as_array()) {
-        if let Some(first) = group.first() {
-            return entry_lines(first);
-        }
-    }
-    let mut out = Vec::new();
-    if let Some(line) = entry.get("action").and_then(command_of) {
-        out.push(line);
-    }
-    out.extend(string_list(entry.get("lines")));
-    out.truncate(6);
-    out
-}
-
-fn command_of(action: &serde_json::Value) -> Option<String> {
-    let kind = action.get("kind").and_then(|k| k.as_str()).unwrap_or("");
-    let name = action.get("name").and_then(|n| n.as_str()).unwrap_or("").trim();
-    if name.is_empty() {
-        return None;
-    }
-    let target = action.get("target").and_then(|t| t.as_str()).unwrap_or("").trim();
-    let cmd = match kind {
-        "ma" | "trust" => "ma",
-        "ja" => "ja",
-        "ws" => "ws",
-        "pet" => "pet",
-        "item" => "item",
-        "equip" => {
-            if target.is_empty() {
-                return None;
-            }
-            return Some(format!("/equip {target} \"{}\"", name.replace('"', "")));
-        }
-        _ => return None,
-    };
-    Some(action_line(cmd, name, target))
-}
-
-fn string_list(v: Option<&serde_json::Value>) -> Vec<String> {
-    let Some(arr) = v.and_then(|v| v.as_array()) else { return Vec::new() };
-    arr.iter()
-        .filter_map(|l| l.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .take(6)
-        .map(|s| s.chars().take(120).collect())
-        .collect()
-}
-
-/// The first `/ma`, `/ja`, `/ws`, `/pet` or `/item` on the slot. The name keeps the line's own case.
+/// The first command Hotbars would treat as an action. The same commands as its `KIND` table.
 pub fn first_command(lines: &[String]) -> Option<(&'static str, String)> {
+    const KINDS: &[(&str, &str)] = &[
+        ("/magic ", "ma"),
+        ("/song ", "ma"),
+        ("/ninjutsu ", "ma"),
+        ("/ma ", "ma"),
+        ("/so ", "ma"),
+        ("/nin ", "ma"),
+        ("/jobability ", "ja"),
+        ("/ja ", "ja"),
+        ("/weaponskill ", "ws"),
+        ("/ws ", "ws"),
+        ("/pet ", "pet"),
+        ("/item ", "item"),
+        ("/equip ", "item"),
+    ];
     for line in lines {
         let trimmed = line.trim();
         let lower = trimmed.to_ascii_lowercase();
-        let kind = if lower.starts_with("/magic ") || lower.starts_with("/ma ") {
-            "ma"
-        } else if lower.starts_with("/jobability ") || lower.starts_with("/ja ") {
-            "ja"
-        } else if lower.starts_with("/weaponskill ") || lower.starts_with("/ws ") {
-            "ws"
-        } else if lower.starts_with("/pet ") {
-            "pet"
-        } else if lower.starts_with("/item ") {
-            "item"
-        } else {
+        let Some((kind, skip)) = KINDS.iter().find_map(|(pre, kind)| lower.starts_with(pre).then_some((*kind, pre.len())))
+        else {
             continue;
         };
-        let rest = trimmed.split_once(' ').map(|(_, r)| r).unwrap_or("");
+        let rest = trimmed.get(skip..).unwrap_or("").trim();
         let name = quoted_name(rest);
         if !name.is_empty() {
             return Some((kind, name));
@@ -417,14 +359,14 @@ pub fn first_command(lines: &[String]) -> Option<(&'static str, String)> {
 
 fn quoted_name(rest: &str) -> String {
     let rest = rest.trim();
-    if let Some(inner) = rest.strip_prefix('"') {
-        inner.split('"').next().unwrap_or("").trim().to_string()
-    } else {
-        rest.split_whitespace().next().unwrap_or("").to_string()
+    if let Some(at) = rest.find('"') {
+        return rest[at + 1..].split('"').next().unwrap_or("").trim().to_string();
     }
+    rest.split_whitespace().next().unwrap_or("").to_string()
 }
 
 /// Fills `face` from the slot's lines. The lookups are the client's own tables.
+/// A weapon skill has no recast timer: Hotbars shades it by TP only.
 pub fn bind_face(
     lines: &[String],
     spell: impl Fn(&str) -> Option<(u16, u32)>,
@@ -437,8 +379,8 @@ pub fn bind_face(
         "ja" | "ws" | "pet" => ability(&name, kind)
             .map(|a| Face {
                 ability: Some(a.id),
-                tp_need: if a.weaponskill { 1000 } else { 0 },
-                timer: a.timer,
+                tp_need: if kind == "ws" || a.weaponskill { 1000 } else { 0 },
+                timer: if kind == "ws" || a.weaponskill { None } else { a.timer },
                 pet: kind == "pet" || a.pet,
                 ..Face::default()
             })
@@ -456,142 +398,79 @@ pub struct AbilFacts {
     pub pet: bool,
 }
 
-/// Writes one slot and leaves the rest of the file. A missing file is created. A file that is too
-/// large or not JSON is not replaced.
-pub fn write_slot(dir: &Path, world: &str, main: &str, sub: &str, index: u8, put: &Put) -> Result<(), String> {
-    if main.len() != 3 || !(sub == "-" || sub.len() == 3) {
-        return Err("the job is not known yet".into());
-    }
-    let index = index as usize;
-    if index >= 24 {
-        return Err("that slot is not on the crossbar".into());
-    }
-    let path = macros_path(dir, world);
-    let mut root = if path.is_file() {
-        match read_value(&path) {
-            Ok(v) => v,
-            Err("large") => return Err("Hotbars' macro file is too large to change".into()),
-            Err("missing") => serde_json::json!({}),
-            Err(_) => return Err("Hotbars' macro file could not be read".into()),
-        }
-    } else {
-        serde_json::json!({})
-    };
-    if !root.is_object() {
-        return Err("Hotbars' macro file is not a macro book".into());
-    }
-    let side = SIDE_KEY[index / 8];
-    let button = BUTTONS[index % 8];
-    let pads = object_path(&mut root, &[main, "pads", sub, side])?;
-    match put {
-        Put::Clear => {
-            if let Some(row) = pads.as_object_mut() {
-                row.remove(button);
-            }
-        }
-        Put::Ref(id) => {
-            let id: String = id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
-            if id.is_empty() {
-                return Err("that library entry has no id".into());
-            }
-            pads[button] = serde_json::json!({ "ref": id });
-        }
-        Put::Macro { name, lines } => {
-            let name: String = name.chars().filter(|c| *c != '\n' && *c != '\r').take(48).collect();
-            let lines: Vec<String> = lines.iter().map(|l| l.chars().take(120).collect()).filter(|s: &String| !s.is_empty()).take(6).collect();
-            if name.is_empty() || lines.is_empty() {
-                return Err("that action has no name".into());
-            }
-            pads[button] = serde_json::json!({ "name": name, "lines": lines });
-        }
-    }
-    write_json(&path, &root)
-}
-
-fn object_path<'a>(root: &'a mut serde_json::Value, keys: &[&str]) -> Result<&'a mut serde_json::Value, String> {
-    if keys.is_empty() {
-        return if root.is_object() { Ok(root) } else { Err("Hotbars' macro file is not a macro book".into()) };
-    }
-    if !root.is_object() {
-        return Err("Hotbars' macro file is not a macro book".into());
-    }
-    let key = keys[0];
-    let obj = root.as_object_mut().ok_or("Hotbars' macro file is not a macro book")?;
-    if !obj.get(key).is_some_and(|c| c.is_object()) {
-        if obj.contains_key(key) {
-            return Err("Hotbars' macro file is not a macro book".into());
-        }
-        obj.insert(key.to_string(), serde_json::json!({}));
-    }
-    let child = obj.get_mut(key).ok_or("Hotbars' macro file is not a macro book")?;
-    object_path(child, &keys[1..])
-}
-
-fn write_json(path: &Path, v: &serde_json::Value) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let body = serde_json::to_vec_pretty(v).map_err(|e| e.to_string())?;
-    if body.len() as u64 > FILE_CAP {
-        return Err("that would make Hotbars' macro file too large".into());
-    }
-    let tmp = path.with_extension("json.tmp");
-    if let Err(e) = std::fs::write(&tmp, body) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.to_string());
-    }
-    Ok(())
-}
-
-/// One diamond. `rect` is in layout units, already shifted by `scroll`, and only when it meets `body`.
+/// One diamond. `rect` is clipped to `body`.
 #[derive(Clone, Copy, Debug)]
 pub struct Cell {
     pub index: u8,
     pub rect: [f32; 4],
 }
 
-/// The three layers, fitted to `body` when they can be, otherwise taller so the page scrolls.
-/// Cells that miss `body` after `scroll` are left out.
-pub fn board(body: [f32; 4], scroll: f32) -> (Vec<Cell>, f32) {
+/// A layer's title, at that layer's own top-left, not at whichever cell happens to be visible.
+#[derive(Clone, Copy, Debug)]
+pub struct Head {
+    pub layer: u8,
+    pub x: f32,
+    pub y: f32,
+}
+
+/// The three layers. When a cell would be under 32 units tall the board uses a fixed size and scrolls.
+/// `scroll` past the end is pulled back, so a stale picker scroll cannot push every cell off the page.
+/// Cells and titles that miss `body` are left out; a cell that only partly meets it is clipped to `body`.
+pub fn board(body: [f32; 4], scroll: f32) -> (Vec<Cell>, Vec<Head>, f32) {
     let gap = 3.0_f32;
     let head = 16.0_f32;
     let margin = 4.0_f32;
     let inner_w = (body[2] - margin * 2.0).max(1.0);
     let inner_h = (body[3] - margin * 2.0).max(1.0);
-    // Two diamonds of 3 columns, one gap between them, two gaps inside each.
     let cell_w = ((inner_w - gap * 5.0) / 6.0).floor().max(8.0);
     let cell_h = ((inner_h - head * 3.0 - gap * 8.0) / 9.0).floor();
-    let cell = if cell_h >= 8.0 { cell_w.min(cell_h).min(72.0) } else { cell_w.min(36.0) };
+    let cell = if cell_h >= 32.0 { cell_w.min(cell_h).min(72.0) } else { cell_w.min(36.0) };
     let diamond = cell * 3.0 + gap * 2.0;
     let row_w = diamond * 2.0 + gap;
     let row_h = head + diamond;
     let total = margin + 3.0 * row_h + 2.0 * gap;
+    let max = (total - body[3]).max(0.0);
+    let scroll = scroll.clamp(0.0, max);
     let spots: [(f32, f32); 4] = [(1.0, 0.0), (2.0, 1.0), (1.0, 2.0), (0.0, 1.0)];
     let mut cells = Vec::with_capacity(24);
+    let mut heads = Vec::with_capacity(3);
     for layer in 0..3 {
         let top = body[1] + margin + layer as f32 * (row_h + gap) - scroll;
         let left = body[0] + (body[2] - row_w).max(margin) / 2.0;
+        if meets([left, top, row_w.max(1.0), head], body) {
+            heads.push(Head { layer: layer as u8, x: left, y: top });
+        }
         for diamond_i in 0..2 {
             let dx = left + diamond_i as f32 * (diamond + gap);
             for k in 0..4 {
                 let (sx, sy) = spots[k];
                 let index = (layer * 8 + diamond_i * 4 + k) as u8;
                 let rect = [dx + sx * (cell + gap), top + head + sy * (cell + gap), cell, cell];
-                if meets(rect, body) {
-                    cells.push(Cell { index, rect });
+                if let Some(rect) = clip_to(rect, body) {
+                    // A cell that scrolls is at least 32. A sliver of one is not a hit target; scroll to it.
+                    let sliver = cell >= 32.0 && (rect[2] < 32.0 || rect[3] < 32.0);
+                    if !sliver {
+                        cells.push(Cell { index, rect });
+                    }
                 }
             }
         }
     }
-    (cells, (total - body[3]).max(0.0))
+    (cells, heads, max)
 }
 
 fn meets(r: [f32; 4], body: [f32; 4]) -> bool {
     r[0] < body[0] + body[2] && r[0] + r[2] > body[0] && r[1] < body[1] + body[3] && r[1] + r[3] > body[1]
+}
+
+fn clip_to(r: [f32; 4], body: [f32; 4]) -> Option<[f32; 4]> {
+    let x0 = r[0].max(body[0]);
+    let y0 = r[1].max(body[1]);
+    let x1 = (r[0] + r[2]).min(body[0] + body[2]);
+    let y1 = (r[1] + r[3]).min(body[1] + body[3]);
+    let w = x1 - x0;
+    let h = y1 - y0;
+    (w > 1.0 && h > 1.0).then_some([x0, y0, w, h])
 }
 
 /// The list above a Back button. Rects are clipped to the list.
@@ -624,7 +503,52 @@ pub fn visible_rows(list: [f32; 4], row_h: f32, n: usize, scroll: f32) -> Vec<(u
     out
 }
 
-/// The catalogue install of Hotbars, the same fetch the Mods window uses. Tests do not download.
+include!(concat!(env!("OUT_DIR"), "/hotbar_bundle.rs"));
+
+/// Copies this build's Hotbars into `dest`, replacing a folder that is already there.
+/// The mod's saved macros live under mod-data and are not touched.
+pub fn install_bundle_into(dest: &Path) -> Result<(), String> {
+    if BUNDLE.is_empty() {
+        return Err("this build has no Hotbars to install".into());
+    }
+    let work = dest.with_extension("installing");
+    let _ = std::fs::remove_dir_all(&work);
+    for (rel, text) in BUNDLE {
+        if rel.split(['/', '\\']).any(|p| p == ".." || p.is_empty()) {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err("Hotbars' bundle has a bad path".into());
+        }
+        let path = work.join(rel);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if let Err(e) = std::fs::write(&path, text) {
+            let _ = std::fs::remove_dir_all(&work);
+            return Err(e.to_string());
+        }
+    }
+    if !work.join("mod.toml").is_file() {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err("Hotbars has no mod.toml".into());
+    }
+    let old = dest.with_extension("replaced");
+    let _ = std::fs::remove_dir_all(&old);
+    if dest.exists()
+        && let Err(e) = std::fs::rename(dest, &old)
+    {
+        let _ = std::fs::remove_dir_all(&work);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&work, dest) {
+        let _ = std::fs::rename(&old, dest);
+        let _ = std::fs::remove_dir_all(&work);
+        return Err(e.to_string());
+    }
+    let _ = std::fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// Installs this build's Hotbars. Tests do not write the mods folder.
 pub fn begin_install() -> std::sync::mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     if cfg!(test) {
@@ -644,12 +568,13 @@ pub fn begin_install() -> std::sync::mpsc::Receiver<Result<String, String>> {
 }
 
 fn install_hotbar() -> Result<String, String> {
-    let entries = super::catalogue::fetch_from(super::catalogue::Source::Standard, super::catalogue::List::Mods, &[])
-        .map_err(|e| format!("{e:#}"))?;
-    let entry = entries.into_iter().find(|e| e.id == MOD_ID).ok_or("hotbar is not in the catalogue")?;
-    let progress = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-    super::catalogue::install(&entry, &super::catalogue::root_of(&entry), &progress, super::catalogue::Source::Standard, &[])
-        .map_err(|e| format!("{e:#}"))
+    let dest = crate::config::mods_dir().join(MOD_ID);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    install_bundle_into(&dest)?;
+    super::lua::grant_manifest(&dest);
+    Ok(MOD_ID.to_string())
 }
 
 pub fn mod_installed() -> bool {
@@ -666,6 +591,8 @@ mod tests {
         assert_eq!(layer(true, false), Some(Side::Lt));
         assert_eq!(layer(false, true), Some(Side::Rt));
         assert_eq!(layer(true, true), Some(Side::Both));
+        assert_eq!(side_named("lr"), Some(Side::Both));
+        assert_eq!(side_named("nope"), None);
     }
 
     #[test]
@@ -681,72 +608,63 @@ mod tests {
     }
 
     #[test]
-    fn a_slot_round_trips_through_the_mod_file() {
-        let dir = std::env::temp_dir().join(format!("thor-cross-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let missing = load(&dir, "Asura", "WHM", "BLM");
-        assert!(missing.missing && missing.slots.iter().all(|s| s.name.is_empty()));
-        let put = Put::Macro { name: "Cure".into(), lines: vec!["/ma \"Cure\" <t>".into()] };
-        write_slot(&dir, "Asura", "WHM", "BLM", 0, &put).unwrap();
-        write_slot(&dir, "Asura", "WHM", "BLM", 9, &Put::Ref("4".into())).unwrap();
-        let book = load(&dir, "Asura", "WHM", "BLM");
+    fn a_view_from_the_mod_keeps_slots_library_and_a_bad_read() {
+        let raw = serde_json::json!({
+            "rev": 4,
+            "mode": "gamepad",
+            "slots": [
+                { "name": "Cure", "lines": ["/ma \"Cure\" <t>"], "ref": "3" },
+                { "empty": true }
+            ],
+            "library": [{ "id": "3", "name": "Cure" }],
+        });
+        let book = book_of(&raw);
         assert_eq!(book.slots[0].name, "Cure");
         assert_eq!(book.slots[0].lines, vec!["/ma \"Cure\" <t>".to_string()]);
-        assert!(book.slots[9].name.is_empty(), "a missing library id does not invent a name");
-        // The reference is still in the file for the mod.
-        let raw = std::fs::read_to_string(macros_path(&dir, "Asura")).unwrap();
-        assert!(raw.contains("\"ref\""), "{raw}");
-        assert!(raw.contains("WHM"));
-        write_slot(&dir, "Asura", "WHM", "BLM", 0, &Put::Clear).unwrap();
-        let cleared = load(&dir, "Asura", "WHM", "BLM");
-        assert!(cleared.slots[0].name.is_empty());
-        let after = std::fs::read_to_string(macros_path(&dir, "Asura")).unwrap();
-        assert!(after.contains("\"ref\""), "clearing one slot leaves the other: {after}");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(book.slots[1].name.is_empty());
+        assert_eq!(book.library[0].id, "3");
+        assert_eq!(book.mode, "gamepad");
+        assert!(book.bad.is_none());
+        let swapped = serde_json::json!({
+            "rev": 4,
+            "slots": [
+                { "name": "Dia", "lines": ["/ma \"Dia\" <t>"] },
+                { "name": "Cure", "lines": ["/ma \"Cure\" <t>"] }
+            ]
+        });
+        assert_ne!(view_stamp(&book), view_stamp(&book_of(&swapped)), "a same-sized swap still changes the stamp");
+        let bad = book_of(&serde_json::json!({ "bad": "corrupt", "slots": [] }));
+        assert_eq!(bad.bad, Some(BAD_FILE));
+        assert_ne!(view_stamp(&book_of(&serde_json::json!({ "rev": 4, "slots": [] }))), view_stamp(&bad));
     }
 
     #[test]
-    fn a_library_reference_resolves_and_a_bad_file_is_kept_aside() {
-        let dir = std::env::temp_dir().join(format!("thor-cross-bad-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = macros_path(&dir, "Asura");
-        std::fs::write(
-            &path,
-            r#"{"WHM":{"library":{"3":{"name":"Cure","action":{"kind":"ma","name":"Cure","target":"t"},"lines":["/p curing"]}},"pads":{"-":{"lt":{"up":{"ref":"3"}}}}}}"#,
-        )
-        .unwrap();
-        let book = load(&dir, "Asura", "WHM", "-");
-        assert_eq!(book.slots[0].name, "Cure");
-        assert_eq!(book.slots[0].lines[0], "/ma \"Cure\" <t>");
-        assert_eq!(book.slots[0].lines[1], "/p curing");
-        assert_eq!(book.library[0].id, "3");
-        std::fs::write(&path, b"{not json").unwrap();
-        let bad = load(&dir, "Asura", "WHM", "-");
-        assert!(bad.bad.is_some());
-        assert!(bad.slots.iter().all(|s| s.name.is_empty()));
-        assert!(path.with_extension("json.bad").is_file());
-        write_slot(&dir, "Asura", "WHM", "-", 4, &Put::Macro { name: "Fire".into(), lines: vec!["/ma \"Fire\" <t>".into()] })
-            .unwrap();
-        let again = load(&dir, "Asura", "WHM", "-");
-        assert!(again.bad.is_none());
-        assert_eq!(again.slots[4].name, "Fire");
-        assert!(path.with_extension("json.bad").is_file(), "the copy stays");
-        let huge = dir.join("macros-Huge.json");
-        std::fs::write(&huge, vec![b'{' ; (FILE_CAP as usize) + 8]).unwrap();
-        let big = load(&dir, "Huge", "WHM", "-");
-        assert!(big.bad.is_some());
-        assert!(huge.is_file(), "an oversized file is not renamed");
-        let _ = std::fs::remove_dir_all(&dir);
+    fn the_bundle_is_this_builds_hotbars_and_installs_it() {
+        let text = BUNDLE.iter().find(|(n, _)| *n == "mod.toml").map(|(_, t)| *t).unwrap_or("");
+        assert!(text.contains("[settings.show_crossbar]"), "the bundled Hotbars has no game-screen switch");
+        assert!(BUNDLE.iter().any(|(n, t)| *n == "init.lua" && t.contains("pad_slots") && t.contains("pad_put")));
+        let dest = std::env::temp_dir().join(format!("thor-hotbar-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        install_bundle_into(&dest).unwrap();
+        let installed = std::fs::read_to_string(dest.join("mod.toml")).unwrap();
+        assert!(installed.contains("[settings.show_crossbar]"));
+        assert!(!dest.join("tests").exists(), "tests are not installed");
+        std::fs::write(dest.join("mod.toml"), "name = \"old\"\n").unwrap();
+        install_bundle_into(&dest).unwrap();
+        let replaced = std::fs::read_to_string(dest.join("mod.toml")).unwrap();
+        assert!(replaced.contains("[settings.show_crossbar]"), "a second install leaves the catalogue copy");
+        assert!(!dest.with_extension("replaced").exists());
+        assert!(!dest.with_extension("installing").exists());
+        let _ = std::fs::remove_dir_all(&dest);
     }
 
     #[test]
     fn the_diamonds_stay_inside_and_do_not_overlap() {
         let body = [0.0, 40.0, 420.0, 520.0];
-        let (cells, max) = board(body, 0.0);
+        let (cells, heads, max) = board(body, 0.0);
         assert_eq!(cells.len(), 24);
         assert_eq!(max, 0.0);
+        assert_eq!(heads.len(), 3);
         for i in 0..cells.len() {
             let a = cells[i].rect;
             assert!(a[0] >= body[0] - 0.1 && a[1] >= body[1] - 0.1);
@@ -759,17 +677,33 @@ mod tests {
                 assert!(!overlap, "{a:?} {c:?}");
             }
         }
-        let (short, max) = board([0.0, 0.0, 200.0, 70.0], 0.0);
+        let (short, _, max) = board([0.0, 0.0, 200.0, 70.0], 0.0);
         assert!(short.len() < 24 && short.len() > 0);
         assert!(max > 0.0);
-        let (scrolled, _) = board([0.0, 0.0, 200.0, 70.0], max);
-        assert!(!scrolled.is_empty());
+        let (scrolled, _, _) = board([0.0, 0.0, 200.0, 70.0], max + 400.0);
+        assert!(!scrolled.is_empty(), "a scroll past the end still shows the last cells");
+        for cell in &scrolled {
+            assert!(cell.rect[1] >= -0.1 && cell.rect[1] + cell.rect[3] <= 70.1);
+        }
+        // Tall enough to shrink cells under 32, wide enough that the scroll size stays tappable.
+        let (mid, mid_heads, mid_max) = board([0.0, 0.0, 420.0, 260.0], 0.0);
+        assert!(mid_max > 0.0);
+        assert!(mid.iter().all(|c| c.rect[2] >= 32.0 && c.rect[3] >= 32.0));
+        let layer0 = mid_heads.iter().find(|h| h.layer == 0).copied();
+        let (moved, moved_heads, _) = board([0.0, 0.0, 420.0, 260.0], 20.0);
+        if let (Some(a), Some(b)) = (layer0, moved_heads.iter().find(|h| h.layer == 0)) {
+            assert!((a.x - b.x).abs() < 0.1, "the layer title stays on the layer, not on the next cell");
+        }
+        assert!(moved.iter().all(|c| c.rect[1] >= -0.1 && c.rect[1] + c.rect[3] <= 260.1));
     }
 
     #[test]
     fn a_line_names_its_action() {
         assert_eq!(first_command(&["/echo hi".into(), "/ma \"Cure II\" <t>".into()]).unwrap().1, "Cure II");
         assert_eq!(first_command(&["/ws \"Raging Axe\" <t>".into()]).unwrap().0, "ws");
+        assert_eq!(first_command(&["/song \"Valor Minuet\" <me>".into()]).unwrap(), ("ma", "Valor Minuet".into()));
+        assert_eq!(first_command(&["/nin \"Utsusemi: Ni\" <me>".into()]).unwrap().0, "ma");
+        assert_eq!(first_command(&["/equip ring1 \"Warp Ring\"".into()]).unwrap(), ("item", "Warp Ring".into()));
         assert_eq!(aim(0x20), "t");
         assert_eq!(aim(0x01), "me");
         assert_eq!(job_pair(3, 4), Some(("WHM", "BLM")));
@@ -786,9 +720,15 @@ mod tests {
         let ws = bind_face(
             &["/ws \"Raging Axe\" <t>".into()],
             |_| None,
-            |n, _| (n == "Raging Axe").then_some(AbilFacts { id: 0x20, timer: None, weaponskill: true, pet: false }),
+            |n, _| (n == "Raging Axe").then_some(AbilFacts { id: 0x20, timer: Some(40), weaponskill: true, pet: false }),
             |_| None,
         );
         assert_eq!(ws.tp_need, 1000);
+        assert_eq!(ws.timer, None, "a weapon skill is not another ability's recast");
+        let long = "W".repeat(40);
+        let path = mode_path(Path::new("/tmp"), &long, "Nym雪");
+        let file = path.file_name().unwrap().to_string_lossy();
+        assert!(file.contains(&long), "a long world name is not cut: {file}");
+        assert!(!file.contains('雪'), "a non-ascii character is dropped, as the host's file name does");
     }
 }

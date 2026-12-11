@@ -255,6 +255,14 @@ struct CrossPick {
     item: Option<u16>,
 }
 
+/// Spell and ability names, built when those tables load. A job change does not rebuild them.
+struct CrossMaps {
+    spells: std::collections::HashMap<String, (u16, u32)>,
+    ws: std::collections::HashMap<String, super::thor_cross::AbilFacts>,
+    ja: std::collections::HashMap<String, super::thor_cross::AbilFacts>,
+    pet: std::collections::HashMap<String, super::thor_cross::AbilFacts>,
+}
+
 /// One cached Progress row. Built when the guide list changes, then drawn as-is.
 struct GRow {
     text: String,
@@ -513,9 +521,9 @@ pub struct Model {
     beast_head: String,
     beast_note: String,
     beast_rows: Vec<(bool, String)>,
-    /// When the crossbar file was last read. Not every frame, and not while another tab is open.
+    /// When Hotbars was last asked for its slots. Not every frame, and the slots only while this tab is open.
     cross_at: Option<std::time::Instant>,
-    /// Stamp of the macros file from that read. The dirty hash uses this and does not stat.
+    /// A mix of that answer. A same-length edit still changes it. The dirty hash uses this and does not stat.
     pub(super) cross_stamp: u64,
     /// A drawn slot is still on recast, so the hash ticks once a second.
     pub(super) cross_recast: bool,
@@ -530,16 +538,23 @@ pub struct Model {
     /// Hotbars' own `on` switch. A loaded mod can still be off.
     cross_on: bool,
     cross_pad: bool,
+    /// The installed mod.toml declares show_crossbar. The catalogue's Hotbars does not.
+    cross_fork: bool,
     /// The last `show_crossbar` sent to the mod. None until the first apply, and again when the mod loads.
     cross_top_sent: Option<bool>,
     cross_was_loaded: bool,
     cross_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Turn Hotbars on, in gamepad mode, on the next pass.
     cross_power: Option<bool>,
-    /// Reload the mod's bars after a slot write.
-    cross_reload: bool,
-    /// Read the macros file on the next pass even if a second has not elapsed.
+    /// Ask Hotbars for its slots on the next pass even if a second has not elapsed.
     cross_force: bool,
+    /// The job pair the open editor will write. Captured when the slot was tapped.
+    cross_pair: Option<(&'static str, &'static str)>,
+    cross_maps: Option<CrossMaps>,
+    /// Pointers of the action and name tables the maps were built from.
+    cross_maps_key: (usize, usize),
+    cross_bound_inv: u64,
+    cross_faces_ready: bool,
     /// 0 the diamonds, 1 the category list, 2 a pick list.
     cross_edit: u8,
     cross_slot: u8,
@@ -953,12 +968,17 @@ impl Model {
             cross_loaded: false,
             cross_on: false,
             cross_pad: false,
+            cross_fork: false,
             cross_top_sent: None,
             cross_was_loaded: false,
             cross_rx: None,
             cross_power: None,
-            cross_reload: false,
             cross_force: false,
+            cross_pair: None,
+            cross_maps: None,
+            cross_maps_key: (0, 0),
+            cross_bound_inv: 0,
+            cross_faces_ready: false,
             cross_edit: 0,
             cross_slot: 0,
             cross_cat: 0,
@@ -1121,13 +1141,27 @@ impl Model {
     }
 
     pub(super) fn cross_edit_bits(&self) -> u64 {
-        self.cross_edit as u64
+        let mut h = self.cross_edit as u64
             ^ (self.cross_slot as u64) << 8
             ^ (self.cross_cat as u64) << 16
             ^ (self.cross_picks.len() as u64) << 24
             ^ (self.cross_pad as u64) << 40
             ^ (self.cross_on as u64) << 41
             ^ (self.cross_loaded as u64) << 42
+            ^ (self.cross_installed as u64) << 43
+            ^ (self.cross_rx.is_some() as u64) << 44
+            ^ (self.cross_fork as u64) << 45;
+        let fold = |h: u64, b: u8| h.wrapping_mul(131).wrapping_add(b as u64);
+        for b in self.cross_note.bytes().take(120) {
+            h = fold(h, b);
+        }
+        if let Some(bad) = self.cross_bad {
+            h = fold(h, 1);
+            for b in bad.bytes() {
+                h = fold(h, b);
+            }
+        }
+        h
     }
 
     pub fn stamp(&self) -> u64 {
@@ -2893,6 +2927,7 @@ impl Model {
         self.draw_on = false;
         self.tab = t;
         self.cross_edit = 0;
+        self.cross_pair = None;
         self.cross_picks.clear();
         self.cross_list_note = "";
         self.stop_fling();
@@ -3267,6 +3302,9 @@ impl Model {
                 if self.cross_edit == 0 {
                     self.cross_slot = i;
                     self.cross_edit = 1;
+                    self.cross_pair = w.as_deref().and_then(|world| {
+                        world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0))
+                    });
                     self.cross_picks.clear();
                     self.cross_list_note = "";
                     self.scroll = 0.0;
@@ -4578,7 +4616,8 @@ impl Model {
     }
 
     /// Hotbars' show_crossbar follows the companion setting, including while another tab is open.
-    /// The macros file is read at most once a second, and only while this tab is up.
+    /// Whether Hotbars is installed is checked at most once a second. Its slots are asked of the
+    /// mod on that same cadence, and only while this tab is up.
     fn note_cross(
         &mut self,
         cfg: &crate::config::Config,
@@ -4591,10 +4630,17 @@ impl Model {
         }
         self.cross_was_loaded = loaded;
         self.cross_loaded = loaded;
+        let slow = self.cross_at.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= 1);
+        if slow {
+            self.cross_at = Some(now);
+            self.cross_installed = super::thor_cross::mod_installed();
+            self.cross_fork = self.cross_installed && super::thor_cross::has_crossbar_setting();
+        }
         let want = cfg.thor_crossbar_top;
-        if self.cross_top_sent != Some(want)
+        if self.cross_fork
+            && self.cross_top_sent != Some(want)
+            && (loaded || self.cross_installed)
             && let Some(world) = w.as_deref_mut()
-            && (loaded || super::thor_cross::mod_installed())
         {
             let mut host = std::mem::take(&mut world.lua);
             host.apply_setting(world, super::thor_cross::MOD_ID, "show_crossbar", want.into());
@@ -4604,13 +4650,10 @@ impl Model {
         if self.tab != super::thor_logic::CROSSBAR_TAB {
             return;
         }
-        let due = self.cross_force || self.cross_at.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= 1);
-        if !due {
+        if !slow && !self.cross_force {
             return;
         }
-        self.cross_at = Some(now);
         self.cross_force = false;
-        self.cross_installed = super::thor_cross::mod_installed();
         let Some(world) = w.as_deref() else {
             self.cross_recast = false;
             return;
@@ -4623,8 +4666,8 @@ impl Model {
     fn note_cross_mode(&mut self, world: &super::World) {
         let id = super::thor_cross::MOD_ID;
         if world.lua.mod_loaded(id) {
+            // On comes from the setting. The mode, including a //hb mode override, comes back with the slots.
             self.cross_on = world.lua.setting_bool(id, "on").unwrap_or(false);
-            self.cross_pad = world.lua.setting_str(id, "mode").as_deref() == Some("Gamepad");
             return;
         }
         let dir = super::thor_cross::hotbar_dir();
@@ -4634,29 +4677,98 @@ impl Model {
     }
 
     fn note_cross_book(&mut self, world: &super::World) {
+        let id = super::thor_cross::MOD_ID;
         let Some((main, sub)) = world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0))
         else {
-            self.cross_slots.clear();
-            self.cross_library.clear();
-            self.cross_who.clear();
-            self.cross_bad = None;
-            self.cross_missing = true;
+            self.clear_cross_slots();
             return;
         };
-        let dir = super::thor_cross::hotbar_dir();
-        let path = super::thor_cross::macros_path(&dir, &world.world_name);
-        let stamp = super::thor_cross::file_stamp(&path);
+        if !world.lua.mod_loaded(id) {
+            self.clear_cross_slots();
+            return;
+        }
+        let world_ptr = world as *const super::World;
+        let vals = match world.lua.call_provided(world_ptr, id, "pad_slots", &[main.into(), sub.into()]) {
+            Ok(v) => v,
+            Err(e) => {
+                if self.cross_fork {
+                    self.cross_note = e.chars().take(120).collect();
+                }
+                return;
+            }
+        };
+        let book = super::thor_cross::book_of(vals.first().unwrap_or(&serde_json::Value::Null));
+        let stamp = super::thor_cross::view_stamp(&book);
         let who = format!("{}\n{}\n{main}\n{sub}", world.world_name, world.name);
-        if self.cross_who != who || self.cross_stamp != stamp {
-            let book = super::thor_cross::load(&dir, &world.world_name, main, sub);
+        let fresh = self.cross_who != who || self.cross_stamp != stamp || self.cross_bad != book.bad;
+        if fresh {
             self.cross_slots = book.slots;
             self.cross_library = book.library;
             self.cross_bad = book.bad;
             self.cross_missing = book.missing;
             self.cross_who = who;
             self.cross_stamp = stamp;
+            self.cross_faces_ready = false;
         }
-        bind_cross(&mut self.cross_slots, world);
+        if book.mode == "gamepad" || book.mode == "hotbars" {
+            self.cross_pad = book.mode == "gamepad";
+        }
+        self.cross_bind(world, fresh);
+    }
+
+    fn clear_cross_slots(&mut self) {
+        if self.cross_slots.is_empty() && self.cross_who.is_empty() && self.cross_bad.is_none() {
+            self.cross_missing = true;
+            return;
+        }
+        self.cross_slots.clear();
+        self.cross_library.clear();
+        self.cross_who.clear();
+        self.cross_bad = None;
+        self.cross_missing = true;
+        self.cross_stamp = 0;
+        self.cross_faces_ready = false;
+    }
+
+    /// Spell and ability names are built when those tables change. Faces are filled again when the
+    /// slots, those maps, or the inventory change, not on the one-second poll.
+    fn cross_bind(&mut self, world: &super::World, fresh: bool) {
+        let Some((actions, names)) = world.actions.as_ref().zip(world.names.as_ref()) else {
+            self.cross_faces_ready = false;
+            return;
+        };
+        let key = (std::sync::Arc::as_ptr(actions) as usize, std::sync::Arc::as_ptr(names) as usize);
+        if self.cross_maps.is_none() || self.cross_maps_key != key {
+            let (ws, ja, pet) = ability_index(world);
+            self.cross_maps = Some(CrossMaps { spells: spell_index(world), ws, ja, pet });
+            self.cross_maps_key = key;
+            self.cross_faces_ready = false;
+        }
+        if self.cross_faces_ready && !fresh && self.cross_bound_inv == world.inv.slots_gen {
+            return;
+        }
+        for i in 0..self.cross_slots.len() {
+            let lines = self.cross_slots[i].lines.clone();
+            let face = {
+                let Some(maps) = self.cross_maps.as_ref() else { return };
+                super::thor_cross::bind_face(
+                    &lines,
+                    |name| maps.spells.get(&name.to_ascii_lowercase()).copied(),
+                    |name, kind| {
+                        let map = match kind {
+                            "ws" => &maps.ws,
+                            "pet" => &maps.pet,
+                            _ => &maps.ja,
+                        };
+                        map.get(&name.to_ascii_lowercase()).copied()
+                    },
+                    |name| item_named(world, name),
+                )
+            };
+            self.cross_slots[i].face = face;
+        }
+        self.cross_faces_ready = true;
+        self.cross_bound_inv = world.inv.slots_gen;
     }
 
     fn take_cross(&mut self, cfg: &mut crate::config::Config, mut w: Option<&mut super::World>) {
@@ -4671,23 +4783,18 @@ impl Model {
             match res {
                 Ok(_) => {
                     self.cross_installed = true;
+                    self.cross_fork = true;
+                    if let Some(world) = w.as_deref_mut()
+                        && world.lua.mod_loaded(super::thor_cross::MOD_ID)
+                    {
+                        let mut host = std::mem::take(&mut world.lua);
+                        host.apply_setting(world, super::thor_cross::MOD_ID, super::lua::ENABLED, false.into());
+                        world.lua = host;
+                    }
                     self.set_hotbar_power(cfg, w.as_deref_mut(), true);
                 }
                 Err(e) => self.cross_note = e.chars().take(120).collect(),
             }
-        }
-        if !self.cross_reload {
-            return;
-        }
-        self.cross_reload = false;
-        let Some(world) = w.as_deref_mut() else { return };
-        if world.lua.mod_loaded(super::thor_cross::MOD_ID) && world.lua.takes("//hb reload") {
-            super::lua::run_line(
-                world,
-                "//hb reload",
-                super::textcmd::Mode::Internal,
-                super::lua::From::Mod { mods: false, input: false },
-            );
         }
     }
 
@@ -4733,8 +4840,10 @@ impl Model {
             if on {
                 host.apply_setting(world, id, "on", true.into());
                 host.apply_setting(world, id, "mode", "Gamepad".into());
-                host.apply_setting(world, id, "show_crossbar", show.into());
-                self.cross_top_sent = Some(show);
+                if self.cross_fork {
+                    host.apply_setting(world, id, "show_crossbar", show.into());
+                    self.cross_top_sent = Some(show);
+                }
                 self.cross_pad = true;
                 self.cross_on = true;
             }
@@ -4755,10 +4864,13 @@ impl Model {
     fn cross_bar(&mut self, w: Option<&mut super::World>, i: u8) {
         match i {
             0 => {
+                if self.cross_rx.is_some() {
+                    return;
+                }
                 self.cross_note.clear();
-                if self.cross_installed {
+                if self.cross_installed && self.cross_fork {
                     self.cross_power = Some(true);
-                } else if self.cross_rx.is_none() {
+                } else {
                     self.cross_rx = Some(super::thor_cross::begin_install());
                 }
             }
@@ -4788,27 +4900,42 @@ impl Model {
             self.cross_note = "Log in first.".into();
             return;
         };
-        let Some((main, sub)) = world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0))
-        else {
+        let Some((main, sub)) = self.cross_pair else {
             self.cross_note = "Waiting for your job.".into();
+            self.cross_edit = 0;
             return;
         };
-        match super::thor_cross::write_slot(
-            &super::thor_cross::hotbar_dir(),
-            &world.world_name,
-            main,
-            sub,
-            self.cross_slot,
-            put,
-        ) {
-            Ok(()) => {
+        let now = world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0));
+        if now != Some((main, sub)) {
+            self.cross_note = "Your job changed. Pick the slot again.".into();
+            self.cross_edit = 0;
+            self.cross_picks.clear();
+            self.cross_pair = None;
+            self.scroll = 0.0;
+            return;
+        }
+        let id = super::thor_cross::MOD_ID;
+        if !world.lua.mod_loaded(id) {
+            self.cross_note = "Turn Hotbars on first.".into();
+            return;
+        }
+        let value = super::thor_cross::put_json(put);
+        let args = [main.into(), sub.into(), serde_json::json!(self.cross_slot), value];
+        let world_ptr = world as *const super::World;
+        match world.lua.call_provided(world_ptr, id, "pad_put", &args) {
+            Ok(vals) if vals.first().and_then(|v| v.as_bool()) == Some(true) => {
                 self.cross_note.clear();
                 self.cross_who.clear();
                 self.cross_force = true;
-                self.cross_reload = true;
                 self.cross_edit = 0;
                 self.cross_picks.clear();
                 self.cross_list_note = "";
+                self.cross_pair = None;
+                self.scroll = 0.0;
+            }
+            Ok(vals) => {
+                let why = vals.get(1).and_then(|v| v.as_str()).unwrap_or("Hotbars did not take that edit");
+                self.cross_note = why.chars().take(120).collect();
             }
             Err(e) => self.cross_note = e.chars().take(120).collect(),
         }
@@ -4867,13 +4994,17 @@ impl Model {
         let job_known = w.is_some_and(|world| {
             world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0)).is_some()
         });
-        let setup = w.is_some() && job_known && self.cross_edit == 0
-            && (!self.cross_installed || !self.cross_loaded || !self.cross_on || !self.cross_pad);
+        let setup = w.is_some()
+            && job_known
+            && self.cross_edit == 0
+            && (!self.cross_installed || !self.cross_fork || !self.cross_loaded || !self.cross_on || !self.cross_pad);
         if setup && top + layout.target <= body[1] + body[3] {
             let label = if self.cross_rx.is_some() {
                 "Installing…"
             } else if !self.cross_installed {
                 "Install Hotbars"
+            } else if !self.cross_fork {
+                "Install this build's Hotbars"
             } else if !self.cross_loaded || !self.cross_on {
                 "Turn Hotbars on"
             } else {
@@ -4960,19 +5091,20 @@ impl Model {
 
     fn cross_board(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4]) {
         self.hits.push((body, Kind::List));
-        let (lt, rt) = w.map(|world| world.lua.pad_triggers()).unwrap_or((false, false));
-        let held = super::thor_cross::layer(lt, rt);
-        let (cells, max) = super::thor_cross::board(body, self.scroll);
-        let mut titled = [false; 3];
+        let held = w.and_then(|world| {
+            let ptr = world as *const super::World;
+            super::thor_cross::Side::from_index(world.lua.hotbar_held(ptr).wrapping_sub(1))
+        });
+        let (cells, heads, max) = super::thor_cross::board(body, self.scroll);
+        gu.parts().0.set_clip(Some(body));
+        for head in heads {
+            let label = super::thor_cross::SIDE_NAME[head.layer as usize];
+            gu.companion_text(label, head.x, head.y, 0, WHITE);
+        }
         for cell in cells {
-            let layer = (cell.index / 8) as usize;
-            if !titled[layer] {
-                titled[layer] = true;
-                let label = super::thor_cross::SIDE_NAME[layer];
-                gu.companion_text(label, cell.rect[0], (cell.rect[1] - 16.0).max(body[1]), 0, WHITE);
-            }
             self.paint_cross_cell(gu, w, &cell, held);
         }
+        gu.parts().0.set_clip(None);
         self.page_max = max;
         self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
@@ -9504,6 +9636,9 @@ fn cross_status(w: Option<&super::World>, m: &Model) -> &'static str {
     if !m.cross_installed {
         return "Hotbars is not installed.";
     }
+    if !m.cross_fork {
+        return "The game-screen setting needs this build's Hotbars.";
+    }
     if !m.cross_loaded || !m.cross_on {
         return "Hotbars is turned off.";
     }
@@ -9553,12 +9688,9 @@ fn face_can(face: &super::thor_cross::Face, w: &super::World) -> bool {
     if face.pet {
         return w.my_pet != 0;
     }
-    if let Some(id) = face.ability {
-        if face.tp_need > 0 || w.commands_known.is_empty() {
-            return true;
-        }
-        let bit = id.wrapping_sub(0x200) as usize;
-        return w.commands_known.get(64 + bit / 8).is_some_and(|b| b & (1 << (bit % 8)) != 0);
+    if face.ability.is_some() {
+        // A job ability the player cannot use is still drawn. Weapon skills dim on TP, pet commands on the pet.
+        return true;
     }
     true
 }
@@ -9567,33 +9699,12 @@ fn known_bit(bits: &[u8], id: u16) -> bool {
     bits.get(id as usize / 8).is_some_and(|b| b & (1 << (id % 8)) != 0)
 }
 
-fn bind_cross(slots: &mut [super::thor_cross::Slot], w: &super::World) {
-    let spells = spell_index(w);
-    let abilities = ability_index(w);
-    for slot in slots {
-        let lines = &slot.lines;
-        slot.face = super::thor_cross::bind_face(
-            lines,
-            |name| spells.get(&name.to_ascii_lowercase()).copied(),
-            |name, kind| {
-                let map = match kind {
-                    "ws" => &abilities.0,
-                    "pet" => &abilities.2,
-                    _ => &abilities.1,
-                };
-                map.get(&name.to_ascii_lowercase()).copied()
-            },
-            |name| item_named(w, name),
-        );
-    }
-}
-
 fn spell_index(w: &super::World) -> std::collections::HashMap<String, (u16, u32)> {
     use crate::dat::names::NameSource;
     let mut out = std::collections::HashMap::new();
     let (Some(actions), Some(names)) = (w.actions.as_ref(), w.names.as_ref()) else { return out };
     for spell in &actions.spells {
-        if spell.id == 0 || spell.kind == 8 {
+        if spell.id == 0 {
             continue;
         }
         let Some(name) = names.spell(spell.id as u32) else { continue };
@@ -9627,7 +9738,7 @@ fn ability_index(
         }
         let facts = super::thor_cross::AbilFacts {
             id: ability.id,
-            timer: (ability.timer != 900).then_some(ability.timer),
+            timer: if ability.id < 0x200 { None } else { (ability.timer != 900).then_some(ability.timer) },
             weaponskill: ability.id < 0x200,
             pet: ability.id >= 0x400,
         };
@@ -9674,7 +9785,7 @@ fn fill_spells(out: &mut Vec<CrossPick>, w: &super::World, note: &mut &'static s
     };
     let mut rows = Vec::new();
     for spell in &actions.spells {
-        if spell.id == 0 || spell.kind == 8 || spell.levels.iter().all(|lv| *lv < 0) {
+        if spell.id == 0 || (spell.kind != 8 && spell.levels.iter().all(|lv| *lv < 0)) {
             continue;
         }
         if !known_bit(&w.spells_known, spell.id) {
