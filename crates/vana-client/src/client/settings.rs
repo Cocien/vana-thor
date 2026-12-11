@@ -75,6 +75,8 @@ pub struct Settings {
     pub thor_time_tab: bool,
     /// The companion's Progress tab (config `thor_progress_tab`). On by default.
     pub thor_progress_tab: bool,
+    /// The companion's Treasure tab (config `thor_treasure_tab`). On by default.
+    pub thor_treasure_tab: bool,
     /// Names on the companion's map (config `thor_map_names`). On by default.
     pub thor_map_names: bool,
     /// Shade where each kind has been seen (config `thor_map_habitats`). Off hides the shade. Off by default.
@@ -183,6 +185,7 @@ impl Settings {
             thor_gm_tab: c.thor_gm_tab,
             thor_time_tab: c.thor_time_tab,
             thor_progress_tab: c.thor_progress_tab,
+            thor_treasure_tab: c.thor_treasure_tab,
             thor_map_names: c.thor_map_names,
             thor_map_habitats: c.thor_map_habitats,
             thor_map_guide: c.thor_map_guide,
@@ -218,6 +221,7 @@ impl Settings {
         c.thor_gm_tab = self.thor_gm_tab;
         c.thor_time_tab = self.thor_time_tab;
         c.thor_progress_tab = self.thor_progress_tab;
+        c.thor_treasure_tab = self.thor_treasure_tab;
         c.thor_map_names = self.thor_map_names;
         c.thor_map_habitats = self.thor_map_habitats;
         c.thor_map_guide = self.thor_map_guide;
@@ -452,6 +456,8 @@ enum Val {
     TimeTab,
     /// The companion's Progress tab (config `thor_progress_tab`).
     ProgressTab,
+    /// The companion's Treasure tab (config `thor_treasure_tab`).
+    TreasureTab,
     /// Names on the companion's map (config `thor_map_names`).
     MapNames,
     /// Shade where each monster kind has been seen (config `thor_map_habitats`).
@@ -992,6 +998,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Progress tab",
             "Shows the Progress tab on the companion: quests and missions, survival guides, and checklists of warps, spells, trusts, maps, key items and skills. Off, that tab is not in the row.",
             ProgressTab,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Treasure tab",
+            "Shows the Treasure tab on the companion: the pool, Lot and Pass, and the Loot Rules settings. Off, that tab is not in the row.",
+            TreasureTab,
             OFF_ON,
             Now,
         ),
@@ -2179,6 +2193,7 @@ impl SettingsUi {
             Val::GmTab => self.s.thor_gm_tab as u32,
             Val::TimeTab => self.s.thor_time_tab as u32,
             Val::ProgressTab => self.s.thor_progress_tab as u32,
+            Val::TreasureTab => self.s.thor_treasure_tab as u32,
             Val::MapNames => self.s.thor_map_names as u32,
             Val::MapHabitats => self.s.thor_map_habitats as u32,
             Val::HabitatReset => 0,
@@ -2322,6 +2337,7 @@ impl SettingsUi {
             Val::GmTab => self.s.thor_gm_tab = x != 0,
             Val::TimeTab => self.s.thor_time_tab = x != 0,
             Val::ProgressTab => self.s.thor_progress_tab = x != 0,
+            Val::TreasureTab => self.s.thor_treasure_tab = x != 0,
             Val::MapNames => self.s.thor_map_names = x != 0,
             Val::MapHabitats => self.s.thor_map_habitats = x != 0,
             Val::HabitatReset => super::thor_map::ask_habitat_reset(x as u8),

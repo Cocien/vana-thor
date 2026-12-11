@@ -103,6 +103,10 @@ pub enum Wid {
     Prog(u8),
     /// One quest row. `sub` 0 opens it, 1 is its Guide button.
     QuestStep(u16, u8),
+    /// One treasure-pool row. The index is the pool slot.
+    Pool(u8),
+    /// Lot, Pass, Lot all, Pass all.
+    Loot(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -195,6 +199,8 @@ pub struct FocusIn {
     pub time_tab: bool,
     /// The Progress tab is in the row. Tests that build a page with `..default()` keep it on.
     pub progress_tab: bool,
+    /// The Treasure tab is in the row. Tests that build a page with `..default()` keep it on.
+    pub treasure_tab: bool,
     /// A GM picker is using the keyboard page: keys sit under the list.
     pub picker: bool,
     /// The monster picker shows a zone button above the list.
@@ -242,6 +248,7 @@ impl Default for FocusIn {
             gm_tab: true,
             time_tab: true,
             progress_tab: true,
+            treasure_tab: true,
             picker: false,
             picker_zone: false,
             picker_rows: 0,
@@ -931,7 +938,12 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
     }
     let frame = thor_logic::bars_shown(
         layout,
-        thor_logic::Shown { gm: page.gm_tab, time: page.time_tab, progress: page.progress_tab },
+        thor_logic::Shown {
+            gm: page.gm_tab,
+            time: page.time_tab,
+            progress: page.progress_tab,
+            treasure: page.treasure_tab,
+        },
     );
     if let Some(r) = frame.menu_button {
         push(&mut out, Wid::Menu, r);
@@ -973,6 +985,13 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
         thor_logic::CAMPS_TAB => camp_widgets(&mut out, layout, page, spots),
         thor_logic::TIME_TAB => push(&mut out, Wid::List, layout.body),
         thor_logic::PROGRESS_TAB => push(&mut out, Wid::List, layout.body),
+        thor_logic::TREASURE_TAB => {
+            let (list, buttons) = super::thor_loot::bar(layout.body, layout.target, layout.gap);
+            push(&mut out, Wid::List, list);
+            for (i, r) in buttons.iter().enumerate() {
+                push(&mut out, Wid::Loot(i as u8), *r);
+            }
+        }
         _ => {}
     }
     out

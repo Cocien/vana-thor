@@ -1325,6 +1325,8 @@ pub struct NetStats {
     /// The ids the mods hook each way (in, out; a bit an id), published each frame: only a batch holding one goes
     /// through the main thread, the rest decode or go out at once.
     pub hooked: [[AtomicU64; 8]; 2],
+    /// The map clock's millisecond count (zone-in sets it from the server). Treasure time-left reads it.
+    pub clock_ms: std::sync::atomic::AtomicU32,
 }
 
 /// Ours: the s2c packets retail 30261102_0 sent at one size only, (id, bytes with the header). From the 11 retail
@@ -2342,6 +2344,7 @@ fn session(
             }
         }
         s.map.clock.poll(s.zoned);
+        stats.clock_ms.store(s.map.clock.time_now(), Relaxed);
         s.retry_login()?;
         s.commands()?;
         s.send_due()?;
@@ -3323,7 +3326,9 @@ impl Session<'_> {
                 self.interval = stepped;
             }
             let s = *self.me.locked();
-            let body = position_body(&s, self.map.clock.time_now());
+            let now_ms = self.map.clock.time_now();
+            self.stats.clock_ms.store(now_ms, Relaxed);
+            let body = position_body(&s, now_ms);
             // A batch holding an id a mod hooks goes to the main thread and comes back as SendBatch; the mods'
             // injected packets (hooked already) join it then, else they join this one.
             let injected = if game { std::mem::take(&mut self.injected) } else { Vec::new() };
@@ -4064,7 +4069,15 @@ mod tests {
 
     /// LSB's 0x00E for a spawned mob: status byte at 0x20, m_flags as a u32 at 0x21, name prefix at 0x27,
     /// then Flags1.GraphSize and Flags2.g written over those bytes (entity_update.cpp).
-    fn lsb_mob(id: u32, status: u8, m_flags: u32, name_prefix: u8, model_size: u8, hitbox: u8, model: u16) -> SubPacket {
+    fn lsb_mob(
+        id: u32,
+        status: u8,
+        m_flags: u32,
+        name_prefix: u8,
+        model_size: u8,
+        hitbox: u8,
+        model: u16,
+    ) -> SubPacket {
         let mut b = vec![0u8; 0x48];
         b[0] = 0x0E;
         b[1] = ((0x48 / 4) as u8) << 1;

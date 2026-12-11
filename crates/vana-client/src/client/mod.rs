@@ -190,6 +190,7 @@ mod thor_chat;
 mod thor_map;
 mod thor_focus;
 mod thor_time;
+mod thor_loot;
 mod thor_guides;
 mod thor_lists;
 mod thor_quests;

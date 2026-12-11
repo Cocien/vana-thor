@@ -21,8 +21,8 @@ const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
 const CAMP_TAB_LABEL: &str = "Camps";
 #[cfg(not(feature = "dev-tools"))]
 const CAMP_TAB_LABEL: &str = "";
-const TABS: [&str; 11] =
-    ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", CAMP_TAB_LABEL, "Time", "Progress"];
+const TABS: [&str; 12] =
+    ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", CAMP_TAB_LABEL, "Time", "Progress", "Treasure"];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -213,6 +213,10 @@ enum Kind {
     QuestGuide(u16),
     /// Current, Missions, Completed, Back, Pin, or the completed-list fold.
     QuestBar(u8),
+    /// One treasure-pool row. The index is the pool slot.
+    Pool(u8),
+    /// Lot, Pass, Lot all, Pass all.
+    Lot(u8),
 }
 
 /// One cached Progress row. Built when the guide list changes, then drawn as-is.
@@ -428,6 +432,12 @@ pub struct Model {
     time_lines: Vec<super::thor_time::Line>,
     /// Config `thor_progress_tab`. Off, the Progress tab is not in the row.
     progress_tab: bool,
+    /// Config `thor_treasure_tab`. Off, the Treasure tab is not in the row.
+    treasure_tab: bool,
+    /// The pool slot the last tap selected. Lot and Pass send for this slot.
+    pool_at: Option<u8>,
+    /// Pool rows from the last paint, for the pad.
+    pool_rows: Vec<(u8, [f32; 4])>,
     guides_ready: bool,
     guides: Vec<super::thor_guides::Guide>,
     guide_favs: std::collections::BTreeSet<u16>,
@@ -764,6 +774,9 @@ impl Model {
             time_key: 0,
             time_lines: Vec::new(),
             progress_tab: true,
+            treasure_tab: true,
+            pool_at: None,
+            pool_rows: Vec::new(),
             guides_ready: false,
             guides: Vec::new(),
             guide_favs: std::collections::BTreeSet::new(),
@@ -946,6 +959,8 @@ impl Model {
         h ^= (self.gm_tab as u64) << 33;
         h ^= (self.time_tab as u64) << 35;
         h ^= (self.progress_tab as u64) << 36;
+        h ^= (self.treasure_tab as u64) << 37;
+        h ^= self.pool_at.unwrap_or(0xff) as u64;
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -1155,6 +1170,7 @@ impl Model {
         self.note_gm_tab(cfg.thor_gm_tab);
         self.note_time_tab(cfg.thor_time_tab);
         self.note_progress_tab(cfg.thor_progress_tab);
+        self.note_treasure_tab(cfg.thor_treasure_tab);
         self.note_server_menu(w.as_deref());
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
@@ -2145,7 +2161,8 @@ impl Model {
                     | super::thor_logic::CAMPS_TAB
                     | super::thor_logic::TIME_TAB
                     | super::thor_logic::PROGRESS_TAB
-            ) && matches!(self.press, None | Some(Kind::List))
+                    | super::thor_logic::TREASURE_TAB
+            ) && matches!(self.press, None | Some(Kind::List | Kind::Pool(_)))
             {
                 // GM and Camps scroll in pixels. The item list below counts rows.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
@@ -2285,9 +2302,8 @@ impl Model {
             super::thor_logic::GM_TAB
             | super::thor_logic::CAMPS_TAB
             | super::thor_logic::TIME_TAB
-            | super::thor_logic::PROGRESS_TAB => {
-                self.scroll = (self.scroll + dy).clamp(0.0, self.page_max)
-            }
+            | super::thor_logic::PROGRESS_TAB
+            | super::thor_logic::TREASURE_TAB => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
             5 => {
                 let px = (rx * 360.0 * dt) as i32;
                 let py = (-ry * 360.0 * dt) as i32;
@@ -2626,6 +2642,9 @@ impl Model {
             return;
         }
         if t == super::thor_logic::PROGRESS_TAB && !self.progress_tab {
+            return;
+        }
+        if t == super::thor_logic::TREASURE_TAB && !self.treasure_tab {
             return;
         }
         self.hits_stale = true;
@@ -2975,12 +2994,25 @@ impl Model {
             }
             Kind::QuestOpen(i) => {
                 self.quest_open = Some(i);
-                self.quest_open_pin = super::thor_quests::book().and_then(|book| super::thor_quests::identity(&book, i));
+                self.quest_open_pin =
+                    super::thor_quests::book().and_then(|book| super::thor_quests::identity(&book, i));
                 self.scroll = 0.0;
                 self.hits_stale = true;
             }
             Kind::QuestGuide(i) => self.aim_quest(w.as_deref(), i),
             Kind::QuestBar(i) => self.quest_bar_press(i),
+            Kind::Pool(i) => {
+                self.pool_at = Some(i);
+                if let Some(world) = w.as_deref() {
+                    if let Some(slot) = world.treasure.get(i as usize) {
+                        if slot.state == 2 && slot.item != 0 {
+                            self.help = Some((slot.item, 255, 255, false));
+                            self.help_page = 0;
+                        }
+                    }
+                }
+            }
+            Kind::Lot(i) => self.lot_press(w.as_deref_mut(), i),
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -3765,6 +3797,7 @@ impl Model {
             }
             super::thor_logic::TIME_TAB => self.time_page(gu, w, layout),
             super::thor_logic::PROGRESS_TAB => self.progress_page(gu, w, layout),
+            super::thor_logic::TREASURE_TAB => self.treasure_page(gu, w, layout),
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -3819,6 +3852,7 @@ impl Model {
             gm_tab: self.gm_tab,
             time_tab: self.time_tab,
             progress_tab: self.progress_tab,
+            treasure_tab: self.treasure_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
             picker_rows: if self.picker_open() { self.pick_rows.len() } else { 0 },
@@ -3849,7 +3883,12 @@ impl Model {
     }
 
     pub(super) fn shown(&self) -> thor_logic::Shown {
-        thor_logic::Shown { gm: self.gm_tab, time: self.time_tab, progress: self.progress_tab }
+        thor_logic::Shown {
+            gm: self.gm_tab,
+            time: self.time_tab,
+            progress: self.progress_tab,
+            treasure: self.treasure_tab,
+        }
     }
 
     /// Config `thor_time_tab`. Turning it off while that page is showing goes back to the map.
@@ -3876,6 +3915,106 @@ impl Model {
             self.tab = 0;
             self.scroll = 0.0;
         }
+    }
+
+    /// Config `thor_treasure_tab`. Turning it off while that page is showing goes back to the map.
+    fn note_treasure_tab(&mut self, on: bool) {
+        if self.treasure_tab == on {
+            return;
+        }
+        self.treasure_tab = on;
+        self.hits_stale = true;
+        if !on && self.tab == super::thor_logic::TREASURE_TAB {
+            self.tab = 0;
+            self.scroll = 0.0;
+        }
+    }
+
+    /// Lot, Pass, Lot all, or Pass all. Each send is the treasure window's own packet, and only for a
+    /// slot still in the pool that we have not already answered.
+    fn lot_press(&mut self, w: Option<&mut super::World>, which: u8) {
+        let Some(world) = w else { return };
+        let rows: Vec<super::thor_loot::PoolSlot> =
+            world.treasure.iter().enumerate().map(|(i, s)| super::thor_loot::PoolSlot::from_slot(i as u8, s)).collect();
+        let ids = match which {
+            0 | 1 => self
+                .pool_at
+                .filter(|&i| rows.iter().any(|s| s.index == i && super::thor_loot::eligible(s)))
+                .into_iter()
+                .collect(),
+            2 | 3 => super::thor_loot::targets(&rows),
+            _ => return,
+        };
+        for index in ids {
+            let Some(item) = world.treasure.get(index as usize).map(|s| s.item) else { continue };
+            if which == 1 || which == 3 {
+                super::treasure::pass(world, index);
+            } else {
+                super::treasure::cast_lot(world, index, item);
+            }
+        }
+    }
+
+    /// The pool: icon, name, quantity, time left, the high lot, and ours. A tap opens the item card.
+    fn treasure_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let (list, buttons) = super::thor_loot::bar(layout.body, layout.target, layout.gap);
+        self.hits.push((list, Kind::List));
+        self.pool_rows.clear();
+        for (i, r) in buttons.iter().enumerate() {
+            let label = fit_label(gu, super::thor_loot::LOT_LABELS[i], r[2] - 8.0);
+            self.button(gu, *r, &label, Kind::Lot(i as u8));
+        }
+        let Some(world) = w else {
+            self.page_max = 0.0;
+            return;
+        };
+        let rows: Vec<super::thor_loot::PoolSlot> =
+            world.treasure.iter().enumerate().map(|(i, s)| super::thor_loot::PoolSlot::from_slot(i as u8, s)).collect();
+        let shown = super::thor_loot::listed(&rows);
+        gu.parts().0.set_clip(Some(list));
+        if shown.is_empty() {
+            gu.companion_text("Nothing in the treasure pool.", list[0] + 8.0, list[1] + 8.0, 0, WHITE);
+            gu.parts().0.set_clip(None);
+            self.page_max = 0.0;
+            self.scroll = 0.0;
+            return;
+        }
+        let clock = world.net.stats.clock_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let row_h = (layout.target * 1.15).max(28.0);
+        let icon = (row_h * 0.72).min(layout.target);
+        let scroll = self.scroll;
+        let mut cy = 4.0_f32;
+        let cache = world.item_info.as_deref().map(|c| c as &dyn ItemInfo);
+        for slot in &shown {
+            if row_in(list, cy, row_h, scroll) {
+                let y = list[1] + cy - scroll;
+                let rect = [list[0] + 2.0, y, (list[2] - 4.0).max(1.0), row_h];
+                if self.pool_at == Some(slot.index) {
+                    gu.rect(rect[0], rect[1], rect[2], rect[3], [0.25, 0.28, 0.18, 0.55]);
+                }
+                self.icon(gu, cache, slot.item, rect[0] + 2.0, y + (row_h - icon) / 2.0, icon);
+                let name = item_name(world, slot.item);
+                let qty = if slot.qty > 1 { format!(" x{}", slot.qty) } else { String::new() };
+                let left = if clock == 0 {
+                    "—".to_string()
+                } else {
+                    super::thor_loot::format_left(super::thor_loot::time_left_ms(slot.start, clock))
+                };
+                let text = format!(
+                    "{name}{qty}  {left}  {}  {}",
+                    super::thor_loot::high_label(slot),
+                    super::thor_loot::mine_label(slot)
+                );
+                let label = fit_label(gu, &text, (rect[2] - icon - 12.0).max(1.0));
+                gu.companion_text(&label, rect[0] + icon + 8.0, y + (row_h - 16.0).max(0.0) / 2.0, 0, WHITE);
+                self.hits.push((rect, Kind::Pool(slot.index)));
+                self.pool_rows.push((slot.index, rect));
+            }
+            cy += row_h + 2.0;
+        }
+        gu.parts().0.set_clip(None);
+        self.page_max = (cy - list[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
     /// Vana'diel time, weather and the fixed hours. The lines are rebuilt when the minute changes.
@@ -3933,6 +4072,13 @@ impl Model {
             for &(sub, rect) in &self.list_btns {
                 if rect[2] > 1.0 && rect[3] > 1.0 {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Prog(sub), rect });
+                }
+            }
+        }
+        if page.tab == super::thor_logic::TREASURE_TAB && page_open {
+            for &(index, rect) in &self.pool_rows {
+                if rect[2] > 1.0 && rect[3] > 1.0 {
+                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Pool(index), rect });
                 }
             }
         }
@@ -4047,11 +4193,8 @@ impl Model {
         let page_max = (cy - list[3]).max(0.0);
         self.guide_btns.clear();
         for &(id, sub, r, on) in &paints {
-            let (label, kind) = if sub == 0 {
-                (star_glyph(on), Kind::GuideStar(id))
-            } else {
-                ("Go", Kind::GuideGo(id))
-            };
+            let (label, kind) =
+                if sub == 0 { (star_glyph(on), Kind::GuideStar(id)) } else { ("Go", Kind::GuideGo(id)) };
             self.key_face(gu, r, label, kind, YELLOW);
             self.guide_btns.push((id, sub, r));
         }
@@ -4138,7 +4281,8 @@ impl Model {
 
     /// Journal, bags and, while a quest is open, where you stand. The list itself does not follow you.
     fn quest_wake(&self, w: &super::World) -> u64 {
-        let mut h = super::thor_quests::book_stamp() ^ super::thor_quests::pin_stamp() ^ super::thor_quests::state_bits(w);
+        let mut h =
+            super::thor_quests::book_stamp() ^ super::thor_quests::pin_stamp() ^ super::thor_quests::state_bits(w);
         h ^= self.quest_view as u64;
         h ^= self.quest_open.map(|i| (i as u64).wrapping_add(1)).unwrap_or(0) << 8;
         h ^= u64::from(self.quest_fold) << 24;
@@ -7642,11 +7786,7 @@ fn warp_rows(rows: &mut Vec<GRow>, missing: bool, w: &super::World, gu: &GameUi)
             let place = zone_label(Some(w), p.zone);
             let grid = point_grid(gu.map_regions(), p.zone, p.x, p.z);
             let state = if on { "unlocked" } else { "locked" };
-            let text = if grid.is_empty() {
-                format!("{place}  {state}")
-            } else {
-                format!("{place}  {grid}  {state}")
-            };
+            let text = if grid.is_empty() { format!("{place}  {state}") } else { format!("{place}  {grid}  {state}") };
             rows.push(check_head(text, if on { WHITE } else { GREY }));
         }
     }
@@ -7825,11 +7965,7 @@ fn skill_list(rows: &mut Vec<GRow>, missing: bool, w: &super::World) {
         shown += 1;
         let label = super::thor_lists::skill_label(i);
         let name = if label == "Skill" { format!("Skill {i}") } else { label.to_string() };
-        let num = if i >= 48 {
-            format!("rank {} ({})", v & 0x1f, (v >> 5) & 0x3ff)
-        } else {
-            (v & 0x7fff).to_string()
-        };
+        let num = if i >= 48 { format!("rank {} ({})", v & 0x1f, (v >> 5) & 0x3ff) } else { (v & 0x7fff).to_string() };
         let cap = if v & 0x8000 != 0 { " capped" } else { "" };
         rows.push(check_head(format!("{name}  {num}{cap}"), if on { WHITE } else { GREY }));
     }
@@ -7928,12 +8064,7 @@ fn guide_rows(
     rows
 }
 
-fn guide_line(
-    gu: &GameUi,
-    g: &super::thor_guides::Guide,
-    masks: Option<&[u8; 64]>,
-    offered: &[(u32, u16)],
-) -> GRow {
+fn guide_line(gu: &GameUi, g: &super::thor_guides::Guide, masks: Option<&[u8; 64]>, offered: &[(u32, u16)]) -> GRow {
     let state = match super::thor_guides::unlocked(masks, g.bit) {
         Some(true) => "unlocked",
         Some(false) => "locked",
@@ -7972,12 +8103,7 @@ fn time_now(w: Option<&super::World>) -> super::thor_time::Now {
     let Some(w) = w else {
         return super::thor_time::Now { vana: None, local_hour, local_minute, weather: 0 };
     };
-    super::thor_time::Now {
-        vana: w.clock.map(|_| super::vana_now(w)),
-        local_hour,
-        local_minute,
-        weather: w.weather,
-    }
+    super::thor_time::Now { vana: w.clock.map(|_| super::vana_now(w)), local_hour, local_minute, weather: w.weather }
 }
 
 fn row_in(view: [f32; 4], cy: f32, h: f32, scroll: f32) -> bool {
@@ -8298,6 +8424,8 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Guide(id, sub) => 49u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Prog(i) => 50 << 16 | i as u64,
         Wid::QuestStep(id, sub) => 51u64 << 32 | (id as u64) << 8 | sub as u64,
+        Wid::Pool(i) => 52 << 16 | i as u64,
+        Wid::Loot(i) => 53 << 16 | i as u64,
     }
 }
 
@@ -8358,6 +8486,8 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Prog(i) => Kind::QuestBar(i.saturating_sub(10)),
         Wid::QuestStep(id, 1) => Kind::QuestGuide(id),
         Wid::QuestStep(id, _) => Kind::QuestOpen(id),
+        Wid::Pool(i) => Kind::Pool(i),
+        Wid::Loot(i) => Kind::Lot(i),
         _ => return None,
     })
 }
@@ -11184,12 +11314,12 @@ mod tests {
         #[cfg(feature = "dev-tools")]
         {
             assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), thor_logic::TIME_TAB, "Camps R1 is Time");
-            assert_eq!(shoulder(0, 8), thor_logic::PROGRESS_TAB, "Map L1 is Progress");
+            assert_eq!(shoulder(0, 8), thor_logic::TREASURE_TAB, "Map L1 is Treasure");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::CAMPS_TAB, "GM R1 is Camps when the tab is on");
         }
         #[cfg(not(feature = "dev-tools"))]
         {
-            assert_eq!(shoulder(0, 8), thor_logic::PROGRESS_TAB, "Map L1 is Progress");
+            assert_eq!(shoulder(0, 8), thor_logic::TREASURE_TAB, "Map L1 is Treasure");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::TIME_TAB, "GM R1 is Time");
         }
         let mut m = Model::new();

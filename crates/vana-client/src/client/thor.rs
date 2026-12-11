@@ -735,6 +735,7 @@ fn state_hash(
             mix(h, s.finish())
         }
         super::thor_logic::PROGRESS_TAB => mix(h, model.progress_wake(w)),
+        super::thor_logic::TREASURE_TAB => hash_pool(h, w),
         super::thor_logic::TIME_TAB => {
             let (local_hour, local_minute) = super::thor_time::local_hm();
             let now = super::thor_time::Now {
@@ -909,6 +910,29 @@ fn hash_keys(mut h: u64, w: &super::World) -> u64 {
 }
 
 #[cfg(any(test, target_os = "android"))]
+/// Pool slots and the server clock's second. Other tabs do not call this, so a lot ticking down
+/// does not redraw them.
+#[cfg(target_os = "android")]
+fn hash_pool(mut h: u64, w: &super::World) -> u64 {
+    let clock = w.net.stats.clock_ms.load(std::sync::atomic::Ordering::Relaxed);
+    h = mix(h, (clock / 1000) as u64);
+    for (i, s) in w.treasure.iter().enumerate() {
+        h = mix(h, i as u64);
+        h = mix(h, s.state as u64);
+        h = mix(h, s.item as u64);
+        h = mix(h, s.qty as u64);
+        h = mix(h, s.start as u64);
+        h = mix(h, s.acted);
+        h = mix(h, s.own_lot as u16 as u64);
+        h = mix(h, s.high_lot as u64);
+        h = mix(h, s.high_id as u64);
+        for b in s.high_name.bytes().take(24) {
+            h = mix(h, b as u64);
+        }
+    }
+    h
+}
+
 fn mix(h: u64, v: u64) -> u64 {
     h.wrapping_mul(0x100000001b3).wrapping_add(v)
 }

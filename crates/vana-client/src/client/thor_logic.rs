@@ -4,7 +4,7 @@
 const TEXT_MM: f32 = 2.6;
 /// Smallest control, in millimetres. 7 mm is about 48 dp.
 const MIN_MM: f32 = 7.0;
-pub const TAB_COUNT: u32 = 11;
+pub const TAB_COUNT: u32 = 12;
 /// Chat sits on the bottom edge, next to Keyboard.
 pub const CHAT_TAB: u8 = 7;
 /// GM commands, in the bottom row's old "GM" slot.
@@ -15,6 +15,8 @@ pub const CAMPS_TAB: u8 = 8;
 pub const TIME_TAB: u8 = 9;
 /// Survival guides, and the checklists. On the bottom row after Time.
 pub const PROGRESS_TAB: u8 = 10;
+/// The treasure pool. On the bottom row after Progress.
+pub const TREASURE_TAB: u8 = 11;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
@@ -31,21 +33,22 @@ pub fn chip_slop_px(density: f32) -> f32 {
     8.0 * d
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress, Treasure.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
-pub const BOTTOM_TABS: [u8; 7] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB, PROGRESS_TAB];
+pub const BOTTOM_TABS: [u8; 8] = [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB, PROGRESS_TAB, TREASURE_TAB];
 
-/// Which optional tabs are in the row. Time and Progress are on unless a setting hides them.
+/// Which optional tabs are in the row. Time, Progress and Treasure are on unless a setting hides them.
 #[derive(Clone, Copy, Debug)]
 pub struct Shown {
     pub gm: bool,
     pub time: bool,
     pub progress: bool,
+    pub treasure: bool,
 }
 
 impl Shown {
     pub fn with_gm(gm: bool) -> Self {
-        Self { gm, time: true, progress: true }
+        Self { gm, time: true, progress: true, treasure: true }
     }
 }
 
@@ -57,6 +60,9 @@ fn tab_shown(id: u8, shown: Shown) -> bool {
         return false;
     }
     if id == PROGRESS_TAB && !shown.progress {
+        return false;
+    }
+    if id == TREASURE_TAB && !shown.treasure {
         return false;
     }
     #[cfg(not(feature = "dev-tools"))]
@@ -153,7 +159,7 @@ pub struct ScreenLayout {
 /// the density and a readable text size, and controls stay at least 7 mm.
 /// Every optional tab is treated as showing. Callers that know the settings use [`screen_for`].
 pub fn screen_layout(px: [u32; 2], density: f32) -> ScreenLayout {
-    screen_for(px, density, Shown { gm: true, time: true, progress: true })
+    screen_for(px, density, Shown { gm: true, time: true, progress: true, treasure: true })
 }
 
 /// [`screen_layout`] for the tabs that are actually in the row. The menu fallback's width check
@@ -245,7 +251,7 @@ fn fully_inside(r: [f32; 4], clip: [f32; 4]) -> bool {
 }
 
 pub fn bars(layout: &ScreenLayout) -> Bars {
-    bars_shown(layout, Shown { gm: true, time: true, progress: true })
+    bars_shown(layout, Shown { gm: true, time: true, progress: true, treasure: true })
 }
 
 /// Tab buttons for this layout. `gm` false leaves the GM tab out of the row and the menu. Time stays.
@@ -2115,7 +2121,7 @@ mod tests {
             assert_eq!(step_frame(GM_TAB, 1, true), TIME_TAB);
             assert!(!bottom_tabs(true).contains(&CAMPS_TAB));
             assert!(!menu_ids(true).contains(&CAMPS_TAB));
-            assert_eq!(step_shown(GM_TAB, 1, Shown { gm: true, time: false, progress: false }), 0);
+            assert_eq!(step_shown(GM_TAB, 1, Shown { gm: true, time: false, progress: false, treasure: false }), 0);
         }
         let wide = screen_layout([1920, 1080], 2.5);
         let row = bars_with(&wide, false);
@@ -2174,8 +2180,8 @@ mod tests {
         assert!(tall.portrait && !tall.rails && !tall.menu, "{tall:?}");
         let phone = screen_layout([800, 480], 3.0);
         assert!(phone.menu, "a short panel uses the menu {phone:?}");
-        let full = Shown { gm: true, time: true, progress: true };
-        let bare = Shown { gm: false, time: false, progress: false };
+        let full = Shown { gm: true, time: true, progress: true, treasure: true };
+        let bare = Shown { gm: false, time: false, progress: false, treasure: false };
         let mut kept = false;
         for w in (200u32..1600).step_by(16) {
             let wide = screen_for([w, 1200], 2.0, full);
@@ -2272,7 +2278,11 @@ mod tests {
                     match tab {
                         0 => {
                             let m = map_layout(&l);
-                            for r in m.zoom.iter().chain(m.filters.iter()).chain([&m.names, &m.pins, &m.draw, &m.clear, &m.scan])
+                            for r in m
+                                .zoom
+                                .iter()
+                                .chain(m.filters.iter())
+                                .chain([&m.names, &m.pins, &m.draw, &m.clear, &m.scan])
                             {
                                 // Draw and Clear are absent when a short page cannot spare a row. The pins list has them.
                                 if r[2] < 1.0 {
