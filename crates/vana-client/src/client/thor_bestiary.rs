@@ -1,9 +1,14 @@
 //! What this character has seen and defeated, per monster kind.
 //!
-//! A kind is a name in a zone. Seen means it was in the entity list or on Wide Scan. Defeated means
-//! a defeat message for that mob, from you, your party, or your pet. The record sits beside the
-//! config, one file per character.
+//! A kind is a name in a zone. Seen means it was in the entity list or on Wide Scan. Defeated
+//! follows LandSandBoat's battle messages (`data/enums/msg_basic.yaml`, `CMobEntity::Die`,
+//! `CCharEntity::Die`): 6 is "<actor> defeats <target>" with the actor the last attacker and the
+//! target the mob; 20 is "<target> falls to the ground" with the actor the dying entity itself
+//! (no last attacker, which is how a damage-over-time tick kills); 97 is "<target> was defeated
+//! by <actor>" and the target is the player. The record sits beside the config, one file per character.
 
+use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -12,12 +17,29 @@ use super::gmdata::{self, Catalog};
 
 const KIND_CAP: usize = 4096;
 const NAME_CAP: usize = 48;
-const FILE_CAP: u64 = 512 * 1024;
+/// One saved line: `S`, a zone, a name of `NAME_CAP` chars (four bytes each), a defeat count and a date.
+const LINE_CAP: usize = 2 + 1 + 5 + 1 + NAME_CAP * 4 + 1 + 10 + 1 + 10 + 1;
+const FILE_CAP: u64 = 16 + (KIND_CAP * LINE_CAP) as u64;
 const SAVE_GAP: Duration = Duration::from_secs(1);
+const OBSERVE_GAP: Duration = Duration::from_secs(1);
 
-/// Defeat messages the loot tracker treats as a kill (6, 20, 97).
-pub fn counts_kill(ours: bool, mob: bool, message: u16) -> bool {
-    ours && mob && matches!(message, 6 | 20 | 97)
+/// Whether this message is a defeat we record.
+///
+/// `actor_ours` is message 6's last attacker (you, your party, or your pet). `claim_ours` is
+/// message 20's claim (you or your party). Message 97 is the player's own death and never counts.
+/// `actor_is_target` is the layout LSB uses for message 20 (the mob, or the player, is both).
+pub fn counts_defeat(
+    message: u16,
+    actor_ours: bool,
+    target_is_mob: bool,
+    actor_is_target: bool,
+    claim_ours: bool,
+) -> bool {
+    match message {
+        6 => actor_ours && target_is_mob,
+        20 => target_is_mob && actor_is_target && claim_ours,
+        _ => false,
+    }
 }
 
 /// A monster in the entity list counts as seen. A player or NPC does not.
@@ -41,16 +63,28 @@ struct Kind {
 #[derive(Clone, Debug, Default)]
 pub struct Book {
     kinds: Vec<Kind>,
+    /// `(zone, ascii-lowercase name)` to the row in `kinds`.
+    index: HashMap<(u16, String), usize>,
     dirty: bool,
     seq: u64,
     who: String,
     path: PathBuf,
     saved_at: Option<Instant>,
+    looked: Option<Instant>,
+    /// The file on disk could not be read and was renamed aside. The tab says so.
+    bad: bool,
+    /// Do not write: a read failed and the old file is still at `path`.
+    hold: bool,
 }
 
 impl Book {
     pub fn generation(&self) -> u64 {
         self.seq
+    }
+
+    /// Mixed into the page key so a file kept aside redraws the note.
+    pub fn mark(&self) -> u64 {
+        u64::from(self.bad) | u64::from(self.hold) << 1
     }
 
     pub fn seen(&self, zone: u16, name: &str) -> bool {
@@ -70,21 +104,29 @@ impl Book {
     }
 
     fn find(&self, zone: u16, name: &str) -> Option<&Kind> {
-        self.kinds.iter().find(|k| k.zone == zone && k.name.eq_ignore_ascii_case(name))
+        let at = *self.index.get(&index_key(zone, name))?;
+        self.kinds.get(at)
     }
 
     fn find_mut(&mut self, zone: u16, name: &str) -> Option<&mut Kind> {
-        self.kinds.iter_mut().find(|k| k.zone == zone && k.name.eq_ignore_ascii_case(name))
+        let at = *self.index.get(&index_key(zone, name))?;
+        self.kinds.get_mut(at)
     }
 
     /// Records a kind that was on screen or on Wide Scan. A bad name is ignored.
-    /// A kind already recorded does not allocate.
+    /// A kind already recorded does not allocate a row (the lookup key is the only new string).
     pub fn see(&mut self, zone: u16, name: &str) {
         let name = name.trim();
-        if !name_ok(name) || self.find(zone, name).is_some() || self.kinds.len() >= KIND_CAP {
+        if !name_ok(name) {
             return;
         }
+        let key = index_key(zone, name);
+        if self.index.contains_key(&key) || self.kinds.len() >= KIND_CAP {
+            return;
+        }
+        let at = self.kinds.len();
         self.kinds.push(Kind { zone, name: name.to_string(), defeats: 0, first: String::new() });
+        self.index.insert(key, at);
         self.dirty = true;
         self.seq = self.seq.wrapping_add(1);
     }
@@ -107,12 +149,26 @@ impl Book {
         self.seq = self.seq.wrapping_add(1);
     }
 
-    /// One made-up battle event. Another party's kill (`ours` false) does not count.
-    pub fn apply(&mut self, zone: u16, name: &str, ours: bool, mob: bool, message: u16, date: &str) {
-        if counts_kill(ours, mob && !name.is_empty(), message) {
+    /// One made-up battle event, in LSB's actor and target roles. See [`counts_defeat`].
+    pub fn apply(
+        &mut self,
+        zone: u16,
+        name: &str,
+        message: u16,
+        actor_ours: bool,
+        target_is_mob: bool,
+        actor_is_target: bool,
+        claim_ours: bool,
+        date: &str,
+    ) {
+        if counts_defeat(message, actor_ours, target_is_mob && !name.is_empty(), actor_is_target, claim_ours) {
             self.defeat(zone, name, date);
         }
     }
+}
+
+fn index_key(zone: u16, name: &str) -> (u16, String) {
+    (zone, name.trim().to_ascii_lowercase())
 }
 
 fn name_ok(name: &str) -> bool {
@@ -147,12 +203,47 @@ pub fn record_path(world: &str, name: &str) -> PathBuf {
     parent.join("thor-bestiary").join(format!("{}-{}.txt", clean_key(world), clean_key(name)))
 }
 
+fn header_ok(text: &str) -> bool {
+    text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).is_some_and(|l| l == "V1")
+}
+
+/// Moves `path` to `path.bad` so a later save cannot replace it. False when the rename failed.
+fn aside(path: &Path) -> bool {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".bad");
+    let dest = PathBuf::from(name);
+    let _ = std::fs::remove_file(&dest);
+    std::fs::rename(path, dest).is_ok()
+}
+
 pub fn load_at(path: &Path) -> Book {
     let Ok(meta) = std::fs::metadata(path) else { return Book::default() };
-    if !meta.is_file() || meta.len() > FILE_CAP {
+    if !meta.is_file() {
         return Book::default();
     }
-    let Ok(text) = std::fs::read_to_string(path) else { return Book::default() };
+    if meta.len() > FILE_CAP {
+        let mut book = Book::default();
+        book.bad = true;
+        book.hold = !aside(path);
+        return book;
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        let mut book = Book::default();
+        book.hold = true;
+        return book;
+    };
+    let Ok(text) = String::from_utf8(bytes) else {
+        let mut book = Book::default();
+        book.bad = true;
+        book.hold = !aside(path);
+        return book;
+    };
+    if !header_ok(&text) {
+        let mut book = Book::default();
+        book.bad = true;
+        book.hold = !aside(path);
+        return book;
+    }
     parse(&text)
 }
 
@@ -195,6 +286,9 @@ pub fn parse(text: &str) -> Book {
 }
 
 pub fn save_at(path: &Path, book: &Book) -> bool {
+    if book.hold {
+        return false;
+    }
     let Some(parent) = path.parent() else { return false };
     if std::fs::create_dir_all(parent).is_err() {
         return false;
@@ -206,10 +300,19 @@ pub fn save_at(path: &Path, book: &Book) -> bool {
     let mut tmp_name = path.as_os_str().to_owned();
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
-    if std::fs::write(&tmp, text).is_err() {
+    let mut file = match std::fs::File::create(&tmp) {
+        Ok(f) => f,
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+    };
+    if file.write_all(text.as_bytes()).is_err() || file.sync_all().is_err() {
+        drop(file);
         let _ = std::fs::remove_file(&tmp);
         return false;
     }
+    drop(file);
     if std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
         return false;
@@ -252,37 +355,51 @@ fn ensure_loaded(w: &mut World) {
     w.bestiary = loaded;
 }
 
-/// Seen mobs in this zone, from the entity list and Wide Scan. Saves at most once a second.
-/// A kind already in the book does not allocate.
-pub fn observe(w: &mut World) {
-    if w.name.is_empty() {
+/// Seen mobs in this zone, from the entity list and Wide Scan. At most once a second, and not
+/// when the Bestiary tab is hidden. A kind already in the book does not add a row.
+/// Desktop play does not write the record; the companion is the handheld build.
+pub fn observe(w: &mut World, tab_on: bool) {
+    #[cfg(not(any(test, target_os = "android")))]
+    {
+        let _ = (w, tab_on);
         return;
     }
-    ensure_loaded(w);
-    if w.pos_zone == 0 {
-        return;
-    }
-    let zone = w.pos_zone;
-    let mut book = std::mem::take(&mut w.bestiary);
-    for e in w.entities.values() {
-        if from_entity(e.mob) {
-            book.see(zone, &e.name);
+    #[cfg(any(test, target_os = "android"))]
+    {
+        if w.name.is_empty() {
+            return;
         }
-    }
-    for e in w.scan.entries.values() {
-        if from_scan(e.kind) {
-            book.see(zone, &e.name);
+        ensure_loaded(w);
+        if !tab_on || w.pos_zone == 0 {
+            return;
         }
+        let now = Instant::now();
+        if w.bestiary.looked.is_some_and(|t| now.saturating_duration_since(t) < OBSERVE_GAP) {
+            return;
+        }
+        w.bestiary.looked = Some(now);
+        let zone = w.pos_zone;
+        let mut book = std::mem::take(&mut w.bestiary);
+        for e in w.entities.values() {
+            if from_entity(e.mob) {
+                book.see(zone, &e.name);
+            }
+        }
+        for e in w.scan.entries.values() {
+            if from_scan(e.kind) {
+                book.see(zone, &e.name);
+            }
+        }
+        if book.dirty {
+            let path = book.path.clone();
+            flush(&mut book, &path, now, false);
+        }
+        w.bestiary = book;
     }
-    if book.dirty {
-        let path = book.path.clone();
-        flush(&mut book, &path, Instant::now(), false);
-    }
-    w.bestiary = book;
 }
 
 fn flush(book: &mut Book, path: &Path, now: Instant, force: bool) {
-    if !book.dirty {
+    if !book.dirty || book.hold {
         return;
     }
     if !force && book.saved_at.is_some_and(|t| now.saturating_duration_since(t) < SAVE_GAP) {
@@ -294,22 +411,41 @@ fn flush(book: &mut Book, path: &Path, now: Instant, force: bool) {
     }
 }
 
-/// A defeat message. The target has to still be a named mob. Another party's actor does not count.
+fn claim_ours(w: &World, claim: u32) -> bool {
+    claim != 0 && (claim == w.my_id || w.party.party().any(|m| m.id == claim))
+}
+
+/// A defeat message. Message 6 counts when the actor is us and the target is still that mob.
+/// Message 20 counts when the mob itself is the actor and the target, and the claim is ours.
+/// Message 97 is our death and does not count.
 pub fn on_battle(w: &mut World, actor: u32, actor_index: u16, target: u32, message: u16) {
-    if !matches!(message, 6 | 20 | 97) || w.name.is_empty() {
+    #[cfg(not(any(test, target_os = "android")))]
+    {
+        let _ = (w, actor, actor_index, target, message);
         return;
     }
-    let Some(name) = w.entities.get(&target).filter(|e| e.mob && !e.name.is_empty()).map(|e| e.name.clone()) else {
-        return;
-    };
-    if !ours(w, actor, actor_index) {
-        return;
+    #[cfg(any(test, target_os = "android"))]
+    {
+        if !matches!(message, 6 | 20) || w.name.is_empty() || w.pos_zone == 0 {
+            return;
+        }
+        let Some(ent) = w.entities.get(&target) else { return };
+        if !ent.mob || ent.name.is_empty() {
+            return;
+        }
+        let name = ent.name.clone();
+        let claim = ent.claim;
+        let actor_ours = ours(w, actor, actor_index);
+        let ours_claim = claim_ours(w, claim);
+        if !counts_defeat(message, actor_ours, true, actor == target, ours_claim) {
+            return;
+        }
+        ensure_loaded(w);
+        let date = today();
+        w.bestiary.defeat(w.pos_zone, &name, &date);
+        let path = w.bestiary.path.clone();
+        flush(&mut w.bestiary, &path, Instant::now(), true);
     }
-    ensure_loaded(w);
-    let date = today();
-    w.bestiary.defeat(w.pos_zone, &name, &date);
-    let path = w.bestiary.path.clone();
-    flush(&mut w.bestiary, &path, Instant::now(), true);
 }
 
 #[derive(Clone, Debug)]
@@ -351,7 +487,29 @@ pub fn view(book: &Book, cat: Option<&Catalog>, zone: u16, all_zones: bool, fami
     let mut zone_dead = 0usize;
     let mut total = 0usize;
     let mut zone_total = 0usize;
+    // Header counts are the whole record and this zone. Family, NM and zone filters change the rows only.
     if let Some(cat) = cat {
+        for m in cat.all_mobs() {
+            total += 1;
+            let kind = book.find(m.zone, &m.name);
+            let seen = kind.is_some();
+            let defeats = kind.map(|k| k.defeats).unwrap_or(0);
+            if seen {
+                seen_n += 1;
+            }
+            if defeats > 0 {
+                dead_n += 1;
+            }
+            if m.zone == zone {
+                zone_total += 1;
+                if seen {
+                    zone_seen += 1;
+                }
+                if defeats > 0 {
+                    zone_dead += 1;
+                }
+            }
+        }
         let mut mobs: Vec<&gmdata::Mob> = cat
             .all_mobs()
             .iter()
@@ -366,26 +524,9 @@ pub fn view(book: &Book, cat: Option<&Catalog>, zone: u16, all_zones: bool, fami
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
         for m in mobs {
-            total += 1;
-            if m.zone == zone {
-                zone_total += 1;
-            }
             let kind = book.find(m.zone, &m.name);
-            let seen = kind.is_some();
             let defeats = kind.map(|k| k.defeats).unwrap_or(0);
-            if seen {
-                seen_n += 1;
-                if m.zone == zone {
-                    zone_seen += 1;
-                }
-            }
-            if defeats > 0 {
-                dead_n += 1;
-                if m.zone == zone {
-                    zone_dead += 1;
-                }
-            }
-            if !seen {
+            if kind.is_none() {
                 rows.push(Row { unseen: true, text: "???".into() });
                 continue;
             }
@@ -402,8 +543,21 @@ pub fn view(book: &Book, cat: Option<&Catalog>, zone: u16, all_zones: bool, fami
             rows.push(Row { unseen: false, text: format!("{nm}{}{fam}  {place}  {levels}{beat}", m.name) });
         }
     } else {
-        let mut kinds: Vec<&Kind> =
-            book.kinds.iter().filter(|k| all_zones || k.zone == zone).filter(|_| !nm_only).collect();
+        for k in &book.kinds {
+            total += 1;
+            seen_n += 1;
+            if k.defeats > 0 {
+                dead_n += 1;
+            }
+            if k.zone == zone {
+                zone_total += 1;
+                zone_seen += 1;
+                if k.defeats > 0 {
+                    zone_dead += 1;
+                }
+            }
+        }
+        let mut kinds: Vec<&Kind> = book.kinds.iter().filter(|k| (all_zones || k.zone == zone) && !nm_only).collect();
         kinds.sort_by(|a, b| {
             (a.zone != zone)
                 .cmp(&(b.zone != zone))
@@ -411,18 +565,6 @@ pub fn view(book: &Book, cat: Option<&Catalog>, zone: u16, all_zones: bool, fami
                 .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
         });
         for k in kinds {
-            total += 1;
-            seen_n += 1;
-            if k.zone == zone {
-                zone_seen += 1;
-                zone_total += 1;
-            }
-            if k.defeats > 0 {
-                dead_n += 1;
-                if k.zone == zone {
-                    zone_dead += 1;
-                }
-            }
             let beat = if k.defeats > 0 { format!("  defeated {}  {}", k.defeats, k.first) } else { String::new() };
             rows.push(Row { unseen: false, text: format!("{}  zone {}{beat}", k.name, k.zone) });
         }
@@ -434,7 +576,15 @@ pub fn view(book: &Book, cat: Option<&Catalog>, zone: u16, all_zones: bool, fami
     } else {
         format!("Seen {seen_n}  Defeated {dead_n}  This zone {zone_seen}  Defeated {zone_dead}")
     };
-    let note = if cat.is_none() { "Monster families need gm-data, see README.".into() } else { String::new() };
+    let mut note = String::new();
+    if book.bad {
+        note.push_str("The old record could not be read and was kept aside. ");
+    } else if book.hold {
+        note.push_str("The old record could not be read, so it was left in place. ");
+    }
+    if cat.is_none() {
+        note.push_str("Monster families need gm-data, see README.");
+    }
     View { head, note, families, rows }
 }
 
@@ -469,20 +619,27 @@ mod tests {
         book.see(100, "wild rabbit");
         assert_eq!(book.seen_count(), 1);
         assert_eq!(book.defeated_count(), 0);
-        assert!(counts_kill(true, true, 6));
-        assert!(counts_kill(true, true, 20));
-        assert!(counts_kill(true, true, 97));
-        assert!(!counts_kill(false, true, 6), "another party's kill");
-        assert!(!counts_kill(true, false, 97));
-        assert!(!counts_kill(true, true, 1));
-        book.apply(100, "Wild Rabbit", true, true, 6, "2026-01-02");
+        // 6: actor is the last attacker, target is the mob.
+        assert!(counts_defeat(6, true, true, false, false));
+        assert!(!counts_defeat(6, false, true, false, true), "another party's kill");
+        // 20: actor and target are the mob. Count only when the claim is ours.
+        assert!(counts_defeat(20, false, true, true, true));
+        assert!(!counts_defeat(20, false, true, true, false), "another party's claim");
+        assert!(!counts_defeat(20, true, false, true, true), "the player fell");
+        // 97: the player was defeated. Never a monster defeat.
+        assert!(!counts_defeat(97, true, true, false, true));
+        assert!(!counts_defeat(97, false, false, false, false));
+        assert!(!counts_defeat(1, true, true, false, false));
+        book.apply(100, "Wild Rabbit", 6, true, true, false, false, "2026-01-02");
         assert_eq!(book.defeats(100, "Wild Rabbit"), 1);
-        book.apply(100, "Wild Rabbit", false, true, 97, "2026-01-03");
+        book.apply(100, "Wild Rabbit", 97, false, false, false, false, "2026-01-03");
         assert_eq!(book.defeats(100, "Wild Rabbit"), 1);
-        book.apply(100, "Forest Hare", true, true, 20, "2026-01-03");
+        book.apply(100, "Forest Hare", 20, false, true, true, true, "2026-01-03");
         assert!(book.seen(100, "Forest Hare"));
         assert_eq!(book.defeats(100, "Forest Hare"), 1);
-        book.apply(101, "Forest Hare", true, true, 6, "2026-01-04");
+        book.apply(100, "Forest Hare", 20, false, true, true, false, "2026-01-03");
+        assert_eq!(book.defeats(100, "Forest Hare"), 1);
+        book.apply(101, "Forest Hare", 6, true, true, false, false, "2026-01-04");
         assert_eq!(book.defeats(100, "Forest Hare"), 1);
         assert_eq!(book.defeats(101, "Forest Hare"), 1);
         book.see(100, "bad\tname");
@@ -505,13 +662,30 @@ mod tests {
         assert_eq!(loaded.defeated_count(), 1);
         assert!(!loaded.dirty);
         std::fs::write(&path, b"nope\nS\t100\tWild Rabbit\t1\t2026-01-02\n").unwrap();
-        assert_eq!(load_at(&path).seen_count(), 0);
+        let bad = load_at(&path);
+        assert_eq!(bad.seen_count(), 0);
+        assert!(bad.bad);
+        assert!(!bad.hold);
+        let mut aside = path.as_os_str().to_owned();
+        aside.push(".bad");
+        let aside = PathBuf::from(aside);
+        assert!(aside.is_file());
+        assert!(!path.exists());
+        // A later save must not replace the file that was kept aside.
+        let mut fresh = Book::default();
+        fresh.see(100, "Forest Hare");
+        assert!(save_at(&path, &fresh));
+        assert!(aside.is_file());
+        assert!(std::fs::read(&aside).unwrap().starts_with(b"nope"));
         std::fs::write(&path, b"V1\nbad line\nS\t100\tWild Rabbit\t2\t2026-02-01\nS\tnope\n").unwrap();
         let loaded = load_at(&path);
         assert_eq!(loaded.defeats(100, "Wild Rabbit"), 2);
         assert_eq!(loaded.seen_count(), 1);
         std::fs::write(&path, vec![b'x'; (FILE_CAP as usize) + 8]).unwrap();
-        assert_eq!(load_at(&path).seen_count(), 0);
+        let huge = load_at(&path);
+        assert_eq!(huge.seen_count(), 0);
+        assert!(huge.bad);
+        assert!(aside.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -534,7 +708,21 @@ mod tests {
         assert!(page.rows.iter().any(|r| r.unseen && r.text == "???"));
         assert!(page.rows.iter().any(|r| r.text.contains("Wild Rabbit") && r.text.contains("Rabbit")));
         assert!(page.head.contains("Seen 1/2"));
+        assert!(page.head.contains("This zone 1/2"));
         let nms = view(&book, Some(&cat), 100, false, 0, true);
         assert!(nms.rows.iter().all(|r| r.unseen || r.text.starts_with("NM ")));
+        // Overall counts stay overall when the row list is filtered, and when another zone is in the book.
+        let wide = gmdata::parse(
+            "V1\nZ\t100\tWest\nZ\t101\tEast\nM\t100\t0\t1\t2\t1\tWild Rabbit\tRabbit\nM\t101\t0\t1\t2\t1\tBeetle\tBeetle\n",
+        )
+        .unwrap();
+        let filtered = view(&book, Some(&wide), 100, false, 0, true);
+        assert!(filtered.head.contains("Seen 1/2"));
+        assert!(filtered.head.contains("This zone 1/1"));
+        assert!(filtered.rows.is_empty());
+        let zone_page = view(&book, Some(&wide), 100, false, 0, false);
+        assert!(zone_page.head.contains("Seen 1/2"));
+        assert!(zone_page.head.contains("This zone 1/1"));
+        assert_eq!(zone_page.rows.len(), 1);
     }
 }

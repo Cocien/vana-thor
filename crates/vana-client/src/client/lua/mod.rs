@@ -4642,6 +4642,17 @@ impl Host {
         by_folder.or_else(|| self.vms.iter().position(|v| v.manifest.id == id))
     }
 
+    /// The mod is loaded and not suspended. A loaded mod's `on` switch is forced on in memory.
+    pub(super) fn mod_loaded(&self, id: &str) -> bool {
+        self.named(id).is_some_and(|k| self.vms[k].suspended.is_none())
+    }
+
+    /// A bool setting from the loaded mod's memory. None when the mod is not loaded or the key is absent.
+    pub(super) fn setting_bool(&self, id: &str, key: &str) -> Option<bool> {
+        let k = self.named(id)?;
+        self.vms[k].st.borrow().settings.get(key).and_then(|v| v.as_bool())
+    }
+
     /// A setting changed on its Extras page: kept, written to its scope's file, and `settings_changed` sent.
     pub(super) fn apply_setting(&mut self, w: &World, id: &str, key: &str, value: serde_json::Value) {
         if key == ENABLED {

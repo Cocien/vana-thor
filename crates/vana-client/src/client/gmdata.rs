@@ -273,10 +273,11 @@ fn refresh(cache: &mut Cache, now: Instant, paths: &[PathBuf]) -> Option<Arc<Cat
     }
 }
 
+static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
 /// The file from the first place that has one. Looked up again at most once a minute, and re-read
 /// when that file's modified time or size changed, so copying it in later does not need a restart.
 pub fn catalog() -> Option<Arc<Catalog>> {
-    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
     let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
     if guard.is_none() {
@@ -286,6 +287,16 @@ pub fn catalog() -> Option<Arc<Catalog>> {
         return cat;
     }
     refresh(guard.as_mut().unwrap(), now, &data_paths())
+}
+
+/// Modified time and size of the file [`catalog`] last loaded. A regenerated file with the same
+/// row count still changes this, so the Bestiary tab rebuilds.
+pub fn catalog_stamp() -> u64 {
+    let _ = catalog();
+    let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(source) = guard.as_ref().and_then(|c| c.source.as_ref()) else { return 0 };
+    let secs = source.modified.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    secs.wrapping_shl(32) | (source.len & 0xffff_ffff)
 }
 
 pub const MISSING: &str = "Pickers need gm-data, see README.";

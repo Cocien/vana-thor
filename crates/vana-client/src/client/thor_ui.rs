@@ -451,8 +451,9 @@ pub struct Model {
     progress_tab: bool,
     /// Config `thor_treasure_tab`. Off, the Treasure tab is not in the row.
     treasure_tab: bool,
-    /// The pool slot the last tap selected. Lot and Pass send for this slot.
-    pool_at: Option<u8>,
+    /// The pool slot the last tap selected, with the item it showed. Lot and Pass send only
+    /// while that slot still holds that item.
+    pool_at: Option<PoolPick>,
     /// Pool rows from the last paint, for the pad.
     pool_rows: Vec<(u8, [f32; 4])>,
     /// Loot Rules' switches, read from its settings file while this tab is open.
@@ -462,14 +463,30 @@ pub struct Model {
     tracker_installed: bool,
     loot_note: String,
     loot_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    /// The Install button was tapped on a mod that is already on disk: turn it on.
-    loot_enable: bool,
+    /// Turn loot-rules on or off on the next pass, through the mod manager's enable switch.
+    loot_power: Option<bool>,
+    /// When the loot files were last checked. Not every frame.
+    loot_at: Option<std::time::Instant>,
+    /// `world\nname` the cached paths were built for.
+    loot_who: String,
+    loot_rules_path: std::path::PathBuf,
+    loot_char_path: std::path::PathBuf,
+    loot_acct_path: std::path::PathBuf,
+    /// File stamps from the last check. The dirty hash reads these and does not stat.
+    pub(super) loot_rules_stamp: u64,
+    pub(super) loot_char_stamp: u64,
+    pub(super) loot_acct_stamp: u64,
+    loot_drops: Vec<super::thor_loot::Drop>,
+    loot_live: u64,
+    loot_live_drops: Vec<super::thor_loot::Drop>,
     /// Rule and tracker buttons from the last paint.
     rule_rows: Vec<(u8, [f32; 4])>,
     /// Config `thor_bestiary_tab`. Off, the Bestiary tab is not in the row.
     bestiary_tab: bool,
     beast_all: bool,
     beast_family: usize,
+    /// Zone the family index belongs to. A zone change clears it.
+    beast_zone: u16,
     /// The family the Family button is showing. Empty means every family.
     beast_family_name: String,
     beast_nm: bool,
@@ -717,8 +734,10 @@ struct PickChoice {
     act: PickAct,
 }
 
-fn beast_cache_key(generation: u64, all: bool, nm: bool, family: usize, mobs: u64, zone: u16) -> u64 {
+fn beast_cache_key(generation: u64, mark: u64, all: bool, nm: bool, family: usize, stamp: u64, zone: u16) -> u64 {
     generation
+        .wrapping_mul(0x100000001b3)
+        .wrapping_add(mark)
         .wrapping_mul(0x100000001b3)
         .wrapping_add(all as u64)
         .wrapping_mul(0x100000001b3)
@@ -726,9 +745,16 @@ fn beast_cache_key(generation: u64, all: bool, nm: bool, family: usize, mobs: u6
         .wrapping_mul(0x100000001b3)
         .wrapping_add(family as u64)
         .wrapping_mul(0x100000001b3)
-        .wrapping_add(mobs)
+        .wrapping_add(stamp)
         .wrapping_mul(0x100000001b3)
         .wrapping_add(zone as u64)
+}
+
+#[derive(Clone, Copy)]
+struct PoolPick {
+    slot: u8,
+    item: u16,
+    start: u32,
 }
 
 impl Drop for Model {
@@ -836,11 +862,23 @@ impl Model {
             tracker_installed: false,
             loot_note: String::new(),
             loot_rx: None,
-            loot_enable: false,
+            loot_power: None,
+            loot_at: None,
+            loot_who: String::new(),
+            loot_rules_path: std::path::PathBuf::new(),
+            loot_char_path: std::path::PathBuf::new(),
+            loot_acct_path: std::path::PathBuf::new(),
+            loot_rules_stamp: 0,
+            loot_char_stamp: 0,
+            loot_acct_stamp: 0,
+            loot_drops: Vec::new(),
+            loot_live: 0,
+            loot_live_drops: Vec::new(),
             rule_rows: Vec::new(),
             bestiary_tab: true,
             beast_all: false,
             beast_family: 0,
+            beast_zone: u16::MAX,
             beast_family_name: String::new(),
             beast_nm: false,
             beast_key: u64::MAX,
@@ -1030,7 +1068,6 @@ impl Model {
         h ^= (self.time_tab as u64) << 35;
         h ^= (self.progress_tab as u64) << 36;
         h ^= (self.treasure_tab as u64) << 37;
-        h ^= self.pool_at.unwrap_or(0xff) as u64;
         h ^= (self.rules.on as u64) << 40
             ^ (self.rules.pass_rest as u64) << 41
             ^ (self.rules.drop as u64) << 42
@@ -1038,12 +1075,17 @@ impl Model {
         h ^= (self.rules_installed as u64) << 44
             ^ (self.rules_enabled as u64) << 45
             ^ (self.tracker_installed as u64) << 46
-            ^ (self.loot_rx.is_some() as u64) << 47
-            ^ (self.loot_note.len() as u64) << 48;
-        h ^= (self.bestiary_tab as u64) << 49
-            ^ (self.beast_all as u64) << 50
-            ^ (self.beast_nm as u64) << 51
-            ^ self.beast_family as u64;
+            ^ (self.loot_rx.is_some() as u64) << 47;
+        h ^= (self.bestiary_tab as u64) << 49 ^ (self.beast_all as u64) << 50 ^ (self.beast_nm as u64) << 51;
+        // These used to share bits with the fields above (a note's length, the slot, the family).
+        let fold = |h: u64, v: u64| h.wrapping_mul(0x100000001b3).wrapping_add(v);
+        let pick = self.pool_at.map(|p| p.slot as u64 ^ (p.item as u64) << 8 ^ p.start as u64).unwrap_or(0);
+        h = fold(h, pick);
+        let mut note = 0u64;
+        for b in self.loot_note.bytes().take(120) {
+            note = note.wrapping_mul(131).wrapping_add(b as u64);
+        }
+        h = fold(fold(h, note), self.beast_family as u64);
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -2249,7 +2291,7 @@ impl Model {
                     | super::thor_logic::PROGRESS_TAB
                     | super::thor_logic::TREASURE_TAB
                     | super::thor_logic::BESTIARY_TAB
-            ) && matches!(self.press, None | Some(Kind::List | Kind::Pool(_)))
+            ) && matches!(self.press, None | Some(Kind::List | Kind::Pool(_) | Kind::Rule(_)))
             {
                 // GM and Camps scroll in pixels. The item list below counts rows.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
@@ -3093,10 +3135,10 @@ impl Model {
             Kind::QuestGuide(i) => self.aim_quest(w.as_deref(), i),
             Kind::QuestBar(i) => self.quest_bar_press(i),
             Kind::Pool(i) => {
-                self.pool_at = Some(i);
                 if let Some(world) = w.as_deref() {
                     if let Some(slot) = world.treasure.get(i as usize) {
                         if slot.state == 2 && slot.item != 0 {
+                            self.pool_at = Some(PoolPick { slot: i, item: slot.item, start: slot.start });
                             self.help = Some((slot.item, 255, 255, false));
                             self.help_page = 0;
                         }
@@ -3107,8 +3149,13 @@ impl Model {
             Kind::Rule(i) => self.rule_press(w.as_deref_mut(), i),
             Kind::Beast(i) => {
                 self.beast_key = u64::MAX;
+                self.scroll = 0.0;
                 match i {
-                    0 => self.beast_all = !self.beast_all,
+                    0 => {
+                        self.beast_all = !self.beast_all;
+                        self.beast_family = 0;
+                        self.beast_family_name.clear();
+                    }
                     1 => self.beast_family = self.beast_family.wrapping_add(1),
                     _ => self.beast_nm = !self.beast_nm,
                 }
@@ -4050,19 +4097,39 @@ impl Model {
     /// slot still in the pool that we have not already answered.
     fn lot_press(&mut self, w: Option<&mut super::World>, which: u8) {
         let Some(world) = w else { return };
+        if which == 2 && super::treasure::bag_full(world) {
+            super::textcmd::refuse(world, 0x7d);
+            return;
+        }
         let rows: Vec<super::thor_loot::PoolSlot> =
             world.treasure.iter().enumerate().map(|(i, s)| super::thor_loot::PoolSlot::from_slot(i as u8, s)).collect();
-        let ids = match which {
-            0 | 1 => self
-                .pool_at
-                .filter(|&i| rows.iter().any(|s| s.index == i && super::thor_loot::eligible(s)))
-                .into_iter()
-                .collect(),
+        let ids: Vec<u8> = match which {
+            0 | 1 => {
+                let Some(pick) = self.pool_at else { return };
+                let still = rows.iter().any(|s| {
+                    s.index == pick.slot
+                        && s.item == pick.item
+                        && s.start == pick.start
+                        && super::thor_loot::eligible(s)
+                });
+                if !still {
+                    self.pool_at = None;
+                    return;
+                }
+                vec![pick.slot]
+            }
             2 | 3 => super::thor_loot::targets(&rows),
             _ => return,
         };
         for index in ids {
-            let Some(item) = world.treasure.get(index as usize).map(|s| s.item) else { continue };
+            let Some(slot) = world.treasure.get(index as usize) else { continue };
+            if let Some(pick) = self.pool_at.filter(|_| which < 2) {
+                if slot.item != pick.item || slot.start != pick.start {
+                    self.pool_at = None;
+                    continue;
+                }
+            }
+            let item = slot.item;
             if which == 1 || which == 3 {
                 super::treasure::pass(world, index);
             } else {
@@ -4071,29 +4138,76 @@ impl Model {
         }
     }
 
-    fn note_loot(&mut self, cfg: &crate::config::Config, w: Option<&super::World>) {
+    fn note_loot(&mut self, _cfg: &crate::config::Config, w: Option<&super::World>) {
         if self.tab != super::thor_logic::TREASURE_TAB {
             return;
         }
+        self.refresh_loot_disk(w);
+        self.pull_loot_memory(w);
+    }
+
+    /// Stats and, when a stamp changed, reads the tracker files. At most once a second, and only
+    /// while the Treasure tab is open.
+    fn refresh_loot_disk(&mut self, w: Option<&super::World>) {
+        if let Some(world) = w
+            && !loot_who_is(&self.loot_who, &world.world_name, &world.name)
+        {
+            self.loot_who = format!("{}\n{}", world.world_name, world.name);
+            self.loot_char_path = super::thor_loot::tracker_character_file(&world.world_name, &world.name);
+            self.loot_at = None;
+        }
+        let now = std::time::Instant::now();
+        if self.loot_at.is_some_and(|t| now.saturating_duration_since(t) < std::time::Duration::from_secs(1)) {
+            return;
+        }
+        self.loot_at = Some(now);
         self.rules_installed = super::thor_loot::mod_installed("loot-rules");
         self.tracker_installed = super::thor_loot::mod_installed("loot-tracker");
-        let character = w.map(|world| super::uiconf::character(&world.world_name, &world.name));
-        let job = w.and_then(super::uiconf::job_of);
-        self.rules_enabled = cfg
-            .mods
-            .iter()
-            .find(|m| m.name == "loot-rules")
-            .and_then(|m| m.active(character.as_deref(), job))
-            .unwrap_or(false);
-        if self.rules_installed && self.rules_enabled {
-            self.rules = super::thor_loot::read_rules();
+        if self.loot_rules_path.as_os_str().is_empty() {
+            self.loot_rules_path = super::thor_loot::rules_file();
+            self.loot_acct_path = super::thor_loot::tracker_account_file();
+        }
+        let rules = super::thor_loot::file_stamp(&self.loot_rules_path);
+        let character = super::thor_loot::file_stamp(&self.loot_char_path);
+        let account = super::thor_loot::file_stamp(&self.loot_acct_path);
+        if character != self.loot_char_stamp || account != self.loot_acct_stamp {
+            self.loot_drops = super::thor_loot::saved_drops_at(&self.loot_char_path, &self.loot_acct_path);
+        }
+        self.loot_rules_stamp = rules;
+        self.loot_char_stamp = character;
+        self.loot_acct_stamp = account;
+    }
+
+    /// The loaded mod's switches, from its memory, and the tracker's open window when its text changes.
+    fn pull_loot_memory(&mut self, w: Option<&super::World>) {
+        let Some(world) = w else { return };
+        let loaded = world.lua.mod_loaded("loot-rules");
+        self.rules_enabled = loaded;
+        self.rules.on = loaded;
+        if loaded {
+            if let Some(v) = world.lua.setting_bool("loot-rules", "pass_rest") {
+                self.rules.pass_rest = v;
+            }
+            if let Some(v) = world.lua.setting_bool("loot-rules", "drop") {
+                self.rules.drop = v;
+            }
+            if let Some(v) = world.lua.setting_bool("loot-rules", "stack") {
+                self.rules.stack = v;
+            }
+        }
+        if !self.tracker_installed {
+            return;
+        }
+        let sig = world.lua.mix_window(0, "loot-tracker", "loot");
+        if sig != self.loot_live {
+            self.loot_live = sig;
+            self.loot_live_drops = super::thor_loot::drops_from_lines(&world.lua.window_texts("loot-tracker", "loot"));
         }
     }
 
     fn take_loot(&mut self, cfg: &mut crate::config::Config, mut w: Option<&mut super::World>) {
-        if self.loot_enable {
-            self.loot_enable = false;
-            self.enable_rules(cfg, w.as_deref_mut());
+        if let Some(on) = self.loot_power.take() {
+            self.set_rules_power(cfg, w.as_deref_mut(), on);
         }
         let done = self.loot_rx.as_ref().and_then(|rx| rx.try_recv().ok());
         if done.is_some() {
@@ -4101,38 +4215,69 @@ impl Model {
         }
         if let Some(res) = done {
             match res {
-                Ok(_) => self.enable_rules(cfg, w),
+                Ok(_) => self.set_rules_power(cfg, w, true),
                 Err(e) => self.loot_note = e.chars().take(120).collect(),
             }
         }
     }
 
-    fn enable_rules(&mut self, cfg: &mut crate::config::Config, w: Option<&mut super::World>) {
+    /// The Mods page's enable switch: the config entry, then one `apply_setting` of `@enabled`.
+    fn set_rules_power(&mut self, cfg: &mut crate::config::Config, w: Option<&mut super::World>, on: bool) {
         let character = w.as_deref().map(|world| super::uiconf::character(&world.world_name, &world.name));
         let job = w.as_deref().and_then(super::uiconf::job_of);
-        if let Some(m) = cfg.mods.iter_mut().find(|m| m.name == "loot-rules") {
-            m.switch(character.as_deref(), job, true);
-        } else {
+        let switched = if let Some(m) = cfg.mods.iter_mut().find(|m| m.name == "loot-rules") {
+            m.switch(character.as_deref(), job, on)
+        } else if on {
             cfg.mods.insert(0, crate::config::ModRef::new("loot-rules", true));
+            true
+        } else {
+            false
+        };
+        if !switched {
+            self.loot_note = "Loot Rules could not be switched yet.".into();
+            return;
         }
-        self.rules_enabled = true;
-        if !cfg!(test) {
-            if let Err(e) = cfg.save() {
-                log::warn!("thor: saving loot-rules: {e:#}");
+        if !cfg!(test)
+            && let Err(e) = cfg.save()
+        {
+            self.loot_note = e.to_string().chars().take(120).collect();
+            return;
+        }
+        let mirror = |list: &mut Vec<crate::config::ModRef>| {
+            if let Some(m) = list.iter_mut().find(|m| m.name == "loot-rules") {
+                let _ = m.switch(character.as_deref(), job, on);
+            } else if on {
+                list.insert(0, crate::config::ModRef::new("loot-rules", true));
+            }
+        };
+        if let Some(world) = w {
+            if let Some(s) = world.settings.as_mut() {
+                mirror(&mut s.s.mods);
+            }
+            if let Some(mm) = world.modmgr.as_mut() {
+                mirror(&mut mm.s.s.mods);
+            }
+            let mut host = std::mem::take(&mut world.lua);
+            host.apply_setting(world, "loot-rules", super::lua::ENABLED, on.into());
+            world.lua = host;
+            let pages = world.lua.settings_pages(&cfg.mods);
+            if let Some(s) = world.settings.as_mut() {
+                s.set_mod_pages(pages.clone());
+            }
+            if let Some(mm) = world.modmgr.as_mut() {
+                mm.refresh(pages);
             }
         }
-        if let Some(world) = w {
-            let mut host = std::mem::take(&mut world.lua);
-            host.apply_setting(world, "loot-rules", super::lua::ENABLED, true.into());
-            world.lua = host;
-        }
+        self.rules_enabled = on;
+        self.rules.on = on;
+        self.loot_note.clear();
     }
 
     fn rule_press(&mut self, w: Option<&mut super::World>, i: u8) {
         if i == 4 {
             self.loot_note.clear();
             if self.rules_installed {
-                self.loot_enable = true;
+                self.loot_power = Some(true);
                 return;
             }
             if self.loot_rx.is_none() {
@@ -4140,28 +4285,33 @@ impl Model {
             }
             return;
         }
-        if !self.rules_installed || !self.rules_enabled || i >= 4 {
+        if !self.rules_installed || i >= 4 {
+            return;
+        }
+        if i == 0 {
+            if self.rules_enabled {
+                self.loot_power = Some(false);
+            }
+            return;
+        }
+        if !self.rules_enabled {
             return;
         }
         let next = !self.rules.get(i as usize);
-        self.rules.set(i as usize, next);
         let key = super::thor_loot::RULE_KEYS[i as usize];
-        if let Err(e) = super::thor_loot::write_rule(key, next) {
-            self.loot_note = e;
-            return;
-        }
-        if let Some(world) = w {
-            let mut host = std::mem::take(&mut world.lua);
-            host.apply_setting(world, "loot-rules", key, next.into());
-            world.lua = host;
-        }
+        let Some(world) = w else { return };
+        let mut host = std::mem::take(&mut world.lua);
+        host.apply_setting(world, "loot-rules", key, next.into());
+        world.lua = host;
+        self.rules.set(i as usize, next);
+        self.loot_note.clear();
     }
 
     /// Loot Rules from its settings file, and Loot Tracker's saved rows, under the pool.
     fn paint_loot_rest(
         &mut self,
         gu: &mut GameUi,
-        w: Option<&super::World>,
+        _w: Option<&super::World>,
         list: [f32; 4],
         mut cy: f32,
         row_h: f32,
@@ -4184,8 +4334,13 @@ impl Model {
                     let rect = [list[0] + 4.0, y, (list[2] - 8.0).max(1.0), row_h];
                     let on = if self.rules.get(i) { "On" } else { "Off" };
                     let label = fit_label(gu, &format!("{}: {on}", super::thor_loot::RULE_LABELS[i]), rect[2] - 8.0);
-                    self.button(gu, rect, &label, Kind::Rule(i as u8));
-                    self.rule_rows.push((i as u8, rect));
+                    if let Some(hit) = clip_row(list, rect) {
+                        self.button(gu, rect, &label, Kind::Rule(i as u8));
+                        if let Some(last) = self.hits.last_mut() {
+                            last.0 = hit;
+                        }
+                        self.rule_rows.push((i as u8, hit));
+                    }
                 }
                 cy += row_h + 2.0;
             }
@@ -4200,8 +4355,13 @@ impl Model {
                 let y = list[1] + cy - scroll;
                 let rect = [list[0] + 4.0, y, (list[2] * 0.7).max(1.0), row_h];
                 let label = if self.loot_rx.is_some() { "Installing…" } else { super::thor_loot::INSTALL_LABEL };
-                self.button(gu, rect, label, Kind::Rule(4));
-                self.rule_rows.push((4, rect));
+                if let Some(hit) = clip_row(list, rect) {
+                    self.button(gu, rect, label, Kind::Rule(4));
+                    if let Some(last) = self.hits.last_mut() {
+                        last.0 = hit;
+                    }
+                    self.rule_rows.push((4, hit));
+                }
             }
             cy += row_h + 2.0;
         }
@@ -4223,16 +4383,8 @@ impl Model {
             cy += row_h;
             return cy;
         }
-        let drops = w
-            .map(|world| {
-                let saved = super::thor_loot::saved_drops(&world.world_name, &world.name);
-                if !saved.is_empty() {
-                    saved
-                } else {
-                    super::thor_loot::drops_from_lines(&world.lua.window_texts("loot-tracker", "loot"))
-                }
-            })
-            .unwrap_or_default();
+        let drops: &[super::thor_loot::Drop] =
+            if !self.loot_drops.is_empty() { &self.loot_drops } else { &self.loot_live_drops };
         if drops.is_empty() {
             if row_in(list, cy, row_h, scroll) {
                 line(gu, "Loot Tracker has no saved drops.", list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0);
@@ -4240,7 +4392,7 @@ impl Model {
             cy += row_h;
             return cy;
         }
-        for row in &drops {
+        for row in drops {
             if row_in(list, cy, row_h, scroll) {
                 let y = list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0;
                 line(gu, &format!("{}  {}  {}", row.item, row.from, row.who), y);
@@ -4252,13 +4404,23 @@ impl Model {
 
     fn sync_bestiary(&mut self, world: &super::World) {
         let cat = super::gmdata::catalog();
-        let mobs = cat.as_ref().map(|c| c.all_mobs().len() as u64).unwrap_or(0);
+        let stamp = super::gmdata::catalog_stamp();
+        if self.beast_zone != world.pos_zone {
+            let changed = self.beast_zone != u16::MAX;
+            self.beast_zone = world.pos_zone;
+            if changed && !self.beast_all {
+                self.beast_family = 0;
+                self.beast_family_name.clear();
+                self.scroll = 0.0;
+            }
+        }
         let key = beast_cache_key(
             world.bestiary.generation(),
+            world.bestiary.mark(),
             self.beast_all,
             self.beast_nm,
             self.beast_family,
-            mobs,
+            stamp,
             world.pos_zone,
         );
         if self.beast_key == key {
@@ -4289,8 +4451,15 @@ impl Model {
         self.beast_head = page.head;
         self.beast_note = page.note;
         self.beast_rows = page.rows.into_iter().map(|r| (r.unseen, r.text)).collect();
-        self.beast_key =
-            beast_cache_key(world.bestiary.generation(), self.beast_all, self.beast_nm, family, mobs, world.pos_zone);
+        self.beast_key = beast_cache_key(
+            world.bestiary.generation(),
+            world.bestiary.mark(),
+            self.beast_all,
+            self.beast_nm,
+            family,
+            stamp,
+            world.pos_zone,
+        );
     }
 
     fn bestiary_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
@@ -4359,23 +4528,28 @@ impl Model {
         let (list, buttons) = super::thor_loot::bar(layout.body, layout.target, layout.gap);
         self.hits.push((list, Kind::List));
         self.pool_rows.clear();
-        for (i, r) in buttons.iter().enumerate() {
-            let label = fit_label(gu, super::thor_loot::LOT_LABELS[i], r[2] - 8.0);
-            self.button(gu, *r, &label, Kind::Lot(i as u8));
-        }
         let Some(world) = w else {
             gu.parts().0.set_clip(Some(list));
             let cy = self.paint_loot_rest(gu, None, list, 4.0, layout.target);
             gu.parts().0.set_clip(None);
+            self.paint_lot_bar(gu, buttons);
             self.page_max = (cy - list[3]).max(0.0);
             self.scroll = self.scroll.clamp(0.0, self.page_max);
             return;
         };
+        if self.pool_at.is_some_and(|pick| {
+            world
+                .treasure
+                .get(pick.slot as usize)
+                .is_none_or(|s| s.state != 2 || s.item != pick.item || s.start != pick.start)
+        }) {
+            self.pool_at = None;
+        }
         let rows: Vec<super::thor_loot::PoolSlot> =
             world.treasure.iter().enumerate().map(|(i, s)| super::thor_loot::PoolSlot::from_slot(i as u8, s)).collect();
         let shown = super::thor_loot::listed(&rows);
         gu.parts().0.set_clip(Some(list));
-        let clock = world.net.stats.clock_ms.load(std::sync::atomic::Ordering::Relaxed);
+        let now = std::time::Instant::now();
         let row_h = (layout.target * 1.15).max(28.0);
         let icon = (row_h * 0.72).min(layout.target);
         let scroll = self.scroll;
@@ -4392,16 +4566,16 @@ impl Model {
             if row_in(list, cy, row_h, scroll) {
                 let y = list[1] + cy - scroll;
                 let rect = [list[0] + 2.0, y, (list[2] - 4.0).max(1.0), row_h];
-                if self.pool_at == Some(slot.index) {
+                let picked = self.pool_at.is_some_and(|p| p.slot == slot.index && p.item == slot.item);
+                if picked {
                     gu.rect(rect[0], rect[1], rect[2], rect[3], [0.25, 0.28, 0.18, 0.55]);
                 }
                 self.icon(gu, cache, slot.item, rect[0] + 2.0, y + (row_h - icon) / 2.0, icon);
                 let name = item_name(world, slot.item);
                 let qty = if slot.qty > 1 { format!(" x{}", slot.qty) } else { String::new() };
-                let left = if clock == 0 {
-                    "—".to_string()
-                } else {
-                    super::thor_loot::format_left(super::thor_loot::time_left_ms(slot.start, clock))
+                let left = match slot.seen {
+                    Some(seen) => super::thor_loot::format_left(super::thor_loot::time_left_ms(seen, now)),
+                    None => "—".to_string(),
                 };
                 let text = format!(
                     "{name}{qty}  {left}  {}  {}",
@@ -4410,15 +4584,26 @@ impl Model {
                 );
                 let label = fit_label(gu, &text, (rect[2] - icon - 12.0).max(1.0));
                 gu.companion_text(&label, rect[0] + icon + 8.0, y + (row_h - 16.0).max(0.0) / 2.0, 0, WHITE);
-                self.hits.push((rect, Kind::Pool(slot.index)));
-                self.pool_rows.push((slot.index, rect));
+                if let Some(hit) = clip_row(list, rect) {
+                    self.hits.push((hit, Kind::Pool(slot.index)));
+                    self.pool_rows.push((slot.index, hit));
+                }
             }
             cy += row_h + 2.0;
         }
         cy = self.paint_loot_rest(gu, Some(world), list, cy, row_h);
         gu.parts().0.set_clip(None);
+        self.paint_lot_bar(gu, buttons);
         self.page_max = (cy - list[3]).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.page_max);
+    }
+
+    /// Lot / Pass sit after the scrolled rows, so a row that meets the bar cannot take their taps.
+    fn paint_lot_bar(&mut self, gu: &mut GameUi, buttons: [[f32; 4]; 4]) {
+        for (i, r) in buttons.iter().enumerate() {
+            let label = fit_label(gu, super::thor_loot::LOT_LABELS[i], r[2] - 8.0);
+            self.button(gu, *r, &label, Kind::Lot(i as u8));
+        }
     }
 
     /// Vana'diel time, weather and the fixed hours. The lines are rebuilt when the minute changes.
@@ -8518,6 +8703,21 @@ fn time_now(w: Option<&super::World>) -> super::thor_time::Now {
 fn row_in(view: [f32; 4], cy: f32, h: f32, scroll: f32) -> bool {
     let y = view[1] + cy - scroll;
     y >= view[1] - 0.4 && y + h <= view[1] + view[3] + 0.4
+}
+
+/// The part of `rect` that lies inside the list. A row on the edge must not keep a hit outside it.
+fn clip_row(list: [f32; 4], rect: [f32; 4]) -> Option<[f32; 4]> {
+    let top = list[1];
+    let bot = list[1] + list[3];
+    let y0 = rect[1].max(top);
+    let y1 = (rect[1] + rect[3]).min(bot);
+    let h = y1 - y0;
+    (h >= 1.0).then_some([rect[0], y0, rect[2], h])
+}
+
+fn loot_who_is(stored: &str, world: &str, name: &str) -> bool {
+    let mut parts = stored.split('\n');
+    parts.next() == Some(world) && parts.next() == Some(name) && parts.next().is_none()
 }
 
 /// Players in the entity list, and party members standing in this zone.

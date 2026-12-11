@@ -25,8 +25,10 @@ pub struct Slot {
     pub qty: u32,
     /// +0x50: the actor it came from, for the log lines.
     pub from: u32,
-    /// +0x54 StartTime: the rows' sort key.
+    /// +0x54 StartTime: the rows' sort key. Not the client's clock.
     pub start: u32,
+    /// When this client first saw this item in this slot (0x0D2). The five minutes run from here.
+    pub seen: Option<std::time::Instant>,
     /// +0x30: 0 none, 1 passed, 2 lotted.
     pub acted: u32,
     /// +0x34: our lot, -1 passed, 0 none.
@@ -68,12 +70,15 @@ pub(super) fn on_list(w: &mut World, l: TrophyList) {
         return;
     }
     let high = l.loot_id != 0;
+    let seen =
+        super::thor_loot::keep_seen(s.state, s.item, s.start, s.seen, l.item, l.start, std::time::Instant::now());
     *s = Slot {
         state: 2,
         item: l.item,
         qty: l.qty,
         from: l.target,
         start: l.start,
+        seen,
         acted: l.entry as u32,
         own_lot: l.own_lot,
         high_lot: if high { l.loot_point } else { 0 },
@@ -228,6 +233,11 @@ fn passed(s: &Slot) -> bool {
 /// FUN_100eb800: the first empty inventory slot (container 0, 1..size-1).
 fn free_slot(w: &World) -> Option<u8> {
     (1..w.inv.sizes[0]).find(|&i| !w.inv.slots.contains_key(&(0, i)))
+}
+
+/// No free inventory slot. Lot all checks this once, so a full bag says the refusal once.
+pub(super) fn bag_full(w: &World) -> bool {
+    free_slot(w).is_none()
 }
 
 /// FUN_1013f460's Cast Lot: a Rare item (flags 0x8000) held in any container is refused with group 7 0x7e, no free

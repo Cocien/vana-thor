@@ -1,19 +1,40 @@
 //! Treasure pool rows for the companion tab.
 //!
-//! Time left is the slot's StartTime on the server clock plus the pool's five minutes
-//! (LandSandBoat `treasure_livetime`). Lot and Pass go through the game's own c2s 0x041 / 0x042.
+//! Time left is five minutes from the instant this client first saw the drop (s2c 0x0D2).
+//! The server's StartTime is a different clock (milliseconds since the map process started)
+//! and is only the row order. Lot and Pass go through the game's own c2s 0x041 / 0x042.
+
+use std::time::Instant;
 
 use super::treasure::Slot;
 
-/// Five minutes, in the server clock's milliseconds.
+/// Five minutes, the pool's lifetime (`treasure_livetime`).
 pub const POOL_MS: u32 = 5 * 60 * 1000;
 
-/// Milliseconds left before the pool drops the item. `now` and `start` are the same clock
-/// (the map session's ms count, which zone-in sets from the server). A start in the future,
-/// or one already five minutes old, has nothing left.
-pub fn time_left_ms(start: u32, now: u32) -> u32 {
-    let age = now.wrapping_sub(start);
-    if age >= POOL_MS { 0 } else { POOL_MS - age }
+/// Milliseconds left. A drop just seen has the full five minutes. One already that old has none.
+pub fn time_left_ms(seen: Instant, now: Instant) -> u32 {
+    let age = now.saturating_duration_since(seen).as_millis();
+    if age >= u128::from(POOL_MS) { 0 } else { POOL_MS - age as u32 }
+}
+
+/// The instant to keep for a 0x0D2. The same item in the same slot keeps the instant it was first
+/// seen with. A different item, or a slot that was empty, starts now, so a new drop reads 5:00.
+pub fn keep_seen(
+    prev_state: u8,
+    prev_item: u16,
+    prev_start: u32,
+    prev_seen: Option<Instant>,
+    item: u16,
+    start: u32,
+    now: Instant,
+) -> Option<Instant> {
+    if item == 0 {
+        return None;
+    }
+    if prev_state == 2 && prev_item == item && prev_start == start {
+        return prev_seen.or(Some(now));
+    }
+    Some(now)
 }
 
 /// `m:ss` from [`time_left_ms`].
@@ -30,6 +51,8 @@ pub struct PoolSlot {
     pub item: u16,
     pub qty: u32,
     pub start: u32,
+    /// When this client first saw the drop. None only for a row that has not been filled.
+    pub seen: Option<Instant>,
     pub acted: u32,
     pub own_lot: i16,
     pub high_lot: u16,
@@ -44,6 +67,7 @@ impl PoolSlot {
             item: s.item,
             qty: s.qty,
             start: s.start,
+            seen: s.seen,
             acted: s.acted,
             own_lot: s.own_lot,
             high_lot: s.high_lot,
@@ -139,7 +163,13 @@ impl Rules {
     }
 
     pub fn get(self, i: usize) -> bool {
-        [self.on, self.pass_rest, self.drop, self.stack][i]
+        match i {
+            0 => self.on,
+            1 => self.pass_rest,
+            2 => self.drop,
+            3 => self.stack,
+            _ => false,
+        }
     }
 
     pub fn set(&mut self, i: usize, v: bool) {
@@ -197,11 +227,16 @@ pub fn read_rules() -> Rules {
 }
 
 /// Writes one switch into the mod's settings object. Other keys already in the file stay.
+/// The companion's switches go through `Host::apply_setting` instead; this is the file shape.
 pub fn write_rule_at(path: &std::path::Path, key: &str, value: bool) -> Result<(), String> {
     if !RULE_KEYS.contains(&key) {
         return Err("not a loot-rules setting".into());
     }
     let mut v = if path.is_file() {
+        let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+        if meta.len() > 64 * 1024 {
+            return Err("settings file is too large".into());
+        }
         std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::Value::Null)
     } else {
         serde_json::Value::Null
@@ -215,8 +250,15 @@ pub fn write_rule_at(path: &std::path::Path, key: &str, value: bool) -> Result<(
     }
     let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_vec_pretty(&v).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    if let Err(e) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 pub fn write_rule(key: &str, value: bool) -> Result<(), String> {
@@ -228,22 +270,29 @@ pub fn mod_installed(id: &str) -> bool {
     crate::config::mods_dir().join(id).join("mod.toml").is_file()
 }
 
-/// Starts the catalogue install of loot-rules. Tests do not download.
+/// Starts the catalogue install of loot-rules, the same fetch and install the Mods window uses.
+/// Tests do not download. A second install, including one the Mods window already started, is refused.
 pub fn begin_install() -> std::sync::mpsc::Receiver<Result<String, String>> {
     let (tx, rx) = std::sync::mpsc::channel();
     if cfg!(test) {
         let _ = tx.send(Err("install is not run from tests".into()));
         return rx;
     }
+    if !super::modsui::install_lock() {
+        let _ = tx.send(Err("another install is already running".into()));
+        return rx;
+    }
     std::thread::spawn(move || {
-        let _ = tx.send(install_loot_rules());
+        let result = install_loot_rules();
+        super::modsui::install_unlock();
+        let _ = tx.send(result);
     });
     rx
 }
 
 fn install_loot_rules() -> Result<String, String> {
-    let text = include_str!("../../../../catalogue/mods.json");
-    let entries = super::catalogue::parse(text, false).map_err(|e| format!("{e:#}"))?;
+    let entries = super::catalogue::fetch_from(super::catalogue::Source::Standard, super::catalogue::List::Mods, &[])
+        .map_err(|e| format!("{e:#}"))?;
     let entry = entries.into_iter().find(|e| e.id == "loot-rules").ok_or("loot-rules is not in the catalogue")?;
     let progress = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     super::catalogue::install(
@@ -325,11 +374,11 @@ pub fn drops_from_file(path: &std::path::Path) -> Vec<Drop> {
     out
 }
 
-/// The tracker's saved rows: the character file, then the account file, newest-looking order kept as stored.
-pub fn saved_drops(world: &str, name: &str) -> Vec<Drop> {
-    let mut out = drops_from_file(&tracker_character_file(world, name));
+/// The tracker's saved rows from these two files. The character file first, then the account file.
+pub fn saved_drops_at(character: &std::path::Path, account: &std::path::Path) -> Vec<Drop> {
+    let mut out = drops_from_file(character);
     if out.len() < DROP_CAP {
-        for row in drops_from_file(&tracker_account_file()) {
+        for row in drops_from_file(account) {
             if out.len() >= DROP_CAP {
                 break;
             }
@@ -339,6 +388,11 @@ pub fn saved_drops(world: &str, name: &str) -> Vec<Drop> {
         }
     }
     out
+}
+
+/// The tracker's saved rows: the character file, then the account file, newest-looking order kept as stored.
+pub fn saved_drops(world: &str, name: &str) -> Vec<Drop> {
+    saved_drops_at(&tracker_character_file(world, name), &tracker_account_file())
 }
 
 /// A Loot window line: `Forest Hare: 1 killed — Hare Meat x1`. The mod does not name who received it.
@@ -390,7 +444,8 @@ pub fn file_stamp(path: &std::path::Path) -> u64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    meta.len() ^ secs
+    // Seconds in the high half, size in the low half, so one changing cannot hide the other.
+    secs.wrapping_shl(32) | (meta.len() & 0xffff_ffff)
 }
 
 #[cfg(test)]
@@ -398,20 +453,42 @@ mod tests {
     use super::*;
 
     fn slot(index: u8, state: u8, item: u16, start: u32, acted: u32, own: i16) -> PoolSlot {
-        PoolSlot { index, state, item, qty: 1, start, acted, own_lot: own, high_lot: 0, high_name: String::new() }
+        PoolSlot {
+            index,
+            state,
+            item,
+            qty: 1,
+            start,
+            seen: None,
+            acted,
+            own_lot: own,
+            high_lot: 0,
+            high_name: String::new(),
+        }
     }
 
     #[test]
-    fn time_left_is_five_minutes_from_the_start() {
-        assert_eq!(time_left_ms(1_000, 1_000), POOL_MS);
+    fn a_new_item_starts_at_five_minutes() {
+        let t0 = Instant::now();
+        // The server's StartTime is not this clock. A fresh sight is 5:00 whatever that field says.
+        let seen = keep_seen(0, 0, 0, None, 100, u32::MAX, t0).unwrap();
+        assert_eq!(seen, t0);
+        assert_eq!(time_left_ms(seen, t0), POOL_MS);
         assert_eq!(format_left(POOL_MS), "5:00");
-        assert_eq!(time_left_ms(1_000, 1_000 + 1_000), POOL_MS - 1_000);
+        let later = t0 + std::time::Duration::from_millis(1_000);
+        assert_eq!(time_left_ms(seen, later), POOL_MS - 1_000);
         assert_eq!(format_left(POOL_MS - 1_000), "4:59");
-        assert_eq!(time_left_ms(1_000, 1_000 + POOL_MS), 0);
+        assert_eq!(time_left_ms(seen, t0 + std::time::Duration::from_millis(u64::from(POOL_MS))), 0);
         assert_eq!(format_left(0), "0:00");
-        assert_eq!(time_left_ms(1_000, 1_000 + POOL_MS + 50_000), 0);
-        // The clock is a wrapping millisecond count.
-        assert_eq!(time_left_ms(u32::MAX - 500, 1_000), POOL_MS - 1_501);
+        assert_eq!(time_left_ms(seen, t0 + std::time::Duration::from_millis(u64::from(POOL_MS) + 50_000)), 0);
+        // The same item resent (a lot update, or the pool again at zone-in) does not restart.
+        let kept = keep_seen(2, 100, u32::MAX, Some(seen), 100, u32::MAX, later).unwrap();
+        assert_eq!(kept, t0);
+        assert_eq!(time_left_ms(kept, later), POOL_MS - 1_000);
+        // A different item in the slot starts at 5:00 again.
+        let fresh = keep_seen(2, 100, u32::MAX, Some(seen), 200, 1, later).unwrap();
+        assert_eq!(fresh, later);
+        assert_eq!(time_left_ms(fresh, later), POOL_MS);
     }
 
     #[test]
@@ -456,10 +533,19 @@ mod tests {
         let got = read_rules_at(&file);
         assert!(got.on && got.pass_rest && !got.drop && !got.stack);
         assert!(write_rule_at(&file, "nope", true).is_err());
+        assert!(!Rules::defaults().get(4));
+        assert!(!Rules::defaults().get(99));
+        assert!(!file.with_extension("json.tmp").exists());
         std::fs::write(&file, b"not json").unwrap();
         assert_eq!(read_rules_at(&file), Rules::defaults());
         std::fs::write(&file, vec![b'x'; 70_000]).unwrap();
         assert_eq!(read_rules_at(&file), Rules::defaults());
+        assert!(write_rule_at(&file, "drop", false).is_err());
+        assert!(!file.with_extension("json.tmp").exists());
+        let blocked = dir.join("mod-data").join("loot-rules").join("blocked.json");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(write_rule_at(&blocked, "drop", false).is_err());
+        assert!(!blocked.with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

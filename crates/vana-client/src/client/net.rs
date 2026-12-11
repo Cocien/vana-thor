@@ -1325,8 +1325,6 @@ pub struct NetStats {
     /// The ids the mods hook each way (in, out; a bit an id), published each frame: only a batch holding one goes
     /// through the main thread, the rest decode or go out at once.
     pub hooked: [[AtomicU64; 8]; 2],
-    /// The map clock's millisecond count (zone-in sets it from the server). Treasure time-left reads it.
-    pub clock_ms: std::sync::atomic::AtomicU32,
 }
 
 /// Ours: the s2c packets retail 30261102_0 sent at one size only, (id, bytes with the header). From the 11 retail
@@ -2343,8 +2341,9 @@ fn session(
                 }
             }
         }
+        // poll is the clock's only idle advance (once a frame, past the 20 ms slew). A time_now()
+        // here would run on every recv, inside that window, and the header sync would never be paid off.
         s.map.clock.poll(s.zoned);
-        stats.clock_ms.store(s.map.clock.time_now(), Relaxed);
         s.retry_login()?;
         s.commands()?;
         s.send_due()?;
@@ -3327,7 +3326,6 @@ impl Session<'_> {
             }
             let s = *self.me.locked();
             let now_ms = self.map.clock.time_now();
-            self.stats.clock_ms.store(now_ms, Relaxed);
             let body = position_body(&s, now_ms);
             // A batch holding an id a mod hooks goes to the main thread and comes back as SendBatch; the mods'
             // injected packets (hooked already) join it then, else they join this one.

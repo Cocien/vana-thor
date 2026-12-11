@@ -199,7 +199,7 @@ def build(data: Path) -> str:
                 continue
             named[key] = name
             raw = body.get("species")
-            species[key] = pretty(raw) if isinstance(raw, str) and raw.strip() else ""
+            species[key] = pretty(clean(raw)) if isinstance(raw, str) and raw.strip() else ""
             if "notorious" in type_list(body.get("type")):
                 notorious.add(key)
         spawns = mobs.get("spawns") if isinstance(mobs.get("spawns"), dict) else {}
@@ -296,6 +296,8 @@ spawns:
             encoding="utf-8",
         )
         text = build(data)
+    assert pretty(clean("rabbit\n")) == "Rabbit"
+    assert "\n" not in pretty(clean("cave\nhare"))
     assert text.startswith("# vana-thor gm-data 1\nV1\n")
     assert "Z\t101\tEast Ronfaure\n" in text
     assert "Z\t100\tWest Ronfaure\n" in text

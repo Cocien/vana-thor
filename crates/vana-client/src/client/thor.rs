@@ -735,10 +735,10 @@ fn state_hash(
             mix(h, s.finish())
         }
         super::thor_logic::PROGRESS_TAB => mix(h, model.progress_wake(w)),
-        super::thor_logic::TREASURE_TAB => hash_pool(h, w),
+        super::thor_logic::TREASURE_TAB => hash_pool(h, w, model),
         super::thor_logic::BESTIARY_TAB => {
-            let n = super::gmdata::catalog().map(|c| c.all_mobs().len() as u64).unwrap_or(0);
-            mix(mix(mix(h, w.bestiary.generation()), n), w.pos_zone as u64)
+            let stamp = super::gmdata::catalog_stamp();
+            mix(mix(mix(h, w.bestiary.generation() ^ w.bestiary.mark() << 32), stamp), w.pos_zone as u64)
         }
         super::thor_logic::TIME_TAB => {
             let (local_hour, local_minute) = super::thor_time::local_hm();
@@ -913,13 +913,15 @@ fn hash_keys(mut h: u64, w: &super::World) -> u64 {
     h
 }
 
-#[cfg(any(test, target_os = "android"))]
-/// Pool slots and the server clock's second. Other tabs do not call this, so a lot ticking down
-/// does not redraw them.
+/// Pool slots, and the second while a drop is showing. An empty pool does not redraw every second.
+/// File stamps are the ones the tab cached; this does not touch the disk.
 #[cfg(target_os = "android")]
-fn hash_pool(mut h: u64, w: &super::World) -> u64 {
-    let clock = w.net.stats.clock_ms.load(std::sync::atomic::Ordering::Relaxed);
-    h = mix(h, (clock / 1000) as u64);
+fn hash_pool(mut h: u64, w: &super::World, model: &super::thor_ui::Model) -> u64 {
+    let live = w.treasure.iter().any(|s| s.state == 2 && s.item != 0);
+    if live {
+        let sec = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        h = mix(h, sec);
+    }
     for (i, s) in w.treasure.iter().enumerate() {
         h = mix(h, i as u64);
         h = mix(h, s.state as u64);
@@ -935,11 +937,13 @@ fn hash_pool(mut h: u64, w: &super::World) -> u64 {
         }
     }
     h = w.lua.mix_window(h, "loot-tracker", "loot");
-    h = mix(h, super::thor_loot::file_stamp(&super::thor_loot::tracker_character_file(&w.world_name, &w.name)));
-    h = mix(h, super::thor_loot::file_stamp(&super::thor_loot::rules_file()));
+    h = mix(h, model.loot_char_stamp);
+    h = mix(h, model.loot_acct_stamp);
+    h = mix(h, model.loot_rules_stamp);
     h
 }
 
+#[cfg(any(test, target_os = "android"))]
 fn mix(h: u64, v: u64) -> u64 {
     h.wrapping_mul(0x100000001b3).wrapping_add(v)
 }

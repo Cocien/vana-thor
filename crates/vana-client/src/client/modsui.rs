@@ -13,7 +13,20 @@ use crate::modpack::{self, Pack};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+/// One catalogue install at a time, shared with the Treasure tab's Install button.
+static INSTALL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Takes the install lock. False when an install is already running.
+pub(super) fn install_lock() -> bool {
+    INSTALL_LOCK.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+/// Releases the install lock. Safe to call once the install has finished.
+pub(super) fn install_unlock() {
+    INSTALL_LOCK.store(false, Ordering::Release);
+}
 
 pub struct Mods {
     pub packs: Vec<Pack>,
@@ -556,7 +569,7 @@ impl Mods {
     fn install_entry(&mut self, at: usize, server: bool) -> bool {
         let vec = if server { &self.server_entries } else { &self.entries };
         let Some((e, _)) = vec.get(at).cloned() else { return false };
-        if self.installing.is_some() {
+        if self.installing.is_some() || !install_lock() {
             return false;
         }
         let progress = Arc::new(AtomicU32::new(0));
@@ -595,9 +608,17 @@ impl Mods {
             self.server_dat_list = None;
             self.ingest_server_list(l, true);
         }
-        let Some((_, _, rx)) = &self.installing else { return false };
-        let Ok(res) = rx.try_recv() else { return false };
+        let got = {
+            let Some((_, _, rx)) = &self.installing else { return false };
+            match rx.try_recv() {
+                Ok(res) => Some(res),
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => None,
+            }
+        };
         self.installing = None;
+        install_unlock();
+        let Some(res) = got else { return false };
         // The next queued update starts (an error ends none of them).
         while !self.queue.is_empty() {
             let id = self.queue.remove(0);
