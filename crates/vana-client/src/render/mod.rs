@@ -4511,7 +4511,8 @@ impl ZoneRenderer {
             let mut start = 0u64;
             for (k, part) in parts.iter().enumerate() {
                 let len = part.len() as u64;
-                if at < start + len {
+                // `at >= start`: a part the budget stopped inside leaves `at` short of the next part's start.
+                if at >= start && at < start + len {
                     let mut local = at - start;
                     upload::buffer_step(gpu, bufs[k], part, &mut local);
                     at = start + local;
