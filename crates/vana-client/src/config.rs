@@ -666,6 +666,10 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_treasure_tab: bool,
+    /// The companion's Bestiary tab. On, the tab is in the row. Default on, including a config saved
+    /// before this field existed. Off leaves it out of the row.
+    #[serde(default = "default_on")]
+    pub thor_bestiary_tab: bool,
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
@@ -1225,6 +1229,7 @@ impl Default for Config {
             thor_time_tab: true,
             thor_progress_tab: true,
             thor_treasure_tab: true,
+            thor_bestiary_tab: true,
             thor_fps_migrated: true,
             thor_pins: Vec::new(),
             thor_pins_ready: false,
@@ -2089,6 +2094,16 @@ mod tests {
         assert!(old.thor_treasure_tab);
         let off: Config = serde_json::from_str(r#"{"thor_treasure_tab": false}"#).unwrap();
         assert!(!off.thor_treasure_tab);
+    }
+
+    /// The Bestiary tab is on unless the setting says off, including a config saved before the field existed.
+    #[test]
+    fn bestiary_tab_defaults_on() {
+        assert!(Config::default().thor_bestiary_tab);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_bestiary_tab);
+        let off: Config = serde_json::from_str(r#"{"thor_bestiary_tab": false}"#).unwrap();
+        assert!(!off.thor_bestiary_tab);
     }
 
     /// The quest pin line is on unless the setting says off, including a config saved before the field existed.

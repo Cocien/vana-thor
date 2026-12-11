@@ -736,6 +736,10 @@ fn state_hash(
         }
         super::thor_logic::PROGRESS_TAB => mix(h, model.progress_wake(w)),
         super::thor_logic::TREASURE_TAB => hash_pool(h, w),
+        super::thor_logic::BESTIARY_TAB => {
+            let n = super::gmdata::catalog().map(|c| c.all_mobs().len() as u64).unwrap_or(0);
+            mix(mix(mix(h, w.bestiary.generation()), n), w.pos_zone as u64)
+        }
         super::thor_logic::TIME_TAB => {
             let (local_hour, local_minute) = super::thor_time::local_hm();
             let now = super::thor_time::Now {

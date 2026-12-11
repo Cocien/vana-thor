@@ -21,8 +21,21 @@ const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
 const CAMP_TAB_LABEL: &str = "Camps";
 #[cfg(not(feature = "dev-tools"))]
 const CAMP_TAB_LABEL: &str = "";
-const TABS: [&str; 12] =
-    ["Map", "Gear", "Party", "Items", "Keyboard", "Wiki", "GM", "Chat", CAMP_TAB_LABEL, "Time", "Progress", "Treasure"];
+const TABS: [&str; 13] = [
+    "Map",
+    "Gear",
+    "Party",
+    "Items",
+    "Keyboard",
+    "Wiki",
+    "GM",
+    "Chat",
+    CAMP_TAB_LABEL,
+    "Time",
+    "Progress",
+    "Treasure",
+    "Bestiary",
+];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -219,6 +232,8 @@ enum Kind {
     Lot(u8),
     /// A Loot Rules switch, or 4 for Install loot-rules.
     Rule(u8),
+    /// Bestiary filters: 0 zone, 1 family, 2 NMs.
+    Beast(u8),
 }
 
 /// One cached Progress row. Built when the guide list changes, then drawn as-is.
@@ -451,6 +466,17 @@ pub struct Model {
     loot_enable: bool,
     /// Rule and tracker buttons from the last paint.
     rule_rows: Vec<(u8, [f32; 4])>,
+    /// Config `thor_bestiary_tab`. Off, the Bestiary tab is not in the row.
+    bestiary_tab: bool,
+    beast_all: bool,
+    beast_family: usize,
+    /// The family the Family button is showing. Empty means every family.
+    beast_family_name: String,
+    beast_nm: bool,
+    beast_key: u64,
+    beast_head: String,
+    beast_note: String,
+    beast_rows: Vec<(bool, String)>,
     guides_ready: bool,
     guides: Vec<super::thor_guides::Guide>,
     guide_favs: std::collections::BTreeSet<u16>,
@@ -691,6 +717,20 @@ struct PickChoice {
     act: PickAct,
 }
 
+fn beast_cache_key(generation: u64, all: bool, nm: bool, family: usize, mobs: u64, zone: u16) -> u64 {
+    generation
+        .wrapping_mul(0x100000001b3)
+        .wrapping_add(all as u64)
+        .wrapping_mul(0x100000001b3)
+        .wrapping_add(nm as u64)
+        .wrapping_mul(0x100000001b3)
+        .wrapping_add(family as u64)
+        .wrapping_mul(0x100000001b3)
+        .wrapping_add(mobs)
+        .wrapping_mul(0x100000001b3)
+        .wrapping_add(zone as u64)
+}
+
 impl Drop for Model {
     fn drop(&mut self) {
         self.save_habitats();
@@ -798,6 +838,15 @@ impl Model {
             loot_rx: None,
             loot_enable: false,
             rule_rows: Vec::new(),
+            bestiary_tab: true,
+            beast_all: false,
+            beast_family: 0,
+            beast_family_name: String::new(),
+            beast_nm: false,
+            beast_key: u64::MAX,
+            beast_head: String::new(),
+            beast_note: String::new(),
+            beast_rows: Vec::new(),
             guides_ready: false,
             guides: Vec::new(),
             guide_favs: std::collections::BTreeSet::new(),
@@ -991,6 +1040,10 @@ impl Model {
             ^ (self.tracker_installed as u64) << 46
             ^ (self.loot_rx.is_some() as u64) << 47
             ^ (self.loot_note.len() as u64) << 48;
+        h ^= (self.bestiary_tab as u64) << 49
+            ^ (self.beast_all as u64) << 50
+            ^ (self.beast_nm as u64) << 51
+            ^ self.beast_family as u64;
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -1201,6 +1254,7 @@ impl Model {
         self.note_time_tab(cfg.thor_time_tab);
         self.note_progress_tab(cfg.thor_progress_tab);
         self.note_treasure_tab(cfg.thor_treasure_tab);
+        self.note_bestiary_tab(cfg.thor_bestiary_tab);
         self.note_loot(cfg, w.as_deref());
         self.take_loot(cfg, w.as_deref_mut());
         self.note_server_menu(w.as_deref());
@@ -2194,6 +2248,7 @@ impl Model {
                     | super::thor_logic::TIME_TAB
                     | super::thor_logic::PROGRESS_TAB
                     | super::thor_logic::TREASURE_TAB
+                    | super::thor_logic::BESTIARY_TAB
             ) && matches!(self.press, None | Some(Kind::List | Kind::Pool(_)))
             {
                 // GM and Camps scroll in pixels. The item list below counts rows.
@@ -2335,7 +2390,8 @@ impl Model {
             | super::thor_logic::CAMPS_TAB
             | super::thor_logic::TIME_TAB
             | super::thor_logic::PROGRESS_TAB
-            | super::thor_logic::TREASURE_TAB => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
+            | super::thor_logic::TREASURE_TAB
+            | super::thor_logic::BESTIARY_TAB => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
             5 => {
                 let px = (rx * 360.0 * dt) as i32;
                 let py = (-ry * 360.0 * dt) as i32;
@@ -2677,6 +2733,9 @@ impl Model {
             return;
         }
         if t == super::thor_logic::TREASURE_TAB && !self.treasure_tab {
+            return;
+        }
+        if t == super::thor_logic::BESTIARY_TAB && !self.bestiary_tab {
             return;
         }
         self.hits_stale = true;
@@ -3046,6 +3105,14 @@ impl Model {
             }
             Kind::Lot(i) => self.lot_press(w.as_deref_mut(), i),
             Kind::Rule(i) => self.rule_press(w.as_deref_mut(), i),
+            Kind::Beast(i) => {
+                self.beast_key = u64::MAX;
+                match i {
+                    0 => self.beast_all = !self.beast_all,
+                    1 => self.beast_family = self.beast_family.wrapping_add(1),
+                    _ => self.beast_nm = !self.beast_nm,
+                }
+            }
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -3831,6 +3898,7 @@ impl Model {
             super::thor_logic::TIME_TAB => self.time_page(gu, w, layout),
             super::thor_logic::PROGRESS_TAB => self.progress_page(gu, w, layout),
             super::thor_logic::TREASURE_TAB => self.treasure_page(gu, w, layout),
+            super::thor_logic::BESTIARY_TAB => self.bestiary_page(gu, w, layout),
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -3886,6 +3954,7 @@ impl Model {
             time_tab: self.time_tab,
             progress_tab: self.progress_tab,
             treasure_tab: self.treasure_tab,
+            bestiary_tab: self.bestiary_tab,
             picker: self.picker_open(),
             picker_zone: self.show_zone_button(),
             picker_rows: if self.picker_open() { self.pick_rows.len() } else { 0 },
@@ -3921,6 +3990,7 @@ impl Model {
             time: self.time_tab,
             progress: self.progress_tab,
             treasure: self.treasure_tab,
+            bestiary: self.bestiary_tab,
         }
     }
 
@@ -3958,6 +4028,19 @@ impl Model {
         self.treasure_tab = on;
         self.hits_stale = true;
         if !on && self.tab == super::thor_logic::TREASURE_TAB {
+            self.tab = 0;
+            self.scroll = 0.0;
+        }
+    }
+
+    /// Config `thor_bestiary_tab`. Turning it off while that page is showing goes back to the map.
+    fn note_bestiary_tab(&mut self, on: bool) {
+        if self.bestiary_tab == on {
+            return;
+        }
+        self.bestiary_tab = on;
+        self.hits_stale = true;
+        if !on && self.tab == super::thor_logic::BESTIARY_TAB {
             self.tab = 0;
             self.scroll = 0.0;
         }
@@ -4165,6 +4248,110 @@ impl Model {
             cy += row_h;
         }
         cy
+    }
+
+    fn sync_bestiary(&mut self, world: &super::World) {
+        let cat = super::gmdata::catalog();
+        let mobs = cat.as_ref().map(|c| c.all_mobs().len() as u64).unwrap_or(0);
+        let key = beast_cache_key(
+            world.bestiary.generation(),
+            self.beast_all,
+            self.beast_nm,
+            self.beast_family,
+            mobs,
+            world.pos_zone,
+        );
+        if self.beast_key == key {
+            return;
+        }
+        let mut family = self.beast_family;
+        let mut page = super::thor_bestiary::view(
+            &world.bestiary,
+            cat.as_deref(),
+            world.pos_zone,
+            self.beast_all,
+            family,
+            self.beast_nm,
+        );
+        if family >= page.families.len() {
+            family = 0;
+            page = super::thor_bestiary::view(
+                &world.bestiary,
+                cat.as_deref(),
+                world.pos_zone,
+                self.beast_all,
+                family,
+                self.beast_nm,
+            );
+        }
+        self.beast_family = family;
+        self.beast_family_name = page.families.get(family).cloned().unwrap_or_default();
+        self.beast_head = page.head;
+        self.beast_note = page.note;
+        self.beast_rows = page.rows.into_iter().map(|r| (r.unseen, r.text)).collect();
+        self.beast_key =
+            beast_cache_key(world.bestiary.generation(), self.beast_all, self.beast_nm, family, mobs, world.pos_zone);
+    }
+
+    fn bestiary_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        let (list, buttons) = super::thor_bestiary::bar(layout.body, layout.target, layout.gap);
+        self.hits.push((list, Kind::List));
+        if let Some(world) = w {
+            self.sync_bestiary(world);
+        }
+        let family_owned = if self.beast_family == 0 || self.beast_family_name.is_empty() {
+            "Family".to_string()
+        } else {
+            self.beast_family_name.clone()
+        };
+        let labels = [
+            if self.beast_all { "All zones" } else { "This zone" },
+            family_owned.as_str(),
+            if self.beast_nm { "NMs" } else { "All" },
+        ];
+        for (i, r) in buttons.iter().enumerate() {
+            self.button(gu, *r, &fit_label(gu, labels[i], r[2] - 8.0), Kind::Beast(i as u8));
+        }
+        if w.is_none() {
+            self.page_max = 0.0;
+            return;
+        }
+        gu.parts().0.set_clip(Some(list));
+        let row_h = (layout.target * 0.9).max(24.0);
+        let scroll = self.scroll;
+        let mut cy = 4.0_f32;
+        let n = self.beast_rows.len() + 1 + usize::from(!self.beast_note.is_empty());
+        for i in 0..n {
+            if !row_in(list, cy, row_h, scroll) {
+                cy += row_h;
+                continue;
+            }
+            let y = list[1] + cy - scroll;
+            let mid = y + (row_h - 16.0).max(0.0) / 2.0;
+            if i == 0 {
+                let label = fit_label(gu, &self.beast_head, (list[2] - 16.0).max(1.0));
+                gu.companion_text(&label, list[0] + 8.0, mid, 0, WHITE);
+            } else if i == 1 && !self.beast_note.is_empty() {
+                let label = fit_label(gu, &self.beast_note, (list[2] - 16.0).max(1.0));
+                gu.companion_text(&label, list[0] + 8.0, mid, 0, WHITE);
+            } else {
+                let at = i - 1 - usize::from(!self.beast_note.is_empty());
+                if let Some((unseen, text)) = self.beast_rows.get(at) {
+                    let unseen = *unseen;
+                    if unseen {
+                        disc(gu, [list[0] + 16.0, y + row_h / 2.0], (row_h * 0.28).max(6.0), [0.35, 0.35, 0.4, 1.0]);
+                    }
+                    let room = (list[2] - if unseen { 36.0 } else { 16.0 }).max(1.0);
+                    let label = fit_label(gu, text, room);
+                    let x = list[0] + if unseen { 28.0 } else { 8.0 };
+                    gu.companion_text(&label, x, mid, 0, WHITE);
+                }
+            }
+            cy += row_h;
+        }
+        gu.parts().0.set_clip(None);
+        self.page_max = (cy - list[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
     }
 
     /// The pool: icon, name, quantity, time left, the high lot, and ours. A tap opens the item card.
@@ -8649,6 +8836,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Pool(i) => 52 << 16 | i as u64,
         Wid::Loot(i) => 53 << 16 | i as u64,
         Wid::Rule(i) => 54 << 16 | i as u64,
+        Wid::Beast(i) => 55 << 16 | i as u64,
     }
 }
 
@@ -8712,6 +8900,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Pool(i) => Kind::Pool(i),
         Wid::Loot(i) => Kind::Lot(i),
         Wid::Rule(i) => Kind::Rule(i),
+        Wid::Beast(i) => Kind::Beast(i),
         _ => return None,
     })
 }
@@ -11538,12 +11727,12 @@ mod tests {
         #[cfg(feature = "dev-tools")]
         {
             assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), thor_logic::TIME_TAB, "Camps R1 is Time");
-            assert_eq!(shoulder(0, 8), thor_logic::TREASURE_TAB, "Map L1 is Treasure");
+            assert_eq!(shoulder(0, 8), thor_logic::BESTIARY_TAB, "Map L1 is Bestiary");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::CAMPS_TAB, "GM R1 is Camps when the tab is on");
         }
         #[cfg(not(feature = "dev-tools"))]
         {
-            assert_eq!(shoulder(0, 8), thor_logic::TREASURE_TAB, "Map L1 is Treasure");
+            assert_eq!(shoulder(0, 8), thor_logic::BESTIARY_TAB, "Map L1 is Bestiary");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::TIME_TAB, "GM R1 is Time");
         }
         let mut m = Model::new();

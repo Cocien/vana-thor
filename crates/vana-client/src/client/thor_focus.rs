@@ -109,6 +109,8 @@ pub enum Wid {
     Loot(u8),
     /// A Loot Rules switch, or 4 for Install loot-rules.
     Rule(u8),
+    /// Bestiary filters: 0 zone, 1 family, 2 NMs.
+    Beast(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -203,6 +205,8 @@ pub struct FocusIn {
     pub progress_tab: bool,
     /// The Treasure tab is in the row. Tests that build a page with `..default()` keep it on.
     pub treasure_tab: bool,
+    /// The Bestiary tab is in the row. Tests that build a page with `..default()` keep it on.
+    pub bestiary_tab: bool,
     /// A GM picker is using the keyboard page: keys sit under the list.
     pub picker: bool,
     /// The monster picker shows a zone button above the list.
@@ -251,6 +255,7 @@ impl Default for FocusIn {
             time_tab: true,
             progress_tab: true,
             treasure_tab: true,
+            bestiary_tab: true,
             picker: false,
             picker_zone: false,
             picker_rows: 0,
@@ -945,6 +950,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
             time: page.time_tab,
             progress: page.progress_tab,
             treasure: page.treasure_tab,
+            bestiary: page.bestiary_tab,
         },
     );
     if let Some(r) = frame.menu_button {
@@ -992,6 +998,13 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
             push(&mut out, Wid::List, list);
             for (i, r) in buttons.iter().enumerate() {
                 push(&mut out, Wid::Loot(i as u8), *r);
+            }
+        }
+        thor_logic::BESTIARY_TAB => {
+            let (list, buttons) = super::thor_bestiary::bar(layout.body, layout.target, layout.gap);
+            push(&mut out, Wid::List, list);
+            for (i, r) in buttons.iter().enumerate() {
+                push(&mut out, Wid::Beast(i as u8), *r);
             }
         }
         _ => {}

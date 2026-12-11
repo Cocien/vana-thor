@@ -77,6 +77,8 @@ pub struct Settings {
     pub thor_progress_tab: bool,
     /// The companion's Treasure tab (config `thor_treasure_tab`). On by default.
     pub thor_treasure_tab: bool,
+    /// The companion's Bestiary tab (config `thor_bestiary_tab`). On by default.
+    pub thor_bestiary_tab: bool,
     /// Names on the companion's map (config `thor_map_names`). On by default.
     pub thor_map_names: bool,
     /// Shade where each kind has been seen (config `thor_map_habitats`). Off hides the shade. Off by default.
@@ -186,6 +188,7 @@ impl Settings {
             thor_time_tab: c.thor_time_tab,
             thor_progress_tab: c.thor_progress_tab,
             thor_treasure_tab: c.thor_treasure_tab,
+            thor_bestiary_tab: c.thor_bestiary_tab,
             thor_map_names: c.thor_map_names,
             thor_map_habitats: c.thor_map_habitats,
             thor_map_guide: c.thor_map_guide,
@@ -222,6 +225,7 @@ impl Settings {
         c.thor_time_tab = self.thor_time_tab;
         c.thor_progress_tab = self.thor_progress_tab;
         c.thor_treasure_tab = self.thor_treasure_tab;
+        c.thor_bestiary_tab = self.thor_bestiary_tab;
         c.thor_map_names = self.thor_map_names;
         c.thor_map_habitats = self.thor_map_habitats;
         c.thor_map_guide = self.thor_map_guide;
@@ -458,6 +462,8 @@ enum Val {
     ProgressTab,
     /// The companion's Treasure tab (config `thor_treasure_tab`).
     TreasureTab,
+    /// The companion's Bestiary tab (config `thor_bestiary_tab`).
+    BestiaryTab,
     /// Names on the companion's map (config `thor_map_names`).
     MapNames,
     /// Shade where each monster kind has been seen (config `thor_map_habitats`).
@@ -1006,6 +1012,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Treasure tab",
             "Shows the Treasure tab on the companion: the pool, Lot and Pass, and the Loot Rules settings. Off, that tab is not in the row.",
             TreasureTab,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Bestiary tab",
+            "Shows the Bestiary tab on the companion: monsters you have seen and defeated. Off, that tab is not in the row.",
+            BestiaryTab,
             OFF_ON,
             Now,
         ),
@@ -2194,6 +2208,7 @@ impl SettingsUi {
             Val::TimeTab => self.s.thor_time_tab as u32,
             Val::ProgressTab => self.s.thor_progress_tab as u32,
             Val::TreasureTab => self.s.thor_treasure_tab as u32,
+            Val::BestiaryTab => self.s.thor_bestiary_tab as u32,
             Val::MapNames => self.s.thor_map_names as u32,
             Val::MapHabitats => self.s.thor_map_habitats as u32,
             Val::HabitatReset => 0,
@@ -2338,6 +2353,7 @@ impl SettingsUi {
             Val::TimeTab => self.s.thor_time_tab = x != 0,
             Val::ProgressTab => self.s.thor_progress_tab = x != 0,
             Val::TreasureTab => self.s.thor_treasure_tab = x != 0,
+            Val::BestiaryTab => self.s.thor_bestiary_tab = x != 0,
             Val::MapNames => self.s.thor_map_names = x != 0,
             Val::MapHabitats => self.s.thor_map_habitats = x != 0,
             Val::HabitatReset => super::thor_map::ask_habitat_reset(x as u8),

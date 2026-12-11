@@ -24,6 +24,8 @@ pub struct Mob {
     pub hi: u16,
     pub ids: Vec<u32>,
     pub name: String,
+    /// Species from the generator, when the file has that column. Empty on a file written before it.
+    pub family: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +47,10 @@ impl Catalog {
     pub fn levels(&self, zone: u16, name: &str) -> Option<(u16, u16)> {
         let mob = self.mobs.iter().find(|m| m.zone == zone && m.name.eq_ignore_ascii_case(name))?;
         (mob.lo != 0).then_some((mob.lo, mob.hi))
+    }
+
+    pub fn all_mobs(&self) -> &[Mob] {
+        &self.mobs
     }
 
     /// NMs first, then name. Several spawn ids of one name are already one row.
@@ -114,7 +120,8 @@ fn parse_row(line: &str) -> Option<Result<Zone, Mob>> {
             }
             let ids_raw = cols.next()?;
             let name = cols.next()?;
-            if cols.next().is_some() || name.is_empty() || ids_raw.is_empty() {
+            let family = cols.next().unwrap_or("");
+            if cols.next().is_some() || name.is_empty() || ids_raw.is_empty() || family.contains('\t') {
                 return None;
             }
             let mut ids = Vec::new();
@@ -130,7 +137,7 @@ fn parse_row(line: &str) -> Option<Result<Zone, Mob>> {
             if ids.is_empty() {
                 return None;
             }
-            Some(Err(Mob { zone, nm, lo, hi, ids, name: name.to_string() }))
+            Some(Err(Mob { zone, nm, lo, hi, ids, name: name.to_string(), family: family.to_string() }))
         }
         _ => None,
     }
@@ -294,7 +301,7 @@ Z\t101\tEast Ronfaure
 Z\t100\tWest Ronfaure
 M\t100\t0\t2\t4\t2,1\tWild Rabbit
 M\t100\t1\t3\t5\t9\tJaggedy-Eared Jack
-M\t100\t0\t1\t1\t4\tForest Hare
+M\t100\t0\t1\t1\t4\tForest Hare\tRabbit
 M\t101\t1\t8\t10\t20\tFungus Beetle
 ";
 
@@ -329,6 +336,8 @@ M\t101\t1\t8\t10\t20\tFungus Beetle
         assert_eq!(names, ["Jaggedy-Eared Jack", "Forest Hare", "Wild Rabbit"]);
         assert!(cat.mobs_in(100, "")[0].nm);
         assert_eq!(cat.mobs_in(100, "HARE")[0].name, "Forest Hare");
+        assert_eq!(cat.mobs_in(100, "HARE")[0].family, "Rabbit");
+        assert_eq!(cat.mobs_in(100, "rabbit")[0].family, "");
         assert!(cat.mobs_in(100, "beetle").is_empty());
         assert_eq!(cat.zones_matching("ron").len(), 2);
         assert_eq!(cat.zones_matching("east").len(), 1);

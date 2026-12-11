@@ -189,6 +189,7 @@ def build(data: Path) -> str:
             continue
         templates = mobs.get("templates") if isinstance(mobs.get("templates"), dict) else {}
         named = {}
+        species = {}
         notorious = set()
         for key, body in templates.items():
             if not isinstance(key, str) or not isinstance(body, dict):
@@ -197,6 +198,8 @@ def build(data: Path) -> str:
             if not name or name == "Macro Test":
                 continue
             named[key] = name
+            raw = body.get("species")
+            species[key] = pretty(raw) if isinstance(raw, str) and raw.strip() else ""
             if "notorious" in type_list(body.get("type")):
                 notorious.add(key)
         spawns = mobs.get("spawns") if isinstance(mobs.get("spawns"), dict) else {}
@@ -216,15 +219,20 @@ def build(data: Path) -> str:
             if not level_ok(span):
                 print(f"{folder.name}: spawn {mob_id} level is out of range", file=sys.stderr)
                 continue
-            slot = groups.setdefault((zone_id, name), [False, None, []])
+            slot = groups.setdefault((zone_id, name), [False, None, [], ""])
             slot[0] = slot[0] or template in notorious
             slot[1] = merge_levels(slot[1], span)
             slot[2].append(mob_id)
+            fam = species.get(template, "")
+            if fam and not slot[3]:
+                slot[3] = fam
     lines = ["# vana-thor gm-data 1", "V1"]
     for zone_id, name in sorted(by_id.items(), key=lambda z: (z[1].lower(), z[0])):
         if zone_ok(zone_id, name):
             lines.append(f"Z\t{zone_id}\t{clean(name)}")
-    for (zone_id, name), (nm, span, ids) in sorted(groups.items(), key=lambda item: (item[0][0], item[0][1].lower())):
+    for (zone_id, name), (nm, span, ids, family) in sorted(
+        groups.items(), key=lambda item: (item[0][0], item[0][1].lower())
+    ):
         if not zone_ok(zone_id, name) or not level_ok(span) or not ids:
             continue
         uniq = sorted(set(i for i in ids if mob_ok(i)))
@@ -235,7 +243,8 @@ def build(data: Path) -> str:
         else:
             lo, hi = span
         flag = 1 if nm else 0
-        lines.append(f"M\t{zone_id}\t{flag}\t{lo}\t{hi}\t{','.join(str(i) for i in uniq)}\t{name}")
+        extra = f"\t{family}" if family else ""
+        lines.append(f"M\t{zone_id}\t{flag}\t{lo}\t{hi}\t{','.join(str(i) for i in uniq)}\t{name}{extra}")
     return "\n".join(lines) + "\n"
 
 
@@ -258,6 +267,7 @@ templates:
     type: [notorious]
   Wild_Rabbit:
     type: normal
+    species: rabbit
   Shade:
     type: normal
   Macro_Test:
@@ -291,7 +301,7 @@ spawns:
     assert "Z\t100\tWest Ronfaure\n" in text
     assert "M\t100\t1\t3\t5\t9\tJaggedy-Eared Jack\n" in text
     # The spawn with no level does not drag the range to 0. The negative level is left out.
-    assert "M\t100\t0\t1\t4\t1,2,8\tWild Rabbit\n" in text
+    assert "M\t100\t0\t1\t4\t1,2,8\tWild Rabbit\tRabbit\n" in text
     assert "M\t100\t0\t?\t?\t7\tShade\n" in text
     assert "\t0\t4\t" not in text
     assert "\t0\t0\t" not in text

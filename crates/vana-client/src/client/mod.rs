@@ -186,6 +186,7 @@ mod swipe;
 mod synth;
 mod textcmd;
 mod thor;
+mod thor_bestiary;
 mod thor_chat;
 mod thor_map;
 mod thor_focus;
@@ -9391,6 +9392,8 @@ struct World {
     /// The treasure pool's slots (G+0x1951c) and its windows ("menu    loot" and the two beside it).
     treasure: [treasure::Slot; treasure::SLOTS],
     loot: Option<treasure::Loot>,
+    /// Monsters this character has seen and defeated.
+    bestiary: thor_bestiary::Book,
     res_rdy: ResRdy,
     /// The lobby reply's feature bits (u32 @0x24; 0x04..0x80 = Wardrobe 3..8).
     features: u32,
@@ -12165,6 +12168,7 @@ impl App {
                             moncustom: None,
                             treasure: Default::default(),
                             loot: None,
+                            bestiary: Default::default(),
                             linkshells: Default::default(),
                             held_text: Vec::new(),
                             ambient: None,
@@ -20174,6 +20178,7 @@ impl App {
             moogle::update(w);
             post::update(w);
             treasure::update(w);
+            thor_bestiary::observe(w);
             shop::update(w);
             trade::update(w);
             combat::battle_frame(w);
