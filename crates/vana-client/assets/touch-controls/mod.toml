@@ -1,0 +1,45 @@
+name = "Touch Controls"
+version = "1.1.0"
+description = "Edge-window touch panel: joysticks for movement and camera, Accept / Cancel / Menu; drag it along the screen edge and fold it to a tab."
+permissions = ["input.capture"]
+
+[settings.on]
+type = "bool"
+default = true
+label = "Touch Controls"
+help = "Shows the touch panel as an edge window. Drag it along a screen edge; click its heading to fold it to a tab."
+
+[settings.size]
+type = "int"
+default = 72
+min = 48
+max = 120
+step = 4
+label = "Joystick Size"
+
+[settings.deadzone]
+type = "int"
+default = 18
+min = 0
+max = 45
+step = 2
+label = "Stick Dead Zone"
+help = "How far from centre you must push before movement or camera keys are held (percent of the stick's radius)."
+
+[settings.opacity]
+type = "number"
+default = 0.85
+min = 0.25
+max = 1.0
+step = 0.05
+label = "Opacity"
+
+[settings.rearrange]
+type = "bool"
+default = false
+label = "Rearrange"
+help = "While on, dragging the sticks or button tray moves them within the panel. Turn off to use them as joysticks and buttons."
+
+[commands.touchlayout]
+help = "Resets the sticks and button tray to their default places in the panel."
+args = "reset"

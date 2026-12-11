@@ -23362,6 +23362,8 @@ pub fn run(mut cfg: Config, drive: Drive) -> Result<()> {
     crate::patch::adopt_old_ffximain(&cfg.ffxi_dir());
     #[cfg(target_os = "android")]
     firstrun::sync_config(&mut cfg);
+    #[cfg(target_os = "android")]
+    lua::ensure_android_defaults(&mut cfg);
     #[cfg(not(target_os = "android"))]
     let event_loop = EventLoop::new()?;
     #[cfg(target_os = "android")]

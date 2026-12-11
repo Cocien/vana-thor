@@ -642,6 +642,70 @@ fn read_json(path: &std::path::Path) -> serde_json::Value {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::Value::Null)
 }
 
+#[cfg(any(target_os = "android", test))]
+const TOUCH_CONTROLS_FILES: [(&str, &str); 4] = [
+    ("mod.toml", include_str!("../../../assets/touch-controls/mod.toml")),
+    ("init.lua", include_str!("../../../assets/touch-controls/init.lua")),
+    ("src/keys.lua", include_str!("../../../assets/touch-controls/src/keys.lua")),
+    ("src/panel.lua", include_str!("../../../assets/touch-controls/src/panel.lua")),
+];
+
+/// Installs, enables, and grants `input.capture` for `touch-controls` on first run (Android only).
+/// Returns `true` when `cfg.mods` was updated.
+#[cfg(any(target_os = "android", test))]
+fn ensure_touch_controls(mods_root: &Path, data_root: &Path, cfg: &mut crate::config::Config) -> bool {
+    let dir = mods_root.join("touch-controls");
+    if dir.join("mod.toml").is_file() {
+        return false;
+    }
+    for (rel, content) in TOUCH_CONTROLS_FILES {
+        let dest = dir.join(rel);
+        if let Some(parent) = dest.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            log::warn!("touch-controls mkdir {}: {e}", parent.display());
+            return false;
+        }
+        if let Err(e) = std::fs::write(&dest, content) {
+            log::warn!("touch-controls write {}: {e}", dest.display());
+            return false;
+        }
+    }
+    let grants_path = data_root.join("grants.json");
+    let mut g = match read_json(&grants_path) {
+        serde_json::Value::Object(o) => o,
+        _ => serde_json::Map::new(),
+    };
+    let entry = g.entry("touch-controls".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if let serde_json::Value::Array(list) = entry
+        && !list.iter().any(|v| v.as_str() == Some("input.capture"))
+    {
+        list.push(serde_json::Value::String("input.capture".into()));
+    }
+    let _ = std::fs::create_dir_all(data_root);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(g)) {
+        let _ = std::fs::write(&grants_path, bytes);
+    }
+    if cfg.mods.iter().all(|r| r.name != "touch-controls") {
+        cfg.mods.push(crate::config::ModRef::new("touch-controls", true));
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "android")]
+pub(in crate::client) fn ensure_android_defaults(cfg: &mut crate::config::Config) {
+    if ensure_touch_controls(&mods_dir(), &data_dir(), cfg) {
+        let _ = cfg.save();
+    }
+}
+
+#[cfg(target_os = "android")]
+fn ensure_android_defaults_from_disk() {
+    let mut cfg = crate::config::Config::load();
+    ensure_android_defaults(&mut cfg);
+}
+
 impl Host {
     /// A client event for the mods (delivered in the next mod phase).
     pub fn raise(&mut self, name: &'static str, args: Vec<serde_json::Value>) {
@@ -906,6 +970,8 @@ impl Host {
         self.lobby.borrow_mut().screen = "world";
         // The list as saved: the app's copy (follow_scope's) differs only between a change and its save, and a scope
         // or switch change is saved at once.
+        #[cfg(target_os = "android")]
+        ensure_android_defaults_from_disk();
         let cfg = crate::config::Config::load();
         let root = mods_dir();
         install_stubs(root.clone());
@@ -951,6 +1017,8 @@ impl Host {
     /// Before login: the enabled mods whose manifest asks for the lobby (`lobby = true`).
     fn start_lobby(&mut self) {
         self.lobby_started = true;
+        #[cfg(target_os = "android")]
+        ensure_android_defaults_from_disk();
         let cfg = crate::config::Config::load();
         let root = mods_dir();
         for r in cfg.mods.iter().filter(|r| r.enabled) {
@@ -5366,6 +5434,8 @@ mod stub_tests {
 pub(super) fn installed(
     at: Option<&(String, Option<String>)>,
 ) -> Vec<(String, String, String, bool, bool, Vec<String>)> {
+    #[cfg(target_os = "android")]
+    ensure_android_defaults_from_disk();
     let cfg = crate::config::Config::load();
     let (c, j) = at.map_or((None, None), |(c, j)| (Some(c.as_str()), j.as_deref()));
     let enabled = |id: &str, bundled: bool| {
@@ -5605,5 +5675,39 @@ impl Host {
             | if fout { super::net::HOOK_OUT } else { 0 }
             | if last { super::net::HOOK_LAST } else { 0 };
         w.net.hooks.store(flags, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod touch_controls_default_tests {
+    use super::*;
+
+    #[test]
+    fn android_touch_controls_auto_installs_enables_and_grants() {
+        let root = std::env::temp_dir().join(format!("vana-touch-controls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods_root = root.join("mods");
+        let data_root = root.join("mod-data");
+        let mut cfg = crate::config::Config::default();
+
+        assert!(ensure_touch_controls(&mods_root, &data_root, &mut cfg));
+        let mod_dir = mods_root.join("touch-controls");
+        let m = manifest::read(&mod_dir).expect("touch-controls manifest");
+        assert_eq!(m.id, "touch-controls");
+        assert!(mod_dir.join("init.lua").is_file());
+        assert!(mod_dir.join("src/keys.lua").is_file());
+        assert!(mod_dir.join("src/panel.lua").is_file());
+        assert!(cfg.mods.iter().any(|r| r.name == "touch-controls" && r.enabled));
+
+        let grants_val = read_json(&data_root.join("grants.json"));
+        let granted = grants_val["touch-controls"].as_array().unwrap();
+        assert!(granted.iter().any(|v| v.as_str() == Some("input.capture")));
+
+        // User turning it off later is respected because mod.toml is already present.
+        cfg.mods.iter_mut().find(|r| r.name == "touch-controls").unwrap().enabled = false;
+        assert!(!ensure_touch_controls(&mods_root, &data_root, &mut cfg));
+        assert!(!cfg.mods.iter().find(|r| r.name == "touch-controls").unwrap().enabled);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
