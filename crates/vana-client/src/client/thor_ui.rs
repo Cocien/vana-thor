@@ -217,6 +217,8 @@ enum Kind {
     Pool(u8),
     /// Lot, Pass, Lot all, Pass all.
     Lot(u8),
+    /// A Loot Rules switch, or 4 for Install loot-rules.
+    Rule(u8),
 }
 
 /// One cached Progress row. Built when the guide list changes, then drawn as-is.
@@ -438,6 +440,17 @@ pub struct Model {
     pool_at: Option<u8>,
     /// Pool rows from the last paint, for the pad.
     pool_rows: Vec<(u8, [f32; 4])>,
+    /// Loot Rules' switches, read from its settings file while this tab is open.
+    rules: super::thor_loot::Rules,
+    rules_installed: bool,
+    rules_enabled: bool,
+    tracker_installed: bool,
+    loot_note: String,
+    loot_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// The Install button was tapped on a mod that is already on disk: turn it on.
+    loot_enable: bool,
+    /// Rule and tracker buttons from the last paint.
+    rule_rows: Vec<(u8, [f32; 4])>,
     guides_ready: bool,
     guides: Vec<super::thor_guides::Guide>,
     guide_favs: std::collections::BTreeSet<u16>,
@@ -777,6 +790,14 @@ impl Model {
             treasure_tab: true,
             pool_at: None,
             pool_rows: Vec::new(),
+            rules: super::thor_loot::Rules::defaults(),
+            rules_installed: false,
+            rules_enabled: false,
+            tracker_installed: false,
+            loot_note: String::new(),
+            loot_rx: None,
+            loot_enable: false,
+            rule_rows: Vec::new(),
             guides_ready: false,
             guides: Vec::new(),
             guide_favs: std::collections::BTreeSet::new(),
@@ -961,6 +982,15 @@ impl Model {
         h ^= (self.progress_tab as u64) << 36;
         h ^= (self.treasure_tab as u64) << 37;
         h ^= self.pool_at.unwrap_or(0xff) as u64;
+        h ^= (self.rules.on as u64) << 40
+            ^ (self.rules.pass_rest as u64) << 41
+            ^ (self.rules.drop as u64) << 42
+            ^ (self.rules.stack as u64) << 43;
+        h ^= (self.rules_installed as u64) << 44
+            ^ (self.rules_enabled as u64) << 45
+            ^ (self.tracker_installed as u64) << 46
+            ^ (self.loot_rx.is_some() as u64) << 47
+            ^ (self.loot_note.len() as u64) << 48;
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -1171,6 +1201,8 @@ impl Model {
         self.note_time_tab(cfg.thor_time_tab);
         self.note_progress_tab(cfg.thor_progress_tab);
         self.note_treasure_tab(cfg.thor_treasure_tab);
+        self.note_loot(cfg, w.as_deref());
+        self.take_loot(cfg, w.as_deref_mut());
         self.note_server_menu(w.as_deref());
         self.note_swipe(cfg.thor_swipe);
         self.android_kb = cfg.thor_android_keyboard;
@@ -3013,6 +3045,7 @@ impl Model {
                 }
             }
             Kind::Lot(i) => self.lot_press(w.as_deref_mut(), i),
+            Kind::Rule(i) => self.rule_press(w.as_deref_mut(), i),
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -3955,6 +3988,185 @@ impl Model {
         }
     }
 
+    fn note_loot(&mut self, cfg: &crate::config::Config, w: Option<&super::World>) {
+        if self.tab != super::thor_logic::TREASURE_TAB {
+            return;
+        }
+        self.rules_installed = super::thor_loot::mod_installed("loot-rules");
+        self.tracker_installed = super::thor_loot::mod_installed("loot-tracker");
+        let character = w.map(|world| super::uiconf::character(&world.world_name, &world.name));
+        let job = w.and_then(super::uiconf::job_of);
+        self.rules_enabled = cfg
+            .mods
+            .iter()
+            .find(|m| m.name == "loot-rules")
+            .and_then(|m| m.active(character.as_deref(), job))
+            .unwrap_or(false);
+        if self.rules_installed && self.rules_enabled {
+            self.rules = super::thor_loot::read_rules();
+        }
+    }
+
+    fn take_loot(&mut self, cfg: &mut crate::config::Config, mut w: Option<&mut super::World>) {
+        if self.loot_enable {
+            self.loot_enable = false;
+            self.enable_rules(cfg, w.as_deref_mut());
+        }
+        let done = self.loot_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if done.is_some() {
+            self.loot_rx = None;
+        }
+        if let Some(res) = done {
+            match res {
+                Ok(_) => self.enable_rules(cfg, w),
+                Err(e) => self.loot_note = e.chars().take(120).collect(),
+            }
+        }
+    }
+
+    fn enable_rules(&mut self, cfg: &mut crate::config::Config, w: Option<&mut super::World>) {
+        let character = w.as_deref().map(|world| super::uiconf::character(&world.world_name, &world.name));
+        let job = w.as_deref().and_then(super::uiconf::job_of);
+        if let Some(m) = cfg.mods.iter_mut().find(|m| m.name == "loot-rules") {
+            m.switch(character.as_deref(), job, true);
+        } else {
+            cfg.mods.insert(0, crate::config::ModRef::new("loot-rules", true));
+        }
+        self.rules_enabled = true;
+        if !cfg!(test) {
+            if let Err(e) = cfg.save() {
+                log::warn!("thor: saving loot-rules: {e:#}");
+            }
+        }
+        if let Some(world) = w {
+            let mut host = std::mem::take(&mut world.lua);
+            host.apply_setting(world, "loot-rules", super::lua::ENABLED, true.into());
+            world.lua = host;
+        }
+    }
+
+    fn rule_press(&mut self, w: Option<&mut super::World>, i: u8) {
+        if i == 4 {
+            self.loot_note.clear();
+            if self.rules_installed {
+                self.loot_enable = true;
+                return;
+            }
+            if self.loot_rx.is_none() {
+                self.loot_rx = Some(super::thor_loot::begin_install());
+            }
+            return;
+        }
+        if !self.rules_installed || !self.rules_enabled || i >= 4 {
+            return;
+        }
+        let next = !self.rules.get(i as usize);
+        self.rules.set(i as usize, next);
+        let key = super::thor_loot::RULE_KEYS[i as usize];
+        if let Err(e) = super::thor_loot::write_rule(key, next) {
+            self.loot_note = e;
+            return;
+        }
+        if let Some(world) = w {
+            let mut host = std::mem::take(&mut world.lua);
+            host.apply_setting(world, "loot-rules", key, next.into());
+            world.lua = host;
+        }
+    }
+
+    /// Loot Rules from its settings file, and Loot Tracker's saved rows, under the pool.
+    fn paint_loot_rest(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        list: [f32; 4],
+        mut cy: f32,
+        row_h: f32,
+    ) -> f32 {
+        self.rule_rows.clear();
+        let scroll = self.scroll;
+        let line = |gu: &mut GameUi, text: &str, y: f32| {
+            let label = fit_label(gu, text, (list[2] - 16.0).max(1.0));
+            gu.companion_text(&label, list[0] + 8.0, y, 0, WHITE);
+        };
+        cy += 8.0;
+        if row_in(list, cy, row_h, scroll) {
+            line(gu, "Loot Rules", list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0);
+        }
+        cy += row_h;
+        if self.rules_installed && self.rules_enabled {
+            for i in 0..4 {
+                if row_in(list, cy, row_h, scroll) {
+                    let y = list[1] + cy - scroll;
+                    let rect = [list[0] + 4.0, y, (list[2] - 8.0).max(1.0), row_h];
+                    let on = if self.rules.get(i) { "On" } else { "Off" };
+                    let label = fit_label(gu, &format!("{}: {on}", super::thor_loot::RULE_LABELS[i]), rect[2] - 8.0);
+                    self.button(gu, rect, &label, Kind::Rule(i as u8));
+                    self.rule_rows.push((i as u8, rect));
+                }
+                cy += row_h + 2.0;
+            }
+        } else {
+            let status =
+                if self.rules_installed { "Loot Rules is turned off." } else { "Loot Rules is not installed." };
+            if row_in(list, cy, row_h, scroll) {
+                line(gu, status, list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0);
+            }
+            cy += row_h;
+            if row_in(list, cy, row_h, scroll) {
+                let y = list[1] + cy - scroll;
+                let rect = [list[0] + 4.0, y, (list[2] * 0.7).max(1.0), row_h];
+                let label = if self.loot_rx.is_some() { "Installing…" } else { super::thor_loot::INSTALL_LABEL };
+                self.button(gu, rect, label, Kind::Rule(4));
+                self.rule_rows.push((4, rect));
+            }
+            cy += row_h + 2.0;
+        }
+        if !self.loot_note.is_empty() && row_in(list, cy, row_h, scroll) {
+            line(gu, &self.loot_note, list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0);
+        }
+        if !self.loot_note.is_empty() {
+            cy += row_h;
+        }
+        cy += 8.0;
+        if row_in(list, cy, row_h, scroll) {
+            line(gu, "Loot Tracker", list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0);
+        }
+        cy += row_h;
+        if !self.tracker_installed {
+            if row_in(list, cy, row_h, scroll) {
+                line(gu, "Loot Tracker is not installed.", list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0);
+            }
+            cy += row_h;
+            return cy;
+        }
+        let drops = w
+            .map(|world| {
+                let saved = super::thor_loot::saved_drops(&world.world_name, &world.name);
+                if !saved.is_empty() {
+                    saved
+                } else {
+                    super::thor_loot::drops_from_lines(&world.lua.window_texts("loot-tracker", "loot"))
+                }
+            })
+            .unwrap_or_default();
+        if drops.is_empty() {
+            if row_in(list, cy, row_h, scroll) {
+                line(gu, "Loot Tracker has no saved drops.", list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0);
+            }
+            cy += row_h;
+            return cy;
+        }
+        for row in &drops {
+            if row_in(list, cy, row_h, scroll) {
+                let y = list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0;
+                line(gu, &format!("{}  {}  {}", row.item, row.from, row.who), y);
+            }
+            cy += row_h;
+        }
+        cy
+    }
+
     /// The pool: icon, name, quantity, time left, the high lot, and ours. A tap opens the item card.
     fn treasure_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let (list, buttons) = super::thor_loot::bar(layout.body, layout.target, layout.gap);
@@ -3965,25 +4177,29 @@ impl Model {
             self.button(gu, *r, &label, Kind::Lot(i as u8));
         }
         let Some(world) = w else {
-            self.page_max = 0.0;
+            gu.parts().0.set_clip(Some(list));
+            let cy = self.paint_loot_rest(gu, None, list, 4.0, layout.target);
+            gu.parts().0.set_clip(None);
+            self.page_max = (cy - list[3]).max(0.0);
+            self.scroll = self.scroll.clamp(0.0, self.page_max);
             return;
         };
         let rows: Vec<super::thor_loot::PoolSlot> =
             world.treasure.iter().enumerate().map(|(i, s)| super::thor_loot::PoolSlot::from_slot(i as u8, s)).collect();
         let shown = super::thor_loot::listed(&rows);
         gu.parts().0.set_clip(Some(list));
-        if shown.is_empty() {
-            gu.companion_text("Nothing in the treasure pool.", list[0] + 8.0, list[1] + 8.0, 0, WHITE);
-            gu.parts().0.set_clip(None);
-            self.page_max = 0.0;
-            self.scroll = 0.0;
-            return;
-        }
         let clock = world.net.stats.clock_ms.load(std::sync::atomic::Ordering::Relaxed);
         let row_h = (layout.target * 1.15).max(28.0);
         let icon = (row_h * 0.72).min(layout.target);
         let scroll = self.scroll;
         let mut cy = 4.0_f32;
+        if shown.is_empty() {
+            if row_in(list, cy, row_h, scroll) {
+                let y = list[1] + cy - scroll + (row_h - 16.0).max(0.0) / 2.0;
+                gu.companion_text("Nothing in the treasure pool.", list[0] + 8.0, y, 0, WHITE);
+            }
+            cy += row_h;
+        }
         let cache = world.item_info.as_deref().map(|c| c as &dyn ItemInfo);
         for slot in &shown {
             if row_in(list, cy, row_h, scroll) {
@@ -4012,6 +4228,7 @@ impl Model {
             }
             cy += row_h + 2.0;
         }
+        cy = self.paint_loot_rest(gu, Some(world), list, cy, row_h);
         gu.parts().0.set_clip(None);
         self.page_max = (cy - list[3]).max(0.0);
         self.scroll = self.scroll.clamp(0.0, self.page_max);
@@ -4079,6 +4296,11 @@ impl Model {
             for &(index, rect) in &self.pool_rows {
                 if rect[2] > 1.0 && rect[3] > 1.0 {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Pool(index), rect });
+                }
+            }
+            for &(id, rect) in &self.rule_rows {
+                if rect[2] > 1.0 && rect[3] > 1.0 {
+                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Rule(id), rect });
                 }
             }
         }
@@ -8426,6 +8648,7 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::QuestStep(id, sub) => 51u64 << 32 | (id as u64) << 8 | sub as u64,
         Wid::Pool(i) => 52 << 16 | i as u64,
         Wid::Loot(i) => 53 << 16 | i as u64,
+        Wid::Rule(i) => 54 << 16 | i as u64,
     }
 }
 
@@ -8488,6 +8711,7 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::QuestStep(id, _) => Kind::QuestOpen(id),
         Wid::Pool(i) => Kind::Pool(i),
         Wid::Loot(i) => Kind::Lot(i),
+        Wid::Rule(i) => Kind::Rule(i),
         _ => return None,
     })
 }

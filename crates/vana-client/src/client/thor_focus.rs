@@ -107,6 +107,8 @@ pub enum Wid {
     Pool(u8),
     /// Lot, Pass, Lot all, Pass all.
     Loot(u8),
+    /// A Loot Rules switch, or 4 for Install loot-rules.
+    Rule(u8),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

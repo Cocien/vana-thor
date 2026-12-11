@@ -930,6 +930,9 @@ fn hash_pool(mut h: u64, w: &super::World) -> u64 {
             h = mix(h, b as u64);
         }
     }
+    h = w.lua.mix_window(h, "loot-tracker", "loot");
+    h = mix(h, super::thor_loot::file_stamp(&super::thor_loot::tracker_character_file(&w.world_name, &w.name)));
+    h = mix(h, super::thor_loot::file_stamp(&super::thor_loot::rules_file()));
     h
 }
 

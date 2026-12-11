@@ -4706,6 +4706,41 @@ impl Host {
         self.settings_changed(id, key, value);
     }
 
+    /// Text lines of one of a mod's windows, for the companion. Gauges are the pool clock, not drops.
+    pub(super) fn window_texts(&self, mod_id: &str, win_id: &str) -> Vec<String> {
+        let Some(vm) = self.vms.iter().find(|v| v.manifest.id == mod_id && v.suspended.is_none()) else {
+            return Vec::new();
+        };
+        let st = vm.st.borrow();
+        let Some(win) = st.windows.iter().find(|w| w.id == win_id) else { return Vec::new() };
+        let mut out = Vec::new();
+        for e in &win.elems {
+            if let window::Elem::Text { text, .. } = e {
+                if !text.is_empty() && out.len() < 24 {
+                    out.push(text.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// Mixes a window's text into `h` without allocating. Other tabs do not call it.
+    pub(super) fn mix_window(&self, mut h: u64, mod_id: &str, win_id: &str) -> u64 {
+        let Some(vm) = self.vms.iter().find(|v| v.manifest.id == mod_id && v.suspended.is_none()) else {
+            return h;
+        };
+        let st = vm.st.borrow();
+        let Some(win) = st.windows.iter().find(|w| w.id == win_id) else { return h };
+        for e in &win.elems {
+            if let window::Elem::Text { text, .. } = e {
+                for b in text.bytes().take(80) {
+                    h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(b as u64);
+                }
+            }
+        }
+        h
+    }
+
     /// A mod's setting changed: told to it in the mod phase, where its handler can read all the game state (the Mods
     /// window changes settings outside it).
     fn settings_changed(&mut self, id: &str, key: &str, value: serde_json::Value) {
