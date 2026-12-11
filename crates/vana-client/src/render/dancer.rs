@@ -378,6 +378,10 @@ pub struct DancerRenderer {
     gpu_mod: Option<(wgpu::ShaderModule, wgpu::PipelineLayout)>,
     gpu_pipes: HashMap<(Blend, bool), wgpu::RenderPipeline>,
     gpu_shadow: Option<wgpu::RenderPipeline>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pending_textures: std::collections::VecDeque<(Texture, Option<super::upload::TexUp>)>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pending_mips: u64,
 }
 
 impl DancerRenderer {
@@ -449,6 +453,8 @@ impl DancerRenderer {
             gpu_mod: None,
             gpu_pipes: HashMap::new(),
             gpu_shadow: None,
+            pending_textures: std::collections::VecDeque::new(),
+            pending_mips: 0,
         }
     }
 
@@ -480,6 +486,31 @@ impl DancerRenderer {
         }
         gpu.flush_mips();
         self.tex_groups.clear();
+    }
+
+    /// Starts streaming `textures` across frames under the upload budget (Android Creator).
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn start_textures(&mut self, textures: &[Texture]) {
+        self.pending_textures = textures.iter().cloned().map(|t| (t, None)).collect();
+        self.pending_mips = 0;
+    }
+
+    /// Advances queued dancer texture uploads and mip generation; returns true once all textures and mips are ready.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn step_textures(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder) -> bool {
+        while gpu.upload_room() > 0
+            && let Some((t, up)) = self.pending_textures.front_mut()
+        {
+            let up = up.get_or_insert_with(|| super::upload::TexUp::new(gpu, t, false));
+            let Some(seq) = up.step(gpu, t, false) else { break };
+            let view = up.texture.create_view(&Default::default());
+            let (t, _) = self.pending_textures.pop_front().unwrap();
+            self.views.insert(t.name, view);
+            self.pending_mips = self.pending_mips.max(seq);
+            self.tex_groups.clear();
+        }
+        gpu.run_mips(encoder, super::MIP_BUDGET);
+        self.pending_textures.is_empty() && gpu.mips_done() >= self.pending_mips
     }
 
     fn tex_group(&mut self, gpu: &Gpu, key: &TexKey) {

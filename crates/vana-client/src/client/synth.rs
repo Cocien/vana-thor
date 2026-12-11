@@ -394,10 +394,9 @@ fn complete(s: &Win) -> bool {
 }
 
 /// FUN_101e1a70: cmb0.dat (newest) .. cmb9.dat, version 1, 0x20 bytes each; an unreadable or invalid one is skipped,
-/// the others appended in order (with the dedupe).
-pub fn load_history(w: &mut World, dir: &std::path::Path) {
-    w.synth.loaded = true;
-    w.synth.history.clear();
+/// the others appended in order (with the dedupe). Reads without touching `World`.
+pub fn read_history(dir: &std::path::Path) -> Vec<Record> {
+    let mut history = Vec::new();
     for n in 0..10 {
         let Some(b) = super::macros::read_file(&dir.join(format!("cmb{n}.dat")), 1) else { continue };
         if b.len() < 0x20 || u32::from_le_bytes([b[0x1c], b[0x1d], b[0x1e], b[0x1f]]) == 0 {
@@ -411,20 +410,18 @@ pub fn load_history(w: &mut World, dir: &std::path::Path) {
             crystal: u16_at(8),
             materials: std::array::from_fn(|i| u16_at(0xa + 2 * i)),
         };
-        if !w.synth.history.iter().any(|x| x.crystal & 0x7fff == r.crystal & 0x7fff && x.materials == r.materials)
-            && w.synth.history.len() < 10
+        if !history.iter().any(|x: &Record| x.crystal & 0x7fff == r.crystal & 0x7fff && x.materials == r.materials)
+            && history.len() < 10
         {
-            w.synth.history.push(r);
+            history.push(r);
         }
     }
+    history
 }
 
 /// FUN_101e1ae0 (on every s2c 0x00B and at teardown): record i to cmb{i}.dat, state 2, valid 1.
-pub fn save_history(w: &World, dir: &std::path::Path) {
-    if !w.synth.loaded {
-        return;
-    }
-    for (n, r) in w.synth.history.iter().enumerate() {
+pub fn save_history_records(history: &[Record], dir: &std::path::Path) {
+    for (n, r) in history.iter().enumerate() {
         let mut b = vec![0u8; 0x20];
         b[0] = 2;
         (b[4], b[5]) = (r.result, r.grade as u8);

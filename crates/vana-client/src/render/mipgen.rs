@@ -311,10 +311,53 @@ struct Job {
 }
 
 #[derive(Default)]
+struct Scratch {
+    pix: Option<(wgpu::Buffer, u64)>,
+    stats: Option<(wgpu::Buffer, u64)>,
+    out: Option<(wgpu::Buffer, u64)>,
+    init_255: Option<wgpu::Buffer>,
+}
+
+impl Scratch {
+    fn ensure_buf(
+        slot: &mut Option<(wgpu::Buffer, u64)>,
+        device: &wgpu::Device,
+        label: &str,
+        needed: u64,
+        usage: wgpu::BufferUsages,
+    ) -> wgpu::Buffer {
+        let needed = needed.max(4);
+        if slot.as_ref().is_none_or(|(_, cap)| *cap < needed) {
+            let size = needed.next_power_of_two();
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            });
+            *slot = Some((buf, size));
+        }
+        slot.as_ref().unwrap().0.clone()
+    }
+
+    fn init_255(&mut self, device: &wgpu::Device) -> &wgpu::Buffer {
+        use wgpu::util::DeviceExt;
+        self.init_255.get_or_insert_with(|| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("mip stats init"),
+                contents: &255u32.to_le_bytes(),
+                usage: wgpu::BufferUsages::COPY_SRC,
+            })
+        })
+    }
+}
+
+#[derive(Default)]
 pub struct MipGen {
     jobs: VecDeque<Job>,
     queued: u64,
     done: u64,
+    scratch: Scratch,
 }
 
 impl MipGen {
@@ -341,6 +384,7 @@ impl MipGen {
     /// Records queued jobs into `encoder` until `budget` level-0 texels are used (at least one job).
     pub fn run(&mut self, device: &wgpu::Device, pipes: &Pipes, encoder: &mut wgpu::CommandEncoder, budget: u64) {
         let mut used = 0u64;
+        let mut batch = Vec::new();
         while let Some(job) = self.jobs.front() {
             let cost = job.w as u64 * job.h as u64;
             if used > 0 && used + cost > budget {
@@ -348,17 +392,29 @@ impl MipGen {
             }
             used += cost;
             let job = self.jobs.pop_front().unwrap();
-            record(device, pipes, encoder, &job);
             self.done = job.seq;
+            batch.push(job);
         }
-        if used > 0 {
-            crate::client::perf::note(|| format!("mips {used} texels, {} jobs left", self.jobs.len()));
+        if batch.is_empty() {
+            return;
         }
+        record_batch(device, pipes, encoder, &mut self.scratch, &batch);
+        crate::client::perf::note(|| format!("mips {used} texels, {} jobs left", self.jobs.len()));
     }
 }
 
-fn record(device: &wgpu::Device, pipes: &Pipes, encoder: &mut wgpu::CommandEncoder, job: &Job) {
-    use wgpu::util::DeviceExt;
+struct JobPlan {
+    n: usize,
+    block: u32,
+    pix_bytes: u64,
+    stats_bytes: u64,
+    out_bytes: u64,
+    out_off: Vec<u64>,
+    rows: Vec<(u32, u32)>,
+    params_words: Vec<u32>,
+}
+
+fn plan_job(job: &Job) -> JobPlan {
     let n = job.levels as usize;
     let size = |k: usize| ((job.w >> k).max(1), (job.h >> k).max(1));
     let block = match job.kind {
@@ -366,7 +422,6 @@ fn record(device: &wgpu::Device, pipes: &Pipes, encoder: &mut wgpu::CommandEncod
         Kind::Bc2 => 16,
         Kind::Rgba => 0,
     };
-    // Scratch texels of levels 1.. and the encoded levels, rows 256-byte aligned for the copies.
     let mut pix_off = vec![0u32; n];
     let mut out_off = vec![0u64; n];
     let mut rows = vec![(0u32, 0u32); n];
@@ -382,7 +437,7 @@ fn record(device: &wgpu::Device, pipes: &Pipes, encoder: &mut wgpu::CommandEncod
         out_bytes += (row * count) as u64;
         out_bytes = out_bytes.div_ceil(256) * 256;
     }
-    let mut params = vec![0u32; n * PARAM_STRIDE as usize / 4];
+    let mut params_words = vec![0u32; n * PARAM_STRIDE as usize / 4];
     for k in 0..n {
         let (w, h) = size(k);
         let (sw, sh) = if k == 0 { (w, h) } else { size(k - 1) };
@@ -401,33 +456,92 @@ fn record(device: &wgpu::Device, pipes: &Pipes, encoder: &mut wgpu::CommandEncod
             job.w * job.h,
             job.lin as u32,
         ];
-        params[k * PARAM_STRIDE as usize / 4..][..PARAM_WORDS].copy_from_slice(&p);
+        params_words[k * PARAM_STRIDE as usize / 4..][..PARAM_WORDS].copy_from_slice(&p);
     }
-    let mut stats = vec![0u32; 2 + n * 257];
-    stats[1] = 255;
+    JobPlan {
+        n,
+        block,
+        pix_bytes: (pix_words.max(1) * 4) as u64,
+        stats_bytes: ((2 + n * 257) * 4) as u64,
+        out_bytes: out_bytes.max(4),
+        out_off,
+        rows,
+        params_words,
+    }
+}
+
+fn record_batch(
+    device: &wgpu::Device,
+    pipes: &Pipes,
+    encoder: &mut wgpu::CommandEncoder,
+    scratch: &mut Scratch,
+    batch: &[Job],
+) {
+    use wgpu::util::DeviceExt;
+    let plans: Vec<JobPlan> = batch.iter().map(plan_job).collect();
+    let max_pix = plans.iter().map(|p| p.pix_bytes).max().unwrap_or(4);
+    let max_stats = plans.iter().map(|p| p.stats_bytes).max().unwrap_or(4);
+    let max_out = plans.iter().map(|p| p.out_bytes).max().unwrap_or(4);
+
     let storage = wgpu::BufferUsages::STORAGE;
-    let pix = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("mip texels"),
-        size: (pix_words.max(1) * 4) as u64,
-        usage: storage,
-        mapped_at_creation: false,
-    });
-    let stats = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("mip stats"),
-        contents: bytemuck::cast_slice(&stats),
-        usage: storage,
-    });
-    let out = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("mip levels"),
-        size: out_bytes.max(4),
-        usage: storage | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-        label: Some("mip params"),
-        contents: bytemuck::cast_slice(&params),
-        usage: wgpu::BufferUsages::UNIFORM,
-    });
+    let pix = Scratch::ensure_buf(&mut scratch.pix, device, "mip texels", max_pix, storage);
+    let stats =
+        Scratch::ensure_buf(&mut scratch.stats, device, "mip stats", max_stats, storage | wgpu::BufferUsages::COPY_DST);
+    let out =
+        Scratch::ensure_buf(&mut scratch.out, device, "mip levels", max_out, storage | wgpu::BufferUsages::COPY_SRC);
+    let init_255 = scratch.init_255(device).clone();
+
+    // Chunk uniform parameter buffers at 64 KiB (256 slots) so every backend's uniform binding limit is respected.
+    const MAX_SLOTS: usize = 256;
+    let mut start = 0;
+    while start < batch.len() {
+        let mut slots = 0usize;
+        let mut end = start;
+        while end < batch.len() && (end == start || slots + plans[end].n <= MAX_SLOTS) {
+            slots += plans[end].n;
+            end += 1;
+        }
+        let mut packed = Vec::with_capacity(slots * PARAM_STRIDE as usize / 4);
+        let mut slot_offsets = Vec::with_capacity(end - start);
+        let mut cur_slot = 0u64;
+        for plan in &plans[start..end] {
+            slot_offsets.push(cur_slot * PARAM_STRIDE);
+            packed.extend_from_slice(&plan.params_words);
+            cur_slot += plan.n as u64;
+        }
+        let params = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("mip params"),
+            contents: bytemuck::cast_slice(&packed),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        for ((job, plan), &param_offset) in batch[start..end].iter().zip(&plans[start..end]).zip(&slot_offsets) {
+            record_one(device, pipes, encoder, job, plan, &pix, &stats, &out, &init_255, &params, param_offset);
+        }
+        start = end;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_one(
+    device: &wgpu::Device,
+    pipes: &Pipes,
+    encoder: &mut wgpu::CommandEncoder,
+    job: &Job,
+    plan: &JobPlan,
+    pix: &wgpu::Buffer,
+    stats: &wgpu::Buffer,
+    out: &wgpu::Buffer,
+    init_255: &wgpu::Buffer,
+    params: &wgpu::Buffer,
+    param_offset: u64,
+) {
+    let n = plan.n;
+    let block = plan.block;
+    let size = |k: usize| ((job.w >> k).max(1), (job.h >> k).max(1));
+
+    encoder.clear_buffer(stats, 0, Some(plan.stats_bytes));
+    encoder.copy_buffer_to_buffer(init_255, 0, stats, 4, 4);
+
     let view0 = job.texture.create_view(&wgpu::TextureViewDescriptor {
         base_mip_level: 0,
         mip_level_count: Some(1),
@@ -444,8 +558,8 @@ fn record(device: &wgpu::Device, pipes: &Pipes, encoder: &mut wgpu::CommandEncod
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: &params,
-                    offset: 0,
+                    buffer: params,
+                    offset: param_offset,
                     size: wgpu::BufferSize::new((PARAM_WORDS * 4) as u64),
                 }),
             },
@@ -479,11 +593,11 @@ fn record(device: &wgpu::Device, pipes: &Pipes, encoder: &mut wgpu::CommandEncod
         };
         encoder.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
-                buffer: &out,
+                buffer: out,
                 layout: wgpu::TexelCopyBufferLayout {
-                    offset: out_off[k],
-                    bytes_per_row: Some(rows[k].0),
-                    rows_per_image: Some(rows[k].1),
+                    offset: plan.out_off[k],
+                    bytes_per_row: Some(plan.rows[k].0),
+                    rows_per_image: Some(plan.rows[k].1),
                 },
             },
             wgpu::TexelCopyTextureInfo {
