@@ -10,6 +10,7 @@ local ghost = require("src.ghost")
 local chooser = require("src.chooser")
 local mode = require("src.mode")
 local pad = require("src.pad")
+local companion = require("src.companion")
 
 local ok, err, bad = data.init({
   read = fs.read,
@@ -100,6 +101,22 @@ mods.provide("import_macros", function(job, entries, shared)
   local added, skipped, why, dropped = data.import_entries(job, entries, shared == true)
   if added > 0 then changed() end
   return added, skipped, why, dropped
+end)
+
+-- The companion's Crossbar tab. pad_slots is what the tab draws (a pair's old layout included). pad_put sets or
+-- clears one slot through the same save as the manager. pad_held is the layer a trigger will actually fire.
+mods.provide("pad_slots", function(main, sub)
+  if type(main) ~= "string" then return nil, "a job is three letters" end
+  return companion.slots(main, sub)
+end)
+mods.provide("pad_put", function(main, sub, index, value)
+  local ok, why = companion.put(main, sub, index, value)
+  if ok then changed() end
+  return ok and true or nil, why
+end)
+mods.provide("pad_held", function()
+  if settings.get("on") ~= true or not mode.is_pad() then return nil end
+  return pad.held()
 end)
 
 local detect

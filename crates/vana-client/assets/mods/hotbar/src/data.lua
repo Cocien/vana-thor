@@ -35,6 +35,14 @@ local STICKY_FILE = "sticky.json"
 local deps = nil
 local db = {}
 local sticky = { library = {} }
+-- Bumped on a load or a successful save, so a caller can see an edit that did not change the file's size.
+local rev = 0
+-- Set when the last load could not read a file. The live file is left in place.
+local fault_why, fault_file = nil, nil
+
+function M.rev() return rev end
+
+function M.fault() return fault_why, fault_file end
 
 local function is_table(v) return type(v) == "table" end
 local function key(n) return tostring(n) end
@@ -103,17 +111,20 @@ function M.init(d)
   return M.load()
 end
 
--- A file's table, {} when missing or blank; nil and why when unreadable (a copy kept as <file>.bad).
+-- A file's table, {} when missing or blank; nil and why when it is not JSON. A copy is kept as <file>.bad
+-- when that name is free. The live file is not renamed, and an older .bad is not overwritten.
 local function read_json(file, raw)
   if not raw or raw:match("^%s*$") then return {} end
   local ok, parsed = pcall(deps.decode, raw)
   if ok and is_table(parsed) then return parsed end
-  pcall(deps.write, file .. ".bad", raw)
+  local aside = file .. ".bad"
+  if not deps.read(aside) then pcall(deps.write, aside, raw) end
   return nil, tostring(parsed)
 end
 
 -- Returns true, or false, why and the file that failed.
 function M.load()
+  fault_why, fault_file = nil, nil
   local raw = deps.read(FILE)
   if not raw and FILE ~= LEGACY then raw = deps.read(LEGACY) end
   local parsed, why = read_json(FILE, raw)
@@ -121,8 +132,15 @@ function M.load()
   local st, swhy = read_json(STICKY_FILE, deps.read(STICKY_FILE))
   sticky = st or {}
   if not is_table(sticky.library) then sticky.library = {} end
-  if not parsed then return false, why, FILE end
-  if not st then return false, swhy, STICKY_FILE end
+  rev = rev + 1
+  if not parsed then
+    fault_why, fault_file = why, FILE
+    return false, why, FILE
+  end
+  if not st then
+    fault_why, fault_file = swhy, STICKY_FILE
+    return false, swhy, STICKY_FILE
+  end
   return true
 end
 
@@ -142,7 +160,11 @@ local function write(file, t)
   return ok, err
 end
 
-function M.save() return write(FILE, db) end
+function M.save()
+  local ok, err = write(FILE, db)
+  if ok then rev = rev + 1 end
+  return ok, err
+end
 
 local function save_sticky() return write(STICKY_FILE, sticky) end
 
@@ -942,6 +964,29 @@ end
 function M.pad_clear(main, sub, side, button)
   pad_put(main, sub, side, button, nil)
   M.save()
+end
+
+-- Puts one crossbar slot through the pair's own set (an old layout is copied across on first use) and saves.
+-- nil clears. A reference stays a reference. Anything else is copied. A file that could not be read is left alone.
+function M.pad_place(main, sub, side, button, macro)
+  if fault_why then return nil, fault_why end
+  if macro == nil then
+    pad_put(main, sub, side, button, nil)
+  elseif macro.ref ~= nil then
+    pad_put(main, sub, side, button, { ref = tostring(macro.ref) })
+  else
+    local lines = {}
+    for _, l in ipairs(macro.lines or {}) do
+      l = trim(tostring(l))
+      if l ~= "" then lines[#lines + 1] = l end
+    end
+    local m = { name = trim(macro.name), lines = lines }
+    if trim(macro.label) ~= "" then m.label = trim(macro.label) end
+    pad_put(main, sub, side, button, m)
+  end
+  local ok, err = M.save()
+  if not ok then return nil, tostring(err) end
+  return true
 end
 
 function M.pad_swap(main, sub, s1, b1, s2, b2)
