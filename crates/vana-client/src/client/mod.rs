@@ -249,6 +249,7 @@ impl Task {
             Task::Actions(_) => "actions",
             Task::Furniture(_) => "furniture",
             Task::Ship(_) => "ship",
+            Task::ZoneUserLoaded { .. } => "zone user",
             Task::NameChecked(_) => "name check",
             Task::Created(_) => "created",
             Task::TwoFa(_) => "two-factor",
@@ -272,6 +273,7 @@ struct GameDataWarmDone {
 struct GameDataLoaded {
     index: Arc<DatIndex>,
     keys_table: Arc<zone::Keys>,
+    codec: std::result::Result<crate::net::map::compress::Codec, String>,
     knock_table: Option<[[f32; 3]; 8]>,
     search_words: Option<Arc<crate::dat::tables::SearchWords>>,
     blu_data: Arc<crate::dat::blumagic::BluData>,
@@ -285,6 +287,7 @@ fn read_game_data(ffxi_dir: &std::path::Path) -> Result<GameDataLoaded> {
     let index = Arc::new(DatIndex::open(ffxi_dir)?);
     let ffximain = std::fs::read(crate::dat::ffximain(ffxi_dir))?;
     let keys_table = Arc::new(zone::Keys::from_ffximain(&ffximain)?);
+    let codec = crate::net::map::compress::Codec::from_ffximain(&ffximain).map_err(|e| format!("{e:#}"));
     let knock_table = crate::dat::tables::knockback(&ffximain).ok();
     let search_words = crate::dat::tables::search_words(&ffximain).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
     let lang = crate::dat::lang::files() as u8;
@@ -298,6 +301,7 @@ fn read_game_data(ffxi_dir: &std::path::Path) -> Result<GameDataLoaded> {
     Ok(GameDataLoaded {
         index,
         keys_table,
+        codec,
         knock_table,
         search_words,
         blu_data,
@@ -306,6 +310,61 @@ fn read_game_data(ffxi_dir: &std::path::Path) -> Result<GameDataLoaded> {
         msg_files,
         ffximain,
     })
+}
+
+enum UserIoJob {
+    SaveMacros {
+        macros: macros::Macros,
+        mon: bool,
+    },
+    SaveLogout {
+        dir: std::path::PathBuf,
+        synth: Option<Vec<synth::Record>>,
+        partyreq: Option<Vec<(String, u32)>>,
+        macros: Option<(macros::Macros, bool)>,
+    },
+    LoadZoneUser {
+        generation: u64,
+        ffxi_dir: std::path::PathBuf,
+        content_id: u32,
+        battle: Option<Arc<crate::dat::battle::BattleText>>,
+        need_synth: bool,
+        need_partyreq: bool,
+    },
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+fn run_user_io(rx: std::sync::mpsc::Receiver<UserIoJob>, tasks_tx: std::sync::mpsc::Sender<Task>) {
+    while let Ok(job) = rx.recv() {
+        match job {
+            UserIoJob::SaveMacros { macros, mon } => macros.save(mon),
+            UserIoJob::SaveLogout { dir, synth, partyreq, macros } => {
+                if let Some(h) = synth {
+                    synth::save_history_records(&h, &dir);
+                }
+                if let Some(recs) = partyreq {
+                    partyreq::save_recs(&recs, &dir);
+                }
+                if let Some((m, mon)) = macros {
+                    m.save(mon);
+                }
+            }
+            UserIoJob::LoadZoneUser { generation, ffxi_dir, content_id, battle, need_synth, need_partyreq } => {
+                let macros = macros::Macros::load(
+                    &ffxi_dir,
+                    content_id,
+                    Box::new(move |id| battle.as_ref().and_then(|b| b.group9(id))),
+                );
+                let dir = macros.dir();
+                let synth = need_synth.then(|| synth::read_history(dir));
+                let partyreq = need_partyreq.then(|| partyreq::read_recs(dir));
+                let _ = tasks_tx.send(Task::ZoneUserLoaded { generation, macros, synth, partyreq });
+            }
+            UserIoJob::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
 }
 
 struct TrustReply {
@@ -369,6 +428,13 @@ enum Task {
     Furniture(Result<furniture::Loaded>),
     /// A ship's model (client/ships.rs).
     Ship(Result<ships::Loaded>),
+    /// Per-character USER/ files loaded on the serialized user-I/O worker after ZoneIn.
+    ZoneUserLoaded {
+        generation: u64,
+        macros: macros::Macros,
+        synth: Option<Vec<synth::Record>>,
+        partyreq: Option<Vec<(String, u32)>>,
+    },
     /// Android: `DatIndex` and FFXiMain tables off the UI thread (client startup).
     #[cfg(target_os = "android")]
     GameDataWarm(GameDataWarmDone),
@@ -8298,6 +8364,7 @@ type ZoneData = (
     Option<crate::dat::weather::ZoneWeather>,
     Arc<crate::render::ZoneGeometry>,
     ZoneEffects,
+    HashMap<u32, String>,
 );
 
 /// Reads and builds a zone (on a loader thread): `bump` config 0017's bump maps, `need_global` DAT 0's effects too.
@@ -8329,7 +8396,8 @@ fn load_zone_data(
             l.prewarm(keys);
             l
         });
-    Ok((scene, ground, weather, geometry, (zone_fx, global)))
+    let names = npc_names(index, zone_id);
+    Ok((scene, ground, weather, geometry, (zone_fx, global), names))
 }
 
 /// Event ops 0x34 / 0x35 (FUN_100b3df0 / FUN_100b3ed0 -> FUN_10184380): another area's scene, collision, effects
@@ -8358,6 +8426,8 @@ struct World {
     /// float target while it is on. Fixed for the session, as the effects' and the zones' pipelines are made for that
     /// target; the row's change shows from the next log-in.
     tone_mapping: u32,
+    /// Zone geometry and textures waiting for `PipeCache::zone_ready` before creating `ZoneRenderer`.
+    pending_zone_gpu: Option<(Arc<crate::render::ZoneGeometry>, Vec<crate::dat::zone::Texture>, wgpu::TextureFormat)>,
     /// The zone number (NPC names, events, dialogue) and the scene drawn: its map number (the Mog House's in one,
     /// LAB_100facf0), and the scene loading.
     zone: Option<u16>,
@@ -8383,6 +8453,7 @@ struct World {
     gauge_last: Option<Instant>,
     /// The macro files and runner (client/macros.rs), loaded at each zone-in.
     macros: Option<macros::Macros>,
+    zone_user_gen: u64,
     /// The macro palette controller (DAT_1066279c): +0xc open (0, 1 Ctrl, 2 Alt), +0xd pending, +0x10 the hold's
     /// second, each palette's cursor cell.
     palette: (u8, u8, u64, [usize; 2]),
@@ -9838,6 +9909,8 @@ pub struct App {
     /// The same of game_dir's files, which sound plays from: title music and lobycwin's tracks (FUN_1023ae80).
     music_installed: u32,
     keys_table: Option<Arc<zone::Keys>>,
+    codec: Option<crate::net::map::compress::Codec>,
+    user_io_tx: Option<std::sync::mpsc::Sender<UserIoJob>>,
     knock_table: Option<[[f32; 3]; 8]>,
     search_words: Option<Arc<crate::dat::tables::SearchWords>>,
     blu_data: Option<Arc<crate::dat::blumagic::BluData>>,
@@ -10246,6 +10319,8 @@ impl App {
             installed,
             music_installed: installed,
             keys_table: None,
+            codec: None,
+            user_io_tx: None,
             knock_table: None,
             search_words: None,
             blu_data: None,
@@ -10926,11 +11001,23 @@ impl App {
         });
     }
 
-    /// What --quit waits for: the script run to its end, else the --screenshot shot.
+    fn user_io_sender<'a>(
+        slot: &'a mut Option<std::sync::mpsc::Sender<UserIoJob>>,
+        tasks_tx: &std::sync::mpsc::Sender<Task>,
+    ) -> &'a std::sync::mpsc::Sender<UserIoJob> {
+        if slot.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tasks_tx = tasks_tx.clone();
+            let _ = std::thread::Builder::new().name("user-io".into()).spawn(move || run_user_io(rx, tasks_tx));
+            *slot = Some(tx);
+        }
+        slot.as_ref().unwrap()
+    }
 
     fn apply_game_data(&mut self, g: GameDataLoaded) {
         self.index = Some(g.index);
         self.keys_table = Some(g.keys_table);
+        self.codec = g.codec.map_err(|e| log::warn!("ffximain codec: {e}")).ok();
         self.knock_table = g.knock_table;
         self.search_words = g.search_words;
         self.blu_data = Some(g.blu_data);
@@ -10960,6 +11047,7 @@ impl App {
             let _ = tx.send(Task::GameDataWarm(GameDataWarmDone { generation: warm_gen, dir, result }));
         });
     }
+    /// What --quit waits for: the script run to its end, else the --screenshot shot.
     fn drive_done(&self) -> bool {
         self.drive.input.as_ref().map_or(self.drive.shot_taken, |s| s.finished())
     }
@@ -10970,6 +11058,7 @@ impl App {
         if self.index.as_ref().is_some_and(|i| i.root() != self.cfg.ffxi_dir()) {
             log::info!("game files: {}", self.cfg.ffxi_dir().display());
             self.index = None;
+            self.codec = None;
             self.name_tables = None;
         }
         if self.index.is_none() {
@@ -10997,6 +11086,9 @@ impl App {
                 // The expansions these files hold (character select, the creator, the world).
                 self.installed = crate::dat::installed(&dir);
                 self.keys_table = Some(keys);
+                self.codec = crate::net::map::compress::Codec::from_ffximain(&dll)
+                    .map_err(|e| log::warn!("ffximain codec: {e:#}"))
+                    .ok();
                 self.knock_table = crate::dat::tables::knockback(&dll).ok();
                 self.search_words =
                     crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
@@ -11347,6 +11439,21 @@ impl App {
                 (Err(e), _) => log::warn!("ship: {e:#}"),
                 _ => {}
             },
+            Task::ZoneUserLoaded { generation, macros, synth, partyreq } => {
+                if let Phase::World(world) = &mut self.phase
+                    && world.zone_user_gen == generation
+                {
+                    world.macros = Some(macros);
+                    if let Some(h) = synth {
+                        world.synth.loaded = true;
+                        world.synth.history = h;
+                    }
+                    if let Some(r) = partyreq {
+                        world.partyreq.loaded = true;
+                        world.partyreq.recs = r;
+                    }
+                }
+            }
             Task::Battle(res) => match (res, &mut self.phase) {
                 (Ok(b), Phase::World(w)) => {
                     w.battle = Some(Arc::new(b));
@@ -11535,9 +11642,22 @@ impl App {
                 if let Err(e) = self.game_data() {
                     log::warn!("game files: {e:#}");
                 }
-                match crate::net::map::compress::Codec::from_ffximain(
-                    &std::fs::read(crate::dat::ffximain(&self.cfg.ffxi_dir())).unwrap_or_default(),
-                ) {
+                let codec_res = match self.codec.clone() {
+                    Some(c) => Ok(c),
+                    None => {
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            crate::net::map::compress::Codec::from_ffximain(
+                                &std::fs::read(crate::dat::ffximain(&self.cfg.ffxi_dir())).unwrap_or_default(),
+                            )
+                        }
+                        #[cfg(target_os = "android")]
+                        {
+                            Err(anyhow::anyhow!("no compression table in FFXiMain.dll"))
+                        }
+                    }
+                };
+                match codec_res {
                     Ok(codec) => {
                         let net = net::spawn(login.clone(), self.cfg.username.clone(), codec, self.cfg.gm_window);
                         self.status = format!("Connecting to {}:{}...", login.map.0, login.map.1);
@@ -11569,6 +11689,7 @@ impl App {
                             features,
                             net,
                             zone: None,
+                            pending_zone_gpu: None,
                             loading: None,
                             renderer: None,
                             frame: WorldFrame::default(),
@@ -11871,6 +11992,7 @@ impl App {
                             gauge_last: None,
                             party_asked: false,
                             macros: None,
+                            zone_user_gen: 0,
                             palette: (0, 0, 0, [0, 0]),
                             pad_palette: false,
                             pad_hold: 0,
@@ -12557,8 +12679,8 @@ impl App {
             return self.zone_loaded(zone_id, map_no, result, None);
         }
         match (result, &self.gfx) {
-            (Ok((mut scene, ground, weather, geometry, fx)), Some(gfx)) => {
-                let names = scene.textures.iter().map(|t| t.name.clone()).collect();
+            (Ok((mut scene, ground, weather, geometry, fx, names)), Some(gfx)) => {
+                let tex_names = scene.textures.iter().map(|t| t.name.clone()).collect();
                 let r = ZoneRenderer::streamed(
                     &gfx.gpu,
                     geometry.clone(),
@@ -12566,7 +12688,8 @@ impl App {
                     crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format),
                 );
                 log::info!("preload: zone {zone_id} loaded in {ms:.0} ms; streaming to the GPU");
-                p.ready = Some(preload::Ready { data: (scene, ground, weather, geometry, fx), gpu: (r, names) });
+                p.ready =
+                    Some(preload::Ready { data: (scene, ground, weather, geometry, fx, names), gpu: (r, tex_names) });
             }
             (Err(e), _) => {
                 log::warn!("preload: zone {zone_id}: {e:#}");
@@ -12590,7 +12713,7 @@ impl App {
         (world.ships, world.ship_jobs) = (Default::default(), Vec::new());
         world.area = AreaSwitch::default();
         match result {
-            Ok((mut scene, ground, weather, geometry, (zone_fx, global_fx))) => {
+            Ok((mut scene, ground, weather, geometry, (zone_fx, global_fx), zone_npc_names)) => {
                 let asked = world.sub.asked.take();
                 let names = match &pre {
                     Some((_, names)) => names.clone(),
@@ -12635,16 +12758,17 @@ impl App {
                 world.voyage.set_path(&scene.paths);
                 // Its geometry and textures go up over the next frames; the indicator stays until then.
                 if let Some(gfx) = &self.gfx {
+                    let fmt = crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format);
                     world.effects.reg.light_keys = geometry.light_keys.clone();
-                    world.renderer = Some(match pre {
-                        Some((r, _)) => r,
-                        None => ZoneRenderer::streamed(
-                            &gfx.gpu,
-                            geometry,
-                            std::mem::take(&mut scene.textures),
-                            crate::render::tonemap::world_format(world.tone_mapping, gfx.config.format),
-                        ),
-                    });
+                    if let Some((r, _)) = pre {
+                        world.renderer = Some(r);
+                    } else if gfx.gpu.pipes.zone_ready(fmt) {
+                        world.renderer =
+                            Some(ZoneRenderer::streamed(&gfx.gpu, geometry, std::mem::take(&mut scene.textures), fmt));
+                    } else {
+                        gfx.gpu.pipes.ensure_warm(fmt);
+                        world.pending_zone_gpu = Some((geometry, std::mem::take(&mut scene.textures), fmt));
+                    }
                     world.zone_uploading = Some(Instant::now());
                 }
                 world.ground = Some(ground);
@@ -12653,7 +12777,7 @@ impl App {
                 let old_zone = world.zone.replace(zone_id);
                 world.lua.raise("zone_change", vec![zone_id.into(), old_zone.into()]);
                 world.scene = Some(map_no);
-                world.npc_names = world.index.as_ref().map(|i| npc_names(i, zone_id)).unwrap_or_default();
+                world.npc_names = zone_npc_names;
                 // An NPC that came before the list has the fallback name (retail reads the list before any packet).
                 for (id, e) in world.entities.iter_mut().filter(|(_, e)| e.index < 0x700 && e.name == "NPC") {
                     if let Some(n) = world.npc_names.get(id) {
@@ -12904,6 +13028,7 @@ impl App {
         let mut took: Option<(u16, u16, preload::Ready, Instant)> = None;
         // The coming frame's time, as `frame_clock` measures it after this.
         let ready_dt = self.frame_dt();
+        let _ = Self::user_io_sender(&mut self.user_io_tx, &self.tasks_tx);
         let Phase::World(world) = &mut self.phase else { return };
         world.net.stats.rate_ms.store(self.cfg.send_interval, std::sync::atomic::Ordering::Relaxed);
         world.net.stats.gm_window.store(self.cfg.gm_window, std::sync::atomic::Ordering::Relaxed);
@@ -12954,7 +13079,10 @@ impl App {
                     if let Some(mut m) = world.macros.take() {
                         m.mix.merge(&world.spells_known);
                         m.aix.merge(&monstrosity::ability_bits(world).unwrap_or_else(|| world.commands_known.clone()));
-                        m.save(monstrosity::active(world));
+                        let mon = monstrosity::active(world);
+                        if let Some(io) = &self.user_io_tx {
+                            let _ = io.send(UserIoJob::SaveMacros { macros: m, mon });
+                        }
                     }
                     self.status = "Zoning...".into();
                     // Its zone-in can come in the same drain, so the hold starts here, not from zoning_since.
@@ -13083,26 +13211,27 @@ impl App {
                     world.helpdesk = None;
                     world.macroedit = None;
                     // Field entry reads every macro file (FUN_101ba030); LSB's content id is the character id.
-                    let bt = world.battle.clone();
-                    world.macros = Some(macros::Macros::load(
-                        &self.cfg.ffxi_dir(),
-                        world.my_id,
-                        Box::new(move |id| bt.as_ref().and_then(|b| b.group9(id))),
-                    ));
-                    if world.equipsets.is_none()
-                        && let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf())
-                    {
-                        world.equipsets = Some(equipsets::EquipSets::new(dir));
+                    // Run on the serialized user-I/O worker so any Zoning SaveMacros finishes before loading.
+                    let ffxi_dir = self.cfg.ffxi_dir();
+                    let user_dir = ffxi_dir.join("USER").join(format!("{:x}", world.my_id));
+                    if world.equipsets.is_none() {
+                        world.equipsets = Some(equipsets::EquipSets::new(user_dir));
                     }
-                    if !world.synth.loaded
-                        && let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf())
-                    {
-                        synth::load_history(world, &dir);
-                    }
-                    if !world.partyreq.loaded
-                        && let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf())
-                    {
-                        partyreq::load(world, &dir);
+                    world.zone_user_gen = world.zone_user_gen.wrapping_add(1);
+                    let generation = world.zone_user_gen;
+                    let content_id = world.my_id;
+                    let battle = world.battle.clone();
+                    let need_synth = !world.synth.loaded;
+                    let need_partyreq = !world.partyreq.loaded;
+                    if let Some(io) = &self.user_io_tx {
+                        let _ = io.send(UserIoJob::LoadZoneUser {
+                            generation,
+                            ffxi_dir,
+                            content_id,
+                            battle,
+                            need_synth,
+                            need_partyreq,
+                        });
                     }
                     // Any game-state change shows the UI again.
                     world.ui_hidden = false;
@@ -13695,19 +13824,33 @@ impl App {
                 NetEvent::Logout { state } => {
                     log::info!("logged out of the zone (0x00B state {state})");
                     world.chat.filter = None;
-                    if let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf()) {
-                        synth::save_history(world, &dir);
-                        partyreq::save(world, &dir);
-                    }
-                    if let Some(mut m) = world.macros.take() {
+                    let dir = world
+                        .macros
+                        .as_ref()
+                        .map(|m| m.dir().to_path_buf())
+                        .unwrap_or_else(|| self.cfg.ffxi_dir().join("USER").join(format!("{:x}", world.my_id)));
+                    let synth = world.synth.loaded.then(|| world.synth.history.clone());
+                    let partyreq = world.partyreq.loaded.then(|| world.partyreq.recs.clone());
+                    let macros = world.macros.take().map(|mut m| {
                         m.mix.merge(&world.spells_known);
                         m.aix.merge(&monstrosity::ability_bits(world).unwrap_or_else(|| world.commands_known.clone()));
-                        m.save(monstrosity::active(world));
+                        (m, monstrosity::active(world))
+                    });
+                    let shutdown = world.shutdown;
+                    let io = Self::user_io_sender(&mut self.user_io_tx, &self.tasks_tx);
+                    if synth.is_some() || partyreq.is_some() || macros.is_some() {
+                        let _ = io.send(UserIoJob::SaveLogout { dir, synth, partyreq, macros });
+                    }
+                    if shutdown {
+                        let (done_tx, done_rx) = std::sync::mpsc::channel();
+                        if io.send(UserIoJob::Flush(done_tx)).is_ok() {
+                            let _ = done_rx.recv();
+                        }
                     }
                     // The server has ended the session (the net thread is done) whatever our toggle thinks: it cancels a
                     // countdown by itself (moving), so the local flag can be off when its logout comes.
                     self.status = "Logged out.".into();
-                    self.exit_requested = world.shutdown;
+                    self.exit_requested = shutdown;
                     self.back_to_login(false);
                     return;
                 }
@@ -14363,24 +14506,32 @@ impl App {
         if !wanted.is_empty()
             && let Ok((index, _)) = self.game_data()
         {
-            let tx = self.tasks_tx.clone();
-            std::thread::spawn(move || {
-                for (key, source) in wanted {
-                    let model = match source {
-                        Source::Pc(look) => crate::dat::character::load_character(&index, &look),
-                        Source::Npc(look) => crate::dat::npc::load_npc(&index, &look),
-                        Source::File(file) => crate::dat::npc::load_file_model(&index, file),
-                        Source::Folder(file, a, b) => crate::dat::npc::load_folder_model(&index, file, a, b),
-                    };
-                    let _ = tx.send(Task::CharacterLoaded(
-                        key,
-                        model.map(|mut m| {
-                            m.prepare();
-                            m
-                        }),
-                    ));
-                }
-            });
+            let workers = wanted.len().min(4);
+            let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(wanted)));
+            for _ in 0..workers {
+                let index = index.clone();
+                let tx = self.tasks_tx.clone();
+                let queue = queue.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let item = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                        let Some((key, source)) = item else { break };
+                        let model = match source {
+                            Source::Pc(look) => crate::dat::character::load_character(&index, &look),
+                            Source::Npc(look) => crate::dat::npc::load_npc(&index, &look),
+                            Source::File(file) => crate::dat::npc::load_file_model(&index, file),
+                            Source::Folder(file, a, b) => crate::dat::npc::load_folder_model(&index, file, a, b),
+                        };
+                        let _ = tx.send(Task::CharacterLoaded(
+                            key,
+                            model.map(|mut m| {
+                                m.prepare();
+                                m
+                            }),
+                        ));
+                    }
+                });
+            }
         }
         let Phase::World(_) = &self.phase else { return };
         if let Some((zone_id, map_no, r, since)) = took {
@@ -18149,6 +18300,11 @@ impl App {
                                     lobby_changes(&[0xa8], &mut lobby_apply);
                                     apply = true;
                                     save = true;
+                                    if crate::enhanced::Enhanced::of(&self.cfg).tone_mapping != 0
+                                        && let Some(gfx) = &self.gfx
+                                    {
+                                        gfx.gpu.pipes.ensure_warm(crate::render::tonemap::HDR_FORMAT);
+                                    }
                                 }
                                 if !modern_title {
                                     s.draw(lu, sw, sh);
@@ -20058,7 +20214,8 @@ impl App {
         self.key_functions(dt);
         perf::timed(|| "movement".into(), || self.update_movement(dt));
         if matches!(&self.phase, Phase::Characters { screen: LobbyScreen::Create, .. })
-            && (self.creator_simple || self.creator.as_ref().is_some_and(|c| c.wants().is_some()))
+            && (self.creator_simple
+                || self.creator.as_ref().is_some_and(|c| self.gfx.as_ref().is_some_and(|g| c.ready(&g.gpu))))
             && self.lobby_fade.next.is_none()
         {
             self.lobby_fade.scene_to = 1.0;
@@ -20067,7 +20224,8 @@ impl App {
         if matches!(&self.phase, Phase::Characters { screen: LobbyScreen::Select | LobbyScreen::Delete, .. })
             && self.lobby_fade.next.is_none()
         {
-            let up = if self.select.is_some() || self.select_state == LoadState::Failed { 1.0 } else { 0.0 };
+            let select_ready = self.select.as_ref().is_some_and(|s| self.gfx.as_ref().is_some_and(|g| s.ready(&g.gpu)));
+            let up = if select_ready || self.select_state == LoadState::Failed { 1.0 } else { 0.0 };
             (self.lobby_fade.ui_to, self.lobby_fade.scene_to) = (up, up);
         }
         if let Some(next) = self.lobby_fade.step(dt * 60.0) {
@@ -20756,7 +20914,7 @@ impl App {
                     let alive = self.audio.as_ref().map(|a| a.alive());
                     fly.draw_distance = crate::enhanced::Enhanced::of(&self.cfg).draw_distance;
                     fly.bump = self.cfg.tool("0017");
-                    fly.render(
+                    g.drew_world = fly.render(
                         &gfx.gpu,
                         gfx.config.format,
                         encoder,
@@ -20765,7 +20923,7 @@ impl App {
                         bg,
                         aspect,
                         alive,
-                    );
+                    ) || g.drew_world;
                     for c in fly.take_sounds() {
                         let Some(a) = &mut self.audio else { break };
                         play_fx_sound(a, c);
@@ -20774,7 +20932,7 @@ impl App {
                 _ => {
                     let alive = self.audio.as_ref().map(|a| a.alive());
                     cr.bump = self.cfg.tool("0017");
-                    cr.render(
+                    g.drew_world = cr.render(
                         &gfx.gpu,
                         gfx.config.format,
                         encoder,
@@ -20782,14 +20940,13 @@ impl App {
                         &scene_depth,
                         aspect,
                         alive,
-                    );
+                    ) || g.drew_world;
                     for c in cr.effects.as_mut().map(|fx| fx.take_sounds()).unwrap_or_default() {
                         let Some(a) = &mut self.audio else { break };
                         play_fx_sound(a, c);
                     }
                 }
             }
-            g.drew_world = true;
         }
         if matches!(&self.phase, Phase::Characters { screen: LobbyScreen::Create, .. })
             && self.creator_simple
@@ -20825,7 +20982,7 @@ impl App {
             sel.advance(dt, self.select_ui.cursor);
             sel.bump = self.cfg.tool("0017");
             let alive = self.audio.as_ref().map(|a| a.alive());
-            sel.render(
+            let drew = sel.render(
                 &gfx.gpu,
                 gfx.config.format,
                 encoder,
@@ -20838,7 +20995,7 @@ impl App {
                 let Some(a) = &mut self.audio else { break };
                 play_fx_sound(a, c);
             }
-            g.drew_world = true;
+            g.drew_world = drew || g.drew_world;
         }
         if self.title_backdrop()
             && let Some(fly) = &mut self.flyover
@@ -21397,6 +21554,16 @@ fn world_frame(cx: &mut WorldDraw, gfx: &mut Gfx, g: &mut FrameGpu, w: &mut Worl
         wf.camera.jitter = g.jitter;
         g.frame_camera = Some(crate::render::upscale::FrameCamera { camera: wf.camera, aspect: g.aspect });
     }
+    if w.renderer.is_none()
+        && let Some((geo, textures, fmt)) = w.pending_zone_gpu.take()
+    {
+        if gfx.gpu.pipes.zone_ready(fmt) {
+            w.renderer = Some(ZoneRenderer::streamed(&gfx.gpu, geo, textures, fmt));
+        } else {
+            gfx.gpu.pipes.ensure_warm(fmt);
+            w.pending_zone_gpu = Some((geo, textures, fmt));
+        }
+    }
     if let Some(mut r) = w.renderer.take() {
         r.snaps = g.snaps.clone().map(|s| (g.scene_tex.clone(), s));
         r.motion_target = g.motion.take().map(|mut m| {
@@ -21700,8 +21867,12 @@ fn world_uploads(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRender
         p.gpu.0.upload_step(&gfx.gpu, &mut fg.encoder);
     }
     fg.mark("uploads");
+    if !gfx.gpu.pipes.effects_ready(fg.scene_fmt) {
+        gfx.gpu.pipes.ensure_warm(fg.scene_fmt);
+    }
     if let Some(since) = w.zone_uploading
         && r.ready(&gfx.gpu)
+        && gfx.gpu.pipes.effects_ready(fg.scene_fmt)
     {
         log::info!("zone on the GPU {:.0} ms after it loaded", since.elapsed().as_secs_f32() * 1000.0);
         w.zone_uploading = None;
@@ -23083,6 +23254,10 @@ fn draw_effects(
     // Effect generators: CPU emission, the GPU update pass, then the elements over the scene.
     // Its pipelines are made while the zone still goes up (behind the loading indicator), not on the
     // first shown frame.
+    if cx.effects_gpu.is_none() && !gfx.gpu.pipes.effects_ready(scene_fmt) {
+        gfx.gpu.pipes.ensure_warm(scene_fmt);
+        return;
+    }
     let Some(eg) = crate::render::effects::kept(cx.effects_gpu, &gfx.gpu, scene_fmt) else { return };
     if let Some(l) = &new_lamps {
         eg.set_lamps(&gfx.gpu, &l.iter().map(|l| (l.pos, l.slot, l.template, l.colour)).collect::<Vec<_>>());
