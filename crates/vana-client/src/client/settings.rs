@@ -79,6 +79,8 @@ pub struct Settings {
     pub thor_treasure_tab: bool,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`). On by default.
     pub thor_bestiary_tab: bool,
+    /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`). On by default.
+    pub thor_crossbar_top: bool,
     /// Names on the companion's map (config `thor_map_names`). On by default.
     pub thor_map_names: bool,
     /// Shade where each kind has been seen (config `thor_map_habitats`). Off hides the shade. Off by default.
@@ -189,6 +191,7 @@ impl Settings {
             thor_progress_tab: c.thor_progress_tab,
             thor_treasure_tab: c.thor_treasure_tab,
             thor_bestiary_tab: c.thor_bestiary_tab,
+            thor_crossbar_top: c.thor_crossbar_top,
             thor_map_names: c.thor_map_names,
             thor_map_habitats: c.thor_map_habitats,
             thor_map_guide: c.thor_map_guide,
@@ -226,6 +229,7 @@ impl Settings {
         c.thor_progress_tab = self.thor_progress_tab;
         c.thor_treasure_tab = self.thor_treasure_tab;
         c.thor_bestiary_tab = self.thor_bestiary_tab;
+        c.thor_crossbar_top = self.thor_crossbar_top;
         c.thor_map_names = self.thor_map_names;
         c.thor_map_habitats = self.thor_map_habitats;
         c.thor_map_guide = self.thor_map_guide;
@@ -464,6 +468,8 @@ enum Val {
     TreasureTab,
     /// The companion's Bestiary tab (config `thor_bestiary_tab`).
     BestiaryTab,
+    /// Hotbars' crossbar on the game screen (config `thor_crossbar_top`).
+    CrossbarTop,
     /// Names on the companion's map (config `thor_map_names`).
     MapNames,
     /// Shade where each monster kind has been seen (config `thor_map_habitats`).
@@ -1020,6 +1026,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "Bestiary tab",
             "Shows the Bestiary tab on the companion: monsters you have seen and defeated. Off, that tab is not in the row.",
             BestiaryTab,
+            OFF_ON,
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Crossbar on the game screen",
+            "In gamepad mode, Hotbars also draws its crossbar on the game screen. Off, that window stays hidden while the Crossbar tab shows the slots. LT and RT still run them.",
+            CrossbarTop,
             OFF_ON,
             Now,
         ),
@@ -2209,6 +2223,7 @@ impl SettingsUi {
             Val::ProgressTab => self.s.thor_progress_tab as u32,
             Val::TreasureTab => self.s.thor_treasure_tab as u32,
             Val::BestiaryTab => self.s.thor_bestiary_tab as u32,
+            Val::CrossbarTop => self.s.thor_crossbar_top as u32,
             Val::MapNames => self.s.thor_map_names as u32,
             Val::MapHabitats => self.s.thor_map_habitats as u32,
             Val::HabitatReset => 0,
@@ -2354,6 +2369,7 @@ impl SettingsUi {
             Val::ProgressTab => self.s.thor_progress_tab = x != 0,
             Val::TreasureTab => self.s.thor_treasure_tab = x != 0,
             Val::BestiaryTab => self.s.thor_bestiary_tab = x != 0,
+            Val::CrossbarTop => self.s.thor_crossbar_top = x != 0,
             Val::MapNames => self.s.thor_map_names = x != 0,
             Val::MapHabitats => self.s.thor_map_habitats = x != 0,
             Val::HabitatReset => super::thor_map::ask_habitat_reset(x as u8),

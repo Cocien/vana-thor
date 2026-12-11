@@ -4653,6 +4653,17 @@ impl Host {
         self.vms[k].st.borrow().settings.get(key).and_then(|v| v.as_bool())
     }
 
+    /// A string setting from the loaded mod's memory. None when the mod is not loaded or the value is not text.
+    pub(super) fn setting_str(&self, id: &str, key: &str) -> Option<String> {
+        let k = self.named(id)?;
+        self.vms[k].st.borrow().settings.get(key).and_then(|v| v.as_str().map(str::to_string))
+    }
+
+    /// LT and RT held on the controller. Reading them does not take the press from the game or a mod.
+    pub(super) fn pad_triggers(&self) -> (bool, bool) {
+        self.input.borrow().triggers()
+    }
+
     /// A setting changed on its Extras page: kept, written to its scope's file, and `settings_changed` sent.
     pub(super) fn apply_setting(&mut self, w: &World, id: &str, key: &str, value: serde_json::Value) {
         if key == ENABLED {

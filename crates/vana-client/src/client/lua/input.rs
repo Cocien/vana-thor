@@ -350,6 +350,15 @@ pub(super) struct State {
 const PAD_BUTTONS: [&str; 16] =
     ["b", "x", "y", "a", "right", "left", "up", "down", "lb", "lt", "l3", "rb", "rt", "r3", "start", "back"];
 
+impl State {
+    /// LT and RT as the hotbar mod reads them (`buttons.lt` / `buttons.rt`). This does not take the press.
+    pub(in crate::client) fn triggers(&self) -> (bool, bool) {
+        let lt = PAD_BUTTONS.iter().position(|n| *n == "lt").unwrap_or(9);
+        let rt = PAD_BUTTONS.iter().position(|n| *n == "rt").unwrap_or(12);
+        ((self.pad & (1 << lt)) != 0, (self.pad & (1 << rt)) != 0)
+    }
+}
+
 /// A press on a mod's HUD element: its mod, element, button, where it went down, and whether it is a drag yet.
 type HudPress = (String, String, MouseButton, (f64, f64), bool);
 

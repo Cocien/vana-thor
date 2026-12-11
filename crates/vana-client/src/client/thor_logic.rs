@@ -4,7 +4,7 @@
 const TEXT_MM: f32 = 2.6;
 /// Smallest control, in millimetres. 7 mm is about 48 dp.
 const MIN_MM: f32 = 7.0;
-pub const TAB_COUNT: u32 = 13;
+pub const TAB_COUNT: u32 = 14;
 /// Chat sits on the bottom edge, next to Keyboard.
 pub const CHAT_TAB: u8 = 7;
 /// GM commands, in the bottom row's old "GM" slot.
@@ -19,6 +19,8 @@ pub const PROGRESS_TAB: u8 = 10;
 pub const TREASURE_TAB: u8 = 11;
 /// Seen and defeated monsters. On the bottom row after Treasure.
 pub const BESTIARY_TAB: u8 = 12;
+/// Hotbars' gamepad crossbar. On the bottom row after Bestiary. Always shown.
+pub const CROSSBAR_TAB: u8 = 13;
 
 pub const WIKI_HOME: &str = "https://www.bg-wiki.com";
 
@@ -35,10 +37,10 @@ pub fn chip_slop_px(density: f32) -> f32 {
     8.0 * d
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress, Treasure, Bestiary.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress, Treasure, Bestiary, Crossbar.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
-pub const BOTTOM_TABS: [u8; 9] =
-    [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB, PROGRESS_TAB, TREASURE_TAB, BESTIARY_TAB];
+pub const BOTTOM_TABS: [u8; 10] =
+    [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB, PROGRESS_TAB, TREASURE_TAB, BESTIARY_TAB, CROSSBAR_TAB];
 
 /// Which optional tabs are in the row. Time, Progress and Treasure are on unless a setting hides them.
 #[derive(Clone, Copy, Debug)]
@@ -2139,7 +2141,8 @@ mod tests {
                     1,
                     Shown { gm: true, time: false, progress: false, treasure: false, bestiary: false }
                 ),
-                0
+                CROSSBAR_TAB,
+                "Crossbar stays in the row when the other bottom tabs are hidden"
             );
         }
         let wide = screen_layout([1920, 1080], 2.5);

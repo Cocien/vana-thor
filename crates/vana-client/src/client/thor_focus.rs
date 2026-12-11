@@ -111,6 +111,12 @@ pub enum Wid {
     Rule(u8),
     /// Bestiary filters: 0 zone, 1 family, 2 NMs.
     Beast(u8),
+    /// One crossbar slot. The index is the layer times 8 plus the button.
+    Cross(u8),
+    /// A Crossbar setup, category, or Back button.
+    CrossBar(u8),
+    /// One row of the Crossbar picker.
+    CrossRow(u16),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1007,6 +1013,7 @@ pub fn widgets_at(layout: &ScreenLayout, page: &FocusIn, spots: &[super::thor_pa
                 push(&mut out, Wid::Beast(i as u8), *r);
             }
         }
+        thor_logic::CROSSBAR_TAB => push(&mut out, Wid::List, layout.body),
         _ => {}
     }
     out
@@ -1453,7 +1460,8 @@ mod tests {
         assert_eq!(ws[step(&ws, at(Wid::Tab(9)), Dir::Right).unwrap()].id, Wid::Tab(10));
         assert_eq!(ws[step(&ws, at(Wid::Tab(10)), Dir::Right).unwrap()].id, Wid::Tab(11));
         assert_eq!(ws[step(&ws, at(Wid::Tab(11)), Dir::Right).unwrap()].id, Wid::Tab(12));
-        assert!(step(&ws, at(Wid::Tab(12)), Dir::Right).is_none(), "the last bottom tab does not wrap");
+        assert_eq!(ws[step(&ws, at(Wid::Tab(12)), Dir::Right).unwrap()].id, Wid::Tab(13));
+        assert!(step(&ws, at(Wid::Tab(13)), Dir::Right).is_none(), "the last bottom tab does not wrap");
     }
 
     #[test]

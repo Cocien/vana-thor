@@ -495,7 +495,9 @@ local function on_event(_, e)
 end
 
 local function shown_now()
-  return settings.get("on") and mode.is_pad() and settings.get("visible") and not bar.is_hidden()
+  -- show_crossbar is the companion's "hide the top screen" switch. The filter below still takes the triggers.
+  return settings.get("on") and mode.is_pad() and settings.get("visible") and settings.get("show_crossbar") ~= false
+      and not bar.is_hidden()
 end
 
 local function signature()

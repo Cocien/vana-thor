@@ -670,6 +670,10 @@ pub struct Config {
     /// before this field existed. Off leaves it out of the row.
     #[serde(default = "default_on")]
     pub thor_bestiary_tab: bool,
+    /// Draw Hotbars' crossbar on the game screen as well as on the Crossbar tab. Default on.
+    /// Off asks the mod to hide that window. LT and RT still run the slots.
+    #[serde(default = "default_on")]
+    pub thor_crossbar_top: bool,
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
@@ -1230,6 +1234,7 @@ impl Default for Config {
             thor_progress_tab: true,
             thor_treasure_tab: true,
             thor_bestiary_tab: true,
+            thor_crossbar_top: true,
             thor_fps_migrated: true,
             thor_pins: Vec::new(),
             thor_pins_ready: false,
@@ -2104,6 +2109,16 @@ mod tests {
         assert!(old.thor_bestiary_tab);
         let off: Config = serde_json::from_str(r#"{"thor_bestiary_tab": false}"#).unwrap();
         assert!(!off.thor_bestiary_tab);
+    }
+
+    /// The game-screen crossbar stays on unless the setting says off, including a config saved before the field existed.
+    #[test]
+    fn crossbar_top_defaults_on() {
+        assert!(Config::default().thor_crossbar_top);
+        let old: Config = serde_json::from_str("{}").unwrap();
+        assert!(old.thor_crossbar_top);
+        let off: Config = serde_json::from_str(r#"{"thor_crossbar_top": false}"#).unwrap();
+        assert!(!off.thor_crossbar_top);
     }
 
     /// The quest pin line is on unless the setting says off, including a config saved before the field existed.

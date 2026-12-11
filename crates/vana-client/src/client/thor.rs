@@ -740,6 +740,24 @@ fn state_hash(
             let stamp = super::gmdata::catalog_stamp();
             mix(mix(mix(h, w.bestiary.generation() ^ w.bestiary.mark() << 32), stamp), w.pos_zone as u64)
         }
+        super::thor_logic::CROSSBAR_TAB => {
+            let (lt, rt) = w.lua.pad_triggers();
+            let mut h = mix(h, super::thor_cross::layer(lt, rt).map(|s| s as u64 + 1).unwrap_or(0));
+            h = mix(h, model.cross_stamp);
+            h = mix(h, model.cross_edit_bits());
+            if model.cross_recast {
+                let sec = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                h = mix(h, sec);
+            }
+            if let Some((_, mp, tp, _, _)) = w.vitals {
+                h = mix(h, mp as u64);
+                h = mix(h, tp as u64);
+            }
+            h
+        }
         super::thor_logic::TIME_TAB => {
             let (local_hour, local_minute) = super::thor_time::local_hm();
             let now = super::thor_time::Now {

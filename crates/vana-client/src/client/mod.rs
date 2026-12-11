@@ -188,6 +188,7 @@ mod textcmd;
 mod thor;
 mod thor_bestiary;
 mod thor_chat;
+mod thor_cross;
 mod thor_focus;
 mod thor_guides;
 mod thor_lists;

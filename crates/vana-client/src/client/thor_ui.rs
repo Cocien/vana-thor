@@ -21,7 +21,7 @@ const GREY: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
 const CAMP_TAB_LABEL: &str = "Camps";
 #[cfg(not(feature = "dev-tools"))]
 const CAMP_TAB_LABEL: &str = "";
-const TABS: [&str; 13] = [
+const TABS: [&str; 14] = [
     "Map",
     "Gear",
     "Party",
@@ -35,7 +35,10 @@ const TABS: [&str; 13] = [
     "Progress",
     "Treasure",
     "Bestiary",
+    "Crossbar",
 ];
+const CROSS_CATS: [&str; 7] =
+    ["Spells", "Job abilities", "Weapon skills", "Items", "Macros", "Library", "Clear"];
 const CHANNELS: [&str; 6] = ["Say", "Party", "LS", "LS2", "Shout", "Tell"];
 const STATS: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
 const ELEMS: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Thund.", "Water", "Light", "Dark"];
@@ -234,6 +237,22 @@ enum Kind {
     Rule(u8),
     /// Bestiary filters: 0 zone, 1 family, 2 NMs.
     Beast(u8),
+    /// One crossbar slot. The index is the layer times 8 plus the button.
+    Cross(u8),
+    /// A Crossbar setup, category, or Back button.
+    CrossBar(u8),
+    /// One row of the Crossbar picker.
+    CrossRow(u16),
+}
+
+/// One row of the crossbar picker. Built when a category opens, then drawn as-is.
+#[derive(Clone)]
+struct CrossPick {
+    name: String,
+    put: super::thor_cross::Put,
+    spell: Option<u16>,
+    ability: Option<u16>,
+    item: Option<u16>,
 }
 
 /// One cached Progress row. Built when the guide list changes, then drawn as-is.
@@ -494,6 +513,42 @@ pub struct Model {
     beast_head: String,
     beast_note: String,
     beast_rows: Vec<(bool, String)>,
+    /// When the crossbar file was last read. Not every frame, and not while another tab is open.
+    cross_at: Option<std::time::Instant>,
+    /// Stamp of the macros file from that read. The dirty hash uses this and does not stat.
+    pub(super) cross_stamp: u64,
+    /// A drawn slot is still on recast, so the hash ticks once a second.
+    pub(super) cross_recast: bool,
+    cross_note: String,
+    cross_list_note: &'static str,
+    cross_slots: Vec<super::thor_cross::Slot>,
+    cross_library: Vec<super::thor_cross::LibRow>,
+    cross_bad: Option<&'static str>,
+    cross_missing: bool,
+    cross_installed: bool,
+    cross_loaded: bool,
+    /// Hotbars' own `on` switch. A loaded mod can still be off.
+    cross_on: bool,
+    cross_pad: bool,
+    /// The last `show_crossbar` sent to the mod. None until the first apply, and again when the mod loads.
+    cross_top_sent: Option<bool>,
+    cross_was_loaded: bool,
+    cross_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Turn Hotbars on, in gamepad mode, on the next pass.
+    cross_power: Option<bool>,
+    /// Reload the mod's bars after a slot write.
+    cross_reload: bool,
+    /// Read the macros file on the next pass even if a second has not elapsed.
+    cross_force: bool,
+    /// 0 the diamonds, 1 the category list, 2 a pick list.
+    cross_edit: u8,
+    cross_slot: u8,
+    cross_cat: u8,
+    cross_picks: Vec<CrossPick>,
+    cross_cells: Vec<(u8, [f32; 4])>,
+    cross_rows: Vec<(u16, [f32; 4])>,
+    cross_bars: Vec<(u8, [f32; 4])>,
+    cross_who: String,
     guides_ready: bool,
     guides: Vec<super::thor_guides::Guide>,
     guide_favs: std::collections::BTreeSet<u16>,
@@ -885,6 +940,33 @@ impl Model {
             beast_head: String::new(),
             beast_note: String::new(),
             beast_rows: Vec::new(),
+            cross_at: None,
+            cross_stamp: 0,
+            cross_recast: false,
+            cross_note: String::new(),
+            cross_list_note: "",
+            cross_slots: Vec::new(),
+            cross_library: Vec::new(),
+            cross_bad: None,
+            cross_missing: true,
+            cross_installed: false,
+            cross_loaded: false,
+            cross_on: false,
+            cross_pad: false,
+            cross_top_sent: None,
+            cross_was_loaded: false,
+            cross_rx: None,
+            cross_power: None,
+            cross_reload: false,
+            cross_force: false,
+            cross_edit: 0,
+            cross_slot: 0,
+            cross_cat: 0,
+            cross_picks: Vec::new(),
+            cross_cells: Vec::new(),
+            cross_rows: Vec::new(),
+            cross_bars: Vec::new(),
+            cross_who: String::new(),
             guides_ready: false,
             guides: Vec::new(),
             guide_favs: std::collections::BTreeSet::new(),
@@ -1038,6 +1120,16 @@ impl Model {
         }
     }
 
+    pub(super) fn cross_edit_bits(&self) -> u64 {
+        self.cross_edit as u64
+            ^ (self.cross_slot as u64) << 8
+            ^ (self.cross_cat as u64) << 16
+            ^ (self.cross_picks.len() as u64) << 24
+            ^ (self.cross_pad as u64) << 40
+            ^ (self.cross_on as u64) << 41
+            ^ (self.cross_loaded as u64) << 42
+    }
+
     pub fn stamp(&self) -> u64 {
         let mut h = self.tab as u64;
         h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(self.bag as u64);
@@ -1086,6 +1178,7 @@ impl Model {
             note = note.wrapping_mul(131).wrapping_add(b as u64);
         }
         h = fold(fold(h, note), self.beast_family as u64);
+        h = fold(h, self.cross_edit_bits());
         h ^= self.trail.len() as u64 ^ (self.swipe_alts.len() as u64) << 4 ^ (self.swiping as u64) << 8;
         h ^= (self.swipe_hold.len() as u64) << 12;
         h ^= (self.map_pan[0] as i32 as u32 as u64) ^ ((self.map_pan[1] as i32 as u32 as u64) << 16);
@@ -1346,6 +1439,8 @@ impl Model {
         self.persist_names(cfg);
         self.persist_habitats(cfg);
         self.persist_guide(cfg);
+        self.note_cross(cfg, w.as_deref_mut(), now);
+        self.take_cross(cfg, w.as_deref_mut());
         self.tick_hold(now, w.as_deref_mut(), cfg)
     }
 
@@ -2291,7 +2386,11 @@ impl Model {
                     | super::thor_logic::PROGRESS_TAB
                     | super::thor_logic::TREASURE_TAB
                     | super::thor_logic::BESTIARY_TAB
-            ) && matches!(self.press, None | Some(Kind::List | Kind::Pool(_) | Kind::Rule(_)))
+                    | super::thor_logic::CROSSBAR_TAB
+            ) && matches!(
+                self.press,
+                None | Some(Kind::List | Kind::Pool(_) | Kind::Rule(_) | Kind::Cross(_) | Kind::CrossRow(_) | Kind::CrossBar(_))
+            )
             {
                 // GM and Camps scroll in pixels. The item list below counts rows.
                 self.scroll = (self.scroll - dy).clamp(0.0, self.page_max);
@@ -2433,7 +2532,8 @@ impl Model {
             | super::thor_logic::TIME_TAB
             | super::thor_logic::PROGRESS_TAB
             | super::thor_logic::TREASURE_TAB
-            | super::thor_logic::BESTIARY_TAB => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
+            | super::thor_logic::BESTIARY_TAB
+            | super::thor_logic::CROSSBAR_TAB => self.scroll = (self.scroll + dy).clamp(0.0, self.page_max),
             5 => {
                 let px = (rx * 360.0 * dt) as i32;
                 let py = (-ry * 360.0 * dt) as i32;
@@ -2792,6 +2892,9 @@ impl Model {
         self.pin_edit = None;
         self.draw_on = false;
         self.tab = t;
+        self.cross_edit = 0;
+        self.cross_picks.clear();
+        self.cross_list_note = "";
         self.stop_fling();
         self.menu_open = false;
         self.help = None;
@@ -3160,6 +3263,17 @@ impl Model {
                     _ => self.beast_nm = !self.beast_nm,
                 }
             }
+            Kind::Cross(i) => {
+                if self.cross_edit == 0 {
+                    self.cross_slot = i;
+                    self.cross_edit = 1;
+                    self.cross_picks.clear();
+                    self.cross_list_note = "";
+                    self.scroll = 0.0;
+                }
+            }
+            Kind::CrossBar(i) => self.cross_bar(w.as_deref_mut(), i),
+            Kind::CrossRow(i) => self.cross_pick(w.as_deref_mut(), i),
             Kind::List | Kind::Zoom(_) | Kind::Status | Kind::MapPinDone => {}
         }
     }
@@ -3946,6 +4060,7 @@ impl Model {
             super::thor_logic::PROGRESS_TAB => self.progress_page(gu, w, layout),
             super::thor_logic::TREASURE_TAB => self.treasure_page(gu, w, layout),
             super::thor_logic::BESTIARY_TAB => self.bestiary_page(gu, w, layout),
+            super::thor_logic::CROSSBAR_TAB => self.cross_page(gu, w, layout),
             _ => {
                 let body = layout.body;
                 gu.companion_text("coming soon", body[0] + body[2] / 2.0, body[1] + layout.target, 1, WHITE);
@@ -4462,6 +4577,485 @@ impl Model {
         );
     }
 
+    /// Hotbars' show_crossbar follows the companion setting, including while another tab is open.
+    /// The macros file is read at most once a second, and only while this tab is up.
+    fn note_cross(
+        &mut self,
+        cfg: &crate::config::Config,
+        mut w: Option<&mut super::World>,
+        now: std::time::Instant,
+    ) {
+        let loaded = w.as_ref().is_some_and(|world| world.lua.mod_loaded(super::thor_cross::MOD_ID));
+        if loaded && !self.cross_was_loaded {
+            self.cross_top_sent = None;
+        }
+        self.cross_was_loaded = loaded;
+        self.cross_loaded = loaded;
+        let want = cfg.thor_crossbar_top;
+        if self.cross_top_sent != Some(want)
+            && let Some(world) = w.as_deref_mut()
+            && (loaded || super::thor_cross::mod_installed())
+        {
+            let mut host = std::mem::take(&mut world.lua);
+            host.apply_setting(world, super::thor_cross::MOD_ID, "show_crossbar", want.into());
+            world.lua = host;
+            self.cross_top_sent = Some(want);
+        }
+        if self.tab != super::thor_logic::CROSSBAR_TAB {
+            return;
+        }
+        let due = self.cross_force || self.cross_at.is_none_or(|t| now.saturating_duration_since(t).as_secs() >= 1);
+        if !due {
+            return;
+        }
+        self.cross_at = Some(now);
+        self.cross_force = false;
+        self.cross_installed = super::thor_cross::mod_installed();
+        let Some(world) = w.as_deref() else {
+            self.cross_recast = false;
+            return;
+        };
+        self.note_cross_mode(world);
+        self.note_cross_book(world);
+        self.cross_recast = cross_recasting(&self.cross_slots, world);
+    }
+
+    fn note_cross_mode(&mut self, world: &super::World) {
+        let id = super::thor_cross::MOD_ID;
+        if world.lua.mod_loaded(id) {
+            self.cross_on = world.lua.setting_bool(id, "on").unwrap_or(false);
+            self.cross_pad = world.lua.setting_str(id, "mode").as_deref() == Some("Gamepad");
+            return;
+        }
+        let dir = super::thor_cross::hotbar_dir();
+        self.cross_on = super::thor_cross::read_bool(&dir.join("settings.json"), "on").unwrap_or(false);
+        let path = super::thor_cross::mode_path(&dir, &world.world_name, &world.name);
+        self.cross_pad = super::thor_cross::read_mode(&path).as_deref() == Some("Gamepad");
+    }
+
+    fn note_cross_book(&mut self, world: &super::World) {
+        let Some((main, sub)) = world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0))
+        else {
+            self.cross_slots.clear();
+            self.cross_library.clear();
+            self.cross_who.clear();
+            self.cross_bad = None;
+            self.cross_missing = true;
+            return;
+        };
+        let dir = super::thor_cross::hotbar_dir();
+        let path = super::thor_cross::macros_path(&dir, &world.world_name);
+        let stamp = super::thor_cross::file_stamp(&path);
+        let who = format!("{}\n{}\n{main}\n{sub}", world.world_name, world.name);
+        if self.cross_who != who || self.cross_stamp != stamp {
+            let book = super::thor_cross::load(&dir, &world.world_name, main, sub);
+            self.cross_slots = book.slots;
+            self.cross_library = book.library;
+            self.cross_bad = book.bad;
+            self.cross_missing = book.missing;
+            self.cross_who = who;
+            self.cross_stamp = stamp;
+        }
+        bind_cross(&mut self.cross_slots, world);
+    }
+
+    fn take_cross(&mut self, cfg: &mut crate::config::Config, mut w: Option<&mut super::World>) {
+        if let Some(on) = self.cross_power.take() {
+            self.set_hotbar_power(cfg, w.as_deref_mut(), on);
+        }
+        let done = self.cross_rx.as_ref().and_then(|rx| rx.try_recv().ok());
+        if done.is_some() {
+            self.cross_rx = None;
+        }
+        if let Some(res) = done {
+            match res {
+                Ok(_) => {
+                    self.cross_installed = true;
+                    self.set_hotbar_power(cfg, w.as_deref_mut(), true);
+                }
+                Err(e) => self.cross_note = e.chars().take(120).collect(),
+            }
+        }
+        if !self.cross_reload {
+            return;
+        }
+        self.cross_reload = false;
+        let Some(world) = w.as_deref_mut() else { return };
+        if world.lua.mod_loaded(super::thor_cross::MOD_ID) && world.lua.takes("//hb reload") {
+            super::lua::run_line(
+                world,
+                "//hb reload",
+                super::textcmd::Mode::Internal,
+                super::lua::From::Mod { mods: false, input: false },
+            );
+        }
+    }
+
+    /// The Mods page's enable switch, then Hotbars on, in gamepad mode, with the game-screen window following the setting.
+    fn set_hotbar_power(&mut self, cfg: &mut crate::config::Config, w: Option<&mut super::World>, on: bool) {
+        let id = super::thor_cross::MOD_ID;
+        let character = w.as_deref().map(|world| super::uiconf::character(&world.world_name, &world.name));
+        let job = w.as_deref().and_then(super::uiconf::job_of);
+        let switched = if let Some(m) = cfg.mods.iter_mut().find(|m| m.name == id) {
+            m.switch(character.as_deref(), job, on)
+        } else if on {
+            cfg.mods.insert(0, crate::config::ModRef::new(id, true));
+            true
+        } else {
+            false
+        };
+        if !switched {
+            self.cross_note = "Hotbars could not be switched yet.".into();
+            return;
+        }
+        if !cfg!(test)
+            && let Err(e) = cfg.save()
+        {
+            self.cross_note = e.to_string().chars().take(120).collect();
+            return;
+        }
+        let mirror = |list: &mut Vec<crate::config::ModRef>| {
+            if let Some(m) = list.iter_mut().find(|m| m.name == id) {
+                let _ = m.switch(character.as_deref(), job, on);
+            } else if on {
+                list.insert(0, crate::config::ModRef::new(id, true));
+            }
+        };
+        let show = cfg.thor_crossbar_top;
+        if let Some(world) = w {
+            if let Some(s) = world.settings.as_mut() {
+                mirror(&mut s.s.mods);
+            }
+            if let Some(mm) = world.modmgr.as_mut() {
+                mirror(&mut mm.s.s.mods);
+            }
+            let mut host = std::mem::take(&mut world.lua);
+            if on {
+                host.apply_setting(world, id, "on", true.into());
+                host.apply_setting(world, id, "mode", "Gamepad".into());
+                host.apply_setting(world, id, "show_crossbar", show.into());
+                self.cross_top_sent = Some(show);
+                self.cross_pad = true;
+                self.cross_on = true;
+            }
+            host.apply_setting(world, id, super::lua::ENABLED, on.into());
+            world.lua = host;
+            let pages = world.lua.settings_pages(&cfg.mods);
+            if let Some(s) = world.settings.as_mut() {
+                s.set_mod_pages(pages.clone());
+            }
+            if let Some(mm) = world.modmgr.as_mut() {
+                mm.refresh(pages);
+            }
+        }
+        self.cross_note.clear();
+        self.cross_force = true;
+    }
+
+    fn cross_bar(&mut self, w: Option<&mut super::World>, i: u8) {
+        match i {
+            0 => {
+                self.cross_note.clear();
+                if self.cross_installed {
+                    self.cross_power = Some(true);
+                } else if self.cross_rx.is_none() {
+                    self.cross_rx = Some(super::thor_cross::begin_install());
+                }
+            }
+            1 => {
+                self.scroll = 0.0;
+                self.cross_picks.clear();
+                self.cross_list_note = "";
+                self.cross_edit = if self.cross_edit == 2 { 1 } else { 0 };
+            }
+            8 => self.write_cross(w, &super::thor_cross::Put::Clear),
+            n => {
+                self.cross_cat = n;
+                self.cross_edit = 2;
+                self.scroll = 0.0;
+                self.fill_cross_picks(w.as_deref());
+            }
+        }
+    }
+
+    fn cross_pick(&mut self, w: Option<&mut super::World>, i: u16) {
+        let Some(put) = self.cross_picks.get(i as usize).map(|p| p.put.clone()) else { return };
+        self.write_cross(w, &put);
+    }
+
+    fn write_cross(&mut self, w: Option<&mut super::World>, put: &super::thor_cross::Put) {
+        let Some(world) = w else {
+            self.cross_note = "Log in first.".into();
+            return;
+        };
+        let Some((main, sub)) = world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0))
+        else {
+            self.cross_note = "Waiting for your job.".into();
+            return;
+        };
+        match super::thor_cross::write_slot(
+            &super::thor_cross::hotbar_dir(),
+            &world.world_name,
+            main,
+            sub,
+            self.cross_slot,
+            put,
+        ) {
+            Ok(()) => {
+                self.cross_note.clear();
+                self.cross_who.clear();
+                self.cross_force = true;
+                self.cross_reload = true;
+                self.cross_edit = 0;
+                self.cross_picks.clear();
+                self.cross_list_note = "";
+            }
+            Err(e) => self.cross_note = e.chars().take(120).collect(),
+        }
+    }
+
+    fn fill_cross_picks(&mut self, w: Option<&super::World>) {
+        self.cross_picks.clear();
+        self.cross_list_note = "";
+        let Some(world) = w else {
+            self.cross_list_note = "Log in first.";
+            return;
+        };
+        match self.cross_cat {
+            2 => fill_spells(&mut self.cross_picks, world, &mut self.cross_list_note),
+            3 => fill_abilities(&mut self.cross_picks, world, &mut self.cross_list_note),
+            4 => fill_weapons(&mut self.cross_picks, world, &mut self.cross_list_note),
+            5 => fill_items(&mut self.cross_picks, world),
+            6 => fill_macros(&mut self.cross_picks, world),
+            7 => {
+                for row in &self.cross_library {
+                    self.cross_picks.push(CrossPick {
+                        name: row.name.clone(),
+                        put: super::thor_cross::Put::Ref(row.id.clone()),
+                        spell: None,
+                        ability: None,
+                        item: None,
+                    });
+                }
+                if self.cross_picks.is_empty() {
+                    self.cross_list_note = "No library macros for this job.";
+                }
+            }
+            _ => {}
+        }
+        if self.cross_picks.is_empty() && self.cross_list_note.is_empty() {
+            self.cross_list_note = "Nothing in this list.";
+        }
+    }
+
+    fn cross_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
+        self.cross_cells.clear();
+        self.cross_rows.clear();
+        self.cross_bars.clear();
+        let body = layout.body;
+        let line = 18.0_f32;
+        let mut top = body[1];
+        let status = cross_status(w, self);
+        let status = fit_label(gu, status, (body[2] - 8.0).max(1.0));
+        gu.companion_text(&status, body[0] + 4.0, top + 1.0, 0, WHITE);
+        top += line;
+        if !self.cross_note.is_empty() {
+            let note = fit_label(gu, &self.cross_note, (body[2] - 8.0).max(1.0));
+            gu.companion_text(&note, body[0] + 4.0, top + 1.0, 0, YELLOW);
+            top += line;
+        }
+        let job_known = w.is_some_and(|world| {
+            world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0)).is_some()
+        });
+        let setup = w.is_some() && job_known && self.cross_edit == 0
+            && (!self.cross_installed || !self.cross_loaded || !self.cross_on || !self.cross_pad);
+        if setup && top + layout.target <= body[1] + body[3] {
+            let label = if self.cross_rx.is_some() {
+                "Installing…"
+            } else if !self.cross_installed {
+                "Install Hotbars"
+            } else if !self.cross_loaded || !self.cross_on {
+                "Turn Hotbars on"
+            } else {
+                "Use the crossbar"
+            };
+            let rect = [body[0] + 4.0, top, (body[2] * 0.72).max(1.0), layout.target];
+            self.button(gu, rect, label, Kind::CrossBar(0));
+            self.cross_bars.push((0, rect));
+            top += layout.target + layout.gap;
+        }
+        let rest = [body[0], top, body[2], (body[1] + body[3] - top).max(1.0)];
+        if w.is_none() || !job_known {
+            self.page_max = 0.0;
+            self.scroll = 0.0;
+            return;
+        }
+        if self.cross_edit == 1 {
+            self.cross_categories(gu, layout, rest);
+            return;
+        }
+        if self.cross_edit == 2 {
+            self.cross_picker(gu, w, layout, rest);
+            return;
+        }
+        self.cross_board(gu, w, rest);
+    }
+
+    fn cross_categories(&mut self, gu: &mut GameUi, layout: &thor_logic::ScreenLayout, body: [f32; 4]) {
+        self.hits.push((body, Kind::List));
+        let row_h = layout.target;
+        let mut cy = 0.0_f32;
+        for i in 0..8 {
+            if row_in(body, cy, row_h, self.scroll) {
+                let y = body[1] + cy - self.scroll;
+                let rect = [body[0] + 4.0, y, (body[2] - 8.0).max(1.0), row_h];
+                let (id, label) = if i == 0 { (1, "Back") } else { (i as u8 + 1, CROSS_CATS[i - 1]) };
+                self.button(gu, rect, label, Kind::CrossBar(id));
+                self.cross_bars.push((id, rect));
+            }
+            cy += row_h + layout.gap;
+        }
+        self.page_max = (cy - body[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+    }
+
+    fn cross_picker(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        layout: &thor_logic::ScreenLayout,
+        body: [f32; 4],
+    ) {
+        let (list, back) = super::thor_cross::split_list(body, layout.target, layout.gap);
+        self.hits.push((list, Kind::List));
+        gu.parts().0.set_clip(Some(list));
+        if !self.cross_list_note.is_empty() && self.scroll < 4.0 {
+            let label = fit_label(gu, self.cross_list_note, (list[2] - 8.0).max(1.0));
+            gu.companion_text(&label, list[0] + 4.0, list[1] + 2.0, 0, WHITE);
+        }
+        let row_h = (layout.target * 0.9).max(24.0);
+        let rows = super::thor_cross::visible_rows(list, row_h, self.cross_picks.len(), self.scroll);
+        for (i, rect) in rows {
+            let Some(pick) = self.cross_picks.get(i as usize) else { continue };
+            let name = pick.name.clone();
+            let face = super::thor_cross::Face {
+                spell: pick.spell,
+                ability: pick.ability,
+                item: pick.item,
+                ..super::thor_cross::Face::default()
+            };
+            gu.rect(rect[0] + 2.0, rect[1] + 1.0, (rect[2] - 4.0).max(1.0), (rect[3] - 2.0).max(1.0), [0.10, 0.12, 0.18, 0.94]);
+            self.paint_cross_icon(gu, w, &face, rect[0] + 4.0, rect[1] + 2.0, (rect[3] - 6.0).max(8.0));
+            let label = fit_label(gu, &name, (rect[2] - 40.0).max(1.0));
+            gu.companion_text(&label, rect[0] + 36.0, rect[1] + (rect[3] - 16.0).max(0.0) / 2.0, 0, WHITE);
+            self.hits.push((rect, Kind::CrossRow(i)));
+            self.cross_rows.push((i, rect));
+        }
+        gu.parts().0.set_clip(None);
+        self.button(gu, back, "Back", Kind::CrossBar(1));
+        self.cross_bars.push((1, back));
+        self.page_max = (self.cross_picks.len() as f32 * row_h - list[3]).max(0.0);
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+    }
+
+    fn cross_board(&mut self, gu: &mut GameUi, w: Option<&super::World>, body: [f32; 4]) {
+        self.hits.push((body, Kind::List));
+        let (lt, rt) = w.map(|world| world.lua.pad_triggers()).unwrap_or((false, false));
+        let held = super::thor_cross::layer(lt, rt);
+        let (cells, max) = super::thor_cross::board(body, self.scroll);
+        let mut titled = [false; 3];
+        for cell in cells {
+            let layer = (cell.index / 8) as usize;
+            if !titled[layer] {
+                titled[layer] = true;
+                let label = super::thor_cross::SIDE_NAME[layer];
+                gu.companion_text(label, cell.rect[0], (cell.rect[1] - 16.0).max(body[1]), 0, WHITE);
+            }
+            self.paint_cross_cell(gu, w, &cell, held);
+        }
+        self.page_max = max;
+        self.scroll = self.scroll.clamp(0.0, self.page_max);
+    }
+
+    fn paint_cross_cell(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        cell: &super::thor_cross::Cell,
+        held: Option<super::thor_cross::Side>,
+    ) {
+        let r = cell.rect;
+        let side = super::thor_cross::Side::from_index(cell.index / 8);
+        let (name, face, dim) = self
+            .cross_slots
+            .get(cell.index as usize)
+            .map(|slot| {
+                let dim = w.map(|world| cross_dim(&slot.face, world)).unwrap_or(super::thor_cross::Dim::Ready);
+                (slot.name.clone(), slot.face, dim)
+            })
+            .unwrap_or_else(|| (String::new(), super::thor_cross::Face::default(), super::thor_cross::Dim::Ready));
+        let edge = if held.is_some() && held == side {
+            [0.95, 0.78, 0.28, 1.0]
+        } else {
+            [0.45, 0.48, 0.55, 1.0]
+        };
+        gu.rect(r[0], r[1], r[2], r[3], [0.10, 0.12, 0.18, 0.94]);
+        let b = 1.5;
+        gu.rect(r[0], r[1], r[2], b, edge);
+        gu.rect(r[0], r[1] + r[3] - b, r[2], b, edge);
+        gu.rect(r[0], r[1], b, r[3], edge);
+        gu.rect(r[0] + r[2] - b, r[1], b, r[3], edge);
+        if !name.is_empty() {
+            let icon = (r[2] * 0.46).max(8.0);
+            self.paint_cross_icon(gu, w, &face, r[0] + (r[2] - icon) / 2.0, r[1] + 4.0, icon);
+            if dim != super::thor_cross::Dim::Ready {
+                gu.rect(r[0], r[1], r[2], r[3], [0.02, 0.02, 0.05, 0.55]);
+            }
+            if let super::thor_cross::Dim::Recast(secs) = dim {
+                let text = super::thor_cross::recast_text(secs);
+                gu.companion_text(&text, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0 - 8.0, 1, YELLOW);
+            }
+            let label = fit_label(gu, &name, (r[2] - 4.0).max(1.0));
+            gu.companion_text_scaled(&label, r[0] + r[2] / 2.0, r[1] + r[3] - 16.0, 1, WHITE, 0.72);
+        }
+        let hint = super::thor_cross::BUTTON_HINT[(cell.index % 8) as usize];
+        gu.companion_text(hint, r[0] + 2.0, r[1] + 1.0, 0, GREY);
+        if held.is_some() && held != side {
+            gu.rect(r[0], r[1], r[2], r[3], [0.0, 0.0, 0.0, 0.35]);
+        }
+        self.hits.push((r, Kind::Cross(cell.index)));
+        self.cross_cells.push((cell.index, r));
+    }
+
+    fn paint_cross_icon(
+        &mut self,
+        gu: &mut GameUi,
+        w: Option<&super::World>,
+        face: &super::thor_cross::Face,
+        x: f32,
+        y: f32,
+        size: f32,
+    ) {
+        if let Some(id) = face.item {
+            let cache = w.and_then(|world| world.item_info.as_deref().map(|c| c as &dyn ItemInfo));
+            self.icon(gu, cache, id, x, y, size);
+            return;
+        }
+        let Some(world) = w else { return };
+        let icon = if let Some(id) = face.spell {
+            super::lua::window::Icon::Spell(id)
+        } else if let Some(id) = face.ability {
+            super::lua::window::Icon::Ability(id)
+        } else {
+            return;
+        };
+        let Some((lib, idx)) = icon.sprite(world) else { return };
+        let sw = gu.sprite_width(lib, idx).max(1.0);
+        let sh = gu.sprite_height(lib, idx).max(1.0);
+        let s = size / sw.max(sh);
+        gu.sprite_scaled(lib, idx, x, y, s, s, 0x8080_8080);
+    }
+
     fn bestiary_page(&mut self, gu: &mut GameUi, w: Option<&super::World>, layout: &thor_logic::ScreenLayout) {
         let (list, buttons) = super::thor_bestiary::bar(layout.body, layout.target, layout.gap);
         self.hits.push((list, Kind::List));
@@ -4673,6 +5267,23 @@ impl Model {
             for &(id, rect) in &self.rule_rows {
                 if rect[2] > 1.0 && rect[3] > 1.0 {
                     ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Rule(id), rect });
+                }
+            }
+        }
+        if page.tab == super::thor_logic::CROSSBAR_TAB && page_open {
+            for &(index, rect) in &self.cross_cells {
+                if rect[2] > 1.0 && rect[3] > 1.0 {
+                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::Cross(index), rect });
+                }
+            }
+            for &(index, rect) in &self.cross_rows {
+                if rect[2] > 1.0 && rect[3] > 1.0 {
+                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::CrossRow(index), rect });
+                }
+            }
+            for &(id, rect) in &self.cross_bars {
+                if rect[2] > 1.0 && rect[3] > 1.0 {
+                    ws.push(super::thor_focus::Widget { id: super::thor_focus::Wid::CrossBar(id), rect });
                 }
             }
         }
@@ -8877,6 +9488,327 @@ fn used_of(inv: &super::items::Inventory, c: u8) -> usize {
     inv.slots.range((c, 0)..=(c, 255)).filter(|&(&(cc, i), &(id, _))| id != 0 && !(cc == 0 && i == 0)).count()
 }
 
+fn cross_status(w: Option<&super::World>, m: &Model) -> &'static str {
+    if w.is_none() {
+        return "The crossbar is here once you are in the world.";
+    }
+    if let Some(bad) = m.cross_bad {
+        return bad;
+    }
+    let job_known = w.is_some_and(|world| {
+        world.stats.as_ref().and_then(|s| super::thor_cross::job_pair(s.main.0, s.sub.0)).is_some()
+    });
+    if !job_known {
+        return "Waiting for your job.";
+    }
+    if !m.cross_installed {
+        return "Hotbars is not installed.";
+    }
+    if !m.cross_loaded || !m.cross_on {
+        return "Hotbars is turned off.";
+    }
+    if !m.cross_pad {
+        return "Hotbars is on the keyboard bars.";
+    }
+    super::thor_cross::HOLD
+}
+
+fn cross_recasting(slots: &[super::thor_cross::Slot], w: &super::World) -> bool {
+    let now = std::time::Instant::now();
+    slots.iter().any(|slot| {
+        if let Some(id) = slot.face.spell {
+            return w.spell_recast.get(&id).is_some_and(|end| *end > now);
+        }
+        if let Some(timer) = slot.face.timer.filter(|t| *t != 900) {
+            return w.ability_recast.get(&timer).is_some_and(|end| *end > now);
+        }
+        false
+    })
+}
+
+fn cross_dim(face: &super::thor_cross::Face, w: &super::World) -> super::thor_cross::Dim {
+    let now = std::time::Instant::now();
+    let left = if let Some(id) = face.spell {
+        w.spell_recast.get(&id).map(|end| end.saturating_duration_since(now).as_secs_f32()).unwrap_or(0.0)
+    } else if let Some(timer) = face.timer.filter(|t| *t != 900) {
+        w.ability_recast.get(&timer).map(|end| end.saturating_duration_since(now).as_secs_f32()).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let (mp, tp) = w.vitals.map(|(_, mp, tp, _, _)| (mp, tp)).unwrap_or((0, 0));
+    super::thor_cross::dim(left, face.mp, mp, face.tp_need, tp, face_can(face, w))
+}
+
+fn face_can(face: &super::thor_cross::Face, w: &super::World) -> bool {
+    if let Some(id) = face.spell {
+        let (main, sub) = w.stats.as_ref().map(|s| (s.main, s.sub)).unwrap_or(((0, 0), (0, 0)));
+        if w.actions.as_ref().is_some_and(|a| !a.can_cast(id, main, sub, 0)) {
+            return false;
+        }
+        if w.spells_known.is_empty() {
+            return true;
+        }
+        return known_bit(&w.spells_known, id);
+    }
+    if face.pet {
+        return w.my_pet != 0;
+    }
+    if let Some(id) = face.ability {
+        if face.tp_need > 0 || w.commands_known.is_empty() {
+            return true;
+        }
+        let bit = id.wrapping_sub(0x200) as usize;
+        return w.commands_known.get(64 + bit / 8).is_some_and(|b| b & (1 << (bit % 8)) != 0);
+    }
+    true
+}
+
+fn known_bit(bits: &[u8], id: u16) -> bool {
+    bits.get(id as usize / 8).is_some_and(|b| b & (1 << (id % 8)) != 0)
+}
+
+fn bind_cross(slots: &mut [super::thor_cross::Slot], w: &super::World) {
+    let spells = spell_index(w);
+    let abilities = ability_index(w);
+    for slot in slots {
+        let lines = &slot.lines;
+        slot.face = super::thor_cross::bind_face(
+            lines,
+            |name| spells.get(&name.to_ascii_lowercase()).copied(),
+            |name, kind| {
+                let map = match kind {
+                    "ws" => &abilities.0,
+                    "pet" => &abilities.2,
+                    _ => &abilities.1,
+                };
+                map.get(&name.to_ascii_lowercase()).copied()
+            },
+            |name| item_named(w, name),
+        );
+    }
+}
+
+fn spell_index(w: &super::World) -> std::collections::HashMap<String, (u16, u32)> {
+    use crate::dat::names::NameSource;
+    let mut out = std::collections::HashMap::new();
+    let (Some(actions), Some(names)) = (w.actions.as_ref(), w.names.as_ref()) else { return out };
+    for spell in &actions.spells {
+        if spell.id == 0 || spell.kind == 8 {
+            continue;
+        }
+        let Some(name) = names.spell(spell.id as u32) else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        out.entry(name.to_ascii_lowercase()).or_insert((spell.id, spell.mp as u32));
+    }
+    out
+}
+
+fn ability_index(
+    w: &super::World,
+) -> (
+    std::collections::HashMap<String, super::thor_cross::AbilFacts>,
+    std::collections::HashMap<String, super::thor_cross::AbilFacts>,
+    std::collections::HashMap<String, super::thor_cross::AbilFacts>,
+) {
+    use crate::dat::names::NameSource;
+    let mut ws = std::collections::HashMap::new();
+    let mut ja = std::collections::HashMap::new();
+    let mut pet = std::collections::HashMap::new();
+    let (Some(actions), Some(names)) = (w.actions.as_ref(), w.names.as_ref()) else { return (ws, ja, pet) };
+    for ability in &actions.abilities {
+        if ability.id == 0 {
+            continue;
+        }
+        let Some(name) = names.ability(ability.id as u32) else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        let facts = super::thor_cross::AbilFacts {
+            id: ability.id,
+            timer: (ability.timer != 900).then_some(ability.timer),
+            weaponskill: ability.id < 0x200,
+            pet: ability.id >= 0x400,
+        };
+        let map = if ability.id < 0x200 {
+            &mut ws
+        } else if ability.id >= 0x400 {
+            &mut pet
+        } else {
+            &mut ja
+        };
+        map.entry(name.to_ascii_lowercase()).or_insert(facts);
+    }
+    (ws, ja, pet)
+}
+
+fn item_named(w: &super::World, name: &str) -> Option<u16> {
+    for (&(container, index), &(id, _)) in &w.inv.slots {
+        if container != 0 || index == 0 || id == 0 {
+            continue;
+        }
+        if item_name(w, id).eq_ignore_ascii_case(name) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn push_pick(out: &mut Vec<CrossPick>, name: String, put: super::thor_cross::Put, face: super::thor_cross::Face) {
+    if out.len() >= 400 || name.is_empty() {
+        return;
+    }
+    out.push(CrossPick { name, put, spell: face.spell, ability: face.ability, item: face.item });
+}
+
+fn fill_spells(out: &mut Vec<CrossPick>, w: &super::World, note: &mut &'static str) {
+    use crate::dat::names::NameSource;
+    if w.spells_known.is_empty() {
+        *note = "Spells are not in yet.";
+        return;
+    }
+    let (Some(actions), Some(names)) = (w.actions.as_ref(), w.names.as_ref()) else {
+        *note = "Spells are not in yet.";
+        return;
+    };
+    let mut rows = Vec::new();
+    for spell in &actions.spells {
+        if spell.id == 0 || spell.kind == 8 || spell.levels.iter().all(|lv| *lv < 0) {
+            continue;
+        }
+        if !known_bit(&w.spells_known, spell.id) {
+            continue;
+        }
+        let Some(name) = names.spell(spell.id as u32).filter(|n| !n.is_empty()) else { continue };
+        let line = super::thor_cross::action_line("ma", &name, super::thor_cross::aim(spell.targets));
+        rows.push((name.to_ascii_lowercase(), name, line, spell.id, spell.mp as u32));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, name, line, id, mp) in rows {
+        push_pick(
+            out,
+            name.clone(),
+            super::thor_cross::Put::Macro { name, lines: vec![line] },
+            super::thor_cross::Face { spell: Some(id), mp, ..super::thor_cross::Face::default() },
+        );
+    }
+}
+
+fn fill_abilities(out: &mut Vec<CrossPick>, w: &super::World, note: &mut &'static str) {
+    use crate::dat::names::NameSource;
+    if w.commands_known.is_empty() {
+        *note = "Job abilities are not in yet.";
+        return;
+    }
+    let (Some(actions), Some(names)) = (w.actions.as_ref(), w.names.as_ref()) else {
+        *note = "Job abilities are not in yet.";
+        return;
+    };
+    let mut rows = Vec::new();
+    for ability in &actions.abilities {
+        if !(0x200..0x400).contains(&ability.id) {
+            continue;
+        }
+        let bit = ability.id.wrapping_sub(0x200) as usize;
+        if !w.commands_known.get(64 + bit / 8).is_some_and(|b| b & (1 << (bit % 8)) != 0) {
+            continue;
+        }
+        let Some(name) = names.ability(ability.id as u32).filter(|n| !n.is_empty()) else { continue };
+        let line = super::thor_cross::action_line("ja", &name, super::thor_cross::aim(ability.targets));
+        rows.push((name.to_ascii_lowercase(), name, line, ability.id));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, name, line, id) in rows {
+        push_pick(
+            out,
+            name.clone(),
+            super::thor_cross::Put::Macro { name, lines: vec![line] },
+            super::thor_cross::Face { ability: Some(id), ..super::thor_cross::Face::default() },
+        );
+    }
+}
+
+fn fill_weapons(out: &mut Vec<CrossPick>, w: &super::World, note: &mut &'static str) {
+    use crate::dat::names::NameSource;
+    let (Some(actions), Some(names)) = (w.actions.as_ref(), w.names.as_ref()) else {
+        *note = "Weapon skills are not in yet.";
+        return;
+    };
+    let mut rows = Vec::new();
+    for ability in &actions.abilities {
+        if ability.id == 0 || ability.id >= 0x200 {
+            continue;
+        }
+        let Some(name) = names.ability(ability.id as u32).filter(|n| !n.is_empty()) else { continue };
+        let line = super::thor_cross::action_line("ws", &name, "t");
+        rows.push((name.to_ascii_lowercase(), name, line, ability.id));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, name, line, id) in rows {
+        push_pick(
+            out,
+            name.clone(),
+            super::thor_cross::Put::Macro { name, lines: vec![line] },
+            super::thor_cross::Face {
+                ability: Some(id),
+                tp_need: 1000,
+                ..super::thor_cross::Face::default()
+            },
+        );
+    }
+}
+
+fn fill_items(out: &mut Vec<CrossPick>, w: &super::World) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut rows = Vec::new();
+    for (&(container, index), &(id, _)) in &w.inv.slots {
+        if container != 0 || index == 0 || id == 0 || !seen.insert(id) {
+            continue;
+        }
+        let name = item_name(w, id);
+        if name.is_empty() {
+            continue;
+        }
+        let line = super::thor_cross::action_line("item", &name, "me");
+        rows.push((name.to_ascii_lowercase(), name, line, id));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, name, line, id) in rows {
+        push_pick(
+            out,
+            name.clone(),
+            super::thor_cross::Put::Macro { name, lines: vec![line] },
+            super::thor_cross::Face { item: Some(id), ..super::thor_cross::Face::default() },
+        );
+    }
+}
+
+fn fill_macros(out: &mut Vec<CrossPick>, w: &super::World) {
+    let Some(book) = w.macros.as_ref() else { return };
+    for macro_ in &book.recs {
+        if macro_.is_empty() {
+            continue;
+        }
+        let lines: Vec<String> = (0..6)
+            .map(|k| crate::dat::font::decode_sjis(macro_.line(k)))
+            .filter(|s| !s.is_empty())
+            .take(6)
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let title = macro_.title();
+        let name = if title.trim().is_empty() { lines[0].clone() } else { title };
+        push_pick(
+            out,
+            name.clone(),
+            super::thor_cross::Put::Macro { name, lines },
+            super::thor_cross::Face::default(),
+        );
+    }
+}
+
 fn item_name(w: &super::World, id: u16) -> String {
     w.item_info.as_ref().and_then(|c| c.item(id)).map(|it| it.name.clone()).unwrap_or_else(|| format!("{id}"))
 }
@@ -9037,6 +9969,9 @@ fn wid_bits(id: super::thor_focus::Wid) -> u64 {
         Wid::Loot(i) => 53 << 16 | i as u64,
         Wid::Rule(i) => 54 << 16 | i as u64,
         Wid::Beast(i) => 55 << 16 | i as u64,
+        Wid::Cross(i) => 56 << 16 | i as u64,
+        Wid::CrossBar(i) => 57 << 16 | i as u64,
+        Wid::CrossRow(i) => 58u64 << 16 | i as u64,
     }
 }
 
@@ -9101,6 +10036,9 @@ fn kind_of(id: super::thor_focus::Wid, pins: usize) -> Option<Kind> {
         Wid::Loot(i) => Kind::Lot(i),
         Wid::Rule(i) => Kind::Rule(i),
         Wid::Beast(i) => Kind::Beast(i),
+        Wid::Cross(i) => Kind::Cross(i),
+        Wid::CrossBar(i) => Kind::CrossBar(i),
+        Wid::CrossRow(i) => Kind::CrossRow(i),
         _ => return None,
     })
 }
@@ -11927,12 +12865,12 @@ mod tests {
         #[cfg(feature = "dev-tools")]
         {
             assert_eq!(shoulder(thor_logic::CAMPS_TAB, 11), thor_logic::TIME_TAB, "Camps R1 is Time");
-            assert_eq!(shoulder(0, 8), thor_logic::BESTIARY_TAB, "Map L1 is Bestiary");
+            assert_eq!(shoulder(0, 8), thor_logic::CROSSBAR_TAB, "Map L1 is Crossbar");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::CAMPS_TAB, "GM R1 is Camps when the tab is on");
         }
         #[cfg(not(feature = "dev-tools"))]
         {
-            assert_eq!(shoulder(0, 8), thor_logic::BESTIARY_TAB, "Map L1 is Bestiary");
+            assert_eq!(shoulder(0, 8), thor_logic::CROSSBAR_TAB, "Map L1 is Crossbar");
             assert_eq!(thor_logic::step_frame(6, 1, true), thor_logic::TIME_TAB, "GM R1 is Time");
         }
         let mut m = Model::new();
