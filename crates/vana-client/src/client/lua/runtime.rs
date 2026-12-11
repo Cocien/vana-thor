@@ -165,46 +165,54 @@ fn outside_fns(lua: &Lua, fs: &Table, mod_name: &str) -> mlua::Result<()> {
         "pick_folder",
         lua.create_function(|lua, (title, handler): (Option<String>, Function)| {
             super::api::need(lua, "files.outside")?;
-            // The answer comes back on the net channel; picking a folder is the player's leave to read it.
-            let cb = lua.create_function(move |lua, r: Table| {
-                let body = r.get::<Option<mlua::LuaString>>("body")?;
-                let picked = (r.get::<i64>("status")? == 0)
-                    .then(|| body.map(|b| String::from_utf8_lossy(&b.as_bytes()).into_owned()))
-                    .flatten()
-                    .and_then(|p| allowable(&p).ok());
-                match picked {
-                    Some(c) => {
-                        let shown = c.to_string_lossy().into_owned();
-                        allow(lua, c);
-                        handler.call::<()>(shown)
+            #[cfg(target_os = "android")]
+            {
+                let _ = title;
+                return handler.call::<()>(Value::Nil);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                // The answer comes back on the net channel; picking a folder is the player's leave to read it.
+                let cb = lua.create_function(move |lua, r: Table| {
+                    let body = r.get::<Option<mlua::LuaString>>("body")?;
+                    let picked = (r.get::<i64>("status")? == 0)
+                        .then(|| body.map(|b| String::from_utf8_lossy(&b.as_bytes()).into_owned()))
+                        .flatten()
+                        .and_then(|p| allowable(&p).ok());
+                    match picked {
+                        Some(c) => {
+                            let shown = c.to_string_lossy().into_owned();
+                            allow(lua, c);
+                            handler.call::<()>(shown)
+                        }
+                        None => handler.call::<()>(Value::Nil),
                     }
-                    None => handler.call::<()>(Value::Nil),
-                }
-            })?;
-            let st = state(lua);
-            let id = super::api::next_id(&st);
-            let key = lua.create_registry_value(cb)?;
-            let tx = {
-                let mut s = st.borrow_mut();
-                s.net_pending.push((id, key));
-                if s.net_rx.is_none() {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    (s.net_rx, s.net_tx) = (Some(rx), Some(tx));
-                }
-                s.net_tx.clone().expect("made above")
-            };
-            let title = title.unwrap_or_else(|| "Choose a folder".into());
-            std::thread::Builder::new()
-                .name("lua-pick".into())
-                .spawn(move || {
-                    let r = match rfd::FileDialog::new().set_title(title).pick_folder() {
-                        Some(p) => (0, p.to_string_lossy().into_owned().into_bytes(), Vec::new()),
-                        None => (1, Vec::new(), Vec::new()),
-                    };
-                    let _ = tx.send((id, Ok(r)));
-                })
-                .map_err(|e| mlua::Error::runtime(format!("fs.pick_folder: {e}")))?;
-            Ok(())
+                })?;
+                let st = state(lua);
+                let id = super::api::next_id(&st);
+                let key = lua.create_registry_value(cb)?;
+                let tx = {
+                    let mut s = st.borrow_mut();
+                    s.net_pending.push((id, key));
+                    if s.net_rx.is_none() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        (s.net_rx, s.net_tx) = (Some(rx), Some(tx));
+                    }
+                    s.net_tx.clone().expect("made above")
+                };
+                let title = title.unwrap_or_else(|| "Choose a folder".into());
+                std::thread::Builder::new()
+                    .name("lua-pick".into())
+                    .spawn(move || {
+                        let r = match rfd::FileDialog::new().set_title(title).pick_folder() {
+                            Some(p) => (0, p.to_string_lossy().into_owned().into_bytes(), Vec::new()),
+                            None => (1, Vec::new(), Vec::new()),
+                        };
+                        let _ = tx.send((id, Ok(r)));
+                    })
+                    .map_err(|e| mlua::Error::runtime(format!("fs.pick_folder: {e}")))?;
+                Ok(())
+            }
         })?,
     )?;
     let name = mod_name.to_string();

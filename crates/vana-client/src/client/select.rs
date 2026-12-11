@@ -41,6 +41,7 @@ struct Slot {
 /// Zone, ring and the models of the characters in each slot; loaded off the UI thread.
 pub struct SelectData {
     scene: zone::ZoneScene,
+    geometry: Arc<crate::render::ZoneGeometry>,
     lighting: Option<Lighting>,
     centre: Vec3,
     slots: [Slot; SLOTS],
@@ -101,6 +102,10 @@ impl LobbyFx {
 
     pub fn advance(&mut self, dt: f32) {
         self.dt += dt;
+    }
+
+    pub fn reset_dt(&mut self) {
+        self.dt = 0.0;
     }
 
     /// The scene clock (a title movie's op 0x7d), in minutes.
@@ -216,18 +221,35 @@ impl SelectData {
     pub fn load(index: &Arc<DatIndex>, keys: &Arc<zone::Keys>, looks: &[Option<(Look, u8)>]) -> Result<Self> {
         let file = index.read(zone::file_id(ZONE))?;
         let scene = zone::load_scene(keys, &file)?;
+        let geometry = Arc::new(crate::render::ZoneGeometry::build(&scene));
         let fx = FxLibs::load(index, keys, &file);
         let lighting =
             ZoneWeather::parse(&file).ok().and_then(|w| w.at("suny", MINUTE)).map(|e| Lighting::from_env(&e, MINUTE));
         let ground = Ground::build(&scene);
-        let models: Vec<Option<(Model, u8)>> = looks
-            .iter()
-            .map(|l| {
-                l.as_ref().and_then(|(look, size)| {
-                    load_character(index, look).map_err(|e| log::warn!("select model: {e:#}")).ok().map(|m| (m, *size))
-                })
-            })
-            .collect();
+        let active: Vec<(usize, &(Look, u8))> =
+            looks.iter().enumerate().filter_map(|(i, l)| l.as_ref().map(|x| (i, x))).collect();
+        let models: Vec<Option<(Model, u8)>> = if active.is_empty() {
+            std::iter::repeat_with(|| None).take(looks.len()).collect()
+        } else {
+            let workers = active.len().min(4);
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let slots_out: Vec<std::sync::Mutex<Option<(Model, u8)>>> =
+                (0..looks.len()).map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    s.spawn(|| {
+                        loop {
+                            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(slot_idx, (look, size))) = active.get(k) else { break };
+                            if let Ok(m) = load_character(index, look).map_err(|e| log::warn!("select model: {e:#}")) {
+                                *slots_out[slot_idx].lock().unwrap_or_else(|e| e.into_inner()) = Some((m, *size));
+                            }
+                        }
+                    });
+                }
+            });
+            slots_out.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
+        };
         // FUN_10238580: the centre and (4, 0, 0) turned by pi/8 per slot, each dropped onto the ground.
         let centre = Vec3::new(0.0, ground.settle(0.0, 0.0, -1.0).unwrap_or(0.0), 0.0);
         let slots = std::array::from_fn(|i| {
@@ -242,7 +264,7 @@ impl SelectData {
                 .map(|p| p - feet);
             Slot { feet, near: feet - out, far: feet - out * 2.0, point }
         });
-        Ok(Self { scene, lighting, centre, slots, models, fx })
+        Ok(Self { scene, geometry, lighting, centre, slots, models, fx })
     }
 }
 
@@ -287,7 +309,10 @@ impl Curve {
 pub struct SelectScene {
     data: SelectData,
     zone: Option<ZoneRenderer>,
+    streamed: bool,
     actors: Vec<Option<ActorGpu>>,
+    actor_next: usize,
+    actor_cur: Option<crate::render::ActorUpload>,
     /// The slot the camera is on (+0x14) and the slots whose point 7 has been read (E+0xa8).
     cam_slot: usize,
     latched: [bool; SLOTS],
@@ -303,13 +328,25 @@ pub struct SelectScene {
 }
 
 impl SelectScene {
-    pub fn new(mut data: SelectData) -> Self {
+    pub fn new(data: SelectData) -> Self {
+        Self::with_streaming(data, cfg!(target_os = "android"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_streamed(data: SelectData) -> Self {
+        Self::with_streaming(data, true)
+    }
+
+    fn with_streaming(mut data: SelectData, streamed: bool) -> Self {
         let s = data.slots[0];
         let effects = data.fx.take().map(|l| LobbyFx::new(l, MINUTE, SELECT_VOICES));
         let mut scene = Self {
             data,
             zone: None,
+            streamed,
             actors: Vec::new(),
+            actor_next: 0,
+            actor_cur: None,
             cam_slot: 0,
             latched: [false; SLOTS],
             eye: s.far + HEAD,
@@ -415,6 +452,86 @@ impl SelectScene {
         self.effects.as_mut()
     }
 
+    /// True once zone 744 and every character ring slot have finished uploading and generating mips.
+    pub fn ready(&self, gpu: &Gpu) -> bool {
+        let Some(zone) = &self.zone else { return false };
+        if !zone.ready(gpu) {
+            return false;
+        }
+        if self.streamed {
+            if self.actor_next < self.data.models.len() {
+                return false;
+            }
+            let done = gpu.mips_done();
+            if self.actors.iter().flatten().any(|a| !a.mips_ready(done)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn step_uploads(&mut self, gpu: &Gpu, format: wgpu::TextureFormat, encoder: &mut wgpu::CommandEncoder) {
+        self.step_uploads_with_budget(
+            gpu,
+            format,
+            encoder,
+            crate::render::upload::LOBBY_LOADING_MS,
+            crate::render::MIP_BUDGET,
+        );
+    }
+
+    fn step_uploads_with_budget(
+        &mut self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        encoder: &mut wgpu::CommandEncoder,
+        upload_ms: f64,
+        mip_budget: u64,
+    ) {
+        if self.zone.is_none() {
+            if self.streamed {
+                if !gpu.pipes.zone_ready(format) || (self.effects.is_some() && !gpu.pipes.effects_ready(format)) {
+                    gpu.pipes.ensure_warm(format);
+                    return;
+                }
+                let textures = std::mem::take(&mut self.data.scene.textures);
+                self.zone = Some(ZoneRenderer::streamed(gpu, self.data.geometry.clone(), textures, format));
+            } else {
+                self.zone =
+                    Some(ZoneRenderer::with_geometry(gpu, &self.data.geometry, &self.data.scene.textures, format));
+            }
+        }
+        let zone = self.zone.as_mut().unwrap();
+        if !self.streamed {
+            if self.actors.len() != self.data.models.len() {
+                self.actors =
+                    self.data.models.iter().map(|m| m.as_ref().map(|(model, _)| zone.new_actor(gpu, model))).collect();
+                self.actor_next = self.data.models.len();
+            }
+            return;
+        }
+        gpu.begin_uploads(upload_ms);
+        zone.upload_step(gpu, encoder);
+        if self.actors.len() != self.data.models.len() {
+            self.actors.resize_with(self.data.models.len(), || None);
+        }
+        while self.actor_next < self.data.models.len() && gpu.upload_room() > 0 {
+            let Some((model, _)) = &self.data.models[self.actor_next] else {
+                self.actor_next += 1;
+                continue;
+            };
+            let up = self.actor_cur.get_or_insert_with(|| zone.begin_actor(gpu, model));
+            if !zone.step_actor(gpu, model, up) {
+                break;
+            }
+            self.actors[self.actor_next] = Some(self.actor_cur.take().unwrap().finish());
+            self.actor_next += 1;
+        }
+        if mip_budget > 0 {
+            gpu.run_mips(encoder, mip_budget);
+        }
+    }
+
     pub fn render(
         &mut self,
         gpu: &Gpu,
@@ -424,9 +541,17 @@ impl SelectScene {
         depth: &wgpu::TextureView,
         aspect: f32,
         alive: Option<Vec<u32>>,
-    ) {
+    ) -> bool {
+        self.step_uploads(gpu, format, encoder);
+        if !self.ready(gpu) {
+            self.idle = 0;
+            if let Some(fx) = &mut self.effects {
+                fx.reset_dt();
+            }
+            return false;
+        }
         let view = target.0;
-        let zone = self.zone.get_or_insert_with(|| ZoneRenderer::new(gpu, &self.data.scene, format));
+        let zone = self.zone.as_mut().unwrap();
         zone.lighting = self.data.lighting;
         if self.actors.len() != self.data.models.len() {
             self.actors =
@@ -457,6 +582,7 @@ impl SelectScene {
         if let Some(fx) = &mut self.effects {
             fx.draw(gpu, format, encoder, target, depth, zone, &camera, aspect, alive);
         }
+        true
     }
 }
 
@@ -1507,5 +1633,111 @@ mod tests {
             let p = rest_point(m, POINT, placement(Vec3::new(4.0, 0.0, 0.0), s)).unwrap();
             assert!((p.y - y * s).abs() < 0.01, "{p} vs {}", y * s);
         }
+    }
+
+    #[test]
+    fn streamed_select_waits_for_zone_actor_and_mips() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        // Pre-warm zone pipelines so the test exercises the streaming upload and mip gates deterministically.
+        gpu.pipes.zone(format);
+        gpu.pipes.mips();
+
+        let tex = |name: &str, w: u32, h: u32| {
+            crate::dat::zone::Texture::new(name.into(), 0, w, h, vec![128; (w * h * 4) as usize])
+        };
+        let scene = zone::ZoneScene {
+            regions: Vec::new(),
+            collision: None,
+            placements: Vec::new(),
+            meshes: Vec::new(),
+            textures: vec![tex("zone0", 32, 32)],
+            warnings: Vec::new(),
+            light_keys: Vec::new(),
+            paths: [None, None, None, None],
+            camera_lists: Default::default(),
+            list_base: 0,
+            sway: Default::default(),
+            bumps: Vec::new(),
+        };
+        let geometry = Arc::new(crate::render::ZoneGeometry::build(&scene));
+        let ch = Model {
+            skeleton: crate::dat::character::Skeleton {
+                name: "test".into(),
+                bones: Vec::new(),
+                points: Vec::new(),
+                point_rots: Vec::new(),
+                look_limits: [[0.0; 3]; 2],
+                boxes: Vec::new(),
+                spheres: Vec::new(),
+            },
+            parts: Vec::new(),
+            textures: vec![tex("char0", 32, 32)],
+            animations: Vec::new(),
+            size_info: [0xff; 4],
+            motions: Default::default(),
+            schedulers: Vec::new(),
+            files: Vec::new(),
+            part_files: Vec::new(),
+            cib: [-1; 3],
+            ranged: -1,
+            pc: None,
+            mount: None,
+            init_hidden: [[false; 2]; 10],
+            grips: [None, None],
+            log: Vec::new(),
+            packed: None,
+            skin: None,
+        };
+        let slot = Slot { feet: Vec3::ZERO, near: Vec3::X, far: Vec3::X * 2.0, point: None };
+        let data = SelectData {
+            scene,
+            geometry,
+            lighting: None,
+            centre: Vec3::ZERO,
+            slots: [slot; SLOTS],
+            models: vec![Some((ch, 1))],
+            fx: None,
+        };
+        let mut select = SelectScene::new_streamed(data);
+        assert!(!select.ready(&gpu));
+
+        // Zero upload budget: zone renderer initializes, but zone + actor textures remain pending.
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        select.step_uploads_with_budget(&gpu, format, &mut enc, 0.0, 0);
+        assert!(!select.ready(&gpu));
+
+        // Upload zone + actor textures with zero mip budget: mips are queued, so ready() is still false.
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        select.step_uploads_with_budget(&gpu, format, &mut enc, 1_000.0, 0);
+        assert!(!select.ready(&gpu));
+
+        // Now render with normal mip budget until ready() becomes true and render() draws (returns true).
+        let target_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("select readiness test"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target_tex.create_view(&Default::default());
+        let depth = crate::render::depth_view(&gpu.device, 64, 64);
+        let mut drew = false;
+        for _ in 0..8 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            if select.render(&gpu, format, &mut enc, (&view, None, [64, 64]), &depth, 1.0, None) {
+                drew = true;
+            }
+            gpu.queue.submit([enc.finish()]);
+            let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            if drew {
+                break;
+            }
+        }
+        assert!(select.ready(&gpu));
+        assert!(drew);
     }
 }

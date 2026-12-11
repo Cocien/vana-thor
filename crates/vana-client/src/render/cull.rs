@@ -56,7 +56,7 @@ pub fn reach(own: Option<f32>, door: bool) -> [f32; 2] {
 }
 
 /// What the culling needs of a geometry, built with it (ZoneGeometry::build_keyed).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct CullData {
     /// Per instance: its mesh's box in model space, centre then half extents; the fourth words its reach().
     bounds: Vec<[f32; 8]>,
@@ -427,10 +427,7 @@ pub struct View {
 /// voyage's world) skip the frustum test and draw as they would unculled.
 pub struct CpuCull {
     state: std::sync::Mutex<CpuState>,
-    bounds: Vec<[f32; 8]>,
-    runs: Vec<Run>,
-    boxes: Vec<RunBox>,
-    arg_run: Vec<u32>,
+    data: std::sync::Arc<CullData>,
     pub out: wgpu::Buffer,
 }
 
@@ -446,11 +443,24 @@ struct CpuState {
 
 impl CpuCull {
     /// None with nothing to draw or FFXI_NO_CPU_CULL set (the unculled scene, a check).
+    #[cfg(test)]
     pub fn new(gpu: &Gpu, data: &CullData, instances: &[u8]) -> Option<Self> {
         if data.runs.is_empty() || data.bounds.is_empty() || std::env::var_os("FFXI_NO_CPU_CULL").is_some() {
             return None;
         }
         let instances: Vec<Instance> = bytemuck::pod_collect_to_vec(instances);
+        Self::from_instances(gpu, std::sync::Arc::new(data.clone()), instances)
+    }
+
+    /// Reuses `CullData` precomputed on the loader thread without re-parsing `Instance` bytes.
+    pub fn from_arc(gpu: &Gpu, data: std::sync::Arc<CullData>, instances: &[Instance]) -> Option<Self> {
+        if data.runs.is_empty() || data.bounds.is_empty() || std::env::var_os("FFXI_NO_CPU_CULL").is_some() {
+            return None;
+        }
+        Self::from_instances(gpu, data, instances.to_vec())
+    }
+
+    fn from_instances(gpu: &Gpu, data: std::sync::Arc<CullData>, instances: Vec<Instance>) -> Option<Self> {
         let out = gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("culled instances (CPU)"),
             size: (data.out_len as u64 * INSTANCE_BYTES).max(16),
@@ -466,10 +476,7 @@ impl CpuCull {
         );
         Some(Self {
             state: std::sync::Mutex::new(CpuState { instances, mask: None, listed: None, drawn: 0 }),
-            bounds: data.bounds.clone(),
-            runs: data.runs.clone(),
-            boxes: data.boxes.clone(),
-            arg_run: data.arg_run.clone(),
+            data,
             out,
         })
     }
@@ -494,7 +501,7 @@ impl CpuCull {
             let any = |f: &[bool], r: &Run| {
                 f.get(r.inst_start as usize..r.inst_end as usize).is_some_and(|x| x.iter().any(|&on| on))
             };
-            self.runs.iter().map(|r| any(allowed, r) || any(beyond, r)).collect()
+            self.data.runs.iter().map(|r| any(allowed, r) || any(beyond, r)).collect()
         });
         s.mask = mask.map(|(a, b, reach)| (a.to_vec(), b.to_vec(), reach));
     }
@@ -503,7 +510,8 @@ impl CpuCull {
     pub fn runs_shown(&self, view_proj: Mat4, eye: Vec3, dk: [f32; 2]) -> Vec<bool> {
         let p = planes(view_proj);
         let s = self.state();
-        self.boxes
+        self.data
+            .boxes
             .iter()
             .enumerate()
             .map(|(k, b)| s.listed.as_ref().is_none_or(|l| l[k]) && b.maybe_visible(&p, eye, dk))
@@ -512,7 +520,7 @@ impl CpuCull {
 
     /// The run of an argument slot.
     pub fn run_of(&self, slot: u32) -> usize {
-        self.arg_run[slot as usize] as usize
+        self.data.arg_run[slot as usize] as usize
     }
 
     /// The instances the last run left in (the offscreen benchmark).
@@ -532,7 +540,7 @@ impl CpuCull {
         let mut guard = self.state();
         let s = &mut *guard;
         let planes = frustum(view);
-        let mut placed = Vec::with_capacity(self.runs.len());
+        let mut placed = Vec::with_capacity(self.data.runs.len());
         let mut n = 0u32;
         // Consecutive visible instances go in one copy.
         let mut span: Option<(u32, u32, u32)> = None;
@@ -542,11 +550,11 @@ impl CpuCull {
                 encoder.copy_buffer_to_buffer(src, from as u64 * b, &self.out, to as u64 * b, len as u64 * b);
             }
         };
-        for (k, r) in self.runs.iter().enumerate() {
+        for (k, r) in self.data.runs.iter().enumerate() {
             let start = n;
             if shown.get(k).copied().unwrap_or(false) {
                 for i in r.inst_start..r.inst_end {
-                    let (Some(inst), Some(b)) = (s.instances.get(i as usize), self.bounds.get(i as usize)) else {
+                    let (Some(inst), Some(b)) = (s.instances.get(i as usize), self.data.bounds.get(i as usize)) else {
                         continue;
                     };
                     if !visible(i as usize, inst, b, view, &planes, s.mask.as_ref()) {

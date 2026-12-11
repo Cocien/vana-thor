@@ -115,6 +115,7 @@ impl TwoFa {
         self.picking = true;
         let start = PathBuf::from(self.folder.as_deref().unwrap_or(&self.default_folder));
         let out = self.picked.clone();
+        #[cfg(not(target_os = "android"))]
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title("This server's FINAL FANTASY XI folder");
             if let Some(dir) = start.ancestors().find(|d| d.is_dir()) {
@@ -122,6 +123,12 @@ impl TwoFa {
             }
             *out.lock().unwrap() = Some(dialog.pick_folder());
         });
+        #[cfg(target_os = "android")]
+        {
+            self.picking = false;
+            let _ = start;
+            let _ = out;
+        }
     }
 
     /// The folder picked once the dialog closed (none: cancelled, or still open).
@@ -137,6 +144,12 @@ impl TwoFa {
             Ok(own) => (self.folder, self.error) = (own.map(|d| d.display().to_string()), None),
             Err(e) => self.error = Some(e),
         }
+    }
+
+    /// The focused field takes the soft keyboard: true when that field is a password.
+    #[cfg(target_os = "android")]
+    pub fn keyboard(&self) -> Option<bool> {
+        (self.focus < self.fields().len()).then(|| matches!(self.step, Step::Password) && self.focus < 2)
     }
 
     /// The step's fields: their labels, focus 0.. in order (the new passwords are shown as stars).

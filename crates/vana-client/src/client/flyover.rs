@@ -17,6 +17,7 @@ pub struct FlyoverData {
     title: Title,
     ops: Vec<Op>,
     scene: zone::ZoneScene,
+    geometry: Arc<crate::render::ZoneGeometry>,
     /// The zone's collision, for the camera list under the movie camera.
     ground: super::ground::Ground,
     /// The zone's weather keys, and the title DAT's 0x2f blocks that op 0x7e applies.
@@ -71,11 +72,12 @@ impl FlyoverData {
             .with_context(|| format!("{movie} loads no zone"))?;
         let zone_file = index.read(crate::dat::zone::file_id(zone))?;
         let scene = zone::load_scene(keys, &zone_file)?;
+        let geometry = Arc::new(crate::render::ZoneGeometry::build(&scene));
         let ground = super::ground::Ground::build(&scene);
         let weather = ZoneWeather::parse(&zone_file).ok();
         let fx = super::select::FxLibs::load_zone(index, keys, zone, &zone_file);
         log::info!("flyover {file_id} {movie}: zone {zone}, {} ops", ops.len());
-        Ok(Self { title, ops, scene, ground, weather, envs, rest: Vec::new(), zone, fx })
+        Ok(Self { title, ops, scene, geometry, ground, weather, envs, rest: Vec::new(), zone, fx })
     }
 }
 
@@ -301,7 +303,32 @@ impl Flyover {
             let k = crate::dat::weather::clipping(e.draw_dist, self.clip_x, zone_id).1;
             Lighting::from_env_k(&e, self.minute, k)
         });
-        let zone = self.zone.get_or_insert_with(|| ZoneRenderer::new(gpu, &self.data.scene, format));
+        // The whole zone in one upload stalls the phone long enough for Android to offer to close the app.
+        #[cfg(target_os = "android")]
+        {
+            if self.zone.is_none() {
+                if !gpu.pipes.zone_ready(format) || (self.effects.is_some() && !gpu.pipes.effects_ready(format)) {
+                    gpu.pipes.ensure_warm(format);
+                    return false;
+                }
+                let textures = std::mem::take(&mut self.data.scene.textures);
+                self.zone = Some(ZoneRenderer::streamed(gpu, self.data.geometry.clone(), textures, format));
+            }
+            let zone = self.zone.as_mut().unwrap();
+            gpu.begin_uploads(crate::render::upload::LOBBY_LOADING_MS);
+            zone.upload_step(gpu, encoder);
+            gpu.run_mips(encoder, crate::render::MIP_BUDGET);
+            if !zone.ready(gpu) {
+                return false;
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.zone.get_or_insert_with(|| {
+                ZoneRenderer::with_geometry(gpu, &self.data.geometry, &self.data.scene.textures, format)
+            });
+        }
+        let zone = self.zone.as_mut().unwrap();
         zone.lighting = lighting;
         // The lobby state (FUN_10013ad0) probes under its camera each frame (FUN_101829c0) and puts that camera list
         // in force (FUN_1017a960), as the world does: without it, a zone that places a detailed mesh and a simpler

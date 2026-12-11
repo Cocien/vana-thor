@@ -62,8 +62,13 @@ mod firstrun;
 mod flash;
 mod folder_pick;
 mod footsteps;
+#[cfg(target_os = "android")]
+mod game_data;
 mod game_ui;
 mod gamepad;
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod gamepad_android;
 mod gamepad_dinput;
 #[cfg(target_os = "macos")]
 mod gamepad_gc;
@@ -214,7 +219,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
@@ -246,15 +251,124 @@ impl Task {
             Task::Actions(_) => "actions",
             Task::Furniture(_) => "furniture",
             Task::Ship(_) => "ship",
+            Task::ZoneUserLoaded { .. } => "zone user",
             Task::NameChecked(_) => "name check",
             Task::Created(_) => "created",
             Task::TwoFa(_) => "two-factor",
+            #[cfg(target_os = "android")]
+            Task::GameDataWarm(_) => "game data",
         }
     }
 }
 
 /// The server and account a login was sent for, and the new trust token it brought (Trust this computer), whether or
 /// not the lobby step after it worked.
+/// Android: a background `read_game_data` result tagged with the folder and generation that requested it.
+#[cfg(target_os = "android")]
+struct GameDataWarmDone {
+    generation: u64,
+    dir: std::path::PathBuf,
+    result: Result<GameDataLoaded>,
+}
+
+/// What `game_data()` caches after reading the install (may be built on a worker on Android).
+struct GameDataLoaded {
+    index: Arc<DatIndex>,
+    keys_table: Arc<zone::Keys>,
+    codec: std::result::Result<crate::net::map::compress::Codec, String>,
+    knock_table: Option<[[f32; 3]; 8]>,
+    search_words: Option<Arc<crate::dat::tables::SearchWords>>,
+    blu_data: Arc<crate::dat::blumagic::BluData>,
+    cnq_tables: Option<Arc<crate::dat::tables::CnqTables>>,
+    point_files: [Option<u32>; 6],
+    msg_files: [Option<u32>; 11],
+    ffximain: Vec<u8>,
+}
+
+fn read_game_data(ffxi_dir: &std::path::Path) -> Result<GameDataLoaded> {
+    let index = Arc::new(DatIndex::open(ffxi_dir)?);
+    let ffximain = std::fs::read(crate::dat::ffximain(ffxi_dir))?;
+    let keys_table = Arc::new(zone::Keys::from_ffximain(&ffximain)?);
+    let codec = crate::net::map::compress::Codec::from_ffximain(&ffximain).map_err(|e| format!("{e:#}"));
+    let knock_table = crate::dat::tables::knockback(&ffximain).ok();
+    let search_words = crate::dat::tables::search_words(&ffximain).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
+    let lang = crate::dat::lang::files() as u8;
+    let blu_desc = crate::dat::msg::current_slot_file(&ffximain, lang, 0x1a);
+    let blu_data = Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc));
+    let cnq_tables = crate::dat::tables::conquest(&ffximain).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
+    let point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
+        .map(|slot| crate::dat::msg::current_slot_file(&ffximain, lang, slot));
+    let msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
+        .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&ffximain, lang, slot)).flatten());
+    Ok(GameDataLoaded {
+        index,
+        keys_table,
+        codec,
+        knock_table,
+        search_words,
+        blu_data,
+        cnq_tables,
+        point_files,
+        msg_files,
+        ffximain,
+    })
+}
+
+enum UserIoJob {
+    SaveMacros {
+        macros: macros::Macros,
+        mon: bool,
+    },
+    SaveLogout {
+        dir: std::path::PathBuf,
+        synth: Option<Vec<synth::Record>>,
+        partyreq: Option<Vec<(String, u32)>>,
+        macros: Option<(macros::Macros, bool)>,
+    },
+    LoadZoneUser {
+        generation: u64,
+        ffxi_dir: std::path::PathBuf,
+        content_id: u32,
+        battle: Option<Arc<crate::dat::battle::BattleText>>,
+        need_synth: bool,
+        need_partyreq: bool,
+    },
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+fn run_user_io(rx: std::sync::mpsc::Receiver<UserIoJob>, tasks_tx: std::sync::mpsc::Sender<Task>) {
+    while let Ok(job) = rx.recv() {
+        match job {
+            UserIoJob::SaveMacros { macros, mon } => macros.save(mon),
+            UserIoJob::SaveLogout { dir, synth, partyreq, macros } => {
+                if let Some(h) = synth {
+                    synth::save_history_records(&h, &dir);
+                }
+                if let Some(recs) = partyreq {
+                    partyreq::save_recs(&recs, &dir);
+                }
+                if let Some((m, mon)) = macros {
+                    m.save(mon);
+                }
+            }
+            UserIoJob::LoadZoneUser { generation, ffxi_dir, content_id, battle, need_synth, need_partyreq } => {
+                let macros = macros::Macros::load(
+                    &ffxi_dir,
+                    content_id,
+                    Box::new(move |id| battle.as_ref().and_then(|b| b.group9(id))),
+                );
+                let dir = macros.dir();
+                let synth = need_synth.then(|| synth::read_history(dir));
+                let partyreq = need_partyreq.then(|| partyreq::read_recs(dir));
+                let _ = tasks_tx.send(Task::ZoneUserLoaded { generation, macros, synth, partyreq });
+            }
+            UserIoJob::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
 struct TrustReply {
     server: String,
     username: String,
@@ -316,6 +430,16 @@ enum Task {
     Furniture(Result<furniture::Loaded>),
     /// A ship's model (client/ships.rs).
     Ship(Result<ships::Loaded>),
+    /// Per-character USER/ files loaded on the serialized user-I/O worker after ZoneIn.
+    ZoneUserLoaded {
+        generation: u64,
+        macros: macros::Macros,
+        synth: Option<Vec<synth::Record>>,
+        partyreq: Option<Vec<(String, u32)>>,
+    },
+    /// Android: `DatIndex` and FFXiMain tables off the UI thread (client startup).
+    #[cfg(target_os = "android")]
+    GameDataWarm(GameDataWarmDone),
 }
 
 /// A pick read-back key: bit 63, the actor, a bone or 0x8000 | attach point.
@@ -878,6 +1002,33 @@ fn inside(r: &[f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
 }
 
+#[cfg(target_os = "android")]
+pub(crate) struct LobbyIme {
+    rect: [f32; 4],
+    password: bool,
+    retap: bool,
+}
+
+#[cfg(target_os = "android")]
+pub(crate) struct LobbyImeHint {
+    pub rect: egui::Rect,
+    pub retap: bool,
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn lobby_ime_from_hint(h: LobbyImeHint, ppp: f32, ui_k: (f32, f32)) -> LobbyIme {
+    LobbyIme {
+        rect: [
+            h.rect.min.x * ppp * ui_k.0,
+            h.rect.min.y * ppp * ui_k.1,
+            h.rect.width() * ppp * ui_k.0,
+            h.rect.height() * ppp * ui_k.1,
+        ],
+        password: false,
+        retap: h.retap,
+    }
+}
+
 /// Fills the title's text slots: the help line and the version.
 fn lobby_text(lu: &mut GameUi, slots: &[crate::render::screens::TextSlot], help: &str, color: [u8; 4], version: &str) {
     for t in slots {
@@ -1028,6 +1179,7 @@ fn login_window(
     sounds: &mut Vec<crate::audio::Ui>,
     modern: Option<&mut Option<LoginView>>,
     monitor_scale: f32,
+    #[cfg(target_os = "android")] ime: &mut Option<LobbyIme>,
 ) -> Option<LoginChoice> {
     const CHOICES: [LoginChoice; 3] = [LoginChoice::LogIn, LoginChoice::Create, LoginChoice::Exit];
     let n = fields.len();
@@ -1406,6 +1558,14 @@ fn login_window(
             _ => "Enter your account information to log in.",
         }
     };
+    #[cfg(target_os = "android")]
+    {
+        *ime = (!busy && *focus < n && !fields[*focus].read_only).then(|| LobbyIme {
+            rect: field_rect(*focus),
+            password: fields[*focus].secret,
+            retap: input.clicked && input.pointer.is_some_and(|p| inside(&field_rect(*focus), p)),
+        });
+    }
     let slots = lu.title_with(sw, sh, None, 0, [true; 5], 0, None, true, modern.is_some());
     let help_colour = if help_over.is_some() || busy || status.is_empty() { WHITE } else { YELLOW };
     let shown = |x: &LoginField| if x.secret { "*".repeat(x.text.chars().count()) } else { x.text.clone() };
@@ -7716,6 +7876,7 @@ type ZoneData = (
     Option<crate::dat::weather::ZoneWeather>,
     Arc<crate::render::ZoneGeometry>,
     ZoneEffects,
+    HashMap<u32, String>,
 );
 
 /// Reads and builds a zone (on a loader thread): `bump` config 0017's bump maps, `need_global` DAT 0's effects too.
@@ -7747,7 +7908,8 @@ fn load_zone_data(
             l.prewarm(keys);
             l
         });
-    Ok((scene, ground, weather, geometry, (zone_fx, global)))
+    let names = npc_names(index, zone_id);
+    Ok((scene, ground, weather, geometry, (zone_fx, global), names))
 }
 
 /// Event ops 0x34 / 0x35 (FUN_100b3df0 / FUN_100b3ed0 -> FUN_10184380): another area's scene, collision, effects
@@ -7779,6 +7941,8 @@ impl AreaSwitch {
 
 struct World {
     net: NetHandle,
+    /// Zone geometry and textures waiting for `PipeCache::zone_ready` before creating `ZoneRenderer`.
+    pending_zone_gpu: Option<(Arc<crate::render::ZoneGeometry>, Vec<crate::dat::zone::Texture>, wgpu::TextureFormat)>,
     /// The zone number (NPC names, events, dialogue) and the scene drawn: its map number (the Mog House's in one,
     /// LAB_100facf0), and the scene loading.
     zone: Option<u16>,
@@ -7806,6 +7970,7 @@ struct World {
     gauge_last: Option<Instant>,
     /// The macro files and runner (client/macros.rs), loaded at each zone-in.
     macros: Option<macros::Macros>,
+    zone_user_gen: u64,
     /// The macro palette controller (DAT_1066279c): +0xc open (0, 1 Ctrl, 2 Alt), +0xd pending, +0x10 the hold's
     /// second, each palette's cursor cell.
     palette: (u8, u8, u64, [usize; 2]),
@@ -9046,7 +9211,7 @@ impl Phase {
 struct Gfx {
     window: Arc<Window>,
     gpu: Gpu,
-    surface: wgpu::Surface<'static>,
+    surface: Option<wgpu::Surface<'static>>,
     config: wgpu::SurfaceConfiguration,
     depth: wgpu::TextureView,
     egui_ctx: egui::Context,
@@ -9186,6 +9351,8 @@ pub struct App {
     /// The same of game_dir's files, which sound plays from: title music and lobycwin's tracks (FUN_1023ae80).
     music_installed: u32,
     keys_table: Option<Arc<zone::Keys>>,
+    codec: Option<crate::net::map::compress::Codec>,
+    user_io_tx: Option<std::sync::mpsc::Sender<UserIoJob>>,
     knock_table: Option<[[f32; 3]; 8]>,
     search_words: Option<Arc<crate::dat::tables::SearchWords>>,
     blu_data: Option<Arc<crate::dat::blumagic::BluData>>,
@@ -9285,12 +9452,20 @@ pub struct App {
     /// The title's pressed button (menu index), when, and whether the press was taken (loby2win +0x5e / +0x1c).
     title_press: Option<(usize, Instant, bool)>,
     lobby_values: crate::gamecfg::Values,
+    #[cfg(target_os = "android")]
+    lobby_ime: std::cell::Cell<Option<LobbyIme>>,
     lobby_settings: Option<settings::SettingsUi>,
     /// The start-up update checks (not retail) and the Update window over the title.
     updates: Option<updater::Shared>,
     /// No game files yet: the download window (not retail).
     first_run: Option<firstrun::FirstRun>,
     server_picker: Option<server_picker::Picker>,
+    #[cfg(target_os = "android")]
+    index_warm: LoadState,
+    #[cfg(target_os = "android")]
+    index_warm_gen: u64,
+    #[cfg(target_os = "android")]
+    game_data: Option<game_data::Editor>,
     update_ui: Option<updater::UpdateUi>,
     /// The Update window opened by itself for an out-of-date PlayOnline Viewer (once a run).
     viewer_asked: bool,
@@ -9591,6 +9766,8 @@ impl App {
             installed,
             music_installed: installed,
             keys_table: None,
+            codec: None,
+            user_io_tx: None,
             knock_table: None,
             search_words: None,
             blu_data: None,
@@ -9654,9 +9831,17 @@ impl App {
             lobby_cfg: None,
             title_press: None,
             lobby_values: Default::default(),
+            #[cfg(target_os = "android")]
+            lobby_ime: std::cell::Cell::new(None),
             lobby_settings: None,
             updates,
             first_run: None,
+            #[cfg(target_os = "android")]
+            index_warm: LoadState::Idle,
+            #[cfg(target_os = "android")]
+            index_warm_gen: 0,
+            #[cfg(target_os = "android")]
+            game_data: None,
             update_ui: None,
             viewer_asked: false,
             whats_new,
@@ -10256,6 +10441,52 @@ impl App {
         });
     }
 
+    fn user_io_sender<'a>(
+        slot: &'a mut Option<std::sync::mpsc::Sender<UserIoJob>>,
+        tasks_tx: &std::sync::mpsc::Sender<Task>,
+    ) -> &'a std::sync::mpsc::Sender<UserIoJob> {
+        if slot.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tasks_tx = tasks_tx.clone();
+            let _ = std::thread::Builder::new().name("user-io".into()).spawn(move || run_user_io(rx, tasks_tx));
+            *slot = Some(tx);
+        }
+        slot.as_ref().unwrap()
+    }
+
+    fn apply_game_data(&mut self, g: GameDataLoaded) {
+        self.index = Some(g.index);
+        self.keys_table = Some(g.keys_table);
+        self.codec = g.codec.map_err(|e| log::warn!("ffximain codec: {e}")).ok();
+        self.knock_table = g.knock_table;
+        self.search_words = g.search_words;
+        self.blu_data = Some(g.blu_data);
+        self.cnq_tables = g.cnq_tables;
+        self.point_files = g.point_files;
+        self.msg_files = g.msg_files;
+        self.input.load(&g.ffximain);
+    }
+
+    #[cfg(target_os = "android")]
+    fn start_index_warm(&mut self) {
+        if !crate::android_fs::has_all_files_access() {
+            self.index_warm = LoadState::Failed;
+            self.status = "Turn on All files access for vana-client in system settings.".into();
+            return;
+        }
+        if self.index.is_some() {
+            return;
+        }
+        self.index_warm_gen = self.index_warm_gen.wrapping_add(1);
+        let warm_gen = self.index_warm_gen;
+        self.index_warm = LoadState::Loading;
+        let dir = self.cfg.ffxi_dir();
+        let tx = self.tasks_tx.clone();
+        std::thread::spawn(move || {
+            let result = read_game_data(&dir);
+            let _ = tx.send(Task::GameDataWarm(GameDataWarmDone { generation: warm_gen, dir, result }));
+        });
+    }
     /// What --quit waits for: the script run to its end, else the --screenshot shot.
     fn drive_done(&self) -> bool {
         self.drive.input.as_ref().map_or(self.drive.shot_taken, |s| s.finished())
@@ -10267,33 +10498,53 @@ impl App {
         if self.index.as_ref().is_some_and(|i| i.root() != self.cfg.ffxi_dir()) {
             log::info!("game files: {}", self.cfg.ffxi_dir().display());
             self.index = None;
+            self.codec = None;
             self.name_tables = None;
         }
         if self.index.is_none() {
-            // Everything read into locals first: a folder whose DLL cannot be read leaves the open files and the
-            // tables as they were (index none: the next call tries again).
-            let dir = self.cfg.ffxi_dir();
-            let index = Arc::new(DatIndex::open(&dir)?);
-            let dll_path = crate::dat::ffximain(&dir);
-            let dll = std::fs::read(&dll_path).map_err(|e| anyhow::anyhow!("reading {}: {e}", dll_path.display()))?;
-            let keys = Arc::new(zone::Keys::from_ffximain(&dll)?);
-            // The expansions these files hold (character select, the creator, the world).
-            self.installed = crate::dat::installed(&dir);
-            self.keys_table = Some(keys);
-            self.knock_table = crate::dat::tables::knockback(&dll).ok();
-            self.search_words =
-                crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            let blu_desc = crate::dat::msg::current_slot_file(&dll, 1, 0x1a);
-            self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc)));
-            self.cnq_tables = crate::dat::tables::conquest(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            self.point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
-                .map(|slot| crate::dat::msg::current_slot_file(&dll, 1, slot));
-            self.msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
-                .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, 1, slot)).flatten());
-            self.input.load(&dll);
-            // The DLL tables built outside the client (text commands, chat colours, Monstrosity) follow.
-            crate::dat::use_ffxi_dir(&dir);
-            self.index = Some(index);
+            #[cfg(target_os = "android")]
+            {
+                match self.index_warm {
+                    LoadState::Loading => anyhow::bail!("game data loading"),
+                    LoadState::Failed => anyhow::bail!("game data failed to load"),
+                    LoadState::Idle => {
+                        self.start_index_warm();
+                        anyhow::bail!("game data loading");
+                    }
+                }
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                // Everything read into locals first: a folder whose DLL cannot be read leaves the open files and the
+                // tables as they were (index none: the next call tries again).
+                let dir = self.cfg.ffxi_dir();
+                let index = Arc::new(DatIndex::open(&dir)?);
+                let dll_path = crate::dat::ffximain(&dir);
+                let dll =
+                    std::fs::read(&dll_path).map_err(|e| anyhow::anyhow!("reading {}: {e}", dll_path.display()))?;
+                let keys = Arc::new(zone::Keys::from_ffximain(&dll)?);
+                // The expansions these files hold (character select, the creator, the world).
+                self.installed = crate::dat::installed(&dir);
+                self.keys_table = Some(keys);
+                self.codec = crate::net::map::compress::Codec::from_ffximain(&dll)
+                    .map_err(|e| log::warn!("ffximain codec: {e:#}"))
+                    .ok();
+                self.knock_table = crate::dat::tables::knockback(&dll).ok();
+                self.search_words =
+                    crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
+                let blu_desc = crate::dat::msg::current_slot_file(&dll, 1, 0x1a);
+                self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc)));
+                self.cnq_tables =
+                    crate::dat::tables::conquest(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
+                self.point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
+                    .map(|slot| crate::dat::msg::current_slot_file(&dll, 1, slot));
+                self.msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
+                    .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, 1, slot)).flatten());
+                self.input.load(&dll);
+                // The DLL tables built outside the client (text commands, chat colours, Monstrosity) follow.
+                crate::dat::use_ffxi_dir(&dir);
+                self.index = Some(index);
+            }
         }
         Ok((self.index.clone().unwrap(), self.keys_table.clone().unwrap()))
     }
@@ -10548,7 +10799,16 @@ impl App {
                 | Task::AreaLoaded(..)
                 | Task::SubAreaLoaded(..)
                 | Task::LobbyBack(_)
-        ) {
+        ) && {
+            #[cfg(target_os = "android")]
+            {
+                !matches!(task, Task::GameDataWarm(_))
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                true
+            }
+        } {
             self.busy = false;
         }
         match task {
@@ -10572,11 +10832,49 @@ impl App {
                 (Err(e), _) => log::warn!("furniture: {e:#}"),
                 _ => {}
             },
+            #[cfg(target_os = "android")]
+            Task::GameDataWarm(done) => {
+                if done.generation != self.index_warm_gen || done.dir != self.cfg.ffxi_dir() {
+                    return;
+                }
+                self.index_warm = if done.result.is_ok() { LoadState::Idle } else { LoadState::Failed };
+                match done.result {
+                    Ok(g) => {
+                        log::info!("game data ready");
+                        let dir = self.cfg.ffxi_dir();
+                        self.installed = crate::dat::installed(&dir);
+                        crate::dat::use_ffxi_dir(&dir);
+                        self.apply_game_data(g);
+                        if self.game_ui_state == LoadState::Loading && self.game_ui.is_none() {
+                            self.load_game_ui();
+                        }
+                        if self.flyover_state == LoadState::Loading && self.flyover.is_none() {
+                            self.load_flyover();
+                        }
+                    }
+                    Err(e) => log::warn!("game data: {e:#}"),
+                }
+            }
             Task::Ship(res) => match (res, &mut self.phase) {
                 (Ok(l), Phase::World(w)) => w.ships.ready.push(l),
                 (Err(e), _) => log::warn!("ship: {e:#}"),
                 _ => {}
             },
+            Task::ZoneUserLoaded { generation, macros, synth, partyreq } => {
+                if let Phase::World(world) = &mut self.phase
+                    && world.zone_user_gen == generation
+                {
+                    world.macros = Some(macros);
+                    if let Some(h) = synth {
+                        world.synth.loaded = true;
+                        world.synth.history = h;
+                    }
+                    if let Some(r) = partyreq {
+                        world.partyreq.loaded = true;
+                        world.partyreq.recs = r;
+                    }
+                }
+            }
             Task::Battle(res) => match (res, &mut self.phase) {
                 (Ok(b), Phase::World(w)) => {
                     w.battle = Some(Arc::new(b));
@@ -10765,9 +11063,22 @@ impl App {
                 if let Err(e) = self.game_data() {
                     log::warn!("game files: {e:#}");
                 }
-                match crate::net::map::compress::Codec::from_ffximain(
-                    &std::fs::read(crate::dat::ffximain(&self.cfg.ffxi_dir())).unwrap_or_default(),
-                ) {
+                let codec_res = match self.codec.clone() {
+                    Some(c) => Ok(c),
+                    None => {
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            crate::net::map::compress::Codec::from_ffximain(
+                                &std::fs::read(crate::dat::ffximain(&self.cfg.ffxi_dir())).unwrap_or_default(),
+                            )
+                        }
+                        #[cfg(target_os = "android")]
+                        {
+                            Err(anyhow::anyhow!("no compression table in FFXiMain.dll"))
+                        }
+                    }
+                };
+                match codec_res {
                     Ok(codec) => {
                         let net = net::spawn(login.clone(), self.cfg.username.clone(), codec, self.cfg.gm_window);
                         self.status = format!("Connecting to {}:{}...", login.map.0, login.map.1);
@@ -10798,6 +11109,7 @@ impl App {
                             features,
                             net,
                             zone: None,
+                            pending_zone_gpu: None,
                             loading: None,
                             renderer: None,
                             frame: WorldFrame::default(),
@@ -11084,6 +11396,7 @@ impl App {
                             self_flags: 0,
                             party_asked: false,
                             macros: None,
+                            zone_user_gen: 0,
                             palette: (0, 0, 0, [0, 0]),
                             pad_palette: false,
                             pad_hold: 0,
@@ -11763,8 +12076,8 @@ impl App {
             return self.zone_loaded(zone_id, map_no, result, None);
         }
         match (result, &self.gfx) {
-            (Ok((mut scene, ground, weather, geometry, fx)), Some(gfx)) => {
-                let names = scene.textures.iter().map(|t| t.name.clone()).collect();
+            (Ok((mut scene, ground, weather, geometry, fx, names)), Some(gfx)) => {
+                let tex_names = scene.textures.iter().map(|t| t.name.clone()).collect();
                 let r = ZoneRenderer::streamed(
                     &gfx.gpu,
                     geometry.clone(),
@@ -11772,7 +12085,8 @@ impl App {
                     gfx.config.format.remove_srgb_suffix(),
                 );
                 log::info!("preload: zone {zone_id} loaded in {ms:.0} ms; streaming to the GPU");
-                p.ready = Some(preload::Ready { data: (scene, ground, weather, geometry, fx), gpu: (r, names) });
+                p.ready =
+                    Some(preload::Ready { data: (scene, ground, weather, geometry, fx, names), gpu: (r, tex_names) });
             }
             (Err(e), _) => {
                 log::warn!("preload: zone {zone_id}: {e:#}");
@@ -11796,7 +12110,7 @@ impl App {
         (world.ships, world.ship_jobs) = (Default::default(), Vec::new());
         world.area = AreaSwitch::default();
         match result {
-            Ok((mut scene, ground, weather, geometry, (zone_fx, global_fx))) => {
+            Ok((mut scene, ground, weather, geometry, (zone_fx, global_fx), zone_npc_names)) => {
                 let asked = world.sub.asked.take();
                 let names = match &pre {
                     Some((_, names)) => names.clone(),
@@ -11840,16 +12154,17 @@ impl App {
                 world.voyage.set_path(&scene.paths);
                 // Its geometry and textures go up over the next frames; the indicator stays until then.
                 if let Some(gfx) = &self.gfx {
+                    let fmt = gfx.config.format.remove_srgb_suffix();
                     world.effects.reg.light_keys = geometry.light_keys.clone();
-                    world.renderer = Some(match pre {
-                        Some((r, _)) => r,
-                        None => ZoneRenderer::streamed(
-                            &gfx.gpu,
-                            geometry,
-                            std::mem::take(&mut scene.textures),
-                            gfx.config.format.remove_srgb_suffix(),
-                        ),
-                    });
+                    if let Some((r, _)) = pre {
+                        world.renderer = Some(r);
+                    } else if gfx.gpu.pipes.zone_ready(fmt) {
+                        world.renderer =
+                            Some(ZoneRenderer::streamed(&gfx.gpu, geometry, std::mem::take(&mut scene.textures), fmt));
+                    } else {
+                        gfx.gpu.pipes.ensure_warm(fmt);
+                        world.pending_zone_gpu = Some((geometry, std::mem::take(&mut scene.textures), fmt));
+                    }
                     world.zone_uploading = Some(Instant::now());
                 }
                 world.ground = Some(ground);
@@ -11858,7 +12173,7 @@ impl App {
                 let old_zone = world.zone.replace(zone_id);
                 world.lua.raise("zone_change", vec![zone_id.into(), old_zone.into()]);
                 world.scene = Some(map_no);
-                world.npc_names = world.index.as_ref().map(|i| npc_names(i, zone_id)).unwrap_or_default();
+                world.npc_names = zone_npc_names;
                 // An NPC that came before the list has the fallback name (retail reads the list before any packet).
                 for (id, e) in world.entities.iter_mut().filter(|(_, e)| e.index < 0x700 && e.name == "NPC") {
                     if let Some(n) = world.npc_names.get(id) {
@@ -12102,6 +12417,7 @@ impl App {
         let mut took: Option<(u16, u16, preload::Ready, Instant)> = None;
         // The coming frame's time, as `frame_clock` measures it after this.
         let ready_dt = self.frame_dt();
+        let _ = Self::user_io_sender(&mut self.user_io_tx, &self.tasks_tx);
         let Phase::World(world) = &mut self.phase else { return };
         world.net.stats.rate_ms.store(self.cfg.send_interval, std::sync::atomic::Ordering::Relaxed);
         world.net.stats.gm_window.store(self.cfg.gm_window, std::sync::atomic::Ordering::Relaxed);
@@ -12151,7 +12467,10 @@ impl App {
                     if let Some(mut m) = world.macros.take() {
                         m.mix.merge(&world.spells_known);
                         m.aix.merge(&monstrosity::ability_bits(world).unwrap_or_else(|| world.commands_known.clone()));
-                        m.save(monstrosity::active(world));
+                        let mon = monstrosity::active(world);
+                        if let Some(io) = &self.user_io_tx {
+                            let _ = io.send(UserIoJob::SaveMacros { macros: m, mon });
+                        }
                     }
                     self.status = "Zoning...".into();
                     // Its zone-in can come in the same drain, so the hold starts here, not from zoning_since.
@@ -12264,26 +12583,27 @@ impl App {
                     world.helpdesk = None;
                     world.macroedit = None;
                     // Field entry reads every macro file (FUN_101ba030); LSB's content id is the character id.
-                    let bt = world.battle.clone();
-                    world.macros = Some(macros::Macros::load(
-                        &self.cfg.ffxi_dir(),
-                        world.my_id,
-                        Box::new(move |id| bt.as_ref().and_then(|b| b.group9(id))),
-                    ));
-                    if world.equipsets.is_none()
-                        && let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf())
-                    {
-                        world.equipsets = Some(equipsets::EquipSets::new(dir));
+                    // Run on the serialized user-I/O worker so any Zoning SaveMacros finishes before loading.
+                    let ffxi_dir = self.cfg.ffxi_dir();
+                    let user_dir = ffxi_dir.join("USER").join(format!("{:x}", world.my_id));
+                    if world.equipsets.is_none() {
+                        world.equipsets = Some(equipsets::EquipSets::new(user_dir));
                     }
-                    if !world.synth.loaded
-                        && let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf())
-                    {
-                        synth::load_history(world, &dir);
-                    }
-                    if !world.partyreq.loaded
-                        && let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf())
-                    {
-                        partyreq::load(world, &dir);
+                    world.zone_user_gen = world.zone_user_gen.wrapping_add(1);
+                    let generation = world.zone_user_gen;
+                    let content_id = world.my_id;
+                    let battle = world.battle.clone();
+                    let need_synth = !world.synth.loaded;
+                    let need_partyreq = !world.partyreq.loaded;
+                    if let Some(io) = &self.user_io_tx {
+                        let _ = io.send(UserIoJob::LoadZoneUser {
+                            generation,
+                            ffxi_dir,
+                            content_id,
+                            battle,
+                            need_synth,
+                            need_partyreq,
+                        });
                     }
                     // Any game-state change shows the UI again.
                     world.ui_hidden = false;
@@ -12952,19 +13272,33 @@ impl App {
                 NetEvent::Logout { state } => {
                     log::info!("logged out of the zone (0x00B state {state})");
                     world.chat.filter = None;
-                    if let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf()) {
-                        synth::save_history(world, &dir);
-                        partyreq::save(world, &dir);
-                    }
-                    if let Some(mut m) = world.macros.take() {
+                    let dir = world
+                        .macros
+                        .as_ref()
+                        .map(|m| m.dir().to_path_buf())
+                        .unwrap_or_else(|| self.cfg.ffxi_dir().join("USER").join(format!("{:x}", world.my_id)));
+                    let synth = world.synth.loaded.then(|| world.synth.history.clone());
+                    let partyreq = world.partyreq.loaded.then(|| world.partyreq.recs.clone());
+                    let macros = world.macros.take().map(|mut m| {
                         m.mix.merge(&world.spells_known);
                         m.aix.merge(&monstrosity::ability_bits(world).unwrap_or_else(|| world.commands_known.clone()));
-                        m.save(monstrosity::active(world));
+                        (m, monstrosity::active(world))
+                    });
+                    let shutdown = world.shutdown;
+                    let io = Self::user_io_sender(&mut self.user_io_tx, &self.tasks_tx);
+                    if synth.is_some() || partyreq.is_some() || macros.is_some() {
+                        let _ = io.send(UserIoJob::SaveLogout { dir, synth, partyreq, macros });
+                    }
+                    if shutdown {
+                        let (done_tx, done_rx) = std::sync::mpsc::channel();
+                        if io.send(UserIoJob::Flush(done_tx)).is_ok() {
+                            let _ = done_rx.recv();
+                        }
                     }
                     // The server has ended the session (the net thread is done) whatever our toggle thinks: it cancels a
                     // countdown by itself (moving), so the local flag can be off when its logout comes.
                     self.status = "Logged out.".into();
-                    self.exit_requested = world.shutdown;
+                    self.exit_requested = shutdown;
                     self.back_to_login(false);
                     return;
                 }
@@ -13612,24 +13946,32 @@ impl App {
         if !wanted.is_empty()
             && let Ok((index, _)) = self.game_data()
         {
-            let tx = self.tasks_tx.clone();
-            std::thread::spawn(move || {
-                for (key, source) in wanted {
-                    let model = match source {
-                        Source::Pc(look) => crate::dat::character::load_character(&index, &look),
-                        Source::Npc(look) => crate::dat::npc::load_npc(&index, &look),
-                        Source::File(file) => crate::dat::npc::load_file_model(&index, file),
-                        Source::Folder(file, a, b) => crate::dat::npc::load_folder_model(&index, file, a, b),
-                    };
-                    let _ = tx.send(Task::CharacterLoaded(
-                        key,
-                        model.map(|mut m| {
-                            m.prepare();
-                            m
-                        }),
-                    ));
-                }
-            });
+            let workers = wanted.len().min(4);
+            let queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(wanted)));
+            for _ in 0..workers {
+                let index = index.clone();
+                let tx = self.tasks_tx.clone();
+                let queue = queue.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let item = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                        let Some((key, source)) = item else { break };
+                        let model = match source {
+                            Source::Pc(look) => crate::dat::character::load_character(&index, &look),
+                            Source::Npc(look) => crate::dat::npc::load_npc(&index, &look),
+                            Source::File(file) => crate::dat::npc::load_file_model(&index, file),
+                            Source::Folder(file, a, b) => crate::dat::npc::load_folder_model(&index, file, a, b),
+                        };
+                        let _ = tx.send(Task::CharacterLoaded(
+                            key,
+                            model.map(|mut m| {
+                                m.prepare();
+                                m
+                            }),
+                        ));
+                    }
+                });
+            }
         }
         let Phase::World(_) = &self.phase else { return };
         if let Some((zone_id, map_no, r, since)) = took {
@@ -16116,6 +16458,13 @@ impl App {
     fn ui(&mut self, ctx: &egui::Context, window: [u32; 2]) {
         let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
         self.ui_drawn = false;
+        #[cfg(target_os = "android")]
+        {
+            self.lobby_ime.set(None);
+            if let Some(m) = self.modern.as_mut() {
+                m.lobby_ime.set(None);
+            }
+        }
         // Config-tool 0037 / 0038: the UI is laid out at its size and stretched to the window.
         let size = self.cfg.ui_size(window);
         self.ui_k = (size[0] as f32 / window[0].max(1) as f32, size[1] as f32 / window[1].max(1) as f32);
@@ -16272,25 +16621,34 @@ impl App {
                 }
                 firstrun::Action::Quit => self.exit_requested = true,
                 firstrun::Action::Ready => {
-                    // The folder may have been changed in the window: the config keeps it.
-                    self.cfg.game_dir = fr.game_dir().to_path_buf();
+                    let dir = fr.game_dir().to_path_buf();
                     self.first_run = None;
-                    // Audio opened on the empty folder (and the title music failed): open it on the new files.
-                    self.audio = None;
-                    self.audio_tried = false;
-                    self.music_installed = crate::dat::installed(&self.cfg.main_ffxi_dir());
-                    self.index = None;
-                    self.keys_table = None;
-                    crate::dat::dll_files_changed();
-                    self.game_ui_state = LoadState::Idle;
-                    self.flyover_state = LoadState::Idle;
-                    self.cfg.installed = true;
-                    // From the fixed first-start window to the configured one.
-                    self.window_dirty = true;
-                    if let Err(e) = self.cfg.save() {
-                        log::warn!("saving the config: {e:#}");
+                    #[cfg(target_os = "android")]
+                    {
+                        log::info!("first start ready: {}", dir.display());
+                        self.status = "Loading game data…".into();
+                        self.android_use_game_dir(dir);
+                        self.window_dirty = true;
+                        self.scene_loads();
                     }
-                    self.updates = Some(updater::start(self.cfg.main_ffxi_dir(), uses_playonline(&self.cfg)));
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        self.cfg.game_dir = dir;
+                        self.audio = None;
+                        self.audio_tried = false;
+                        self.music_installed = crate::dat::installed(&self.cfg.main_ffxi_dir());
+                        self.index = None;
+                        self.keys_table = None;
+                        crate::dat::dll_files_changed();
+                        self.game_ui_state = LoadState::Idle;
+                        self.flyover_state = LoadState::Idle;
+                        self.cfg.installed = true;
+                        self.window_dirty = true;
+                        if let Err(e) = self.cfg.save() {
+                            log::warn!("saving the config: {e:#}");
+                        }
+                        self.updates = Some(updater::start(self.cfg.main_ffxi_dir(), uses_playonline(&self.cfg)));
+                    }
                 }
                 firstrun::Action::Begin(dir) => {
                     self.cfg.game_dir = dir;
@@ -16300,10 +16658,44 @@ impl App {
                 }
                 firstrun::Action::None => {}
             }
+            #[cfg(target_os = "android")]
+            {
+                self.mouse.visible = false;
+                self.ui_drawn = true;
+            }
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if let Some(editor) = self.game_data.as_mut() {
+            match editor.ui(ctx) {
+                game_data::Action::Close => self.game_data = None,
+                game_data::Action::Apply(dir) => {
+                    self.game_data = None;
+                    self.android_use_game_dir(dir);
+                }
+                game_data::Action::None => {}
+            }
+            self.ui_drawn = true;
             return;
         }
         if self.game_ui.is_none() {
             if self.game_ui_state == LoadState::Failed {
+                #[cfg(target_os = "android")]
+                if self.first_run.is_none()
+                    && firstrun::before_title(&self.cfg.game_dir, &self.cfg.ffxi_dir(), self.cfg.installed)
+                {
+                    log::warn!("lobby UI failed; opening first-start (install may be incomplete)");
+                    if self.cfg.installed {
+                        self.cfg.installed = false;
+                        let _ = self.cfg.save();
+                    }
+                    self.index = None;
+                    self.index_warm = LoadState::Idle;
+                    self.game_ui_state = LoadState::Idle;
+                    self.flyover_state = LoadState::Idle;
+                    self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
+                    return;
+                }
                 // With Modern on, in the theme's frame and colours.
                 let m = self.modern.as_ref().filter(|_| self.cfg.modern_ui);
                 let shown = egui::Area::new(egui::Id::unique("error"))
@@ -16454,6 +16846,8 @@ impl App {
                         .or_else(|| self.twofa.as_ref().map(|t| t.help()));
                     // Not retail: Update while something is out of date.
                     let update = self.updates.as_ref().is_some_and(|s| s.lock().unwrap().any());
+                    #[cfg(target_os = "android")]
+                    let mut field_ime = None;
                     let chosen = login_window(
                         lu,
                         shown,
@@ -16472,7 +16866,13 @@ impl App {
                         &mut sounds,
                         modern_ui.then_some(&mut view),
                         ctx.native_pixels_per_point().unwrap_or(1.0),
+                        #[cfg(target_os = "android")]
+                        &mut field_ime,
                     );
+                    #[cfg(target_os = "android")]
+                    if self.login_error.is_none() && self.update_ui.is_none() && self.twofa.is_none() && !busy {
+                        self.lobby_ime.set(field_ime);
+                    }
                     drop(fields);
                     // Trust this computer is the account's: unticked, its token goes at once.
                     if trusted != self.cfg.trust_computer {
@@ -16503,6 +16903,10 @@ impl App {
                     if let Some(v) = &view {
                         let mo = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
                         mo.login_form(ctx, window, self.cfg.modern_scale, self.ui_k, v);
+                        #[cfg(target_os = "android")]
+                        if let Some(h) = mo.lobby_ime.take() {
+                            self.lobby_ime.set(Some(lobby_ime_from_hint(h, ctx.pixels_per_point(), self.ui_k)));
+                        }
                         if let (Some((text, colour)), Some((strip, ver))) =
                             (lu.modern_help.take(), lu.help_rects(size[0] as f32, size[1] as f32))
                         {
@@ -16545,6 +16949,8 @@ impl App {
                         }
                     }
                     // The two-factor window over the form (client/twofa.rs).
+                    #[cfg(target_os = "android")]
+                    let mut account_ime = None;
                     if let Some(t) = self.twofa.as_mut() {
                         // Game files: a folder picked is the server's once it holds the game files.
                         if let Some(dir) = t.take_picked() {
@@ -16563,6 +16969,20 @@ impl App {
                         }
                         let mut tv = None;
                         let act = twofa::window(lu, &input, size, t, busy, &mut sounds, modern_ui.then_some(&mut tv));
+                        #[cfg(target_os = "android")]
+                        {
+                            account_ime = (!busy && !matches!(act, Some(twofa::Act::Close)))
+                                .then(|| t.keyboard())
+                                .flatten()
+                                .map(|password| LobbyIme {
+                                    rect: tv
+                                        .as_ref()
+                                        .and_then(|v| v.fields.get(v.focus).map(|(r, _)| *r))
+                                        .unwrap_or([0.0, 0.0, 2.0, 16.0]),
+                                    password,
+                                    retap: input.clicked,
+                                });
+                        }
                         if let Some(v) = &tv {
                             self.modern.get_or_insert_with(|| modern::Modern::new(ctx)).twofa_window(
                                 ctx,
@@ -16597,6 +17017,10 @@ impl App {
                             }
                             None => {}
                         }
+                    }
+                    #[cfg(target_os = "android")]
+                    if self.twofa.is_some() && self.login_error.is_none() {
+                        self.lobby_ime.set(account_ime);
                     }
                     // Server catalogue repo over the form.
                     if let Some(c) = self.login_catalogue.as_mut() {
@@ -17122,6 +17546,10 @@ impl App {
                                     }
                                     lobby_changes(&out.changed, &mut lobby_apply);
                                     closed |= out.closed;
+                                    #[cfg(target_os = "android")]
+                                    if out.open_game_data {
+                                        self.game_data = Some(game_data::Editor::new(self.cfg.game_dir.clone()));
+                                    }
                                 }
                                 if closed {
                                     self.lobby_cfg = None;
@@ -17171,6 +17599,11 @@ impl App {
                                             (s.s.music, s.s.effects) = (v, v);
                                             self.lobby_settings = Some(s);
                                             settings_new = true;
+                                        }
+                                        #[cfg(target_os = "android")]
+                                        if out.open_game_data {
+                                            self.game_data = Some(game_data::Editor::new(self.cfg.game_dir.clone()));
+                                            self.lobby_cfg = None;
                                         }
                                         if out.closed {
                                             self.lobby_cfg = None;
@@ -17388,6 +17821,22 @@ impl App {
                             out.action = out.action.or(more.action);
                             out.moved = more.moved.or(out.moved);
                             out.input |= more.input;
+                            #[cfg(target_os = "android")]
+                            if !busy
+                                && matches!(self.select_ui.focus, select::Focus::Rename(_))
+                                && let Some(h) = m.lobby_ime.take()
+                            {
+                                self.lobby_ime.set(Some(lobby_ime_from_hint(h, ctx.pixels_per_point(), self.ui_k)));
+                            }
+                        }
+                        #[cfg(target_os = "android")]
+                        if !modern_ui && !busy && matches!(self.select_ui.focus, select::Focus::Rename(_)) {
+                            let r = gu.chmkname_field_rect(sw, sh);
+                            self.lobby_ime.set(Some(LobbyIme {
+                                rect: r,
+                                password: false,
+                                retap: input.clicked && input.pointer.is_some_and(|p| inside(&r, p)),
+                            }));
                         }
                         if let Some(a) = self.audio.as_mut() {
                             for s in &out.sounds {
@@ -17626,6 +18075,28 @@ impl App {
                         } else {
                             (creator::draw_ui(gu, &view, sw, sh, status_line, None), creator::Pointer::default())
                         };
+                        #[cfg(target_os = "android")]
+                        if step == 5
+                            && !name_hidden
+                            && self.creator_world.is_none()
+                            && self.creator_ok.is_none()
+                            && !busy
+                        {
+                            if modern_ui {
+                                if let Some(m) = self.modern.as_ref()
+                                    && let Some(h) = m.lobby_ime.take()
+                                {
+                                    self.lobby_ime.set(Some(lobby_ime_from_hint(h, ctx.pixels_per_point(), self.ui_k)));
+                                }
+                            } else {
+                                let r = gu.chmkname_field_rect(sw, sh);
+                                self.lobby_ime.set(Some(LobbyIme {
+                                    rect: r,
+                                    password: false,
+                                    retap: input.clicked && input.pointer.is_some_and(|p| inside(&r, p)),
+                                }));
+                            }
+                        }
                         let pointer = input.pointer.filter(|_| !busy);
                         let mut check = false;
                         if modern_ui {
@@ -18496,9 +18967,23 @@ impl App {
             self.game_ui_state = LoadState::Failed;
             return;
         }
+        #[cfg(target_os = "android")]
+        if self.index.is_none() {
+            if self.index_warm == LoadState::Loading {
+                return;
+            }
+            if self.index_warm == LoadState::Idle {
+                self.start_index_warm();
+                return;
+            }
+        }
         let index = match self.game_data() {
             Ok((index, _)) => index,
             Err(e) => {
+                #[cfg(target_os = "android")]
+                if self.index_warm == LoadState::Loading {
+                    return;
+                }
                 log::warn!("lobby UI: {e:#}");
                 self.game_ui_state = LoadState::Failed;
                 return;
@@ -18523,7 +19008,21 @@ impl App {
     /// Loads a random title movie and its zone on a worker thread.
     fn load_flyover(&mut self) {
         self.flyover_state = LoadState::Loading;
+        #[cfg(target_os = "android")]
+        if self.index.is_none() {
+            if self.index_warm == LoadState::Loading {
+                return;
+            }
+            if self.index_warm == LoadState::Idle {
+                self.start_index_warm();
+                return;
+            }
+        }
         let Ok((index, keys)) = self.game_data() else {
+            #[cfg(target_os = "android")]
+            if self.index_warm == LoadState::Loading {
+                return;
+            }
             self.flyover_state = LoadState::Failed;
             return;
         };
@@ -18565,6 +19064,10 @@ impl App {
             return;
         }
         let Some(mut gfx) = self.gfx.take() else { return };
+        if gfx.surface.is_none() {
+            self.gfx = Some(gfx);
+            return;
+        }
         if !self.shown {
             self.shown = true;
             gfx.window.set_visible(true);
@@ -18597,7 +19100,7 @@ impl App {
         let movie = self.movie.get_or_insert_with(|| crate::render::movie::Movie::new(&gfx.gpu, gfx.config.format));
         if let Some(o) = self.opening.as_mut()
             && let wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) =
-                gfx.surface.get_current_texture()
+                gfx.surface.as_ref().expect("surface").get_current_texture()
         {
             if let Some(f) = o.fresh.take() {
                 movie.upload(&gfx.gpu, &f);
@@ -18636,7 +19139,7 @@ impl App {
             }
             gfx.gpu.queue.present(frame);
         } else {
-            gfx.surface.configure(&gfx.gpu.device, &gfx.config);
+            gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
         }
         self.gfx = Some(gfx);
     }
@@ -18762,9 +19265,12 @@ impl App {
             }
         }
         if std::mem::take(&mut self.present_dirty) {
-            gfx.config.present_mode =
-                present_mode(&gfx.surface.get_capabilities(&gfx.gpu.adapter), self.frame_limit, &gfx.window);
-            gfx.surface.configure(&gfx.gpu.device, &gfx.config);
+            gfx.config.present_mode = present_mode(
+                &gfx.surface.as_ref().expect("surface").get_capabilities(&gfx.gpu.adapter),
+                self.frame_limit,
+                &gfx.window,
+            );
+            gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
         }
         self.perf.limit = format!(
             "limit {}  present {:?}",
@@ -19028,7 +19534,8 @@ impl App {
         self.key_functions(dt);
         perf::timed(|| "movement".into(), || self.update_movement(dt));
         if matches!(&self.phase, Phase::Characters { screen: LobbyScreen::Create, .. })
-            && (self.creator_simple || self.creator.as_ref().is_some_and(|c| c.wants().is_some()))
+            && (self.creator_simple
+                || self.creator.as_ref().is_some_and(|c| self.gfx.as_ref().is_some_and(|g| c.ready(&g.gpu))))
             && self.lobby_fade.next.is_none()
         {
             self.lobby_fade.scene_to = 1.0;
@@ -19037,7 +19544,8 @@ impl App {
         if matches!(&self.phase, Phase::Characters { screen: LobbyScreen::Select | LobbyScreen::Delete, .. })
             && self.lobby_fade.next.is_none()
         {
-            let up = if self.select.is_some() || self.select_state == LoadState::Failed { 1.0 } else { 0.0 };
+            let select_ready = self.select.as_ref().is_some_and(|s| self.gfx.as_ref().is_some_and(|g| s.ready(&g.gpu)));
+            let up = if select_ready || self.select_state == LoadState::Failed { 1.0 } else { 0.0 };
             (self.lobby_fade.ui_to, self.lobby_fade.scene_to) = (up, up);
         }
         if let Some(next) = self.lobby_fade.step(dt * 60.0) {
@@ -19412,10 +19920,38 @@ impl App {
         if self.ui_drawn {
             platform.cursor_icon =
                 if self.cfg.tool("0021") == 0 { egui::CursorIcon::None } else { egui::CursorIcon::Default };
+            #[cfg(target_os = "android")]
+            if self.first_run.is_some() || self.cfg.tool("0021") == 0 {
+                platform.cursor_icon = egui::CursorIcon::None;
+                gfx.window.set_cursor_visible(false);
+                self.mouse.invalidate();
+            }
         } else {
             self.mouse.invalidate();
         }
+        #[cfg(target_os = "android")]
+        if platform.ime.is_none()
+            && !matches!(&self.phase, Phase::World(_))
+            && let Some(ime) = self.lobby_ime.take()
+        {
+            let (ppp, k) = (ctx.pixels_per_point(), self.ui_k);
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(ime.rect[0] / k.0 / ppp, ime.rect[1] / k.1 / ppp),
+                egui::vec2(ime.rect[2] / k.0 / ppp, ime.rect[3] / k.1 / ppp),
+            );
+            platform.ime = Some(egui::output::IMEOutput {
+                purpose: if ime.password { egui::IMEPurpose::Password } else { egui::IMEPurpose::Normal },
+                rect,
+                cursor_rect: rect,
+                should_interrupt_composition: ime.retap,
+            });
+        }
+        #[cfg(target_os = "android")]
+        if matches!(&self.phase, Phase::World(_)) {
+            platform.ime = None;
+        }
         // The open chat line takes an IME (ours): its caret places the candidate window; closed, the IME is off.
+        #[cfg(not(target_os = "android"))]
         if let Phase::World(w) = &self.phase
             && w.typing
             && platform.ime.is_none()
@@ -19645,7 +20181,7 @@ impl App {
                     }
                     let alive = self.audio.as_ref().map(|a| a.alive());
                     fly.draw_distance = self.cfg.draw_distance;
-                    fly.render(
+                    g.drew_world = fly.render(
                         &gfx.gpu,
                         gfx.config.format,
                         encoder,
@@ -19654,7 +20190,7 @@ impl App {
                         bg,
                         aspect,
                         alive,
-                    );
+                    ) || g.drew_world;
                     for c in fly.take_sounds() {
                         let Some(a) = &mut self.audio else { break };
                         play_fx_sound(a, c);
@@ -19662,7 +20198,7 @@ impl App {
                 }
                 _ => {
                     let alive = self.audio.as_ref().map(|a| a.alive());
-                    cr.render(
+                    g.drew_world = cr.render(
                         &gfx.gpu,
                         gfx.config.format,
                         encoder,
@@ -19670,14 +20206,13 @@ impl App {
                         &scene_depth,
                         aspect,
                         alive,
-                    );
+                    ) || g.drew_world;
                     for c in cr.effects.as_mut().map(|fx| fx.take_sounds()).unwrap_or_default() {
                         let Some(a) = &mut self.audio else { break };
                         play_fx_sound(a, c);
                     }
                 }
             }
-            g.drew_world = true;
         }
         if matches!(&self.phase, Phase::Characters { screen: LobbyScreen::Create, .. })
             && self.creator_simple
@@ -19711,7 +20246,7 @@ impl App {
         {
             sel.advance(dt, self.select_ui.cursor);
             let alive = self.audio.as_ref().map(|a| a.alive());
-            sel.render(
+            let drew = sel.render(
                 &gfx.gpu,
                 gfx.config.format,
                 encoder,
@@ -19724,7 +20259,7 @@ impl App {
                 let Some(a) = &mut self.audio else { break };
                 play_fx_sound(a, c);
             }
-            g.drew_world = true;
+            g.drew_world = drew || g.drew_world;
         }
         if self.title_backdrop()
             && let Some(fly) = &mut self.flyover
@@ -20161,6 +20696,10 @@ impl App {
         let m_update = Instant::now();
 
         let Some(mut gfx) = self.gfx.take() else { return };
+        if gfx.surface.is_none() {
+            self.gfx = Some(gfx);
+            return;
+        }
         let mut raw = self.frame_input(&mut gfx, dt);
         let size = [gfx.config.width, gfx.config.height];
         let mut script_shot = self.drive_frame(&gfx, &mut raw);
@@ -20169,13 +20708,13 @@ impl App {
         let (jobs, pixels_per_point) = self.frame_ui(&mut gfx, raw, size, dt);
         let m_ui = Instant::now();
 
-        let frame = match gfx.surface.get_current_texture() {
+        let frame = match gfx.surface.as_ref().expect("surface").get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             other => {
                 // Outdated or lost (KWin's full-screen re-ask makes the swapchain stale): rebuilt, and the next frame
                 // asked for here, or the loop waits on events with nothing scheduled and the window stays frozen.
                 log::debug!("surface: no frame ({other:?}), configured again");
-                gfx.surface.configure(&gfx.gpu.device, &gfx.config);
+                gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
                 self.next_frame = Some(Instant::now() + std::time::Duration::from_millis(16));
                 self.gfx = Some(gfx);
                 return;
@@ -20252,6 +20791,16 @@ fn world_frame(cx: &mut WorldDraw, gfx: &mut Gfx, g: &mut FrameGpu, w: &mut Worl
     if g.upscaling {
         wf.camera.jitter = g.jitter;
         g.frame_camera = Some(crate::render::upscale::FrameCamera { camera: wf.camera, aspect: g.aspect });
+    }
+    if w.renderer.is_none()
+        && let Some((geo, textures, fmt)) = w.pending_zone_gpu.take()
+    {
+        if gfx.gpu.pipes.zone_ready(fmt) {
+            w.renderer = Some(ZoneRenderer::streamed(&gfx.gpu, geo, textures, fmt));
+        } else {
+            gfx.gpu.pipes.ensure_warm(fmt);
+            w.pending_zone_gpu = Some((geo, textures, fmt));
+        }
     }
     if let Some(mut r) = w.renderer.take() {
         r.snaps = g.snaps.clone().map(|s| (g.scene_tex.clone(), s));
@@ -20537,8 +21086,12 @@ fn world_uploads(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRender
         p.gpu.0.upload_step(&gfx.gpu, &mut fg.encoder);
     }
     fg.mark("uploads");
+    if !gfx.gpu.pipes.effects_ready(fg.scene_fmt) {
+        gfx.gpu.pipes.ensure_warm(fg.scene_fmt);
+    }
     if let Some(since) = w.zone_uploading
         && r.ready(&gfx.gpu)
+        && gfx.gpu.pipes.effects_ready(fg.scene_fmt)
     {
         log::info!("zone on the GPU {:.0} ms after it loaded", since.elapsed().as_secs_f32() * 1000.0);
         w.zone_uploading = None;
@@ -21736,6 +22289,10 @@ fn draw_effects(
     // Effect generators: CPU emission, the GPU update pass, then the elements over the scene.
     // Its pipelines are made while the zone still goes up (behind the loading indicator), not on the
     // first shown frame.
+    if cx.effects_gpu.is_none() && !gfx.gpu.pipes.effects_ready(scene_fmt) {
+        gfx.gpu.pipes.ensure_warm(scene_fmt);
+        return;
+    }
     let Some(eg) = crate::render::effects::kept(cx.effects_gpu, &gfx.gpu, scene_fmt) else { return };
     if let Some(l) = &new_lamps {
         eg.set_lamps(&gfx.gpu, &l.iter().map(|l| (l.pos, l.slot, l.template, l.colour)).collect::<Vec<_>>());
@@ -21989,6 +22546,8 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
+        #[cfg(target_os = "android")]
+        self.android_about_to_wait(event_loop);
         match self.next_frame {
             Some(t) if Instant::now() < t => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             Some(_) => {
@@ -22005,15 +22564,24 @@ impl ApplicationHandler for App {
                         event_loop.set_control_flow(ControlFlow::WaitUntil(t));
                     }
                 } else if let Some(g) = &self.gfx {
-                    g.window.request_redraw();
+                    if g.surface.is_some() {
+                        g.window.request_redraw();
+                    }
                 }
             }
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
     }
 
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        self.android_drop_surface();
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gfx.is_some() {
+            #[cfg(target_os = "android")]
+            self.android_refresh_surface();
             return;
         }
         // Hidden (and on Wayland unmapped, nothing being presented) until the title can draw. Driven test runs
@@ -22021,7 +22589,24 @@ impl ApplicationHandler for App {
         let title = if self.drive.driven() { "FINAL FANTASY XI [test]" } else { "FINAL FANTASY XI" };
         // No game files yet: the first-start window is a fixed size, whatever the config says.
         let bootstrap = firstrun::needed(&self.cfg.ffxi_dir(), self.cfg.installed);
-        let [ww, wh] = if bootstrap { firstrun::WINDOW } else { self.cfg.window_size() };
+        let [ww, wh] = if bootstrap {
+            #[cfg(target_os = "android")]
+            {
+                pick_monitor(&self.cfg.monitor, event_loop.primary_monitor(), event_loop.available_monitors(), [1, 1])
+                    .as_ref()
+                    .map(|m| {
+                        let s = m.size();
+                        [s.width, s.height]
+                    })
+                    .unwrap_or(firstrun::WINDOW)
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                firstrun::WINDOW
+            }
+        } else {
+            self.cfg.window_size()
+        };
         // Test runs are windowed, unless their config puts them borderless on a named monitor (mode 3), which keeps
         // them off the screen the user works on.
         let test_monitor = self.drive.driven() && self.cfg.window_mode() == 3 && !self.cfg.monitor.is_empty();
@@ -22066,9 +22651,23 @@ impl ApplicationHandler for App {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
             event_loop.owned_display_handle(),
         )));
-        let surface = instance.create_surface(window.clone()).expect("creating the surface");
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(s) => s,
+            Err(e) if cfg!(target_os = "android") => {
+                log::warn!("creating the surface: {e}");
+                return;
+            }
+            Err(e) => panic!("creating the surface: {e:?}"),
+        };
         self.gpus = crate::render::adapter_names(&instance, Some(&surface));
-        let gpu = Gpu::with_adapter(instance, Some(&surface), &self.cfg.gpu).expect("opening the GPU");
+        let gpu = match Gpu::with_adapter(instance, Some(&surface), &self.cfg.gpu) {
+            Ok(g) => g,
+            Err(e) if cfg!(target_os = "android") => {
+                log::warn!("opening the GPU: {e:#}");
+                return;
+            }
+            Err(e) => panic!("opening the GPU: {e:?}"),
+        };
         let size = window.inner_size();
         // A low-spec GPU (GL / GLES, no BC textures, a software rasterizer) on a first start (no config file yet):
         // cheaper values than the defaults (Config::low_spec_defaults). An existing config is never rewritten, so an
@@ -22122,7 +22721,13 @@ impl ApplicationHandler for App {
         gpu.warm(&[config.format]);
         window.request_redraw();
         self.next_frame = Some(Instant::now());
-        self.gfx = Some(Gfx { window, gpu, surface, config, depth, egui_ctx, egui_state, egui_renderer });
+        #[cfg(target_os = "android")]
+        {
+            self.shown = true;
+            window.set_visible(true);
+        }
+        self.gfx =
+            Some(Gfx { window, gpu, surface: Some(surface), config, depth, egui_ctx, egui_state, egui_renderer });
     }
 
     /// The raw motion while a look drag holds the pointer locked.
@@ -22156,19 +22761,42 @@ impl ApplicationHandler for App {
             WindowEvent::Focused(false) => crate::voice::release(),
             _ => {}
         }
+        #[cfg(target_os = "android")]
+        if self.android_system_back(&event) {
+            return;
+        }
         // Lua mods see keys and the mouse first, and may take them; a press over a window (a mod's pop-up, a panel) is
         // the window's, never a HUD element's under it.
         if let (Phase::World(w), Some(gfx)) = (&mut self.phase, &self.gfx) {
             lua::input::set_over_ui(w, gfx.egui_ctx.is_pointer_over_egui());
         }
-        if self.opening.is_none()
+        // Android: pointer goes to egui through `android_egui_pointer`, with a move before each button.
+        let pointer_first = cfg!(target_os = "android")
+            && matches!(
+                event,
+                WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. } | WindowEvent::Touch(_)
+            );
+        if !pointer_first
+            && self.opening.is_none()
             && let Phase::World(w) = &mut self.phase
             && lua::input::window_event(w, &event)
         {
             return;
         }
         let Some(gfx) = &mut self.gfx else { return };
-        let consumed = gfx.egui_state.on_window_event(&gfx.window, &event).consumed;
+        let consumed = if pointer_first {
+            egui_winit::EventResponse { consumed: false, repaint: true }
+        } else {
+            gfx.egui_state.on_window_event(&gfx.window, &event)
+        }
+        .consumed;
+        if pointer_first
+            && self.opening.is_none()
+            && let Phase::World(w) = &mut self.phase
+            && lua::input::window_event(w, &event)
+        {
+            return;
+        }
         match event {
             // Retail takes Close off its window menu (RemoveMenu SC_CLOSE). Ours logs out first in the world
             // ("/shutdown on", exit when the server ends the session); at once elsewhere, with the link quiet for
@@ -22195,9 +22823,15 @@ impl ApplicationHandler for App {
             // 5120 at 200%); full screen keeps the monitor's size.
             WindowEvent::ScaleFactorChanged { scale_factor, mut inner_size_writer } => {
                 if gfx.window.fullscreen().is_none() {
-                    let [w, h] = if self.first_run.is_some() { firstrun::WINDOW } else { self.cfg.window_size() };
-                    log::info!("window: scale factor {scale_factor}, keeping {w}x{h}");
-                    let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                    let lock = if self.first_run.is_some() {
+                        if cfg!(target_os = "android") { None } else { Some(firstrun::WINDOW) }
+                    } else {
+                        Some(self.cfg.window_size())
+                    };
+                    if let Some([w, h]) = lock {
+                        log::info!("window: scale factor {scale_factor}, keeping {w}x{h}");
+                        let _ = inner_size_writer.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+                    }
                 }
             }
             WindowEvent::Resized(size) => {
@@ -22213,7 +22847,9 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => {
                 self.redraw();
                 if self.ui_drawn
+                    && self.first_run.is_none()
                     && self.cfg.tool("0021") != 0
+                    && !cfg!(target_os = "android")
                     && let Some(gfx) = &self.gfx
                 {
                     self.mouse.apply_hardware(&gfx.window, event_loop, self.index.as_ref());
@@ -22308,13 +22944,23 @@ impl ApplicationHandler for App {
                     }
                 }
             }
+            #[cfg(not(target_os = "android"))]
             WindowEvent::MouseInput { state, button, .. } if !consumed || state == ElementState::Released => {
                 self.mouse_button(button, state == ElementState::Pressed, consumed);
             }
+            #[cfg(target_os = "android")]
+            WindowEvent::MouseInput { state, button, .. } => self.android_mouse_input(button, state),
+            #[cfg(target_os = "android")]
+            WindowEvent::Touch(touch) if self.opening.is_some() && touch.phase == TouchPhase::Started => {
+                self.skip_opening();
+            }
+            #[cfg(target_os = "android")]
+            WindowEvent::Touch(touch) => self.android_touch(touch),
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer_moved((position.x, position.y));
                 // FUN_100016c0: window-message motion shows the cursor only past 2 px (not while a look drag holds it).
                 if self.look_grab.is_none()
+                    && self.first_run.is_none()
                     && self
                         .last_cursor
                         .is_none_or(|(x, y)| (position.x - x).abs() > 2.0 || (position.y - y).abs() > 2.0)
@@ -22324,6 +22970,7 @@ impl ApplicationHandler for App {
                 let looking = self.dragging
                     || self.middle_down
                     || (self.left_down
+                        && !cfg!(target_os = "android")
                         && self.press_at.is_some_and(|a| (a.0 - position.x).abs() + (a.1 - position.y).abs() >= 5.0));
                 if let (true, Some((x, y))) = (looking, self.last_cursor) {
                     if self.look_grab.is_none() {
@@ -22334,13 +22981,17 @@ impl ApplicationHandler for App {
                     if self.look_grab != Some(true) {
                         self.look(position.x - x, position.y - y);
                     }
-                    if let (Some(false), Some(at), Some(g)) = (self.look_grab, self.grab_at, self.gfx.as_ref()) {
+                    if !cfg!(target_os = "android")
+                        && let (Some(false), Some(at), Some(g)) = (self.look_grab, self.grab_at, self.gfx.as_ref())
+                    {
                         let _ = g.window.set_cursor_position(winit::dpi::PhysicalPosition::new(at.0, at.1));
                         self.last_cursor = Some(at);
                         return;
                     }
                 }
                 self.last_cursor = Some((position.x, position.y));
+                #[cfg(target_os = "android")]
+                self.android_egui_pointer((position.x, position.y), None);
             }
             WindowEvent::MouseWheel { delta, .. } if !consumed => {
                 if let Phase::World(world) = &mut self.phase {
@@ -22462,7 +23113,7 @@ fn monitor_list(all: impl Iterator<Item = winit::monitor::MonitorHandle>) -> Vec
 fn resize_surface(gfx: &mut Gfx, size: winit::dpi::PhysicalSize<u32>) {
     gfx.config.width = size.width.max(1);
     gfx.config.height = size.height.max(1);
-    gfx.surface.configure(&gfx.gpu.device, &gfx.config);
+    gfx.surface.as_ref().expect("surface").configure(&gfx.gpu.device, &gfx.config);
     gfx.depth = depth_view(&gfx.gpu.device, gfx.config.width, gfx.config.height);
 }
 
@@ -22702,14 +23353,19 @@ fn minus_pressed(events: &[egui::Event]) -> bool {
     events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Minus, pressed: true, .. }))
 }
 
-pub fn run(cfg: Config, drive: Drive) -> Result<()> {
+pub fn run(mut cfg: Config, drive: Drive) -> Result<()> {
     if desktop::supported()
         && let Err(e) = desktop::settle()
     {
         log::warn!("installing the client copy: {e:#}");
     }
     crate::patch::adopt_old_ffximain(&cfg.ffxi_dir());
+    #[cfg(target_os = "android")]
+    firstrun::sync_config(&mut cfg);
+    #[cfg(not(target_os = "android"))]
     let event_loop = EventLoop::new()?;
+    #[cfg(target_os = "android")]
+    let event_loop = android::event_loop()?;
     let mut app = App::new(cfg, drive);
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -22729,6 +23385,14 @@ fn submit_ui_frame(
     }
     textures.clear();
 }
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub(crate) use android::{
+    android_activity_ptr, android_block_reentry, android_event_loop_running, android_resume_after_activity,
+    set_android_app,
+};
 
 /// The window's egui context: no egui keyboard zoom (Ctrl+0 / Ctrl+Plus / Ctrl+Minus are macro keys), and no quit
 /// shortcut (egui consumes Ctrl+Q, and we never act on its close).

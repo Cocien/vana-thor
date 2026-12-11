@@ -22,6 +22,7 @@ const ZONE_SCALE: f32 = 0.1;
 
 pub struct Backdrop {
     scene: zone::ZoneScene,
+    geometry: Arc<crate::render::ZoneGeometry>,
     lighting: Option<Lighting>,
     fx: Option<super::select::FxLibs>,
     /// Shadow colour c = background sun colour / 4 (light 4, FUN_10245bc0 / FUN_1017ff50).
@@ -32,13 +33,14 @@ impl Backdrop {
     pub fn load(index: &Arc<DatIndex>, keys: &Arc<zone::Keys>) -> Result<Self> {
         let file = index.read(zone::file_id(super::select::ZONE))?;
         let scene = zone::load_scene(keys, &file)?;
+        let geometry = Arc::new(crate::render::ZoneGeometry::build(&scene));
         let fx = super::select::FxLibs::load(index, keys, &file);
         let env = ZoneWeather::parse(&file).ok().and_then(|w| w.at("suny", MINUTE));
         let lighting = env.as_ref().map(|e| Lighting::from_env(e, MINUTE));
         let shadow_c = env.map_or(Vec3::splat(0.2), |e| {
             Vec3::new(e.bg.sun[0] as f32, e.bg.sun[1] as f32, e.bg.sun[2] as f32) / 255.0 / 4.0
         });
-        Ok(Self { scene, lighting, fx, shadow_c })
+        Ok(Self { scene, geometry, lighting, fx, shadow_c })
     }
 }
 
@@ -147,6 +149,8 @@ pub struct Creator {
     pub hair: usize,
     applied_hair: Option<usize>,
     textures_for: Option<(usize, usize)>,
+    #[cfg(target_os = "android")]
+    textures_loading: Option<(usize, usize)>,
     /// Performance frame (30 per second), view mode and orbit angle for view 2.
     frame: f32,
     pub view: u8,
@@ -173,6 +177,8 @@ impl Creator {
             hair: 0,
             applied_hair: None,
             textures_for: None,
+            #[cfg(target_os = "android")]
+            textures_loading: None,
             frame: 0.0,
             view: 0,
             orbit: 0.0,
@@ -186,6 +192,18 @@ impl Creator {
 
     pub fn wants(&self) -> Option<(usize, usize)> {
         self.dancer.as_ref().map(|d| (d.race, d.face))
+    }
+
+    pub fn ready(&self, gpu: &Gpu) -> bool {
+        let Some(zone) = &self.zone else { return false };
+        if !zone.ready(gpu) {
+            return false;
+        }
+        let Some(wants) = self.wants() else { return false };
+        if cfg!(target_os = "android") && self.textures_for != Some(wants) {
+            return false;
+        }
+        true
     }
 
     /// A new race restarts the performance and its music (FUN_10242a70); a new face of the same race
@@ -248,13 +266,37 @@ impl Creator {
         depth: &wgpu::TextureView,
         aspect: f32,
         alive: Option<Vec<u32>>,
-    ) {
+    ) -> bool {
         let view = target.0;
-        let zone = self.zone.get_or_insert_with(|| ZoneRenderer::new(gpu, &self.backdrop.scene, format));
+        // The whole backdrop in one upload stalls the phone long enough for Android to offer to close the app.
+        #[cfg(target_os = "android")]
+        {
+            if self.zone.is_none() {
+                if !gpu.pipes.zone_ready(format) || (self.effects.is_some() && !gpu.pipes.effects_ready(format)) {
+                    gpu.pipes.ensure_warm(format);
+                    return false;
+                }
+                let textures = std::mem::take(&mut self.backdrop.scene.textures);
+                self.zone = Some(ZoneRenderer::streamed(gpu, self.backdrop.geometry.clone(), textures, format));
+            }
+            let zone = self.zone.as_mut().unwrap();
+            gpu.begin_uploads(crate::render::upload::LOBBY_LOADING_MS);
+            zone.upload_step(gpu, encoder);
+            gpu.run_mips(encoder, crate::render::MIP_BUDGET);
+            if !zone.ready(gpu) {
+                return false;
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.zone.get_or_insert_with(|| {
+                ZoneRenderer::with_geometry(gpu, &self.backdrop.geometry, &self.backdrop.scene.textures, format)
+            });
+        }
+        let zone = self.zone.as_mut().unwrap();
         zone.lighting = self.backdrop.lighting;
         let r = self.renderer.get_or_insert_with(|| DancerRenderer::new(gpu, format));
-        let Some(d) = &mut self.dancer else {
-            // Before the first dancer loads: the opening camera of FUN_1022ef00, eye (0, -5, 40) on the origin.
+        let draw_backdrop = |encoder: &mut wgpu::CommandEncoder, effects: &mut Option<super::select::LobbyFx>| {
             let camera = Camera {
                 jitter: glam::Vec2::ZERO,
                 eye: Vec3::new(0.0, -5.0, 40.0),
@@ -263,16 +305,39 @@ impl Creator {
                 fov_y: crate::dat::title::fov_y(350.0),
             };
             zone.render(gpu, encoder, view, depth, &camera, aspect, &[]);
-            if let Some(fx) = &mut self.effects {
-                fx.draw(gpu, format, encoder, target, depth, zone, &camera, aspect, alive);
+            if let Some(fx) = effects {
+                fx.draw(gpu, format, encoder, target, depth, zone, &camera, aspect, alive.clone());
             }
-            return;
+        };
+        let Some(d) = &mut self.dancer else {
+            // Before the first dancer loads: the opening camera of FUN_1022ef00, eye (0, -5, 40) on the origin.
+            draw_backdrop(encoder, &mut self.effects);
+            return true;
         };
         if self.applied_hair != Some(self.hair) {
             crate::creatorshot::apply_hair(&mut d.head, self.hair);
             self.applied_hair = Some(self.hair);
             self.posed = None;
         }
+        #[cfg(target_os = "android")]
+        {
+            let key = (d.race, d.face);
+            if self.textures_for != Some(key) {
+                if self.textures_loading != Some(key) {
+                    let textures: Vec<_> = d.body.textures.iter().chain(&d.head.textures).cloned().collect();
+                    r.start_textures(&textures);
+                    self.textures_loading = Some(key);
+                }
+                gpu.begin_uploads(crate::render::upload::LOBBY_LOADING_MS);
+                if !r.step_textures(gpu, encoder) {
+                    draw_backdrop(encoder, &mut self.effects);
+                    return true;
+                }
+                self.textures_for = Some(key);
+                self.textures_loading = None;
+            }
+        }
+        #[cfg(not(target_os = "android"))]
         if self.textures_for != Some((d.race, d.face)) {
             let textures: Vec<_> = d.body.textures.iter().chain(&d.head.textures).cloned().collect();
             r.load_textures(gpu, &textures);
@@ -385,6 +450,7 @@ impl Creator {
         if self.show_dancer {
             posed.gpu.draw(r, encoder, view, depth);
         }
+        true
     }
 }
 
@@ -793,15 +859,17 @@ pub fn screen_shot(shot: &ScreenShot, out: &std::path::Path) -> Result<()> {
             Some(f) => {
                 f.render(&gpu, format, &mut enc, (&view, None), &depth, [w, h], w as f32 / h.max(1) as f32, None);
             }
-            None => cr.render(
-                &gpu,
-                format,
-                &mut enc,
-                (&view, Some(&target), [w, h]),
-                &depth,
-                w as f32 / h.max(1) as f32,
-                None,
-            ),
+            None => {
+                cr.render(
+                    &gpu,
+                    format,
+                    &mut enc,
+                    (&view, Some(&target), [w, h]),
+                    &depth,
+                    w as f32 / h.max(1) as f32,
+                    None,
+                );
+            }
         }
         gu.clear();
         draw_ui(gu, &v, w as f32, h as f32, None, Some(dt));

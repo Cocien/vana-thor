@@ -726,6 +726,8 @@ pub fn topbar_shot(
         let mut combo = (config == Some("logincombo")).then_some((1, 1));
         // loginupdate: Update offered (something out of date).
         let update = config == Some("loginupdate");
+        #[cfg(target_os = "android")]
+        let mut login_ime = None;
         super::login_window(
             &mut gu,
             &input,
@@ -744,6 +746,8 @@ pub fn topbar_shot(
             &mut Vec::new(),
             None,
             1.0,
+            #[cfg(target_os = "android")]
+            &mut login_ime,
         );
         if let Some(t) = twofa.as_mut() {
             super::twofa::window(&mut gu, &input, [width, height], t, false, &mut Vec::new(), None);

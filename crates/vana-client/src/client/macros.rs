@@ -239,7 +239,7 @@ pub struct Macros {
     /// Retail stepped once a frame at 30 fps: one step per 2 ticks here.
     acc: f32,
     /// Lines of group 9 for the defaults, by id.
-    group9: Box<dyn Fn(usize) -> Option<String>>,
+    group9: Box<dyn Fn(usize) -> Option<String> + Send + Sync>,
     /// +0x21d0 / +0x235c the macro clipboard, +0x235d a set copied to smcr.dat, +0x234c / +0x235e a book copied to
     /// nmcr*.dat and its name.
     clip: Option<Macro>,
@@ -249,7 +249,7 @@ pub struct Macros {
 
 impl Macros {
     /// FUN_101c3d00: `<game>/USER/<content id, lowercase hex>`; everything is read at field entry.
-    pub fn load(game: &Path, content_id: u32, group9: Box<dyn Fn(usize) -> Option<String>>) -> Self {
+    pub fn load(game: &Path, content_id: u32, group9: Box<dyn Fn(usize) -> Option<String> + Send + Sync>) -> Self {
         let dir = game.join("USER").join(format!("{content_id:x}"));
         let (mix, aix) =
             (Order::load(&dir.join("mix.dat"), 2, 0x400, 0x400), Order::load(&dir.join("aix.dat"), 4, 0xb00, 0x700));

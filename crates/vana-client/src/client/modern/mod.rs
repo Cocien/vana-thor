@@ -227,6 +227,8 @@ pub struct Modern {
     line_sel: std::cell::Cell<bool>,
     /// The chat line's caret this frame, for an IME's candidate window.
     pub ime_caret: std::cell::Cell<Option<egui::Rect>>,
+    #[cfg(target_os = "android")]
+    pub(crate) lobby_ime: std::cell::Cell<Option<super::LobbyImeHint>>,
     chat_menu: std::cell::RefCell<Option<chatsel::Menu>>,
     chat_act: std::cell::RefCell<Option<chatsel::Act>>,
     /// The open right-click menu on an item, a party row or an actor (ctxmenu.rs).
@@ -317,6 +319,8 @@ impl Modern {
             line_req: Default::default(),
             line_sel: Default::default(),
             ime_caret: Default::default(),
+            #[cfg(target_os = "android")]
+            lobby_ime: Default::default(),
             chat_menu: Default::default(),
             chat_act: Default::default(),
             ctx_menu: Default::default(),

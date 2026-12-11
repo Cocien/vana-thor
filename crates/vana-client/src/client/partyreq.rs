@@ -247,17 +247,17 @@ pub fn received(w: &mut World, status: u8, name: String) {
 }
 
 /// LAB_1018dfd0: pec.dat (version 2, 64 records of name[16], u32 time); unreadable: empty. Any name with a character
-/// that is not a letter wipes all of it.
-pub fn load(w: &mut World, dir: &Path) {
-    let s = &mut w.partyreq;
-    (s.loaded, s.recs) = (true, Vec::new());
-    let Some(b) = super::macros::read_file(&dir.join("pec.dat"), 2).filter(|b| b.len() >= MAX * 0x14) else { return };
+/// that is not a letter wipes all of it. Reads without touching `World`.
+pub fn read_recs(dir: &Path) -> Vec<(String, u32)> {
+    let Some(b) = super::macros::read_file(&dir.join("pec.dat"), 2).filter(|b| b.len() >= MAX * 0x14) else {
+        return Vec::new();
+    };
     let mut recs = Vec::new();
     for r in b.chunks(0x14).take(MAX) {
         let n = r[..15].iter().position(|&c| c == 0).unwrap_or(15);
         if !r[..n].iter().all(u8::is_ascii_alphabetic) {
             log::warn!("pec.dat: a bad name, the history is cleared");
-            return;
+            return Vec::new();
         }
         if n == 0 {
             break;
@@ -267,16 +267,13 @@ pub fn load(w: &mut World, dir: &Path) {
             u32::from_le_bytes([r[0x10], r[0x11], r[0x12], r[0x13]]),
         ));
     }
-    s.recs = recs;
+    recs
 }
 
 /// FUN_101b9ff0 for pec.dat.
-pub fn save(w: &World, dir: &Path) {
-    if !w.partyreq.loaded {
-        return;
-    }
+pub fn save_recs(recs: &[(String, u32)], dir: &Path) {
     let mut b = vec![0u8; MAX * 0x14];
-    for (r, (name, time)) in b.chunks_mut(0x14).zip(&w.partyreq.recs) {
+    for (r, (name, time)) in b.chunks_mut(0x14).zip(recs) {
         for (d, c) in r.iter_mut().zip(name.bytes().take(15)) {
             *d = c;
         }
