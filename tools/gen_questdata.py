@@ -126,12 +126,14 @@ QTY_RE = re.compile(r"(?:hasItemQty|getItemQty)\s*\(\s*xi\.item\.([A-Z0-9_]+)\s*
 STATUS_RE = re.compile(
     r"\bstatus\s*(==|~=)\s*xi\.questStatus\.(QUEST_AVAILABLE|QUEST_ACCEPTED|QUEST_COMPLETED)"
 )
-TRADE_RE = re.compile(
-    r"tradeHas(?:Exactly)?\s*\(\s*trade\s*,\s*\{?\s*\{?\s*xi\.item\.([A-Z0-9_]+)(?:\s*,\s*(\d+))?"
+TRADE_CALL_RE = re.compile(r"(?<![A-Za-z0-9_])trade(?:Has(?:Exactly|Only)?|Matches)\s*\(")
+ITEM_CALL_RE = re.compile(r"xi\.item\.([A-Z0-9_]+)(?:\s*,\s*(\d+))?")
+# A char var, a mission status, a must-zone, or a local var is not in the client packet.
+VAR_RE = re.compile(
+    r"getCharVar|getLocalVar|getMustZone|getVar|:getVar\b|\bvars\s*[.\[]|MissionStatus|missionStatus"
 )
-VAR_RE = re.compile(r"getCharVar|getVar|:getVar\b|\bvars\s*[.\[]|missionStatus")
 NPC_ROW_RE = re.compile(
-    r"VALUES \((\d+),'([^']*)','([^']*)',\d+,(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),"
+    r"VALUES \((\d+),'((?:\\.|[^'\\])*)','((?:\\.|[^'\\])*)',\d+,(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),"
 )
 # Quest headers: "-- Perih Vashai: !pos 117 -3 92 241". Used when npc_list has no row for that zone.
 POS_RE = re.compile(
@@ -145,6 +147,7 @@ MAX_NAME = 80
 MAX_TEXT = 240
 MAX_STEPS = 64
 MAX_NPCS = 8
+MAX_NEEDS = 8
 
 
 def clean(text: str, limit: int) -> str:
@@ -167,13 +170,23 @@ def pretty(name: str) -> str:
     return " ".join(parts)
 
 
+def _long_open(text: str, at: int) -> bool:
+    """True when `at` is the `[` of a long bracket `[=*[`."""
+    if at >= len(text) or text[at] != "[":
+        return False
+    i = at + 1
+    while i < len(text) and text[i] == "=":
+        i += 1
+    return i < len(text) and text[i] == "["
+
+
 def code_mask(text: str) -> bytearray:
-    """1 on code, 0 inside a comment or a string. Long brackets are handled."""
+    """1 on code, 0 inside a comment or a string. Long brackets of any length are handled."""
     n = len(text)
     mask = bytearray(b"\x01" * n)
     i = 0
     while i < n:
-        if text.startswith("--[[", i) or text.startswith("--[=[", i):
+        if text.startswith("--", i) and _long_open(text, i + 2):
             end = _long_end(text, i + 2)
             mask[i:end] = b"\x00" * (end - i)
             i = end
@@ -191,6 +204,8 @@ def code_mask(text: str) -> bytearray:
             while i < n:
                 mask[i] = 0
                 if text[i] == "\\":
+                    if i + 1 < n:
+                        mask[i + 1] = 0
                     i += 2
                     continue
                 if text[i] == q:
@@ -198,13 +213,19 @@ def code_mask(text: str) -> bytearray:
                     break
                 i += 1
             continue
-        if text.startswith("[[", i) or text.startswith("[=[", i):
+        if _long_open(text, i):
             end = _long_end(text, i)
             mask[i:end] = b"\x00" * (end - i)
             i = end
             continue
         i += 1
     return mask
+
+
+def code_text(text: str) -> str:
+    """Comments and strings become spaces, so a scan cannot see them. Newlines stay put."""
+    mask = code_mask(text)
+    return "".join(ch if mask[i] else ("\n" if ch == "\n" else " ") for i, ch in enumerate(text))
 
 
 def _long_end(text: str, at: int) -> int:
@@ -237,9 +258,14 @@ def brace_end(text: str, mask: bytearray, open_at: int) -> int:
 
 
 def function_end(text: str, mask: bytearray, at: int) -> int:
-    """`at` points at the word `function`. Returns the index just after its `end`."""
+    """`at` points at the word `function`. Returns the index just after its `end`.
+
+    `for` and `while` take one `do`, which must not add a second depth. Other words
+    between them and that `do` do not cancel it. `repeat`/`until` and a nested
+    `function` each take one depth of their own.
+    """
     depth = 0
-    skip_do = False
+    pending_do = 0
     n = len(text)
     i = at
     while i < n:
@@ -254,21 +280,18 @@ def function_end(text: str, mask: bytearray, at: int) -> int:
             word = text[i:j]
             if word in ("function", "if", "repeat"):
                 depth += 1
-                skip_do = False
             elif word in ("for", "while"):
                 depth += 1
-                skip_do = True
+                pending_do += 1
             elif word == "do":
-                if not skip_do:
+                if pending_do > 0:
+                    pending_do -= 1
+                else:
                     depth += 1
-                skip_do = False
             elif word in ("end", "until"):
                 depth -= 1
-                skip_do = False
-                if depth == 0:
+                if depth <= 0:
                     return j
-            else:
-                skip_do = False
             i = j
             continue
         i += 1
@@ -324,6 +347,8 @@ def load_ids(path: Path) -> dict[tuple[str, str], int]:
                 continue
         if "['nation']" in line or '["nation"]' in line:
             current = "nation"
+            if "{" not in line:
+                continue
         if current is None:
             continue
         m = ASSIGN_RE.match(line)
@@ -334,6 +359,21 @@ def load_ids(path: Path) -> dict[tuple[str, str], int]:
             current = None
             depth = 0
     return out
+
+
+def _sql_unescape(text: str) -> str:
+    """SQL string escapes used in npc names, such as `Yve\\'noile`."""
+    out = []
+    i = 0
+    while i < len(text):
+        if text[i] == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            out.append({"'": "'", '"': '"', "\\": "\\"}.get(nxt, nxt))
+            i += 2
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
 
 
 def load_npcs(path: Path) -> dict[tuple[int, str], tuple[float, float, str]]:
@@ -350,7 +390,7 @@ def load_npcs(path: Path) -> dict[tuple[int, str], tuple[float, float, str]]:
             zone = (npc_id >> 12) & 0xFFF
             if zone > 65535:
                 continue
-            raw, shown = m.group(2), m.group(3)
+            raw, shown = _sql_unescape(m.group(2)), _sql_unescape(m.group(3))
             x, z = float(m.group(4)), float(m.group(6))
             display = shown.strip() or raw.replace("_", " ")
             display = clean(display, MAX_NAME)
@@ -434,28 +474,117 @@ def sections_of(text: str, mask: bytearray) -> list[str]:
     return tables
 
 
+def _word_from(text: str, mask: bytearray, word: str, start: int) -> int:
+    while True:
+        at = text.find(word, start)
+        if at < 0:
+            return -1
+        if mask[at] and (at == 0 or not (text[at - 1].isalnum() or text[at - 1] == "_")):
+            after = at + len(word)
+            if after >= len(text) or not (text[after].isalnum() or text[after] == "_"):
+                return at
+        start = at + 1
+
+
 def check_body(section: str) -> str:
+    """The body of `check = function`. `check = helper` does not take a later function."""
     mask = code_mask(section)
-    at = word_at(section, mask, "check")
-    if at < 0:
-        return ""
-    fn = section.find("function", at)
-    if fn < 0 or not mask[fn]:
-        return ""
-    end = function_end(section, mask, fn)
-    body = section[fn:end]
-    close = body.find(")")
-    return body[close + 1 :] if close >= 0 else body
+    start = 0
+    while True:
+        at = _word_from(section, mask, "check", start)
+        if at < 0:
+            return ""
+        i = at + len("check")
+        n = len(section)
+        while i < n and section[i].isspace():
+            i += 1
+        if i < n and section[i] == "=" and mask[i]:
+            i += 1
+            while i < n and section[i].isspace():
+                i += 1
+            if section.startswith("function", i) and mask[i]:
+                after = i + len("function")
+                if after >= n or not (section[after].isalnum() or section[after] == "_"):
+                    end = function_end(section, mask, i)
+                    body = section[i:end]
+                    close = body.find(")")
+                    return body[close + 1 :] if close >= 0 else body
+        start = at + len("check")
 
 
 def leading_not(body: str, start: int) -> bool:
-    """True when `not` or `~=` sits immediately in front of a call."""
-    head = body[max(0, start - 16) : start].rstrip()
+    """True when `not` or `~=` sits in front of a call, skipping `player:` or `npcUtil.`."""
+    j = start
+    while True:
+        while j > 0 and body[j - 1].isspace():
+            j -= 1
+        if j > 0 and body[j - 1] in ".:":
+            j -= 1
+            while j > 0 and (body[j - 1].isalnum() or body[j - 1] == "_"):
+                j -= 1
+            continue
+        break
+    head = body[max(0, j - 12) : j].rstrip()
     return head.endswith("not") or head.endswith("~=")
 
 
+def has_top_level_or(body: str) -> bool:
+    """A top-level `or` is not something the client can decide. Nested calls are ignored."""
+    depth = 0
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        elif depth == 0 and body.startswith("or", i):
+            before = i == 0 or not (body[i - 1].isalnum() or body[i - 1] == "_")
+            after_at = i + 2
+            after = after_at >= n or not (body[after_at].isalnum() or body[after_at] == "_")
+            if before and after:
+                return True
+        i += 1
+    return False
+
+
+def paren_end(text: str, open_at: int) -> int:
+    depth = 0
+    for i in range(open_at, len(text)):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return len(text)
+
+
+def trade_items(body: str, items: dict[str, int]) -> tuple[list[tuple[int, int, str]], bool]:
+    """Every `xi.item` in a tradeHas / tradeMatches call, and whether a negated trade was seen."""
+    out: list[tuple[int, int, str]] = []
+    seen: set[int] = set()
+    negated = False
+    for m in TRADE_CALL_RE.finditer(body):
+        if leading_not(body, m.start()):
+            negated = True
+            continue
+        end = paren_end(body, m.end() - 1)
+        for im in ITEM_CALL_RE.finditer(body[m.end() : end]):
+            num = items.get(im.group(1))
+            if num is None or num in seen:
+                continue
+            seen.add(num)
+            out.append((num, int(im.group(2) or "1"), pretty(im.group(1))))
+    return out, negated
+
+
 def status_atom(body: str) -> str | None:
-    """This quest's status check. A leading `~=` is the other state, not the named one."""
+    """This quest's status check. A leading `~=` is the other state, not the named one.
+
+    `hasCompletedMission(...)` and `currentMission >=` are after the mission, not the current step.
+    """
     if m := STATUS_RE.search(body):
         op, kind = m.group(1), m.group(2)
         if op == "==":
@@ -466,13 +595,20 @@ def status_atom(body: str) -> str | None:
         return "c"
     if "mission.id.nation.NONE" in body:
         return "a"
-    if "mission.missionId" in body or re.search(r"currentMission\s*==", body):
+    if re.search(r"currentMission\s*==", body):
+        return "c"
+    if re.search(r"hasCompletedMission\s*\([^)]*mission\.missionId", body):
+        return "d"
+    if re.search(r"currentMission\s*>=", body):
+        return "d"
+    if "mission.missionId" in body:
         return "c"
     return None
 
 
 def gate_of(body: str, items: dict[str, int], keys: dict[str, int]) -> tuple[str, list, list]:
     """Gate token, key-item requirements, item requirements found in the check itself."""
+    body = code_text(body)
     status = status_atom(body)
     key_need = []
     for m in KEY_RE.finditer(body):
@@ -481,6 +617,7 @@ def gate_of(body: str, items: dict[str, int], keys: dict[str, int]) -> tuple[str
             continue
         key_need.append((num, pretty(m.group(2)), bool(m.group(1))))
     item_need = []
+    unseen = False
     for m in ITEM_RE.finditer(body):
         if leading_not(body, m.start()):
             continue
@@ -489,16 +626,15 @@ def gate_of(body: str, items: dict[str, int], keys: dict[str, int]) -> tuple[str
             item_need.append((num, 1, pretty(m.group(1))))
     for m in QTY_RE.finditer(body):
         if leading_not(body, m.start()):
+            # `not hasItemQty` is not a bag count the client can treat as a requirement.
+            unseen = True
             continue
         num = items.get(m.group(1))
         if num is not None:
             item_need.append((num, int(m.group(2)), pretty(m.group(1))))
-    for m in TRADE_RE.finditer(body):
-        if leading_not(body, m.start()):
-            continue
-        num = items.get(m.group(1))
-        if num is not None:
-            item_need.append((num, int(m.group(2) or "1"), pretty(m.group(1))))
+    trades, trade_neg = trade_items(body, items)
+    if trade_neg:
+        unseen = True
     parts = []
     if status:
         parts.append(status)
@@ -506,7 +642,9 @@ def gate_of(body: str, items: dict[str, int], keys: dict[str, int]) -> tuple[str
         parts.append(f"n{num}" if missing else f"k{num}")
     for num, count, _name in item_need:
         parts.append(f"i{num}:{count}")
-    if VAR_RE.search(body):
+    for num, count, _name in trades:
+        parts.append(f"i{num}:{count}")
+    if unseen or has_top_level_or(body) or VAR_RE.search(body):
         parts.append("v")
     return "+".join(parts) if parts else "x", key_need, item_need
 
@@ -528,6 +666,61 @@ def comment_positions(text: str) -> dict[tuple[int, str], tuple[float, float, st
     return out
 
 
+def _zone_table(section: str, mask: bytearray, zone_end: int) -> int:
+    """The `{` this zone key opens. A zone stored in a variable has no table here."""
+    i = zone_end
+    n = len(section)
+    while i < n and section[i].isspace():
+        i += 1
+    if i >= n or section[i] != "=" or not mask[i]:
+        return -1
+    i += 1
+    while i < n and section[i].isspace():
+        i += 1
+    if i >= n or section[i] != "{" or not mask[i]:
+        return -1
+    return i
+
+
+def _npc_keys(block: str, bmask: bytearray) -> list[str]:
+    """Top-level `['Name'] =` keys. `vars['Prog']` and other indexes are not NPCs."""
+    names = []
+    depth = 0
+    i = 0
+    n = len(block)
+    while i < n:
+        if not bmask[i]:
+            i += 1
+            continue
+        ch = block[i]
+        if ch == "{":
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            depth -= 1
+            i += 1
+            continue
+        if depth == 1 and ch == "[":
+            prev = i - 1
+            while prev >= 0 and block[prev].isspace():
+                prev -= 1
+            if prev >= 0 and (block[prev].isalnum() or block[prev] in "_]"):
+                i += 1
+                continue
+            nm = NPC_RE.match(block, i)
+            if nm and bmask[nm.start()]:
+                k = nm.end()
+                while k < n and block[k].isspace():
+                    k += 1
+                if k < n and block[k] == "=":
+                    names.append(nm.group(2))
+                i = nm.end()
+                continue
+        i += 1
+    return names
+
+
 def npcs_in(
     section: str,
     zones: dict[str, int],
@@ -544,16 +737,13 @@ def npcs_in(
         if zone_id is None:
             continue
         place = pretty(zm.group(1))
-        brace = section.find("{", zm.end())
-        if brace < 0 or not mask[brace]:
+        brace = _zone_table(section, mask, zm.end())
+        if brace < 0:
             continue
         end = brace_end(section, mask, brace)
         block = section[brace:end]
         bmask = mask[brace:end]
-        for nm in NPC_RE.finditer(block):
-            if not bmask[nm.start()]:
-                continue
-            raw = nm.group(2)
+        for raw in _npc_keys(block, bmask):
             if raw in SKIP_NPC or raw.startswith("on"):
                 continue
             key = (zone_id, norm_name(raw))
@@ -586,21 +776,14 @@ def npcs_in(
 
 
 def trades_in(section: str, items: dict[str, int]) -> list[tuple[int, int, str]]:
-    out = []
-    seen = set()
-    for m in TRADE_RE.finditer(section):
-        num = items.get(m.group(1))
-        if num is None or num in seen:
-            continue
-        seen.add(num)
-        out.append((num, int(m.group(2) or "1"), pretty(m.group(1))))
-    return out
+    found, _negated = trade_items(code_text(section), items)
+    return found
 
 
 def keys_in(section: str, keys: dict[str, int]) -> list[tuple[int, str]]:
     out = []
     seen = set()
-    for m in KEY_RE.finditer(section):
+    for m in KEY_RE.finditer(code_text(section)):
         num = keys.get(m.group(2))
         if num is None or num in seen:
             continue
@@ -610,12 +793,14 @@ def keys_in(section: str, keys: dict[str, int]) -> list[tuple[int, str]]:
 
 
 def sentence(step: Step) -> str:
-    trade = next((it for it in step.items if it[2] == "trade"), None)
+    trades = [it for it in step.items if it[2] == "trade"]
     npc = step.npcs[0][3] if step.npcs else ""
     place = step.npcs[0][4] if step.npcs else ""
-    if trade:
-        count, name = trade[1], trade[3]
-        what = name if count == 1 else f"{count} {name}"
+    if trades:
+        parts = []
+        for _num, count, _role, name in trades:
+            parts.append(name if count == 1 else f"{count} {name}")
+        what = ", ".join(parts)
         return f"Trade {what} to {npc}" if npc else f"Trade {what}"
     if step.keys:
         return f"Key item: {step.keys[0][1]}"
@@ -674,14 +859,19 @@ def parse_file(path: Path, zones, items, keys, qids, mids, npcs) -> tuple[Record
         step.gate = gate or "x"
         step.npcs = npcs_in(table, zones, npcs, hints)
         for num, count, name in item_need:
-            step.items.append((num, count, "have", name))
+            if len(step.items) < MAX_NEEDS:
+                step.items.append((num, count, "have", name))
         for num, count, name in trades_in(table, items):
-            if all(it[0] != num for it in step.items):
+            slot = next((i for i, it in enumerate(step.items) if it[0] == num), None)
+            if slot is not None:
+                step.items[slot] = (num, count, "trade", name)
+            elif len(step.items) < MAX_NEEDS:
                 step.items.append((num, count, "trade", name))
         for num, name, _missing in key_need:
-            step.keys.append((num, name))
+            if len(step.keys) < MAX_NEEDS:
+                step.keys.append((num, name))
         for num, name in keys_in(table, keys):
-            if all(k[0] != num for k in step.keys):
+            if all(k[0] != num for k in step.keys) and len(step.keys) < MAX_NEEDS:
                 step.keys.append((num, name))
         step.generated = clean(sentence(step), MAX_TEXT)
         if step.gate == "x" and not step.npcs and not step.items and not step.keys and not body.strip():
@@ -728,8 +918,8 @@ def lua_unescape(text: str) -> str:
     return out.decode("utf-8", errors="replace")
 
 
-def load_chronicle(root: Path) -> dict[tuple[str, int, int], list[str]]:
-    out: dict[tuple[str, int, int], list[str]] = {}
+def load_chronicle(root: Path) -> dict[tuple[str, int, int], list[tuple[int, str]]]:
+    out: dict[tuple[str, int, int], list[tuple[int, str]]] = {}
     folder = root / "progress" / "next"
     if not folder.is_dir():
         folder = root
@@ -752,28 +942,26 @@ def load_chronicle(root: Path) -> dict[tuple[str, int, int], list[str]]:
                 bucket[current].append((int(m.group(1)), clean(raw, MAX_TEXT)))
         for qid, lines in bucket.items():
             lines.sort(key=lambda pair: pair[0])
-            texts = [t for _n, t in lines if t]
-            if texts and qid <= 65535:
-                out[(kind, log, qid)] = texts
+            kept = [(n, t) for n, t in lines if t and qid <= 65535]
+            if kept:
+                out[(kind, log, qid)] = kept
     return out
 
 
 def apply_chronicle(records: list[Record], texts: dict) -> None:
+    """`["|N"]` lands on section N (1-based). A line is not pasted onto the next section by order."""
     for rec in records:
         if rec.bare:
             continue
         lines = texts.get((rec.kind, rec.log, rec.qid))
         if not lines:
             continue
-        for i, line in enumerate(lines):
-            if i < len(rec.steps):
-                rec.steps[i].walk = line
-            elif len(rec.steps) < MAX_STEPS:
-                step = Step()
-                step.gate = "x"
-                step.walk = line
-                step.generated = line
-                rec.steps.append(step)
+        for n, line in lines:
+            if n < 1:
+                continue
+            idx = n - 1
+            if idx < len(rec.steps) and not rec.steps[idx].walk:
+                rec.steps[idx].walk = line
 
 
 def emit(records: list[Record]) -> str:
@@ -791,9 +979,9 @@ def emit(records: list[Record]) -> str:
             lines.append(f"S\t{i}\t{step.gate}")
             for zone, x, z, name, place in step.npcs[:MAX_NPCS]:
                 lines.append(f"N\t{zone}\t{x:.3f}\t{z:.3f}\t{name}\t{clean(place, MAX_NAME)}")
-            for num, count, role, name in step.items:
+            for num, count, role, name in step.items[:MAX_NEEDS]:
                 lines.append(f"I\t{num}\t{count}\t{role}\t{clean(name, MAX_NAME)}")
-            for num, name in step.keys:
+            for num, name in step.keys[:MAX_NEEDS]:
                 lines.append(f"K\t{num}\t{clean(name, MAX_NAME)}")
             if step.generated:
                 lines.append(f"G\t{step.generated}")
@@ -997,6 +1185,121 @@ return quest
         assert lua_unescape("caf\u00e9") == "caf\u00e9"
         assert lua_unescape("line\\nnext") == "line\nnext"
         assert lua_unescape("em\\226\\128\\147dash") == "em\u2013dash"
+        (chron / "quest_bastok.lua").write_text(
+            'return {\n    [1] = {s = {["|2"] = "Only the trade."}},\n}\n',
+            encoding="utf-8",
+        )
+        keyed, _summary = build(root, root / "chron")
+        trade = keyed[keyed.find("Q\tq\t1\t1\t") :]
+        trade = trade[: trade.find("\nQ\t", 1)]
+        first_s = trade.find("\nS\t0\t")
+        second_s = trade.find("\nS\t1\t")
+        walked = trade.find("W\tOnly the trade.")
+        assert first_s < second_s < walked, trade
+        assert "W\t" not in trade[first_s:second_s]
+        assert status_atom("return player:hasCompletedMission(mission.areaId, mission.missionId)") == "d"
+        assert status_atom("return currentMission >= mission.missionId") == "d"
+        assert status_atom("return currentMission == mission.missionId") == "c"
+        qty, _k, _items = gate_of(
+            "return not player:hasItemQty(xi.item.ZINC_ORE, 4)",
+            {"ZINC_ORE": 90},
+            {},
+        )
+        assert qty == "v", qty
+        neg_trade, _k, _items = gate_of(
+            "return not npcUtil.tradeHas(trade, { { xi.item.ZINC_ORE, 4 } })",
+            {"ZINC_ORE": 90},
+            {},
+        )
+        assert neg_trade == "v", neg_trade
+        commented, _k, _items = gate_of(
+            "return status == xi.questStatus.QUEST_ACCEPTED -- player:hasKeyItem(xi.keyItem.ZERUHN_REPORT)\n",
+            {},
+            {"ZERUHN_REPORT": 1},
+        )
+        assert commented == "c", commented
+        chips, _k, _items = gate_of(
+            "return npcUtil.tradeMatches(trade, { { xi.item.CARMINE_CHIP, 1 }, { xi.item.CYAN_CHIP, 1 }, { xi.item.GRAY_CHIP, 1 } })",
+            {"CARMINE_CHIP": 10, "CYAN_CHIP": 11, "GRAY_CHIP": 12},
+            {},
+        )
+        assert chips == "i10:1+i11:1+i12:1", chips
+        either, _k, _items = gate_of(
+            "return player:hasKeyItem(xi.keyItem.ZERUHN_REPORT) or player:hasKeyItem(xi.keyItem.OTHER)",
+            {},
+            {"ZERUHN_REPORT": 1, "OTHER": 2},
+        )
+        assert either == "k1+k2+v", either
+        looped = """
+        {
+            check = function(player, status, vars)
+                for i = 1, 3 do
+                    if player:getCharVar('X') == i then
+                        return status == xi.questStatus.QUEST_ACCEPTED
+                    end
+                end
+            end,
+            [xi.zone.BASTOK_MINES] = {
+                ['Talib'] = {
+                    onTrigger = function(player, npc)
+                        if player:hasKeyItem(xi.keyItem.ZERUHN_REPORT) then
+                            return 1
+                        end
+                    end,
+                },
+            },
+        }
+        """
+        body = check_body(looped)
+        assert "ZERUHN" not in body, body
+        loop_gate, _k, _items = gate_of(body, {}, {"ZERUHN_REPORT": 1})
+        assert loop_gate == "c+v", loop_gate
+        helper = """
+        {
+            check = helperFn,
+            [xi.zone.METALWORKS] = {
+                ['Naji'] = {
+                    onTrigger = function(player, npc)
+                        return player:hasKeyItem(xi.keyItem.ZERUHN_REPORT)
+                    end,
+                },
+            },
+        }
+        """
+        assert check_body(helper) == ""
+        zoned = """
+        {
+            check = function(player, status, vars)
+                return status == xi.questStatus.QUEST_AVAILABLE
+            end,
+            [xi.zone.BASTOK_MINES] = somewhere,
+            [xi.zone.METALWORKS] = {
+                ['Naji'] = quest:progressEvent(1),
+                onTrigger = function(player, npc)
+                    local prog = vars['Prog']
+                end,
+            },
+        }
+        """
+        named = npcs_in(zoned, {"BASTOK_MINES": 234, "METALWORKS": 237}, {}, {})
+        assert [n[3] for n in named] == ["Naji"], named
+        assert named[0][0] == 237
+        (root / "sql" / "quote.sql").write_text(
+            "INSERT INTO `npc_list` VALUES (1,'Yve\\'noile','Yve\\'noile',0,1.0,2.0,3.0,0,0,0,0,0,0,0,0,0,0,NULL,1);\n",
+            encoding="utf-8",
+        )
+        quoted = load_npcs(root / "sql" / "quote.sql")
+        assert quoted[(0, "yvenoile")][2] == "Yve'noile", quoted
+        long_c = "--[==[\n{\n]==]\nx"
+        assert code_mask(long_c)[long_c.index("{")] == 0
+        assert code_mask(long_c)[long_c.index("x")] == 1
+        escaped = '"\\{"'
+        assert code_mask(escaped)[escaped.index("{")] == 0
+        (root / "nation.lua").write_text(
+            "xi.mission.id =\n{\n    ['nation']\n    {\n        NONE = 65535,\n    },\n}\n",
+            encoding="utf-8",
+        )
+        assert load_ids(root / "nation.lua").get(("nation", "NONE")) == 65535
         print("gen_questdata: ok")
         print(summary.splitlines()[0])
 
