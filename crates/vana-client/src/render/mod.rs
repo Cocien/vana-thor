@@ -73,15 +73,46 @@ pub struct Gpu {
     pub max_texture_2d: u32,
 }
 
+/// Per-format `OnceLock` slots so compiling pipelines for one `TextureFormat` (e.g. `HDR_FORMAT`)
+/// never holds a map lock that blocks another format (`config.format`).
+struct FormatSlots<T> {
+    slots: std::sync::Mutex<HashMap<wgpu::TextureFormat, std::sync::Arc<std::sync::OnceLock<T>>>>,
+}
+
+impl<T> Default for FormatSlots<T> {
+    fn default() -> Self {
+        Self { slots: std::sync::Mutex::new(HashMap::new()) }
+    }
+}
+
+impl<T: Clone> FormatSlots<T> {
+    fn slot(&self, format: wgpu::TextureFormat) -> std::sync::Arc<std::sync::OnceLock<T>> {
+        let mut map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(format).or_default().clone()
+    }
+
+    fn get_or_init(&self, format: wgpu::TextureFormat, build: impl FnOnce() -> T) -> T {
+        self.slot(format).get_or_init(build).clone()
+    }
+
+    fn is_ready(&self, format: wgpu::TextureFormat) -> bool {
+        let map = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&format).is_some_and(|slot| slot.get().is_some())
+    }
+}
+
 /// Pipelines made once per device, by any thread (Gpu::warm makes them at start-up).
 pub struct PipeCache {
     device: wgpu::Device,
     mips: std::sync::OnceLock<mipgen::Pipes>,
     anim: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
     cloth: std::sync::OnceLock<(wgpu::ComputePipeline, wgpu::ComputePipeline, wgpu::BindGroupLayout)>,
-    zone: std::sync::Mutex<HashMap<wgpu::TextureFormat, ZonePipes>>,
+    zone: FormatSlots<ZonePipes>,
+    effects: FormatSlots<std::result::Result<std::sync::Arc<effects::EffectsPipes>, String>>,
     /// Grass (render/grass.rs), made at its first use.
-    grass: std::sync::Mutex<HashMap<wgpu::TextureFormat, grass::Pipes>>,
+    grass: FormatSlots<grass::Pipes>,
+    /// Formats currently queued on a background warm thread.
+    warming: std::sync::Mutex<std::collections::HashSet<wgpu::TextureFormat>>,
     /// The material maps of a texture without any: a flat normal, roughness 1, metal 0.
     flat_material: std::sync::OnceLock<(wgpu::TextureView, wgpu::TextureView)>,
 }
@@ -100,16 +131,49 @@ impl PipeCache {
     }
 
     pub fn zone(&self, format: wgpu::TextureFormat) -> ZonePipes {
-        let mut z = self.zone.lock().unwrap_or_else(|e| e.into_inner());
-        z.entry(format).or_insert_with(|| ZonePipes::new(&self.device, format)).clone()
+        self.zone.get_or_init(format, || ZonePipes::new(&self.device, format))
+    }
+
+    /// True once zone pipelines for `format` are compiled, without blocking.
+    pub fn zone_ready(&self, format: wgpu::TextureFormat) -> bool {
+        self.zone.is_ready(format)
+    }
+
+    pub fn effects(&self, format: wgpu::TextureFormat) -> Result<std::sync::Arc<effects::EffectsPipes>> {
+        let res = self.effects.get_or_init(format, || {
+            effects::EffectsPipes::new(&self.device, format).map(std::sync::Arc::new).map_err(|e| format!("{e:#}"))
+        });
+        res.map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// True once effects pipelines for `format` have finished compiling (or failed on an underspec GPU), without blocking.
+    pub fn effects_ready(&self, format: wgpu::TextureFormat) -> bool {
+        self.effects.is_ready(format)
+    }
+
+    /// Starts warming `format`'s zone and effects pipelines in the background if not already ready or warming.
+    pub fn ensure_warm(self: &std::sync::Arc<Self>, format: wgpu::TextureFormat) {
+        if self.zone_ready(format) && self.effects_ready(format) {
+            return;
+        }
+        let inserted = {
+            let mut w = self.warming.lock().unwrap_or_else(|e| e.into_inner());
+            w.insert(format)
+        };
+        if !inserted {
+            return;
+        }
+        let pipes = self.clone();
+        std::thread::spawn(move || {
+            pipes.zone(format);
+            let _ = pipes.effects(format);
+        });
     }
 
     pub fn grass(&self, format: wgpu::TextureFormat) -> grass::Pipes {
         let zone = self.zone(format);
-        let mut g = self.grass.lock().unwrap_or_else(|e| e.into_inner());
-        g.entry(format)
-            .or_insert_with(|| grass::pipes(&self.device, &zone.globals_layout, &zone.texture_layout, format))
-            .clone()
+        self.grass
+            .get_or_init(format, || grass::pipes(&self.device, &zone.globals_layout, &zone.texture_layout, format))
     }
 }
 
@@ -350,7 +414,9 @@ impl Gpu {
             anim: Default::default(),
             cloth: Default::default(),
             zone: Default::default(),
+            effects: Default::default(),
             grass: Default::default(),
+            warming: Default::default(),
             flat_material: Default::default(),
         });
         let max_texture_2d = device.limits().max_texture_dimension_2d;
@@ -372,6 +438,12 @@ impl Gpu {
     /// Makes the shared pipelines on a worker thread, so no frame compiles them later.
     pub fn warm(&self, formats: &[wgpu::TextureFormat]) {
         let (pipes, formats) = (self.pipes.clone(), formats.to_vec());
+        {
+            let mut w = pipes.warming.lock().unwrap_or_else(|e| e.into_inner());
+            for &f in &formats {
+                w.insert(f);
+            }
+        }
         std::thread::spawn(move || {
             let t = std::time::Instant::now();
             pipes.mips();
@@ -379,6 +451,7 @@ impl Gpu {
             pipes.cloth();
             for f in formats {
                 pipes.zone(f);
+                let _ = pipes.effects(f);
             }
             log::info!("pipelines ready in {:.0} ms", t.elapsed().as_secs_f32() * 1000.0);
         });
@@ -744,7 +817,7 @@ pub struct ZoneRenderer {
     globals_plain: wgpu::BindGroup,
     /// The scenery's culling data and instances as built, from which the world shadows' own CPU culling is made at
     /// their first use (shadow_cull; dropped with them).
-    shadow_src: Option<Box<(cull::CullData, Vec<u8>)>>,
+    shadow_src: Option<(std::sync::Arc<cull::CullData>, std::sync::Arc<Vec<Instance>>)>,
     shadow_cull: std::sync::OnceLock<Option<cull::CpuCull>>,
     /// The camera list's mask in force (set_camera_list), for the world shadows' culling made after it.
     list_mask: Option<(Vec<bool>, Vec<bool>, f32)>,
@@ -848,6 +921,7 @@ pub struct ZoneRenderer {
     /// The shine slots render used, for render_faded_after's.
     faded_slot: std::cell::Cell<u64>,
     pending: std::collections::VecDeque<(usize, crate::dat::zone::Texture, Option<upload::TexUp>)>,
+    bump_pending: std::collections::VecDeque<(usize, crate::dat::zone::Texture, Option<upload::TexUp>)>,
     geo_pending: Option<(std::sync::Arc<ZoneGeometry>, u64)>,
     mips_seq: u64,
     tex_bytes: (u64, u64, usize),
@@ -933,7 +1007,7 @@ struct SubGeometry {
     /// Culled on the CPU where the GPU's can't run (render/cull.rs CpuCull).
     cpu_cull: Option<cull::CpuCull>,
     /// The world shadows' culling, as the zone's (ZoneRenderer::shadow_src).
-    shadow_src: Option<Box<(cull::CullData, Vec<u8>)>>,
+    shadow_src: Option<(std::sync::Arc<cull::CullData>, std::sync::Arc<Vec<Instance>>)>,
     shadow_cull: std::sync::OnceLock<Option<cull::CpuCull>>,
     draws: Vec<Draw>,
     tex_base: usize,
@@ -1334,9 +1408,27 @@ impl ActorGpu {
         self.mips <= done && self.refract.is_none() && self.alpha >= 0.5 && !self.shadow_off && self.skin.is_some()
     }
 
+    /// True once all mip chains queued for this actor's textures have been recorded.
+    pub fn mips_ready(&self, done: u64) -> bool {
+        self.mips <= done
+    }
+
     /// Its key among the effects' sorted elements: the view depth of its origin, clamped as theirs.
     pub fn sort_key(&self, view: &Mat4) -> f32 {
         (-view.transform_point3(self.origin).z).clamp(0.0, 512.0)
+    }
+}
+
+/// Budgeted texture upload state for a CPU-skinned `ActorGpu` (SelectScene streaming).
+pub struct ActorUpload {
+    actor: ActorGpu,
+    tex: usize,
+    cur: Option<upload::TexUp>,
+}
+
+impl ActorUpload {
+    pub fn finish(self) -> ActorGpu {
+        self.actor
     }
 }
 
@@ -2804,7 +2896,7 @@ const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 /// Scenery as the GPU takes it (one vertex, index and instance buffer, draws in file order), built from the
 /// scene on the loader thread.
 pub struct ZoneGeometry {
-    matrices: Vec<Instance>,
+    matrices: std::sync::Arc<Vec<Instance>>,
     /// Instances of placements that stand in for a sub-area (MZB +0x50): instance, link, as built.
     links: Vec<(u32, u32, Instance)>,
     /// The point-light table's keys (MZB light lists; slot = index), for the effects that light them.
@@ -2820,7 +2912,7 @@ pub struct ZoneGeometry {
     verts: Vec<GpuVertex>,
     indices: Vec<u16>,
     /// Each instance's mesh box and the draws' runs, for culling (render/cull.rs).
-    cull: cull::CullData,
+    cull: std::sync::Arc<cull::CullData>,
     /// Each instance's placement (its MZB record; u32::MAX for door parts), and the camera lists by MZB offset
     /// (zone::camera_lists).
     inst_placement: Vec<u32>,
@@ -3260,7 +3352,7 @@ impl ZoneGeometry {
         }
         let sway_curves = if sway_insts.is_empty() { Default::default() } else { scene.sway.clone() };
         Self {
-            matrices,
+            matrices: std::sync::Arc::new(matrices),
             links,
             light_keys,
             area_keys,
@@ -3269,7 +3361,7 @@ impl ZoneGeometry {
             draws,
             verts: all_verts,
             indices: all_indices,
-            cull,
+            cull: std::sync::Arc::new(cull),
             inst_placement,
             camera_lists: scene.camera_lists.clone(),
             list_base: scene.list_base,
@@ -3353,11 +3445,21 @@ impl ZoneRenderer {
     /// Everything at once (lobby scenes, offscreen shots); their mips run before their first draw.
     pub fn new(gpu: &Gpu, scene: &ZoneScene, color_format: wgpu::TextureFormat) -> Self {
         let geo = ZoneGeometry::build(scene);
-        let mut r = Self::empty(gpu, &geo, scene.textures.len(), color_format, false);
+        Self::with_geometry(gpu, &geo, &scene.textures, color_format)
+    }
+
+    /// Synchronous upload from a prebuilt `ZoneGeometry` (built off the UI thread).
+    pub fn with_geometry(
+        gpu: &Gpu,
+        geo: &ZoneGeometry,
+        textures: &[crate::dat::zone::Texture],
+        color_format: wgpu::TextureFormat,
+    ) -> Self {
+        let mut r = Self::empty(gpu, geo, textures.len(), color_format, false);
         for (buf, bytes) in [&r.vertices, &r.indices, &r.instances].into_iter().zip(geo.parts()) {
             gpu.queue.put(buf, 0, bytes);
         }
-        for (i, t) in scene.textures.iter().enumerate() {
+        for (i, t) in textures.iter().enumerate() {
             r.put_texture(gpu, i + 1, t);
         }
         r.log_textures();
@@ -3513,9 +3615,9 @@ impl ZoneRenderer {
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
         let cull = cull::Cull::new(gpu, p.cull.as_ref().map(|c| &c.0), &geo.cull, &instances);
-        let cpu_cull = cull.is_none().then(|| cull::CpuCull::new(gpu, &geo.cull, geo.parts()[2])).flatten();
+        let cpu_cull = cull.is_none().then(|| cull::CpuCull::from_arc(gpu, geo.cull.clone(), &geo.matrices)).flatten();
         let sway = sway::Sway::new(gpu, &geo.sway_insts, &geo.sway_curves, &instances);
-        // Config 0017: the normal maps, uploaded at once (few and small).
+        // Config 0017: the normal maps; streamed under the upload budget when `budgeted`.
         if !geo.bumps.is_empty() {
             log::info!(
                 "bump mapping: {} normal maps on {} draws",
@@ -3523,15 +3625,29 @@ impl ZoneRenderer {
                 geo.draws.iter().filter(|d| d.bump.is_some()).count()
             );
         }
-        let bump_groups: Vec<wgpu::BindGroup> = geo
-            .bumps
-            .iter()
-            .map(|(w, h, rgba)| {
-                let view =
-                    upload_texture(gpu, &crate::dat::zone::Texture::new(String::new(), 0, *w, *h, rgba.clone()), false);
-                view_bind_group(gpu, &p.texture_layout, &sampler, &view)
-            })
-            .collect();
+        let mut bump_pending = std::collections::VecDeque::new();
+        let bump_groups: Vec<wgpu::BindGroup> = if budgeted {
+            for (i, (w, h, rgba)) in geo.bumps.iter().enumerate() {
+                bump_pending.push_back((
+                    i,
+                    crate::dat::zone::Texture::new(String::new(), 0, *w, *h, rgba.clone()),
+                    None,
+                ));
+            }
+            vec![white.clone(); geo.bumps.len()]
+        } else {
+            geo.bumps
+                .iter()
+                .map(|(w, h, rgba)| {
+                    let view = upload_texture(
+                        gpu,
+                        &crate::dat::zone::Texture::new(String::new(), 0, *w, *h, rgba.clone()),
+                        false,
+                    );
+                    view_bind_group(gpu, &p.texture_layout, &sampler, &view)
+                })
+                .collect()
+        };
         if sway.is_some() {
             log::info!(
                 "environment animation: {} instances, {} vertex deltas, curves per tag {:?}",
@@ -3617,7 +3733,7 @@ impl ZoneRenderer {
             world_off,
             probes,
             probes_off,
-            shadow_src: Some(Box::new((geo.cull.clone(), geo.parts()[2].to_vec()))),
+            shadow_src: Some((geo.cull.clone(), geo.matrices.clone())),
             shadow_cull: Default::default(),
             list_mask: None,
             ssao: None,
@@ -3669,6 +3785,7 @@ impl ZoneRenderer {
             snaps: None,
             faded_slot: Default::default(),
             pending: std::collections::VecDeque::new(),
+            bump_pending,
             geo_pending: None,
             mips_seq: 0,
             tex_bytes: (TEXTURE_BYTES.load(std::sync::atomic::Ordering::Relaxed), 0, 0),
@@ -3990,14 +4107,14 @@ impl ZoneRenderer {
             wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
         );
         let cull = cull::Cull::new(gpu, self.cull_gpu.as_ref().map(|c| &c.0), &geo.cull, &instances);
-        let cpu_cull = cull.is_none().then(|| cull::CpuCull::new(gpu, &geo.cull, m)).flatten();
+        let cpu_cull = cull.is_none().then(|| cull::CpuCull::from_arc(gpu, geo.cull.clone(), &geo.matrices)).flatten();
         self.sub = Some(SubGeometry {
             vertices: buffer("sub-area vertices", v, wgpu::BufferUsages::VERTEX),
             indices: buffer("sub-area indices", i, wgpu::BufferUsages::INDEX),
             instances,
             cull,
             cpu_cull,
-            shadow_src: Some(Box::new((geo.cull.clone(), m.to_vec()))),
+            shadow_src: Some((geo.cull.clone(), geo.matrices.clone())),
             shadow_cull: Default::default(),
             draws,
             tex_base,
@@ -4394,7 +4511,8 @@ impl ZoneRenderer {
             let mut start = 0u64;
             for (k, part) in parts.iter().enumerate() {
                 let len = part.len() as u64;
-                if at < start + len {
+                // `at >= start`: a part the budget stopped inside leaves `at` short of the next part's start.
+                if at >= start && at < start + len {
                     let mut local = at - start;
                     upload::buffer_step(gpu, bufs[k], part, &mut local);
                     at = start + local;
@@ -4423,6 +4541,16 @@ impl ZoneRenderer {
             if self.pending.is_empty() {
                 self.log_textures();
             }
+        }
+        while gpu.upload_room() > 0
+            && let Some((_, t, up)) = self.bump_pending.front_mut()
+        {
+            let up = up.get_or_insert_with(|| upload::TexUp::new(gpu, t, false));
+            let Some(seq) = up.step(gpu, t, false) else { break };
+            let view = up.texture.create_view(&Default::default());
+            let (slot, _, _) = self.bump_pending.pop_front().unwrap();
+            self.bump_groups[slot] = view_bind_group(gpu, &self.texture_layout, &self.sampler, &view);
+            self.mips_seq = self.mips_seq.max(seq);
         }
         let sub_up = self
             .sub
@@ -4477,7 +4605,36 @@ impl ZoneRenderer {
 
     /// All of a streamed zone is on the GPU with its mips.
     pub fn ready(&self, gpu: &Gpu) -> bool {
-        self.geo_pending.is_none() && self.pending.is_empty() && gpu.mips_done() >= self.mips_seq
+        self.geo_pending.is_none()
+            && self.pending.is_empty()
+            && self.bump_pending.is_empty()
+            && gpu.mips_done() >= self.mips_seq
+    }
+
+    /// Streams `ch`'s textures into `actor` under the frame's upload budget; returns true once all textures are queued.
+    fn step_actor_textures(
+        texture_layout: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        gpu: &Gpu,
+        ch: &crate::dat::character::Character,
+        actor: &mut ActorGpu,
+        tex: &mut usize,
+        cur: &mut Option<upload::TexUp>,
+    ) -> bool {
+        while *tex < ch.textures.len() && gpu.upload_room() > 0 {
+            let t = &ch.textures[*tex];
+            let up = cur.get_or_insert_with(|| upload::TexUp::new(gpu, t, true));
+            let Some(seq) = up.step(gpu, t, false) else { return false };
+            let view = up.texture.create_view(&Default::default());
+            if actor.env.is_none() && ch.env.as_ref() == Some(&t.name) {
+                actor.env = Some(view.clone());
+            }
+            actor.textures[*tex + 1] = material_bind_group(gpu, texture_layout, sampler, &view, t.material.as_deref());
+            actor.mips = actor.mips.max(seq);
+            *cur = None;
+            *tex += 1;
+        }
+        *tex == ch.textures.len()
     }
 
     /// A model's next pieces: its animations (copied by the posing pass), its skinned vertices, its textures.
@@ -4492,21 +4649,16 @@ impl ZoneRenderer {
         if !upload::buffer_step(gpu, &skin.vertices, bytemuck::cast_slice(&b.mesh.verts), &mut b.vert_at) {
             return false;
         }
-        while b.tex < b.ch.textures.len() && gpu.upload_room() > 0 {
-            let t = &b.ch.textures[b.tex];
-            let up = b.cur.get_or_insert_with(|| upload::TexUp::new(gpu, t, true));
-            let Some(seq) = up.step(gpu, t, false) else { return false };
-            let view = up.texture.create_view(&Default::default());
-            if b.actor.env.is_none() && b.ch.env.as_ref() == Some(&t.name) {
-                b.actor.env = Some(view.clone());
-            }
-            b.actor.textures[b.tex + 1] =
-                material_bind_group(gpu, &self.texture_layout, &self.sampler, &view, t.material.as_deref());
-            b.actor.mips = b.actor.mips.max(seq);
-            b.cur = None;
-            b.tex += 1;
-        }
-        b.tex == b.ch.textures.len() && self.anim.ready(&b.ch)
+        let tex_done = Self::step_actor_textures(
+            &self.texture_layout,
+            &self.sampler,
+            gpu,
+            &b.ch,
+            &mut b.actor,
+            &mut b.tex,
+            &mut b.cur,
+        );
+        tex_done && self.anim.ready(&b.ch)
     }
 
     /// An actor skinned on the GPU: its bind-pose corners (SkinMesh) and textures go up once per model.
@@ -4534,6 +4686,57 @@ impl ZoneRenderer {
             prev_offset: None,
         });
         a
+    }
+
+    fn actor_shell(
+        &self,
+        gpu: &Gpu,
+        ch: &crate::dat::character::Character,
+        skin: Option<Skinned>,
+        draws: Vec<(usize, std::ops::Range<u32>, u8)>,
+        hidden_weps: u16,
+    ) -> ActorGpu {
+        let mut slot = HashMap::new();
+        for (i, t) in ch.textures.iter().enumerate() {
+            slot.entry(t.name.clone()).or_insert(i + 1);
+        }
+        let instance = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("actor instance"),
+            size: INSTANCE_BYTES,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ActorGpu {
+            faded_pending: Default::default(),
+            textures: vec![self.magenta.clone(); ch.textures.len() + 1],
+            slot,
+            vertices: None,
+            draws,
+            instance,
+            hidden_weps,
+            shine: None,
+            refract: None,
+            skin,
+            alpha: 1.0,
+            shadow_off: false,
+            tint: [1.0; 3],
+            flash: [0.0, 1.0],
+            lights: [0; 4],
+            area: 0,
+            bg_lit: false,
+            blur: None,
+            cloth: Vec::new(),
+            cloth_state: Default::default(),
+            mips: 0,
+            origin: Vec3::ZERO,
+            screen: None,
+            lamp_mask: 0,
+            pose_key: 0,
+            near_caster: false,
+            env: None,
+            dis: None,
+            env_group: Default::default(),
+        }
     }
 
     /// A skinned actor of a model. A new model goes up over the next frames under the copy budget; None until
@@ -4565,23 +4768,10 @@ impl ZoneRenderer {
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let instance = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("actor instance"),
-                size: INSTANCE_BYTES,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let actor = ActorGpu {
-                faded_pending: Default::default(),
-                textures: vec![self.magenta.clone(); ch.textures.len() + 1],
-                slot,
-                vertices: None,
-                draws,
-                instance,
-                hidden_weps: ch.init_hidden_mask(),
-                shine: None,
-                refract: None,
-                skin: Some(Skinned {
+            let actor = self.actor_shell(
+                gpu,
+                ch,
+                Some(Skinned {
                     vertices,
                     shine: Default::default(),
                     bones: mesh.bones,
@@ -4591,30 +4781,23 @@ impl ZoneRenderer {
                     frame: u64::MAX,
                     prev_offset: None,
                 }),
-                alpha: 1.0,
-                shadow_off: false,
-                tint: [1.0; 3],
-                flash: [0.0, 1.0],
-                lights: [0; 4],
-                area: 0,
-                bg_lit: false,
-                blur: None,
-                cloth: Vec::new(),
-                cloth_state: Default::default(),
-                mips: 0,
-                origin: Vec3::ZERO,
-                screen: None,
-                lamp_mask: 0,
-                pose_key: 0,
-                near_caster: false,
-                env: None,
-                dis: None,
-                env_group: Default::default(),
-            };
+                draws,
+                ch.init_hidden_mask(),
+            );
             self.builds
                 .push((key, Build { ch: ch.clone(), mesh, actor, registered: false, vert_at: 0, tex: 0, cur: None }));
         }
         None
+    }
+
+    /// Starts a budgeted texture upload for a CPU-skinned `ActorGpu` (SelectScene streaming).
+    pub fn begin_actor(&self, gpu: &Gpu, ch: &crate::dat::character::Character) -> ActorUpload {
+        ActorUpload { actor: self.actor_shell(gpu, ch, None, Vec::new(), 0), tex: 0, cur: None }
+    }
+
+    /// Advances a budgeted CPU-skinned `ActorUpload` under the frame's upload budget; true when all textures are queued.
+    pub fn step_actor(&self, gpu: &Gpu, ch: &crate::dat::character::Character, up: &mut ActorUpload) -> bool {
+        Self::step_actor_textures(&self.texture_layout, &self.sampler, gpu, ch, &mut up.actor, &mut up.tex, &mut up.cur)
     }
 
     /// Starts this frame's poses; skinned actors not posed again are not drawn.
@@ -6265,8 +6448,7 @@ impl ZoneRenderer {
         // Not drawn while geometry, textures or mips are still going up (a map drawn from placeholders would stay):
         // before the first map the shadows wait; a sub-area uploading keeps the maps already drawn, which its
         // finished textures (shown_key) then draw again.
-        let ready = self.geo_pending.is_none() && self.pending.is_empty() && gpu.mips_done() >= self.mips_seq;
-        if !ready {
+        if !self.ready(gpu) {
             ws.set(gpu, if ws.drawn() { st } else { 0.0 }, dir);
             return;
         }
@@ -6283,7 +6465,7 @@ impl ZoneRenderer {
             };
             fn culled<'a>(
                 gpu: &Gpu,
-                src: &Option<Box<(cull::CullData, Vec<u8>)>>,
+                src: &Option<(std::sync::Arc<cull::CullData>, std::sync::Arc<Vec<Instance>>)>,
                 lock: &'a std::sync::OnceLock<Option<cull::CpuCull>>,
                 instances: &wgpu::Buffer,
                 encoder: &mut wgpu::CommandEncoder,
@@ -6292,7 +6474,8 @@ impl ZoneRenderer {
             ) -> Option<(&'a cull::CpuCull, Vec<std::ops::Range<u32>>)> {
                 let c = lock
                     .get_or_init(|| {
-                        let c = cull::CpuCull::new(gpu, &src.as_ref()?.0, &src.as_ref()?.1)?;
+                        let (data, insts) = src.as_ref()?;
+                        let c = cull::CpuCull::from_arc(gpu, data.clone(), insts)?;
                         c.set_mask(mask.map(|(a, b, r)| (a.as_slice(), b.as_slice(), *r)));
                         Some(c)
                     })

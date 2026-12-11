@@ -260,7 +260,9 @@ fn blend_state(class: usize) -> wgpu::BlendState {
 /// Bytes of one element's DistIter geometry (effects.wgsl DIST_GEO vec4s).
 const DIST_GEO: u64 = 16 * 16;
 
-struct DistIter {
+/// Immutable pipelines and bind group layouts for `DistIter`, shared via `EffectsPipes`.
+#[derive(Clone)]
+struct DistIterPipes {
     region_layout: wgpu::BindGroupLayout,
     iter_layout: wgpu::BindGroupLayout,
     put_layout: wgpu::BindGroupLayout,
@@ -270,27 +272,9 @@ struct DistIter {
     fan: wgpu::ComputePipeline,
     /// The write-back (vs_dist_put, fs_dist_put) by z write.
     put: HashMap<bool, wgpu::RenderPipeline>,
-    /// The uniform slot stride (min_uniform_buffer_offset_alignment).
-    stride: u32,
-    /// Job, region, geometry and indirect-argument slots (the region's and the copy's), one per element index, for
-    /// `cap` elements.
-    cap: u32,
-    jobs: wgpu::Buffer,
-    regions: wgpu::Buffer,
-    geo: wgpu::Buffer,
-    args: wgpu::Buffer,
-    /// The 256x256 copy, packed (never cleared).
-    copy_buf: wgpu::Buffer,
-    /// The screen region's colour and depth for `pixels` pixels.
-    pixels: u64,
-    /// Bytes of a pixel's colour in `scene`: 4 (RGBA8), or 8 (four halves) on Tone Mapping's float scene
-    /// (render/tonemap.rs), so the region written back keeps what is above white.
-    colour_bytes: u64,
-    scene: wgpu::Buffer,
-    depth: wgpu::Buffer,
 }
 
-impl DistIter {
+impl DistIterPipes {
     fn new(
         device: &wgpu::Device,
         dmod: &wgpu::ShaderModule,
@@ -393,20 +377,45 @@ impl DistIter {
                 (zwrite, p)
             })
             .collect();
+        let region = compute("dist_region", &region_layout);
+        let load = compute("dist_load", &iter_layout);
+        let copy = compute("dist_copy", &iter_layout);
+        let fan = compute("dist_fan", &iter_layout);
+        Self { region_layout, iter_layout, put_layout, region, load, copy, fan, put }
+    }
+}
+
+struct DistIter {
+    pipes: DistIterPipes,
+    /// The uniform slot stride (min_uniform_buffer_offset_alignment).
+    stride: u32,
+    /// Job, region, geometry and indirect-argument slots (the region's and the copy's), one per element index, for
+    /// `cap` elements.
+    cap: u32,
+    jobs: wgpu::Buffer,
+    regions: wgpu::Buffer,
+    geo: wgpu::Buffer,
+    args: wgpu::Buffer,
+    /// The 256x256 copy, packed (never cleared).
+    copy_buf: wgpu::Buffer,
+    /// The screen region's colour and depth for `pixels` pixels.
+    pixels: u64,
+    /// Bytes of a pixel's colour in `scene`: 4 (RGBA8), or 8 (four halves) on Tone Mapping's float scene
+    /// (render/tonemap.rs), so the region written back keeps what is above white.
+    colour_bytes: u64,
+    scene: wgpu::Buffer,
+    depth: wgpu::Buffer,
+}
+
+impl DistIter {
+    fn new(device: &wgpu::Device, pipes: DistIterPipes, format: wgpu::TextureFormat) -> Self {
         let buf = |label, size: u64, usage| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
         };
         use wgpu::BufferUsages as U;
         let stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
         Self {
-            region: compute("dist_region", &region_layout),
-            load: compute("dist_load", &iter_layout),
-            copy: compute("dist_copy", &iter_layout),
-            fan: compute("dist_fan", &iter_layout),
-            region_layout,
-            iter_layout,
-            put_layout,
-            put,
+            pipes,
             stride,
             cap: 0,
             jobs: buf("effects dist jobs", stride as u64, U::UNIFORM | U::COPY_DST),
@@ -474,12 +483,12 @@ impl DistIter {
         });
         let region = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects dist region"),
-            layout: &self.region_layout,
+            layout: &self.pipes.region_layout,
             entries: &[job.clone(), whole(6, &self.regions), whole(7, &self.args), whole(10, &self.geo)],
         });
         let iter = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects dist repeats"),
-            layout: &self.iter_layout,
+            layout: &self.pipes.iter_layout,
             entries: &[
                 job,
                 whole(3, &self.scene),
@@ -493,7 +502,7 @@ impl DistIter {
         });
         let put = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects dist write-back"),
-            layout: &self.put_layout,
+            layout: &self.pipes.put_layout,
             entries: &[whole(3, &self.scene)],
         });
         [region, iter, put]
@@ -638,21 +647,13 @@ pub fn kept<'a>(
     slot.as_mut()
 }
 
-pub struct EffectsGpu {
+/// Immutable shader modules, layouts, samplers and compiled pipelines for `EffectsGpu`, cached per
+/// `wgpu::TextureFormat` in `render::PipeCache` so `Gpu::warm` compiles them once off the UI thread.
+pub struct EffectsPipes {
     update: wgpu::ComputePipeline,
     update_layout: wgpu::BindGroupLayout,
-    /// The scene depth and projection the update pass tests op 0x53 against (set_depth), and the 1 x 1 stand-in bound
-    /// without one.
-    depth: Option<(wgpu::TextureView, Mat4)>,
-    no_depth: wgpu::TextureView,
-    /// Ours (Enhanced Graphics' Lighting, client/lamps.rs): each lamp's slot of the light table copied from its template
-    /// light after the update, at the lamp's position. The lamps (count, then position + slot | template << 16),
-    /// the pass's layout and its bind group (gone when the table changes).
     lamp_pipe: wgpu::ComputePipeline,
     lamp_layout: wgpu::BindGroupLayout,
-    lamp_buf: wgpu::Buffer,
-    lamp_group: Option<wgpu::BindGroup>,
-    lamp_count: u32,
     draw_layout: wgpu::BindGroupLayout,
     tex_layout: wgpu::BindGroupLayout,
     mesh_pipes: HashMap<(usize, bool), wgpu::RenderPipeline>,
@@ -664,172 +665,39 @@ pub struct EffectsGpu {
     distring_pipes: HashMap<(usize, bool), wgpu::RenderPipeline>,
     spec_pipes: HashMap<(usize, bool), wgpu::RenderPipeline>,
     spec_layout: wgpu::BindGroupLayout,
-    /// Specular images by (library, texture, cube, clamp, MIPFILTER LINEAR), and the black stand-ins of the other
-    /// dimension.
-    spec_groups: HashMap<SpecKey, wgpu::BindGroup>,
-    /// The specular images' views (2D or cube) and sizes by (library, texture, cube).
-    spec_views: HashMap<((usize, usize), bool), (Option<wgpu::TextureView>, Option<wgpu::TextureView>, (u32, u32))>,
-    spec_black: (wgpu::TextureView, wgpu::TextureView),
-    /// The specular stages' samplers by [CLAMP][MIPFILTER LINEAR] (linear MAG / MIN, TSS 0x103528f0 / 0x103529c8).
     spec_samplers: [[wgpu::Sampler; 2]; 2],
-    /// MIPFILTER NONE, WRAP: stage 0 after a CMoDist copy (TSS 0x10353028), and the tint copy's source.
     nomip_sampler: wgpu::Sampler,
-    /// The effect textures under `nomip_sampler`.
-    textures_nomip: HashMap<(usize, usize), wgpu::BindGroup>,
-    /// The specular 2D images as the tint copy's source (`nomip_sampler`).
-    spec_src: HashMap<(usize, usize), wgpu::BindGroup>,
-    /// FUN_100759c0's shared tint-copy target (DAT_1047d158), one per image size (8-bit), and its pass.
-    copy_targets: HashMap<(u32, u32), (wgpu::Texture, wgpu::TextureView)>,
     copy_pipe: wgpu::RenderPipeline,
-    /// Stage 2 as the last grouped specular draw left it (group 3): the per-element state (the leaving element + 1),
-    /// the layout, the groups by the leaving element's image, and the one for none.
-    drawst: (wgpu::Buffer, usize),
     leak_layout: wgpu::BindGroupLayout,
-    leak_groups: HashMap<SpecKey, wgpu::BindGroup>,
-    leak_none: Option<wgpu::BindGroup>,
-    /// Config 0017 with VS / PS 1.1 (zone+0x3949c == 1): the scenery pass then sets stage 2's MIPFILTER as the Mip
-    /// Mapping setting (0x1017bb43), which the grouped specular stage inherits.
-    pub bump_mode: bool,
     clamp_sampler: wgpu::Sampler,
     wrap_sampler: wgpu::Sampler,
-    /// CMoDist: SRCALPHA / INVSRCALPHA, z write by flag 12.
     dist_pipes: HashMap<bool, wgpu::RenderPipeline>,
-    /// CMoDist / CMoVuDist with their repeats in compute (DistIter), when the scene and its depth can be read.
-    dist_iter: DistIter,
-    /// DamValueProg by blend class; no z write (flag 0x1000 clear in DAT 27).
+    dist_iter: DistIterPipes,
     damv_pipes: HashMap<usize, wgpu::RenderPipeline>,
-    /// "font    font" of "menu    dmgnum" (file 39542) and its glyph table, once the game UI is in.
-    dmgnum: Option<(wgpu::BindGroup, [[f32; 4]; 22])>,
-    /// The scene so far (device +0x194's picture), the source of the 256x256 distortion copies (MIRROR, linear),
-    /// remade on a size or format change.
-    scene_copy: Option<(wgpu::Texture, wgpu::BindGroup)>,
     copy_sampler: wgpu::Sampler,
-    /// The distortion draws' shared 256x256 target (DAT_1047bb88) and its bind groups (linear; MIRROR, WRAP): FUN_10042d00
-    /// squeezes the whole scene copy into it for DistRing / DistModel / DistMorph (render/squeeze.wgsl); FUN_100426f0
-    /// draws CMoDist's diamond into it at the diamond's screen box (vs_dist_copy). Never cleared, as retail.
-    dist_copy: Option<DistCopy>,
-    squeeze: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
-    /// FUN_100426f0's copy pass (vs_dist_copy / fs_dist_copy) for the view format it was made for.
-    dist_copy_pipe: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     draw_module: wgpu::ShaderModule,
     draw_pipe_layout: wgpu::PipelineLayout,
-    /// Lens flares and their glare: additive, no depth test (FUN_1003ddb0, FUN_100125c0).
+    squeeze_pipes: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
+    dist_copy_pipes: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     flare_pipe: wgpu::RenderPipeline,
     glare_pipe: wgpu::RenderPipeline,
     flare_vis: wgpu::ComputePipeline,
     flare_layout: wgpu::BindGroupLayout,
-    flare_u: wgpu::Buffer,
-    params: wgpu::Buffer,
-    draw_u: wgpu::Buffer,
-    /// The same with gamma output off, for the ground projections' images; their bind group.
-    draw_u_rt: wgpu::Buffer,
-    draw_group_rt: Option<wgpu::BindGroup>,
-    /// Ours (Enhanced Graphics' Lighting): the scene depth copied before the elements draw, which glows (flag 27) fade
-    /// against; a 1 x 1 stand-in until there is one.
-    depth_copy: Option<(wgpu::Texture, wgpu::TextureView)>,
-    depth_dummy: wgpu::TextureView,
-    /// Soften glows against the scenery (ours).
-    pub soft: bool,
     gp_rt_pipes: HashMap<(usize, bool), wgpu::RenderPipeline>,
     gp_decal_pipes: HashMap<(usize, bool), wgpu::RenderPipeline>,
-    /// The image array (a layer per projection this frame), its layer views and groups (CLAMP), the shared depth.
-    gp_rt: Option<(wgpu::Texture, Vec<wgpu::TextureView>, Vec<wgpu::BindGroup>)>,
-    gp_depth: wgpu::TextureView,
-    /// The decal faces of every projection in one buffer: its version, and (first vertex, count) per element.
-    gp_vb: Option<(wgpu::Buffer, u64, HashMap<u32, (u32, u32)>)>,
-    elems: wgpu::Buffer,
-    outs: wgpu::Buffer,
-    /// Water reflections (ours, render/reflect.rs) for this frame's draw: each flat mesh of a zone effect is drawn
-    /// again with them right after itself. The caller sets it before the draw and takes it after.
-    pub water: Option<crate::render::reflect::FxWater>,
-    /// Enhanced Graphics' PS2 Accuracy (ours): a zone's additive ripple layer drawn after the tint over it (ps2_ripples).
-    pub ps2_accuracy: bool,
-    /// Ours (the Sky setting's clouds, render/clouds.rs): retail's sky items first (sky_first), so the caller's break
-    /// keyed SKY_BREAK puts them under the clouds (the veil) before every other effect is drawn.
-    pub sky_first: bool,
-    back: wgpu::Buffer,
-    parts: wgpu::Buffer,
-    staging: Vec<Staging>,
-    ops: (wgpu::Buffer, usize),
-    /// The keyframe tables (key_words).
-    keys: (wgpu::Buffer, usize),
-    paths: (wgpu::Buffer, usize),
-    /// The zone's point-light table (ZoneRenderer::lights), or a black one of ours until a zone gives it.
-    lights: wgpu::Buffer,
-    slots: (wgpu::Buffer, usize),
-    sverts: (wgpu::Buffer, usize),
-    sframes: (wgpu::Buffer, usize),
-    mdata: (wgpu::Buffer, usize),
-    /// Op 0x2c's after-images (fx/trail.rs gpu_words), their bind group (group 3) and pipeline.
-    trails: (wgpu::Buffer, usize),
     trail_layout: wgpu::BindGroupLayout,
-    trail_group: Option<wgpu::BindGroup>,
     trail_pipe: wgpu::RenderPipeline,
-    /// Tone Mapping's float scene only (render/tonemap.rs; ours): max(scene, 0) over the view. An 8-bit target clamps
-    /// every subtractive blend (class 4) at black; a float one does not, so the next non-subtractive element would add
-    /// to a value below black. Drawn before it, after a run of subtractive ones (a run needs one: clamping at the end
-    /// of it equals clamping after each).
     floor_pipe: Option<wgpu::RenderPipeline>,
-    update_group: Option<wgpu::BindGroup>,
-    /// The depth `update_group` binds.
-    update_depth: Option<wgpu::TextureView>,
-    flare_group: super::BindCache<([wgpu::Buffer; 3], wgpu::TextureView)>,
-    draw_group: Option<wgpu::BindGroup>,
-    meshes: Vec<Option<GpuMesh>>,
-    textures: HashMap<(usize, usize), wgpu::BindGroup>,
-    white: wgpu::BindGroup,
     sampler: wgpu::Sampler,
-    count: u32,
-    linearize: bool,
-    /// The zone's background light for lit D3b / D3m elements: travel direction, colour, ambient (set_light).
-    light: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>,
-    /// Bump mapping off (zone +0x3949c == 0): FUN_100467e0 (0x10046cd0..0x10046da4) enables two lights from
-    /// FUN_1018a140 in place of the eased one: the sun (E+0xa4, E+0xe4 x the light scale) and the moon (E+0xc4,
-    /// E+0xf4 x the scale), weather::Lighting::two. Direction, colour, direction, colour.
-    pub light_two: Option<[glam::Vec3; 4]>,
 }
 
-const STAGES: usize = 3;
-
-/// The lamps' copy (EffectsGpu::lamp_pipe): a lamp's slot takes its template's range, colour and intensity at its
-/// position; a lamp with no template (0xffff) its glow's colour (after the n lamps) at range 8 and intensity 20,
-/// the gate tunnel lights' (op 0x49 of glr1 .. gll2) *(inf: a stand-in)*.
-const LAMP_WGSL: &str = r#"
-@group(0) @binding(0) var<storage, read_write> lights: array<vec4<f32>>;
-@group(0) @binding(1) var<storage, read> lamps: array<vec4<f32>>;
-
-@compute @workgroup_size(64)
-fn copy_lamps(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let n = bitcast<u32>(lamps[0].x);
-    if (gid.x >= n) { return; }
-    let l = lamps[1u + gid.x];
-    let w = bitcast<u32>(l.w);
-    let s = w & 0xffffu;
-    let t = w >> 16u;
-    if (t == 0xffffu) {
-        lights[2u * s] = vec4<f32>(l.xyz, 8.0);
-        lights[2u * s + 1u] = vec4<f32>(lamps[1u + n + gid.x].rgb, 20.0);
-        return;
-    }
-    lights[2u * s] = vec4<f32>(l.xyz, lights[2u * t].w);
-    lights[2u * s + 1u] = lights[2u * t + 1u];
-}
-"#;
-
-impl EffectsGpu {
-    /// The zone's background light (weather::Lighting dir / diffuse / ambient) for FUN_100467e0; None: unlit.
-    pub fn set_light(&mut self, l: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>) {
-        self.light = l;
-    }
-
-    /// The effects pipelines; an error on a GPU with fewer than STORAGE_NEEDED storage buffers per shader stage.
-    pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> anyhow::Result<Self> {
-        let n = gpu.device.limits().max_storage_buffers_per_shader_stage;
+impl EffectsPipes {
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> anyhow::Result<Self> {
+        let n = device.limits().max_storage_buffers_per_shader_stage;
         anyhow::ensure!(
             n >= STORAGE_NEEDED,
             "the effects need {STORAGE_NEEDED} storage buffers per shader stage; this GPU has {n}"
         );
-        let device = &gpu.device;
         // DIST_HDR: the distortion region's colour as halves (DistIter colour_bytes).
         let consts = format!(
             "{}const DIST_HDR: bool = {};\n",
@@ -923,17 +791,10 @@ impl EffectsGpu {
             compilation_options: Default::default(),
             cache: None,
         });
-        let lamp_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("effects lamps"),
-            size: (16 * (2 * crate::render::LIGHTS + 1)) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let vs = wgpu::ShaderStages::VERTEX;
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("effects draw"),
             entries: &[
-                // Compute too: the distortion repeats (DistIter) read the element outputs.
                 uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT | cs),
                 storage(1, true, vs | cs),
                 storage(2, true, vs | cs),
@@ -1004,7 +865,6 @@ impl EffectsGpu {
                     depth_write_enabled: Some(zwrite),
                     depth_compare: Some(compare),
                     stencil: Default::default(),
-                    // No D3DRS_ZBIAS: the bias is the projection's (PROJ_BIAS, effects.wgsl to_clip).
                     bias: Default::default(),
                 }),
                 multisample: Default::default(),
@@ -1025,7 +885,7 @@ impl EffectsGpu {
         let pipe = |vs_entry: &str, buffers: &[Option<wgpu::VertexBufferLayout>], class: usize, zwrite: bool| {
             pipe_z(vs_entry, buffers, class, zwrite, wgpu::CompareFunction::LessEqual)
         };
-        let dist_iter = DistIter::new(device, &dmod, &draw_layout, format);
+        let dist_iter = DistIterPipes::new(device, &dmod, &draw_layout, format);
         let tex2d = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1036,7 +896,6 @@ impl EffectsGpu {
             },
             count: None,
         };
-        // Group 3 for the draws that read stage 2 without setting it (the no-groups specular path, the lens flare).
         let leak_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("effects stage 2"),
             entries: &[
@@ -1087,7 +946,6 @@ impl EffectsGpu {
             multiview_mask: None,
             cache: None,
         });
-        // FUN_100759c0's tint copy into the 8-bit shared target: no blend, no depth (RS 0x10354874).
         let copy_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("effects tint copy"),
             layout: Some(&layout),
@@ -1156,7 +1014,6 @@ impl EffectsGpu {
         let mut ring_pipes = HashMap::new();
         let mut distmodel_pipes = HashMap::new();
         let mut distmorph_pipes = HashMap::new();
-        // The after-image ribbon (0x1001c930): SRCALPHA / ONE, z test without z write, cull none.
         let trail_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("effects trails"),
             entries: &[storage(0, true, vs)],
@@ -1198,7 +1055,6 @@ impl EffectsGpu {
             cache: None,
         });
         let mut distring_pipes = HashMap::new();
-        // CMoD3mSpecularElem: group 2 the specular image (2D, cube), its sampler and the tint copy of its size.
         let spec_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("effects specular"),
             entries: &[
@@ -1270,7 +1126,6 @@ impl EffectsGpu {
             })
         };
         let mut spec_pipes = HashMap::new();
-        // The ground projection: its image (the mesh pipeline into Rgba8Unorm, colour and alpha written) and its decal.
         let gp_pipe = |vs_entry: &str,
                        buffers: &[Option<wgpu::VertexBufferLayout>],
                        class: usize,
@@ -1347,45 +1202,6 @@ impl EffectsGpu {
             sprite_pipes.insert(class, pipe("vs_sprite", &[], class, false));
             damv_pipes.insert(class, pipe("vs_damv", &[], class, false));
         }
-        let buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: size.max(16),
-                usage,
-                mapped_at_creation: false,
-            })
-        };
-        use wgpu::BufferUsages as U;
-        let n = MAX_ELEMS as u64;
-        let params = buf("effects params", std::mem::size_of::<Params>() as u64, U::UNIFORM | U::COPY_DST);
-        let draw_u = buf("effects draw", std::mem::size_of::<DrawU>() as u64, U::UNIFORM | U::COPY_DST);
-        let draw_u_rt =
-            buf("effects draw, ground images", std::mem::size_of::<DrawU>() as u64, U::UNIFORM | U::COPY_DST);
-        let gp_depth = device
-            .create_texture(&wgpu::TextureDescriptor {
-                label: Some("effects ground image depth"),
-                size: wgpu::Extent3d { width: GP_SIZE, height: GP_SIZE, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: DEPTH_FORMAT,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                view_formats: &[],
-            })
-            .create_view(&Default::default());
-        let flare_u = buf("effects flare", std::mem::size_of::<FlareU>() as u64, U::UNIFORM | U::COPY_DST);
-        let elems = buf("effects elements", n * w::WORDS as u64 * 4, U::STORAGE | U::COPY_DST | U::COPY_SRC);
-        let outs = buf("effects outs", n * OUT_WORDS as u64 * 4, U::STORAGE | U::COPY_SRC);
-        let back = buf("effects back", n * BACK_WORDS as u64 * 4, U::STORAGE | U::COPY_SRC);
-        let parts = buf("effects particles", MAX_PARTS as u64 * PART_WORDS as u64 * 4, U::STORAGE | U::COPY_DST);
-        let staging = (0..STAGES)
-            .map(|_| Staging {
-                buf: buf("effects readback", n * BACK_WORDS as u64 * 4, U::MAP_READ | U::COPY_DST),
-                state: 0,
-                ready: Arc::new(AtomicBool::new(false)),
-                words: 0,
-            })
-            .collect();
         let sampler = super::mip_sampler(device);
         let copy_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("effects scene copy"),
@@ -1428,6 +1244,277 @@ impl EffectsGpu {
             [spec_sampler(true, false), spec_sampler(true, true)],
         ];
         let nomip_sampler = spec_sampler(false, false);
+        let floor_pipe = (format == super::tonemap::HDR_FORMAT).then(|| floor_pipeline(device, format));
+        let mut squeeze_pipes = HashMap::new();
+        let mut dist_copy_pipes = HashMap::new();
+        for vf in [format.remove_srgb_suffix(), format] {
+            squeeze_pipes.entry(vf).or_insert_with(|| EffectsGpu::squeeze_pipe(device, &tex_layout, vf));
+            dist_copy_pipes.entry(vf).or_insert_with(|| Self::build_dist_copy_pipe(device, &dmod, &layout, vf));
+        }
+        Ok(Self {
+            update,
+            update_layout,
+            lamp_pipe,
+            lamp_layout,
+            draw_layout,
+            tex_layout,
+            mesh_pipes,
+            sprite_pipes,
+            morph_pipes,
+            ring_pipes,
+            distmodel_pipes,
+            distmorph_pipes,
+            distring_pipes,
+            spec_pipes,
+            spec_layout,
+            spec_samplers,
+            nomip_sampler,
+            copy_pipe,
+            leak_layout,
+            clamp_sampler,
+            wrap_sampler,
+            dist_pipes,
+            dist_iter,
+            damv_pipes,
+            copy_sampler,
+            draw_module: dmod,
+            draw_pipe_layout: layout,
+            squeeze_pipes,
+            dist_copy_pipes,
+            flare_pipe,
+            glare_pipe,
+            flare_vis,
+            flare_layout,
+            gp_rt_pipes,
+            gp_decal_pipes,
+            trail_layout,
+            trail_pipe,
+            floor_pipe,
+            sampler,
+        })
+    }
+
+    fn build_dist_copy_pipe(
+        device: &wgpu::Device,
+        draw_module: &wgpu::ShaderModule,
+        draw_pipe_layout: &wgpu::PipelineLayout,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("effects dist copy"),
+            layout: Some(draw_pipe_layout),
+            vertex: wgpu::VertexState {
+                module: draw_module,
+                entry_point: Some("vs_dist_copy"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: draw_module,
+                entry_point: Some("fs_dist_copy"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+}
+
+pub struct EffectsGpu {
+    pipes: Arc<EffectsPipes>,
+    /// The scene depth and projection the update pass tests op 0x53 against (set_depth), and the 1 x 1 stand-in bound
+    /// without one.
+    depth: Option<(wgpu::TextureView, Mat4)>,
+    no_depth: wgpu::TextureView,
+    lamp_buf: wgpu::Buffer,
+    lamp_group: Option<wgpu::BindGroup>,
+    lamp_count: u32,
+    /// Specular images by (library, texture, cube, clamp, MIPFILTER LINEAR), and the black stand-ins of the other
+    /// dimension.
+    spec_groups: HashMap<SpecKey, wgpu::BindGroup>,
+    /// The specular images' views (2D or cube) and sizes by (library, texture, cube).
+    spec_views: HashMap<((usize, usize), bool), (Option<wgpu::TextureView>, Option<wgpu::TextureView>, (u32, u32))>,
+    spec_black: (wgpu::TextureView, wgpu::TextureView),
+    /// The effect textures under `nomip_sampler`.
+    textures_nomip: HashMap<(usize, usize), wgpu::BindGroup>,
+    /// The specular 2D images as the tint copy's source (`nomip_sampler`).
+    spec_src: HashMap<(usize, usize), wgpu::BindGroup>,
+    /// FUN_100759c0's shared tint-copy target (DAT_1047d158), one per image size (8-bit).
+    copy_targets: HashMap<(u32, u32), (wgpu::Texture, wgpu::TextureView)>,
+    /// Stage 2 as the last grouped specular draw left it (group 3): the per-element state (the leaving element + 1),
+    /// the groups by the leaving element's image, and the one for none.
+    drawst: (wgpu::Buffer, usize),
+    leak_groups: HashMap<SpecKey, wgpu::BindGroup>,
+    leak_none: Option<wgpu::BindGroup>,
+    /// Config 0017 with VS / PS 1.1 (zone+0x3949c == 1): the scenery pass then sets stage 2's MIPFILTER as the Mip
+    /// Mapping setting (0x1017bb43), which the grouped specular stage inherits.
+    pub bump_mode: bool,
+    /// CMoDist / CMoVuDist with their repeats in compute (DistIter), when the scene and its depth can be read.
+    dist_iter: DistIter,
+    /// "font    font" of "menu    dmgnum" (file 39542) and its glyph table, once the game UI is in.
+    dmgnum: Option<(wgpu::BindGroup, [[f32; 4]; 22])>,
+    /// The scene so far (device +0x194's picture), the source of the 256x256 distortion copies (MIRROR, linear),
+    /// remade on a size or format change.
+    scene_copy: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    /// The distortion draws' shared 256x256 target (DAT_1047bb88) and its bind groups (linear; MIRROR, WRAP): FUN_10042d00
+    /// squeezes the whole scene copy into it for DistRing / DistModel / DistMorph (render/squeeze.wgsl); FUN_100426f0
+    /// draws CMoDist's diamond into it at the diamond's screen box (vs_dist_copy). Never cleared, as retail.
+    dist_copy: Option<DistCopy>,
+    squeeze: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    /// FUN_100426f0's copy pass (vs_dist_copy / fs_dist_copy) for the view format it was made for.
+    dist_copy_pipe: Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    flare_u: wgpu::Buffer,
+    params: wgpu::Buffer,
+    draw_u: wgpu::Buffer,
+    /// The same with gamma output off, for the ground projections' images; their bind group.
+    draw_u_rt: wgpu::Buffer,
+    draw_group_rt: Option<wgpu::BindGroup>,
+    /// Ours (Enhanced Graphics' Lighting): the scene depth copied before the elements draw, which glows (flag 27) fade
+    /// against; a 1 x 1 stand-in until there is one.
+    depth_copy: Option<(wgpu::Texture, wgpu::TextureView)>,
+    depth_dummy: wgpu::TextureView,
+    /// Soften glows against the scenery (ours).
+    pub soft: bool,
+    /// The image array (a layer per projection this frame), its layer views and groups (CLAMP), the shared depth.
+    gp_rt: Option<(wgpu::Texture, Vec<wgpu::TextureView>, Vec<wgpu::BindGroup>)>,
+    gp_depth: wgpu::TextureView,
+    /// The decal faces of every projection in one buffer: its version, and (first vertex, count) per element.
+    gp_vb: Option<(wgpu::Buffer, u64, HashMap<u32, (u32, u32)>)>,
+    elems: wgpu::Buffer,
+    outs: wgpu::Buffer,
+    /// Water reflections (ours, render/reflect.rs) for this frame's draw: each flat mesh of a zone effect is drawn
+    /// again with them right after itself. The caller sets it before the draw and takes it after.
+    pub water: Option<crate::render::reflect::FxWater>,
+    /// Enhanced Graphics' PS2 Accuracy (ours): a zone's additive ripple layer drawn after the tint over it (ps2_ripples).
+    pub ps2_accuracy: bool,
+    /// Ours (the Sky setting's clouds, render/clouds.rs): retail's sky items first (sky_first), so the caller's break
+    /// keyed SKY_BREAK puts them under the clouds (the veil) before every other effect is drawn.
+    pub sky_first: bool,
+    back: wgpu::Buffer,
+    parts: wgpu::Buffer,
+    staging: Vec<Staging>,
+    ops: (wgpu::Buffer, usize),
+    /// The keyframe tables (key_words).
+    keys: (wgpu::Buffer, usize),
+    paths: (wgpu::Buffer, usize),
+    /// The zone's point-light table (ZoneRenderer::lights), or a black one of ours until a zone gives it.
+    lights: wgpu::Buffer,
+    slots: (wgpu::Buffer, usize),
+    sverts: (wgpu::Buffer, usize),
+    sframes: (wgpu::Buffer, usize),
+    mdata: (wgpu::Buffer, usize),
+    /// Op 0x2c's after-images (fx/trail.rs gpu_words), their bind group (group 3).
+    trails: (wgpu::Buffer, usize),
+    trail_group: Option<wgpu::BindGroup>,
+    update_group: Option<wgpu::BindGroup>,
+    /// The depth `update_group` binds.
+    update_depth: Option<wgpu::TextureView>,
+    flare_group: super::BindCache<([wgpu::Buffer; 3], wgpu::TextureView)>,
+    draw_group: Option<wgpu::BindGroup>,
+    meshes: Vec<Option<GpuMesh>>,
+    textures: HashMap<(usize, usize), wgpu::BindGroup>,
+    white: wgpu::BindGroup,
+    count: u32,
+    linearize: bool,
+    /// The zone's background light for lit D3b / D3m elements: travel direction, colour, ambient (set_light).
+    light: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>,
+    /// Bump mapping off (zone +0x3949c == 0): FUN_100467e0 (0x10046cd0..0x10046da4) enables two lights from
+    /// FUN_1018a140 in place of the eased one: the sun (E+0xa4, E+0xe4 x the light scale) and the moon (E+0xc4,
+    /// E+0xf4 x the scale), weather::Lighting::two. Direction, colour, direction, colour.
+    pub light_two: Option<[glam::Vec3; 4]>,
+}
+
+const STAGES: usize = 3;
+
+/// The lamps' copy (EffectsGpu::lamp_pipe): a lamp's slot takes its template's range, colour and intensity at its
+/// position; a lamp with no template (0xffff) its glow's colour (after the n lamps) at range 8 and intensity 20,
+/// the gate tunnel lights' (op 0x49 of glr1 .. gll2) *(inf: a stand-in)*.
+const LAMP_WGSL: &str = r#"
+@group(0) @binding(0) var<storage, read_write> lights: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> lamps: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn copy_lamps(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = bitcast<u32>(lamps[0].x);
+    if (gid.x >= n) { return; }
+    let l = lamps[1u + gid.x];
+    let w = bitcast<u32>(l.w);
+    let s = w & 0xffffu;
+    let t = w >> 16u;
+    if (t == 0xffffu) {
+        lights[2u * s] = vec4<f32>(l.xyz, 8.0);
+        lights[2u * s + 1u] = vec4<f32>(lamps[1u + n + gid.x].rgb, 20.0);
+        return;
+    }
+    lights[2u * s] = vec4<f32>(l.xyz, lights[2u * t].w);
+    lights[2u * s + 1u] = lights[2u * t + 1u];
+}
+"#;
+
+impl EffectsGpu {
+    /// The zone's background light (weather::Lighting dir / diffuse / ambient) for FUN_100467e0; None: unlit.
+    pub fn set_light(&mut self, l: Option<(glam::Vec3, glam::Vec3, glam::Vec3)>) {
+        self.light = l;
+    }
+
+    /// The effects pipelines; an error on a GPU with fewer than STORAGE_NEEDED storage buffers per shader stage.
+    pub fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> anyhow::Result<Self> {
+        let pipes = gpu.pipes.effects(format)?;
+        Ok(Self::from_pipes(gpu, pipes, format))
+    }
+
+    pub fn from_pipes(gpu: &Gpu, pipes: Arc<EffectsPipes>, format: wgpu::TextureFormat) -> Self {
+        let device = &gpu.device;
+        let lamp_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("effects lamps"),
+            size: (16 * (2 * crate::render::LIGHTS + 1)) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dist_iter = DistIter::new(device, pipes.dist_iter.clone(), format);
+        let buf = |label: &str, size: u64, usage: wgpu::BufferUsages| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: size.max(16),
+                usage,
+                mapped_at_creation: false,
+            })
+        };
+        use wgpu::BufferUsages as U;
+        let n = MAX_ELEMS as u64;
+        let params = buf("effects params", std::mem::size_of::<Params>() as u64, U::UNIFORM | U::COPY_DST);
+        let draw_u = buf("effects draw", std::mem::size_of::<DrawU>() as u64, U::UNIFORM | U::COPY_DST);
+        let draw_u_rt =
+            buf("effects draw, ground images", std::mem::size_of::<DrawU>() as u64, U::UNIFORM | U::COPY_DST);
+        let gp_depth = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("effects ground image depth"),
+                size: wgpu::Extent3d { width: GP_SIZE, height: GP_SIZE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let flare_u = buf("effects flare", std::mem::size_of::<FlareU>() as u64, U::UNIFORM | U::COPY_DST);
+        let elems = buf("effects elements", n * w::WORDS as u64 * 4, U::STORAGE | U::COPY_DST | U::COPY_SRC);
+        let outs = buf("effects outs", n * OUT_WORDS as u64 * 4, U::STORAGE | U::COPY_SRC);
+        let back = buf("effects back", n * BACK_WORDS as u64 * 4, U::STORAGE | U::COPY_SRC);
+        let parts = buf("effects particles", MAX_PARTS as u64 * PART_WORDS as u64 * 4, U::STORAGE | U::COPY_DST);
+        let staging = (0..STAGES)
+            .map(|_| Staging {
+                buf: buf("effects readback", n * BACK_WORDS as u64 * 4, U::MAP_READ | U::COPY_DST),
+                state: 0,
+                ready: Arc::new(AtomicBool::new(false)),
+                words: 0,
+            })
+            .collect();
         let spec_black_2d = super::upload_texture(
             gpu,
             &crate::dat::zone::Texture::new(String::new(), 0, 1, 1, vec![0, 0, 0, 0]),
@@ -1436,7 +1523,7 @@ impl EffectsGpu {
         let spec_black_cube = Self::cube_view(gpu, 1, 1, None);
         let white_view =
             super::upload_texture(gpu, &crate::dat::zone::Texture::new(String::new(), 0, 1, 1, vec![255; 4]), false);
-        let white = Self::tex_group(device, &tex_layout, &sampler, &white_view);
+        let white = Self::tex_group(device, &pipes.tex_layout, &pipes.sampler, &white_view);
         let table = |label: &str| (buf(label, 1024, U::STORAGE | U::COPY_DST), 1024usize);
         let no_depth = device
             .create_texture(&wgpu::TextureDescriptor {
@@ -1450,59 +1537,29 @@ impl EffectsGpu {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        let floor_pipe = (format == super::tonemap::HDR_FORMAT).then(|| floor_pipeline(device, format));
-        Ok(Self {
-            floor_pipe,
-            update,
-            update_layout,
+        Self {
+            pipes,
             depth: None,
             no_depth,
-            draw_layout,
-            tex_layout,
-            mesh_pipes,
-            sprite_pipes,
-            morph_pipes,
-            ring_pipes,
-            distmodel_pipes,
-            distmorph_pipes,
-            trails: table("effects trails"),
-            trail_layout,
-            trail_group: None,
-            trail_pipe,
-            distring_pipes,
-            spec_pipes,
-            spec_layout,
+            lamp_buf,
+            lamp_group: None,
+            lamp_count: 0,
             spec_groups: HashMap::new(),
             spec_views: HashMap::new(),
             spec_black: (spec_black_2d, spec_black_cube),
-            spec_samplers,
-            nomip_sampler,
             textures_nomip: HashMap::new(),
             spec_src: HashMap::new(),
             copy_targets: HashMap::new(),
-            copy_pipe,
             drawst: (buf("effects stage 2", 1024, U::STORAGE | U::COPY_DST), 1024),
-            leak_layout,
             leak_groups: HashMap::new(),
             leak_none: None,
             bump_mode: false,
-            clamp_sampler,
-            wrap_sampler,
-            dist_pipes,
             dist_iter,
-            damv_pipes,
             dmgnum: None,
             scene_copy: None,
             dist_copy: None,
             squeeze: None,
             dist_copy_pipe: None,
-            draw_module: dmod,
-            draw_pipe_layout: layout,
-            copy_sampler,
-            flare_pipe,
-            glare_pipe,
-            flare_vis,
-            flare_layout,
             flare_u,
             params,
             draw_u,
@@ -1522,8 +1579,6 @@ impl EffectsGpu {
                 })
                 .create_view(&Default::default()),
             soft: true,
-            gp_rt_pipes,
-            gp_decal_pipes,
             gp_rt: None,
             gp_depth,
             gp_vb: None,
@@ -1540,19 +1595,15 @@ impl EffectsGpu {
             sverts: table("effects sprite vertices"),
             sframes: table("effects sprite frames"),
             mdata: table("effects morph data"),
+            trails: table("effects trails"),
+            trail_group: None,
             update_group: None,
             update_depth: None,
             flare_group: Default::default(),
-            lamp_pipe,
-            lamp_layout,
-            lamp_buf,
-            lamp_group: None,
-            lamp_count: 0,
             draw_group: None,
             meshes: Vec::new(),
             textures: HashMap::new(),
             white,
-            sampler,
             count: 0,
             linearize: format.is_srgb(),
             light: None,
@@ -1560,12 +1611,12 @@ impl EffectsGpu {
             water: None,
             ps2_accuracy: false,
             sky_first: false,
-        })
+        }
     }
 
     /// The texture group's layout (group 1 of the mesh draws), for water reflections.
     pub fn tex_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.tex_layout
+        &self.pipes.tex_layout
     }
 
     /// The per-element output of the update pass (OUT_WORDS each), as the draws read it.
@@ -1584,7 +1635,7 @@ impl EffectsGpu {
             &crate::dat::zone::Texture::new(String::new(), 0, image.width, image.height, image.rgba.clone()),
             false,
         );
-        let g = Self::tex_group(&gpu.device, &self.tex_layout, &self.sampler, &view);
+        let g = Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.sampler, &view);
         self.dmgnum = Some((g, dmgnum_glyphs(lib, image.width as f32, image.height as f32)));
     }
 
@@ -1614,8 +1665,10 @@ impl EffectsGpu {
                 })
             })
             .collect();
-        let groups =
-            views.iter().map(|v| Self::tex_group(&gpu.device, &self.tex_layout, &self.clamp_sampler, v)).collect();
+        let groups = views
+            .iter()
+            .map(|v| Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.clamp_sampler, v))
+            .collect();
         self.gp_rt = Some((tex, views, groups));
     }
 
@@ -1673,7 +1726,8 @@ impl EffectsGpu {
             (Some(super::upload_texture(gpu, t, false)), None)
         };
         if let Some(v) = &d2 {
-            self.spec_src.insert(tex, Self::tex_group(&gpu.device, &self.tex_layout, &self.nomip_sampler, v));
+            self.spec_src
+                .insert(tex, Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.nomip_sampler, v));
         }
         self.spec_views.insert((tex, cube), (d2, c, (t.width, t.height)));
         (t.width, t.height)
@@ -1713,7 +1767,7 @@ impl EffectsGpu {
         let (d2, c, _) = &self.spec_views[&(tex, cube)];
         let g = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects specular"),
-            layout: &self.spec_layout,
+            layout: &self.pipes.spec_layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1725,7 +1779,7 @@ impl EffectsGpu {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.spec_samplers[clamp as usize][mip as usize]),
+                    resource: wgpu::BindingResource::Sampler(&self.pipes.spec_samplers[clamp as usize][mip as usize]),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -1746,13 +1800,13 @@ impl EffectsGpu {
                 let size = self.spec_view(gpu, fx, tex, cube);
                 self.copy_target(gpu, size);
                 let d2 = self.spec_views[&(tex, cube)].0.as_ref().unwrap_or(&self.spec_black.0);
-                (d2, &self.copy_targets[&size].1, &self.spec_samplers[clamp as usize][mip as usize])
+                (d2, &self.copy_targets[&size].1, &self.pipes.spec_samplers[clamp as usize][mip as usize])
             }
-            None => (&self.spec_black.0, &self.spec_black.0, &self.nomip_sampler),
+            None => (&self.spec_black.0, &self.spec_black.0, &self.pipes.nomip_sampler),
         };
         let g = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("effects stage 2"),
-            layout: &self.leak_layout,
+            layout: &self.pipes.leak_layout,
             entries: &[
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(d2) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(copy) },
@@ -1928,27 +1982,7 @@ impl EffectsGpu {
     /// FUN_100426f0's copy pass: the diamond's four tips as a quad into the 256x256 target at the diamond's screen box
     /// (RS 0x103530d0: no blend, no z, no fog; TSS 0x10353028: colour TEXTURE, alpha TFACTOR 0x80; linear, MIRROR).
     fn dist_copy_pipe_for(&self, device: &wgpu::Device, format: wgpu::TextureFormat) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("effects dist copy"),
-            layout: Some(&self.draw_pipe_layout),
-            vertex: wgpu::VertexState {
-                module: &self.draw_module,
-                entry_point: Some("vs_dist_copy"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &self.draw_module,
-                entry_point: Some("fs_dist_copy"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        EffectsPipes::build_dist_copy_pipe(device, &self.pipes.draw_module, &self.pipes.draw_pipe_layout, format)
     }
 
     fn tex_group(
@@ -2076,7 +2110,7 @@ impl EffectsGpu {
         if self.trail_group.is_none() {
             self.trail_group = Some(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("effects trails"),
-                layout: &self.trail_layout,
+                layout: &self.pipes.trail_layout,
                 entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.trails.0.as_entire_binding() }],
             }));
         }
@@ -2121,7 +2155,7 @@ impl EffectsGpu {
             self.update_depth = Some(depth.clone());
             self.update_group = Some(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("effects update"),
-                layout: &self.update_layout,
+                layout: &self.pipes.update_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: self.params.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: self.elems.as_entire_binding() },
@@ -2170,7 +2204,7 @@ impl EffectsGpu {
                 label: Some("effects update"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.update);
+            pass.set_pipeline(&self.pipes.update);
             pass.set_bind_group(0, self.update_group.as_ref().unwrap(), &[]);
             pass.dispatch_workgroups(self.count.div_ceil(64), 1, 1);
         }
@@ -2178,7 +2212,7 @@ impl EffectsGpu {
             let group = self.lamp_group.get_or_insert_with(|| {
                 gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("effects lamps"),
-                    layout: &self.lamp_layout,
+                    layout: &self.pipes.lamp_layout,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: self.lights.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 1, resource: self.lamp_buf.as_entire_binding() },
@@ -2189,7 +2223,7 @@ impl EffectsGpu {
                 label: Some("effects lamps"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&self.lamp_pipe);
+            pass.set_pipeline(&self.pipes.lamp_pipe);
             pass.set_bind_group(0, &*group, &[]);
             pass.dispatch_workgroups(self.lamp_count.div_ceil(64), 1, 1);
         }
@@ -2207,7 +2241,7 @@ impl EffectsGpu {
         let group = |label, u: &wgpu::Buffer| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
-                layout: &self.draw_layout,
+                layout: &self.pipes.draw_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: u.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 1, resource: self.outs.as_entire_binding() },
@@ -2295,8 +2329,9 @@ impl EffectsGpu {
             let src = &fx.reg.libs[t.0].textures[t.1];
             let soft = soften_alpha(src);
             let view = super::upload_texture(gpu, soft.as_ref().unwrap_or(src), false);
-            self.textures.insert(t, Self::tex_group(&gpu.device, &self.tex_layout, &self.sampler, &view));
-            self.textures_nomip.insert(t, Self::tex_group(&gpu.device, &self.tex_layout, &self.nomip_sampler, &view));
+            self.textures.insert(t, Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.sampler, &view));
+            self.textures_nomip
+                .insert(t, Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.nomip_sampler, &view));
         }
     }
 
@@ -2406,7 +2441,7 @@ impl EffectsGpu {
             // Drawing in gamma space (not linearize), the copy is read as stored, without the sRGB decode.
             let vf = if self.linearize { t.format() } else { t.format().remove_srgb_suffix() };
             let view = c.create_view(&wgpu::TextureViewDescriptor { format: Some(vf), ..Default::default() });
-            let g = Self::tex_group(&gpu.device, &self.tex_layout, &self.copy_sampler, &view);
+            let g = Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.copy_sampler, &view);
             self.scene_copy = Some((c, g));
             let rc = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("effects dist copy"),
@@ -2419,14 +2454,25 @@ impl EffectsGpu {
                 view_formats: &[t.format().remove_srgb_suffix()],
             });
             let rv = rc.create_view(&wgpu::TextureViewDescriptor { format: Some(vf), ..Default::default() });
-            let mirror = Self::tex_group(&gpu.device, &self.tex_layout, &self.copy_sampler, &rv);
-            let wrap = Self::tex_group(&gpu.device, &self.tex_layout, &self.wrap_sampler, &rv);
+            let mirror = Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.copy_sampler, &rv);
+            let wrap = Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.wrap_sampler, &rv);
             self.dist_copy = Some(DistCopy { _tex: rc, view: rv, mirror, wrap });
             if self.squeeze.as_ref().is_none_or(|(f, _)| *f != vf) {
-                self.squeeze = Some((vf, Self::squeeze_pipe(&gpu.device, &self.tex_layout, vf)));
+                let pipe = self
+                    .pipes
+                    .squeeze_pipes
+                    .get(&vf)
+                    .cloned()
+                    .unwrap_or_else(|| Self::squeeze_pipe(&gpu.device, &self.pipes.tex_layout, vf));
+                self.squeeze = Some((vf, pipe));
             }
             if self.dist_copy_pipe.as_ref().is_none_or(|(f, _)| *f != vf) {
-                let pipe = self.dist_copy_pipe_for(&gpu.device, vf);
+                let pipe = self
+                    .pipes
+                    .dist_copy_pipes
+                    .get(&vf)
+                    .cloned()
+                    .unwrap_or_else(|| self.dist_copy_pipe_for(&gpu.device, vf));
                 self.dist_copy_pipe = Some((vf, pipe));
             }
         }
@@ -2435,7 +2481,7 @@ impl EffectsGpu {
         let scene_read = copy_src.filter(|t| t.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)).map(|t| {
             let vf = if self.linearize { t.format() } else { t.format().remove_srgb_suffix() };
             let view = t.create_view(&wgpu::TextureViewDescriptor { format: Some(vf), ..Default::default() });
-            Self::tex_group(&gpu.device, &self.tex_layout, &self.copy_sampler, &view)
+            Self::tex_group(&gpu.device, &self.pipes.tex_layout, &self.pipes.copy_sampler, &view)
         });
         let items = self.draw_items(fx, cam.2);
         let sides = view_sides(cam.0 * cam.1);
@@ -2558,7 +2604,7 @@ impl EffectsGpu {
                     multiview_mask: None,
                 });
                 let class = blend_class(c.blend, !m.mmb).unwrap_or(2);
-                rp.set_pipeline(&self.gp_rt_pipes[&(class, c.flags & 0x1000 != 0)]);
+                rp.set_pipeline(&self.pipes.gp_rt_pipes[&(class, c.flags & 0x1000 != 0)]);
                 rp.set_bind_group(0, g_rt, &[]);
                 rp.set_vertex_buffer(0, m.vb.slice(..));
                 let base = e * PER_ELEM;
@@ -2593,7 +2639,7 @@ impl EffectsGpu {
             let fg = self.flare_group.get(key, || {
                 gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("effects flare"),
-                    layout: &self.flare_layout,
+                    layout: &self.pipes.flare_layout,
                     entries: &[
                         wgpu::BindGroupEntry { binding: 0, resource: self.flare_u.as_entire_binding() },
                         wgpu::BindGroupEntry { binding: 1, resource: self.elems.as_entire_binding() },
@@ -2607,7 +2653,7 @@ impl EffectsGpu {
                 label: Some("effects flare"),
                 timestamp_writes: None,
             });
-            cp.set_pipeline(&self.flare_vis);
+            cp.set_pipeline(&self.pipes.flare_vis);
             cp.set_bind_group(0, &fg, &[]);
             cp.dispatch_workgroups(self.count.div_ceil(64), 1, 1);
         }
@@ -2656,7 +2702,7 @@ impl EffectsGpu {
         let mut bound: Option<(bool, usize, bool)> = None;
         let mut next_break = 0;
         // floor_pipe: a subtractive element drawn since the last floor (only on the float scene).
-        let floor = self.floor_pipe.clone();
+        let floor = self.pipes.floor_pipe.clone();
         let mut below = false;
         for (key, e) in items {
             // A subtractive element (class 4, the blend its draw picks) continues a run; anything else after one, or a
@@ -2702,7 +2748,7 @@ impl EffectsGpu {
                 else {
                     continue;
                 };
-                pass.set_pipeline(&self.trail_pipe);
+                pass.set_pipeline(&self.pipes.trail_pipe);
                 bound = None;
                 pass.set_bind_group(3, g, &[]);
                 pass.draw(0..6 * (tr.count as u32 - 1) * (1 + tr.split as u32), slot..slot + 1);
@@ -2735,20 +2781,20 @@ impl EffectsGpu {
                         let args = e as u64 * 32;
                         cp.set_bind_group(0, group, &[]);
                         cp.set_bind_group(1, rg, &[off]);
-                        cp.set_pipeline(&it.region);
+                        cp.set_pipeline(&it.pipes.region);
                         cp.dispatch_workgroups(1, 1, 1);
                         cp.set_bind_group(1, ig, &[off]);
-                        cp.set_pipeline(&it.load);
+                        cp.set_pipeline(&it.pipes.load);
                         cp.dispatch_workgroups_indirect(&it.args, args);
                         for _ in 0..n {
-                            cp.set_pipeline(&it.copy);
+                            cp.set_pipeline(&it.pipes.copy);
                             cp.dispatch_workgroups_indirect(&it.args, args + 16);
-                            cp.set_pipeline(&it.fan);
+                            cp.set_pipeline(&it.pipes.fan);
                             cp.dispatch_workgroups_indirect(&it.args, args);
                         }
                     }
                     pass = new_pass(encoder);
-                    pass.set_pipeline(&it.put[&(c.flags & 0x1000 != 0)]);
+                    pass.set_pipeline(&it.pipes.put[&(c.flags & 0x1000 != 0)]);
                     pass.set_bind_group(1, pg, &[]);
                     pass.draw(0..12, base..base + 1);
                     bound = None;
@@ -2776,7 +2822,7 @@ impl EffectsGpu {
                             cpass.draw(0..6, base..base + 1);
                         }
                         pass = new_pass(encoder);
-                        pass.set_pipeline(&self.dist_pipes[&(c.flags & 0x1000 != 0)]);
+                        pass.set_pipeline(&self.pipes.dist_pipes[&(c.flags & 0x1000 != 0)]);
                         pass.set_bind_group(1, &dc.mirror, &[]);
                         pass.draw(0..12, base..base + 1);
                     }
@@ -2794,7 +2840,7 @@ impl EffectsGpu {
                     };
                     let Some(&(first, n)) = ranges.get(&e).filter(|r| r.1 > 0) else { continue };
                     let cl = blend_class(gp.blend, false).unwrap_or(class);
-                    pass.set_pipeline(&self.gp_decal_pipes[&(cl, c.flags & 0x1000 != 0)]);
+                    pass.set_pipeline(&self.pipes.gp_decal_pipes[&(cl, c.flags & 0x1000 != 0)]);
                     bound = None;
                     pass.set_bind_group(1, &groups[k], &[]);
                     pass.set_vertex_buffer(0, vb.slice(..));
@@ -2812,7 +2858,7 @@ impl EffectsGpu {
                     }
                     pass = new_pass(encoder);
                     class = blend_class(c.blend, false).unwrap_or(class);
-                    pass.set_pipeline(&self.distring_pipes[&(class, c.flags & 0x1000 != 0)]);
+                    pass.set_pipeline(&self.pipes.distring_pipes[&(class, c.flags & 0x1000 != 0)]);
                     bound = None;
                     pass.set_bind_group(1, &dc.mirror, &[]);
                     pass.draw(0..3 * 2 * 255 * 3, base..base + 1);
@@ -2834,7 +2880,7 @@ impl EffectsGpu {
                     }
                     pass = new_pass(encoder);
                     class = blend_class(c.blend, false).unwrap_or(class);
-                    pass.set_pipeline(&self.distmodel_pipes[&(class, c.flags & 0x1000 != 0)]);
+                    pass.set_pipeline(&self.pipes.distmodel_pipes[&(class, c.flags & 0x1000 != 0)]);
                     bound = None;
                     pass.set_bind_group(1, g, &[]);
                     pass.set_vertex_buffer(0, m.vb.slice(..));
@@ -2856,7 +2902,7 @@ impl EffectsGpu {
                     }
                     pass = new_pass(encoder);
                     class = blend_class(c.blend, false).unwrap_or(class);
-                    pass.set_pipeline(&self.distmorph_pipes[&(class, c.flags & 0x1000 != 0)]);
+                    pass.set_pipeline(&self.pipes.distmorph_pipes[&(class, c.flags & 0x1000 != 0)]);
                     bound = None;
                     pass.set_bind_group(1, g, &[]);
                     pass.draw(0..m.t * 3, base..base + 1);
@@ -2886,7 +2932,7 @@ impl EffectsGpu {
                                 occlusion_query_set: None,
                                 multiview_mask: None,
                             });
-                            cp.set_pipeline(&self.copy_pipe);
+                            cp.set_pipeline(&self.pipes.copy_pipe);
                             cp.set_bind_group(0, group, &[]);
                             cp.set_bind_group(1, self.spec_src.get(&k.0).filter(|_| !k.1).unwrap_or(&self.white), &[]);
                             cp.draw(0..3, e..e + 1);
@@ -2897,7 +2943,7 @@ impl EffectsGpu {
                     class = blend_class(c.blend, false).unwrap_or(class);
                     let key = (false, class + 32, c.flags & 0x1000 != 0);
                     if bound != Some(key) {
-                        pass.set_pipeline(&self.spec_pipes[&(class, key.2)]);
+                        pass.set_pipeline(&self.pipes.spec_pipes[&(class, key.2)]);
                         bound = Some(key);
                     }
                     pass.set_bind_group(2, sg, &[]);
@@ -2922,7 +2968,7 @@ impl EffectsGpu {
                     class = blend_class(c.blend, !m.mmb).unwrap_or(class);
                     let key = (false, class, c.flags & 0x1000 != 0 && !held.contains(&e));
                     if bound != Some(key) {
-                        pass.set_pipeline(&self.mesh_pipes[&(class, key.2)]);
+                        pass.set_pipeline(&self.pipes.mesh_pipes[&(class, key.2)]);
                         bound = Some(key);
                     }
                     pass.set_vertex_buffer(0, m.vb.slice(..));
@@ -2966,7 +3012,7 @@ impl EffectsGpu {
                     }
                 }
                 Draw::Sprite(id) if fx.reg.sprite_is_flare(id) => {
-                    pass.set_pipeline(&self.flare_pipe);
+                    pass.set_pipeline(&self.pipes.flare_pipe);
                     bound = None;
                     let r = fx.reg.sprites[id as usize];
                     let tex = fx.reg.libs[r.0].sprites.get(&r.1).and_then(|s| s.texture);
@@ -2978,7 +3024,7 @@ impl EffectsGpu {
                     class = blend_class(c.blend, false).unwrap_or(class);
                     let key = (true, class, false);
                     if bound != Some(key) {
-                        pass.set_pipeline(&self.sprite_pipes[&class]);
+                        pass.set_pipeline(&self.pipes.sprite_pipes[&class]);
                         bound = Some(key);
                     }
                     let r = fx.reg.sprites[id as usize];
@@ -2995,7 +3041,7 @@ impl EffectsGpu {
                     class = blend_class(c.blend, false).unwrap_or(class);
                     let key = (true, class + 8, c.flags & 0x1000 != 0);
                     if bound != Some(key) {
-                        pass.set_pipeline(&self.morph_pipes[&(class, key.2)]);
+                        pass.set_pipeline(&self.pipes.morph_pipes[&(class, key.2)]);
                         bound = Some(key);
                     }
                     pass.set_bind_group(
@@ -3010,7 +3056,7 @@ impl EffectsGpu {
                     class = blend_class(c.blend, true).unwrap_or(class);
                     let key = (true, class + 24, c.flags & 0x1000 != 0);
                     if bound != Some(key) {
-                        pass.set_pipeline(&self.ring_pipes[&(class, key.2)]);
+                        pass.set_pipeline(&self.pipes.ring_pipes[&(class, key.2)]);
                         bound = Some(key);
                     }
                     pass.set_bind_group(1, &self.white, &[]);
@@ -3021,7 +3067,7 @@ impl EffectsGpu {
                     class = blend_class(c.blend, false).unwrap_or(class);
                     let key = (true, class + 16, false);
                     if bound != Some(key) {
-                        pass.set_pipeline(&self.damv_pipes[&class]);
+                        pass.set_pipeline(&self.pipes.damv_pipes[&class]);
                         bound = Some(key);
                     }
                     pass.set_bind_group(1, g, &[]);
@@ -3036,7 +3082,7 @@ impl EffectsGpu {
         }
         // FUN_100125c0: the flares' glare over the whole view, once the effects are drawn.
         if !flares.is_empty() {
-            pass.set_pipeline(&self.glare_pipe);
+            pass.set_pipeline(&self.pipes.glare_pipe);
             pass.set_bind_group(1, &self.white, &[]);
             for e in flares {
                 pass.draw(0..3, e * PER_ELEM..e * PER_ELEM + 1);
@@ -3305,7 +3351,7 @@ mod tests {
         );
         let eg = EffectsGpu::new(&gpu, fmt).unwrap();
         let view = src.create_view(&Default::default());
-        let g = EffectsGpu::tex_group(&gpu.device, &eg.tex_layout, &eg.copy_sampler, &view);
+        let g = EffectsGpu::tex_group(&gpu.device, &eg.pipes.tex_layout, &eg.pipes.copy_sampler, &view);
         let dst = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
@@ -3317,7 +3363,7 @@ mod tests {
             view_formats: &[],
         });
         let dv = dst.create_view(&Default::default());
-        let pipe = EffectsGpu::squeeze_pipe(&gpu.device, &eg.tex_layout, fmt);
+        let pipe = EffectsGpu::squeeze_pipe(&gpu.device, &eg.pipes.tex_layout, fmt);
         let mut enc = gpu.device.create_command_encoder(&Default::default());
         {
             let mut p = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -3448,7 +3494,7 @@ mod tests {
             mapped_at_creation: false,
         });
         eg.draw_groups(&gpu);
-        let sg = EffectsGpu::tex_group(&gpu.device, &eg.tex_layout, &eg.nomip_sampler, &src);
+        let sg = EffectsGpu::tex_group(&gpu.device, &eg.pipes.tex_layout, &eg.pipes.nomip_sampler, &src);
         let c = [0.25f32, 0.5, 1.0];
         let run = |eg: &mut EffectsGpu, g41: f32, bits: u32| -> Vec<u8> {
             let mut o = vec![0f32; OUT_WORDS];
@@ -3476,7 +3522,7 @@ mod tests {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                p.set_pipeline(&eg.copy_pipe);
+                p.set_pipeline(&eg.pipes.copy_pipe);
                 p.set_bind_group(0, eg.draw_group.as_ref().unwrap(), &[]);
                 p.set_bind_group(1, &sg, &[]);
                 p.draw(0..3, 0..1);
@@ -3755,6 +3801,29 @@ mod tests {
             assert!((got - want).length() < 1e-5, "word {at}: {got} vs {want}");
         }
         assert_eq!(&o[OUT_WORDS + 44..OUT_WORDS + 47], &[0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn effects_pipes_shared_across_instances_and_formats() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let srgb = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let hdr = crate::render::tonemap::HDR_FORMAT;
+        assert!(!gpu.pipes.effects_ready(srgb));
+        assert!(!gpu.pipes.effects_ready(hdr));
+
+        let Ok(eg1) = EffectsGpu::new(&gpu, srgb) else {
+            assert!(gpu.pipes.effects_ready(srgb));
+            return;
+        };
+        assert!(gpu.pipes.effects_ready(srgb));
+        assert!(!gpu.pipes.effects_ready(hdr));
+
+        let eg2 = EffectsGpu::new(&gpu, srgb).unwrap();
+        assert!(Arc::ptr_eq(&eg1.pipes, &eg2.pipes));
+
+        let eg_hdr = EffectsGpu::new(&gpu, hdr).unwrap();
+        assert!(gpu.pipes.effects_ready(hdr));
+        assert!(!Arc::ptr_eq(&eg1.pipes, &eg_hdr.pipes));
     }
 
     /// The light mode follows config 0017 and is off in the zones FUN_1017a560 forces (0xb6, 0x2d3, 0x2e6).

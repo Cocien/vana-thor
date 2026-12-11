@@ -10,6 +10,8 @@ use std::time::Instant;
 /// Copy time a frame in the world, and while the zone indicator is up.
 pub const FRAME_MS: f64 = 2.0;
 pub const LOADING_MS: f64 = 8.0;
+/// Copy time a frame when streaming lobby scenes on Android (kept bounded so frames stay responsive).
+pub const LOBBY_LOADING_MS: f64 = LOADING_MS * 3.0;
 /// The smallest piece worth a call.
 const MIN_PIECE: u64 = 64 << 10;
 
