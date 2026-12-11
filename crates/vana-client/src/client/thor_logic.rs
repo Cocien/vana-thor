@@ -35,7 +35,7 @@ pub fn chip_slop_px(density: f32) -> f32 {
     8.0 * d
 }
 
-/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress, Treasure.
+/// Top edge: Map, Gear, Party, Items. Bottom edge: Keyboard, Chat, Wiki, GM, Camps, Time, Progress, Treasure, Bestiary.
 pub const TOP_TABS: [u8; 4] = [0, 1, 2, 3];
 pub const BOTTOM_TABS: [u8; 9] =
     [4, CHAT_TAB, 5, GM_TAB, CAMPS_TAB, TIME_TAB, PROGRESS_TAB, TREASURE_TAB, BESTIARY_TAB];
@@ -290,8 +290,13 @@ pub fn bars_shown(layout: &ScreenLayout, shown: Shown) -> Bars {
     let body = layout.body;
     let cols = ((body[2] / t).floor() as u32).clamp(1, n.max(1));
     let mut cols = cols;
+    // Extra columns only while a cell stays a full target wide. A narrower cell would miss the thumb; the menu scrolls.
     while cols < n && n.div_ceil(cols) as f32 * t > body[3] + 0.5 {
-        cols += 1;
+        let next = cols + 1;
+        if body[2] / next as f32 + 0.6 < t {
+            break;
+        }
+        cols = next;
     }
     let cell_w = body[2] / cols as f32;
     let mut menu = Vec::with_capacity(ids.len());

@@ -926,7 +926,7 @@ fn hash_pool(mut h: u64, w: &super::World) -> u64 {
         h = mix(h, s.item as u64);
         h = mix(h, s.qty as u64);
         h = mix(h, s.start as u64);
-        h = mix(h, s.acted);
+        h = mix(h, s.acted as u64);
         h = mix(h, s.own_lot as u16 as u64);
         h = mix(h, s.high_lot as u64);
         h = mix(h, s.high_id as u64);
