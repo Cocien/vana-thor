@@ -667,12 +667,13 @@ pub fn mini_pins(zone: u16) -> Vec<(f32, f32, u32, bool)> {
     MINI_PINS.lock().ok().filter(|g| g.zone == zone).map(|g| g.dots.clone()).unwrap_or_default()
 }
 
-/// North is -z, the same way the map picture is drawn. Eight names, 45 degrees each.
+/// World `(dx, dz)`. `+z` is north, matching the map picture (`mpy = -z`) and the grid rows.
+/// Callers pass world deltas, including the guide line and quest distance. Eight names, 45 degrees each.
 pub fn bearing(dx: f32, dz: f32) -> &'static str {
     if !dx.is_finite() || !dz.is_finite() || (dx == 0.0 && dz == 0.0) {
         return "";
     }
-    let deg = dx.atan2(-dz).to_degrees();
+    let deg = dx.atan2(dz).to_degrees();
     const NAMES: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
     let i = ((deg + 22.5).rem_euclid(360.0) / 45.0) as usize % 8;
     NAMES[i]
@@ -1222,12 +1223,12 @@ mod tests {
     }
 
     #[test]
-    fn a_bearing_uses_north_as_minus_z() {
-        assert_eq!(bearing(0.0, -10.0), "N");
+    fn a_bearing_uses_north_as_plus_z() {
+        assert_eq!(bearing(0.0, 10.0), "N");
         assert_eq!(bearing(10.0, 0.0), "E");
-        assert_eq!(bearing(0.0, 10.0), "S");
+        assert_eq!(bearing(0.0, -10.0), "S");
         assert_eq!(bearing(-10.0, 0.0), "W");
-        assert_eq!(bearing(10.0, -10.0), "NE");
+        assert_eq!(bearing(10.0, 10.0), "NE");
     }
 
     #[test]

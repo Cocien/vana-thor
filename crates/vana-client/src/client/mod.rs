@@ -19152,6 +19152,8 @@ impl App {
                     gu.modern_scale = ctx.pixels_per_point() * self.ui_k.1;
                     gu.world_style(world.game.get(0x12) as usize);
                     window_closes(world, &input.events);
+                    // Before the first pin tick, including the desktop HUD, which has no companion model.
+                    thor_quests::set_shown(self.cfg.thor_quest_pin);
                     self.hud_blockers = world_hud(
                         gu,
                         world,

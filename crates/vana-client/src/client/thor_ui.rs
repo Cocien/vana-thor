@@ -455,6 +455,8 @@ pub struct Model {
     quest_open: Option<u16>,
     /// The open record, so Pin does not look the book up again while the page sits.
     quest_open_pin: Option<super::thor_quests::Pin>,
+    /// `book_stamp` last seen. A new quest-data.txt closes a detail page that would now be a different record.
+    quest_book: Option<u64>,
     /// Completed starts folded.
     quest_fold: bool,
     quest_built: bool,
@@ -779,6 +781,7 @@ impl Model {
             quest_view: 0,
             quest_open: None,
             quest_open_pin: None,
+            quest_book: None,
             quest_fold: true,
             quest_built: false,
             quest_key: 0,
@@ -4264,9 +4267,21 @@ impl Model {
         super::thor_quests::list_rows(&book, &seen, self.quest_view, self.quest_fold)
     }
 
+    fn note_quest_book(&mut self) {
+        let stamp = super::thor_quests::book_stamp();
+        if self.quest_book.is_some() && self.quest_book != Some(stamp) {
+            self.quest_open = None;
+            self.quest_open_pin = None;
+            self.scroll = 0.0;
+            self.hits_stale = true;
+        }
+        self.quest_book = Some(stamp);
+    }
+
     fn paint_quests(&mut self, gu: &mut GameUi, w: Option<&super::World>, list: [f32; 4], row: f32) {
         // The press reads the indices from the previous paint. Clear here, after that press, so the vec stays bounded.
         self.quest_go.clear();
+        self.note_quest_book();
         let key = self.quest_cache_key(w);
         if !self.quest_built || self.quest_key != key {
             self.quest_built = true;

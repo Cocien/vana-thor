@@ -15,6 +15,7 @@ const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RECORDS: usize = 4096;
 const MAX_STEPS: usize = 64;
 const MAX_NPCS: usize = 8;
+const MAX_NEEDS: usize = 8;
 const MAX_LINE: usize = 4096;
 const RECHECK: Duration = Duration::from_secs(60);
 
@@ -245,6 +246,25 @@ fn quest_bits(seen: &Seen, log: u16, id: u16) -> (bool, bool) {
     (bit(&seen.quest_cur[area], bitn), bit(&seen.quest_done[area], bitn))
 }
 
+/// 0x056 sends SoA as `id * 2 + 0x6E` and RoV as `id + 0x6C` (LSB `0x056_mission.cpp`). The
+/// generator stores the LSB id. `0` is a declined start. `999` is the client's empty sentinel.
+fn expansion_lsb(raw: u32, log: u16) -> Option<u16> {
+    if raw == 0 || raw == 999 {
+        return None;
+    }
+    let id = match log {
+        9 => {
+            if raw < 0x6E || (raw - 0x6E) % 2 != 0 {
+                return None;
+            }
+            (raw - 0x6E) / 2
+        }
+        10 => raw.checked_sub(0x6C)?,
+        _ => return None,
+    };
+    u16::try_from(id).ok()
+}
+
 fn mission_current(seen: &Seen, log: u16, id: u16) -> bool {
     let id32 = id as u32;
     match log {
@@ -255,8 +275,8 @@ fn mission_current(seen: &Seen, log: u16, id: u16) -> bool {
         6 => seen.toau == id32,
         7 => seen.campaign != 0 && seen.campaign == id32,
         8 => seen.wotg == id32,
-        9 => seen.soa != 999 && seen.soa == id32,
-        10 => seen.rov != 999 && seen.rov == id32,
+        9 => expansion_lsb(seen.soa, 9) == Some(id),
+        10 => expansion_lsb(seen.rov, 10) == Some(id),
         11 => seen.tvr >> 31 == 0 && (seen.tvr & 0xefff) != 999 && (seen.tvr & 0xefff) == id32,
         12..=14 => {
             let nib = (seen.addons >> (4 * (log - 12))) & 0xf;
@@ -278,8 +298,8 @@ fn mission_done(seen: &Seen, log: u16, id: u16) -> bool {
         6 => id < 0x40 && bit(&seen.toau_wotg_done, idn),
         7 => id < 0x200 && bit(&seen.campaign_done, idn),
         8 => id < 0x40 && bit(&seen.toau_wotg_done, 64 + idn),
-        9 => seen.soa != 999 && (id as u32) < seen.soa,
-        10 => seen.rov != 999 && (id as u32) < seen.rov,
+        9 => expansion_lsb(seen.soa, 9).is_some_and(|cur| id < cur),
+        10 => expansion_lsb(seen.rov, 10).is_some_and(|cur| id < cur),
         11 => {
             let v = seen.tvr & 0xefff;
             seen.tvr >> 31 == 0 && v != 999 && (id as u32) < v
@@ -373,6 +393,36 @@ fn eval_gate(gate: &Gate, seen: &Seen, rec: &Record) -> Tri {
     if unknown { Tri::Unknown } else { Tri::Yes }
 }
 
+fn has_var(gate: &Gate) -> bool {
+    gate.atoms.iter().any(|atom| matches!(atom, Atom::Var))
+}
+
+/// A key item or a bag item this step asks for, which the client does not have yet.
+fn unmet_need(gate: &Gate, seen: &Seen) -> bool {
+    gate.atoms.iter().any(|atom| match atom {
+        Atom::Key(id) => !has_key(seen, *id),
+        Atom::Item(id, n) => item_count(seen, *id) < *n,
+        _ => false,
+    })
+}
+
+/// The gate is fully visible and a key item or bag item on it is already held.
+fn met_need(gate: &Gate) -> bool {
+    !has_var(gate) && gate.atoms.iter().any(|atom| matches!(atom, Atom::Key(_) | Atom::Item(_, _)))
+}
+
+/// The client can see this step is behind us: the quest left "available", or a "do not have this
+/// key" step now has the key. A char var never passes. An unmet key or bag item never passes.
+fn passed_visible(gate: &Gate, seen: &Seen, rec: &Record) -> bool {
+    if has_var(gate) || unmet_need(gate, seen) {
+        return false;
+    }
+    let open = is_current(seen, rec) || is_done(seen, rec);
+    let past_avail = open && gate.atoms.iter().any(|atom| matches!(atom, Atom::Avail));
+    let past_nokey = gate.atoms.iter().any(|atom| matches!(atom, Atom::NoKey(id) if has_key(seen, *id)));
+    past_avail || past_nokey
+}
+
 fn marks(rec: &Record, seen: &Seen) -> Vec<Mark> {
     let n = rec.steps.len();
     if n == 0 {
@@ -382,15 +432,45 @@ fn marks(rec: &Record, seen: &Seen) -> Vec<Mark> {
         return vec![Mark { ticked: true, current: false, progress: false }; n];
     }
     let states: Vec<Tri> = rec.steps.iter().map(|s| eval_gate(&s.gate, seen, rec)).collect();
-    // A char var is always unknown, so it must not hide a later step the client can already see.
-    // With no visible match, that unknown step is the one shown in progress.
-    let cur = states.iter().position(|s| matches!(s, Tri::Yes)).or_else(|| states.iter().position(|s| matches!(s, Tri::Unknown)));
-    if let Some(cur) = cur {
-        let progress = matches!(states[cur], Tri::Unknown);
-        return states
+    // A later step ticks earlier ones only when the client can see a key or an item on that later
+    // step. A bare "current" or "missing key" must not jump past a char var.
+    let specific = states.iter().enumerate().rev().find(|&(i, state)| {
+        matches!(state, Tri::Yes) && met_need(&rec.steps[i].gate)
+    });
+    let found = if let Some((i, _)) = specific {
+        Some((i, false))
+    } else {
+        let mut at = None;
+        for (i, state) in states.iter().enumerate() {
+            if has_var(&rec.steps[i].gate) || matches!(state, Tri::Unknown) {
+                at = Some((i, true));
+                break;
+            }
+            if matches!(state, Tri::Yes) {
+                at = Some((i, false));
+                break;
+            }
+            if is_current(seen, rec) && unmet_need(&rec.steps[i].gate, seen) {
+                at = Some((i, false));
+                break;
+            }
+        }
+        at
+    };
+    if let Some((cur, progress)) = found {
+        return rec
+            .steps
             .iter()
             .enumerate()
-            .map(|(i, _)| Mark { ticked: i < cur, current: i == cur, progress: i == cur && progress })
+            .map(|(i, step)| {
+                let tick = i < cur
+                    && if specific.is_some() {
+                        !has_var(&step.gate) && !unmet_need(&step.gate, seen)
+                    } else {
+                        passed_visible(&step.gate, seen, rec)
+                    };
+                Mark { ticked: tick, current: i == cur, progress: i == cur && progress }
+            })
             .collect();
     }
     if is_current(seen, rec) {
@@ -492,7 +572,12 @@ pub fn parse(text: &str) -> Result<Book, String> {
                 let id: u16 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(u16::MAX);
                 let area = cols.next().unwrap_or("");
                 let name = cols.next().unwrap_or("");
-                if !matches!(kind, Some("q" | "m")) || area.is_empty() || name.is_empty() || log == u16::MAX {
+                if !matches!(kind, Some("q" | "m"))
+                    || area.is_empty()
+                    || name.is_empty()
+                    || log == u16::MAX
+                    || id == u16::MAX
+                {
                     cur = None;
                     continue;
                 }
@@ -551,6 +636,7 @@ pub fn parse(text: &str) -> Result<Book, String> {
                 if let Some(step) = cur.as_mut().and_then(|r| r.steps.last_mut())
                     && id != 0
                     && !name.is_empty()
+                    && step.items.len() < MAX_NEEDS
                 {
                     step.items.push(ItemNeed {
                         count: count.max(1),
@@ -564,6 +650,7 @@ pub fn parse(text: &str) -> Result<Book, String> {
                 let name = cols.next().unwrap_or("");
                 if let Some(step) = cur.as_mut().and_then(|r| r.steps.last_mut())
                     && !name.is_empty()
+                    && step.keys.len() < MAX_NEEDS
                 {
                     step.keys.push((id, field(name, 80)));
                 }
@@ -590,7 +677,7 @@ pub fn parse(text: &str) -> Result<Book, String> {
     Ok(Book { records })
 }
 
-/// Flat distance and an 8-point compass. North is -z, the same way the map is drawn.
+/// Flat distance and an 8-point compass. In world (x, z), +z is north.
 pub fn distance_line(from: (f32, f32), to: (f32, f32)) -> String {
     let dist = super::thor_map::yalms(from, to);
     if !dist.is_finite() {
@@ -765,8 +852,8 @@ fn live_mission(seen: &Seen, log: u16) -> Option<u16> {
         6 => seen.toau as u16,
         7 if seen.campaign != 0 => seen.campaign as u16,
         8 => seen.wotg as u16,
-        9 if seen.soa != 999 => seen.soa as u16,
-        10 if seen.rov != 999 => seen.rov as u16,
+        9 => return expansion_lsb(seen.soa, 9),
+        10 => return expansion_lsb(seen.rov, 10),
         11 if seen.tvr >> 31 == 0 && (seen.tvr & 0xefff) != 999 => (seen.tvr & 0xefff) as u16,
         12..=14 => (seen.addons >> (4 * (log - 12))) & 0xf,
         _ => return None,
@@ -937,6 +1024,8 @@ struct Source {
 struct Cache {
     checked: Instant,
     source: Option<Source>,
+    /// A file that started with `V1` but did not parse. Kept so the same bytes are not read again.
+    failed: Option<Source>,
     book: Option<Arc<Book>>,
     stamp: u64,
 }
@@ -954,42 +1043,69 @@ fn source_of(path: &Path) -> Option<Source> {
     Some(Source { path: path.to_path_buf(), modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), len: meta.len() })
 }
 
+fn same_file(a: &Source, b: &Source) -> bool {
+    a.path == b.path && a.modified == b.modified && a.len == b.len
+}
+
+fn file_stamp(src: &Source) -> u64 {
+    let secs = src.modified.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    (src.len ^ secs).max(1)
+}
+
 fn refresh(now: Instant) {
     let Ok(mut slot) = cache().lock() else { return };
     if slot.is_none() {
         *slot = Some(Cache {
             checked: now.checked_sub(RECHECK).unwrap_or(now),
             source: None,
+            failed: None,
             book: None,
             stamp: 0,
         });
     }
     let Some(cache) = slot.as_mut() else { return };
     // The first call always looks. After that, at most once a minute, and only the file's time and size.
-    let first = cache.stamp == 0 && cache.book.is_none();
+    let first = cache.stamp == 0 && cache.book.is_none() && cache.failed.is_none();
     if !first && now.saturating_duration_since(cache.checked) < RECHECK {
         return;
     }
     cache.checked = now;
     let paths = data_paths();
+    let mut saw = false;
     for path in &paths {
         let Some(src) = source_of(path) else { continue };
-        let same = cache.source.as_ref().is_some_and(|s| s.path == src.path && s.modified == src.modified && s.len == src.len);
-        if same {
+        saw = true;
+        if cache.source.as_ref().is_some_and(|s| same_file(s, &src)) {
             return;
+        }
+        // A corrupt file is not parsed again until its time or size changes.
+        if cache.failed.as_ref().is_some_and(|s| same_file(s, &src)) {
+            continue;
         }
         if let Some(text) = read_capped(path, MAX_BYTES)
             && let Ok(book) = parse(&text)
         {
-            let secs = src.modified.duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            cache.stamp = (src.len ^ secs).max(1);
+            if cache.failed.as_ref().is_some_and(|s| s.path == src.path) {
+                cache.failed = None;
+            }
+            cache.stamp = file_stamp(&src);
             cache.source = Some(src);
             cache.book = Some(Arc::new(book));
             return;
         }
+        let stamp = file_stamp(&src);
+        if cache.source.as_ref().is_some_and(|s| s.path == src.path) {
+            cache.source = None;
+            cache.book = None;
+        }
+        cache.failed = Some(src);
+        if cache.book.is_none() {
+            cache.stamp = stamp;
+        }
     }
-    if cache.source.is_some() || cache.book.is_some() || cache.stamp == 0 {
+    if !saw && (cache.source.is_some() || cache.book.is_some() || cache.failed.is_some() || cache.stamp == 0) {
         cache.source = None;
+        cache.failed = None;
         cache.book = None;
         cache.stamp = 1;
     }
@@ -1078,15 +1194,19 @@ pub fn tick_live(w: &super::World) {
             Ok(l) => (l.shown, l.pin, l.loaded),
             Err(_) => return,
         };
-        if !shown {
-            return;
-        }
+        // The saved pin loads even when the line is off, so the page can still say Unpin.
         if !loaded {
             pin = load_pin(&pin_path());
             if let Ok(mut live) = live().lock() {
                 live.pin = pin;
                 live.loaded = true;
             }
+        }
+        if !shown {
+            if let Ok(mut live) = live().lock() {
+                live.line.clear();
+            }
+            return;
         }
         let Some(pin) = pin else {
             if let Ok(mut live) = live().lock() {
@@ -1095,7 +1215,8 @@ pub fn tick_live(w: &super::World) {
             }
             return;
         };
-        let state = state_bits(w);
+        // book_stamp changes when quest-data.txt appears or is replaced.
+        let state = state_bits(w) ^ book_stamp();
         let quant = (w.pos.x.round() as i32, w.pos.z.round() as i32);
         let skip = live().lock().ok().is_some_and(|l| l.state == state && (!l.track || l.pos == quant));
         if skip {
@@ -1268,7 +1389,8 @@ G\tBring the key
         let rows = detail_rows(&book, &seen, 0, 0, (0.0, 0.0), &[]);
         let wait = rows.iter().find(|r| r.text.contains("Wait")).unwrap();
         let bring = rows.iter().find(|r| r.text.contains("key")).unwrap();
-        assert!(wait.text.starts_with("[x]"), "{}", wait.text);
+        // The char var is not ticked just because a later key is already held.
+        assert!(!wait.text.starts_with("[x]"), "{}", wait.text);
         assert!(bring.text.starts_with("[>]"), "{}", bring.text);
     }
 
@@ -1305,11 +1427,16 @@ G\tLater
 
     #[test]
     fn distance_and_grid_match_the_map() {
-        assert_eq!(distance_line((0.0, 0.0), (0.0, -10.0)), "10 N");
+        // +z is north, the same way the map picture and the grid rows are drawn.
+        assert_eq!(distance_line((0.0, 0.0), (0.0, 10.0)), "10 N");
+        assert_eq!(distance_line((0.0, 0.0), (0.0, -10.0)), "10 S");
         assert_eq!(distance_line((0.0, 0.0), (10.0, 0.0)), "10 E");
         assert_eq!(distance_line((0.0, 0.0), (0.0, 0.0)), "here");
         let region = Region { zone: 104, key: 0, num: 0, flags: 0, scale: 1, ki: 1, file: 5, ox: -264, oy: -256 };
+        // Jugner Forest: (G-8) is north of (G-15). The line points south.
+        assert_eq!(grid_label(Some(&region), -200.0, 0.0), "(G-8)");
         assert_eq!(grid_label(Some(&region), -200.0, -1050.0), "(G-15)");
+        assert_eq!(distance_line((-200.0, 0.0), (-200.0, -1050.0)), "1050 S");
         assert_eq!(grid_label(None, 0.0, 0.0), "");
     }
 
@@ -1348,5 +1475,164 @@ G\tSecond step
         let pin = Pin { mission: true, log: 1, id: 0 };
         let next = follow(&book, &seen, pin);
         assert_eq!(next, Some(Pin { mission: true, log: 1, id: 1 }));
+    }
+
+    #[test]
+    fn soa_and_rov_decode_the_packet_before_comparing() {
+        let text = "\
+V1
+Q\tm\t9\t0\tSeekers of Adoulin\tRumors
+S\t0\tc
+G\tRumors
+Q\tm\t9\t1\tSeekers of Adoulin\tGeomagnetron
+S\t0\tc
+G\tGeomagnetron
+Q\tm\t9\t5\tSeekers of Adoulin\tPinned
+S\t0\tc
+G\tPinned
+Q\tm\t9\t31\tSeekers of Adoulin\tSluices
+S\t0\tc
+G\tSluices
+Q\tm\t10\t0\tRhapsodies of Vana'diel\tRhapsodies
+S\t0\tc
+G\tRhapsodies
+Q\tm\t10\t30\tRhapsodies of Vana'diel\tBeyond
+S\t0\tc
+G\tBeyond
+";
+        let book = parse(text).unwrap();
+        let mut seen = Seen::default();
+        // A fresh character: current 0 is sent as SoA 110 and RoV 108, not as those LSB ids.
+        seen.soa = 0x6E;
+        seen.rov = 0x6C;
+        let done = list_rows(&book, &seen, 2, false);
+        let done_text = done.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(!done_text.contains("Pinned"), "{done_text}");
+        assert!(!done_text.contains("Sluices"), "{done_text}");
+        assert!(!done_text.contains("Beyond"), "{done_text}");
+        let current = list_rows(&book, &seen, 1, false);
+        assert!(current.iter().any(|r| r.text.contains("Rumors")));
+        assert!(current.iter().any(|r| r.text.contains("Rhapsodies")));
+        assert!(current.iter().all(|r| !r.text.contains("Pinned") && !r.text.contains("Sluices")));
+        // The pinned later mission is not done, so it does not jump to the encoded number.
+        assert_eq!(follow(&book, &seen, Pin { mission: true, log: 9, id: 5 }), None);
+        seen.soa = 1 * 2 + 0x6E;
+        assert_eq!(
+            follow(&book, &seen, Pin { mission: true, log: 9, id: 0 }),
+            Some(Pin { mission: true, log: 9, id: 1 })
+        );
+    }
+
+    #[test]
+    fn behind_the_sluices_does_not_tick_var_steps_from_a_later_status() {
+        // The shape the generator used to emit, including the trailing current section.
+        let text = "\
+V1
+Q\tm\t9\t31\tSeekers of Adoulin\tBehind the Sluices
+S\t0\tc+n2450+v
+G\tNo key yet
+S\t1\tc+k2450+v
+G\tKey and var
+S\t2\tc+k2450
+G\tHave the key
+S\t3\tc+v
+G\tLater var
+S\t4\tc
+G\tStill current
+";
+        let book = parse(text).unwrap();
+        let mut seen = Seen::default();
+        seen.soa = 31 * 2 + 0x6E;
+        let rows = detail_rows(&book, &seen, 0, 0, (0.0, 0.0), &[]);
+        let no_key = rows.iter().find(|r| r.text.contains("No key")).unwrap();
+        let have = rows.iter().find(|r| r.text.contains("Have the key")).unwrap();
+        let still = rows.iter().find(|r| r.text.contains("Still current")).unwrap();
+        assert!(no_key.text.starts_with("[.]"), "{}", no_key.text);
+        assert!(!have.text.starts_with("[x]") && !have.text.starts_with("[>]"), "{}", have.text);
+        assert!(!still.text.starts_with("[>]") && !still.text.starts_with("[x]"), "{}", still.text);
+        assert!(rows.iter().filter(|r| r.text.starts_with("[x]")).count() == 0);
+        seen.give_key(2450);
+        let rows = detail_rows(&book, &seen, 0, 0, (0.0, 0.0), &[]);
+        let have = rows.iter().find(|r| r.text.contains("Have the key")).unwrap();
+        let no_key = rows.iter().find(|r| r.text.contains("No key")).unwrap();
+        assert!(have.text.starts_with("[>]"), "{}", have.text);
+        assert!(!no_key.text.starts_with("[x]"), "{}", no_key.text);
+    }
+
+    #[test]
+    fn a_shot_in_the_dark_stops_on_the_var_step() {
+        let text = "\
+V1
+Q\tq\t4\t1\tOther Areas\tA Shot in the Dark
+S\t0\ta
+G\tAvailable
+S\t1\tv
+G\tThe var
+S\t2\tc
+G\tAccepted
+S\t3\td
+G\tDone
+";
+        let book = parse(text).unwrap();
+        let seen = Seen::default();
+        let rows = detail_rows(&book, &seen, 0, 0, (0.0, 0.0), &[]);
+        assert!(rows.iter().any(|r| r.text.starts_with("[>]") && r.text.contains("Available")));
+        assert!(rows.iter().any(|r| r.text.starts_with("[ ]") && r.text.contains("The var")));
+        let mut seen = Seen::default();
+        seen.accept_quest(4, 1);
+        let rows = detail_rows(&book, &seen, 0, 0, (0.0, 0.0), &[]);
+        let var = rows.iter().find(|r| r.text.contains("The var")).unwrap();
+        let accepted = rows.iter().find(|r| r.text.contains("Accepted")).unwrap();
+        assert!(rows.iter().any(|r| r.text.starts_with("[x]") && r.text.contains("Available")));
+        assert!(var.text.starts_with("[.]"), "{}", var.text);
+        assert!(accepted.text.starts_with("[ ]"), "{}", accepted.text);
+    }
+
+    #[test]
+    fn an_unmet_key_step_stays_current() {
+        let text = "\
+V1
+Q\tq\t1\t7\tBastok\tNeeds a key
+S\t0\ta
+G\tAsk
+S\t1\tc+k5
+G\tBring key
+Q\tq\t1\t8\tBastok\tThen the key
+S\t0\ta
+G\tAsk
+S\t1\tc
+G\tRemind
+S\t2\tc+k5
+G\tBring key
+";
+        let book = parse(text).unwrap();
+        let mut seen = Seen::default();
+        seen.accept_quest(1, 7);
+        let rows = detail_rows(&book, &seen, 0, 0, (0.0, 0.0), &[]);
+        let ask = rows.iter().find(|r| r.text.contains("Ask")).unwrap();
+        let bring = rows.iter().find(|r| r.text.contains("Bring")).unwrap();
+        assert!(ask.text.starts_with("[x]"), "{}", ask.text);
+        assert!(bring.text.starts_with("[>]"), "{}", bring.text);
+        seen.give_key(5);
+        seen.accept_quest(1, 8);
+        let rows = detail_rows(&book, &seen, 1, 0, (0.0, 0.0), &[]);
+        let remind = rows.iter().find(|r| r.text.contains("Remind")).unwrap();
+        let bring = rows.iter().find(|r| r.text.contains("Bring")).unwrap();
+        assert!(remind.text.starts_with("[x]"), "{}", remind.text);
+        assert!(bring.text.starts_with("[>]"), "{}", bring.text);
+    }
+
+    #[test]
+    fn a_bad_id_is_skipped_and_needs_are_capped() {
+        let book = parse("V1\nQ\tq\t1\tbad\tBastok\tNope\nQ\tq\t1\t1\tBastok\tYes\nS\t0\tc\n").unwrap();
+        assert_eq!(book.records.len(), 1);
+        assert_eq!(book.records[0].name, "Yes");
+        let mut lines = String::from("V1\nQ\tq\t1\t1\tBastok\tCap\nS\t0\tc\n");
+        for i in 1..=20 {
+            lines.push_str(&format!("I\t{i}\t1\thave\tItem{i}\nK\t{i}\tKey{i}\n"));
+        }
+        let book = parse(&lines).unwrap();
+        assert_eq!(book.records[0].steps[0].items.len(), MAX_NEEDS);
+        assert_eq!(book.records[0].steps[0].keys.len(), MAX_NEEDS);
     }
 }
