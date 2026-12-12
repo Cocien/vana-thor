@@ -81,3 +81,9 @@ A **push** to `android` or a **pull request** only uploads a workflow artifact; 
 ## In-app updates
 
 On the title screen, **Update** checks `arusiasotto/vana-client` for the newest `android-v*` release with `vana-client-android-aarch64.apk`, downloads it, and opens the system installer. Game-file patches still come from the PlayOnline patch server. Override the repo with `VANA_RELEASE_REPO` for test builds.
+
+## Upstream rebases & optional experimental UI
+
+The `android` and `android-clean` branches sit directly on clean upstream `lenonk/master` with the Android build/runtime stack (vendored `winit`/`unrar` + Gradle, Android platform/lobby/ANR/font fixes, and bundled `touch-controls`).
+
+The experimental `ui-rework` / `akreao` UI and graphics changes are **optional** and are intentionally omitted here so future `lenonk/master` rebases (`git rebase lenonk/master`) stay clean without experimental UI/graphics changes.
