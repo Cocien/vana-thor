@@ -671,6 +671,10 @@ fn ensure_touch_controls(mods_root: &Path, data_root: &Path, cfg: &mut crate::co
             return false;
         }
     }
+    // Mark as installed from the default secondary (server) catalogue so updates track it cleanly.
+    let _ = std::fs::write(dir.join(".catalogue"), "1.1.0");
+    let _ = std::fs::write(dir.join(".catalogue-source"), "server");
+    let _ = std::fs::write(dir.join(".catalogue-list"), crate::config::DEFAULT_ANDROID_SERVER_CATALOGUE);
     let grants_path = data_root.join("grants.json");
     let mut g = match read_json(&grants_path) {
         serde_json::Value::Object(o) => o,
@@ -5697,6 +5701,12 @@ mod touch_controls_default_tests {
         assert!(mod_dir.join("init.lua").is_file());
         assert!(mod_dir.join("src/keys.lua").is_file());
         assert!(mod_dir.join("src/panel.lua").is_file());
+        assert_eq!(std::fs::read_to_string(mod_dir.join(".catalogue")).unwrap(), "1.1.0");
+        assert_eq!(std::fs::read_to_string(mod_dir.join(".catalogue-source")).unwrap(), "server");
+        assert_eq!(
+            std::fs::read_to_string(mod_dir.join(".catalogue-list")).unwrap(),
+            crate::config::DEFAULT_ANDROID_SERVER_CATALOGUE
+        );
         assert!(cfg.mods.iter().any(|r| r.name == "touch-controls" && r.enabled));
 
         let grants_val = read_json(&data_root.join("grants.json"));

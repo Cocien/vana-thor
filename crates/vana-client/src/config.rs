@@ -152,6 +152,10 @@ pub fn active_server_keys(cfg: &Config, search: Option<(std::net::Ipv4Addr, u16)
     keys
 }
 
+/// Default secondary (server) mod/DAT catalogue repository on Android when no per-server override is saved.
+#[cfg(any(target_os = "android", test))]
+pub const DEFAULT_ANDROID_SERVER_CATALOGUE: &str = "arusiasotto/vana-server-catalogue-template";
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerCatalogueEntry {
@@ -233,6 +237,14 @@ impl ServerCatalogues {
     }
 
     pub fn url_for(&self, keys: &[String], list_file: &str) -> Option<String> {
+        #[cfg(target_os = "android")]
+        let default_repo = Some(DEFAULT_ANDROID_SERVER_CATALOGUE);
+        #[cfg(not(target_os = "android"))]
+        let default_repo = None;
+        self.url_for_with_default(keys, list_file, default_repo)
+    }
+
+    fn url_for_with_default(&self, keys: &[String], list_file: &str, default_repo: Option<&str>) -> Option<String> {
         for key in keys {
             let Some(e) = self.servers.get(key) else { continue };
             let raw = if list_file == "mods.json" {
@@ -251,7 +263,7 @@ impl ServerCatalogues {
                 return Some(v);
             }
         }
-        None
+        default_repo.and_then(|repo| expand_server_catalogue(repo, list_file))
     }
 }
 
@@ -1627,5 +1639,24 @@ mod tests {
         assert_eq!(chat_history_path("../x").file_name().unwrap(), "_2e2e2f78.json");
         assert!(device_name("Con") && device_name("nul") && device_name("COM1") && device_name("Lpt9"));
         assert!(!device_name("Conan") && !device_name("Comx") && !device_name("Nine"));
+    }
+
+    #[test]
+    fn default_secondary_catalogue_can_be_overwritten() {
+        let mut store = super::ServerCatalogues::default();
+        let keys = vec!["login:example:54030".into()];
+        let default_url =
+            store.url_for_with_default(&keys, "mods.json", Some(super::DEFAULT_ANDROID_SERVER_CATALOGUE)).unwrap();
+        assert_eq!(
+            default_url,
+            "https://raw.githubusercontent.com/arusiasotto/vana-server-catalogue-template/master/catalogue/mods.json"
+        );
+        store.set(
+            "login:example:54030",
+            super::ServerCatalogueEntry { repo: "custom-org/custom-mods".into(), ..Default::default() },
+        );
+        let overridden =
+            store.url_for_with_default(&keys, "mods.json", Some(super::DEFAULT_ANDROID_SERVER_CATALOGUE)).unwrap();
+        assert_eq!(overridden, "https://raw.githubusercontent.com/custom-org/custom-mods/master/catalogue/mods.json");
     }
 }
