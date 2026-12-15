@@ -127,7 +127,7 @@ pub fn android_back(w: &mut World) -> bool {
         close(w);
         return true;
     }
-    if w.ui_hidden || super::event::active(w) {
+    if w.ui_hidden || (super::event::active(w) && super::event::input(w).is_none()) {
         return false;
     }
     open_over_field(w);
