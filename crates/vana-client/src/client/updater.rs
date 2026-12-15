@@ -351,12 +351,27 @@ pub fn newer(tag: &str, current: &str) -> bool {
         let (core, pre) = s.split_once('-').map_or((s, None), |(c, p)| (c, Some(p.split('.').collect())));
         (core.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect(), pre)
     }
+    fn split_alpha_num(s: &str) -> (&str, Option<u64>) {
+        let i = s.bytes().position(|b| b.is_ascii_digit()).unwrap_or(s.len());
+        let (head, tail) = s.split_at(i);
+        if tail.is_empty() {
+            (s, None)
+        } else if let Ok(n) = tail.parse::<u64>() {
+            (head, Some(n))
+        } else {
+            (s, None)
+        }
+    }
     fn ident(a: &str, b: &str) -> Ordering {
         match (a.parse::<u64>(), b.parse::<u64>()) {
             (Ok(x), Ok(y)) => x.cmp(&y),
             (Ok(_), Err(_)) => Ordering::Less,
             (Err(_), Ok(_)) => Ordering::Greater,
-            (Err(_), Err(_)) => a.cmp(b),
+            (Err(_), Err(_)) => match (split_alpha_num(a), split_alpha_num(b)) {
+                ((pa, Some(na)), (pb, Some(nb))) => pa.cmp(pb).then_with(|| na.cmp(&nb)),
+                ((pa, na), (pb, nb)) if pa == pb => na.cmp(&nb),
+                _ => a.cmp(b),
+            },
         }
     }
     let ((mut a, pa), (mut b, pb)) = (split(tag), split(current));
@@ -1070,5 +1085,7 @@ mod tests {
         assert_eq!(release_tag_version("android-v1.0.14-rc4"), "1.0.14-rc4");
         assert!(newer_client("android-v1.0.14-rc4", "1.0.14-rc3"));
         assert!(!newer_client("android-v1.0.14-rc3", "1.0.14-rc4"));
+        assert!(newer_client("android-v1.0.15-rc11", "1.0.15-rc9"));
+        assert!(!newer_client("android-v1.0.15-rc9", "1.0.15-rc11"));
     }
 }

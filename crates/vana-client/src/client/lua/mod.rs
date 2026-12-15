@@ -672,7 +672,7 @@ fn ensure_touch_controls(mods_root: &Path, data_root: &Path, cfg: &mut crate::co
         }
     }
     // Mark as installed from the default secondary (server) catalogue so updates track it cleanly.
-    let _ = std::fs::write(dir.join(".catalogue"), "1.1.0");
+    let _ = std::fs::write(dir.join(".catalogue"), "1.7.0");
     let _ = std::fs::write(dir.join(".catalogue-source"), "server");
     let _ = std::fs::write(dir.join(".catalogue-list"), crate::config::DEFAULT_ANDROID_SERVER_CATALOGUE);
     let grants_path = data_root.join("grants.json");
@@ -681,10 +681,12 @@ fn ensure_touch_controls(mods_root: &Path, data_root: &Path, cfg: &mut crate::co
         _ => serde_json::Map::new(),
     };
     let entry = g.entry("touch-controls".to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
-    if let serde_json::Value::Array(list) = entry
-        && !list.iter().any(|v| v.as_str() == Some("input.capture"))
-    {
-        list.push(serde_json::Value::String("input.capture".into()));
+    if let serde_json::Value::Array(list) = entry {
+        for perm in ["input.capture", "ui.native"] {
+            if !list.iter().any(|v| v.as_str() == Some(perm)) {
+                list.push(serde_json::Value::String(perm.into()));
+            }
+        }
     }
     let _ = std::fs::create_dir_all(data_root);
     if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(g)) {
@@ -5701,7 +5703,7 @@ mod touch_controls_default_tests {
         assert!(mod_dir.join("init.lua").is_file());
         assert!(mod_dir.join("src/keys.lua").is_file());
         assert!(mod_dir.join("src/panel.lua").is_file());
-        assert_eq!(std::fs::read_to_string(mod_dir.join(".catalogue")).unwrap(), "1.1.0");
+        assert_eq!(std::fs::read_to_string(mod_dir.join(".catalogue")).unwrap(), "1.7.0");
         assert_eq!(std::fs::read_to_string(mod_dir.join(".catalogue-source")).unwrap(), "server");
         assert_eq!(
             std::fs::read_to_string(mod_dir.join(".catalogue-list")).unwrap(),
@@ -5712,6 +5714,7 @@ mod touch_controls_default_tests {
         let grants_val = read_json(&data_root.join("grants.json"));
         let granted = grants_val["touch-controls"].as_array().unwrap();
         assert!(granted.iter().any(|v| v.as_str() == Some("input.capture")));
+        assert!(granted.iter().any(|v| v.as_str() == Some("ui.native")));
 
         // User turning it off later is respected because mod.toml is already present.
         cfg.mods.iter_mut().find(|r| r.name == "touch-controls").unwrap().enabled = false;

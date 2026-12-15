@@ -1,21 +1,46 @@
 name = "Touch Controls"
-version = "1.1.0"
-description = "Edge-window touch panel: joysticks for movement and camera, Accept / Cancel / Menu; drag it along the screen edge and fold it to a tab."
-permissions = ["input.capture"]
+version = "1.7.0"
+description = "Three edge touch panels — Move stick, Cam stick, and Accept/Cancel/Menu — plus always-on-top Keys over menus."
+permissions = ["input.capture", "ui.native"]
 
 [settings.on]
 type = "bool"
 default = true
 label = "Touch Controls"
-help = "Shows the touch panel as an edge window. Drag it along a screen edge; click its heading to fold it to a tab."
+help = "Shows three edge panels. Drag each tab along a screen edge to place it; fold a tab to tuck it away."
 
-[settings.size]
+[settings.lite]
+type = "bool"
+default = false
+label = "Light Panel"
+help = "On: outline sticks and buttons (no dark fills on the canvas). Edge heading tabs are still drawn by the client."
+
+[settings.move_scale]
 type = "int"
-default = 72
-min = 48
-max = 120
-step = 4
-label = "Joystick Size"
+default = 100
+min = 60
+max = 160
+step = 5
+label = "Move: Scale"
+help = "Size of the movement stick (percent)."
+
+[settings.cam_scale]
+type = "int"
+default = 100
+min = 60
+max = 160
+step = 5
+label = "Cam: Scale"
+help = "Size of the camera stick (percent)."
+
+[settings.btns_scale]
+type = "int"
+default = 100
+min = 60
+max = 160
+step = 5
+label = "Keys: Scale"
+help = "Size of the Accept / Cancel / Menu buttons (percent)."
 
 [settings.deadzone]
 type = "int"
@@ -26,20 +51,27 @@ step = 2
 label = "Stick Dead Zone"
 help = "How far from centre you must push before movement or camera keys are held (percent of the stick's radius)."
 
-[settings.opacity]
-type = "number"
-default = 0.85
-min = 0.25
-max = 1.0
-step = 0.05
-label = "Opacity"
-
-[settings.rearrange]
+[settings.hide_party]
 type = "bool"
 default = false
-label = "Rearrange"
-help = "While on, dragging the sticks or button tray moves them within the panel. Turn off to use them as joysticks and buttons."
+label = "Hide Party"
+help = "Hides the party and alliance lists (and their status icons)."
 
-[commands.touchlayout]
-help = "Resets the sticks and button tray to their default places in the panel."
-args = "reset"
+[settings.hide_log]
+type = "bool"
+default = false
+label = "Hide Chat"
+help = "Hides the log windows. They still show for events, prompts, and the chat line when needed."
+
+[settings.hide_compass]
+type = "bool"
+default = false
+label = "Hide Compass"
+help = "Hides the compass (in the modern UI, the location panel)."
+
+[settings.top_keys]
+type = "enum"
+default = "Follow Keys"
+options = ["Follow Keys", "Off", "Top Right", "Top Left", "Bottom Right", "Bottom Left"]
+label = "Top Keys Buttons"
+help = "Draws Accept, Cancel, and Menu on top of all menus and windows, matching and following the Keys panel (or pinned to a corner)."
