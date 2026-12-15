@@ -38,6 +38,8 @@ trading and the auction house, music, gamepads and Lua mods. The full list is in
 
 ## Documentation
 
+- [Installing](docs/installing.md): downloading the client, first-time setup, connecting to a server
+- [Installing on Android](docs/installing-android.md): APK install, permissions, game files, Touch Controls, mods
 - [Status](docs/status.md): what works today
 - [Building](docs/building.md): requirements, build, release builds ([Windows with MSVC](docs/building-windows.md))
 - [Game data](docs/game-data.md): installing and updating the game files
