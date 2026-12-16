@@ -162,6 +162,7 @@ pub(super) struct ModState {
     pub key_filters: Vec<(u64, RegistryKey)>,
     pub mouse_filters: Vec<(u64, RegistryKey)>,
     pub pad_filters: Vec<(u64, RegistryKey)>,
+    pub touch_filters: Vec<(u64, RegistryKey)>,
     pub binds: Vec<super::input::Bind>,
     /// Functions other mods may call (mods.provide).
     pub provided: Vec<(String, RegistryKey)>,

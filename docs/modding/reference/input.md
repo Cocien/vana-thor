@@ -19,6 +19,7 @@ end)
 | [`input.on_key(handler)`](#inputon_key) | Sees every key press, repeat and release first, and can take it. |
 | [`input.on_mouse(handler)`](#inputon_mouse) | Sees the mouse's buttons, movement and wheel first, and can take them. |
 | [`input.on_pad(handler)`](#inputon_pad) | Sees the game controller's buttons first, and can take them. |
+| [`input.on_touch(handler)`](#inputon_touch) | Sees multi-touch finger events first, and can claim a finger id. |
 | [`input.pad()`](#inputpad) | The game controller's buttons, sticks and triggers now. |
 | [`input.take_sticks(movement, camera)`](#inputtake_sticks) | Takes the controller's sticks from the game, or gives them back. |
 | [`input.off(id)`](#inputoff) | Removes a key, mouse or pad filter. |
@@ -162,6 +163,33 @@ end)
 ```
 
 It is the player's input: actions may act from the handler, as from key filters.
+
+## `input.on_touch`
+
+```lua
+input.on_touch(handler) -> integer
+```
+
+Calls `handler` for multi-touch finger events before the pointer/UI layer sees them. Return `true` on `"start"` to
+claim that finger `id` until `"end"` or `"cancel"` (needs the `input.capture` permission); unclaimed fingers
+continue as normal pointer input.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `handler` | `function` | yes | Called as `handler(e)`; return `true` to claim the finger. |
+
+`e` is a table:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `integer` | Finger id for the touch sequence. |
+| `kind` | `string` | `"start"`, `"move"`, `"end"` or `"cancel"`. |
+| `x`, `y` | `integer` | Position in window pixels. |
+| `blocked` | `boolean` | An earlier filter claimed this finger. |
+
+**Returns** `integer`: an id for [`input.off`](#inputoff).
 
 ## `input.pad`
 

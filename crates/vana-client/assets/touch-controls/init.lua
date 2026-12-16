@@ -22,14 +22,16 @@ local WINS = {
 }
 
 local sticks = {
-  move = { drag = false, kx = 0, ky = 0, x = 0, y = 0 },
-  cam = { drag = false, kx = 0, ky = 0, x = 0, y = 0 },
+  move = { drag = false, finger = nil, kx = 0, ky = 0, x = 0, y = 0 },
+  cam = { drag = false, finger = nil, kx = 0, ky = 0, x = 0, y = 0 },
 }
-local stick_touch
+local mouse_stick
 local window_sig
 local hidden_panels = {} -- ui.native piece -> true while we hid it
 local top_rects = nil
 local top_pressed = false
+local top_fingers = {}
+local btn_fingers = {}
 local top_sig = nil
 
 local HIDES = {
@@ -163,12 +165,13 @@ local function snap_stick(zone)
   if not zone then return end
   local st = sticks[zone]
   st.drag = false
+  st.finger = nil
   st.kx, st.ky, st.x, st.y = 0, 0, 0, 0
 end
 
 local function snap_sticks()
-  if stick_touch then snap_stick(stick_touch) end
-  stick_touch = nil
+  if mouse_stick then snap_stick(mouse_stick) end
+  mouse_stick = nil
   refresh_all()
 end
 
@@ -176,7 +179,9 @@ local function clear_sticks()
   for z in pairs(sticks) do
     snap_stick(z)
   end
-  stick_touch = nil
+  mouse_stick = nil
+  top_fingers = {}
+  btn_fingers = {}
 end
 
 local function stick_zone(zone, g, x, y)
@@ -203,16 +208,18 @@ local function on_pointer(win, e, lx, ly)
   end
 
   if (zone == "move" or zone == "cam") and hit and hit.mode == "stick" and (e.kind == "drag_start" or e.kind == "drag") then
-    if not stick_touch then
-      stick_touch = zone
+    if not mouse_stick and not sticks[zone].finger then
+      mouse_stick = zone
       sticks[zone].drag = true
     end
-    stick_zone(zone, g, lx, ly)
-    refresh_all()
+    if mouse_stick == zone then
+      stick_zone(zone, g, lx, ly)
+      refresh_all()
+    end
     return
   end
 
-  if stick_touch == zone and (e.kind == "drag" or e.kind == "drag_end") then
+  if mouse_stick == zone and (e.kind == "drag" or e.kind == "drag_end") then
     stick_zone(zone, g, lx, ly)
     refresh_all()
     if e.kind == "drag_end" then snap_sticks() end
@@ -274,6 +281,93 @@ for _, win in ipairs(WINS) do
   end)
 end
 
+local function canvas_local(win, x, y, inside_only)
+  if not ui.is_open(win.id) then return nil end
+  local b = ui.bounds(win.id, CANVAS)
+  if not b then return nil end
+  if inside_only and (x < b.x or x > b.x + b.w or y < b.y or y > b.y + b.h) then
+    return nil
+  end
+  local g = win.geo()
+  local s = b.scale or (g.w > 0 and (b.w / g.w) or 1)
+  if s <= 0 then s = 1 end
+  return g, (x - b.x) / s, (y - b.y) / s
+end
+
+local function stick_by_finger(id)
+  for _, win in ipairs(WINS) do
+    if (win.zone == "move" or win.zone == "cam") and sticks[win.zone].finger == id then
+      return win
+    end
+  end
+  return nil
+end
+
+if input.on_touch then
+  input.on_touch(function(e)
+    if not touch_active() then return false end
+    local key_map = { keys.accept, keys.cancel, keys.menu }
+    if e.kind == "start" then
+      if top_rects then
+        for i = 1, 3 do
+          local r = top_rects[i]
+          if e.x >= r.x and e.x <= r.x + r.w and e.y >= r.y and e.y <= r.y + r.h then
+            top_fingers[e.id] = true
+            input.press(key_map[i])
+            return true
+          end
+        end
+      end
+      for _, win in ipairs(WINS) do
+        local g, lx, ly = canvas_local(win, e.x, e.y, true)
+        if g then
+          local hit = win.hit(g, lx, ly)
+          if win.zone == "btns" and hit and hit.zone == "btn" then
+            btn_fingers[e.id] = true
+            input.press(key_map[hit.index])
+            return true
+          elseif (win.zone == "move" or win.zone == "cam") and hit and hit.mode == "stick"
+              and not sticks[win.zone].finger then
+            sticks[win.zone].finger = e.id
+            sticks[win.zone].drag = true
+            stick_zone(win.zone, g, lx, ly)
+            refresh_all()
+            return true
+          end
+        end
+      end
+      return false
+    elseif e.kind == "move" then
+      local win = stick_by_finger(e.id)
+      if win then
+        local g, lx, ly = canvas_local(win, e.x, e.y, false)
+        if g then
+          stick_zone(win.zone, g, lx, ly)
+          refresh_all()
+        end
+        return true
+      end
+      return top_fingers[e.id] == true or btn_fingers[e.id] == true
+    elseif e.kind == "end" or e.kind == "cancel" then
+      local win = stick_by_finger(e.id)
+      if win then
+        snap_stick(win.zone)
+        refresh_all()
+        return true
+      end
+      if top_fingers[e.id] then
+        top_fingers[e.id] = nil
+        return true
+      end
+      if btn_fingers[e.id] then
+        btn_fingers[e.id] = nil
+        return true
+      end
+      return false
+    end
+  end)
+end
+
 input.on_mouse(function(e)
   if top_rects and touch_active() then
     if e.kind == "down" and (e.button == "left" or e.button == nil) then
@@ -291,7 +385,7 @@ input.on_mouse(function(e)
       return true
     end
   end
-  if stick_touch and e.kind == "up" and (e.button == "left" or e.button == nil) then
+  if mouse_stick and e.kind == "up" and (e.button == "left" or e.button == nil) then
     snap_sticks()
   end
 end)
@@ -306,7 +400,7 @@ events.on("frame", function()
     return
   end
   ensure_windows()
-  if stick_touch then refresh_all() end
+  if sticks.move.drag or sticks.cam.drag then refresh_all() end
   if not any_open() or input.typing() then
     keys.clear_all()
     return

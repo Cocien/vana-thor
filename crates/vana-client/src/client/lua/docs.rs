@@ -910,6 +910,13 @@ pub const FUNCS: &[Func] = &[
     },
     Func {
         ns: "input",
+        name: "on_touch",
+        doc: "Sees multi-touch finger events before the pointer/UI layer does: {id, kind = 'start' | 'move' | 'end' | 'cancel', x, y (window pixels), blocked}. Return true on start to claim that finger id until end/cancel (needs input.capture); unclaimed fingers continue as normal pointer input.",
+        params: &[("handler", "fun(e: vana.TouchEvent): boolean?", "")],
+        ret: "integer",
+    },
+    Func {
+        ns: "input",
         name: "pad",
         doc: "The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1); move_x, move_y, cam_x, cam_y (the movement and camera sticks as the player's button settings and dead zone give them to the game, -1..1, up positive, taken ones too), map {confirm, cancel, menu} (the button each is on, absent when on none).",
         params: &[],
@@ -925,8 +932,8 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "input",
         name: "off",
-        doc: "Removes a key, mouse or pad filter.",
-        params: &[("id", "integer", "what on_key / on_mouse / on_pad returned")],
+        doc: "Removes a key, mouse, pad or touch filter.",
+        params: &[("id", "integer", "what on_key / on_mouse / on_pad / on_touch returned")],
         ret: "",
     },
     Func {
@@ -2823,6 +2830,17 @@ pub const CLASSES: &[Class] = &[
             ("x", "integer", "window pixels"),
             ("y", "integer", "window pixels"),
             ("delta", "number?", ""),
+            ("blocked", "boolean", ""),
+        ],
+    },
+    Class {
+        name: "vana.TouchEvent",
+        doc: "A touch finger event as input.on_touch sees it.",
+        fields: &[
+            ("id", "integer", "finger id"),
+            ("kind", "'start'|'move'|'end'|'cancel'", ""),
+            ("x", "integer", "window pixels"),
+            ("y", "integer", "window pixels"),
             ("blocked", "boolean", ""),
         ],
     },
