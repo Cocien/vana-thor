@@ -469,7 +469,7 @@ impl FirstRun {
     }
 
     /// The window (egui: no game art exists yet).
-    pub fn ui(&mut self, ctx: &egui::Context) -> Action {
+    pub fn ui(&mut self, ctx: &egui::Context, _modern: Option<&super::super::modern::Modern>) -> Action {
         self.poll_wipe_job();
         let failed = match &*self.stage.lock().unwrap() {
             Stage::Done => return Action::Ready,
