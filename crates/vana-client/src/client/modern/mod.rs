@@ -89,6 +89,8 @@ use egui::{Color32, Context, FontFamily, FontId, Id, LayerId, Order, Pos2, Rect,
 pub use gmwin::{events as gm_events, takes_keys as gm_takes_keys};
 pub use journal::key as journal_key;
 pub use lists::key as magic_key;
+#[cfg(target_os = "android")]
+pub(super) use lobby::LoginErrorAck;
 pub use macros::key as macro_key;
 pub use modmgr::{ModMgr, events as mods_events, open as open_mods, takes_keys as mods_takes_keys};
 pub use padwin::{events as pad_events, takes_keys as pad_takes_keys};
