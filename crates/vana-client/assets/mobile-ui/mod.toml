@@ -1,0 +1,117 @@
+name = "Mobile UI"
+version = "0.1.49"
+description = "Modular HUD in an XIV-like look for mobile and overlay play. Each module hides the stock panel it replaces. Visual style only — not a port of the xiv-ui mod's behaviour."
+authors = ["Arusiasotto"]
+permissions = ["ui.native", "actions", "automation", "input.capture", "packets.read", "mods"]
+
+[commands."mui-rema-scan"]
+help = "Scan item tables for R/E/M/A upgrade materials (heuristic); writes data/rema_materials_scan.tsv."
+
+[settings.on]
+type = "bool"
+default = true
+label = "Mobile UI"
+help = "Turns on the modules you enable below."
+
+[settings.mod_party]
+type = "bool"
+default = true
+label = "Party frames"
+help = "Party and (optionally) alliance rows as separate panels you can dock or overlay."
+
+[settings.mod_where]
+type = "bool"
+default = true
+label = "Location strip"
+help = "Zone, weather, and time strip; optional server connection row (meter, quality, S/R)."
+
+[settings.mod_targets]
+type = "bool"
+default = true
+label = "Combat targets"
+help = "Monsters fighting you or your party (from combat actions, claims, and aggro), your target on top, with debuff icons from combat packets. Click a row to target it."
+
+[settings.mod_bags]
+type = "bool"
+default = true
+label = "Bags manager"
+help = "Retail-sized item icons, search, bag picker, Sort (this bag), Organize menu (sort gear into wardrobes / stack & sort). Ctrl+I toggles this window instead of the stock Items menu."
+
+[settings.mod_notify]
+type = "bool"
+default = true
+label = "Request alerts"
+help = "A pop-up with Accept and Decline when someone invites you to a party or alliance or asks to trade."
+
+[settings.mod_dock]
+type = "bool"
+default = true
+label = "Add-on dock"
+help = "Dock edge bar: Bags, Config, pinned shortcuts, optional scan. Use the gear for bar options."
+
+[settings.dock_scan]
+type = "bool"
+default = true
+label = "Scan loaded mod commands"
+help = "When on, adds buttons for loaded mods whose //commands are known to open a window (from a built-in list). Does not read other mods' mod.toml help text at runtime."
+
+[settings.notify_party]
+type = "bool"
+default = true
+label = "Party and alliance invites"
+help = "Show the request alert for party and alliance invitations."
+
+[settings.notify_trade]
+type = "bool"
+default = true
+label = "Trade requests"
+help = "Show the request alert when a player asks to trade. Decline only closes the pop-up; use main menu Trade to accept."
+
+[settings.notify_timeout]
+type = "int"
+default = 60
+label = "Alert timeout (seconds)"
+help = "The pop-up closes and declines the request when this time runs out (5–300)."
+
+[settings.targets_hide_native]
+type = "bool"
+default = true
+label = "Hide stock target window"
+help = "Hides the built-in target window while the combat targets panel is on."
+
+[settings.where_hide_native]
+type = "bool"
+default = true
+label = "Hide stock location panel"
+help = "Hides the built-in compass / location panel while the location strip is on."
+
+[settings.where_server_status]
+type = "bool"
+default = true
+label = "Server status on location strip"
+help = "Third row: world name, connection quality % with up/down trend, and S/R rates."
+
+[settings.party_hide_native]
+type = "bool"
+default = true
+label = "Hide stock party"
+help = "Hides the stock party list (with its members' status icons) and your own status icon strip while party frames are on."
+
+[settings.party_display]
+type = "enum"
+options = ["Window", "Overlay"]
+default = "Window"
+label = "Party display"
+help = "Window: one dockable edge window per panel. Overlay: HUD tiles; position follows each panel's last window place."
+
+[settings.layout_all_panels]
+type = "bool"
+default = false
+label = "Layout all panels"
+help = "Shows party, alliance, and location panels even when some are empty (full alliance preview rows, location text, and so on) so you can place them."
+
+[settings.party_alliance]
+type = "bool"
+default = false
+label = "Alliance panel"
+help = "Shows a separate alliance panel with real members when you are in an alliance. (Layout all panels also shows the alliance panel with previews when empty.)"

@@ -1,0 +1,18 @@
+return {
+  PAD = 6,
+  GEAR = 20,
+  FLOAT_PAD = 12,
+  FRAME_PAD = 34,
+  BTN_H = 30,
+  GAP = 5,
+  BTN_MIN = 30,
+  BTN_MAX = 96,
+  CHAR_W = 6.5,
+  BTN_PAD = 12,
+  SIZE = 0.68,
+  BTN = { 40, 44, 58, 255 },
+  BTN_FIXED = { 52, 58, 78, 255 },
+  BTN_LINE = { 90, 98, 120, 255 },
+  INK = { 230, 232, 240, 255 },
+  MUTED = { 140, 148, 168, 255 },
+}

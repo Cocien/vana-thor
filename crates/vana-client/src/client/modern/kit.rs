@@ -432,6 +432,8 @@ pub fn fit(ui: &Ui, s: &str, font: &FontId, w: f32, min_scale: f32) -> (String, 
     if width <= w {
         return (s.to_string(), font.clone());
     }
+    // Phone labels ellipsize earlier instead of silently turning into tiny desktop text.
+    let min_scale = if cfg!(target_os = "android") { min_scale.max(0.90) } else { min_scale };
     let mut steps = FIT_STEPS.iter().copied().filter(|&k| k > min_scale).chain([min_scale]);
     let scale = steps.find(|&k| width * k <= w).unwrap_or(min_scale);
     let small = FontId::new(font.size * scale, font.family.clone());
@@ -669,7 +671,29 @@ pub fn field(
         x = r.min.x + 32.0;
     }
     caret_text(ui, m, pos2(x, r.center().y), text, caret, font, r.max.x - 8.0);
+    #[cfg(target_os = "android")]
+    if caret.is_some() {
+        text_ime_hint(ui, m, r);
+    }
     r
+}
+
+#[cfg(target_os = "android")]
+fn text_ime_hint(ui: &Ui, m: &Modern, r: Rect) {
+    if m.ime_reflow.get() {
+        // Only when keyboard occlusion changes; leave ordinary touch scroll alone.
+        ui.scroll_to_rect(r, Some(egui::Align::Center));
+    }
+    let visible = r.intersect(ui.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let retap = ui.rect_contains_pointer(visible) && ui.input(|i| i.pointer.primary_clicked());
+    let rect = ui.ctx().layer_transform_to_global(ui.layer_id()).map_or(visible, |t| t * visible);
+    // Keep an explicit tap when several fields draw a caret in one frame.
+    if retap || m.world_ime.get().is_none_or(|h| !h.retap) {
+        m.world_ime.set(Some(super::super::LobbyImeHint { rect, retap }));
+    }
 }
 
 /// A text area: `rows` lines of `text` in the input field's frame, scrolled to keep the caret's line in view (the
@@ -694,6 +718,10 @@ pub fn field_lines(
         let y = r.min.y + 15.0 + line_h * k as f32;
         let c = at.filter(|a| a.0 == k).map(|a| a.1);
         caret_text(ui, m, pos2(r.min.x + 10.0, y), row, c, font.clone(), r.max.x - 8.0);
+    }
+    #[cfg(target_os = "android")]
+    if caret.is_some() {
+        text_ime_hint(ui, m, r);
     }
     r
 }

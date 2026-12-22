@@ -109,6 +109,8 @@ mod subarea;
 mod suggest;
 mod swkbd;
 mod target;
+#[cfg(any(target_os = "android", test))]
+mod touch_gesture;
 mod updater;
 mod widescan;
 pub use lamps::Lamps;
@@ -515,6 +517,29 @@ fn typing_elsewhere(w: &World) -> bool {
         || modern::pad_takes_keys(w)
         || modern::mods_takes_keys(w)
         || modern::config_finding(w)
+}
+
+/// The Android system keyboard follows editable text, not every window that owns navigation keys.
+#[cfg(target_os = "android")]
+fn world_ime_target(w: &World) -> Option<android_ime::Target> {
+    let menu = event::input(w).is_some()
+        || w.map.as_ref().is_some_and(|m| m.typing())
+        || post::typing(w)
+        || searchmenu::typing(w)
+        || linkshell::typing(w)
+        || seacom::typing(w)
+        || macroedit::typing(w)
+        || faqmain::typing(w)
+        || polmail::composing(w)
+        || w.lua.typing()
+        || w.voice.typing()
+        || (w.modern && w.scan_typing)
+        || (w.modern && w.full_log.is_some() && w.log_find.is_some())
+        || modern::gm_editing_text(w)
+        || modern::mods_editing_text(w)
+        || modern::config_finding(w)
+        || w.list_search.is_some();
+    android_ime::target(w.ui_hidden || w.downloading.is_some() || w.swkbd.is_some() || w.ctx_menu_open, menu, w.typing)
 }
 
 /// A window that has the focus or blocks targeting (FUN_101585f0's T+0x74 bit 0 / T+0x6a; ours the open windows).
@@ -1010,6 +1035,7 @@ pub(crate) struct LobbyIme {
 }
 
 #[cfg(target_os = "android")]
+#[derive(Clone, Copy)]
 pub(crate) struct LobbyImeHint {
     pub rect: egui::Rect,
     pub retap: bool,
@@ -1153,6 +1179,88 @@ fn keep_trust_token(cfg: &mut Config, save: bool, server: &str, username: &str, 
     }
 }
 
+/// Fit the login form within the usable viewport. Prefer the area below the title logo, but
+/// never let the logo anchor or the monitor's DPI force the action buttons out of view.
+fn login_form_geometry(
+    sw: f32,
+    sh: f32,
+    base_w: f32,
+    base_h: f32,
+    preferred_scale: f32,
+    bottom: f32,
+) -> (f32, [f32; 4]) {
+    let margin = (sw.min(sh) * 0.025).min(16.0);
+    let bottom = bottom.min(sh) - margin;
+    let f = preferred_scale.min((sw - 2.0 * margin) / base_w).min((bottom - margin) / base_h).min(0.4 * sh / base_h);
+    let (ww, wh) = (base_w * f, base_h * f);
+    let wx = ((sw - ww) / 2.0).round();
+    let wy = (sh * 0.65 - wh / 2.0).max(sh * 0.52).min(bottom - wh).max(margin).floor();
+    (f, [wx, wy, ww, wh])
+}
+
+/// The phone's login may occupy the logo area, rather than being squeezed into the
+/// desktop's lower 40%. Work in the same game-UI coordinates used by pointer hit tests.
+#[cfg(any(target_os = "android", test))]
+fn mobile_login_form_geometry(sw: f32, sh: f32, base_w: f32, base_h: f32, bottom: f32) -> (f32, [f32; 4]) {
+    let margin = (sw.min(sh) * 0.025).clamp(2.0, 16.0);
+    let bottom = bottom.min(sh).max(margin * 3.0);
+    let available = (bottom - 2.0 * margin).max(1.0);
+    let height = (sh * 0.64).min(available);
+    let f = (height / base_h).min((sw - 2.0 * margin).max(1.0) / base_w);
+    let (ww, wh) = (base_w * f, base_h * f);
+    let x = (sw - ww) * 0.5;
+    let y = (bottom - margin - wh).max(margin);
+    (f, [x, y, ww, wh])
+}
+
+#[cfg(test)]
+mod login_viewport_tests {
+    use super::{login_form_geometry, mobile_login_form_geometry};
+
+    #[test]
+    fn login_form_fits_short_and_high_dpi_viewports() {
+        for (sw, sh) in
+            [(640.0, 288.0), (854.0, 480.0), (1280.0, 720.0), (1536.0, 691.0), (1920.0, 1080.0), (480.0, 640.0)]
+        {
+            for fields in [5, 6] {
+                for dpi in [1.0, 1.5, 2.0, 3.0] {
+                    let bottom = sh * 0.85;
+                    let h = 52.0 + (fields + 1) as f32 * 20.0;
+                    let (f, [x, y, w, h]) = login_form_geometry(sw, sh, 520.0, h, dpi * 1.5, bottom);
+                    assert!(f > 0.0);
+                    assert!(x >= 0.0 && y >= 0.0 && x + w <= sw && y + h <= bottom);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_login_is_visibly_larger_and_keyboard_safe() {
+        for (sw, sh) in [(1536.0, 691.0), (2400.0, 1080.0), (854.0, 480.0), (640.0, 288.0)] {
+            for n in [5, 6] {
+                let h = 52.0 + (n + 1) as f32 * 20.0;
+                let (old, _) = login_form_geometry(sw, sh, 520.0, h, 5.0, sh * 0.95);
+                let (new, [x, y, w, h2]) = mobile_login_form_geometry(sw, sh, 520.0, h, sh * 0.95);
+                assert!(new >= old * 1.3, "phone login must be materially larger");
+                assert!(x >= 0.0 && y >= 0.0 && x + w <= sw && y + h2 <= sh * 0.95);
+                for fraction in [0.35, 0.50, 0.65] {
+                    let bottom = sh * fraction;
+                    let (f, [x, y, w, h]) = mobile_login_form_geometry(sw, sh, 520.0, h, bottom);
+                    assert!(f > 0.0 && x >= 0.0 && y >= 0.0);
+                    assert!(x + w <= sw && y + h <= bottom);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn login_form_keeps_logo_anchor_when_space_allows() {
+        let (f, [_, y, _, _]) = login_form_geometry(1920.0, 1080.0, 520.0, 192.0, 1.0, 950.0);
+        assert_eq!(f, 1.0);
+        assert!(y >= 0.52 * 1080.0);
+    }
+}
+
 /// The credentials window over the title art (ours: retail logged in through PlayOnline). Focus 0..n-1 are the
 /// fields, n Remember password, n+1..n+3 Log in / Create account / Exit, n+4 Two-factor (client/twofa.rs; not for
 /// PlayOnline, where Create account is off too), n+5 Update (only with `update`: something is out of date; here
@@ -1179,6 +1287,7 @@ fn login_window(
     sounds: &mut Vec<crate::audio::Ui>,
     modern: Option<&mut Option<LoginView>>,
     monitor_scale: f32,
+    usable_bottom: f32,
     #[cfg(target_os = "android")] ime: &mut Option<LobbyIme>,
 ) -> Option<LoginChoice> {
     const CHOICES: [LoginChoice; 3] = [LoginChoice::LogIn, LoginChoice::Create, LoginChoice::Exit];
@@ -1206,9 +1315,6 @@ fn login_window(
     // Rows 22 px apart, 20 with more than four fields so the form stays between the logo and the copyright line.
     let pitch = if n > 4 { 20.0 } else { 22.0 };
     let base_h = 52.0 + (n + 1) as f32 * pitch;
-    // The modern layer's form is half again as large (its text sized to the fields), times the monitor's scale, up to
-    // what fits.
-    let f = if modern.is_some() { (1.5 * monitor_scale).min(0.4 * sh / base_h).max(1.5) } else { 1.0 };
     const CAPTION: &str = "Remember password";
     const TRUST: &str = "Trust this computer";
     const UPD: &str = "Update";
@@ -1218,13 +1324,26 @@ fn login_window(
     let code_w = lu.text_width("00000000").max(lu.text_width(fields[n - 1].hint)) + 12.0;
     let upd_w = (lu.label_width(UPD) + 14.0).max(88.0);
     // Room for Update beside the box whether it shows or not, so nothing moves when it appears.
-    let (ww, wh) = (
-        380.0f32.max(148.0 + check_w + 8.0 + upd_w + 16.0).max(148.0 + code_w + 16.0 + trust_w + 16.0) * f,
-        base_h * f,
-    );
-    // Centred between the title logo's foot (about half the height) and the copyright line (about 0.8); a larger
-    // form stays below the logo's "ONLINE" line.
-    let (wx, wy) = (((sw - ww) / 2.0).round(), (sh * 0.65 - wh / 2.0).max(sh * 0.52).round());
+    let base_w = 380.0f32.max(148.0 + check_w + 8.0 + upd_w + 16.0).max(148.0 + code_w + 16.0 + trust_w + 16.0);
+    // Keep the entire form above the help strip and version text, even on a short, high-DPI viewport.
+    // The same layout drives drawing and pointer hit testing in both UI modes.
+    let bottom = lu.help_rects(sw, sh).map_or(sh * 0.88, |(strip, (_, version_y))| {
+        [strip[1], version_y].into_iter().filter(|&y| y > sh * 0.25 && y <= sh).fold(sh * 0.95, f32::min)
+    });
+    let preferred_scale = if modern.is_some() { 1.5 * monitor_scale } else { 1.0 };
+    #[cfg(target_os = "android")]
+    let (f, [wx, wy, ww, wh]) = if modern.is_some() {
+        // Leave the help strip below the form even if the IME is open.
+        let safe = bottom.min(usable_bottom - sh * 0.055);
+        mobile_login_form_geometry(sw, sh, base_w, base_h, safe)
+    } else {
+        login_form_geometry(sw, sh, base_w, base_h, preferred_scale, bottom)
+    };
+    #[cfg(not(target_os = "android"))]
+    let (f, [wx, wy, ww, wh]) = {
+        let _ = usable_bottom;
+        login_form_geometry(sw, sh, base_w, base_h, preferred_scale, bottom)
+    };
     let row = |i: usize| wy + 14.0 * f + i as f32 * pitch * f;
     let field_rect = |i: usize| {
         let w = if trusting && i == n - 1 { code_w * f } else { ww - 164.0 * f };
@@ -1265,9 +1384,21 @@ fn login_window(
         let r = field_rect(i);
         [r[0] + r[2] - 16.0 * f, r[1], 16.0 * f, r[3]]
     };
+    #[cfg(target_os = "android")]
+    let list_counts: Vec<usize> = fields.iter().map(|field| field.options.len().min(COMBO_ROWS)).collect();
     let list_row = |i: usize, k: usize| {
         let r = field_rect(i);
-        [r[0], r[1] + r[3] + k as f32 * 18.0 * f, r[2], 18.0 * f]
+        let row_h = 18.0 * f;
+        let y = r[1] + r[3];
+        #[cfg(target_os = "android")]
+        let y = {
+            let full = list_counts[i] as f32 * row_h;
+            let safe = bottom.min(usable_bottom);
+            let above = r[1] - full;
+            let start = if y + full > safe && above >= 0.0 { above } else { y };
+            start.min((safe - full).max(0.0)).max(0.0)
+        };
+        [r[0], y + k as f32 * row_h, r[2], row_h]
     };
     if combo.is_some_and(|(i, _)| i >= n || fields[i].options.is_empty()) {
         *combo = None;
@@ -2921,6 +3052,18 @@ fn world_hud(
     world.fe_menu = gu.layout(celestite::MAIN).is_some();
     let taken = scrollbar::frame(gu, world, input);
     let input = taken.as_ref().unwrap_or(input);
+    #[cfg(target_os = "android")]
+    let converted = if world_ime_target(world) == Some(android_ime::Target::Menu)
+        && input.events.iter().any(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(_))))
+    {
+        let mut copy = UiInput { events: input.events.clone(), ..*input };
+        android_ime::menu_commits(&mut copy.events);
+        Some(copy)
+    } else {
+        None
+    };
+    #[cfg(target_os = "android")]
+    let input = converted.as_ref().unwrap_or(input);
     // A middle click is this frame's only: one made while the HUD is down (downloading, hidden) is dropped.
     let middle = std::mem::take(&mut world.middle_click);
     // FUN_1022eca0: keytops3 165 + (n >> 2) % 5 at (W - 234, H - 48 + 8 - min(2n, 8)), y scale min(n / 4, 1), n
@@ -9270,6 +9413,10 @@ pub struct App {
     keys: HashSet<KeyCode>,
     dragging: bool,
     left_down: bool,
+    #[cfg(target_os = "android")]
+    touch_pointer: touch_gesture::Pointer,
+    #[cfg(target_os = "android")]
+    touch_list: Option<scrollbar::Swipe>,
     middle_down: bool,
     /// Where and when the middle button went down (a click is told from a look drag on release).
     middle_press: Option<((f64, f64), Instant)>,
@@ -9718,6 +9865,10 @@ impl App {
             keys: HashSet::new(),
             dragging: false,
             left_down: false,
+            #[cfg(target_os = "android")]
+            touch_pointer: Default::default(),
+            #[cfg(target_os = "android")]
+            touch_list: None,
             middle_down: false,
             middle_press: None,
             drag_from: None,
@@ -16463,6 +16614,8 @@ impl App {
             self.lobby_ime.set(None);
             if let Some(m) = self.modern.as_mut() {
                 m.lobby_ime.set(None);
+                m.world_ime.set(None);
+                m.ime_caret.set(None);
             }
         }
         // Config-tool 0037 / 0038: the UI is laid out at its size and stretched to the window.
@@ -16476,6 +16629,8 @@ impl App {
         if self.cfg.modern_ui {
             let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
             m.follow_config_theme(ctx, &self.cfg.modern_theme, self.game_ui.as_ref());
+            #[cfg(target_os = "android")]
+            m.keyboard_inset(android::ime_bottom());
             let read = m.theme_read();
             if let Some(gu) = self.game_ui.as_mut() {
                 gu.skin_reread(read);
@@ -16493,18 +16648,41 @@ impl App {
         // Over a modern panel the pointer is egui's: the game's windows get no clicks or wheel there.
         let mine = !(matches!(&self.phase, Phase::World(w) if w.modern)
             && (ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer()));
+        #[cfg(target_os = "android")]
+        let (finger, tap, list_drag) = (
+            self.touch_pointer.is_touch(),
+            self.touch_pointer.tapped(),
+            self.touch_pointer.active() && self.touch_list.is_some(),
+        );
+        #[cfg(not(target_os = "android"))]
+        let (finger, tap, list_drag) = (false, false, false);
         let input = ctx.input(|i| UiInput {
             wheel: if mine { notches as i32 } else { 0 },
-            // No pointer while the mouse is outside the window, warped or not.
-            pointer: match (&self.ptr_warp, i.pointer.hover_pos()) {
-                (_, None) => None,
-                (Some(pw), Some(_)) => pw.shifted(ptr_dy).pointer(),
-                (None, Some(p)) => Some((p.x * ppp * k.0, p.y * ppp * k.1 + ptr_dy)),
+            // Touch has no hover and no focus warp. Only a genuine tap selects a row.
+            pointer: if finger {
+                ((!list_drag && i.pointer.primary_down()) || (tap && i.pointer.primary_clicked()))
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+                    .map(|p| (p.x * ppp * k.0, p.y * ppp * k.1 + ptr_dy))
+            } else {
+                match (&self.ptr_warp, i.pointer.hover_pos()) {
+                    (_, None) => None,
+                    (Some(pw), Some(_)) => pw.shifted(ptr_dy).pointer(),
+                    (None, Some(p)) => Some((p.x * ppp * k.0, p.y * ppp * k.1 + ptr_dy)),
+                }
             },
-            moved: i.pointer.delta() != egui::Vec2::ZERO,
-            clicked: i.pointer.primary_clicked() && !swallow && mine,
-            pressed: i.pointer.primary_pressed() && mine,
-            down: i.pointer.primary_down() && mine,
+            moved: if finger {
+                mine && ((tap && i.pointer.primary_clicked())
+                    || (!list_drag
+                        && i.pointer.primary_down()
+                        && i.pointer.is_decidedly_dragging()
+                        && i.pointer.delta() != egui::Vec2::ZERO))
+            } else {
+                i.pointer.delta() != egui::Vec2::ZERO
+            },
+            clicked: i.pointer.primary_clicked() && !swallow && mine && (!finger || tap),
+            pressed: i.pointer.primary_pressed() && mine && !list_drag,
+            down: i.pointer.primary_down() && mine && !list_drag,
             released: i.pointer.primary_released() && !swallow && mine,
             right_clicked: i.pointer.secondary_clicked() && mine,
             page: i.modifiers.ctrl || i.modifiers.alt,
@@ -16866,6 +17044,7 @@ impl App {
                         &mut sounds,
                         modern_ui.then_some(&mut view),
                         ctx.native_pixels_per_point().unwrap_or(1.0),
+                        ctx.content_rect().max.y * ctx.pixels_per_point() * self.ui_k.1,
                         #[cfg(target_os = "android")]
                         &mut field_ime,
                     );
@@ -17688,6 +17867,15 @@ impl App {
                             }
                             if let Some(s) = self.lobby_settings.as_mut() {
                                 s.tick();
+                                #[cfg(target_os = "android")]
+                                let taken = if !modern_title && !settings_new {
+                                    scrollbar::lobby_frame(lu, s, &input)
+                                } else {
+                                    None
+                                };
+                                #[cfg(not(target_os = "android"))]
+                                let taken: Option<UiInput> = None;
+                                let input = taken.as_ref().unwrap_or(&input);
                                 let mut closed = false;
                                 // The Enter that opened it is not its first key; modern: the Config panel has its keys and mouse.
                                 for ev in input.events.iter().filter(|_| !settings_new && !modern_title) {
@@ -19628,6 +19816,15 @@ impl App {
     fn frame_input(&mut self, gfx: &mut Gfx, dt: f32) -> egui::RawInput {
         self.window_upkeep(gfx);
         let mut raw = gfx.egui_state.take_egui_input(&gfx.window);
+        #[cfg(target_os = "android")]
+        {
+            // Keep the full rendering surface; only the UI's usable rectangle changes.
+            let ppp = gfx.egui_ctx.pixels_per_point().max(0.01);
+            let mut margin = raw.safe_area_insets.unwrap_or_default().0;
+            let height = gfx.window.inner_size().height as f32 / ppp;
+            margin.bottom = margin.bottom.max((android::ime_bottom() as f32 / ppp).min((height - 48.0).max(0.0)));
+            raw.safe_area_insets = Some(egui::SafeAreaInsets(margin));
+        }
         // egui-winit passes the texture limit in its first input only; lost, egui assumes 2048 and the modern atlases
         // (status_0@2x is 2184 wide) fail its debug check.
         raw.max_texture_side = Some(gfx.gpu.max_texture_2d as usize);
@@ -19655,6 +19852,10 @@ impl App {
         // The Controller window waiting for a button: the pad goes to it.
         let capture = matches!(&self.phase, Phase::World(w) if w.padcfg.open && w.padcfg.listening.is_some());
         let ctx = gamepad::Ctx { menu, palette, tabs, field, keyboard, party_cursor, capture };
+        let virtual_buttons = match &mut self.phase {
+            Phase::World(w) => lua::input::virtual_pad_buttons(w),
+            _ => Vec::new(),
+        };
         let phase = &mut self.phase;
         let mut to_mods = |b: &[u8], a: [f32; 6], on: bool| match phase {
             Phase::World(w) => lua::input::pad_filter(w, b, a, on),
@@ -19662,7 +19863,7 @@ impl App {
         };
         #[cfg(windows)]
         self.gamepad.set_window(&gfx.window);
-        let pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
+        let pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &virtual_buttons, &mut to_mods);
         // FUN_10007ae0: the frame's rumble, from the world only (the creator's foley tracks carry none).
         let sum = if let Phase::World(w) = &self.phase { rumble_sum(w) } else { 0 };
         self.gamepad.rumble(&self.cfg, gfx.window.has_focus(), sum, dt);
@@ -20016,8 +20217,41 @@ impl App {
             });
         }
         #[cfg(target_os = "android")]
-        if matches!(&self.phase, Phase::World(_)) {
-            platform.ime = None;
+        if let Phase::World(w) = &self.phase {
+            let target = world_ime_target(w);
+            let hint = self.modern.as_ref().and_then(|m| m.world_ime.take());
+            let (ppp, k) = (ctx.pixels_per_point(), self.ui_k);
+            let chat_caret = if w.modern {
+                self.modern.as_ref().and_then(|m| m.ime_caret.take())
+            } else {
+                w.ime_at.take().map(|r| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(r[0] / k.0 / ppp, r[1] / k.1 / ppp),
+                        egui::vec2(r[2] / k.0 / ppp, r[3] / k.1 / ppp),
+                    )
+                })
+            };
+            let caret = match target {
+                Some(android_ime::Target::Chat) => chat_caret,
+                Some(android_ime::Target::Menu) => hint.as_ref().map(|h| h.rect),
+                None => None,
+            };
+            if w.swkbd.is_some() || w.ui_hidden || w.downloading.is_some() {
+                // The game's own keyboard remains a manual fallback; never open both.
+                platform.ime = None;
+            } else if platform.ime.is_none() {
+                platform.ime = android_ime::output(target, caret, ctx.content_rect());
+            }
+            // Android can dismiss its keyboard independently of egui's allowed-state cache.
+            // Re-tapping a real field explicitly requests show again without resetting composition.
+            let retap = hint.as_ref().is_some_and(|h| h.retap)
+                || (!w.modern
+                    && target.is_some()
+                    && self.touch_pointer.tapped()
+                    && ctx.input(|i| i.pointer.primary_clicked()));
+            if target.is_some() && platform.ime.is_some() && gfx.egui_state.allow_ime() && retap {
+                gfx.window.set_ime_allowed(true);
+            }
         }
         // The open chat line takes an IME (ours): its caret places the candidate window; closed, the IME is off.
         #[cfg(not(target_os = "android"))]
@@ -20464,8 +20698,13 @@ impl App {
             use mousecur::{AUTOSCROLL, CAMERA_DRAG, MOVE_DRAG, SCROLL_DRAG};
             let dragging = matches!(self.mouse.kind, SCROLL_DRAG | MOVE_DRAG | CAMERA_DRAG | AUTOSCROLL)
                 || lu.bar_hold.as_ref().is_some_and(|h| h.dragging());
+            #[cfg(target_os = "android")]
+            let finger = self.touch_pointer.is_touch();
+            #[cfg(not(target_os = "android"))]
+            let finger = false;
             if let Some(at) = lu.take_focus_warp()
                 && !dragging
+                && !finger
             {
                 let k = self.ui_k;
                 let mouse = self.last_cursor.map(|(x, y)| (x as f32 * k.0, y as f32 * k.1 + dy));
@@ -22831,6 +23070,10 @@ impl ApplicationHandler for App {
             _ => {}
         }
         #[cfg(target_os = "android")]
+        if matches!(&event, WindowEvent::Focused(false)) {
+            self.android_cancel_touch();
+        }
+        #[cfg(target_os = "android")]
         if self.android_system_back(&event) {
             return;
         }
@@ -22862,9 +23105,18 @@ impl ApplicationHandler for App {
         if pointer_first
             && self.opening.is_none()
             && let Phase::World(w) = &mut self.phase
-            && lua::input::window_event(w, &event)
         {
-            return;
+            if let WindowEvent::Touch(touch) = &event
+                && touch.phase == TouchPhase::Started
+            {
+                let ppp = gfx.egui_ctx.pixels_per_point().max(0.01);
+                let pos = egui::pos2(touch.location.x as f32 / ppp, touch.location.y as f32 / ppp);
+                let over_ui = gfx.egui_ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background);
+                lua::input::set_over_ui(w, over_ui);
+            }
+            if lua::input::window_event(w, &event) {
+                return;
+            }
         }
         match event {
             // Retail takes Close off its window menu (RemoveMenu SC_CLOSE). Ours logs out first in the world
@@ -23026,6 +23278,13 @@ impl ApplicationHandler for App {
             #[cfg(target_os = "android")]
             WindowEvent::Touch(touch) => self.android_touch(touch),
             WindowEvent::CursorMoved { position, .. } => {
+                #[cfg(target_os = "android")]
+                {
+                    if self.touch_pointer.active() {
+                        return;
+                    }
+                    self.touch_pointer.mouse();
+                }
                 self.pointer_moved((position.x, position.y));
                 // FUN_100016c0: window-message motion shows the cursor only past 2 px (not while a look drag holds it).
                 if self.look_grab.is_none()
@@ -23459,6 +23718,8 @@ fn submit_ui_frame(
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod android_ime;
 #[cfg(target_os = "android")]
 pub(crate) use android::{
     android_activity_ptr, android_block_reentry, android_event_loop_running, android_resume_after_activity,

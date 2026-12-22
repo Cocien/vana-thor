@@ -1,4 +1,4 @@
--- Three edge windows (move, cam, buttons) plus an always-on-top Cancel button over menus. Canvas input works on Android.
+-- Dual touch sticks (floating in field or edge-docked) with context-aware menu navigation. Canvas input works on Android.
 
 local keys = require("src.keys")
 local panel = require("src.panel")
@@ -17,22 +17,17 @@ local WINS = {
     draw = panel.draw_move, hit = panel.hit_stick },
   { id = "touch_cam", zone = "cam", title = "Cam", geo = function() return panel.geo_stick("cam") end,
     draw = panel.draw_cam, hit = panel.hit_stick },
-  { id = "touch_btns", zone = "btns", title = "Keys", geo = panel.geo_btns, draw = panel.draw_btns,
-    hit = panel.hit_btns },
 }
 
 local sticks = {
-  move = { drag = false, finger = nil, kx = 0, ky = 0, x = 0, y = 0 },
-  cam = { drag = false, finger = nil, kx = 0, ky = 0, x = 0, y = 0 },
+  move = { drag = false, finger = nil, float = nil, kx = 0, ky = 0, x = 0, y = 0 },
+  cam = { drag = false, finger = nil, float = nil, kx = 0, ky = 0, x = 0, y = 0 },
 }
 local mouse_stick
 local window_sig
 local hidden_panels = {} -- ui.native piece -> true while we hid it
-local top_rects = nil
-local top_pressed = false
-local top_fingers = {}
-local btn_fingers = {}
-local top_sig = nil
+local last_mode = nil
+local float_drawn = {}
 
 local HIDES = {
   { setting = "hide_party", piece = "party" },
@@ -64,79 +59,100 @@ local function touch_active()
   return settings.get("on") and game.player() and game.player().name ~= ""
 end
 
-local TOP_LABELS = { "Accept", "Cancel", "Menu" }
-
-local function clear_top_keys()
-  if top_sig ~= nil then
-    for i = 1, 3 do
-      hud.remove("tc_key_bg_" .. i)
-      hud.remove("tc_key_lbl_" .. i)
-    end
-    top_sig = nil
-    top_rects = nil
-    top_pressed = false
-  end
+local function floating_enabled()
+  local v = settings.get("floating_sticks")
+  return v == nil or v == true
 end
 
-local function sync_top_keys()
-  local pos = settings.get("top_keys") or "Follow Keys"
-  if not touch_active() or pos == "Off" then
-    clear_top_keys()
-    return
-  end
-  local g = panel.geo_btns()
-  local b = pos == "Follow Keys" and ui.bounds("touch_btns", CANVAS) or nil
-  local rects = {}
-  local text_size
-  if b then
-    local s = b.scale or (g.w > 0 and (b.w / g.w) or 1)
-    local bw = math.floor(g.btn * s + 0.5)
-    text_size = (g.btn / (54 * g.u)) * s
-    for i = 1, 3 do
-      local bx = math.floor(b.x + (g.tray.x + (i - 1) * (g.btn + g.gap)) * s + 0.5)
-      local by = math.floor(b.y + g.tray.y * s + 0.5)
-      rects[i] = { x = bx, y = by, w = bw, h = bw }
-    end
-  else
-    local win = client and client.window and client.window()
-    if not win or not win.w or not win.h then return end
-    local sc = panel_scale("btns") / 100
-    local pad, gap = 12, math.floor(8 * sc + 0.5)
-    local bw = math.floor(66 * sc + 0.5)
-    local bh = math.floor(34 * sc + 0.5)
-    local total_w = 3 * bw + 2 * gap
-    local left = (pos == "Top Left" or pos == "Bottom Left")
-    local top = (pos == "Top Left" or pos == "Top Right" or pos == "Follow Keys")
-    local x0 = left and pad or (win.w - total_w - pad)
-    local y0 = top and pad or (win.h - bh - pad)
-    text_size = sc
-    for i = 1, 3 do
-      rects[i] = { x = x0 + (i - 1) * (bw + gap), y = y0, w = bw, h = bh }
+local function context()
+  if not touch_active() or input.typing() then return "typing" end
+  local open = {}
+  local any_win = false
+  if ui.native and ui.native.windows then
+    for _, w in ipairs(ui.native.windows() or {}) do
+      open[w] = true
+      if w ~= "prompt" then any_win = true end
     end
   end
-  local lite = settings.get("lite") and "1" or "0"
-  local sig = ("%d:%d:%d:%d:%d:%s"):format(rects[1].x, rects[1].y, rects[1].w, rects[1].h, rects[3].x, lite)
-  top_rects = rects
-  if top_sig == sig then return end
-  top_sig = sig
-  local bg = lite == "1" and { 20, 24, 34, 90 } or { 32, 38, 54, 235 }
-  for i = 1, 3 do
-    local r = rects[i]
-    hud.rect("tc_key_bg_" .. i, {
-      x = r.x, y = r.y, w = r.w, h = r.h,
-      round = 5,
-      colour = bg,
-      top = true,
-    })
-    hud.text("tc_key_lbl_" .. i, {
-      x = r.x + r.w / 2, y = r.y + r.h * 0.26,
-      text = TOP_LABELS[i],
-      align = "center",
-      size = text_size,
-      colour = { 240, 238, 230, 255 },
-      shadow = true,
-      top = true,
-    })
+  if open.prompt then return "field" end
+  if open["mod window"] or open.config or open.settings or open.map
+      or open.auction or open.shop or open.trade or open.post then
+    return "typing"
+  end
+  if any_win
+      or (ui.native and ui.native.menu_open and ui.native.menu_open())
+      or (ui.native and ui.native.list and ui.native.list() ~= nil) then
+    return "menu"
+  end
+  return "field"
+end
+
+local function protected_rects()
+  local out = {}
+  local function add(r)
+    if r and r.x and r.y and r.w and r.h and r.w > 0 and r.h > 0 then
+      out[#out + 1] = { x = math.floor(r.x), y = math.floor(r.y), w = math.ceil(r.w), h = math.ceil(r.h) }
+    end
+  end
+  if ui.native and ui.native.panels then
+    for _, p in ipairs(ui.native.panels() or {}) do
+      if p.shown then add(p) end
+    end
+  end
+  if ui.native and ui.native.rect then
+    local chat = ui.native.rect("chat")
+    if chat and chat.shown then add(chat.room or chat) end
+  end
+  if mods and mods.call then
+    for _, spec in ipairs({ { "mobile-ui", 12 }, { "mobile-hotbar", 24 } }) do
+      local ok, regions = pcall(mods.call, spec[1], "touch_regions")
+      if ok and type(regions) == "table" then
+        for i, r in ipairs(regions) do
+          if i > spec[2] then break end
+          add(r)
+        end
+      end
+    end
+  end
+  return out
+end
+
+local function clear_floating()
+  for id in pairs(float_drawn) do hud.remove(id) end
+  float_drawn = {}
+end
+
+local function draw_floating()
+  local old = float_drawn
+  float_drawn = {}
+  local lite = settings.get("lite")
+  local line = { 167, 190, 218, 170 }
+  local bg = { 22, 30, 44, 150 }
+  for _, z in ipairs({ "move", "cam" }) do
+    local st = sticks[z]
+    local r = st.float
+    if r then
+      local id = "tc_float_" .. z
+      float_drawn[id] = true
+      hud.rect(id, {
+        x = r.x, y = r.y, w = r.w, h = r.h, round = r.r,
+        colour = lite and line or bg,
+        line = lite and 2 or nil,
+        top = true,
+      })
+      local kr = r.r * 0.24
+      local kx = r.cx + st.x * r.r * 0.70
+      local ky = r.cy + st.y * r.r * 0.70
+      float_drawn[id .. "_knob"] = true
+      hud.rect(id .. "_knob", {
+        x = kx - kr, y = ky - kr, w = 2 * kr, h = 2 * kr, round = kr,
+        colour = { 208, 221, 237, 200 },
+        top = true,
+      })
+    end
+  end
+  for id in pairs(old) do
+    if not float_drawn[id] then hud.remove(id) end
   end
 end
 
@@ -148,8 +164,7 @@ local function refresh_all()
   for _, w in ipairs(WINS) do
     if touch_active() and ui.is_open(w.id) then
       local lite = settings.get("lite")
-      local draw = w.zone == "btns" and w.draw(lite) or w.draw(sticks, lite)
-      ui.update(w.id, CANVAS, { draw = draw })
+      ui.update(w.id, CANVAS, { draw = w.draw(sticks, lite) })
     end
   end
 end
@@ -166,6 +181,7 @@ local function snap_stick(zone)
   local st = sticks[zone]
   st.drag = false
   st.finger = nil
+  st.float = nil
   st.kx, st.ky, st.x, st.y = 0, 0, 0, 0
 end
 
@@ -180,8 +196,6 @@ local function clear_sticks()
     snap_stick(z)
   end
   mouse_stick = nil
-  top_fingers = {}
-  btn_fingers = {}
 end
 
 local function stick_zone(zone, g, x, y)
@@ -200,12 +214,6 @@ local function on_pointer(win, e, lx, ly)
   local g = win.geo()
   local hit = win.hit(g, lx, ly)
   local zone = win.zone
-
-  if zone == "btns" and hit and hit.zone == "btn" and e.kind == "click" and e.button == "left" then
-    local map = { keys.accept, keys.cancel, keys.menu }
-    input.press(map[hit.index])
-    return
-  end
 
   if (zone == "move" or zone == "cam") and hit and hit.mode == "stick" and (e.kind == "drag_start" or e.kind == "drag") then
     if not mouse_stick and not sticks[zone].finger then
@@ -229,8 +237,7 @@ end
 local function refresh_one(win)
   if not touch_active() or not ui.is_open(win.id) then return end
   local lite = settings.get("lite")
-  local draw = win.zone == "btns" and win.draw(lite) or win.draw(sticks, lite)
-  ui.update(win.id, CANVAS, { draw = draw })
+  ui.update(win.id, CANVAS, { draw = win.draw(sticks, lite) })
 end
 
 local function window_frame(win)
@@ -258,16 +265,22 @@ local function define_window(win)
   refresh_one(win)
 end
 
-local function ensure_windows()
-  if not touch_active() then
+local function ensure_windows(mode)
+  if not touch_active() or mode == "typing" or mode == "menu" then
     for _, w in ipairs(WINS) do
       if ui.is_open(w.id) then ui.close(w.id) end
     end
     window_sig = nil
     return
   end
+  local hide_sticks = mode == "field" and floating_enabled()
   for _, w in ipairs(WINS) do
-    define_window(w)
+    if hide_sticks and (w.zone == "move" or w.zone == "cam") then
+      if ui.is_open(w.id) then ui.close(w.id) end
+      if window_sig then window_sig[w.id] = nil end
+    else
+      define_window(w)
+    end
   end
 end
 
@@ -305,29 +318,16 @@ end
 
 if input.on_touch then
   input.on_touch(function(e)
+    if (e.blocked or e.over_ui) and e.kind == "start" then return false end
     if not touch_active() then return false end
-    local key_map = { keys.accept, keys.cancel, keys.menu }
+    local mode = context()
+    if mode == "typing" or mode == "menu" then return false end
     if e.kind == "start" then
-      if top_rects then
-        for i = 1, 3 do
-          local r = top_rects[i]
-          if e.x >= r.x and e.x <= r.x + r.w and e.y >= r.y and e.y <= r.y + r.h then
-            top_fingers[e.id] = true
-            input.press(key_map[i])
-            return true
-          end
-        end
-      end
       for _, win in ipairs(WINS) do
         local g, lx, ly = canvas_local(win, e.x, e.y, true)
         if g then
           local hit = win.hit(g, lx, ly)
-          if win.zone == "btns" and hit and hit.zone == "btn" then
-            btn_fingers[e.id] = true
-            input.press(key_map[hit.index])
-            return true
-          elseif (win.zone == "move" or win.zone == "cam") and hit and hit.mode == "stick"
-              and not sticks[win.zone].finger then
+          if hit and hit.mode == "stick" and not sticks[win.zone].finger then
             sticks[win.zone].finger = e.id
             sticks[win.zone].drag = true
             stick_zone(win.zone, g, lx, ly)
@@ -336,31 +336,52 @@ if input.on_touch then
           end
         end
       end
+      if mode == "field" and floating_enabled() and not panel.blocked(protected_rects(), e.x, e.y) then
+        local scr = hud.screen()
+        local w, h = scr.width or 0, scr.height or 0
+        if (w <= 0 or h <= 0) and client and client.window then
+          local cw = client.window()
+          if cw then w, h = cw.w or 0, cw.h or 0 end
+        end
+        local zone = e.x < w / 2 and "move" or "cam"
+        local st = sticks[zone]
+        if not st.finger then
+          local r = panel.floating_stick(w, h, zone, e.x, e.y, panel_scale(zone) / 100)
+          if r then
+            st.finger = e.id
+            st.drag = true
+            st.float = r
+            st.kx, st.ky, st.x, st.y = 0, 0, 0, 0
+            draw_floating()
+            return true
+          end
+        end
+      end
       return false
     elseif e.kind == "move" then
       local win = stick_by_finger(e.id)
       if win then
-        local g, lx, ly = canvas_local(win, e.x, e.y, false)
-        if g then
-          stick_zone(win.zone, g, lx, ly)
-          refresh_all()
+        local st = sticks[win.zone]
+        if st.float then
+          st.x, st.y = panel.vector(st.float, e.x, e.y)
+          st.kx, st.ky = st.x, st.y
+          draw_floating()
+        else
+          local g, lx, ly = canvas_local(win, e.x, e.y, false)
+          if g then
+            stick_zone(win.zone, g, lx, ly)
+            refresh_all()
+          end
         end
         return true
       end
-      return top_fingers[e.id] == true or btn_fingers[e.id] == true
+      return false
     elseif e.kind == "end" or e.kind == "cancel" then
       local win = stick_by_finger(e.id)
       if win then
+        local was_float = sticks[win.zone].float ~= nil
         snap_stick(win.zone)
-        refresh_all()
-        return true
-      end
-      if top_fingers[e.id] then
-        top_fingers[e.id] = nil
-        return true
-      end
-      if btn_fingers[e.id] then
-        btn_fingers[e.id] = nil
+        if was_float then draw_floating() else refresh_all() end
         return true
       end
       return false
@@ -369,69 +390,69 @@ if input.on_touch then
 end
 
 input.on_mouse(function(e)
-  if top_rects and touch_active() then
-    if e.kind == "down" and (e.button == "left" or e.button == nil) then
-      local key_map = { keys.accept, keys.cancel, keys.menu }
-      for i = 1, 3 do
-        local r = top_rects[i]
-        if e.x >= r.x and e.x <= r.x + r.w and e.y >= r.y and e.y <= r.y + r.h then
-          top_pressed = true
-          input.press(key_map[i])
-          return true
-        end
-      end
-    elseif e.kind == "up" and top_pressed and (e.button == "left" or e.button == nil) then
-      top_pressed = false
-      return true
-    end
-  end
   if mouse_stick and e.kind == "up" and (e.button == "left" or e.button == nil) then
     snap_sticks()
   end
 end)
 
-events.on("frame", function()
+events.on("frame", function(dt)
   sync_hides()
-  sync_top_keys()
-  if not touch_active() then
+  local mode = context()
+  if mode ~= last_mode then
     keys.clear_all()
     clear_sticks()
-    ensure_windows()
+    clear_floating()
+    last_mode = mode
+  end
+  if mode == "typing" or mode == "menu" then
+    ensure_windows(mode)
     return
   end
-  ensure_windows()
-  if sticks.move.drag or sticks.cam.drag then refresh_all() end
-  if not any_open() or input.typing() then
+  ensure_windows(mode)
+  if sticks.move.drag or sticks.cam.drag then
+    refresh_all()
+    if sticks.move.float or sticks.cam.float then draw_floating() end
+  end
+  if not any_open() and not (mode == "field" and floating_enabled()) then
     keys.clear_all()
     return
   end
   local d = dead()
-  keys.apply(keys.move, sticks.move.x, sticks.move.y, d)
-  keys.apply(keys.cam, sticks.cam.x, sticks.cam.y, d)
+  if mode == "menu" then
+    keys.clear_move()
+    keys.navigate(sticks.cam.x, sticks.cam.y, d, dt)
+  else
+    keys.reset_nav()
+    keys.apply(keys.move, sticks.move.x, sticks.move.y, d)
+    keys.apply(keys.cam, sticks.cam.x, sticks.cam.y, d)
+  end
 end)
 
 events.on("settings_changed", function()
   window_sig = nil
+  clear_sticks()
+  clear_floating()
   sync_hides()
-  sync_top_keys()
-  ensure_windows()
+  ensure_windows(context())
 end)
 
 events.on("login", function()
   window_sig = nil
+  last_mode = nil
 end)
 
 events.on("logout", function()
   keys.clear_all()
   clear_sticks()
-  clear_top_keys()
+  clear_floating()
   for _, w in ipairs(WINS) do ui.close(w.id) end
   window_sig = nil
+  last_mode = nil
 end)
 
 events.on("unload", function()
   keys.clear_all()
   clear_hides()
-  clear_top_keys()
+  clear_floating()
   for _, w in ipairs(WINS) do ui.close(w.id) end
 end)

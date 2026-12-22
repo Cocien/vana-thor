@@ -571,6 +571,8 @@ pub struct Config {
     /// The monitor full screen and borderless go on, by its name (empty = the first). Not retail: Wayland can't
     /// tell which monitor is the main one.
     pub monitor: String,
+    /// Whether the Android default frame limit migration has already been applied.
+    pub android_fps_migrated: bool,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
@@ -593,6 +595,12 @@ pub struct Config {
     pub modern_scale: u32,
     /// How opaque the modern windows' backgrounds are (0.1 ..= 1).
     pub modern_opacity: f32,
+    /// Optional Android HUD corner arrangement, independent of saved manual positions.
+    pub android_auto_hud: bool,
+    /// One-time migration of the previous default panel opacity.
+    pub android_readability_migrated: bool,
+    /// Separate migration for the physical-pixel phone scale (old values compensated desktop DPI).
+    pub android_readable_scale_migrated: bool,
     /// The modern UI's theme by name (assets/modern/themes, or a folder in the themes folder on disk).
     pub modern_theme: String,
     pub modern_places: std::collections::BTreeMap<String, ModernLayout>,
@@ -676,6 +684,143 @@ impl Default for ModernModes {
             pinned: Vec::new(),
             fades: true,
         }
+    }
+}
+
+/// A portable UI-only snapshot, never the full config (which contains login and trust data).
+#[cfg(any(target_os = "android", test))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UiBackup {
+    version: u32,
+    modern_scale: u32,
+    modern_opacity: f32,
+    android_auto_hud: bool,
+    modern_theme: String,
+    modern_places: std::collections::BTreeMap<String, ModernLayout>,
+    modern_chat_font: f32,
+    modern_folded: std::collections::BTreeMap<String, bool>,
+    modern_chat_hidden: Vec<String>,
+    modern_modes: ModernModes,
+    window_opacity: std::collections::BTreeMap<String, f32>,
+    modern_fav_strip: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl UiBackup {
+    fn capture(c: &Config) -> Self {
+        Self {
+            version: 1,
+            modern_scale: c.modern_scale,
+            modern_opacity: c.modern_opacity,
+            android_auto_hud: c.android_auto_hud,
+            modern_theme: c.modern_theme.clone(),
+            modern_places: c.modern_places.clone(),
+            modern_chat_font: c.modern_chat_font,
+            modern_folded: c.modern_folded.clone(),
+            modern_chat_hidden: c.modern_chat_hidden.clone(),
+            modern_modes: c.modern_modes.clone(),
+            window_opacity: c.window_opacity.clone(),
+            modern_fav_strip: c.modern_fav_strip,
+        }
+    }
+
+    fn restore(self, c: &mut Config) -> Result<()> {
+        anyhow::ensure!(self.version == 1, "unsupported UI backup version");
+        anyhow::ensure!((MODERN_SCALE.0..=MODERN_SCALE.1).contains(&self.modern_scale), "invalid interface size");
+        anyhow::ensure!((0.1..=1.0).contains(&self.modern_opacity), "invalid interface opacity");
+        anyhow::ensure!((8.0..=48.0).contains(&self.modern_chat_font), "invalid chat font size");
+        c.modern_scale = self.modern_scale;
+        c.modern_opacity = self.modern_opacity;
+        c.android_auto_hud = self.android_auto_hud;
+        c.modern_theme = self.modern_theme;
+        c.modern_places = self.modern_places;
+        c.modern_chat_font = self.modern_chat_font;
+        c.modern_folded = self.modern_folded;
+        c.modern_chat_hidden = self.modern_chat_hidden;
+        c.modern_modes = self.modern_modes;
+        c.window_opacity = self.window_opacity;
+        c.modern_fav_strip = self.modern_fav_strip;
+        c.modern_ui = true;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Config {
+    /// Explicit recovery requests from shared storage, read before any game window is created.
+    fn android_ui_action(&mut self) -> Result<()> {
+        let Some(dir) = downloads_dir() else { return Ok(()) };
+        let request = dir.join("vana-ui-action.txt");
+        let action = match std::fs::read_to_string(&request) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let backup = dir.join("vana-ui-backup.json");
+        match action.trim() {
+            "reset" => {
+                let mut candidate = self.clone();
+                UiBackup::capture(&Self::default()).restore(&mut candidate)?;
+                candidate.save()?;
+                *self = candidate;
+            }
+            "export" => {
+                let tmp = backup.with_extension("json.tmp");
+                std::fs::write(&tmp, serde_json::to_vec_pretty(&UiBackup::capture(self))?)?;
+                std::fs::rename(tmp, &backup)?;
+            }
+            "restore" => {
+                anyhow::ensure!(std::fs::metadata(&backup)?.len() <= 2 * 1024 * 1024, "UI backup too large");
+                let snapshot: UiBackup = serde_json::from_slice(&std::fs::read(&backup)?)?;
+                let mut candidate = self.clone();
+                snapshot.restore(&mut candidate)?;
+                candidate.save()?;
+                *self = candidate;
+            }
+            _ => anyhow::bail!("unknown UI action: use reset, export or restore"),
+        }
+        std::fs::remove_file(request)?;
+        log::info!("Android UI recovery: {} completed", action.trim());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod android_ui_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_preserves_account_and_game_data() {
+        let mut c = Config::default();
+        c.modern_ui = false;
+        c.modern_scale = 100;
+        c.username = "test-user".into();
+        c.saved_password = "test-secret".into();
+        c.trust_token = "test-token".into();
+        c.game_dir = PathBuf::from("/test/game");
+        let before = serde_json::to_string(&UiBackup::capture(&c)).unwrap();
+        assert!(!before.contains("test-secret"));
+        assert!(!before.contains("test-user"));
+        assert!(!before.contains("test-token"));
+        UiBackup::capture(&Config::default()).restore(&mut c).unwrap();
+        assert!(c.modern_ui);
+        assert_eq!(c.modern_scale, Config::default().modern_scale);
+        assert_eq!(c.username, "test-user");
+        assert_eq!(c.saved_password, "test-secret");
+        assert_eq!(c.trust_token, "test-token");
+        assert_eq!(c.game_dir, PathBuf::from("/test/game"));
+        serde_json::from_str::<UiBackup>(&before).unwrap().restore(&mut c).unwrap();
+        assert_eq!(c.modern_scale, 100);
+    }
+
+    #[test]
+    fn invalid_ui_backup_does_not_change_config() {
+        let mut c = Config::default();
+        let mut backup = UiBackup::capture(&c);
+        backup.modern_scale = 0;
+        assert!(backup.restore(&mut c).is_err());
+        assert_eq!(c.modern_scale, Config::default().modern_scale);
     }
 }
 
@@ -939,7 +1084,7 @@ impl Default for Config {
             irc_port: 51240,
             client_version: "30261006_0".into(),
             audio_device: String::new(),
-            frame_limit: 300,
+            frame_limit: if cfg!(target_os = "android") { 60 } else { 300 },
             anisotropy: 16,
             antialias: 0,
             grading: 0,
@@ -981,7 +1126,10 @@ impl Default for Config {
             modern_ui: cfg!(target_os = "android"),
             automatic_updates: true,
             modern_scale: 60,
-            modern_opacity: 0.85,
+            modern_opacity: if cfg!(target_os = "android") { 0.94 } else { 0.85 },
+            android_auto_hud: false,
+            android_readability_migrated: false,
+            android_readable_scale_migrated: false,
             modern_theme: DEFAULT_THEME.into(),
             modern_places: Default::default(),
             modern_chat_font: 15.0,
@@ -1010,6 +1158,7 @@ impl Default for Config {
             tool: Default::default(),
             retail_aspect: false,
             monitor: String::new(),
+            android_fps_migrated: true,
             gpu: String::new(),
             software_gpu_seen: false,
             first_start: false,
@@ -1043,14 +1192,20 @@ impl Config {
 
     pub fn load() -> Self {
         let path = config_path();
+        let mut _safe_to_write = false;
         let mut c: Self = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-                // Copied aside first, so the save that follows can't lose it.
-                let aside = path.with_extension("json.bad");
-                log::error!("{}: {e}; copied to {} and the defaults used", path.display(), aside.display());
-                let _ = std::fs::copy(&path, &aside);
-                Self::default()
-            }),
+            Ok(b) => serde_json::from_slice(&b)
+                .map(|c| {
+                    _safe_to_write = true;
+                    c
+                })
+                .unwrap_or_else(|e| {
+                    // Copied aside first, so the save that follows can't lose it.
+                    let aside = path.with_extension("json.bad");
+                    log::error!("{}: {e}; copied to {} and the defaults used", path.display(), aside.display());
+                    let _ = std::fs::copy(&path, &aside);
+                    Self::default()
+                }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self { first_start: true, ..Self::default() },
             // There but unreadable: not a first start, so nothing saves over it unprompted.
             Err(e) => {
@@ -1070,7 +1225,46 @@ impl Config {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
         }
         #[cfg(target_os = "android")]
-        Self::migrate_android_paths(&mut c);
+        {
+            Self::migrate_android_paths(&mut c);
+            let recovered = !c.modern_ui;
+            c.modern_ui = true;
+            let migrate_fps = !c.android_fps_migrated;
+            if migrate_fps {
+                if c.frame_limit == 300 {
+                    c.frame_limit = 60;
+                }
+                c.android_fps_migrated = true;
+            }
+            let migrate_readability = !c.android_readability_migrated;
+            if migrate_readability {
+                if (c.modern_opacity - 0.85).abs() < 0.001 {
+                    c.modern_opacity = 0.94;
+                }
+                c.android_readability_migrated = true;
+            }
+            let migrate_scale = !c.android_readable_scale_migrated;
+            if migrate_scale {
+                // Older Android installs commonly started at 20-40% due to desktop DPI compensation.
+                // Preserve larger user choices and leave the slider fully adjustable after migration.
+                c.modern_scale = c.modern_scale.max(60);
+                c.modern_chat_font = c.modern_chat_font.max(22.0);
+                c.android_readable_scale_migrated = true;
+            }
+            if _safe_to_write && !is_copy() {
+                if recovered || migrate_fps || migrate_readability || migrate_scale {
+                    if recovered {
+                        log::info!("Android UI recovery: restored Modern interface");
+                    }
+                    if let Err(e) = c.save() {
+                        log::warn!("Android UI recovery: {e:#}");
+                    }
+                }
+                if let Err(e) = c.android_ui_action() {
+                    log::warn!("Android UI recovery: {e:#}");
+                }
+            }
+        }
         c
     }
 

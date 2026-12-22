@@ -124,7 +124,7 @@ fn zone_msg(hit: u8) -> Option<Msg> {
 
 /// One frame for last frame's bars: the press, the key repeat (past 16 ticks, then every 2) and the drag, then the
 /// wheel. Returns the input with the press taken off when the pointer was on a bar.
-pub fn frame(gu: &mut GameUi, w: &mut World, input: &UiInput) -> Option<UiInput> {
+fn frame_input(gu: &mut GameUi, input: &UiInput) -> (Vec<Site>, Vec<(Owner, Msg)>, Option<UiInput>) {
     let mut sites = std::mem::take(&mut gu.bars);
     focus(&mut sites);
     let held = gu.bar_hold.map(|h| h.owner);
@@ -171,17 +171,9 @@ pub fn frame(gu: &mut GameUi, w: &mut World, input: &UiInput) -> Option<UiInput>
         let m = if input.wheel > 0 { Msg::Up } else { Msg::Down };
         msgs.extend(std::iter::repeat_n((s.owner, m), input.wheel.unsigned_abs() as usize));
     }
-    for (owner, m) in msgs {
-        let bar = sites.iter().find(|s| s.owner == owner).map_or((0, 0, 0), |s| s.bar);
-        if dispatch(w, owner, m, bar) {
-            w.sounds.push(crate::audio::Ui::Cursor as u32);
-        }
-    }
-    // The bar holds the mouse: the windows under it see neither the press nor the pointer (no hover moving the hand
-    // during a drag).
     let grabbed =
         on.is_some() || gu.bar_hold.is_some() || (input.released && sites.iter().any(|s| Some(s.owner) == held));
-    grabbed.then(|| UiInput {
+    let taken = grabbed.then(|| UiInput {
         pointer: None,
         moved: false,
         pressed: false,
@@ -189,7 +181,79 @@ pub fn frame(gu: &mut GameUi, w: &mut World, input: &UiInput) -> Option<UiInput>
         released: false,
         events: input.events.clone(),
         ..*input
-    })
+    });
+    (sites, msgs, taken)
+}
+
+pub fn frame(gu: &mut GameUi, w: &mut World, input: &UiInput) -> Option<UiInput> {
+    let (sites, msgs, taken) = frame_input(gu, input);
+    for (owner, m) in msgs {
+        let bar = sites.iter().find(|s| s.owner == owner).map_or((0, 0, 0), |s| s.bar);
+        if dispatch(w, owner, m, bar) {
+            w.sounds.push(crate::audio::Ui::Cursor as u32);
+        }
+    }
+    taken
+}
+
+/// The title-screen settings use the very same bar logic as the in-world settings.
+#[cfg(target_os = "android")]
+pub(super) fn lobby_frame(gu: &mut GameUi, s: &mut super::settings::SettingsUi, input: &UiInput) -> Option<UiInput> {
+    let (_, msgs, taken) = frame_input(gu, input);
+    for (owner, msg) in msgs {
+        if owner == Owner::Settings {
+            s.bar(msg);
+        }
+    }
+    taken
+}
+
+/// Find a focused scrollable list from its actual bar and the drawn focus row.
+/// Settings have a fixed known page width; never capture unrelated parts of the screen.
+#[cfg(any(target_os = "android", test))]
+pub(super) fn touch_site(sites: &[Site], row: Option<[f32; 4]>, p: (f32, f32)) -> Option<Site> {
+    let mut sites = sites.to_vec();
+    focus(&mut sites);
+    let s = *sites.first()?;
+    let [x, y, h] = s.rect;
+    let (total, visible, _) = s.bar;
+    if total <= visible || visible == 0 || p.1 < y || p.1 >= y + h || p.0 >= x {
+        return None;
+    }
+    let left = if s.owner == Owner::Settings {
+        x - (super::settings::W - 12.0)
+    } else {
+        let [rx, ry, _, rh] = row?;
+        if ry >= y + h || ry + rh <= y || rx >= x {
+            return None;
+        }
+        rx
+    };
+    (p.0 >= left).then_some(s)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(super) struct Swipe {
+    owner: Owner,
+    pitch: f64,
+    rows: super::touch_gesture::Rows,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Swipe {
+    pub fn new(site: Site) -> Self {
+        Self { owner: site.owner, pitch: site.rect[2] as f64 / site.bar.1.max(1) as f64, rows: Default::default() }
+    }
+
+    pub fn still_focused(&self, sites: &[Site]) -> bool {
+        let mut sites = sites.to_vec();
+        focus(&mut sites);
+        sites.first().is_some_and(|s| s.owner == self.owner && s.bar.0 > s.bar.1)
+    }
+
+    pub fn travel(&mut self, dy: f64) -> f32 {
+        self.rows.push(dy, self.pitch)
+    }
 }
 
 /// The settings screen holds the keys over the lists left open under it: while it is up only it, and an event's
@@ -413,5 +477,26 @@ mod tests {
         let mut sites = vec![site(Owner::Items), site(Owner::Config)];
         focus(&mut sites);
         assert_eq!(sites.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod touch_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn classic_touch_captures_body_not_scrollbar_or_other_window() {
+        let site = Site { owner: Owner::Items, rect: [300.0, 30.0, 100.0], bar: (40, 5, 0) };
+        let row = Some([100.0, 50.0, 180.0, 20.0]);
+        assert!(touch_site(&[site], row, (120.0, 80.0)).is_some());
+        assert!(touch_site(&[site], row, (303.0, 80.0)).is_none());
+        assert!(touch_site(&[site], row, (20.0, 80.0)).is_none());
+        let mut swipe = Swipe::new(site);
+        assert_eq!(swipe.travel(-41.0), -2.0);
+        assert_eq!(swipe.travel(21.0), 1.0);
+        assert!(swipe.still_focused(&[site]));
+        let settings = Site { owner: Owner::Settings, ..site };
+        assert!(!swipe.still_focused(&[site, settings]));
+        assert!(touch_site(&[settings], None, (120.0, 80.0)).is_some());
     }
 }

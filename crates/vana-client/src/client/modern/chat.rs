@@ -72,7 +72,7 @@ fn default_room(ctx: &egui::Context) -> Vec2 {
     vec2(ctx.content_rect().width() * 0.8715, 174.0)
 }
 /// The font sizes the settings offer.
-const FONT_SIZES: std::ops::RangeInclusive<f32> = 10.0..=32.0;
+const FONT_SIZES: std::ops::RangeInclusive<f32> = (if cfg!(target_os = "android") { 18.0 } else { 10.0 })..=32.0;
 /// The tab row's height and the gap under it.
 const TAB_H: f32 = 26.0;
 /// How far the chat line's box reaches over its row, above and below.
@@ -569,6 +569,8 @@ fn input(ui: &mut Ui, m: &Modern, v: &InputView, t: f32, size: f32, r: Rect) {
     }
     let (top, bottom) = (r.center().y - size * 0.55, r.center().y + size * 0.55);
     m.ime_caret.set(Some(Rect::from_min_max(pos2(caret_x, top), pos2(caret_x + 2.0, bottom))));
+    #[cfg(target_os = "android")]
+    m.world_ime.set(Some(super::super::LobbyImeHint { rect: r, retap: resp.clicked() }));
     // An IME's composition at the caret, underlined, over what follows it.
     if !v.preedit.is_empty() {
         let g = ui.fonts_mut(|f| f.layout_no_wrap(v.preedit.clone(), font.clone(), m.theme.color("text")));
@@ -1183,6 +1185,10 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
     let space = if v.input.is_some() { row.max(LINE_PAD + TAB_RISE) } else { row };
     let over = if lift { space - row } else { 0.0 };
     let lift = if lift { row + space } else { 0.0 };
+    let usable = p.ctx.content_rect().height();
+    let limit = if p.auto_managed("chat") && v.input.is_none() { usable * 0.30 } else { usable };
+    let cap = ((limit - chrome() - over) / row.max(1.0)).floor().max(1.0);
+    let s = Shown { rows: s.rows.min(cap), full: s.full.min(cap), ..s };
     let total = chrome() + s.rows * row + over;
     let full = chrome() + s.full * row + over;
     if total < 0.5 {

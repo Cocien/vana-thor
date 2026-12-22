@@ -5,7 +5,7 @@ use super::Phase;
 use super::swkbd;
 use super::{App, EventLoop, LoadState, resize_surface, updater, uses_playonline};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, KeyEvent, MouseButton, Touch, TouchPhase, WindowEvent};
@@ -47,6 +47,27 @@ static ACTIVITY: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut
 static EVENT_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Back from another activity (Settings, the browser, the folder picker): the surface is likely stale.
 static RESUMED: AtomicBool = AtomicBool::new(false);
+static IME_BOTTOM: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn ime_bottom() -> u32 {
+    IME_BOTTOM.load(Ordering::Relaxed)
+}
+
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vanaclient_VanaClientNativeActivity_nativeImeInset(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    bottom: jni::sys::jint,
+) {
+    let next = bottom.max(0) as u32;
+    if IME_BOTTOM.swap(next, Ordering::Relaxed) != next
+        && let Ok(app) = APP.lock()
+        && let Some(app) = app.as_ref()
+    {
+        app.create_waker().wake();
+    }
+}
 /// The native window the surface was made on (null until the first refresh, which startup's resume runs).
 static NATIVE_WINDOW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -145,6 +166,7 @@ impl App {
 
     /// winit's `Suspended`: the native window is gone; drop the wgpu surface before returning (Android lifecycle).
     pub(super) fn android_drop_surface(&mut self) {
+        self.android_cancel_touch();
         let Some(gfx) = &mut self.gfx else { return };
         gfx.surface = None;
         NATIVE_WINDOW.store(std::ptr::null_mut(), Ordering::Relaxed);
@@ -263,6 +285,10 @@ impl App {
 
     /// A mouse button (a real mouse, Scrcpy): every press and release reaches the world, which skips those over UI.
     pub(super) fn android_mouse_input(&mut self, button: MouseButton, state: ElementState) {
+        if self.touch_pointer.active() {
+            return;
+        }
+        self.touch_pointer.mouse();
         let pressed = state == ElementState::Pressed;
         if let Some(at) = self.last_cursor {
             self.android_egui_pointer(at, Some((button, pressed)));
@@ -271,29 +297,82 @@ impl App {
         self.mouse_button(button, pressed, over_ui);
     }
 
-    /// A finger as the left mouse button. A drag with it does not look (a tap's jitter would eat the click); a
-    /// right or middle drag still does.
+    /// One contact owns the UI mouse until it ends. Other fingers remain available to Lua Touch Controls.
     pub(super) fn android_touch(&mut self, touch: Touch) {
-        let at = (touch.location.x, touch.location.y);
+        self.android_touch_contact(touch.id, touch.phase, (touch.location.x, touch.location.y));
+    }
+
+    pub(super) fn android_cancel_touch(&mut self) {
+        if let Some((id, at)) = self.touch_pointer.current() {
+            self.android_touch_contact(id, TouchPhase::Cancelled, at);
+        }
+    }
+
+    fn android_touch_contact(&mut self, id: u64, phase: TouchPhase, at: (f64, f64)) {
+        let ppp = self.gfx.as_ref().map_or(1.0, |g| g.egui_ctx.pixels_per_point() as f64).max(0.01);
+        if phase == TouchPhase::Started {
+            if !self.touch_pointer.start(id, at, 6.0 * ppp) {
+                return;
+            }
+            // Discard the previous cursor location and every software focus warp.
+            self.ptr_warp = None;
+            self.synth_events.push(egui::Event::PointerGone);
+            // Classic focused list: capture the body only, not the scrollbar or unrelated controls.
+            self.touch_list =
+                if !self.cfg.modern_ui && (matches!(&self.phase, Phase::World(_)) || self.lobby_settings.is_some()) {
+                    let k = self.ui_k;
+                    let p = (at.0 as f32 * k.0, at.1 as f32 * k.1 + self.ptr_shift());
+                    self.game_ui.as_ref().and_then(|g| g.touch_scroll_site(p)).map(super::scrollbar::Swipe::new)
+                } else {
+                    None
+                };
+        } else {
+            let Some(dy) = self.touch_pointer.sample(id, at) else { return };
+            if phase != TouchPhase::Cancelled
+                && let Some(swipe) = self.touch_list.as_mut()
+            {
+                let same = self.game_ui.as_ref().is_some_and(|g| swipe.still_focused(&g.bars));
+                if same {
+                    self.list_wheel += swipe.travel(dy * self.ui_k.1 as f64);
+                }
+            }
+        }
+
         self.cursor_in = true;
         if self.look_grab.is_none() && self.first_run.is_none() {
             self.mouse.visible = true;
         }
         let over_ui = self.android_over_ui();
-        match touch.phase {
-            TouchPhase::Started | TouchPhase::Ended | TouchPhase::Cancelled => {
-                let pressed = touch.phase == TouchPhase::Started;
+        match phase {
+            TouchPhase::Started => {
                 self.last_cursor = Some(at);
-                self.pointer_moved(at);
-                self.android_egui_pointer(at, Some((MouseButton::Left, pressed)));
-                self.mouse_button(MouseButton::Left, pressed, over_ui);
+                self.android_egui_pointer(at, Some((MouseButton::Left, true)));
+                self.mouse_button(MouseButton::Left, true, over_ui);
             }
             TouchPhase::Moved => {
-                self.android_egui_pointer(at, None);
-                // Touch is the pointer on Android: no confined/locked grab or warp-back (that pinned the sprite
-                // and left clicks on egui while draw_game_ui still followed ptr_warp or grab_at).
-                self.last_cursor = Some(at);
-                self.pointer_moved(at);
+                // Raw touch coordinates still go to the list accumulator, but a tiny
+                // adjustment of the finger must not drag an egui scroll area or slider.
+                if self.touch_pointer.dragging() {
+                    self.last_cursor = Some(at);
+                    self.android_egui_pointer(at, None);
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                let Some((release, tap)) = self.touch_pointer.finish(id, phase == TouchPhase::Cancelled) else {
+                    return;
+                };
+                if phase == TouchPhase::Cancelled {
+                    // egui 0.37 treats PointerGone as hover loss, not button cancellation.
+                    // Mark the press as having moved before releasing at its actual position.
+                    // PointerGone at the end prevents the artificial move becoming a frame delta.
+                    self.android_egui_pointer((release.0 + 24.0 * ppp, release.1), None);
+                }
+                self.last_cursor = Some(release);
+                self.android_egui_pointer(release, Some((MouseButton::Left, false)));
+                self.synth_events.push(egui::Event::PointerGone);
+                self.mouse_button(MouseButton::Left, false, over_ui || !tap);
+                self.touch_list = None;
+                self.cursor_in = false;
             }
         }
     }

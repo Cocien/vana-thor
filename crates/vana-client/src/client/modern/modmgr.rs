@@ -465,6 +465,19 @@ pub fn takes_keys(w: &World) -> bool {
     shown(w) && !w.typing && w.prompt.is_none() && w.confirm.is_none() && !super::super::event::active(w)
 }
 
+/// Unlike takes_keys, true only when an actual text edit is active.
+#[cfg(target_os = "android")]
+pub(in crate::client) fn editing_text(w: &World) -> bool {
+    takes_keys(w)
+        && w.modmgr.as_ref().is_some_and(|m| {
+            (m.tab == 1 && m.catalogue_typing)
+                || (m.tab == 0
+                    && m.s.m_remove.is_none()
+                    && m.listening.is_none()
+                    && (m.finding || m.field.is_some() || m.editing.is_some()))
+        })
+}
+
 /// `/lua mods`, Settings > Mods: the window (the app makes it), on mod `id`'s Settings when given.
 pub fn open(w: &mut World, id: Option<String>) {
     match w.modmgr.as_mut().filter(|m| m.open) {

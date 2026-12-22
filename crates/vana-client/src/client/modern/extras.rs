@@ -164,7 +164,7 @@ fn mod_edges(p: &mut Panels, w: &mut World) {
         }
         let key = win.panel.clone().unwrap_or_else(|| format!("mod:{mod_id}:{}", win.id));
         // Its first place, kept as if the player had put it there: it never moves as other windows come and go.
-        if win.panel.is_none() && !p.layout.contains_key(&key) {
+        if win.panel.is_none() && !p.layout.contains_key(&key) && !p.auto_managed(&key) {
             let place = first_place(p, &key, 44.0 + 28.0 * win.elems.len() as f32);
             p.layout.insert(key.clone(), place);
             *p.changed = true;
@@ -760,7 +760,7 @@ fn as_panel(
     let screen = p.ctx.content_rect();
     let mut place = p.place(key);
     // Grown up: its bottom stays where it was.
-    if grow != 0.0 && !folded && place.anchor.is_none() && p.host(key).is_none() {
+    if grow != 0.0 && !folded && place.anchor.is_none() && p.host(key).is_none() && !p.auto_managed(key) {
         let top = grown_top(p.ctx, key, screen.height() * place.y, grow, screen.min.y);
         place.y = top / screen.height().max(1.0);
         p.layout.insert(key.to_string(), place.clone());

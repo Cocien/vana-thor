@@ -2,9 +2,6 @@
 local M = {
   move = { up = "numpad8", down = "numpad2", left = "numpad4", right = "numpad6" },
   cam = { up = "up", down = "down", left = "left", right = "right" },
-  accept = "enter",
-  cancel = "escape",
-  menu = "numpad-",
 }
 
 local all_move = {}
@@ -20,9 +17,43 @@ function M.clear_cam()
   for _, k in ipairs(all_cam) do input.send(k, false) end
 end
 
+local nav_dir, nav_time = nil, 0
+
+function M.reset_nav()
+  nav_dir, nav_time = nil, 0
+end
+
 function M.clear_all()
   M.clear_move()
   M.clear_cam()
+  M.reset_nav()
+end
+
+-- Explicit menu repeat, cardinal direction only. Never drive the camera in menu mode.
+function M.navigate(x, y, dead, dt)
+  M.clear_cam()
+  local dir
+  if x * x + y * y > dead * dead then
+    if math.abs(x) > math.abs(y) then
+      dir = x > 0 and "right" or "left"
+    else
+      dir = y > 0 and "down" or "up"
+    end
+  end
+  if not dir then
+    M.reset_nav()
+    return
+  end
+  if dir ~= nav_dir then
+    input.press(M.cam[dir])
+    nav_dir, nav_time = dir, 0.32
+  else
+    nav_time = nav_time - math.min(dt or 0, 0.10)
+    if nav_time <= 0 then
+      input.press(M.cam[dir])
+      nav_time = 0.12
+    end
+  end
 end
 
 local function active(hat, x, y, dead)

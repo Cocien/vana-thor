@@ -28,7 +28,7 @@ pub enum LoginErrorAck {
 impl Modern {
     /// egui's zoom for the window height and the Interface Size, as the game's layer sets it.
     fn zoom_to(&mut self, ctx: &Context, window: [u32; 2], scale: u32) {
-        let zoom = self.theme.zoom(window[1] as f32, scale);
+        let zoom = self.theme.zoom_for_view(ctx, window, scale);
         if (zoom - self.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
             self.zoom = zoom;
@@ -1016,8 +1016,11 @@ const SELECT_ROW: f32 = 54.0;
 
 /// One character: the name in its colour and the job and level at the right, the race and area under them.
 fn row(ui: &mut Ui, m: &Modern, r: &super::super::select::RowView, on: bool, focused: bool) -> egui::Response {
-    let (rect, resp) =
-        ui.allocate_exact_size(vec2(W - 14.0, SELECT_ROW), if focused { Sense::click() } else { Sense::hover() });
+    let width = if cfg!(target_os = "android") { (W - 14.0).min(ui.available_width()) } else { W - 14.0 };
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(width, m.theme.row(SELECT_ROW)),
+        if focused { Sense::click() } else { Sense::hover() },
+    );
     let face = match () {
         _ if on && focused => "controls/list_row_selected",
         _ if on || focused && resp.hovered() => "controls/list_row_hover",
@@ -1025,7 +1028,7 @@ fn row(ui: &mut Ui, m: &Modern, r: &super::super::select::RowView, on: bool, foc
     };
     super::rows::face(ui.painter(), m, rect, face, Color32::WHITE);
     let [_, race, job, level, area] = &r.info;
-    let top = rect.min.y + 18.0;
+    let top = if cfg!(target_os = "android") { rect.min.y + rect.height() * 0.29 } else { rect.min.y + 18.0 };
     let strong = FontId::new(m.theme.title * 1.15, FontFamily::Name(super::STRONG.into()));
     // The job and the race whole; the name and the area fitted beside them.
     let job_r = ui.painter().text(
@@ -1037,7 +1040,7 @@ fn row(ui: &mut Ui, m: &Modern, r: &super::super::select::RowView, on: bool, foc
     );
     let (name, strong) = super::kit::fit(ui, &r.name, &strong, job_r.min.x - 10.0 - rect.min.x - 24.0, 0.8);
     ui.painter().text(pos2(rect.min.x + 24.0, top), Align2::LEFT_CENTER, name, strong, tint(m, r.tint));
-    let low = rect.max.y - 15.0;
+    let low = if cfg!(target_os = "android") { rect.max.y - rect.height() * 0.27 } else { rect.max.y - 15.0 };
     let race_r = ui.painter().text(
         pos2(rect.min.x + 24.0, low),
         Align2::LEFT_CENTER,
@@ -1064,10 +1067,13 @@ fn list_panel(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
     let screen = p.ctx.content_rect();
     let title = if v.deleting { gu.lobby_msg(8, 0x6a, "Delete Character") } else { "Select Character".to_string() };
     let title = title.lines().next().unwrap_or_default().to_string();
-    let (gap, width) = (screen.width() * 0.0121, W + 44.0);
+    let gap = screen.width() * 0.0121;
+    let narrow = cfg!(target_os = "android") && screen.width() < W + 44.0 + 340.0 + 4.0 * gap;
+    let width =
+        if cfg!(target_os = "android") { (W + 44.0).min((screen.width() - 2.0 * gap).max(1.0)) } else { W + 44.0 };
     let bottom = screen.max.y - screen.height() * 0.05;
     // The counts, top right.
-    if !v.counts.is_empty() {
+    if !v.counts.is_empty() && !narrow {
         let at = pos2(screen.max.x - gap - 360.0, screen.min.y + screen.height() * 0.04);
         p.panel_at("select counts", None, 360.0, at, |ui| {
             for c in &v.counts {
@@ -1076,7 +1082,7 @@ fn list_panel(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
         });
     }
     // The cursor's details, bottom left.
-    if let Some(r) = v.rows.get(v.cursor) {
+    if !narrow && let Some(r) = v.rows.get(v.cursor) {
         let at = from_bottom(m, "select details", 340.0, pos2(screen.min.x + gap, bottom), false);
         p.panel_at("select details", None, 340.0, at, |ui| {
             ui.label(
@@ -1096,7 +1102,11 @@ fn list_panel(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
             }
         });
     }
-    let at = from_bottom(m, "select", width, pos2(screen.max.x - gap, bottom), true);
+    let corner = pos2(screen.max.x - gap, bottom);
+    let mut at = from_bottom(m, "select", width, corner, true);
+    if cfg!(target_os = "android") {
+        at.y = at.y.max(screen.min.y + gap);
+    }
     p.panel_at(
         "select",
         Some(Title { icon: Some("icons/party"), text: &title, note: None, name: false }),
@@ -1104,7 +1114,7 @@ fn list_panel(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
         at,
         |ui| {
             let focused = v.list_focus;
-            let tall = screen.height() * 0.55;
+            let tall = screen.height() * if narrow { 0.37 } else { 0.48 };
             egui::ScrollArea::vertical().id_salt("select rows").max_height(tall).auto_shrink([false, true]).show(
                 ui,
                 |ui| {
@@ -1121,6 +1131,25 @@ fn list_panel(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
                     }
                 },
             );
+            // On narrow phones the details and counts share a compact expandable page,
+            // instead of occupying a second window on top of the character list.
+            if narrow {
+                ui.collapsing("Character details", |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("select compact details")
+                        .max_height(screen.height() * 0.20)
+                        .show(ui, |ui| {
+                            for c in &v.counts {
+                                ui.label(egui::RichText::new(c).size(m.theme.small).color(m.theme.color("muted")));
+                            }
+                            if let Some(r) = v.rows.get(v.cursor) {
+                                for (label, value) in v.labels.iter().zip(&r.info) {
+                                    ui.label(egui::RichText::new(format!("{label}: {value}")).size(m.theme.ui));
+                                }
+                            }
+                        });
+                });
+            }
             // The Settings button, a stop under the list for the keys; lit while its options are open.
             if !v.deleting {
                 ui.add_space(6.0);

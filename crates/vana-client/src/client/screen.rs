@@ -185,7 +185,7 @@ pub fn size_ui(cfg: &mut Config, m: &MonitorHandle) {
         cfg.set_tool("0037", w);
         cfg.set_tool("0038", h);
     }
-    cfg.modern_scale = s.interface;
+    cfg.modern_scale = if cfg!(target_os = "android") { 60 } else { s.interface };
     log::info!(
         "first start: {} {}x{} px, {mm:?} mm, scale {scale:.2}: Menu Size {:?}, Interface Size {}%",
         m.name().unwrap_or_default(),

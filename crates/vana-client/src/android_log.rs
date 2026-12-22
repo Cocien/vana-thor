@@ -25,6 +25,10 @@ fn priority(level: Level) -> LogPriority {
 
 impl Log for Tee {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        let target = metadata.target();
+        if (target.starts_with("wgpu") || target.starts_with("naga")) && metadata.level() > Level::Warn {
+            return false;
+        }
         metadata.level() <= log::max_level()
     }
 
@@ -71,6 +75,11 @@ fn open_log(client: bool) -> anyhow::Result<Option<Mutex<std::fs::File>>> {
 pub fn init(client: bool) -> anyhow::Result<()> {
     log::set_boxed_logger(Box::new(Tee { file: open_log(client)? }))
         .map_err(|_| anyhow::anyhow!("logger already set"))?;
-    log::set_max_level(LevelFilter::Debug);
+    let level = match std::env::var("FFXI_LOG").ok().as_deref() {
+        Some("debug") => LevelFilter::Debug,
+        Some("trace") => LevelFilter::Trace,
+        _ => LevelFilter::Info,
+    };
+    log::set_max_level(level);
     Ok(())
 }

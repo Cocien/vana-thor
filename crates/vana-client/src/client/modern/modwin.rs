@@ -433,7 +433,7 @@ pub(super) fn body(
     let mut row_tip: Option<&str> = None;
     let hidden = win.hidden();
     // The cursor's element scrolls into view when it comes there, not every frame: the wheel can leave it.
-    let came = win.moved("element", win.focus.then_some(win.at));
+    let came = win.moved("element", win.focus.then_some(win.at)) && !m.theme.touch();
     // A floated canvas: its bottom and the width it takes from what stands beside it.
     let mut float: Option<(f32, f32)> = None;
     for (i, e) in win.elems.iter().enumerate() {

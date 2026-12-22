@@ -1757,6 +1757,11 @@ impl GameUi {
         self.bars.push(super::scrollbar::Site { owner, rect: [x, y, h], bar: (total, visible, top) });
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn touch_scroll_site(&self, p: (f32, f32)) -> Option<super::scrollbar::Site> {
+        super::scrollbar::touch_site(&self.bars, self.focus.as_ref().map(|(_, _, rect)| *rect), p)
+    }
+
     /// A focused list takes the wheel (its bar drawn last frame).
     pub fn wants_wheel(&self) -> bool {
         !self.bars.is_empty()

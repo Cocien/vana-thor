@@ -1,7 +1,5 @@
--- One canvas per control cluster (move stick, cam stick, button row).
+-- One canvas per stick cluster (move stick, cam stick).
 local M = {}
-
-local LABELS = { "Accept", "Cancel", "Menu" }
 
 local function u_scale()
   return hud.screen().ui_scale
@@ -29,44 +27,16 @@ function M.stick_size(zone)
   return u, r, side, pad
 end
 
-function M.btn_size(zone)
-  zone = zone or "btns"
-  local u, r, pad = radius(zone)
-  local btn = math.max(40, math.floor(r * 0.72))
-  local gap = math.floor(8 * u)
-  local tray_w = 3 * btn + 2 * gap
-  local w = pad + tray_w + pad
-  local h = pad + btn + pad
-  return u, r, btn, gap, w, h, pad
-end
-
 function M.geo_stick(zone)
   local u, r, side, pad = M.stick_size(zone)
   local cx, cy = side / 2, pad + r
   return { w = side, h = side, u = u, r = r, cx = cx, cy = cy, zone = zone }
 end
 
-function M.geo_btns()
-  local u, r, btn, gap, w, h, pad = M.btn_size("btns")
-  return { w = w, h = h, u = u, r = r, btn = btn, gap = gap, pad = pad, tray_w = w - 2 * pad,
-    tray = { x = pad, y = pad } }
-end
-
 function M.hit_stick(g, x, y)
   local dx, dy = x - g.cx, y - g.cy
   if dx * dx + dy * dy <= g.r * g.r then
     return { zone = "stick", mode = "stick" }
-  end
-  return nil
-end
-
-function M.hit_btns(g, x, y)
-  local tx, ty, btn, gap = g.tray.x, g.tray.y, g.btn, g.gap
-  for i = 1, 3 do
-    local x0 = tx + (i - 1) * (btn + gap)
-    if x >= x0 and x < x0 + btn and y >= ty and y < ty + btn then
-      return { zone = "btn", index = i }
-    end
   end
   return nil
 end
@@ -101,27 +71,35 @@ function M.draw_cam(sticks, lite)
   return stick_cmds(sticks.cam, g.cx, g.cy, g.r, g.u, "Cam", lite)
 end
 
-function M.draw_btns(lite)
-  local u, _, btn, gap, w, _, pad = M.btn_size("btns")
-  local tx, ty = pad, pad
-  local tw = w - 2 * pad
-  local d = {}
-  local function add(t) d[#d + 1] = t end
-  local outline = { 150, 158, 175, 200 }
-  if not lite then
-    add({ type = "rect", x = tx - 4, y = ty - 4, w = tw + 8, h = btn + 8, round = 6, colour = { 18, 22, 32, 190 } })
+function M.contains(r, x, y)
+  return r and x >= r.x and x < r.x + r.w and y >= r.y and y < r.y + r.h
+end
+
+function M.blocked(rects, x, y)
+  for _, r in ipairs(rects) do
+    if M.contains(r, x, y) then return true end
   end
-  for i = 1, 3 do
-    local x = tx + (i - 1) * (btn + gap)
-    if lite then
-      add({ type = "rect", x = x, y = ty, w = btn, h = btn, round = 5, line = 1.5 * u, colour = outline })
-    else
-      add({ type = "rect", x = x, y = ty, w = btn, h = btn, round = 5, colour = { 32, 38, 54, 235 } })
-    end
-    add({ type = "text", x = x + btn / 2, y = ty + btn * 0.26, text = LABELS[i], size = btn / (54 * u),
-      align = "center", colour = { 240, 238, 230 } })
+  return false
+end
+
+-- A field stick is anchored at the initial touch, even near a screen edge.
+-- The visual circle may clip at the edge; its vector origin must never move.
+function M.floating_stick(W, H, zone, x, y, scale)
+  if W < 240 or H < 180 or x < 0 or y < 0 or x >= W or y >= H then return nil end
+  if (x < W / 2 and zone ~= "move") or (x >= W / 2 and zone ~= "cam") then return nil end
+  local side = math.floor(math.max(H * 0.20, math.min(math.min(H * 0.48, W * 0.48), H * 0.34 * (scale or 1))))
+  local r = side / 2
+  return { x = x - r, y = y - r, w = side, h = side, cx = x, cy = y, r = r }
+end
+
+function M.vector(g, x, y)
+  local dx, dy = x - g.cx, y - g.cy
+  local mag = math.sqrt(dx * dx + dy * dy)
+  if mag > g.r and mag > 0 then
+    dx, dy = dx * g.r / mag, dy * g.r / mag
   end
-  return d
+  if not g.r or g.r <= 0 then return 0, 0 end
+  return dx / g.r, dy / g.r
 end
 
 return M

@@ -348,6 +348,33 @@ pub(super) struct State {
 const PAD_BUTTONS: [&str; 16] =
     ["b", "x", "y", "a", "right", "left", "up", "down", "lb", "lt", "l3", "rb", "rt", "r3", "start", "back"];
 
+fn pad_button_of(name: &str) -> Option<u8> {
+    let lower = name.trim().to_ascii_lowercase();
+    PAD_BUTTONS.iter().position(|&b| b == lower).map(|i| i as u8)
+}
+
+/// Virtual gamepad buttons held or pulsed by running mods this frame (consumed once for `pad_press`).
+pub(in crate::client) fn virtual_pad_buttons(w: &mut World) -> Vec<u8> {
+    let mut out = Vec::new();
+    for vm in &w.lua.vms {
+        if vm.suspended.is_some() {
+            continue;
+        }
+        let mut s = vm.st.borrow_mut();
+        for &b in &s.pad_buttons_down {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+        for b in s.pad_presses.drain(..) {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+    }
+    out
+}
+
 /// A press on a mod's HUD element: its mod, element, button, where it went down, and whether it is a drag yet.
 type HudPress = (String, String, MouseButton, (f64, f64), bool);
 
@@ -628,6 +655,7 @@ fn touch_event(w: &mut World, touch: winit::event::Touch) -> bool {
     let (x, y) = (touch.location.x, touch.location.y);
     let st = w.lua.input.clone();
     let was_taken = kind != "start" && st.borrow().taken_touches.contains(&id);
+    let over_ui = st.borrow().over_ui;
     let took = filter_list(
         w,
         Filters::Touch,
@@ -636,6 +664,7 @@ fn touch_event(w: &mut World, touch: winit::event::Touch) -> bool {
             "kind": kind,
             "x": x.round() as i64,
             "y": y.round() as i64,
+            "over_ui": over_ui,
         }),
         was_taken,
     );
@@ -1000,6 +1029,34 @@ pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
             if down {
                 s.keys_down.push(key);
             }
+            Ok(())
+        })?,
+    )?;
+    t.set(
+        "pad_send",
+        lua.create_function(|lua, (button, down): (String, bool)| {
+            need(lua, "input.capture")?;
+            let btn =
+                pad_button_of(&button).ok_or_else(|| mlua::Error::runtime(format!("no pad button {button:?}")))?;
+            let st = super::api::state(lua);
+            let mut s = st.borrow_mut();
+            s.pad_buttons_down.retain(|b| *b != btn);
+            if down {
+                s.pad_buttons_down.push(btn);
+                if !s.pad_presses.contains(&btn) {
+                    s.pad_presses.push(btn);
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    t.set(
+        "pad_press",
+        lua.create_function(|lua, button: String| {
+            need(lua, "input.capture")?;
+            let btn =
+                pad_button_of(&button).ok_or_else(|| mlua::Error::runtime(format!("no pad button {button:?}")))?;
+            super::api::state(lua).borrow_mut().pad_presses.push(btn);
             Ok(())
         })?,
     )?;

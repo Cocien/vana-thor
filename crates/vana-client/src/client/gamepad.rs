@@ -649,6 +649,7 @@ impl Gamepad {
         focused: bool,
         ctx: Ctx,
         dt: f32,
+        virtual_buttons: &[u8],
         mods: &mut dyn FnMut(&[u8], [f32; 6], bool) -> Taken,
     ) -> Frame {
         let Ctx { menu, palette, tabs, field, keyboard, party_cursor, capture } = ctx;
@@ -663,7 +664,7 @@ impl Gamepad {
             self.retail = r;
         }
         let set = settings(cfg, self.retail.as_ref()).for_dinput(self.plays_dinput());
-        if !set.on && !capture {
+        if !set.on && !capture && virtual_buttons.is_empty() {
             mods(&[], [0.0; 6], false);
             // The pad turned off lets the DirectInput device go (a changed padmode000, DAT_10456df0), so a background
             // exclusive acquisition does not hold it from other programs; turned on again it is picked anew.
@@ -693,8 +694,9 @@ impl Gamepad {
         }
         // NativeActivity's focus reports are unreliable: Android takes the pad regardless.
         let focused = focused || cfg!(target_os = "android");
-        let pad = match self.read_pad(&set, dt) {
+        let pad = match if set.on || capture { self.read_pad(&set, dt) } else { None } {
             Some(p) if focused || set.background => p,
+            _ if !virtual_buttons.is_empty() => Pad { buttons: Vec::new(), axes: [0.0; 6], di: None },
             _ => {
                 mods(&[], [0.0; 6], false);
                 return self.release_all();
@@ -732,6 +734,13 @@ impl Gamepad {
         // given to them, so its buttons all go to the game.
         let taken = if di.is_some() { mods(&[], [0.0; 6], false) } else { mods(&buttons, axes, true) };
         buttons.retain(|b| !taken.buttons.contains(b));
+        if di.is_none() {
+            for &b in virtual_buttons {
+                if !buttons.contains(&b) {
+                    buttons.push(b);
+                }
+            }
+        }
         let axis = |code: u8| match (di, code) {
             (Some(a), 1..=10) => a[code as usize - 1],
             (Some(_), _) => 0.0,
@@ -1185,13 +1194,11 @@ impl Gamepad {
                 egui::Modifiers::default()
             };
             // egui reads the numpad's minus as Minus, as egui-winit maps it.
-            egui::Key::from_name(&format!("{k:?}")).map(|key| egui::Event::Key {
-                key,
-                physical_key: Some(key),
-                pressed,
-                repeat,
-                modifiers: mods,
-            })
+            let key = match k {
+                KeyCode::NumpadSubtract => Some(egui::Key::Minus),
+                _ => egui::Key::from_name(&format!("{k:?}")),
+            };
+            key.map(|key| egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: mods })
         };
         for &k in &self.down {
             if !keys.contains(&k) {

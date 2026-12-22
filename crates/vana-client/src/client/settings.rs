@@ -45,6 +45,7 @@ pub struct Settings {
     pub modern_ui: bool,
     pub modern_scale: u32,
     pub modern_opacity: u32,
+    pub android_auto_hud: bool,
     pub modern_theme: String,
     /// The mod packs in priority order (the Mods page; config `mods`).
     pub mods: Vec<crate::config::ModRef>,
@@ -98,6 +99,7 @@ impl Settings {
             modern_ui: c.modern_ui,
             modern_scale: c.modern_scale,
             modern_opacity: pct(c.modern_opacity),
+            android_auto_hud: c.android_auto_hud,
             modern_theme: c.modern_theme.clone(),
             mods: crate::modpack::merged(&c.mods, &crate::modpack::folders()),
             reset_places: false,
@@ -137,9 +139,10 @@ impl Settings {
         c.retail_aspect = self.retail_aspect;
         c.cursor_size = self.cursor_size;
         c.keys_hide_cursor = self.keys_hide_cursor;
-        c.modern_ui = self.modern_ui;
+        c.modern_ui = cfg!(target_os = "android") || self.modern_ui;
         c.modern_scale = self.modern_scale;
         c.modern_opacity = self.modern_opacity as f32 / 100.0;
+        c.android_auto_hud = self.android_auto_hud;
         c.modern_theme = self.modern_theme.clone();
         c.mods = self.mods.clone();
         c.gamepad = self.gamepad;
@@ -203,6 +206,7 @@ enum Val {
     ModernUi,
     ModernScale,
     ModernOpacity,
+    AndroidAutoHud,
     ModernTheme,
     EditLayout,
     ResetPlaces,
@@ -719,11 +723,20 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             NextZone,
         ),
         row("Party TP", "Shows each member's TP in the party window.", PartyTp, OFF_ON, Now),
+        #[cfg(not(target_os = "android"))]
         row(
             "Interface",
             "Classic uses the game's windows. Modern uses the new windows where there is one (not retail).",
             ModernUi,
             &[(0, "Classic"), (1, "Modern")],
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Interface",
+            "Modern is required on Android until Classic is fully supported.",
+            ModernUi,
+            &[(1, "Modern")],
             Now,
         ),
         row("Interface Size", "How big the modern windows are (not retail).", ModernScale, MODERN_SCALES, Now),
@@ -732,6 +745,14 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             "How see-through the modern windows' backgrounds are (not retail).",
             ModernOpacity,
             &[],
+            Now,
+        ),
+        #[cfg(target_os = "android")]
+        row(
+            "Auto HUD layout",
+            "Arrange supported HUD panels at the screen edges automatically. Off restores your manual layout. The layout editor remains manual.",
+            AndroidAutoHud,
+            &[(0, "Off"), (1, "On")],
             Now,
         ),
         row(
@@ -903,7 +924,7 @@ const RESOLUTIONS: [[u32; 2]; 17] = [
 ];
 
 /// The Config pages' size (conf2win and its siblings, 366 x 296 at (16, 48)).
-const W: f32 = 366.0;
+pub(super) const W: f32 = 366.0;
 /// The Background row's warning while real shadows are on (ours).
 const WARNING: &str = "Real shadows affected. Performance will be affected.";
 const H: f32 = 296.0;
@@ -1193,6 +1214,7 @@ impl SettingsUi {
             Val::ModernUi => self.s.modern_ui as u32,
             Val::ModernScale => self.s.modern_scale,
             Val::ModernOpacity => self.s.modern_opacity,
+            Val::AndroidAutoHud => self.s.android_auto_hud as u32,
             Val::ResetPlaces => self.s.reset_places as u32,
             Val::EditLayout => self.s.edit_layout as u32,
             Val::Gamepad => self.s.gamepad as u32,
@@ -1266,9 +1288,10 @@ impl SettingsUi {
             Val::SendRate => self.s.send_interval = x,
             Val::MoveRate => self.s.move_rate = x,
             Val::PartyTp => self.s.party_tp = x != 0,
-            Val::ModernUi => self.s.modern_ui = x != 0,
+            Val::ModernUi => self.s.modern_ui = cfg!(target_os = "android") || x != 0,
             Val::ModernScale => self.s.modern_scale = x,
             Val::ModernOpacity => self.s.modern_opacity = x,
+            Val::AndroidAutoHud => self.s.android_auto_hud = x != 0,
             Val::ResetPlaces => self.s.reset_places = x != 0,
             Val::EditLayout => self.s.edit_layout = x != 0,
             Val::Gamepad => self.s.gamepad = x != 0,
@@ -1825,7 +1848,7 @@ impl SettingsUi {
         if rows.len() > ROWS {
             gu.scroll_bar(bx, by, bh, rows.len(), ROWS, top);
         }
-        if self.in_game {
+        if self.in_game || cfg!(target_os = "android") {
             gu.bar_site(super::scrollbar::Owner::Settings, bx, by, bh, rows.len(), ROWS, top);
         }
         [x, y, W, H]
@@ -2489,7 +2512,7 @@ impl SettingsUi {
             gu.scroll_bar(bx, by, bh, total, super::modsui::VISIBLE, top);
         }
         // As on the other pages: in game only, and on a short list too (the wheel stays with the screen).
-        if self.in_game {
+        if self.in_game || cfg!(target_os = "android") {
             gu.bar_site(super::scrollbar::Owner::Settings, bx, by, bh, total, super::modsui::VISIBLE, top);
         }
     }

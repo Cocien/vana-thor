@@ -1,9 +1,10 @@
--- Touch Controls: always-on-top Accept, Cancel, and Menu buttons follow the Keys panel and intercept clicks.
+-- Touch Controls: floating dual-thumb sticks, mobile-ui/native panel protection, and context switching.
 
-local cfg = { on = true, top_keys = "Follow Keys", btns_scale = 100 }
-local H, mouse_cb = {}, nil
-local rects, texts, pressed = {}, {}, {}
-local btns_bounds = { x = 500, y = 600, w = 160, h = 60, scale = 1 }
+local cfg = { on = true, floating_sticks = true }
+local H, touch_cb = {}, nil
+local rects, pressed, sent, open_wins = {}, {}, {}, {}
+local typing_now, menu_open_now = false, false
+local native_panels, mobile_regions = {}, {}
 
 settings = { get = function(k) return cfg[k] end }
 events = { on = function(n, f) H[n] = f end }
@@ -13,46 +14,60 @@ ui = {
   window = function() end,
   on = function() end,
   update = function() end,
-  open = function() end,
-  close = function() end,
-  is_open = function() return true end,
-  bounds = function(id) return id == "touch_btns" and btns_bounds or { x = 0, y = 0, w = 100, h = 100 } end,
+  open = function(id) open_wins[id] = true end,
+  close = function(id) open_wins[id] = nil end,
+  is_open = function(id) return open_wins[id] == true end,
+  bounds = function() return { x = 0, y = 0, w = 100, h = 100 } end,
 }
-ui.native = { hide = function() end }
+ui.native = {
+  hide = function() end,
+  windows = function() return {} end,
+  menu_open = function() return menu_open_now end,
+  panels = function() return native_panels end,
+  rect = function() return nil end,
+}
+mods = {
+  call = function(name, fn)
+    if name == "mobile-ui" and fn == "touch_regions" then return mobile_regions end
+  end,
+}
 hud = {
-  screen = function() return { ui_scale = 1 } end,
+  screen = function() return { ui_scale = 1, width = 1280, height = 720 } end,
   rect = function(id, s) rects[id] = s end,
-  text = function(id, s) texts[id] = s end,
-  remove = function(id) rects[id], texts[id] = nil, nil end,
+  text = function() end,
+  remove = function(id) rects[id] = nil end,
 }
 input = {
-  on_mouse = function(f) mouse_cb = f end,
-  send = function() end,
+  on_mouse = function() end,
+  on_touch = function(f) touch_cb = f end,
+  send = function(k, down) sent[k] = down end,
   press = function(k) pressed[#pressed + 1] = k end,
-  typing = function() return false end,
+  typing = function() return typing_now end,
 }
 
 load(TEST.source("init.lua"), "@init.lua")()
 
-H.frame()
-for i = 1, 3 do
-  assert(rects["tc_key_bg_" .. i] and rects["tc_key_bg_" .. i].top == true)
-  assert(texts["tc_key_lbl_" .. i] and texts["tc_key_lbl_" .. i].top == true)
-end
+-- Floating dual-thumb sticks in field mode respect mobile-ui and native panels.
+mobile_regions = { { x = 40, y = 40, w = 120, h = 80 } }
+H.frame(0.016)
+assert(not ui.is_open("touch_move") and not ui.is_open("touch_cam") and not ui.is_open("touch_btns"))
+assert(touch_cb({ kind = "start", id = 1, x = 80, y = 80 }) == false)
+assert(touch_cb({ kind = "start", id = 1, x = 220, y = 420 }) == true)
+assert(rects.tc_float_move ~= nil)
+assert(touch_cb({ kind = "move", id = 1, x = 320, y = 420 }) == true)
+H.frame(0.016)
+assert(sent.numpad6 == true)
+assert(touch_cb({ kind = "end", id = 1, x = 320, y = 420 }) == true)
+assert(rects.tc_float_move == nil)
 
-local want = { "enter", "escape", "numpad-" }
-for i = 1, 3 do
-  local r = rects["tc_key_bg_" .. i]
-  assert(mouse_cb({ kind = "down", button = "left", x = r.x + 5, y = r.y + 5 }) == true)
-  assert(mouse_cb({ kind = "up", button = "left", x = r.x + 5, y = r.y + 5 }) == true)
-  assert(pressed[i] == want[i])
-end
+-- Menu context halts touch controls (keeps stick panels closed and lets touches pass through).
+menu_open_now = true
+H.frame(0.016)
+assert(not ui.is_open("touch_cam") and not ui.is_open("touch_move"))
+assert(touch_cb({ kind = "start", id = 3, x = 220, y = 420 }) == false)
 
--- Clicks outside the buttons pass through.
-assert(mouse_cb({ kind = "down", button = "left", x = 10, y = 10 }) == nil)
-
--- Moving the Keys panel moves all three top buttons with it.
-local old_x, old_y = rects.tc_key_bg_1.x, rects.tc_key_bg_1.y
-btns_bounds.x, btns_bounds.y = 200, 300
-H.frame()
-assert(rects.tc_key_bg_1.x == old_x - 300 and rects.tc_key_bg_1.y == old_y - 300)
+-- Typing context clears sticks and blocks touches.
+typing_now = true
+H.frame(0.016)
+assert(not ui.is_open("touch_cam"))
+assert(touch_cb({ kind = "start", id = 2, x = 220, y = 420 }) == false)

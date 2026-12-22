@@ -54,7 +54,7 @@ use Item::{Head, Open, Ours, Retail};
 
 /// The topic pages: (group, name, lines). Every retail setting of the old list and every row of ours has one place
 /// (the test `every_setting_has_a_page`).
-const PAGES: [(&str, &str, &[Item]); 14] = [
+const PAGES: [(&str, &str, &[Item]); 15] = [
     (
         "Game",
         "Gameplay",
@@ -78,6 +78,8 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Ours("Theme"),
             Ours("Interface Size"),
             Ours("Panel Opacity"),
+            #[cfg(target_os = "android")]
+            Ours("Auto HUD layout"),
             Ours("UI Setup"),
             Ours("Edit Layout"),
             Retail("conf3win", 12),
@@ -141,14 +143,11 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Ours("Textures"),
             Ours("2-D Mapping"),
             Ours("Fonts"),
-            Ours("Material Maps"),
             Ours("MIP Mapping"),
             Ours("Anisotropic Filtering"),
-            Head("Edges & Stability"),
-            Ours("Anti-aliasing"),
+            Head("Scaling & Stability"),
             Ours("Upscaling"),
             Ours("Upscaling Sharpness"),
-            Ours("Neural Rendering"),
             Ours("Graphics Stabilization"),
         ],
     ),
@@ -161,10 +160,7 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Ours("Light Shading"),
             Ours("Bump Mapping"),
             Head("Shadows"),
-            Ours("Character Shadows"),
             Retail("conf3win", 6),
-            Ours("Shadow Quality"),
-            Ours("Ambient Occlusion"),
         ],
     ),
     (
@@ -177,7 +173,6 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Retail("conf6win", 4),
             Retail("conf6win", 2),
             Head("World"),
-            Ours("Draw Distance"),
             Retail("conf6win", 1),
             Retail("conf3win", 9),
             Retail("conf12wi", 13),
@@ -186,13 +181,22 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
     (
         "Graphics",
         "Effects & Colour",
+        &[Head("World"), Ours("Environment Animation"), Head("Effects"), Retail("conf12wi", 1), Open(SUB_EFFECTS)],
+    ),
+    (
+        "Graphics",
+        "Enhanced Graphics",
         &[
-            Head("World"),
-            Ours("Environment Animation"),
+            Head("Lighting & Shadows"),
+            Ours("Character Shadows"),
+            Ours("Shadow Quality"),
+            Ours("Ambient Occlusion"),
+            Ours("Material Maps"),
+            Head("Effects & Quality"),
             Ours("Colour Grading"),
-            Head("Effects"),
-            Retail("conf12wi", 1),
-            Open(SUB_EFFECTS),
+            Ours("Anti-aliasing"),
+            Ours("Neural Rendering"),
+            Ours("Draw Distance"),
         ],
     ),
     (

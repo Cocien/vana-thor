@@ -1,13 +1,20 @@
 name = "Touch Controls"
-version = "1.7.0"
-description = "Three edge touch panels — Move stick, Cam stick, and Accept/Cancel/Menu — plus always-on-top Keys over menus."
+version = "1.8.5"
+description = "Dual touch sticks (floating in field or edge-docked) with context-aware menu navigation."
+authors = ["Arusiasotto"]
 permissions = ["input.capture", "ui.native"]
 
 [settings.on]
 type = "bool"
 default = true
 label = "Touch Controls"
-help = "Shows three edge panels. Drag each tab along a screen edge to place it; fold a tab to tuck it away."
+help = "Enables on-screen touch sticks (floating in the field or docked as edge panels)."
+
+[settings.floating_sticks]
+type = "bool"
+default = true
+label = "Floating Sticks"
+help = "In the field, touch free space on the left to move or right to look. Sticks appear under your thumbs."
 
 [settings.lite]
 type = "bool"
@@ -32,15 +39,6 @@ max = 160
 step = 5
 label = "Cam: Scale"
 help = "Size of the camera stick (percent)."
-
-[settings.btns_scale]
-type = "int"
-default = 100
-min = 60
-max = 160
-step = 5
-label = "Keys: Scale"
-help = "Size of the Accept / Cancel / Menu buttons (percent)."
 
 [settings.deadzone]
 type = "int"
@@ -68,10 +66,3 @@ type = "bool"
 default = false
 label = "Hide Compass"
 help = "Hides the compass (in the modern UI, the location panel)."
-
-[settings.top_keys]
-type = "enum"
-default = "Follow Keys"
-options = ["Follow Keys", "Off", "Top Right", "Top Left", "Bottom Right", "Bottom Left"]
-label = "Top Keys Buttons"
-help = "Draws Accept, Cancel, and Menu on top of all menus and windows, matching and following the Keys panel (or pinned to a corner)."

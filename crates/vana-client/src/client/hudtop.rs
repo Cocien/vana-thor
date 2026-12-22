@@ -746,6 +746,7 @@ pub fn topbar_shot(
             &mut Vec::new(),
             None,
             1.0,
+            height as f32,
             #[cfg(target_os = "android")]
             &mut login_ime,
         );
