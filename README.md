@@ -1,7 +1,5 @@
 <p align="center"><img src="assets/vana-client.png" alt="vana-client icon" width="160"></p>
 
-<p align="center"><a href="https://ko-fi.com/K3K51TO6S1"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi"></a></p>
-
 # vana-client (Android Port)
 
 An approved Android port of [lenonk/vana-client](https://github.com/lenonk/vana-client) — a native client for FINAL FANTASY XI, written in Rust, for [LandSandBoat](https://github.com/LandSandBoat/server) (LSB) servers. It runs without Wine and without PlayOnline: it reads the game's data files and talks to the server directly.
@@ -11,6 +9,10 @@ An approved Android port of [lenonk/vana-client](https://github.com/lenonk/vana-
 ## Acknowledgements
 
 Thank you to **Lenonk** (creator of `vana-client`), **Akreao**, and **TGffxi** for their work and contributions that made this Android port possible.
+
+If you'd like to support **Lenonk's** work on `vana-client`:
+
+<p><a href="https://ko-fi.com/K3K51TO6S1"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support Lenonk on Ko-fi"></a></p>
 
 ## Differences from upstream `lenonk/vana-client`
 
