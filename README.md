@@ -2,18 +2,26 @@
 
 <p align="center"><a href="https://ko-fi.com/K3K51TO6S1"><img src="https://ko-fi.com/img/githubbutton_sm.svg" alt="Support me on Ko-fi"></a></p>
 
-# vana-client
+# vana-client (Android Port)
 
-A native client for FINAL FANTASY XI, written in Rust, for [LandSandBoat](https://github.com/LandSandBoat/server)
-(LSB) servers. It runs without Wine and without PlayOnline: it reads the game's data files and talks to the
-server directly.
+An approved Android port of [lenonk/vana-client](https://github.com/lenonk/vana-client) — a native client for FINAL FANTASY XI, written in Rust, for [LandSandBoat](https://github.com/LandSandBoat/server) (LSB) servers. It runs without Wine and without PlayOnline: it reads the game's data files and talks to the server directly.
 
-The goal is a faithful clone of the retail client first. Its menus, sprites, fonts, motions and cameras are rebuilt
-from the game's files and from the behaviour of the original executable. Improvements come after that.
-Retail limits that only existed because of 2002 hardware, like the 30 fps cap, become settings.
+> **Looking for desktop builds?** Use the upstream [lenonk/vana-client](https://github.com/lenonk/vana-client) repository and its [desktop releases page](https://github.com/lenonk/vana-client/releases) for Linux (x86-64 and ARM), Windows, and macOS (Apple Silicon and Intel).
 
-It runs on Linux (x86-64 and ARM), Windows and macOS (Apple Silicon and Intel); builds of each are on the
-[releases page](https://github.com/lenonk/vana-client/releases).
+## Acknowledgements
+
+Thank you to **Lenonk** (creator of `vana-client`), **Akreao**, and **TGffxi** for their work and contributions that made this Android port possible.
+
+## Differences from upstream `lenonk/vana-client`
+
+On top of the stock desktop client, this Android port adds:
+
+- **Android runtime & APK packaging**: Native Android window/Vulkan lifecycle, Android storage/installer handling (FXPK/LZX cabinets, serialized CAB extraction, hardened RAR error reporting, UTF-8 `unrar_sys` paths), Gradle APK project (`android/`), and Android release/update channels.
+- **Touch, IME, and virtual gamepad**: Multi-touch `input.on_touch` support, touch scroll/pan gestures (`touch_gesture`), Android software keyboard (`android_ime` / `swkbd`) with keyboard-safe viewport insets and back-button handling, and virtual gamepad routing.
+- **Mobile readability & HUD**: Physical phone UI scaling, bounded login and focused dialogs above the on-screen keyboard, edge/corner-packed mobile HUD (`mobile_hud`), mobile thermal/render defaults, Modern UI as the default interface, and a **Trust server** button on TLS certificate mismatch dialogs.
+- **Bundled Android mods**: Auto-installs, enables, grants permissions, and auto-upgrades **Touch Controls** (`1.8.5`, floating dual-thumb sticks that halt in menus), **Mobile Hotbar** (`1.0.9`, circular gamepad crossbar overlay with LT/RT triggers, base gamepad buttons, and macro manager), and **Mobile UI** (`0.1.49`, modular HUD with enlarged party frame and tap-to-inspect/action bag menus), plus default server catalogue support (`arusiasotto/vana-server-catalogue-template`).
+
+The goal remains a faithful clone of the retail client first. Its menus, sprites, fonts, motions and cameras are rebuilt from the game's files and from the behaviour of the original executable. Improvements come after that. Retail limits that only existed because of 2002 hardware, like the 30 fps cap, become settings.
 
 If you're having trouble or just want to chat, join us on [Discord](https://discord.gg/9WNtDsdw9y).
 
