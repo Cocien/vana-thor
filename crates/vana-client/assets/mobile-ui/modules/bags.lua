@@ -530,8 +530,8 @@ local function window_elements(bag, q, pick_items, pick_at)
   local cw = canvas_w(bag)
   local pick_tip = q == "" and "All bags." or "Only bags with matching items appear while search is active."
   return {
-    { type = "input", id = SEARCH, label = "Search", text = search_text, max = 64, filter = true,
-      tip = "Click this window once if needed, then type (same match rules as /find). Icons dim when the item does not match." },
+    { type = "input", id = SEARCH, label = "Search", text = search_text, max = 64,
+      tip = "Tap or click Search to type (same match rules as /find). Icons dim when the item does not match." },
     { type = "dropdown", id = BAG_PICK, label = "Bag", items = pick_items, at = pick_at, tip = pick_tip },
     { type = "buttons", id = SORT_BTN, label = "", items = { "Sort", "Organize" } },
     { type = "canvas", id = CANVAS, w = cw, h = viewport_h(), draw = draw_canvas(bag, scroll_row, q) },
@@ -619,7 +619,7 @@ local function repaint()
   if not ui.is_open(WIN) or cw ~= last_canvas_w or last_layout ~= WINDOW_LAYOUT then
     ui.window(WIN, {
       resize = true, title = "Bags",
-      help = "Search filters by item name; click the window once if typing goes to the game instead of Search. Ctrl+I toggles this window instead of the stock Items menu.",
+      help = "Search filters by item name (tap or click Search to type). Ctrl+I toggles this window instead of the stock Items menu.",
       elements = els,
     })
     ui.open(WIN)
