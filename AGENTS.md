@@ -17,3 +17,8 @@ For Claude Code, `.claude/settings.json` loads this file at session start and ru
 
 The hook reads the command text, so it catches slips, not everything (a script or an alias gets past it). It also
 needs `python3` on the path, which Windows often lacks. The rules hold either way.
+
+## Mod catalogue repo
+
+- Local location: `/run/media/charlesc/Data/Cursor Projects/vana-server-catalogue-template/`
+- Server / GitHub location: `https://github.com/arusiasotto/vana-server-catalogue-template`

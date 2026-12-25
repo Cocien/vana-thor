@@ -1,0 +1,26 @@
+name = "Armoire"
+version = "1.0.0"
+description = "Equipment frame for Vanadreams: view and equip main-job and subjob-eligible gear across all equip bags via c2s 0x050."
+permissions = ["packets.write"]
+
+[settings.intercept_equip]
+type = "bool"
+default = true
+label = "Intercept /equip"
+help = "Route /equip commands and macros through Armoire's 0x050 sender so subjob-eligible gear can be equipped."
+
+[settings.show_all_jobs]
+type = "bool"
+default = false
+label = "Show All Slot Gear"
+help = "List all items that fit the selected slot even if neither main nor sub job matches."
+
+[commands.armoire]
+help = "Opens or toggles the Armoire equipment window."
+args = "[open|close|toggle|equip <slot> <item>]"
+forms = [
+  { args = "", help = "Toggles the Armoire window." },
+  { args = "open", help = "Opens the Armoire window." },
+  { args = "close", help = "Closes the Armoire window." },
+  { args = "equip <slot> <item>", help = "Equips an item (or 'remove') into a slot via 0x050." },
+]
