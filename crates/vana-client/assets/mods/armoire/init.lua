@@ -263,8 +263,8 @@ local function sync_typed_filter()
   if settings.get("intercept_equip") then
     if not typed_filter_id then
       typed_filter_id = filters.typed(function(line)
-        local rest = line:match("^/equip%s+(.+)$")
-        if not rest then return nil end
+        local cmd, rest = line:match("^(/%S+)%s+(.+)$")
+        if not cmd or cmd:lower() ~= "/equip" then return nil end
         if equip.handle_equip_args(rest) then
           return false
         end
