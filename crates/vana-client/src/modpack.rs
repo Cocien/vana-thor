@@ -1,7 +1,7 @@
 //! The mod manager's files (not retail): mod folders under config::mods_dir() in XIPivot's layout (ROM*/<dir>/<file>.DAT
 //! and game-root files), and packs installed from archives (zip, 7z, rar) found in the Downloads folder or the mods
-//! folder. From a game-file pack only DATs at game paths and root cursor files are taken; a Lua mod (an archive or a
-//! folder with a mod.toml) is taken whole, hidden files left out.
+//! folder. From a game-file pack only DATs at game paths, its file tables (VTABLE / FTABLE) and root cursor files are
+//! taken; a Lua mod (an archive or a folder with a mod.toml) is taken whole, hidden files left out.
 
 use crate::config::ModRef;
 use anyhow::{Context, Result, anyhow, bail};
@@ -182,6 +182,22 @@ fn normalise(member: &str) -> Option<(String, usize)> {
             let prefix: usize = parts[..n - 3].iter().map(|p| p.len() + 1).sum();
             return Some((format!("ROM{r}/{dir}/{f}.DAT"), prefix));
         }
+    }
+    // A pack's file tables (its new file ids, dat/mod.rs): ROM1's at the root, ROMn's in its ROMn folder.
+    let upper = last.to_ascii_uppercase();
+    if let Some(r) = upper.strip_suffix(".DAT").and_then(|s| s.strip_prefix("VTABLE").or(s.strip_prefix("FTABLE")))
+        && r.bytes().all(|b| b.is_ascii_digit())
+    {
+        let parent = n.checked_sub(2).map(|i| parts[i].to_ascii_uppercase());
+        let in_rom = parent.as_deref().and_then(|p| p.strip_prefix("ROM"));
+        let (to, depth) = match in_rom {
+            Some(pr) if !r.is_empty() && pr == r => (format!("ROM{r}/{upper}"), n - 2),
+            Some(_) => return None,
+            None if r.is_empty() => (upper, n - 1),
+            None => return None,
+        };
+        let prefix: usize = parts[..depth].iter().map(|p| p.len() + 1).sum();
+        return Some((to, prefix));
     }
     // Root files go by lower-case names (the cursor loader asks for "mousenor.ani" and the like).
     if lower.ends_with(".ani") || lower.ends_with(".cur") {
@@ -777,6 +793,14 @@ mod tests {
         assert_eq!(normalise("Pack/rom3/1/2.dat"), Some(("ROM3/1/2.DAT".into(), 5)));
         assert_eq!(normalise("Mog Houses\\ROM\\0\\7.DAT"), Some(("ROM/0/7.DAT".into(), 11)));
         assert_eq!(normalise("x/CURSOR.ANI"), Some(("cursor.ani".into(), 2)));
+        // File tables: ROM1's at the root, ROMn's in its folder (the number matching), any case.
+        assert_eq!(normalise("pack/VTABLE.DAT"), Some(("VTABLE.DAT".into(), 5)));
+        assert_eq!(normalise("pack/ftable.dat"), Some(("FTABLE.DAT".into(), 5)));
+        assert_eq!(normalise("pack/rom9/vtable9.dat"), Some(("ROM9/VTABLE9.DAT".into(), 5)));
+        assert_eq!(normalise("ROM9/FTABLE9.DAT"), Some(("ROM9/FTABLE9.DAT".into(), 0)));
+        assert_eq!(normalise("ROM3/VTABLE9.DAT"), None);
+        assert_eq!(normalise("ROM9/VTABLE.DAT"), None);
+        assert_eq!(normalise("VTABLE9.DAT"), None);
         assert_eq!(normalise("readme.txt"), None);
         assert_eq!(normalise("ROM/abc/1.DAT"), None);
         assert_eq!(normalise("ROMX/1/1.DAT"), None);

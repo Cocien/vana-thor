@@ -89,71 +89,48 @@ pub struct DatIndex {
 
 impl DatIndex {
     pub fn open(ffxi_dir: &Path) -> Result<Self> {
-        let mut index = Self::open_stock(ffxi_dir)?;
-        index.overlays = Self::overlays(ffxi_dir, &index.entries);
-        Ok(index)
+        Self::open_with(ffxi_dir, crate::config::enabled_mod_dirs())
     }
 
-    /// Read the selected installation alone, even while a different server's overlays are active.
-    pub fn open_stock(ffxi_dir: &Path) -> Result<Self> {
-        let mut entries: Vec<(u8, u16)> = Vec::new();
-        for table in 1..=MAX_ROM {
-            let (dir, suffix) = if table == 1 {
-                (ffxi_dir.to_path_buf(), String::new())
-            } else {
-                (ffxi_dir.join(format!("ROM{table}")), table.to_string())
-            };
-            let vpath = dir.join(format!("VTABLE{suffix}.DAT"));
-            if !vpath.exists() {
-                continue;
-            }
-            let v = std::fs::read(&vpath)?;
-            let f = std::fs::read(dir.join(format!("FTABLE{suffix}.DAT")))?;
-            if f.len() < v.len() * 2 {
-                bail!("{} is shorter than its VTABLE", dir.display());
-            }
-            if entries.len() < v.len() {
-                entries.resize(v.len(), (0, 0));
-            }
-            // A later table can refer back to an earlier ROM. Keep the paired FTABLE offset.
-            for (id, &target_rom) in v.iter().enumerate() {
-                if target_rom == 0 {
-                    continue;
-                }
-                if target_rom > MAX_ROM {
-                    bail!("{}: resource {id} references unsupported ROM {target_rom}", vpath.display());
-                }
-                entries[id] = (target_rom, u16::from_le_bytes([f[id * 2], f[id * 2 + 1]]));
-            }
-        }
+    /// The install's file tables, then the ids they lack from the packs' own tables (`packs`, highest priority first),
+    /// and the packs' files over them.
+    fn open_with(ffxi_dir: &Path, packs: Vec<PathBuf>) -> Result<Self> {
+        let mut entries = tables(ffxi_dir)?;
         if entries.is_empty() {
             bail!("no VTABLE.DAT under {}", ffxi_dir.display());
         }
-        Ok(Self { root: ffxi_dir.to_path_buf(), library: library::Index::open(ffxi_dir)?, entries, overlays: None })
+        for pack in &packs {
+            match tables(pack) {
+                Ok(t) => add_new_ids(&mut entries, &t),
+                Err(e) => log::warn!("overlays: {}: {e:#}", pack.display()),
+            }
+        }
+        let overlays = if packs.is_empty() { None } else { Self::overlays(ffxi_dir, &packs, &entries) };
+        Ok(Self { root: ffxi_dir.to_path_buf(), library: library::Index::open(ffxi_dir)?, entries, overlays })
     }
 
-    /// The enabled mods' files by this install's ids: one scan for each install (a server's own game folder has its
-    /// own file tables) while the enabled folders stay the same.
-    fn overlays(ffxi_dir: &Path, entries: &[(u8, u16)]) -> Option<std::sync::Arc<overlay::Overlays>> {
+    /// The packs' files by these ids: one scan for each install (a server's own game folder has its own file tables)
+    /// while the enabled packs stay the same; every install shares the one mod list.
+    fn overlays(ffxi_dir: &Path, dirs: &[PathBuf], entries: &[(u8, u16)]) -> Option<std::sync::Arc<overlay::Overlays>> {
         use std::sync::{Arc, Mutex, OnceLock};
         type Scan = (PathBuf, Vec<PathBuf>, Arc<overlay::Overlays>);
-        let dirs = crate::config::enabled_mod_dirs();
-        if dirs.is_empty() {
-            return None;
-        }
         static SCANNED: OnceLock<Mutex<Vec<Scan>>> = OnceLock::new();
         let mut s = SCANNED.get_or_init(Default::default).lock().unwrap();
-        if let Some((_, _, o)) = s.iter().find(|(r, d, _)| r == ffxi_dir && *d == dirs) {
+        if let Some((_, _, o)) = s.iter().find(|(r, d, _)| r == ffxi_dir && d == dirs) {
             return Some(o.clone());
         }
         let ids: std::collections::HashMap<(u8, u16), u32> =
             entries.iter().enumerate().filter(|(_, e)| e.0 != 0).map(|(i, &e)| (e, i as u32)).collect();
-        let o = Arc::new(overlay::Overlays::scan(&dirs, &ids, crate::config::merged_dir()));
+        let o = Arc::new(overlay::Overlays::scan(dirs, &ids, crate::config::merged_dir()));
         s.retain(|(r, _, _)| r != ffxi_dir);
-        s.push((ffxi_dir.to_path_buf(), dirs, o.clone()));
+        s.push((ffxi_dir.to_path_buf(), dirs.to_vec(), o.clone()));
         Some(o)
     }
 
+    /// Read the selected installation alone, even while a different server's overlays are active.
+    pub fn open_stock(ffxi_dir: &Path) -> Result<Self> {
+        Self::open_with(ffxi_dir, Vec::new())
+    }
     /// The "FINAL FANTASY XI" folder it was opened on.
     pub fn root(&self) -> &Path {
         &self.root
@@ -205,6 +182,68 @@ impl DatIndex {
         let path = self.path(id).with_context(|| format!("file id {id} is not in the index"))?;
         std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
     }
+}
+
+/// The file tables under `root` (an install, or a pack laid out as one): per file id (rom, dir << 7 | file), rom 0
+/// absent. ROM1's are VTABLE.DAT / FTABLE.DAT at the root, ROMn's VTABLEn.DAT / FTABLEn.DAT in ROMn.
+fn tables(root: &Path) -> Result<Vec<(u8, u16)>> {
+    let mut entries: Vec<(u8, u16)> = Vec::new();
+    for table in 1..=MAX_ROM {
+        let (dir, suffix) = if table == 1 {
+            (Some(root.to_path_buf()), String::new())
+        } else {
+            (find(root, &format!("ROM{table}")), table.to_string())
+        };
+        let Some(vpath) = dir.as_deref().and_then(|d| find(d, &format!("VTABLE{suffix}.DAT"))) else { continue };
+        let fpath = dir.as_deref().and_then(|d| find(d, &format!("FTABLE{suffix}.DAT")));
+        let v = std::fs::read(&vpath)?;
+        let f = std::fs::read(fpath.with_context(|| format!("{} has no FTABLE beside it", vpath.display()))?)?;
+        if f.len() < v.len() * 2 {
+            bail!("{} is shorter than its VTABLE", vpath.display());
+        }
+        if entries.len() < v.len() {
+            entries.resize(v.len(), (0, 0));
+        }
+        // A later table can refer back to an earlier ROM. Keep the paired FTABLE offset.
+        for (id, &target_rom) in v.iter().enumerate() {
+            if target_rom == 0 {
+                continue;
+            }
+            if target_rom > MAX_ROM {
+                bail!("{}: resource {id} references unsupported ROM {target_rom}", vpath.display());
+            }
+            entries[id] = (target_rom, u16::from_le_bytes([f[id * 2], f[id * 2 + 1]]));
+        }
+    }
+    Ok(entries)
+}
+
+/// A pack's ids that the tables so far lack (new files, as a server's added faces): an id they have stays theirs (a
+/// pack's copy of an older table never moves a file SE has since), as does a place a file already has.
+fn add_new_ids(entries: &mut Vec<(u8, u16)>, pack: &[(u8, u16)]) {
+    let used: std::collections::HashSet<(u8, u16)> = entries.iter().copied().filter(|e| e.0 != 0).collect();
+    for (id, &e) in pack.iter().enumerate() {
+        if e.0 == 0 || used.contains(&e) || entries.get(id).is_some_and(|x| x.0 != 0) {
+            continue;
+        }
+        if entries.len() <= id {
+            entries.resize(id + 1, (0, 0));
+        }
+        entries[id] = e;
+    }
+}
+
+/// `name` in `dir`, any case (packs made on Windows).
+fn find(dir: &Path, name: &str) -> Option<PathBuf> {
+    let exact = dir.join(name);
+    if exact.is_file() || exact.is_dir() {
+        return Some(exact);
+    }
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        .map(|e| e.path())
 }
 
 /// Installed-content mask (FFXiMain DAT_10444110 + 0x10, FUN_101b9b80) for the ROMs present.
@@ -440,6 +479,38 @@ mod tests {
         assert_eq!(index.path(0), Some(root.join("ROM/0/1.DAT")));
         assert_eq!(index.path(1), Some(rom.join("1/0.DAT")));
         assert_eq!(index.path(2), Some(rom.join("1/1.DAT")));
+    }
+
+    /// A pack's own tables add the ids the install lacks and its files serve them whole; ids and places the install
+    /// has stay the install's, and the install alone knows none of the pack's.
+    #[test]
+    fn a_pack_adds_new_ids_from_its_tables() {
+        let dir = std::env::temp_dir().join(format!("vana-pack-ids-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let table = |d: &Path, rom: u8, v: &str, f: &str, ids: &[(usize, u16)], len: usize| {
+            std::fs::create_dir_all(d).unwrap();
+            let (mut vt, mut ft) = (vec![0u8; len], vec![0u8; len * 2]);
+            for &(id, packed) in ids {
+                vt[id] = rom;
+                ft[id * 2..id * 2 + 2].copy_from_slice(&packed.to_le_bytes());
+            }
+            std::fs::write(d.join(v), vt).unwrap();
+            std::fs::write(d.join(f), ft).unwrap();
+        };
+        let (install, pack) = (dir.join("install"), dir.join("pack"));
+        table(&install, 1, "VTABLE.DAT", "FTABLE.DAT", &[(2, 1 << 7 | 5)], 8);
+        table(&install.join("ROM9"), 9, "VTABLE9.DAT", "FTABLE9.DAT", &[(3, 1 << 7 | 5)], 8);
+        // The pack's id 2 would move a stock file and its id 11 takes stock's place: both left out.
+        table(&pack.join("rom9"), 9, "vtable9.dat", "ftable9.dat", &[(2, 7), (10, 100 << 7), (11, 1 << 7 | 5)], 12);
+        let face = pack.join("rom9/100/0.DAT");
+        std::fs::create_dir_all(face.parent().unwrap()).unwrap();
+        std::fs::write(&face, b"face").unwrap();
+        let idx = DatIndex::open_with(&install, vec![pack.clone()]).unwrap();
+        assert_eq!(idx.path(10), Some(face));
+        assert_eq!(idx.path(2), Some(install.join("ROM/1/5.DAT")));
+        assert_eq!(idx.path(11), None);
+        assert_eq!(DatIndex::open_with(&install, Vec::new()).unwrap().path(10), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A DLL table is built once for each game folder, from that folder's FFXiMain.

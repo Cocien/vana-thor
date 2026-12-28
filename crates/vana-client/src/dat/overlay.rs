@@ -30,7 +30,7 @@ pub struct Overlays {
 }
 
 impl Overlays {
-    /// Every ROM*/<dir>/<file>.DAT of the mods that the stock tables know (`ids`: (rom, dir << 7 | file) -> id).
+    /// Every ROM*/<dir>/<file>.DAT of the mods that the tables know (`ids`: (rom, dir << 7 | file) -> id).
     pub fn scan(dirs: &[PathBuf], ids: &HashMap<(u8, u16), u32>, cache: PathBuf) -> Self {
         let mut by_id: HashMap<u32, Vec<PathBuf>> = HashMap::new();
         let mut unknown = 0;
@@ -80,6 +80,10 @@ impl Overlays {
     /// The file to read for `id`: a merged build in the cache, a mod's whole file, or None (stock).
     pub fn resolve(&self, id: u32, stock: &Path) -> Option<PathBuf> {
         let mods = self.by_id.get(&id)?;
+        // A file only the packs have (an id their tables add): nothing to merge into.
+        if !stock.is_file() {
+            return mods.first().cloned();
+        }
         let mut h = std::collections::hash_map::DefaultHasher::new();
         if id == super::actions::FILE {
             MERGE_VERSION.hash(&mut h);
