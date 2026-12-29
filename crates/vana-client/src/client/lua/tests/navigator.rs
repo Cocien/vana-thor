@@ -44,7 +44,6 @@ fn android_adds_navigator_disabled_and_keeps_player_choices() {
     fs::remove_dir_all(&root).unwrap();
 }
 
-#[cfg(target_os = "android")]
 #[test]
 fn zone_links_match_the_clients_walking_exits() {
     let vm = repo_mod_vm(&Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/navigator"));

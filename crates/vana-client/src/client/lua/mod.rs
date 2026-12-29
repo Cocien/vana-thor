@@ -2406,6 +2406,7 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| p.join("mod.toml").is_file())
             .collect();
+        dirs.push(root.with_file_name("navigator"));
         dirs.sort();
         dirs
     }
