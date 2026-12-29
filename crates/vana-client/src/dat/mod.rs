@@ -4,6 +4,8 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
+pub(crate) mod library;
+
 /// The updater's copy of FFXiMain.dll under a game folder: ours, where retail, Windower and Ashita never load code from.
 pub const OWN_FFXIMAIN: &str = "vana-client/FFXiMain.dll";
 
@@ -72,10 +74,13 @@ impl<T: Sync + 'static> DllTable<T> {
     }
 }
 
+const MAX_ROM: u8 = 10;
+
 /// `VTABLE{n}.DAT` holds one byte per file id (the ROM number when present);
 /// `FTABLE{n}.DAT` a u16 per id: `dir << 7 | file`.
 pub struct DatIndex {
     root: PathBuf,
+    library: library::Index,
     /// Per file id: (rom number, packed dir/file); rom 0 means absent.
     entries: Vec<(u8, u16)>,
     /// The enabled mods (config `mods`; FFXI_NO_MODS turns them off), scanned once per process.
@@ -84,12 +89,19 @@ pub struct DatIndex {
 
 impl DatIndex {
     pub fn open(ffxi_dir: &Path) -> Result<Self> {
+        let mut index = Self::open_stock(ffxi_dir)?;
+        index.overlays = Self::overlays(ffxi_dir, &index.entries);
+        Ok(index)
+    }
+
+    /// Read the selected installation alone, even while a different server's overlays are active.
+    pub fn open_stock(ffxi_dir: &Path) -> Result<Self> {
         let mut entries: Vec<(u8, u16)> = Vec::new();
-        for rom in 1..=10u8 {
-            let (dir, suffix) = if rom == 1 {
+        for table in 1..=MAX_ROM {
+            let (dir, suffix) = if table == 1 {
                 (ffxi_dir.to_path_buf(), String::new())
             } else {
-                (ffxi_dir.join(format!("ROM{rom}")), rom.to_string())
+                (ffxi_dir.join(format!("ROM{table}")), table.to_string())
             };
             let vpath = dir.join(format!("VTABLE{suffix}.DAT"));
             if !vpath.exists() {
@@ -103,21 +115,25 @@ impl DatIndex {
             if entries.len() < v.len() {
                 entries.resize(v.len(), (0, 0));
             }
-            for (id, &present) in v.iter().enumerate() {
-                if present != 0 {
-                    entries[id] = (rom, u16::from_le_bytes([f[id * 2], f[id * 2 + 1]]));
+            // A later table can refer back to an earlier ROM. Keep the paired FTABLE offset.
+            for (id, &target_rom) in v.iter().enumerate() {
+                if target_rom == 0 {
+                    continue;
                 }
+                if target_rom > MAX_ROM {
+                    bail!("{}: resource {id} references unsupported ROM {target_rom}", vpath.display());
+                }
+                entries[id] = (target_rom, u16::from_le_bytes([f[id * 2], f[id * 2 + 1]]));
             }
         }
         if entries.is_empty() {
             bail!("no VTABLE.DAT under {}", ffxi_dir.display());
         }
-        let overlays = Self::overlays(ffxi_dir, &entries);
-        Ok(Self { root: ffxi_dir.to_path_buf(), entries, overlays })
+        Ok(Self { root: ffxi_dir.to_path_buf(), library: library::Index::open(ffxi_dir)?, entries, overlays: None })
     }
 
     /// The enabled mods' files by this install's ids: one scan for each install (a server's own game folder has its
-    /// own file tables) while the enabled mods stay the same; every install shares the one mod list.
+    /// own file tables) while the enabled folders stay the same.
     fn overlays(ffxi_dir: &Path, entries: &[(u8, u16)]) -> Option<std::sync::Arc<overlay::Overlays>> {
         use std::sync::{Arc, Mutex, OnceLock};
         type Scan = (PathBuf, Vec<PathBuf>, Arc<overlay::Overlays>);
@@ -136,13 +152,6 @@ impl DatIndex {
         s.retain(|(r, _, _)| r != ffxi_dir);
         s.push((ffxi_dir.to_path_buf(), dirs, o.clone()));
         Some(o)
-    }
-
-    /// The install alone, no mods (texture exports for packs).
-    pub fn open_stock(ffxi_dir: &Path) -> Result<Self> {
-        let mut index = Self::open(ffxi_dir)?;
-        index.overlays = None;
-        Ok(index)
     }
 
     /// The "FINAL FANTASY XI" folder it was opened on.
@@ -164,13 +173,28 @@ impl DatIndex {
         self.entries.len()
     }
 
+    /// Different IDs often share a DAT. Visit each file once, in ROM and directory order.
+    pub fn mapped_files(&self) -> (usize, Vec<u32>) {
+        let mut files = std::collections::BTreeMap::new();
+        let mut mapped = 0;
+        for (id, &entry) in self.entries.iter().enumerate() {
+            if entry.0 != 0 {
+                mapped += 1;
+                files.insert(entry, id as u32);
+            }
+        }
+        (mapped, files.into_values().collect())
+    }
+
     pub fn path(&self, id: u32) -> Option<PathBuf> {
         let &(rom, packed) = self.entries.get(id as usize)?;
         if rom == 0 {
             return None;
         }
-        let rom_dir = if rom == 1 { "ROM".to_string() } else { format!("ROM{rom}") };
-        let stock = self.root.join(rom_dir).join((packed >> 7).to_string()).join(format!("{}.DAT", packed & 0x7F));
+        let stock = self.library.path(rom, packed).unwrap_or_else(|| {
+            let rom_dir = if rom == 1 { "ROM".to_string() } else { format!("ROM{rom}") };
+            self.root.join(rom_dir).join((packed >> 7).to_string()).join(format!("{}.DAT", packed & 0x7F))
+        });
         match &self.overlays {
             Some(o) if o.has(id) => Some(o.resolve(id, &stock).unwrap_or(stock)),
             _ => Some(stock),
@@ -298,6 +322,104 @@ mod fuzz;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_profiles_resolve_immutable_dats_through_their_own_tables() -> Result<()> {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("vana-shared-rom-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let install = |name: &str, file: u8, bytes: &[u8]| -> Result<DatIndex> {
+            let root = dir.join("Library/profiles").join(name);
+            let game = root.join("SquareEnix/FINAL FANTASY XI");
+            fs::create_dir_all(&game)?;
+            fs::write(game.join("VTABLE.DAT"), [1])?;
+            fs::write(game.join("FTABLE.DAT"), [file, 0])?;
+            fs::write(game.join("FFXiMain.dll"), name)?;
+            let mut writer = library::Writer::open(&root)?;
+            assert!(writer.put(Path::new(&format!("ROM/0/{file}.DAT")), &mut &bytes[..])?);
+            writer.commit()?;
+            DatIndex::open_stock(&game)
+        };
+        let a = install("one", 1, b"common")?;
+        let b = install("two", 3, b"common")?;
+        assert_eq!(a.path(0), b.path(0));
+        assert_eq!(fs::read(ffximain(a.root()))?, b"one");
+        assert_eq!(fs::read(ffximain(b.root()))?, b"two");
+        let updated = install("two", 3, b"patch")?;
+        assert_eq!(updated.read(0)?, b"patch");
+        assert_eq!(b.read(0)?, b"common");
+        assert_eq!(DatIndex::open_stock(a.root())?.read(0)?, b"common");
+        let mut writer = library::Writer::open(&dir.join("Library/profiles/one"))?;
+        for name in ["FFXiMain.dll", "FTABLE.DAT", "ROM2/VTABLE2.DAT", "ROM/0/128.DAT", "ROM/../1.DAT"] {
+            assert!(!writer.put(Path::new(name), &mut &b"private"[..])?);
+        }
+        fs::write(a.path(0).unwrap(), b"broken")?;
+        assert!(install("three", 1, b"common").is_err());
+        assert_eq!(updated.read(0)?, b"patch");
+        fs::write(dir.join("Library/profiles/one/.vana-rom-v1.json"), br#"{"65537":"../escape"}"#)?;
+        assert!(DatIndex::open_stock(a.root()).is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_vtable_entry_reads_the_rom_named_by_the_byte() -> Result<()> {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("vana-repeated-rom-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        fs::create_dir_all(root.join("ROM/27"))?;
+        fs::write(root.join("ROM/27/103.DAT"), b"original")?;
+        fs::write(root.join("VTABLE.DAT"), [1])?;
+        fs::write(root.join("FTABLE.DAT"), [0xe7, 0x0d])?;
+        let later = root.join("ROM9");
+        fs::create_dir(&later)?;
+        fs::write(later.join("VTABLE9.DAT"), [1])?;
+        fs::write(later.join("FTABLE9.DAT"), [0xe7, 0x0d])?;
+        let result = DatIndex::open_stock(&root)?.read(0);
+        fs::remove_dir_all(root)?;
+        assert_eq!(result?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn shared_index_keeps_the_offset_from_the_winning_pair() -> Result<()> {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("vana-cross-table-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let root = dir.join("Library/profiles/test");
+        let game = root.join("SquareEnix/FINAL FANTASY XI");
+        let later = game.join("ROM9");
+        fs::create_dir_all(&later)?;
+        fs::write(game.join("VTABLE.DAT"), [1, 1])?;
+        fs::write(game.join("FTABLE.DAT"), [2, 0, 2, 0])?;
+        fs::write(later.join("VTABLE9.DAT"), [1, 0])?;
+        fs::write(later.join("FTABLE9.DAT"), [3, 0, 0, 0])?;
+        let mut writer = library::Writer::open(&root)?;
+        writer.put(Path::new("ROM/0/2.DAT"), &mut &b"base"[..])?;
+        writer.put(Path::new("ROM/0/3.DAT"), &mut &b"override"[..])?;
+        writer.commit()?;
+        let index = DatIndex::open_stock(&game)?;
+        let overridden = index.read(0);
+        let retained = index.read(1);
+        fs::remove_dir_all(dir)?;
+        assert_eq!(overridden?, b"override");
+        assert_eq!(retained?, b"base");
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_rom_reports_the_table_and_resource() -> Result<()> {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("vana-invalid-rom-{}", std::process::id()));
+        fs::create_dir(&root)?;
+        fs::write(root.join("VTABLE.DAT"), [0, 11])?;
+        fs::write(root.join("FTABLE.DAT"), [0; 4])?;
+        let result = DatIndex::open_stock(&root);
+        fs::remove_dir_all(root)?;
+        let error = result.err().expect("unsupported ROM accepted").to_string();
+        assert!(error.contains("VTABLE.DAT") && error.contains("resource 1") && error.contains("ROM 11"), "{error}");
+        Ok(())
+    }
 
     #[test]
     fn rom10_extends_and_overrides_the_index() {

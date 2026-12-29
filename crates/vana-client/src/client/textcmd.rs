@@ -222,6 +222,22 @@ fn parse_rows(dll: &[u8]) -> Option<Vec<(String, u16, u16)>> {
     Some(t)
 }
 
+pub(super) fn check_basic_commands(dll: &[u8]) -> Result<(), String> {
+    let rows = parse_rows(dll).ok_or("Cannot read the command table in FFXiMain.dll.")?;
+    let mismatches: Vec<_> = [("/heal", id::HEAL), ("/yes", 0xa9), ("/no", 0xa8), ("/wave", 0xaa)]
+        .into_iter()
+        .filter_map(|(name, expected)| {
+            let found = rows.iter().find(|(n, _, _)| n == name).map(|(_, id, _)| *id);
+            (found != Some(expected)).then_some(name)
+        })
+        .collect();
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Missing or incompatible commands: {}.", mismatches.join(", ")))
+    }
+}
+
 /// The command table, its rows in order (for /?), and /?'s help entries and file.
 struct Commands {
     map: Table,
@@ -236,12 +252,8 @@ fn dispatch_table(rows: &[(String, u16, u16)]) -> Table {
 }
 
 /// Check the installed command IDs against the handlers before accepting a server installation.
-#[cfg(any(target_os = "android", test))]
 pub(super) fn supports_basic_commands(dll: &[u8]) -> bool {
-    let Some(table) = parse_table(dll) else { return false };
-    [("/heal", id::HEAL), ("/yes", 0xa9), ("/no", 0xa8), ("/wave", 0xaa)]
-        .into_iter()
-        .all(|(name, id)| table.get(name).is_some_and(|entry| entry.0 == id))
+    check_basic_commands(dll).is_ok()
 }
 
 fn commands() -> &'static Commands {
