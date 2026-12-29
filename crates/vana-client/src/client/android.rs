@@ -316,6 +316,7 @@ impl App {
             log::warn!("saving the config: {e:#}");
         }
         crate::dat::dll_files_changed();
+        crate::dat::overlays_changed();
         self.codec = None;
         self.name_tables = None;
         self.audio = None;

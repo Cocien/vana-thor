@@ -16635,6 +16635,7 @@ impl App {
             log::warn!("saving the config: {e:#}");
         }
         crate::dat::dll_files_changed();
+        crate::dat::overlays_changed();
         self.name_tables = None;
         self.audio = None;
         self.audio_tried = false;
@@ -16761,7 +16762,8 @@ impl App {
                     }
                 }
                 server_picker::Action::SaveStartupDats(key, dats) => {
-                    if crate::config::ServerProfile::from_config(&self.cfg).key() == key {
+                    let active = crate::config::ServerProfile::from_config(&self.cfg).key() == key;
+                    if active {
                         let lua = crate::modpack::lua_folders();
                         for pack in self.cfg.mods.iter_mut().filter(|m| !lua.contains(&m.name)) {
                             pack.enabled = dats.contains(&pack.name);
@@ -16782,6 +16784,12 @@ impl App {
                         picker.note = format!("Could not save startup DATs: {e}");
                     } else {
                         picker.note = "Saved startup DATs.".into();
+                        if active {
+                            #[cfg(target_os = "android")]
+                            self.android_reload_profile();
+                            #[cfg(not(target_os = "android"))]
+                            self.reload_profile();
+                        }
                     }
                 }
                 server_picker::Action::Stay => {}
@@ -16790,6 +16798,9 @@ impl App {
                 action @ (server_picker::Action::Play | server_picker::Action::PlayUpdated) => {
                     self.server_picker = None;
                     if matches!(action, server_picker::Action::PlayUpdated) {
+                        #[cfg(target_os = "android")]
+                        self.android_reload_profile();
+                        #[cfg(not(target_os = "android"))]
                         self.reload_profile();
                     }
                     self.opening = (self.cfg.tool("0022") != 0)
@@ -16823,8 +16834,14 @@ impl App {
                     self.trust_for = (self.cfg.server.clone(), self.cfg.username.clone());
                     self.status.clear();
                     if first || (retail && self.cfg.game_dir != dir) {
+                        #[cfg(target_os = "android")]
+                        self.android_use_game_dir(dir);
+                        #[cfg(not(target_os = "android"))]
                         self.use_game_dir(dir);
                     } else {
+                        #[cfg(target_os = "android")]
+                        self.android_reload_profile();
+                        #[cfg(not(target_os = "android"))]
                         self.reload_profile();
                     }
                     if launcher || first {

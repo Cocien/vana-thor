@@ -76,6 +76,16 @@ impl<T: Sync + 'static> DllTable<T> {
 
 const MAX_ROM: u8 = 10;
 
+static SCANNED: std::sync::OnceLock<std::sync::Mutex<Vec<(PathBuf, Vec<PathBuf>, std::sync::Arc<overlay::Overlays>)>>> =
+    std::sync::OnceLock::new();
+
+/// Drops cached mod overlay scans so newly installed or toggled DAT packs take effect on the next `DatIndex::open`.
+pub fn overlays_changed() {
+    if let Some(m) = SCANNED.get() {
+        m.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 /// `VTABLE{n}.DAT` holds one byte per file id (the ROM number when present);
 /// `FTABLE{n}.DAT` a u16 per id: `dir << 7 | file`.
 pub struct DatIndex {
@@ -112,10 +122,8 @@ impl DatIndex {
     /// The packs' files by these ids: one scan for each install (a server's own game folder has its own file tables)
     /// while the enabled packs stay the same; every install shares the one mod list.
     fn overlays(ffxi_dir: &Path, dirs: &[PathBuf], entries: &[(u8, u16)]) -> Option<std::sync::Arc<overlay::Overlays>> {
-        use std::sync::{Arc, Mutex, OnceLock};
-        type Scan = (PathBuf, Vec<PathBuf>, Arc<overlay::Overlays>);
-        static SCANNED: OnceLock<Mutex<Vec<Scan>>> = OnceLock::new();
-        let mut s = SCANNED.get_or_init(Default::default).lock().unwrap();
+        use std::sync::Arc;
+        let mut s = SCANNED.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, o)) = s.iter().find(|(r, d, _)| r == ffxi_dir && d == dirs) {
             return Some(o.clone());
         }
