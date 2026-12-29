@@ -1126,7 +1126,7 @@ impl Default for Config {
             mods: Vec::new(),
             modern_ui: cfg!(target_os = "android"),
             automatic_updates: true,
-            lotekkie_tools: true,
+            lotekkie_tools: cfg!(target_os = "android"),
             modern_scale: 60,
             modern_opacity: if cfg!(target_os = "android") { 0.94 } else { 0.85 },
             android_auto_hud: false,
