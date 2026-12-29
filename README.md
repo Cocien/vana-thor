@@ -8,7 +8,7 @@ An approved Android port of [lenonk/vana-client](https://github.com/lenonk/vana-
 
 ## Acknowledgements
 
-Thank you to **Lenonk** (creator of `vana-client`), **Akreao**, and **TGffxi** for their work and contributions that made this Android port possible.
+Thank you to **Lenonk** (creator of `vana-client`), **Akreao**, **Sjshovan** and **TGffxi** for their work and contributions that made this Android port possible.
 
 If you'd like to support **Lenonk's** work on `vana-client`:
 
