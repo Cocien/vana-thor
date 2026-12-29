@@ -97,9 +97,23 @@ fn first_page(class: u8) -> u8 {
 /// first draws, FUN_101aedc0).
 #[derive(Clone, Debug)]
 pub struct Keyboard {
+    #[cfg(target_os = "android")]
+    pub speech: super::dictation::Session,
     page: u8,
     pub cursor: u16,
     at: std::cell::Cell<Option<(f32, f32)>>,
+}
+
+impl Keyboard {
+    fn new() -> Self {
+        Self {
+            page: first_page(5),
+            cursor: 8,
+            at: Default::default(),
+            #[cfg(target_os = "android")]
+            speech: Default::default(),
+        }
+    }
 }
 
 /// The keys right of the grid: Backspace, Tab, Config, SHIFT, SPACE, Enter.
@@ -118,7 +132,7 @@ fn open_over_field(w: &mut World) {
     if !super::text_field_open(w) {
         w.typing = true;
     }
-    w.swkbd = Some(Keyboard { page: first_page(5), cursor: 8, at: Default::default() });
+    w.swkbd = Some(Keyboard::new());
 }
 
 /// Android system Back: dismiss the keyboard, or open it like the pad's RB without config 0xc9 (phones have no RB).
@@ -383,6 +397,8 @@ pub fn draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Option<[f32; 4]> {
         gu.sprite_scaled(HAND, 0, r[0] + 14.0 * s, r[1] + 14.0 * s, s, s, 0x8080_8080);
     }
     super::winhits::record_rects(w, NAME, win.frame, kids);
+    #[cfg(target_os = "android")]
+    k.speech.bounds.set(Some(win.frame));
     Some(win.frame)
 }
 
@@ -427,7 +443,7 @@ pub fn zone_out(w: &mut World) {
 
 pub fn zone_in(w: &mut World) {
     if std::mem::take(&mut w.swkbd_reopen) && w.typing {
-        w.swkbd = Some(Keyboard { page: first_page(5), cursor: 8, at: Default::default() });
+        w.swkbd = Some(Keyboard::new());
     }
 }
 

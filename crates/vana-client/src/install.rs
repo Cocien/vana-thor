@@ -3,12 +3,11 @@
 //! the name dictionary the character creator reads is copied (poldic.rs).
 
 use crate::cabx;
+use crate::fxpk;
 use crate::msi_db::{Database, DirResolver};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
-use std::io::Read;
-#[cfg(any(target_os = "android", test))]
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +17,10 @@ pub const INSTALLER_VOLUMES: usize = 5;
 
 pub fn installer_volume_name(i: usize) -> String {
     if i == 1 { "FFXIFullSetup_US.part1.exe".into() } else { format!("FFXIFullSetup_US.part{i}.rar") }
+}
+
+pub fn fxpk_volume_name(i: usize) -> String {
+    format!("FFXI_US.p{i:02}")
 }
 
 fn find_volume_named(dir: &Path, want: &str) -> Option<PathBuf> {
@@ -32,15 +35,22 @@ fn find_volume_named(dir: &Path, want: &str) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
-/// First staged installer entry under `dir` (`FFXIFullSetup_US.part1.exe`).
-#[cfg(any(target_os = "android", test))]
-pub fn staged_installer_entry(dir: &Path) -> Option<PathBuf> {
-    find_volume_named(dir, &installer_volume_name(1))
+fn dir_uses_fxpk(dir: &Path) -> bool {
+    find_volume_named(dir, &fxpk_volume_name(1)).is_some()
 }
 
-/// One installer volume under `dir`, matching `FFXIFullSetup_US.part1..5` without regard to case.
+fn volume_name_for_dir(dir: &Path, i: usize) -> String {
+    if dir_uses_fxpk(dir) { fxpk_volume_name(i) } else { installer_volume_name(i) }
+}
+
+/// First staged installer entry under `dir` (`FFXI_US.p01` or `FFXIFullSetup_US.part1.exe`).
+pub fn staged_installer_entry(dir: &Path) -> Option<PathBuf> {
+    find_volume_named(dir, &fxpk_volume_name(1)).or_else(|| find_volume_named(dir, &installer_volume_name(1)))
+}
+
+/// One installer volume under `dir`, matching `FFXI_US.p01`..`p05` or `FFXIFullSetup_US.part1..5` without regard to case.
 pub fn find_installer_volume(dir: &Path, part: usize) -> Option<PathBuf> {
-    find_volume_named(dir, &installer_volume_name(part))
+    find_volume_named(dir, &volume_name_for_dir(dir, part))
 }
 
 fn missing_volume_hint(dir: &Path, want: &str) -> String {
@@ -165,7 +175,6 @@ pub fn installer_volume_ok(path: &Path, part: usize) -> Result<()> {
 }
 
 /// Byte size of the five volumes when every file is present.
-#[cfg(any(target_os = "android", test))]
 pub fn installer_dir_bytes(dir: &Path) -> u64 {
     (1..=INSTALLER_VOLUMES)
         .filter_map(|i| find_installer_volume(dir, i).and_then(|p| std::fs::metadata(&p).ok().map(|m| m.len())))
@@ -173,7 +182,6 @@ pub fn installer_dir_bytes(dir: &Path) -> u64 {
 }
 
 /// Copies or moves validated volumes into `stash` (for example `game_dir/.download`).
-#[cfg(any(target_os = "android", test))]
 pub fn stage_installer_volumes(src: &Path, stash: &Path, progress: &Progress) -> Result<()> {
     validate_installer_dir(src)?;
     std::fs::create_dir_all(stash)?;
@@ -187,7 +195,7 @@ pub fn stage_installer_volumes(src: &Path, stash: &Path, progress: &Progress) ->
     progress.begin(BaseStep::Download, "Preparing installer files", total);
     let mut done = 0u64;
     for i in 1..=INSTALLER_VOLUMES {
-        let name = installer_volume_name(i);
+        let name = volume_name_for_dir(src, i);
         let from = find_installer_volume(src, i).with_context(|| format!("missing {name} under {}", src.display()))?;
         let dest = stash.join(&name);
         installer_volume_ok(&from, i)?;
@@ -209,7 +217,6 @@ pub fn stage_installer_volumes(src: &Path, stash: &Path, progress: &Progress) ->
     validate_installer_dir(stash)
 }
 
-#[cfg(any(target_os = "android", test))]
 fn copy_file_progress(from: &Path, to: &Path, progress: &Progress, done: &mut u64) -> Result<()> {
     let mut src = std::fs::File::open(from)?;
     let mut dst = std::fs::File::create(to)?;
@@ -227,7 +234,6 @@ fn copy_file_progress(from: &Path, to: &Path, progress: &Progress, done: &mut u6
 }
 
 /// Deletes the five FFXIFullSetup volumes and removes `dir` when empty.
-#[cfg(any(target_os = "android", test))]
 pub fn remove_installer_volumes(dir: &Path) -> Result<()> {
     for i in 1..=INSTALLER_VOLUMES {
         if let Some(p) = find_installer_volume(dir, i) {
@@ -243,13 +249,88 @@ pub fn remove_installer_volumes(dir: &Path) -> Result<()> {
 /// All five volumes in one folder, each readable and large enough to unpack.
 pub fn validate_installer_dir(dir: &Path) -> Result<()> {
     for i in 1..=INSTALLER_VOLUMES {
-        let want = installer_volume_name(i);
+        let want = volume_name_for_dir(dir, i);
         let Some(path) = find_installer_volume(dir, i) else {
             bail!("missing {want}{}", missing_volume_hint(dir, &want));
         };
         installer_volume_ok(&path, i)?;
     }
     Ok(())
+}
+
+/// Returns ordered `FFXI_US.p01`..`pNN` part paths when `source` is an `FXPK` part or a folder holding them.
+fn fxpk_parts(source: &Path) -> Option<Vec<PathBuf>> {
+    let first = if source.is_dir() {
+        let p = source.join("FFXI_US.p01");
+        p.is_file().then_some(p)?
+    } else if source.is_file() {
+        let ext = source.extension()?.to_str()?;
+        if !ext.eq_ignore_ascii_case("p01") {
+            return None;
+        }
+        source.to_path_buf()
+    } else {
+        return None;
+    };
+    let stem = first.file_stem()?.to_string_lossy().into_owned();
+    let dir = first.parent()?.to_path_buf();
+    let mut parts = vec![first];
+    for idx in 2..=99 {
+        let next = dir.join(format!("{stem}.p{idx:02}"));
+        if !next.is_file() {
+            break;
+        }
+        parts.push(next);
+    }
+    Some(parts)
+}
+
+/// Sequential reader over split `FXPK` part files.
+struct ChainFiles {
+    paths: Vec<PathBuf>,
+    idx: usize,
+    cur: Option<std::fs::File>,
+}
+
+impl ChainFiles {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths, idx: 0, cur: None }
+    }
+}
+
+impl std::io::Read for ChainFiles {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cur.is_none() {
+                let Some(path) = self.paths.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.cur = Some(std::fs::File::open(path)?);
+                self.idx += 1;
+            }
+            let n = self.cur.as_mut().unwrap().read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.cur = None;
+        }
+    }
+}
+
+/// Unpacks wanted entries from split `FXPK` (`lzms-block` + TAR) installer parts into `staging`.
+fn unpack_fxpk(
+    parts: &[PathBuf],
+    staging: &Path,
+    progress: &Progress,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<PathBuf> {
+    let total: u64 = parts.iter().filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len())).sum();
+    progress.begin(BaseStep::Unpack, "Unpacking installer archive", total);
+    std::fs::create_dir_all(staging)?;
+    let reader = std::io::BufReader::new(ChainFiles::new(parts.to_vec()));
+    let fxpk = fxpk::FxpkReader::new(reader)?;
+    fxpk::extract_tar(fxpk, staging, progress, wanted)?;
+    Ok(staging.to_path_buf())
 }
 
 /// Extracts the wanted files from the multi-volume RAR self-extractor; the package folder they land in.
@@ -344,6 +425,12 @@ pub fn install_name_dic(source: &Path, game_dir: &Path, staging: &Path, progress
     if let Some(msi) = direct {
         return copy_name_dic(&msi, game_dir, true);
     }
+    if let Some(parts) = fxpk_parts(source) {
+        let root = unpack_fxpk(&parts, staging, progress, |name| name == Path::new(POL_MSI))?;
+        let copied = copy_name_dic(&root.join(POL_MSI), game_dir, true);
+        std::fs::remove_dir_all(staging).ok();
+        return copied;
+    }
     if !source.is_file() {
         bail!("{} is neither the installer, an extracted copy of it, nor {POL_MSI}", source.display());
     }
@@ -357,6 +444,16 @@ pub fn install_name_dic(source: &Path, game_dir: &Path, staging: &Path, progress
 pub fn install(opts: &Options, progress: Arc<Progress>) -> Result<()> {
     let (root, unpacked) = match package_root(&opts.source) {
         Some(root) => (root, false),
+        None if fxpk_parts(&opts.source).is_some() => {
+            let parts = fxpk_parts(&opts.source).unwrap();
+            let root = unpack_fxpk(&parts, &opts.staging, &progress, |name| {
+                name.starts_with("FINAL_FANTASY_XI") || name == Path::new(POL_MSI)
+            })?;
+            if !root.join(FFXI_MSI).is_file() {
+                bail!("archive did not contain {FFXI_MSI}");
+            }
+            (root, true)
+        }
         None if opts.source.is_file() => {
             let (game, pol) = (Path::new(PACKAGE_DIR).join("FINAL_FANTASY_XI"), Path::new(PACKAGE_DIR).join(POL_MSI));
             let root =

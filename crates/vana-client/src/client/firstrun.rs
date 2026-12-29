@@ -17,8 +17,54 @@ const VOLUMES: usize = 5;
 /// 7,734,210,712 bytes, what the CDN's lengths add up to (for the estimate before the first response).
 const TOTAL: u64 = 7_734_210_712;
 
+/// The fallback once those volumes are gone: FFXIDownloaderUS.exe's manifest and split `FXPK` parts. That CDN
+/// serves only requests with the downloader's User-Agent.
+const FXPK_CDN: &str = "https://download.playonline.com/installer/us";
+const MANIFEST_URL: &str = "https://download.playonline.com/installer/us/manifest_us.json";
+const FXPK_AGENT: &str = "FFXIDownloader/1.0";
+
 fn volume(i: usize) -> String {
     crate::install::installer_volume_name(i)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    total_compressed_size: u64,
+    parts: Vec<ManifestPart>,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestPart {
+    name: String,
+    sha256: String,
+}
+
+fn fetch_manifest() -> Result<Manifest> {
+    let body = super::updater::agent()
+        .get(MANIFEST_URL)
+        .header("User-Agent", FXPK_AGENT)
+        .call()
+        .with_context(|| MANIFEST_URL.to_string())?
+        .body_mut()
+        .read_to_string()?;
+    serde_json::from_str(&body).context("parsing installer manifest")
+}
+
+fn file_sha256_matches(path: &Path, want_hex: &str) -> Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finish();
+    let got: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(got.eq_ignore_ascii_case(want_hex))
 }
 
 /// The first-start window's size (fixed; the configured size applies once the game files are in).
@@ -34,6 +80,7 @@ pub fn interrupted_install(game_dir: &Path) -> bool {
     game_dir.join(MARKER).is_file()
         || game_dir.join(".staging").is_dir()
         || game_dir.join(".download").join(volume(1)).is_file()
+        || game_dir.join(".download").join(crate::install::fxpk_volume_name(1)).is_file()
         || game_dir.join(".download").is_dir()
 }
 
@@ -58,7 +105,6 @@ pub fn install_complete(ffxi_dir: &Path) -> bool {
 }
 
 /// Short explanation for the recovery screen when [`incomplete`] is true.
-#[cfg(target_os = "android")]
 pub fn install_incomplete_detail(ffxi_dir: &Path) -> String {
     let mut parts = Vec::new();
     if !ffxi_dir.join("VTABLE.DAT").is_file() {
@@ -140,7 +186,7 @@ pub fn sync_config(cfg: &mut crate::config::Config) {
 /// On Android, game files live on shared storage and survive **Clear data**; only app storage (including
 /// `config.json`, `installed`, and `files/setup_done`) is wiped. The boot gate reads the app setup marker first, then
 /// shared storage ([`needs_recovery`]) so a complete tree after clear data opens recovery instead of the title.
-pub fn before_title(game_dir: &Path, ffxi_dir: &Path, _installed: bool) -> bool {
+pub fn before_title(game_dir: &Path, ffxi_dir: &Path, installed: bool) -> bool {
     if interrupted_install(game_dir) {
         log::info!("first-start: install staging under {}", game_dir.display());
         return true;
@@ -213,7 +259,6 @@ fn closing_note(phase: &str) -> &'static str {
 
 enum Stage {
     /// Android: stale or partial install on disk before the normal setup steps.
-    #[cfg(target_os = "android")]
     Recovery,
     Ask,
     Working,
@@ -320,9 +365,7 @@ impl FirstRun {
     pub fn ui(&mut self, ctx: &egui::Context, m: Option<&super::modern::Modern>) -> Action {
         let mut action = Action::None;
         let stage = match &*self.stage.lock().unwrap() {
-            #[cfg(target_os = "android")]
-            Stage::Recovery => 0,
-            Stage::Ask => 0,
+            Stage::Recovery | Stage::Ask => 0,
             Stage::Working => 1,
             Stage::Done => 2,
             Stage::Failed(_) => 3,
@@ -497,6 +540,30 @@ fn set(p: &Progress, phase: impl Into<String>, done: u64, total: u64) {
     p.total.store(total, Ordering::Relaxed);
 }
 
+/// Whether to take the FXPK download: one already started, or no RAR volumes on Square Enix's server any more.
+fn use_fxpk(dl: &Path) -> bool {
+    let started = |prefix: &str| {
+        std::fs::read_dir(dl)
+            .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with(prefix)))
+            .unwrap_or(false)
+    };
+    if started("FFXI_US.p") {
+        return true;
+    }
+    if started("FFXIFullSetup_US") {
+        return false;
+    }
+    let url = format!("{CDN}/{}", volume(1));
+    // Only an answer from the server counts: with no network the RAR download's own error is shown.
+    match super::updater::agent().head(&url).call() {
+        Err(ureq::Error::StatusCode(code)) => {
+            log::warn!("{url}: HTTP {code}; downloading the FXPK installer instead");
+            true
+        }
+        _ => false,
+    }
+}
+
 /// The five RAR volumes; the first one's path.
 fn download_rar(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
     // Bytes already on disk count toward the bar, so a resumed download starts where it was.
@@ -514,6 +581,34 @@ fn download_rar(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
         before += std::fs::metadata(&dest)?.len();
     }
     Ok(dl.join(volume(1)))
+}
+
+/// The manifest's FXPK parts, each checked against its SHA-256; the first one's path.
+fn download_fxpk(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
+    set(p, "Fetching installer manifest", 0, 0);
+    let manifest = fetch_manifest()?;
+    anyhow::ensure!(!manifest.parts.is_empty(), "installer manifest had no parts");
+    let (total, count) = (manifest.total_compressed_size, manifest.parts.len());
+    let mut before = 0u64;
+    for (idx, part) in manifest.parts.iter().enumerate() {
+        let i = idx + 1;
+        let dest = dl.join(&part.name);
+        if dest.is_file() && file_sha256_matches(&dest, &part.sha256).unwrap_or(false) {
+            before += std::fs::metadata(&dest)?.len();
+            continue;
+        }
+        let _ = std::fs::remove_file(&dest);
+        let base = before;
+        super::updater::download_as(&format!("{FXPK_CDN}/{}", part.name), &dest, Some(FXPK_AGENT), &|d, _| {
+            set(p, format!("Downloading from Square Enix (part {i} of {count})"), base + d, total)
+        })?;
+        if !file_sha256_matches(&dest, &part.sha256)? {
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!("{} failed its SHA-256 check", part.name);
+        }
+        before += std::fs::metadata(&dest)?.len();
+    }
+    Ok(dl.join(&manifest.parts[0].name))
 }
 
 /// Start while the activity is visible. The worker releases the service even on error or unwind.
@@ -608,7 +703,7 @@ fn run_steps(
 fn install_base(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
     p.begin(crate::install::BaseStep::Download, "Checking saved installer parts", 0);
     let dl = game_dir.join(".download");
-    let source = download_rar(&dl, p)?;
+    let source = if use_fxpk(&dl) { download_fxpk(&dl, p)? } else { download_rar(&dl, p)? };
     let opts = crate::install::Options {
         source,
         staging: game_dir.join(".staging"),
@@ -630,6 +725,10 @@ fn update_base(root: &Path, p: &Progress) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "android")]
+pub use android::FirstRun;
 #[cfg(target_os = "android")]
 pub(super) use android::notify_progress;
 
@@ -777,7 +876,7 @@ mod tests {
         let ffxi = game.join("FINAL FANTASY XI");
         std::fs::create_dir_all(&ffxi).unwrap();
         std::fs::write(ffxi.join("VTABLE.DAT"), b"").unwrap();
-        std::fs::write(ffxi.join("FTABLE.DAT"), [0u8; 2]).unwrap();
+        std::fs::write(ffxi.join("FTABLE.DAT"), &[0u8; 2]).unwrap();
         std::fs::write(ffxi.join("FFXiMain.dll"), b"").unwrap();
         assert!(!incomplete(&ffxi));
         assert!(!needed(&ffxi, true));
@@ -796,7 +895,7 @@ mod tests {
         let ffxi = game.join("FINAL FANTASY XI");
         std::fs::create_dir_all(&ffxi).unwrap();
         std::fs::write(ffxi.join("VTABLE.DAT"), b"").unwrap();
-        std::fs::write(ffxi.join("FTABLE.DAT"), [0u8; 2]).unwrap();
+        std::fs::write(ffxi.join("FTABLE.DAT"), &[0u8; 2]).unwrap();
         std::fs::write(ffxi.join("FFXiMain.dll"), b"").unwrap();
         assert!(!crate::android_fs::setup_done());
         assert!(needs_recovery(&game));
@@ -818,7 +917,7 @@ mod tests {
         assert!(needs_recovery(&game));
         std::fs::write(ffxi.join("VTABLE.DAT"), b"").unwrap();
         assert!(needs_recovery(&game));
-        std::fs::write(ffxi.join("FTABLE.DAT"), [0u8; 2]).unwrap();
+        std::fs::write(ffxi.join("FTABLE.DAT"), &[0u8; 2]).unwrap();
         std::fs::write(ffxi.join("FFXiMain.dll"), b"").unwrap();
         assert!(needs_recovery(&game));
         std::fs::remove_file(game.join(MARKER)).unwrap();
@@ -834,7 +933,7 @@ mod tests {
         std::fs::write(ffxi.join("VTABLE.DAT"), b"").unwrap();
         assert!(incomplete(&ffxi));
         assert!(needed(&ffxi, false));
-        std::fs::write(ffxi.join("FTABLE.DAT"), [0u8; 2]).unwrap();
+        std::fs::write(ffxi.join("FTABLE.DAT"), &[0u8; 2]).unwrap();
         std::fs::write(ffxi.join("FFXiMain.dll"), b"").unwrap();
         assert!(!incomplete(&ffxi));
         #[cfg(not(target_os = "android"))]
@@ -854,7 +953,7 @@ mod tests {
         std::fs::create_dir_all(&ffxi).unwrap();
         assert!(existing(&base).is_err());
         std::fs::write(ffxi.join("VTABLE.DAT"), b"").unwrap();
-        std::fs::write(ffxi.join("FTABLE.DAT"), [0u8; 2]).unwrap();
+        std::fs::write(ffxi.join("FTABLE.DAT"), &[0u8; 2]).unwrap();
         std::fs::write(ffxi.join("FFXiMain.dll"), b"").unwrap();
         for picked in [&ffxi, &game, &base.join("PlayOnline"), &base] {
             assert_eq!(existing(picked).unwrap(), game, "picked {}", picked.display());

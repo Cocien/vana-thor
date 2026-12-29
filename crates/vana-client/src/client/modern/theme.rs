@@ -1150,6 +1150,18 @@ mod tests {
         }
     }
 
+    /// The symbols face stands right behind every family's first face: it has the game's symbols the others lack.
+    #[test]
+    fn symbols_behind_every_face() {
+        let ctx = Context::default();
+        install_fonts(&ctx, &Theme::load());
+        for _ in 0..2 {
+            crate::client::egui_pass(&ctx, egui::RawInput::default(), |_| {});
+        }
+        let fams = ctx.fonts(|f| f.definitions().families.clone());
+        for (fam, faces) in &fams {
+            assert_eq!(faces.get(1).map(String::as_str), Some(SYMBOLS), "{fam:?}: {faces:?}");
+        }
         let sym = skrifa::FontRef::new(font(SYMBOLS).unwrap()).unwrap();
         for c in "♪△▲▽▼▶★※".chars() {
             use skrifa::MetadataProvider;

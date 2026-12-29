@@ -528,12 +528,6 @@ fn gilrs_pad(pad: &gilrs::Gamepad) -> Pad {
     }
 }
 
-/// macOS: the pad sends only reports gilrs cannot read (gamepad_mute.rs).
-#[cfg(target_os = "macos")]
-fn mute(pad: &gilrs::Gamepad) -> bool {
-    matches!((pad.vendor_id(), pad.product_id()), (Some(v), Some(p)) if super::gamepad_mute::mute(v, p))
-}
-
 /// A trigger's 0 ..= 1: its mapped button's value, else its Z axis (-1 ..= 1) rescaled to XInput's byte. gilrs maps
 /// an odd range (0 ..= 255) with a +1 offset, so a released trigger reads -1 + 2/256, not -1: the byte's floor makes
 /// that 0 again (as XInput's trigger byte would be), else the trigger would never come up. An axis that has sent
@@ -546,6 +540,10 @@ fn trigger_value(button: Option<f32>, z: Option<f32>, z_triggers: bool) -> f32 {
 
 #[derive(Default)]
 pub struct Gamepad {
+    #[cfg(target_os = "android")]
+    pub touch: vana_touch_pad::Sample,
+    #[cfg(target_os = "android")]
+    pub palettes: vana_touch_pad::Palettes,
     gilrs: Option<Gilrs>,
     /// When Gilrs::new may be tried (again), and its last error (logged once, not every retry).
     next_try: Option<Instant>,
@@ -649,7 +647,6 @@ impl Gamepad {
         focused: bool,
         ctx: Ctx,
         dt: f32,
-        virtual_buttons: &[u8],
         mods: &mut dyn FnMut(&[u8], [f32; 6], bool) -> Taken,
     ) -> Frame {
         let Ctx { menu, palette, tabs, field, keyboard, party_cursor, capture } = ctx;
@@ -664,7 +661,7 @@ impl Gamepad {
             self.retail = r;
         }
         let set = settings(cfg, self.retail.as_ref()).for_dinput(self.plays_dinput());
-        if !set.on && !capture && virtual_buttons.is_empty() {
+        if !set.on && !capture {
             mods(&[], [0.0; 6], false);
             // The pad turned off lets the DirectInput device go (a changed padmode000, DAT_10456df0), so a background
             // exclusive acquisition does not hold it from other programs; turned on again it is picked anew.
@@ -694,9 +691,8 @@ impl Gamepad {
         }
         // NativeActivity's focus reports are unreliable: Android takes the pad regardless.
         let focused = focused || cfg!(target_os = "android");
-        let pad = match if set.on || capture { self.read_pad(&set, dt) } else { None } {
+        let pad = match self.read_pad(&set, dt) {
             Some(p) if focused || set.background => p,
-            _ if !virtual_buttons.is_empty() => Pad { buttons: Vec::new(), axes: [0.0; 6], di: None },
             _ => {
                 mods(&[], [0.0; 6], false);
                 return self.release_all();
@@ -734,13 +730,6 @@ impl Gamepad {
         // given to them, so its buttons all go to the game.
         let taken = if di.is_some() { mods(&[], [0.0; 6], false) } else { mods(&buttons, axes, true) };
         buttons.retain(|b| !taken.buttons.contains(b));
-        if di.is_none() {
-            for &b in virtual_buttons {
-                if !buttons.contains(&b) {
-                    buttons.push(b);
-                }
-            }
-        }
         let axis = |code: u8| match (di, code) {
             (Some(a), 1..=10) => a[code as usize - 1],
             (Some(_), _) => 0.0,
@@ -788,17 +777,8 @@ impl Gamepad {
     pub fn rumble(&mut self, cfg: &Config, focused: bool, sum: i32, dt: f32) {
         let set = settings(cfg, self.retail.as_ref());
         let on = set.on && set.rumble && (focused || set.background);
-        // macOS (not retail): the losses of rumble engines in the background are forgotten on the focus's return.
-        #[cfg(target_os = "macos")]
-        super::gamepad_gc::focus(focused);
         let Some(n) = super::camera::retail_frame(&mut self.rumble_clock, dt, 20.0) else { return };
         if let Some(level) = self.rumble.frame(if on { sum } else { 0 }, n as i32) {
-            // macOS (not retail): with the rumble on, the window focused and a pad playing, an engine is kept ready
-            // once one has been made, so a short pulse does not wait for the engine's start (gamepad_gc::warm).
-            #[cfg(target_os = "macos")]
-            if on && focused && level == 0 && self.active.is_some() {
-                super::gamepad_gc::warm();
-            }
             self.motors(level);
         }
     }
@@ -819,12 +799,6 @@ impl Gamepad {
                 x.motors(level);
             }
             return;
-        }
-        // macOS (not retail): gilrs's backend there has no force feedback, so the GameController framework's pad
-        // takes the rumble (gamepad_gc.rs), whichever of the two reads the pad.
-        #[cfg(target_os = "macos")]
-        if self.active.is_some() || level == 0 {
-            return super::gamepad_gc::rumble(level);
         }
         let Some(g) = &mut self.gilrs else { return };
         if self.ff.as_ref().is_some_and(|(id, _)| Some(*id) != self.active) {
@@ -928,20 +902,21 @@ impl Gamepad {
                 Err(e) => log::warn!("gamepad: XInput: {e}"),
             }
         }
-        // macOS (not retail): the report listener starts with gilrs's first pad (gamepad_mute.rs).
-        #[cfg(target_os = "macos")]
-        if self.gilrs.as_ref().is_some_and(|g| g.gamepads().next().is_some()) {
-            super::gamepad_mute::watch();
-        }
     }
 
     /// The pad that plays: on Windows retail's (read_retail); else gilrs's (padguid's when connected, else the last
-    /// one touched), else SDL's (Linux) or XInput's (Windows without DirectInput). On macOS the GameController
-    /// framework's pad plays in place of a pad of gilrs's that gilrs cannot read.
+    /// one touched), else SDL's (Linux) or XInput's (Windows without DirectInput).
     fn read_pad(&mut self, set: &Settings, dt: f32) -> Option<Pad> {
         #[cfg(target_os = "android")]
-        if let Some(p) = super::gamepad_android::state() {
-            return Some(p);
+        {
+            let mut pad = super::gamepad_android::state();
+            if self.touch.buttons != 0 || self.touch.sticks != [[0.; 2]; 2] {
+                let p = pad.get_or_insert_with(|| Pad { buttons: Vec::new(), axes: [0.; 6], di: None });
+                self.touch.mix(&mut p.buttons, &mut p.axes);
+            }
+            if pad.is_some() {
+                return pad;
+            }
         }
         #[cfg(windows)]
         if self.dinput.is_some() {
@@ -969,14 +944,6 @@ impl Gamepad {
             // UUID as the Controller window saved it, and "first" is gilrs's order, not DirectInput's.)*
             let named = g.gamepads().find(|(_, p)| !set.padguid.is_empty() && uuid_text(p.uuid()) == set.padguid);
             self.active = named.or_else(|| g.gamepads().next()).map(|p| p.0);
-            // macOS (not retail): gilrs has the pad but cannot read what it sends now, so the GameController
-            // framework's plays (the last one used). With none of its own, gilrs's still stands in, as before.
-            #[cfg(target_os = "macos")]
-            if self.active.and_then(|id| g.connected_gamepad(id)).is_some_and(|p| mute(&p))
-                && let Some(p) = super::gamepad_gc::state()
-            {
-                return Some(p);
-            }
             if let Some(p) = self.active.and_then(|id| g.connected_gamepad(id)).map(|p| gilrs_pad(&p)) {
                 #[cfg(windows)]
                 self.xinput_off();
@@ -1194,11 +1161,13 @@ impl Gamepad {
                 egui::Modifiers::default()
             };
             // egui reads the numpad's minus as Minus, as egui-winit maps it.
-            let key = match k {
-                KeyCode::NumpadSubtract => Some(egui::Key::Minus),
-                _ => egui::Key::from_name(&format!("{k:?}")),
-            };
-            key.map(|key| egui::Event::Key { key, physical_key: Some(key), pressed, repeat, modifiers: mods })
+            egui::Key::from_name(&format!("{k:?}")).map(|key| egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed,
+                repeat,
+                modifiers: mods,
+            })
         };
         for &k in &self.down {
             if !keys.contains(&k) {
@@ -1260,6 +1229,70 @@ mod tests {
 
     const DEAD: f32 = 42.0 / 127.0;
 
+    #[test]
+    fn android_touch_layout_reaches_ffxi_slots_and_both_sticks() {
+        use vana_touch_pad::{Overlay, Phase};
+        let mut pad = Overlay::default();
+        pad.viewport([800, 400], true);
+        let map = PadMap::parse(DEFAULT_PADSIN);
+        let alt = PadMap::parse(DEFAULT_PADEXSIN);
+        let read_touch = |pad: &mut Overlay| {
+            let (mut buttons, mut axes) = (Vec::new(), [0.; 6]);
+            pad.poll().mix(&mut buttons, &mut axes);
+            let axis = |code| match code {
+                1 => axes[0] * 127.,
+                2 => axes[1] * 127.,
+                4 => axes[2] * 127.,
+                5 => axes[3] * 127.,
+                _ => 0.,
+            };
+            read(&map, &alt, &dev(&buttons, &axis), 0, (false, false), DEAD)
+        };
+        for (x, y, slot) in [
+            (710., 250., slot::CONFIRM),
+            (752., 208., slot::CANCEL),
+            (668., 208., slot::MENU),
+            (710., 166., 2),
+            (90., 165., slot::UP),
+            (90., 250., slot::DOWN),
+            (46., 208., slot::LEFT),
+            (134., 208., slot::RIGHT),
+            (90., 51., slot::MACRO_CTRL),
+            (710., 51., slot::MACRO_ALT),
+            (90., 103., 8),
+            (710., 103., 12),
+            (290., 344., 10),
+            (510., 344., 14),
+            (351., 295., 16),
+            (449., 295., 15),
+        ] {
+            assert!(pad.touch(1, Phase::Down, [x, y]));
+            assert_eq!(read_touch(&mut pad).0, bit(slot), "slot {slot}");
+            assert!(pad.touch(1, Phase::Up, [x, y]));
+            assert_eq!(read_touch(&mut pad).0, 0);
+        }
+        // Login and character selection consume the same menu key events as a physical pad.
+        pad.viewport([800, 400], false);
+        for (x, y, key) in [
+            (710., 250., KeyCode::Enter),
+            (752., 208., KeyCode::Escape),
+            (90., 165., KeyCode::ArrowUp),
+            (210., 340., KeyCode::ArrowDown),
+            (710., 103., KeyCode::Tab),
+        ] {
+            assert!(pad.touch(1, Phase::Down, [x, y]));
+            assert_eq!(keys_of(read_touch(&mut pad).0, true, false, true).0, [key]);
+            assert!(pad.touch(1, Phase::Up, [x, y]));
+            assert_eq!(read_touch(&mut pad).0, 0);
+        }
+        pad.viewport([800, 400], true);
+        pad.touch(1, Phase::Down, [226., 310.]);
+        pad.touch(2, Phase::Down, [590., 278.]);
+        let (_, [camera_x, camera_y, move_x, move_y]) = read_touch(&mut pad);
+        assert!(camera_x.abs() < 0.01 && (camera_y + 127.).abs() < 0.01);
+        assert!((move_x - 63.5).abs() < 0.01 && move_y.abs() < 0.01);
+    }
+
     /// A stick a mod took (input.take_sticks: movement, camera) is centred for the game; the other is left alone.
     #[test]
     fn taken_sticks_are_centred() {
@@ -1314,10 +1347,9 @@ mod tests {
     }
 
     /// A connected pad takes the effect: the chat call's level for 0.4 s, then off (run by hand: it needs a pad that
-    /// rumbles, and buzzes it). Not on macOS, where `motors` gives the level to gamepad_gc and gilrs makes no effect.
+    /// rumbles, and buzzes it).
     #[test]
     #[ignore]
-    #[cfg(not(target_os = "macos"))]
     fn rumble_reaches_a_pad() {
         let g = Gilrs::new().unwrap();
         let active = g.gamepads().map(|(id, _)| id).next();

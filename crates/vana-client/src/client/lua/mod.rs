@@ -786,7 +786,7 @@ fn ensure_bundled_mod(
     false
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 fn ensure_touch_controls(mods_root: &Path, data_root: &Path, cfg: &mut crate::config::Config) -> bool {
     ensure_bundled_mod(
         "touch-controls",
@@ -799,7 +799,7 @@ fn ensure_touch_controls(mods_root: &Path, data_root: &Path, cfg: &mut crate::co
     )
 }
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 fn ensure_mobile_hotbar(mods_root: &Path, data_root: &Path, cfg: &mut crate::config::Config) -> bool {
     ensure_bundled_mod(
         "mobile-hotbar",
@@ -827,9 +827,7 @@ fn ensure_mobile_ui(mods_root: &Path, data_root: &Path, cfg: &mut crate::config:
 
 #[cfg(target_os = "android")]
 pub(in crate::client) fn ensure_android_defaults(cfg: &mut crate::config::Config) {
-    let mut changed = ensure_touch_controls(&mods_dir(), &data_dir(), cfg);
-    changed |= ensure_mobile_hotbar(&mods_dir(), &data_dir(), cfg);
-    changed |= ensure_mobile_ui(&mods_dir(), &data_dir(), cfg);
+    let changed = ensure_mobile_ui(&mods_dir(), &data_dir(), cfg);
     if changed {
         let _ = cfg.save();
     }

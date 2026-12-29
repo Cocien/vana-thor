@@ -234,7 +234,6 @@ impl App {
 
     /// winit's `Suspended`: the native window is gone; drop the wgpu surface before returning (Android lifecycle).
     pub(super) fn android_drop_surface(&mut self) {
-        self.android_cancel_touch();
         let Some(gfx) = &mut self.gfx else { return };
         gfx.surface = None;
         NATIVE_WINDOW.store(std::ptr::null_mut(), Ordering::Relaxed);

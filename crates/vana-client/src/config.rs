@@ -152,8 +152,7 @@ pub fn active_server_keys(cfg: &Config, search: Option<(std::net::Ipv4Addr, u16)
     keys
 }
 
-/// Default secondary (server) mod/DAT catalogue repository on Android when no per-server override is saved.
-#[cfg(any(target_os = "android", test))]
+/// Default secondary (server) mod/DAT catalogue repository when no per-server override is saved.
 pub const DEFAULT_ANDROID_SERVER_CATALOGUE: &str = "arusiasotto/vana-server-catalogue-template";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -591,6 +590,8 @@ pub struct Config {
     pub modern_ui: bool,
     /// Let the launcher check the selected server's managed files before play.
     pub automatic_updates: bool,
+    /// Use the bundled native touch gamepad overlay on Android.
+    pub lotekkie_tools: bool,
     /// The modern layer's size in percent of its 1080-line design.
     pub modern_scale: u32,
     /// How opaque the modern windows' backgrounds are (0.1 ..= 1).
@@ -1125,6 +1126,7 @@ impl Default for Config {
             mods: Vec::new(),
             modern_ui: cfg!(target_os = "android"),
             automatic_updates: true,
+            lotekkie_tools: true,
             modern_scale: 60,
             modern_opacity: if cfg!(target_os = "android") { 0.94 } else { 0.85 },
             android_auto_hud: false,

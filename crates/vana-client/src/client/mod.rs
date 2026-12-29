@@ -1027,6 +1027,33 @@ fn inside(r: &[f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
 }
 
+#[cfg(any(target_os = "android", test))]
+fn floating_layer_open(layer: Option<egui::LayerId>, modern: bool, editing: bool) -> bool {
+    layer.is_none_or(|l| {
+        l.order == egui::Order::Background
+            || (modern
+                && !editing
+                && l.order == egui::Order::Middle
+                && l.id == egui::Id::unique(("modern panel", "where")))
+    })
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_pointer_events(
+    events: &mut Vec<egui::Event>,
+    pos: egui::Pos2,
+    button: Option<(egui::PointerButton, bool)>,
+    launcher_touch: bool,
+) {
+    events.push(egui::Event::PointerMoved(pos));
+    if let Some((button, pressed)) = button {
+        events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() });
+        if launcher_touch && !pressed {
+            events.push(egui::Event::PointerGone);
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 pub(crate) struct LobbyIme {
     rect: [f32; 4],
@@ -9615,6 +9642,12 @@ pub struct App {
     game_data: Option<game_data::Editor>,
     #[cfg(target_os = "android")]
     background: background::BackgroundSession,
+    #[cfg(target_os = "android")]
+    touch_pad: vana_touch_pad::Overlay,
+    #[cfg(target_os = "android")]
+    finger_pointer: Option<u64>,
+    #[cfg(target_os = "android")]
+    tools_map: tools_map::ToolsMap,
     update_ui: Option<updater::UpdateUi>,
     /// The Update window opened by itself for an out-of-date PlayOnline Viewer (once a run).
     viewer_asked: bool,
@@ -9997,6 +10030,14 @@ impl App {
             game_data: None,
             #[cfg(target_os = "android")]
             background: background::BackgroundSession::default(),
+            #[cfg(target_os = "android")]
+            touch_pad: vana_touch_pad::Overlay::new(vana_touch_pad::Settings::load(
+                &crate::config::data_dir().join("touch-pad.json"),
+            )),
+            #[cfg(target_os = "android")]
+            finger_pointer: None,
+            #[cfg(target_os = "android")]
+            tools_map: Default::default(),
             update_ui: None,
             viewer_asked: false,
             whats_new,
@@ -16801,6 +16842,7 @@ impl App {
                     self.first_run = None;
                     self.server_picker = Some(server_picker::Picker::dashboard(&self.cfg));
                 }
+                #[cfg(not(target_os = "android"))]
                 firstrun::Action::Quit => self.exit_requested = true,
                 firstrun::Action::Ready => {
                     let dir = fr.game_dir().to_path_buf();
@@ -19856,18 +19898,44 @@ impl App {
         // The Controller window waiting for a button: the pad goes to it.
         let capture = matches!(&self.phase, Phase::World(w) if w.padcfg.open && w.padcfg.listening.is_some());
         let ctx = gamepad::Ctx { menu, palette, tabs, field, keyboard, party_cursor, capture };
-        let virtual_buttons = match &mut self.phase {
-            Phase::World(w) => lua::input::virtual_pad_buttons(w),
-            _ => Vec::new(),
-        };
+        #[cfg(target_os = "android")]
+        if self.cfg.lotekkie_tools && self.server_picker.is_none() {
+            self.touch_pad.viewport([gfx.config.width, gfx.config.height], field);
+            let bounds = if let Phase::World(w) = &mut self.phase {
+                dictation::update(w, gfx.egui_ctx.memory(|m| m.focused()));
+                w.swkbd.as_ref().map(|k| {
+                    let [x, y, width, height] = k.speech.bounds.get().unwrap_or([0., 0., 0., 0.]);
+                    let (sx, sy) = if w.modern { (1., 1.) } else { self.ui_k };
+                    [x / sx, y / sy, width / sx, height / sy]
+                })
+            } else {
+                None
+            };
+            let chat = matches!(&self.phase, Phase::World(w) if w.typing);
+            self.touch_pad.keyboard(bounds, chat);
+            if matches!(&self.phase, Phase::World(w) if lua::mobile_picker::open(w)) {
+                self.touch_pad.release();
+            } else if self.touch_pad.has_floating()
+                && !matches!(&self.phase, Phase::World(w) if android::floating_field(w))
+            {
+                self.touch_pad.cancel_floating();
+            }
+            self.gamepad.touch = self.touch_pad.poll();
+        } else {
+            #[cfg(target_os = "android")]
+            {
+                self.touch_pad.release();
+                self.gamepad.touch = Default::default();
+            }
+        }
+        #[cfg(windows)]
+        self.gamepad.set_window(&gfx.window);
         let phase = &mut self.phase;
         let mut to_mods = |b: &[u8], a: [f32; 6], on: bool| match phase {
             Phase::World(w) => lua::input::pad_filter(w, b, a, on),
             _ => gamepad::Taken::default(),
         };
-        #[cfg(windows)]
-        self.gamepad.set_window(&gfx.window);
-        let pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &virtual_buttons, &mut to_mods);
+        let pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
         // FUN_10007ae0: the frame's rumble, from the world only (the creator's foley tracks carry none).
         let sum = if let Phase::World(w) = &self.phase { rumble_sum(w) } else { 0 };
         self.gamepad.rumble(&self.cfg, gfx.window.has_focus(), sum, dt);
@@ -20125,7 +20193,36 @@ impl App {
         let ctx = gfx.egui_ctx.clone();
         self.update_netwait(dt);
         let before = self.ui_snap();
-        let mut output = perf::timed(|| "egui".into(), || ctx.run_ui(raw, |ui| self.ui(ui.ctx(), size)));
+        let mut output = perf::timed(|| "egui".into(), || {
+            ctx.run_ui(raw, |ui| {
+                self.ui(ui.ctx(), size);
+                #[cfg(target_os = "android")]
+                if self.cfg.lotekkie_tools
+                    && self.server_picker.is_none()
+                    && self.first_run.is_none()
+                    && self.opening.is_none()
+                {
+                    let frame = if self.touch_pad.wants_mini_map()
+                        && let (Phase::World(w), Some(gu)) = (&self.phase, self.game_ui.as_ref())
+                    {
+                        self.tools_map.frame(ui.ctx(), w, gu.map_regions(), lua::mobile_picker::panel(w))
+                    } else {
+                        if !self.touch_pad.settings().mini_map.enabled || !matches!(self.phase, Phase::World(_)) {
+                            self.tools_map = Default::default();
+                        }
+                        None
+                    };
+                    if let Phase::World(w) = &mut self.phase {
+                        lua::mobile_picker::journal_button(ui.ctx(), w);
+                    }
+                    self.touch_pad.set_mini_frame(frame);
+                    let theme = self.modern.as_ref().map(|m| &m.theme);
+                    self.touch_pad.paint(ui.ctx(), |key| {
+                        theme.map_or(egui::Color32::WHITE, |t| t.color(key))
+                    });
+                }
+            })
+        });
         // Presses no key event took (no world this frame, or a window's text field had the keys).
         self.numpad_presses.clear();
         self.egui_deltas.append(std::mem::take(&mut output.textures_delta));
@@ -23075,7 +23172,7 @@ impl ApplicationHandler for App {
         }
         #[cfg(target_os = "android")]
         if matches!(&event, WindowEvent::Focused(false)) {
-            self.android_cancel_touch();
+            self.touch_pad.release();
         }
         #[cfg(target_os = "android")]
         if self.android_system_back(&event) {
@@ -23106,6 +23203,40 @@ impl ApplicationHandler for App {
             gfx.egui_state.on_window_event(&gfx.window, &event)
         }
         .consumed;
+        #[cfg(target_os = "android")]
+        match &event {
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
+                self.touch_pad.release();
+                if self.finger_pointer.take().is_some() {
+                    self.left_down = false;
+                    self.press_at = None;
+                }
+            }
+            WindowEvent::Touch(t)
+                if self.cfg.lotekkie_tools
+                    && self.server_picker.is_none()
+                    && self.first_run.is_none()
+                    && self.opening.is_none() =>
+            {
+                let phase = android::finger(t.phase);
+                if !matches!(&self.phase, Phase::World(w) if lua::mobile_picker::open(w))
+                    && self.touch_pad.touch(t.id, phase, [t.location.x as f32, t.location.y as f32])
+                {
+                    if let Some(request) = self.touch_pad.request()
+                        && let Phase::World(w) = &mut self.phase
+                    {
+                        let focus = self.gfx.as_ref().and_then(|g| g.egui_ctx.memory(|m| m.focused()));
+                        dictation::request(w, request, focus);
+                    }
+                    if self.touch_pad.take_changed() {
+                        let path = crate::config::data_dir().join("touch-pad.json");
+                        self.touch_pad.save_failed = self.touch_pad.settings().save(&path).is_err();
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
         if pointer_first
             && self.opening.is_none()
             && let Phase::World(w) = &mut self.phase
@@ -23323,7 +23454,7 @@ impl ApplicationHandler for App {
                 }
                 self.last_cursor = Some((position.x, position.y));
                 #[cfg(target_os = "android")]
-                self.android_egui_pointer((position.x, position.y), None);
+                self.android_egui_pointer((position.x, position.y), None, false);
             }
             WindowEvent::MouseWheel { delta, .. } if !consumed => {
                 if let Phase::World(world) = &mut self.phase {
@@ -23731,6 +23862,10 @@ pub(crate) use android::{
 };
 #[cfg(target_os = "android")]
 mod background;
+#[cfg(any(target_os = "android", test))]
+mod dictation;
+#[cfg(any(target_os = "android", test))]
+mod tools_map;
 
 /// The window's egui context: no egui keyboard zoom (Ctrl+0 / Ctrl+Plus / Ctrl+Minus are macro keys), and no quit
 /// shortcut (egui consumes Ctrl+Q, and we never act on its close).

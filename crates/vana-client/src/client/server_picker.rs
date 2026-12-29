@@ -4,6 +4,10 @@ mod app_update {
     pub(super) struct Updates;
 
     impl Updates {
+        pub(super) fn launcher() -> Self {
+            Self
+        }
+
         pub(super) fn page(&mut self, _ui: &mut egui::Ui, _u: f32) -> bool {
             true
         }
@@ -147,6 +151,20 @@ enum Page {
     Busy,
 }
 
+fn default_server_repo(p: &ServerProfile) -> String {
+    config::ServerCatalogues::load()
+        .get(&p.key())
+        .map(|e| e.repo.clone())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| {
+            if p.host == horizon::DREAMS {
+                config::DEFAULT_ANDROID_SERVER_CATALOGUE.into()
+            } else {
+                String::new()
+            }
+        })
+}
+
 struct Form {
     name: String,
     host: String,
@@ -156,7 +174,7 @@ struct Form {
 }
 impl Form {
     fn connection(p: &ServerProfile) -> Self {
-        let repo = config::ServerCatalogues::load().get(&p.key()).map(|e| e.repo.clone()).unwrap_or_default();
+        let repo = default_server_repo(p);
         Self {
             name: p.name.clone(),
             host: p.host.clone(),
@@ -1143,8 +1161,7 @@ impl Picker {
                     if self.nav.row(ui, u, &p.name, detail, None, Some(self.states[i + 1])) {
                         self.home_row = self.nav.row;
                         self.chosen = p.clone();
-                        self.form.repo =
-                            config::ServerCatalogues::load().get(&p.key()).map(|e| e.repo.clone()).unwrap_or_default();
+                        self.form.repo = default_server_repo(p);
                         self.source.clear();
                         self.go(Page::Details);
                         return Action::Stay;

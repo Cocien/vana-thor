@@ -1259,7 +1259,7 @@ fn under(host: &super::Host, x: f64, y: f64, tips: bool) -> Option<(String, Stri
 }
 
 /// The topmost element with a handler under a window pixel: (mod, element).
-pub(super) fn hit(host: &super::Host, x: f64, y: f64) -> Option<(String, String)> {
+pub(in crate::client) fn hit(host: &super::Host, x: f64, y: f64) -> Option<(String, String)> {
     under(host, x, y, false)
 }
 

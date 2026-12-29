@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vana-client", "crates/vana-navigation"]
+members = ["crates/vana-client", "crates/vana-touch-pad", "crates/vana-navigation"]
 default-members = ["crates/vana-client"]
 
 # Day-to-day builds: incremental, no LTO. A one-file change rebuilds in seconds (60 s with thin LTO).

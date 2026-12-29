@@ -103,7 +103,6 @@ impl Config {
         self.resolve_login(&ServerProfile::from_config(self), &self.server)
     }
 
-    #[cfg(any(target_os = "android", test))]
     pub(crate) fn require_native_login(&self) -> Result<(), &'static str> {
         match self.login_adapter()? {
             LoginAdapter::Native => Ok(()),

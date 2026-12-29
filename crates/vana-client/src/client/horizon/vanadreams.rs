@@ -53,7 +53,14 @@ pub(super) fn plan(root: PathBuf, current: State, replay: bool) -> Result<Plan> 
     if items.is_empty() {
         validate_game(&root, false)?;
     }
-    Ok(Plan { root, current, items, name: "VanaDreams".into(), server: DREAMS.into(), catalogue: String::new() })
+    Ok(Plan {
+        root,
+        current,
+        items,
+        name: "VanaDreams".into(),
+        server: DREAMS.into(),
+        catalogue: crate::config::DEFAULT_ANDROID_SERVER_CATALOGUE.into(),
+    })
 }
 
 pub(super) fn fingerprint(a: &Archive) -> String {
