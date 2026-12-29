@@ -5,6 +5,8 @@
 mod actions;
 mod api;
 pub(super) mod audio;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod destinations;
 mod devices;
 mod docs;
 mod draw;
@@ -14,6 +16,7 @@ mod ipc;
 pub(super) mod lobby;
 mod manifest;
 mod native;
+mod navigation;
 mod net;
 mod pattern;
 mod process;
@@ -2392,6 +2395,7 @@ fn install_stubs(root: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod navigator;
 
     /// The repository's mods (assets/mods), each a folder.
     fn repo_mods() -> Vec<PathBuf> {

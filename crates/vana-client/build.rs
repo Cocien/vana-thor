@@ -3,6 +3,14 @@
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    // Explicit opt-in for a private developer build. Public builds use the small checked-in guide.
+    println!("cargo:rerun-if-env-changed=VANA_NAVIGATOR_PACK");
+    let path = std::env::var_os("VANA_NAVIGATOR_PACK")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("data/navigator.json"));
+    let path = path.canonicalize().expect("Navigator guide must exist");
+    println!("cargo:rerun-if-changed={}", path.display());
+    println!("cargo:rustc-env=VANA_COMPILED_GUIDE={}", path.display());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
