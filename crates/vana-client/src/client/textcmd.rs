@@ -192,7 +192,7 @@ pub(super) mod cat {
 /// Name -> (id, flags).
 pub type Table = HashMap<String, (u16, u16)>;
 
-#[cfg(test)]
+#[cfg(any(target_os = "android", test))]
 fn parse_table(dll: &[u8]) -> Option<Table> {
     Some(parse_rows(dll)?.into_iter().map(|(n, id, f)| (n, (id, f))).collect())
 }
@@ -230,6 +230,20 @@ struct Commands {
     help_file: Option<u32>,
 }
 
+/// Keep dispatch and /? on the same IDs, including names that share an ID.
+fn dispatch_table(rows: &[(String, u16, u16)]) -> Table {
+    rows.iter().map(|(name, id, flags)| (name.clone(), (*id, *flags))).collect()
+}
+
+/// Check the installed command IDs against the handlers before accepting a server installation.
+#[cfg(any(target_os = "android", test))]
+pub(super) fn supports_basic_commands(dll: &[u8]) -> bool {
+    let Some(table) = parse_table(dll) else { return false };
+    [("/heal", id::HEAL), ("/yes", 0xa9), ("/no", 0xa8), ("/wave", 0xaa)]
+        .into_iter()
+        .all(|(name, id)| table.get(name).is_some_and(|entry| entry.0 == id))
+}
+
 fn commands() -> &'static Commands {
     // The login's game folder's DLL: help_file names a file in that folder's tables.
     static T: crate::dat::DllTable<Commands> = crate::dat::DllTable::new();
@@ -239,10 +253,11 @@ fn commands() -> &'static Commands {
             Vec::new()
         });
         Commands {
-            map: rows.iter().map(|(n, id, f)| (n.clone(), (*id, *f))).collect(),
+            map: dispatch_table(&rows),
             rows,
             help: crate::dat::tables::text_help(dll).map_err(|e| log::warn!("{e:#}")).unwrap_or_default(),
-            help_file: crate::dat::msg::current_slot_file(dll, 1, 0x24),
+            // The English command help is file 55687, base slot 0x23 (current 0x24).
+            help_file: crate::dat::msg::slot_file(dll, 1, 0x23),
         }
     })
 }
@@ -3244,6 +3259,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dispatch_preserves_dll_ids_flags_and_aliases() {
+        let rows = [
+            ("/heal".into(), 0x30, 1),
+            ("/yes".into(), 0x9f, 0x144),
+            ("/nod".into(), 0x9f, 0x144),
+            ("/no".into(), 0x9e, 0x144),
+            ("/wave".into(), 0xa0, 0x144),
+            ("/say".into(), 1, 0xc3),
+        ];
+        let t = dispatch_table(&rows);
+        for (name, id, flags) in rows {
+            assert_eq!(t[&name], (id, flags), "{name}");
+        }
+    }
+
+    #[test]
+    fn installer_checks_the_ids_stored_in_the_dll() {
+        fn fixture(ids: &[u16]) -> Vec<u8> {
+            let mut dll = Vec::new();
+            for (name, id) in ["/ver", "/say", "/heal", "/yes", "/no", "/wave"].into_iter().zip(ids) {
+                let mut row = [0u8; 0x18];
+                row[..name.len()].copy_from_slice(name.as_bytes());
+                row[0x14..0x16].copy_from_slice(&id.to_le_bytes());
+                if name == "/say" {
+                    row[0x16] = 0xc3;
+                }
+                dll.extend(row);
+            }
+            dll.extend([0xff; 0x18]);
+            dll
+        }
+
+        let current = [0x1ae, 1, 0x32, 0xa9, 0xa8, 0xaa];
+        assert!(supports_basic_commands(&fixture(&current)));
+        assert!(!supports_basic_commands(&fixture(&[0x1a4, 1, 0x30, 0x9f, 0x9e, 0xa0])));
+        assert!(!supports_basic_commands(&fixture(&current[..5])));
+        assert!(!supports_basic_commands(&[]));
+        for i in 2..current.len() {
+            let mut changed = current;
+            changed[i] += 1;
+            assert!(!supports_basic_commands(&fixture(&changed)));
+        }
+    }
+
+    #[test]
     fn quoted_tokens() {
         assert_eq!(tokens("/ma \"Cure II\" <t>", false), ["/ma", "Cure II", "<t>"]);
         assert_eq!(tokens("/ma Cure II <t>", false), ["/ma", "Cure", "II", "<t>"]);
@@ -3291,10 +3351,23 @@ mod tests {
         assert!(sys_filtered_at(3, 7) && !sys_filtered_at(3, 9) && !sys_filtered_at(3, 0x146));
     }
 
+    #[test]
+    fn english_command_help_names_the_actual_commands() {
+        let game = crate::config::Config::load().ffxi_dir();
+        let Ok(index) = crate::dat::DatIndex::open_stock(&game) else { return };
+        let file = commands().help_file.expect("English command help");
+        let help = crate::dat::msg::Messages::load(&index, file).unwrap();
+        assert!(
+            (0..help.len()).filter_map(|i| help.get(i)).any(|line| line.contains("/heal")),
+            "No /heal in file {file}"
+        );
+    }
+
     /// The installed FFXiMain's table: /ma is magic, a target command; /y is no command; /h is /help.
     #[test]
     fn table_from_ffximain() {
         let Ok(dll) = std::fs::read(crate::dat::ffximain(&crate::config::Config::load().ffxi_dir())) else { return };
+        assert!(supports_basic_commands(&dll));
         let t = parse_table(&dll).unwrap();
         assert_eq!((t.len(), t["/ver"].0, t["/say"].0), (277, 0x1ae, 1));
         assert_eq!(t["/ma"], (id::MAGIC, 0x0101));
