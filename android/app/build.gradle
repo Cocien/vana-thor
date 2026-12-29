@@ -14,6 +14,17 @@ def vanaKeyAlias = localProps.getProperty("vana.key.alias") ?: System.getenv("VA
 def vanaKeyPassword = localProps.getProperty("vana.key.password") ?: System.getenv("VANA_ANDROID_KEY_PASSWORD") ?: vanaStorePassword
 def vanaSigningReady = vanaKeystore != null && !vanaKeystore.isEmpty() && vanaStorePassword != null
 
+// Tagged builds keep the exact name compared by the in-app updater.
+def buildNumber = project.property("vanaVersionCode").toInteger()
+def apkVersion = project.findProperty("vanaVersionName") ?: "${project.property('vanaVersionBase')}-sj${buildNumber}"
+def forkTag = apkVersion =~ /-sj([0-9]+)$/
+if (forkTag.find()) {
+    buildNumber = forkTag.group(1).toInteger()
+}
+if (buildNumber < 1) {
+    throw new GradleException("Android build numbers must be positive")
+}
+
 android {
     namespace "org.vanaclient"
     compileSdk 35
@@ -22,9 +33,8 @@ android {
         applicationId "org.vanaclient"
         minSdk 26
         targetSdk 35
-        versionCode 2
-        // release/build-android-apk.sh sets -PvanaVersionName from the android-v* tag (1.0.14-rc4).
-        versionName project.findProperty("vanaVersionName") ?: "1.0.15"
+        versionCode buildNumber
+        versionName apkVersion
         ndk {
             abiFilters "arm64-v8a"
         }
@@ -63,6 +73,15 @@ android {
     }
 }
 
+// The tracker client uses the Android verifier through JNI. Its AAR follows the
+// companion crate version, which differs from the Rust verifier's own version.
+def cargoLock = rootProject.file("../Cargo.lock").getText("UTF-8")
+def verifier = cargoLock =~ /(?m)^name = "rustls-platform-verifier-android"\s+version = "([^"]+)"/
+if (verifier.count != 1) {
+    throw new GradleException("Expected one rustls-platform-verifier-android version in Cargo.lock")
+}
+
 dependencies {
     implementation "androidx.core:core:1.13.1"
+    implementation "org.rustls:rustls-platform-verifier:${verifier[0][1]}"
 }

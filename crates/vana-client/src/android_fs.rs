@@ -64,6 +64,33 @@ pub fn with_activity<R>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> anyhow:
     result
 }
 
+/// HTTPS trackers use Android's trust store. The verifier retains the application
+/// context, so a recreated activity is never kept alive by an ongoing download.
+pub fn init_tracker_tls() -> anyhow::Result<()> {
+    use jni_verifier::{EnvUnowned, Outcome, objects::JObject};
+
+    with_activity(|env, activity| {
+        env.with_local_frame(8, |env| {
+            let context =
+                env.call_method(activity, "getApplicationContext", "()Landroid/content/Context;", &[])?.l()?;
+            anyhow::ensure!(!context.is_null(), "No Android application context");
+            // SAFETY: bridge the app's jni 0.21 frame to the verifier's jni 0.22.
+            // The thread stays attached and ownership of this local reference
+            // passes once, inside the same frame, before it is popped.
+            let mut borrowed = unsafe { EnvUnowned::from_raw(env.get_raw().cast()) };
+            let result = borrowed.with_env(|env| {
+                let app = unsafe { JObject::from_raw(env, context.into_raw().cast()) };
+                rustls_platform_verifier::android::init_with_env(env, app)
+            });
+            match result.into_outcome() {
+                Outcome::Ok(()) => Ok(()),
+                Outcome::Err(e) => Err(e.into()),
+                Outcome::Panic(_) => anyhow::bail!("Android certificate verifier failed to start"),
+            }
+        })
+    })
+}
+
 /// Android 11+'s All files access (`MANAGE_EXTERNAL_STORAGE`): the game files and installer volumes are read and
 /// written as plain paths on shared storage.
 pub fn has_all_files_access() -> bool {
@@ -118,12 +145,46 @@ pub fn app_version_name() -> Option<String> {
     .ok()
 }
 
+/// Query the volume hosting the selected profile, which may be external storage.
+pub fn usable_space(path: &std::path::Path) -> anyhow::Result<u64> {
+    with_activity(|env, _| {
+        let path = env.new_string(path.to_string_lossy())?;
+        let dir = env.new_object("java/io/File", "(Ljava/lang/String;)V", &[(&path).into()])?;
+        Ok(env.call_method(dir, "getUsableSpace", "()J", &[])?.j()?.try_into()?)
+    })
+}
+
+pub fn installation_finished(removed: u64) {
+    if let Err(e) = with_activity(|env, activity| {
+        env.call_method(activity, "installationFinished", "(J)V", &[(removed as i64).into()])?;
+        Ok(())
+    }) {
+        log::warn!("installation summary: {e:#}");
+    }
+}
+
 /// Cache path for a downloaded update APK (`updateApkPath` in Java).
 pub fn update_apk_path() -> anyhow::Result<std::path::PathBuf> {
     with_activity(|env, activity| {
         let v = env.call_method(activity, "updateApkPath", "()Ljava/lang/String;", &[])?.l()?;
         let j = jni::objects::JString::from(v);
         Ok(std::path::PathBuf::from(env.get_string(&j)?.to_string_lossy().into_owned()))
+    })
+}
+
+/// Check the package, signer and version without launching an activity.
+pub fn matches_update(path: &std::path::Path, version: &str) -> anyhow::Result<bool> {
+    with_activity(|env, activity| {
+        let file = env.new_string(path.to_string_lossy().as_ref())?;
+        let version = env.new_string(version)?;
+        Ok(env
+            .call_method(
+                activity,
+                "matchesUpdate",
+                "(Ljava/lang/String;Ljava/lang/String;)Z",
+                &[(&file).into(), (&version).into()],
+            )?
+            .z()?)
     })
 }
 

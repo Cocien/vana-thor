@@ -13,6 +13,30 @@ use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::{Key, NamedKey, NativeKeyCode, PhysicalKey};
 use winit::platform::android::activity::AndroidApp;
 
+pub(super) fn finger(phase: TouchPhase) -> vana_touch_pad::Phase {
+    use vana_touch_pad::Phase::*;
+    match phase {
+        TouchPhase::Started => Down,
+        TouchPhase::Moved => Move,
+        TouchPhase::Ended => Up,
+        TouchPhase::Cancelled => Cancel,
+    }
+}
+
+/// Only exclusive screens and interruptions stop both sticks. An ordinary menu
+/// owns its rectangle, even when it has keyboard or D-pad focus.
+pub(super) fn floating_field(w: &super::World) -> bool {
+    w.in_scene()
+        && w.downloading.is_none()
+        && w.map.is_none()
+        && w.cnq.is_none()
+        && w.swkbd.is_none()
+        && !w.typing
+        && !super::event::active(w)
+        && w.lua.modal().is_none()
+        && !super::lua::mobile_picker::open(w)
+}
+
 /// Android `KEYCODE_BACK` (4), whether winit mapped it to a code or left it unidentified.
 pub(crate) const KEYCODE_BACK: u32 = 4;
 
@@ -68,6 +92,8 @@ pub extern "system" fn Java_org_vanaclient_VanaClientNativeActivity_nativeImeIns
         app.create_waker().wake();
     }
 }
+
+static PAUSED: AtomicBool = AtomicBool::new(false);
 /// The native window the surface was made on (null until the first refresh, which startup's resume runs).
 static NATIVE_WINDOW: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -102,6 +128,7 @@ pub(crate) fn android_run_on_ui_thread(f: impl FnOnce() + Send + 'static) {
 
 /// Another activity handed back: the next wait refreshes the surface and draws.
 pub(crate) fn android_resume_after_activity() {
+    PAUSED.store(false, Ordering::Relaxed);
     RESUMED.store(true, Ordering::Relaxed);
     crate::android_fs::stale_all_files_access();
     if let Some(app) = APP.lock().unwrap().as_ref() {
@@ -137,6 +164,47 @@ impl App {
             return true;
         }
         false
+    }
+
+    /// winit suspends redraws on Pause, sometimes before the surface goes away. Keep packet hooks
+    /// moving on their usual thread without running movement, macros or the renderer.
+    pub(super) fn android_wait_while_paused(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        use winit::event_loop::ControlFlow;
+
+        let paused = PAUSED.load(Ordering::Relaxed);
+        let now = Instant::now();
+        if self.background.poll_due(now, paused, matches!(self.phase, Phase::World(_))) {
+            if let Phase::World(w) = &self.phase
+                && let Ok(mut me) = w.net.me.lock()
+            {
+                me.moving = false;
+            }
+            self.poll_network();
+        }
+
+        // A poll can return to login or finish a shutdown. Check the phase again before renewing.
+        let quiet_ms = match &self.phase {
+            Phase::World(w) if !self.exit_requested && !event_loop.exiting() => {
+                let stats = &w.net.stats;
+                Some(stats.now_ms().saturating_sub(stats.last_rx_ms.load(Ordering::Relaxed)))
+            }
+            _ => None,
+        };
+        if let Some(active) = self.background.service_update(now, quiet_ms)
+            && let Err(e) = crate::android_fs::with_activity(|env, activity| {
+                env.call_method(activity, "updateGameSession", "(Z)V", &[jni::objects::JValue::Bool(active.into())])?;
+                Ok(())
+            })
+        {
+            log::warn!("updating Android game session: {e}");
+        }
+        if paused {
+            if self.exit_requested {
+                event_loop.exit();
+            }
+            event_loop.set_control_flow(self.background.next_poll.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        }
+        paused
     }
 
     /// Before the event loop waits: the window until it is up, the surface after another activity, and frames
@@ -237,6 +305,20 @@ impl App {
         self.cfg.game_dir = game_dir.clone();
         crate::android_fs::mark_setup_done(&game_dir);
         self.cfg.installed = true;
+        self.android_reload_profile();
+        self.updates = Some(updater::start(self.cfg.main_ffxi_dir(), uses_playonline(&self.cfg)));
+        self.gamepad.reload_retail(self.cfg.game_dir.clone());
+    }
+
+    pub(super) fn android_reload_profile(&mut self) {
+        // The index worker reads enabled overlays from disk. Publish that selection before starting it.
+        if let Err(e) = self.cfg.save() {
+            self.status = format!("Could not save server settings: {e}");
+            log::warn!("saving the config: {e:#}");
+        }
+        crate::dat::dll_files_changed();
+        self.codec = None;
+        self.name_tables = None;
         self.audio = None;
         self.audio_tried = false;
         self.index = None;
@@ -245,19 +327,22 @@ impl App {
         self.search_words = None;
         self.blu_data = None;
         self.cnq_tables = None;
+        self.game_ui = None;
         self.game_ui_state = LoadState::Idle;
+        let old = self.flyover.take();
+        self.stop_fly(old);
         self.flyover_state = LoadState::Idle;
         self.start_index_warm();
-        if let Err(e) = self.cfg.save() {
-            log::warn!("saving the config: {e:#}");
-        }
-        self.updates = Some(updater::start(self.cfg.ffxi_dir(), uses_playonline(&self.cfg)));
-        self.gamepad.reload_retail(self.cfg.game_dir.clone());
     }
 
     /// A pointer move (and a button) for egui on Android. `window_event` does not call egui-winit for touch or mouse
     /// (that would duplicate each press); a move is sent before a button so a tap is not dropped.
-    pub(super) fn android_egui_pointer(&mut self, physical: (f64, f64), button: Option<(MouseButton, bool)>) {
+    pub(super) fn android_egui_pointer(
+        &mut self,
+        physical: (f64, f64),
+        button: Option<(MouseButton, bool)>,
+        touch: bool,
+    ) {
         let ppp = self
             .gfx
             .as_ref()
@@ -267,15 +352,15 @@ impl App {
             })
             .max(0.01);
         let pos = egui::pos2((physical.0 / ppp) as f32, (physical.1 / ppp) as f32);
-        self.synth_events.push(egui::Event::PointerMoved(pos));
-        if let Some((button, pressed)) = button {
+        let button = button.map(|(button, pressed)| {
             let button = match button {
                 MouseButton::Right => egui::PointerButton::Secondary,
                 MouseButton::Middle => egui::PointerButton::Middle,
                 _ => egui::PointerButton::Primary,
             };
-            self.synth_events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() });
-        }
+            (button, pressed)
+        });
+        super::android_pointer_events(&mut self.synth_events, pos, button, touch && self.server_picker.is_some());
     }
 
     /// Over our windows: egui's hover alone stays set after a tap and would take every later one.
@@ -285,94 +370,91 @@ impl App {
 
     /// A mouse button (a real mouse, Scrcpy): every press and release reaches the world, which skips those over UI.
     pub(super) fn android_mouse_input(&mut self, button: MouseButton, state: ElementState) {
-        if self.touch_pointer.active() {
-            return;
-        }
-        self.touch_pointer.mouse();
+        self.cursor_in = true;
         let pressed = state == ElementState::Pressed;
         if let Some(at) = self.last_cursor {
-            self.android_egui_pointer(at, Some((button, pressed)));
+            self.android_egui_pointer(at, Some((button, pressed)), false);
         }
         let over_ui = self.android_over_ui();
         self.mouse_button(button, pressed, over_ui);
     }
 
-    /// One contact owns the UI mouse until it ends. Other fingers remain available to Lua Touch Controls.
+    /// Test the new finger's position, never the last mouse hover. HUD rectangles are in game UI
+    /// units, egui layers in points and Lua HUD handlers in physical window pixels.
+    fn open_ground(&self, w: &super::World, at: (f64, f64)) -> bool {
+        let Some(gfx) = &self.gfx else { return false };
+        let pos = egui::pos2(at.0 as f32, at.1 as f32);
+        let ui = (pos.x * self.ui_k.0, pos.y * self.ui_k.1);
+        let ctx = &gfx.egui_ctx;
+        !self.hud_blockers.iter().any(|r| super::inside(r, ui))
+            && super::floating_layer_open(ctx.layer_id_at(pos / ctx.pixels_per_point()), w.modern, w.ui_edit)
+            && super::lua::hud::hit(&w.lua, at.0, at.1).is_none()
+    }
+
+    /// A finger as the left mouse button. A drag with it does not look (a tap's jitter would eat the click); a
+    /// right or middle drag still does.
     pub(super) fn android_touch(&mut self, touch: Touch) {
-        self.android_touch_contact(touch.id, touch.phase, (touch.location.x, touch.location.y));
-    }
-
-    pub(super) fn android_cancel_touch(&mut self) {
-        if let Some((id, at)) = self.touch_pointer.current() {
-            self.android_touch_contact(id, TouchPhase::Cancelled, at);
-        }
-    }
-
-    fn android_touch_contact(&mut self, id: u64, phase: TouchPhase, at: (f64, f64)) {
-        let ppp = self.gfx.as_ref().map_or(1.0, |g| g.egui_ctx.pixels_per_point() as f64).max(0.01);
-        if phase == TouchPhase::Started {
-            if !self.touch_pointer.start(id, at, 6.0 * ppp) {
-                return;
-            }
-            // Discard the previous cursor location and every software focus warp.
-            self.ptr_warp = None;
-            self.synth_events.push(egui::Event::PointerGone);
-            // Classic focused list: capture the body only, not the scrollbar or unrelated controls.
-            self.touch_list =
-                if !self.cfg.modern_ui && (matches!(&self.phase, Phase::World(_)) || self.lobby_settings.is_some()) {
-                    let k = self.ui_k;
-                    let p = (at.0 as f32 * k.0, at.1 as f32 * k.1 + self.ptr_shift());
-                    self.game_ui.as_ref().and_then(|g| g.touch_scroll_site(p)).map(super::scrollbar::Swipe::new)
-                } else {
-                    None
-                };
-        } else {
-            let Some(dy) = self.touch_pointer.sample(id, at) else { return };
-            if phase != TouchPhase::Cancelled
-                && let Some(swipe) = self.touch_list.as_mut()
-            {
-                let same = self.game_ui.as_ref().is_some_and(|g| swipe.still_focused(&g.bars));
-                if same {
-                    self.list_wheel += swipe.travel(dy * self.ui_k.1 as f64);
+        let at = (touch.location.x, touch.location.y);
+        // Explicit pad controls and Lua touch handlers (including Navigator) have already gone first.
+        if self.cfg.lotekkie_tools
+            && self.touch_pad.has_floating()
+            && self.server_picker.is_none()
+            && self.first_run.is_none()
+            && self.opening.is_none()
+            && let Phase::World(w) = &self.phase
+        {
+            // A second thumb may start a stick while a menu press is held. A
+            // short tap must never synthesise a release for that menu finger.
+            let open = (touch.phase == TouchPhase::Started
+                || (touch.phase == TouchPhase::Ended && !self.left_down && self.finger_pointer.is_none()))
+                && floating_field(w)
+                && self.open_ground(w, at);
+            match self.touch_pad.field_touch(touch.id, finger(touch.phase), [at.0 as f32, at.1 as f32], open) {
+                vana_touch_pad::FieldTouch::Captured => return,
+                vana_touch_pad::FieldTouch::Tap => {
+                    // Only now do we know this was a click. Give the normal target picker one complete pair.
+                    self.pointer_touch(at, TouchPhase::Started, false);
+                    self.pointer_touch(at, TouchPhase::Ended, false);
+                    return;
                 }
+                vana_touch_pad::FieldTouch::Pointer => {}
             }
         }
+        // There is one emulated pointer. A different finger must never move it,
+        // release its press, or take over after a resize cancelled a stick.
+        match touch.phase {
+            TouchPhase::Started if self.finger_pointer.is_none() && !self.left_down => {
+                self.finger_pointer = Some(touch.id)
+            }
+            _ if self.finger_pointer != Some(touch.id) => return,
+            TouchPhase::Ended | TouchPhase::Cancelled => self.finger_pointer = None,
+            _ => {}
+        }
+        self.pointer_touch(at, touch.phase, self.android_over_ui());
+    }
 
-        self.cursor_in = true;
+    fn pointer_touch(&mut self, at: (f64, f64), phase: TouchPhase, over_ui: bool) {
+        // Keep the hit test and button events, but only draw a mouse sprite for
+        // hardware pointer events while using floating controls in the world.
+        self.cursor_in =
+            !(self.cfg.lotekkie_tools && self.touch_pad.has_floating() && matches!(self.phase, Phase::World(_)));
         if self.look_grab.is_none() && self.first_run.is_none() {
             self.mouse.visible = true;
         }
-        let over_ui = self.android_over_ui();
         match phase {
-            TouchPhase::Started => {
+            TouchPhase::Started | TouchPhase::Ended | TouchPhase::Cancelled => {
+                let pressed = phase == TouchPhase::Started;
                 self.last_cursor = Some(at);
-                self.android_egui_pointer(at, Some((MouseButton::Left, true)));
-                self.mouse_button(MouseButton::Left, true, over_ui);
+                self.pointer_moved(at);
+                self.android_egui_pointer(at, Some((MouseButton::Left, pressed)), true);
+                self.mouse_button(MouseButton::Left, pressed, over_ui);
             }
             TouchPhase::Moved => {
-                // Raw touch coordinates still go to the list accumulator, but a tiny
-                // adjustment of the finger must not drag an egui scroll area or slider.
-                if self.touch_pointer.dragging() {
-                    self.last_cursor = Some(at);
-                    self.android_egui_pointer(at, None);
-                }
-            }
-            TouchPhase::Ended | TouchPhase::Cancelled => {
-                let Some((release, tap)) = self.touch_pointer.finish(id, phase == TouchPhase::Cancelled) else {
-                    return;
-                };
-                if phase == TouchPhase::Cancelled {
-                    // egui 0.37 treats PointerGone as hover loss, not button cancellation.
-                    // Mark the press as having moved before releasing at its actual position.
-                    // PointerGone at the end prevents the artificial move becoming a frame delta.
-                    self.android_egui_pointer((release.0 + 24.0 * ppp, release.1), None);
-                }
-                self.last_cursor = Some(release);
-                self.android_egui_pointer(release, Some((MouseButton::Left, false)));
-                self.synth_events.push(egui::Event::PointerGone);
-                self.mouse_button(MouseButton::Left, false, over_ui || !tap);
-                self.touch_list = None;
-                self.cursor_in = false;
+                self.android_egui_pointer(at, None, true);
+                // Touch is the pointer on Android: no confined/locked grab or warp-back (that pinned the sprite
+                // and left clicks on egui while draw_game_ui still followed ptr_warp or grab_at).
+                self.last_cursor = Some(at);
+                self.pointer_moved(at);
             }
         }
     }
@@ -393,7 +475,16 @@ pub(crate) fn tls_trust_port(message: &str, auth_port: u16) -> Option<u16> {
     port.parse().ok()
 }
 
-/// Trust-server: forgets pins the way `vana-client trust-server` does and returns its status lines.
+/// Mark the pause before NativeActivity dispatches it to winit.
+#[allow(non_snake_case)]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_vanaclient_VanaClientNativeActivity_nativePause(
+    _env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+) {
+    PAUSED.store(true, Ordering::Relaxed);
+}
+
 /// JNI: `VanaClientNativeActivity.onResume` after Settings or the browser.
 #[allow(non_snake_case)]
 #[unsafe(no_mangle)]
@@ -404,6 +495,7 @@ pub extern "system" fn Java_org_vanaclient_VanaClientNativeActivity_nativeAfterU
     let _ = std::panic::catch_unwind(android_resume_after_activity);
 }
 
+/// Trust-server: forgets pins the way `vana-client trust-server` does and returns its status lines.
 pub(crate) fn forget_server_tls_pins(host: &str, port: Option<u16>) -> anyhow::Result<Vec<String>> {
     let store = crate::config::known_servers_path();
     Ok(crate::net::tls::trust(&store, host.trim(), port, None)?)

@@ -9613,6 +9613,8 @@ pub struct App {
     index_warm_gen: u64,
     #[cfg(target_os = "android")]
     game_data: Option<game_data::Editor>,
+    #[cfg(target_os = "android")]
+    background: background::BackgroundSession,
     update_ui: Option<updater::UpdateUi>,
     /// The Update window opened by itself for an out-of-date PlayOnline Viewer (once a run).
     viewer_asked: bool,
@@ -9993,6 +9995,8 @@ impl App {
             index_warm_gen: 0,
             #[cfg(target_os = "android")]
             game_data: None,
+            #[cfg(target_os = "android")]
+            background: background::BackgroundSession::default(),
             update_ui: None,
             viewer_asked: false,
             whats_new,
@@ -23725,6 +23729,8 @@ pub(crate) use android::{
     android_activity_ptr, android_block_reentry, android_event_loop_running, android_resume_after_activity,
     set_android_app,
 };
+#[cfg(target_os = "android")]
+mod background;
 
 /// The window's egui context: no egui keyboard zoom (Ctrl+0 / Ctrl+Plus / Ctrl+Minus are macro keys), and no quit
 /// shortcut (egui consumes Ctrl+Q, and we never act on its close).

@@ -3,6 +3,9 @@
 //! wake-ups; what the mods asked for is applied after it.
 
 mod actions;
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod android_navigator;
 mod api;
 pub(super) mod audio;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -15,6 +18,8 @@ pub(super) mod input;
 mod ipc;
 pub(super) mod lobby;
 mod manifest;
+#[cfg(target_os = "android")]
+pub(super) mod mobile_picker;
 mod native;
 mod navigation;
 mod net;
