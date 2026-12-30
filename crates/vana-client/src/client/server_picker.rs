@@ -282,6 +282,8 @@ pub struct Picker {
     storage: storage::Usage,
     meter: Arc<std::sync::Mutex<progress::Meter>>,
     resume_update: bool,
+    base_failures: u32,
+    base_method: firstrun::InstallerMethod,
     art: Option<egui::TextureHandle>,
     logo: Option<egui::TextureHandle>,
     import_profile: bool,
@@ -537,6 +539,8 @@ impl Picker {
             storage: Default::default(),
             meter: Default::default(),
             resume_update: false,
+            base_failures: 0,
+            base_method: firstrun::InstallerMethod::Auto,
             art: None,
             logo: None,
             import_profile: false,
@@ -618,6 +622,10 @@ impl Picker {
         self.page = page;
         self.states.clear();
         self.meter = Default::default();
+        if !matches!(page, Page::ConfirmBase | Page::Busy) {
+            self.base_failures = 0;
+            self.base_method = firstrun::InstallerMethod::Auto;
+        }
         self.resume_update =
             matches!(page, Page::Install | Page::ConfirmBase) && firstrun::ready_to_patch(&self.base_dir());
         if page != Page::Busy {
@@ -742,7 +750,7 @@ impl Picker {
             Ok(Finished::Inspected(inspect(&dir, &progress)?))
         }));
     }
-    fn fetch_base(&mut self) {
+    fn fetch_base(&mut self, method: firstrun::InstallerMethod) {
         let dir = self.base_dir();
         self.progress = Default::default();
         let progress = Arc::new(crate::install::Progress::default());
@@ -762,7 +770,7 @@ impl Picker {
                     "Folder occupied. Choose existing files instead."
                 );
             }
-            firstrun::run(&dir, &progress)?;
+            firstrun::run_with_method(&dir, &progress, method)?;
             Ok(Finished::Ready(dir))
         }));
     }
@@ -1501,7 +1509,22 @@ impl Picker {
                 };
                 ui.label(self.base_dir().display().to_string());
                 if self.nav.button(ui, u, label, "") {
-                    self.fetch_base();
+                    self.fetch_base(self.base_method);
+                }
+                if !self.resume_update && self.base_failures > 2 {
+                    let using_fxpk = self.base_method == firstrun::InstallerMethod::Fxpk
+                        || (self.base_method == firstrun::InstallerMethod::Auto
+                            && firstrun::has_fxpk_download(&self.base_dir()));
+                    let (alt_label, alt_method) = if using_fxpk {
+                        ("Try RAR installer instead", firstrun::InstallerMethod::Rar)
+                    } else {
+                        ("Try PlayOnline FXPK installer instead", firstrun::InstallerMethod::Fxpk)
+                    };
+                    if self.nav.button(ui, u, alt_label, "") {
+                        self.base_method = alt_method;
+                        self.base_failures = 0;
+                        self.fetch_base(alt_method);
+                    }
                 }
             }
             Page::Review => {
@@ -1635,6 +1658,9 @@ impl Picker {
                         }
                         Err(e) => {
                             let _ = self.previous();
+                            if self.page == Page::ConfirmBase && !self.resume_update {
+                                self.base_failures = self.base_failures.saturating_add(1);
+                            }
                             self.note = if self.removal.is_some() {
                                 format!("Removal stopped. {e:#}")
                             } else {
