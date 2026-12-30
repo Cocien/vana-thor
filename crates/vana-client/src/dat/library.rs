@@ -311,6 +311,61 @@ mod write {
             self.index.lookup(rel)
         }
 
+        fn base_object_matches(object: &Path, hash: &str) -> Result<bool> {
+            ensure!(!object.parent().unwrap().is_symlink(), "Linked library bucket");
+            match object.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+                meta => ensure!(meta?.is_file(), "Invalid shared DAT"),
+            }
+            Ok(copy_hash(&mut fs::File::open(object)?, io::sink())? == hash)
+        }
+
+        // Readers keep the old object until the verified replacement is ready.
+        // Never truncate a file that another installation could be using.
+        fn repair_base_object(&self, object: &Path, hash: &str, source: &mut fs::File) -> Result<()> {
+            let part = self.staging_file()?;
+            if part.try_exists()? {
+                fs::remove_file(&part)?;
+            }
+            let mut out = fs::File::create_new(&part)?;
+            let staged = (|| -> Result<()> {
+                ensure!(copy_hash(source, &mut out)? == hash, "Source contents changed");
+                out.sync_all()?;
+                drop(out);
+                let bucket = object.parent().unwrap();
+                ensure!(!bucket.is_symlink() && !object.is_symlink(), "Linked library object");
+                fs::create_dir_all(bucket)?;
+                fs::rename(&part, object)?;
+                Ok(())
+            })();
+            if staged.is_err() {
+                let _ = fs::remove_file(part);
+            }
+            staged
+        }
+
+        /// Both copies must match the checkpoint before releasing the original.
+        pub(super) fn verify_import(&self, rel: &Path, source: &Path) -> Result<()> {
+            let hash = number(rel)
+                .and_then(|id| self.index.files.get(&id))
+                .ok_or_else(|| anyhow::anyhow!("Missing shared DAT reference"))?;
+            let object = self.index.object(hash);
+            ensure!(source.symlink_metadata()?.is_file(), "Unexpected source file type");
+            if !Self::base_object_matches(&object, hash)? {
+                self.repair_base_object(&object, hash, &mut fs::File::open(source)?)?;
+                ensure!(Self::base_object_matches(&object, hash)?, "Damaged shared DAT");
+            }
+            let mut input = fs::File::open(source)?;
+            ensure!(copy_hash(&mut input, io::sink())? == *hash, "Source contents changed");
+            // A large source read can take time. Recheck both paths before unlinking.
+            let len = input.stream_position()?;
+            for path in [source, &object] {
+                let meta = path.symlink_metadata()?;
+                ensure!(meta.is_file() && meta.len() == len, "DAT replaced during verification");
+            }
+            Ok(())
+        }
+
         /// A missing object may have several ROM paths. Try each until one
         /// restores the exact bytes. The profile's index never changes.
         pub(crate) fn missing_paths(&self) -> Result<Vec<PathBuf>> {
@@ -430,21 +485,41 @@ mod write {
             Ok(part)
         }
 
-        // Unlike a network stream the base can be rewound. Check large
-        // duplicates without first writing a multi-megabyte temporary copy.
-        pub(crate) fn import_file(&mut self, rel: &Path, file: &mut fs::File, len: u64) -> Result<()> {
-            if len > BUFFERED_DAT {
-                let hash = copy_hash(file, io::sink())?;
-                let object = self.index.object(&hash);
-                if object.try_exists()? {
-                    ensure!(self.reuse(rel, &object, hash.clone())?, "Invalid base reference");
-                    ensure!(copy_hash(&mut fs::File::open(object)?, io::sink())? == hash, "Damaged shared DAT {hash}");
-                    return Ok(());
-                }
-                file.rewind()?;
+        // Preserve a previous batch's digest on resume. A matching name in the
+        // index alone does not prove that the shared object is still readable.
+        pub(super) fn import_file(&mut self, rel: &Path, source: &Path) -> Result<u64> {
+            let id = number(rel).ok_or_else(|| anyhow::anyhow!("Invalid base path"))?;
+            let meta = source.symlink_metadata()?;
+            ensure!(meta.is_file(), "Unexpected source file type");
+            let len = meta.len();
+            if self.index.files.contains_key(&id) {
+                return Ok(len);
             }
-            ensure!(self.put(rel, file)?, "Unexpected base file");
-            Ok(())
+            let mut file = fs::File::open(source)?;
+            let hash = if len <= BUFFERED_DAT {
+                self.buffer.clear();
+                let hash = copy_hash(&mut (&mut file).take(len + 1), &mut self.buffer)?;
+                ensure!(self.buffer.len() as u64 == len, "Source length changed");
+                hash
+            } else {
+                copy_hash(&mut file, io::sink())?
+            };
+            let object = self.index.object(&hash);
+            if object.try_exists()? {
+                if !Self::base_object_matches(&object, &hash)? {
+                    file.rewind()?;
+                    self.repair_base_object(&object, &hash, &mut file)?;
+                }
+                self.assign(id, hash);
+            } else if len <= BUFFERED_DAT {
+                self.publish(id, &hash, None)?;
+            } else {
+                file.rewind()?;
+                let part = self.staging_file()?;
+                ensure!(copy_hash(&mut file, fs::File::create(&part)?)? == hash, "Source contents changed");
+                self.publish(id, &hash, Some(&part))?;
+            }
+            Ok(len)
         }
 
         pub(crate) fn put(&mut self, rel: &Path, input: &mut impl Read) -> Result<bool> {
