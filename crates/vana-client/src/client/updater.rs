@@ -16,13 +16,13 @@ pub(super) mod apk;
 /// Desktop releases (mods catalogue and client binaries).
 pub const RELEASE_REPO: &str = "lenonk/vana-client";
 
-/// The GitHub repo whose *client* release the updater asks for. Android APKs live on the fork;
+/// The GitHub repo whose *client* release the updater asks for. Android: vana-thor's own;
 /// `VANA_RELEASE_REPO` overrides for tests.
 pub fn client_release_repo() -> String {
     std::env::var("VANA_RELEASE_REPO").unwrap_or_else(|_| {
         #[cfg(target_os = "android")]
         {
-            return "arusiasotto/vana-client".into();
+            return super::thor_update::REPO.into();
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -242,7 +242,15 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
 }
 
 pub(super) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder().user_agent(concat!("vana-client/", env!("CARGO_PKG_VERSION"))).build().into()
+    // vana-thor: https only, redirects too, but for a test drive's local mock of the GitHub answer.
+    let mock = ["VANA_RELEASES_API", "VANA_RELEASE_API"]
+        .iter()
+        .any(|k| std::env::var(k).is_ok_and(|v| v.starts_with("http://")));
+    ureq::Agent::config_builder()
+        .user_agent(concat!("vana-client/", env!("CARGO_PKG_VERSION")))
+        .https_only(!mock)
+        .build()
+        .into()
 }
 
 /// A GitHub API answer's text.
@@ -1038,6 +1046,12 @@ mod tests {
     use super::{SIGNING_KEY, asset_name, newer, newer_client, release_tag_version, signed_by, signed_text, thousands};
 
     /// Each platform asks for its asset; only the published ones carry the release names.
+    #[test]
+    fn downloads_are_https_only() {
+        let refused = super::agent().get("http://127.0.0.1:9/list.json").call();
+        assert!(matches!(refused, Err(ureq::Error::RequireHttpsOnly(_))), "{refused:?}");
+    }
+
     #[test]
     fn asset_for_this_platform() {
         let want = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {

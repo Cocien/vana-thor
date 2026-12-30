@@ -22,7 +22,11 @@ fn shown(version: &str) -> String {
 }
 
 #[derive(Clone, Default)]
-pub(super) struct Updates(Arc<Mutex<Screen>>);
+pub(super) struct Updates(
+    Arc<Mutex<Screen>>,
+    /// The "Test builds" switch as the last check had it.
+    Arc<Mutex<Option<bool>>>,
+);
 
 #[derive(Clone, Default)]
 enum Screen {
@@ -35,6 +39,8 @@ enum Screen {
     Offer(Arc<Release>, Option<&'static str>),
     Downloading(Arc<Release>, Instant, u64, Arc<AtomicBool>),
     Ready(Arc<Release>, PathBuf),
+    /// Install tapped: the file is checked once more, then Android's installer opens.
+    Opening(Arc<Release>),
 }
 
 impl Updates {
@@ -45,7 +51,35 @@ impl Updates {
         UPDATES.clone()
     }
 
+    /// What a check with another "Test builds" choice found is dropped, so the page asks again. A check or download
+    /// that runs ends first.
+    fn settle(&self, pre: bool) {
+        let mut state = self.0.locked();
+        let running = matches!(*state, Screen::Checking | Screen::Downloading(..) | Screen::Opening(_));
+        let mut asked = self.1.locked();
+        if !running && asked.is_some_and(|a| a != pre) {
+            (*state, *asked) = (Screen::Idle, None);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn install(&self, r: Arc<Release>, path: PathBuf) {
+        *self.0.locked() = Screen::Opening(r.clone());
+        let updates = self.clone();
+        std::thread::spawn(move || {
+            let state = match apk::install(&path, &r) {
+                Ok(()) => Screen::Ready(r, path),
+                Err(err) => {
+                    log::warn!("App update install failed: {err:#}");
+                    Screen::Offer(r, Some("Couldn’t open the installer. Download the update again."))
+                }
+            };
+            *updates.0.locked() = state;
+        });
+    }
+
     fn check(&self, manual: bool, pre: bool) {
+        *self.1.locked() = Some(pre);
         *self.0.locked() = Screen::Checking;
         let updates = self.clone();
         std::thread::spawn(move || {
@@ -107,13 +141,14 @@ impl Updates {
 
     fn screen(&self, ctx: &egui::Context) -> Screen {
         let state = self.0.locked().clone();
-        if matches!(state, Screen::Checking | Screen::Downloading(..)) {
+        if matches!(state, Screen::Checking | Screen::Downloading(..) | Screen::Opening(_)) {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         state
     }
 
     pub(super) fn badge(&self, ctx: &egui::Context, cfg: &Config) -> Option<(String, C, f32)> {
+        self.settle(cfg.thor_update_prerelease);
         match self.screen(ctx) {
             Screen::Idle if thor_update::known(cfg, version()) => Some(("App update".into(), SKY, 0.)),
             Screen::Offer(..) => Some(("App update".into(), SKY, 0.)),
@@ -127,6 +162,7 @@ impl Updates {
     }
 
     pub(super) fn page(&self, ui: &mut Ui, u: f32, cfg: &Config) -> bool {
+        self.settle(cfg.thor_update_prerelease);
         #[cfg(target_os = "android")]
         if matches!(*self.0.locked(), Screen::Idle) {
             self.check(false, cfg.thor_update_prerelease);
@@ -143,6 +179,10 @@ impl Updates {
         let r = match &state {
             Screen::Idle | Screen::Checking => {
                 ui.label(label("Checking for app updates…", 18., SKY));
+                return false;
+            }
+            Screen::Opening(_) => {
+                ui.label(label("Opening Android’s installer…", 18., SKY));
                 return false;
             }
             Screen::Offline | Screen::Current => {
@@ -213,10 +253,7 @@ impl Updates {
                 ui.label(label("Android will ask you to confirm. vana-thor will close during the update.", 14., MUTE));
                 if button(ui, "Install update", true) {
                     #[cfg(target_os = "android")]
-                    if !_path.is_file() || crate::android_fs::install_apk(_path).is_err() {
-                        *self.0.locked() =
-                            Screen::Offer(r.clone(), Some("Couldn’t open the installer. Download the update again."));
-                    }
+                    self.install(r.clone(), _path.clone());
                 }
             }
             _ => unreachable!(),
@@ -228,6 +265,32 @@ impl Updates {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test builds switched off drops the rc it offered; a running download is left to end first.
+    #[test]
+    fn a_change_of_test_builds_asks_again() {
+        let updates = Updates::default();
+        let release = Arc::new(Release {
+            tag: "thor-0.8.0-rc1".into(),
+            url: String::new(),
+            size: 1,
+            sig_url: None,
+            page: None,
+            digest: String::new(),
+            notes: String::new(),
+        });
+        *updates.1.locked() = Some(true);
+        *updates.0.locked() = Screen::Offer(release.clone(), None);
+        updates.settle(true);
+        assert!(matches!(*updates.0.locked(), Screen::Offer(..)));
+        *updates.0.locked() = Screen::Downloading(release.clone(), Instant::now(), 0, Default::default());
+        updates.settle(false);
+        assert!(matches!(*updates.0.locked(), Screen::Downloading(..)));
+        *updates.0.locked() = Screen::Ready(release, PathBuf::new());
+        let badge = updates.badge(&egui::Context::default(), &Config::default());
+        assert!(badge.is_none(), "{badge:?}");
+        assert!(matches!(*updates.0.locked(), Screen::Idle));
+    }
 
     #[test]
     fn update_offer_and_download_survive_navigation_without_blocking_play() {

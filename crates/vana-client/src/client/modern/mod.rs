@@ -425,6 +425,8 @@ impl Modern {
         if !self.styled {
             let (bronze, gold, track) =
                 (self.theme.color("bronze"), self.theme.color("gold"), self.theme.color("charcoal"));
+            let phone = self.theme.phone();
+            kit::set_phone(ctx, phone);
             ctx.all_styles_mut(|s| {
                 use egui::TextStyle as T;
                 for (t, size) in [(T::Body, 14.5), (T::Button, 14.5), (T::Small, 12.5), (T::Monospace, 14.0)] {
@@ -435,8 +437,8 @@ impl Modern {
                 // Scroll bars always shown where a list is longer than its room (egui's float hidden until hovered),
                 // in the pack's colours.
                 s.spacing.scroll = egui::style::ScrollStyle {
-                    bar_width: if cfg!(target_os = "android") { 13.0 } else { 8.0 },
-                    handle_min_length: if cfg!(target_os = "android") { 36.0 } else { 24.0 },
+                    bar_width: if phone { 13.0 } else { 8.0 },
+                    handle_min_length: if phone { 36.0 } else { 24.0 },
                     foreground_color: false,
                     ..egui::style::ScrollStyle::solid()
                 };
@@ -453,6 +455,22 @@ impl Modern {
             });
             self.styled = true;
         }
+    }
+
+    /// Upstream's phone sizes on or off (`Config::phone_sizes`).
+    pub fn set_phone_sizes(&mut self, on: bool) {
+        if self.theme.set_phone(on) {
+            self.styled = false;
+        }
+    }
+
+    /// The world frame's sizes from the config: the phone's or not, the chat font's floor, egui's zoom for this window.
+    fn frame_sizes(&mut self, ctx: &Context, window: [u32; 2], cfg: &mut crate::config::Config) -> f32 {
+        self.set_phone_sizes(cfg.phone_sizes());
+        if self.theme.phone() {
+            cfg.modern_chat_font = cfg.modern_chat_font.max(20.0);
+        }
+        self.theme.zoom_for_view(ctx, window, cfg.modern_scale)
     }
 
     /// The configured theme, egui's style by it and its game art, outside the world too: every lobby window follows
@@ -544,10 +562,7 @@ impl Modern {
         self.now.set(ctx.input(|i| i.time));
         self.new_frame();
         self.auto_hud.set(cfg!(target_os = "android") && cfg.android_auto_hud && !w.ui_edit);
-        if cfg!(target_os = "android") {
-            cfg.modern_chat_font = cfg.modern_chat_font.max(20.0);
-        }
-        let zoom = self.theme.zoom_for_view(ctx, window, cfg.modern_scale);
+        let zoom = self.frame_sizes(ctx, window, cfg);
         self.sync_pointer_mode(ctx);
         if (zoom - self.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
@@ -3257,6 +3272,42 @@ mod panel_tests {
             });
         }
         assert!(opened > 0.99, "{opened}");
+    }
+
+    /// vana-thor: an install from 0.7.3 draws at its saved sizes; a new one has the phone's; and a frame leaves the
+    /// saved values alone.
+    #[test]
+    fn an_installed_config_draws_at_its_saved_sizes() {
+        let window = [1920, 1080];
+        let sizes = |cfg: &mut crate::config::Config| {
+            let ctx = egui::Context::default();
+            // The status atlas is wider than egui's default limit.
+            let raw = || egui::RawInput { max_texture_side: Some(8192), ..Default::default() };
+            egui_pass(&ctx, raw(), |_| {});
+            let mut m = Modern::new(&ctx);
+            let mut zoom = 0.0;
+            egui_pass(&ctx, raw(), |ui| {
+                m.set_phone_sizes(cfg.phone_sizes());
+                m.follow_config_theme(ui.ctx(), &cfg.modern_theme, None);
+                zoom = m.frame_sizes(ui.ctx(), window, cfg);
+            });
+            let bar = ctx.global_style().spacing.scroll.bar_width;
+            (m.theme.ui, m.theme.row(20.0), m.theme.control(20.0), zoom, bar)
+        };
+        let mut old: crate::config::Config =
+            serde_json::from_str(r#"{"modern_scale":30,"modern_chat_font":15.0}"#).unwrap();
+        old.settle_phone_sizes();
+        let mut plain = crate::config::Config { modern_scale: 30, modern_chat_font: 15.0, ..Default::default() };
+        let got = sizes(&mut old);
+        assert_eq!(got, sizes(&mut plain));
+        assert_eq!((got.1, got.2, got.3, got.4), (20.0, 20.0, 0.3, 8.0));
+        assert_eq!((old.modern_scale, old.modern_chat_font), (30, 15.0));
+        old.modern_scale = 20;
+        assert_eq!(sizes(&mut old).3, 0.25);
+        let mut fresh = crate::config::Config { first_start: true, ..Default::default() };
+        fresh.settle_phone_sizes();
+        let new = sizes(&mut fresh);
+        assert!(new.0 >= 24.0 && new.1 > 30.0 && new.4 == 13.0, "{new:?}");
     }
 
     /// A frame faded out leaves nothing showing, in every border style (the top bar's fade: the neon brackets stayed).

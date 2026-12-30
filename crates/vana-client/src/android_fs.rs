@@ -188,12 +188,14 @@ pub fn matches_update(path: &std::path::Path, version: &str) -> anyhow::Result<b
     })
 }
 
-/// Opens the system installer for an APK at `path`.
+/// Opens the system installer for an APK at `path`; an error when it did not open. Waits for Android's UI thread: call
+/// it from a worker.
 pub fn install_apk(path: &std::path::Path) -> anyhow::Result<()> {
     let path = path.to_string_lossy().into_owned();
     with_activity(|env, activity| {
         let j = env.new_string(&path)?;
-        env.call_method(activity, "installApk", "(Ljava/lang/String;)V", &[(&j).into()])?;
+        let opened = env.call_method(activity, "installApk", "(Ljava/lang/String;)Z", &[(&j).into()])?.z()?;
+        anyhow::ensure!(opened, "the system installer did not open");
         Ok(())
     })
 }

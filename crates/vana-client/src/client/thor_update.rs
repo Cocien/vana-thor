@@ -320,6 +320,7 @@ fn fetch(running: &str, pre: bool) -> anyhow::Result<Option<Found>> {
     // The client's own user agent (updater.rs), with a time limit of its own.
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .user_agent(concat!("vana-client/", env!("CARGO_PKG_VERSION")))
+        .https_only(true)
         .timeout_global(Some(TIMEOUT))
         .build()
         .into();

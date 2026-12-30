@@ -134,11 +134,16 @@ pub fn install_incomplete_detail(ffxi_dir: &Path) -> String {
 /// Partial or interrupted install under `game_dir` (parent of `FINAL FANTASY XI`).
 #[cfg(target_os = "android")]
 pub fn needs_recovery(game_dir: &Path) -> bool {
+    recovery(game_dir, crate::android_fs::setup_done())
+}
+
+#[cfg(any(target_os = "android", test))]
+fn recovery(game_dir: &Path, setup_done: bool) -> bool {
     if interrupted_install(game_dir) {
         return true;
     }
     let ffxi = game_dir.join("FINAL FANTASY XI");
-    if install_complete(&ffxi) && !crate::android_fs::setup_done() {
+    if install_complete(&ffxi) && !setup_done {
         return true;
     }
     if !incomplete(&ffxi) {
@@ -150,33 +155,47 @@ pub fn needs_recovery(game_dir: &Path) -> bool {
 
 /// On Android, `installed` in `config.json` is cleared with the app; [`crate::android_fs::setup_done`] is the durable
 /// setup marker in app-private storage (also cleared on **Clear data**).
+///
+/// vana-thor: checks the game folder in use, so call it after [`Config::enter_server_game_dir`]: an install with only a
+/// server's own folder has nothing in `game_dir`.
+///
+/// [`Config::enter_server_game_dir`]: crate::config::Config::enter_server_game_dir
 #[cfg(target_os = "android")]
 pub fn sync_config(cfg: &mut crate::config::Config) {
-    let ffxi = cfg.ffxi_dir();
-    let game_dir = &cfg.game_dir;
-    if crate::android_fs::setup_done() && !interrupted_install(game_dir) && !incomplete(&ffxi) && !cfg.installed {
-        log::info!("restoring installed from app setup marker");
-        cfg.installed = true;
-        if let Err(e) = cfg.save() {
-            log::warn!("saving the config: {e:#}");
-        }
-    }
-    if crate::android_fs::setup_done() && (interrupted_install(game_dir) || incomplete(&ffxi)) {
+    let before = (cfg.installed, crate::android_fs::setup_done());
+    let after = settle(cfg, before.1);
+    if before.1 && !after.1 {
         log::info!("clearing app setup marker (install incomplete)");
         crate::android_fs::clear_setup_done();
     }
-    if !before_title(game_dir, &ffxi, cfg.installed) {
+    if after.0 == before.0 {
         return;
     }
-    if !cfg.installed {
-        return;
+    if after.0 {
+        log::info!("restoring installed from app setup marker");
+    } else {
+        log::info!("game install at {} is incomplete; opening first-start", cfg.ffxi_dir().display());
     }
-    log::info!("game install at {} is incomplete; opening first-start", ffxi.display());
-    cfg.installed = false;
-    crate::android_fs::clear_setup_done();
+    cfg.installed = after.0;
     if let Err(e) = cfg.save() {
         log::warn!("saving the config: {e:#}");
     }
+}
+
+/// What `installed` and the setup marker become for the files on disk.
+#[cfg(any(target_os = "android", test))]
+fn settle(cfg: &crate::config::Config, mut done: bool) -> (bool, bool) {
+    let (ffxi, game_dir) = (cfg.ffxi_dir(), cfg.active_game_dir());
+    let mut installed = cfg.installed;
+    if interrupted_install(game_dir) || incomplete(&ffxi) {
+        done = false;
+    } else if done {
+        installed = true;
+    }
+    if installed && gate(game_dir, &ffxi, installed, done) {
+        (installed, done) = (false, false);
+    }
+    (installed, done)
 }
 
 /// Whether first-start / recovery should run before the opening movie and title.
@@ -188,26 +207,27 @@ pub fn sync_config(cfg: &mut crate::config::Config) {
 /// `config.json`, `installed`, and `files/setup_done`) is wiped. The boot gate reads the app setup marker first, then
 /// shared storage ([`needs_recovery`]) so a complete tree after clear data opens recovery instead of the title.
 pub fn before_title(game_dir: &Path, ffxi_dir: &Path, installed: bool) -> bool {
+    #[cfg(target_os = "android")]
+    return gate(game_dir, ffxi_dir, installed, crate::android_fs::setup_done());
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = installed;
+        unfinished(game_dir, ffxi_dir)
+    }
+}
+
+fn unfinished(game_dir: &Path, ffxi_dir: &Path) -> bool {
     if interrupted_install(game_dir) {
         log::info!("first-start: install staging under {}", game_dir.display());
         return true;
     }
-    if incomplete(ffxi_dir) {
-        return true;
-    }
-    #[cfg(target_os = "android")]
-    {
-        if needs_recovery(game_dir) {
-            return true;
-        }
-        if !crate::android_fs::setup_done() {
-            return true;
-        }
-        if !installed {
-            return true;
-        }
-    }
-    false
+    incomplete(ffxi_dir)
+}
+
+/// [`before_title`] on Android, for a setup marker that is there or not.
+#[cfg(any(target_os = "android", test))]
+fn gate(game_dir: &Path, ffxi_dir: &Path, installed: bool, setup_done: bool) -> bool {
+    unfinished(game_dir, ffxi_dir) || recovery(game_dir, setup_done) || !setup_done || !installed
 }
 
 /// Whether the client should open the first-start window before the title screen.
@@ -611,11 +631,20 @@ fn download_rar(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
     Ok(dl.join(volume(1)))
 }
 
+/// One file name and nothing else: no folder, drive, `..` or empty name.
+fn plain_file_name(name: &str) -> bool {
+    !name.contains(['/', '\\', ':', '\0'])
+        && Path::new(name).components().eq([std::path::Component::Normal(name.as_ref())])
+}
+
 /// The manifest's FXPK parts, each checked against its SHA-256; the first one's path.
 fn download_fxpk(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
     set(p, "Fetching installer manifest", 0, 0);
     let manifest = fetch_manifest()?;
     anyhow::ensure!(!manifest.parts.is_empty(), "installer manifest had no parts");
+    if let Some(bad) = manifest.parts.iter().find(|p| !plain_file_name(&p.name)) {
+        anyhow::bail!("installer manifest names a file outside its folder: {:?}", bad.name);
+    }
     let (total, count) = (manifest.total_compressed_size, manifest.parts.len());
     let mut before = 0u64;
     for (idx, part) in manifest.parts.iter().enumerate() {
@@ -1041,6 +1070,46 @@ mod tests {
         #[cfg(target_os = "android")]
         assert!(needed(&ffxi, false));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// vana-thor: an install with only a server's own folder goes to its title; without the marker or the files it does
+    /// not.
+    #[test]
+    fn a_server_folder_alone_is_an_install() {
+        let root = std::env::temp_dir().join(format!("vana-server-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let own = root.join("server/SquareEnix");
+        let ffxi = own.join("FINAL FANTASY XI");
+        std::fs::create_dir_all(&ffxi).unwrap();
+        for f in ["VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll"] {
+            std::fs::write(ffxi.join(f), b"x").unwrap();
+        }
+        let mut cfg = crate::config::Config {
+            installed: true,
+            server: "home.example".into(),
+            game_dir: root.join("none"),
+            ..Default::default()
+        };
+        cfg.server_game_dirs.insert("home.example".into(), own.clone());
+        assert_eq!(settle(&cfg, true), (false, false), "the shared folder has no game");
+        cfg.enter_server_game_dir().unwrap();
+        assert_eq!(cfg.active_game_dir(), own);
+        assert_eq!(settle(&cfg, true), (true, true));
+        assert!(!gate(cfg.active_game_dir(), &cfg.ffxi_dir(), true, true));
+        assert_eq!(settle(&cfg, false), (false, false));
+        std::fs::remove_file(ffxi.join("VTABLE.DAT")).unwrap();
+        assert_eq!(settle(&cfg, true), (false, false));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn installer_parts_are_plain_file_names() {
+        for name in ["FFXIFullSetup.part1.rar", "a.fxpk", "..a"] {
+            assert!(plain_file_name(name), "{name}");
+        }
+        for name in ["", ".", "..", "../a", "a/b", "/a", "a/", "a\\b", "..\\a", "C:a", "a\0b"] {
+            assert!(!plain_file_name(name), "{name:?}");
+        }
     }
 
     #[test]

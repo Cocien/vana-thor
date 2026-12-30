@@ -304,7 +304,10 @@ public class VanaClientNativeActivity extends NativeActivity {
 
     /** Where the client downloads an update APK (cache; readable by FileProvider). */
     public String updateApkPath() {
-        return new File(getCacheDir(), "vana-client-update.apk").getAbsolutePath();
+        // The only folder the file provider shares.
+        File updates = new File(getCacheDir(), "updates");
+        updates.mkdirs();
+        return new File(updates, "vana-client-update.apk").getAbsolutePath();
     }
 
     /** Turns the second-screen companion on or off (client/thor.rs). Safe from the game thread. */
@@ -365,14 +368,14 @@ public class VanaClientNativeActivity extends NativeActivity {
         }
     }
 
-    /** Opens the system installer for an APK the client downloaded. */
-    public void installApk(String path) {
-        runOnUiThread(() -> {
+    /** Opens the system installer for an APK the client downloaded. False if it did not open. Not for the UI thread. */
+    public boolean installApk(String path) {
+        java.util.concurrent.FutureTask<Boolean> open = new java.util.concurrent.FutureTask<>(() -> {
             try {
                 File file = new File(path);
                 if (!file.isFile()) {
                     Log.e(TAG, "installApk: missing " + path);
-                    return;
+                    return false;
                 }
                 Uri uri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", file);
                 Intent intent = new Intent(Intent.ACTION_VIEW);
@@ -380,9 +383,20 @@ public class VanaClientNativeActivity extends NativeActivity {
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(intent);
+                return true;
             } catch (RuntimeException e) {
                 Log.e(TAG, "installApk", e);
+                return false;
             }
         });
+        runOnUiThread(open);
+        try {
+            return open.get(10, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException | java.util.concurrent.ExecutionException
+                | java.util.concurrent.TimeoutException e) {
+            open.cancel(false);
+            Log.e(TAG, "installApk", e);
+            return false;
+        }
     }
 }

@@ -170,9 +170,7 @@ fn default_server_repo(p: &ServerProfile) -> String {
         .or_else(|| store.get(&p.key()))
         .map(|e| e.repo.clone())
         .filter(|r| !r.is_empty())
-        .unwrap_or_else(|| {
-            if p.host == horizon::DREAMS { config::DEFAULT_ANDROID_SERVER_CATALOGUE.into() } else { String::new() }
-        })
+        .unwrap_or_default()
 }
 
 struct Form {
@@ -517,8 +515,10 @@ impl Picker {
         for host in
             cfg.logins.iter().filter(|l| l.profile.is_empty()).map(|l| &l.server).chain(cfg.server_game_dirs.keys())
         {
-            if let Ok(p) = ServerProfile::new(host, host, 54231, 54230, 54001)
+            let [auth, data, view] = cfg.old_ports();
+            if let Ok(p) = ServerProfile::new(host, host, auth, data, view)
                 && p.host != config::OLD_CATSEYE
+                && !cfg.server_profiles.contains_key(&p.host)
                 && !cfg.server_connections.values().any(|c| c.host == p.host)
                 && !private.iter().any(|e| e.key() == p.key())
             {
@@ -734,6 +734,11 @@ impl Picker {
             let dir = cfg.ffxi_dir().parent()?.to_owned();
             horizon::check_owner(&dir, &p.host).ok()?;
             return Some(dir);
+        }
+        // vana-thor: a server from before the profiles plays from its own folder, else the shared one, as it did.
+        if cfg.installed && cfg.old_server(p) {
+            let dir = cfg.server_game_dirs.get(&p.host).unwrap_or(&cfg.game_dir);
+            return checked_folder(dir, p).ok();
         }
         None
     }
@@ -2324,6 +2329,55 @@ mod tests {
         Ok(())
     }
 
+    /// vana-thor: a server saved before the profiles, on its own ports: the list has it with them, picking it keeps its
+    /// files, login and ports, and so does going back to it from another server.
+    #[test]
+    fn an_old_server_keeps_its_ports_login_and_files() {
+        let root = std::env::temp_dir().join(format!("vana-old-ports-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = |name: &str| {
+            let game = root.join(name).join("SquareEnix/FINAL FANTASY XI");
+            std::fs::create_dir_all(&game).unwrap();
+            for file in ["VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll"] {
+                std::fs::write(game.join(file), b"game").unwrap();
+            }
+            root.join(name).join("SquareEnix")
+        };
+        let (shared, own) = (folder("shared"), folder("own"));
+        let json = r#"{"installed":true,"server":"home.example","username":"a","auth_port":1001,"data_port":1002,
+            "view_port":1003,"logins":[{"server":"home.example","username":"a","saved_password":"s1"},
+            {"server":"other.example","username":"b","saved_password":"s2"}]}"#;
+        let mut cfg: Config = serde_json::from_str(json).unwrap();
+        cfg.game_dir = shared.clone();
+        cfg.server_game_dirs.insert("other.example".into(), own.clone());
+        let row = |cfg: &Config, host: &str| Picker::new(cfg).private.into_iter().find(|p| p.host == host).unwrap();
+        let ports = |cfg: &Config| [cfg.auth_port, cfg.data_port, cfg.view_port];
+        let login = |cfg: &Config| {
+            cfg.saved_login(&cfg.server, None).map(|l| (l.username.clone(), l.saved_password.clone())).unwrap()
+        };
+        let new = ServerProfile::new("New", "new.example", 54231, 54230, 54001).unwrap();
+        for (host, dir, user, pass) in
+            [("other.example", &own, "b", "s2"), ("new", &own, "", ""), ("home.example", &shared, "a", "s1")]
+        {
+            if host == "new" {
+                cfg.select_profile(&new, own.clone());
+                assert_eq!(ports(&cfg), [54231, 54230, 54001]);
+                assert!(cfg.saved_login(&cfg.server, None).is_none());
+            } else {
+                let p = row(&cfg, host);
+                assert_eq!([p.auth, p.data, p.view], [1001, 1002, 1003], "{host}");
+                let files = Picker::folder_for(&cfg, &p);
+                assert_eq!(files.as_ref(), Some(dir), "{host}");
+                cfg.select_profile(&p, files.unwrap());
+                assert_eq!(ports(&cfg), [1001, 1002, 1003]);
+                assert_eq!(login(&cfg), (user.to_string(), pass.to_string()));
+            }
+            // A restart in between.
+            cfg = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn manual_updates_persist_and_play_does_not_start_a_download() -> anyhow::Result<()> {
         let root = std::env::temp_dir().join(format!("vana-manual-{}", std::process::id()));
@@ -2335,7 +2389,8 @@ mod tests {
         }
         std::fs::write(root.join(".horizon-vana.json"), br#"{"format":"horizon-vana-1","build":21,"source":""}"#)?;
         let mut cfg: Config = serde_json::from_str("{}")?;
-        assert!(cfg.automatic_updates);
+        assert!(!cfg.automatic_updates);
+        cfg.automatic_updates = true;
         cfg.installed = true;
         cfg.game_dir = dir.clone();
         cfg.select_profile(&horizon_profile(), dir.clone());

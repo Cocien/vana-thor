@@ -433,11 +433,20 @@ pub fn fit(ui: &Ui, s: &str, font: &FontId, w: f32, min_scale: f32) -> (String, 
         return (s.to_string(), font.clone());
     }
     // Phone labels ellipsize earlier instead of silently turning into tiny desktop text.
-    let min_scale = if cfg!(target_os = "android") { min_scale.max(0.90) } else { min_scale };
+    let min_scale = if ui.data(|d| d.get_temp(phone_id())).unwrap_or(false) { min_scale.max(0.90) } else { min_scale };
     let mut steps = FIT_STEPS.iter().copied().filter(|&k| k > min_scale).chain([min_scale]);
     let scale = steps.find(|&k| width * k <= w).unwrap_or(min_scale);
     let small = FontId::new(font.size * scale, font.family.clone());
     (elide(ui, s, &small, w), small)
+}
+
+fn phone_id() -> egui::Id {
+    egui::Id::new("phone sizes")
+}
+
+/// Whether `fit` keeps the phone's sizes (`Config::phone_sizes`).
+pub(super) fn set_phone(ctx: &egui::Context, on: bool) {
+    ctx.data_mut(|d| d.insert_temp(phone_id(), on));
 }
 
 /// `fit`'s sizes between whole and its floor.

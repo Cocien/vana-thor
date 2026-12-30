@@ -18,18 +18,25 @@ public final class InstallService extends Service {
     private static final int NOTIFICATION_ID = 2;
     // Accessed only on the main thread. Progress updates must never restart a stopped service.
     private static InstallService running;
+    // Whether an installation runs, and how many starts Android has not delivered yet. A service stopped between
+    // startForegroundService and its startForeground takes the whole app down, so a stop waits for the start.
+    private static boolean wanted;
+    private static int pending;
     private Notification.Builder notice;
 
     static void update(Context context, boolean active) {
         Intent intent = new Intent(context, InstallService.class);
+        wanted = active;
         if (!active) {
             running = null;
-            context.stopService(intent);
+            if (pending == 0) context.stopService(intent);
             return;
         }
         try {
+            pending++;
             context.startForegroundService(intent);
         } catch (IllegalStateException | SecurityException e) {
+            pending--;
             Log.w(TAG, "Background installation unavailable", e);
         }
     }
@@ -71,11 +78,14 @@ public final class InstallService extends Service {
         }
         try {
             startForeground(NOTIFICATION_ID, notice.build());
-            running = this;
+            if (wanted) running = this;
         } catch (IllegalStateException | SecurityException e) {
             Log.w(TAG, "Cannot keep installation in the foreground", e);
             stopSelf();
         }
+        if (pending > 0) pending--;
+        // The installation ended before this start arrived.
+        if (!wanted && pending == 0) stopSelf();
         // There is no worker to resume if Android kills the process.
         return START_NOT_STICKY;
     }

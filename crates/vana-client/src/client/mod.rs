@@ -17,7 +17,6 @@ mod friends;
 mod gm;
 mod gmtell;
 pub mod ground;
-mod login_catalogue;
 mod modern;
 mod moncustom;
 mod monstrosity;
@@ -10328,7 +10327,8 @@ pub struct App {
     trust_for: (String, String),
     /// The two-factor window over the login form.
     twofa: Option<twofa::TwoFa>,
-    login_catalogue: Option<login_catalogue::LoginCatalogue>,
+    /// vana-thor: the server picker was opened from the title: closing it goes back there.
+    server_select: bool,
     /// The title's Config window (lobycwin) with its values, and our settings screen over the title.
     lobby_cfg: Option<configui::ConfigUi>,
     /// The title's pressed button (menu index), when, and whether the press was taken (loby2win +0x5e / +0x1c).
@@ -10552,6 +10552,31 @@ fn forward_from_dir(dir: u8) -> Vec3 {
     Vec3::new(theta.cos(), 0.0, -theta.sin())
 }
 
+/// Ends a press the window will not see the end of (the focus went away with the finger down): egui gets the release, at
+/// `at` (it need not be where the press was), as a drag's end and not a click.
+#[cfg(any(target_os = "android", test))]
+fn lost_pointer_events(events: &mut Vec<egui::Event>, at: egui::Pos2) {
+    // egui takes a release for a click unless the pointer went further than its click distance.
+    events.push(egui::Event::PointerMoved(at + egui::vec2(LOST_PRESS, LOST_PRESS)));
+    events.push(egui::Event::PointerMoved(at));
+    events.push(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    events.push(egui::Event::PointerGone);
+}
+
+/// Closing the launcher leaves the app only when it is what the app started with, not when the title opened it.
+fn close_exits(launcher: bool, from_title: bool) -> bool {
+    launcher && !from_title
+}
+
+/// Points, past egui's max_click_dist (6).
+#[cfg(any(target_os = "android", test))]
+const LOST_PRESS: f32 = 32.0;
+
 /// True when a server is already configured. vana-thor: an install from before the server picker has no profiles, only
 /// its game files and saved logins, and goes to its title as before.
 fn has_server_setup(cfg: &Config) -> bool {
@@ -10561,6 +10586,44 @@ fn has_server_setup(cfg: &Config) -> bool {
 #[cfg(test)]
 mod server_setup_tests {
     use super::*;
+
+    #[test]
+    fn the_launcher_opened_from_the_title_closes_to_it() {
+        let picker = server_picker::Picker::dashboard(&Config::default());
+        assert!(picker.in_launcher());
+        assert!(!close_exits(picker.in_launcher(), true));
+        assert!(close_exits(picker.in_launcher(), false));
+    }
+
+    /// A finger down when the focus goes: egui lets go of the button without pressing what is under it.
+    #[test]
+    fn a_lost_press_is_let_go_and_is_no_click() {
+        let ctx = egui::Context::default();
+        let at = egui::pos2(50.0, 50.0);
+        let mut clicked = false;
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                let r = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+                clicked |= ui.interact(r, egui::Id::new("button"), egui::Sense::click()).clicked();
+            });
+            out.textures_delta.clear();
+            (ctx.input(|i| i.pointer.any_down()), clicked)
+        };
+        frame(vec![]);
+        let mut press = Vec::new();
+        android_pointer_events(&mut press, at, Some((egui::PointerButton::Primary, true)), false);
+        assert_eq!(frame(press), (true, false));
+        let mut lost = vec![egui::Event::WindowFocused(false)];
+        lost_pointer_events(&mut lost, at);
+        assert_eq!(frame(lost), (false, false));
+        assert_eq!(frame(vec![]), (false, false));
+        // The next tap works.
+        for (down, want) in [(true, (true, false)), (false, (false, true))] {
+            let mut tap = Vec::new();
+            android_pointer_events(&mut tap, at, Some((egui::PointerButton::Primary, down)), false);
+            assert_eq!(frame(tap), want);
+        }
+    }
 
     #[test]
     fn an_install_from_before_the_picker_skips_it() {
@@ -10612,7 +10675,9 @@ impl App {
         });
         let whats_new = notes::pending();
         // A test drive asks for the notes only with FFXI_NOTES_CHECK set (or FFXI_UPDATE_CHECK).
-        let notes_check = drive_checks || std::env::var_os("FFXI_NOTES_CHECK").is_some();
+        // vana-thor: not on Android, where they would be upstream's.
+        let notes_check =
+            !cfg!(target_os = "android") && drive_checks || std::env::var_os("FFXI_NOTES_CHECK").is_some();
         let notes_fetch = (whats_new.is_none() && notes_check && notes::due(&cfg.notes_seen))
             .then(|| notes::fetch_since(cfg.notes_seen.clone()));
         Self {
@@ -10751,7 +10816,7 @@ impl App {
             rename_refused: None,
             trust_for: Default::default(),
             twofa: None,
-            login_catalogue: None,
+            server_select: false,
             lobby_cfg: None,
             title_press: None,
             lobby_values: Default::default(),
@@ -17626,6 +17691,7 @@ impl App {
         // Every modern window, from the login screen on, in the configured theme.
         if self.cfg.modern_ui {
             let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
+            m.set_phone_sizes(self.cfg.phone_sizes());
             m.follow_config_theme(ctx, &self.cfg.modern_theme, self.game_ui.as_ref());
             #[cfg(target_os = "android")]
             m.keyboard_inset(android::ime_bottom());
@@ -17735,8 +17801,22 @@ impl App {
                     }
                 }
                 server_picker::Action::Stay => {}
-                server_picker::Action::Close if launcher => self.exit_requested = true,
-                server_picker::Action::Close => self.server_picker = None,
+                server_picker::Action::Close if close_exits(launcher, self.server_select) => self.exit_requested = true,
+                server_picker::Action::Close => {
+                    self.server_picker = None;
+                    self.server_select = false;
+                    #[cfg(target_os = "android")]
+                    {
+                        self.touch_pad.release();
+                        // The game was removed meanwhile: there is no title to go back to.
+                        if firstrun::before_title(self.cfg.active_game_dir(), &self.cfg.ffxi_dir(), self.cfg.installed)
+                        {
+                            self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
+                        } else {
+                            self.scene_loads();
+                        }
+                    }
+                }
                 action @ (server_picker::Action::Play | server_picker::Action::PlayUpdated) => {
                     self.server_picker = None;
                     #[cfg(target_os = "android")]
@@ -17747,8 +17827,11 @@ impl App {
                         #[cfg(not(target_os = "android"))]
                         self.reload_profile();
                     }
-                    self.opening =
-                        (self.cfg.tool("0022") != 0).then(|| opening::Opening::open(&self.cfg.ffxi_dir())).flatten();
+                    // The movie ran before the title already when the picker was opened from there.
+                    let from_title = std::mem::take(&mut self.server_select);
+                    self.opening = (!from_title && self.cfg.tool("0022") != 0)
+                        .then(|| opening::Opening::open(&self.cfg.ffxi_dir()))
+                        .flatten();
                     #[cfg(target_os = "android")]
                     self.scene_loads();
                 }
@@ -17884,7 +17967,7 @@ impl App {
             if self.game_ui_state == LoadState::Failed {
                 #[cfg(target_os = "android")]
                 if self.first_run.is_none()
-                    && firstrun::before_title(&self.cfg.game_dir, &self.cfg.ffxi_dir(), self.cfg.installed)
+                    && firstrun::before_title(self.cfg.active_game_dir(), &self.cfg.ffxi_dir(), self.cfg.installed)
                 {
                     log::warn!("lobby UI failed; opening first-start (install may be incomplete)");
                     if self.cfg.installed {
@@ -18029,11 +18112,7 @@ impl App {
                         page: false,
                         events: Vec::new(),
                     };
-                    let shown = if self.login_error.is_some()
-                        || self.twofa.is_some()
-                        || self.update_ui.is_some()
-                        || self.login_catalogue.is_some()
-                    {
+                    let shown = if self.login_error.is_some() || self.twofa.is_some() || self.update_ui.is_some() {
                         &none
                     } else {
                         &input
@@ -18042,10 +18121,7 @@ impl App {
                     let modern_ui = self.cfg.modern_ui;
                     let mut view = None;
                     let update_help = self.update_ui.as_ref().map(|u| u.help());
-                    let help_over = update_help
-                        .as_deref()
-                        .or_else(|| self.login_catalogue.as_ref().map(|c| c.help()))
-                        .or_else(|| self.twofa.as_ref().map(|t| t.help()));
+                    let help_over = update_help.as_deref().or_else(|| self.twofa.as_ref().map(|t| t.help()));
                     // Not retail: Update while something is out of date.
                     let update = self.updates.as_ref().is_some_and(|s| s.locked().any());
                     #[cfg(target_os = "android")]
@@ -18225,52 +18301,6 @@ impl App {
                     if self.twofa.is_some() && self.login_error.is_none() {
                         self.lobby_ime.set(account_ime);
                     }
-                    // Server catalogue repo over the form.
-                    if let Some(c) = self.login_catalogue.as_mut() {
-                        let mut cv = None;
-                        let act =
-                            login_catalogue::window(lu, &input, size, c, &mut sounds, modern_ui.then_some(&mut cv));
-                        if let Some(v) = &cv {
-                            self.modern.get_or_insert_with(|| modern::Modern::new(ctx)).twofa_window(
-                                ctx,
-                                window,
-                                self.cfg.modern_scale,
-                                self.ui_k,
-                                v,
-                            );
-                        }
-                        match act {
-                            Some(login_catalogue::Act::Save) => {
-                                if let Some(keys) = c.save() {
-                                    if let Some(a) = self.audio.as_mut() {
-                                        a.ui(crate::audio::Ui::Select);
-                                    }
-                                    if let Some(m) = self.lobby_settings.as_mut().and_then(|s| s.mods_mut()) {
-                                        m.refetch_server(keys);
-                                    }
-                                    self.login_catalogue = None;
-                                } else if let Some(a) = self.audio.as_mut() {
-                                    a.ui(crate::audio::Ui::Error);
-                                }
-                            }
-                            Some(login_catalogue::Act::Clear) => {
-                                if let Some(keys) = c.clear() {
-                                    c.text.clear();
-                                    if let Some(a) = self.audio.as_mut() {
-                                        a.ui(crate::audio::Ui::Select);
-                                    }
-                                    if let Some(m) = self.lobby_settings.as_mut().and_then(|s| s.mods_mut()) {
-                                        m.refetch_server(keys);
-                                    }
-                                    self.login_catalogue = None;
-                                } else if let Some(a) = self.audio.as_mut() {
-                                    a.ui(crate::audio::Ui::Error);
-                                }
-                            }
-                            Some(login_catalogue::Act::Close) => self.login_catalogue = None,
-                            None => {}
-                        }
-                    }
                     // The Update window over the form (client/updater.rs): before the login, so an old client can
                     // always reach it.
                     if let Some(u) = self.update_ui.as_mut() {
@@ -18368,6 +18398,7 @@ impl App {
                     };
                     if let Some(l) = picked {
                         self.cfg.use_login(&l);
+                        self.cfg.follow_old_ports(&l);
                         let saved = if l.remember_password {
                             crate::secret::open(&l.server, &l.username, &l.saved_password).unwrap_or_default()
                         } else {
@@ -18565,7 +18596,8 @@ impl App {
                     match chosen.filter(|_| self.login_error.is_none()) {
                         Some(LoginChoice::Exit) => self.exit_requested = true,
                         Some(LoginChoice::Servers) => {
-                            self.server_picker = Some(server_picker::Picker::new(&self.cfg));
+                            self.server_select = true;
+                            self.server_picker = Some(server_picker::Picker::dashboard(&self.cfg));
                         }
                         Some(LoginChoice::TwoFa) => {
                             let own = self.cfg.server_game_dir(&self.cfg.server);
@@ -20368,7 +20400,7 @@ impl App {
     fn load_game_ui(&mut self) {
         self.game_ui_state = LoadState::Loading;
         #[cfg(target_os = "android")]
-        if firstrun::before_title(&self.cfg.game_dir, &self.cfg.ffxi_dir(), self.cfg.installed) {
+        if firstrun::before_title(self.cfg.active_game_dir(), &self.cfg.ffxi_dir(), self.cfg.installed) {
             if self.first_run.is_none() {
                 self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
             }
@@ -24984,7 +25016,7 @@ impl ApplicationHandler for App {
         // don't ask for focus and say so in the title, so they never take the user's keyboard.
         let title = if self.drive.driven() { "FINAL FANTASY XI [test]" } else { "FINAL FANTASY XI" };
         // No game files yet: the first-start window is a fixed size, whatever the config says.
-        let bootstrap = firstrun::before_title(&self.cfg.game_dir, &self.cfg.ffxi_dir(), self.cfg.installed);
+        let bootstrap = firstrun::before_title(self.cfg.active_game_dir(), &self.cfg.ffxi_dir(), self.cfg.installed);
         let [ww, wh] = if bootstrap {
             #[cfg(target_os = "android")]
             {
@@ -25218,6 +25250,8 @@ impl ApplicationHandler for App {
                 if self.finger_pointer.take().is_some() {
                     self.left_down = false;
                     self.press_at = None;
+                    let at = gfx.egui_ctx.pointer_latest_pos().unwrap_or_default();
+                    lost_pointer_events(&mut self.synth_events, at);
                 }
             }
             WindowEvent::Touch(t)
@@ -25840,6 +25874,11 @@ pub fn run(mut cfg: Config, drive: Drive) -> Result<()> {
         log::warn!("installing the client copy: {e:#}");
     }
     crate::patch::adopt_old_ffximain(&cfg.ffxi_dir());
+    // vana-thor: into the server's own folder first, so an install with nothing but that is not taken for none.
+    #[cfg(target_os = "android")]
+    if !is_playonline(&cfg.server) && cfg.server_game_dir(&cfg.server).is_some() {
+        let _ = cfg.enter_server_game_dir();
+    }
     #[cfg(target_os = "android")]
     firstrun::sync_config(&mut cfg);
     #[cfg(target_os = "android")]

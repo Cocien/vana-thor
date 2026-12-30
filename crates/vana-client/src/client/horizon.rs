@@ -904,6 +904,27 @@ fn plan_files(packages: &mut [Package]) -> (u64, u64) {
     (files, bytes)
 }
 
+/// vana-thor: a streamed ZIP entry held to its declared size: an error at the first byte past it, or when it ends
+/// short of it.
+struct Exact<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Exact<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        if n as u64 > self.left || n == 0 && self.left > 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Unexpected ZIP entry size"));
+        }
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
 fn extract(
     root: &Path,
     package: Package,
@@ -917,9 +938,9 @@ fn extract(
     // file or index between writers. Large entries stream directly as before.
     for group in entries.chunk_by(|a, b| (a.2 <= library::BUFFERED_DAT) == (b.2 <= library::BUFFERED_DAT)) {
         if group.len() < 32 || group[0].2 > library::BUFFERED_DAT {
-            for (index, rel, _) in group {
+            for (index, rel, size) in group {
                 progress.check()?;
-                install_file(root, rel, &mut zip.by_index(*index)?, writer)?;
+                install_file(root, rel, &mut Exact { inner: zip.by_index(*index)?, left: *size }, writer)?;
                 report();
             }
             continue;
@@ -1738,6 +1759,20 @@ mod tests {
         assert_eq!(horizon_chain(doc(), vec![row.clone()], 21).unwrap()[0].build, 22);
         assert!(horizon_chain(doc(), vec![], 22).unwrap().is_empty());
         assert!(horizon_chain(doc(), vec![], 23).is_err());
+    }
+
+    #[test]
+    fn a_streamed_entry_is_held_to_its_declared_size() {
+        let read = |left: u64| {
+            let mut out = Vec::new();
+            let result = Exact { inner: &b"four"[..], left }.read_to_end(&mut out);
+            (result.is_ok(), out)
+        };
+        assert_eq!(read(4), (true, b"four".to_vec()));
+        assert!(!read(3).0 && !read(5).0);
+        // An endless entry stops at the first read past the size.
+        let mut endless = Exact { inner: io::repeat(0), left: 10_000 };
+        assert!(io::copy(&mut endless, &mut io::sink()).is_err());
     }
 
     #[test]

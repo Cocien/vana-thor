@@ -197,8 +197,8 @@ pub const SIZES: [(&str, f32, f32, f32); 6] = [
     ("title", 18.0, 6.0, 64.0),
     ("small", 14.5, 6.0, 64.0),
     ("pad", 1.0, 0.0, 3.0),
-    ("rows", if cfg!(target_os = "android") { 1.2 } else { 1.0 }, 0.6, 2.0),
-    ("target", if cfg!(target_os = "android") { 40.0 } else { 0.0 }, 0.0, 64.0),
+    ("rows", 1.0, 0.6, 2.0),
+    ("target", 0.0, 0.0, 64.0),
 ];
 
 /// The standard room between a window's frame and its contents, and a window's with a grip under them.
@@ -222,6 +222,8 @@ pub struct Theme {
     pub target: f32,
     /// Whether a finger is what points now (`Theme::touch`).
     finger: std::cell::Cell<bool>,
+    /// vana-thor: the phone's least sizes and zoom apply (`Config::phone_sizes`).
+    phone: bool,
     /// The theme's own sizes (`SIZES` order), under the mods' (ui.skin.metric).
     own: [f32; 6],
     /// The sizes mods set, by name.
@@ -404,6 +406,7 @@ impl Theme {
             rows: size("rows", SIZES[4].1),
             target: size("target", SIZES[5].1),
             finger: Default::default(),
+            phone: false,
             own: SIZES.map(|(k, d, ..)| size(k, d)),
             metrics: HashMap::new(),
             look,
@@ -424,6 +427,7 @@ impl Theme {
         *self.skin.borrow_mut() = from.skin.borrow().clone();
         self.set_metrics(&from.metrics);
         self.finger.set(from.finger.get());
+        self.phone = from.phone;
     }
 
     /// The sizes mods set (ui.skin.metric) over the theme's: every size not named is the theme's again, and one out
@@ -443,9 +447,23 @@ impl Theme {
         }
     }
 
+    /// Whether the phone's sizes apply; true when that changed.
+    pub(super) fn set_phone(&mut self, on: bool) -> bool {
+        if self.phone == on {
+            return false;
+        }
+        self.phone = on;
+        self.set_metrics(&self.metrics.clone());
+        true
+    }
+
+    pub(super) fn phone(&self) -> bool {
+        self.phone
+    }
+
     /// Mobile minimums survive legacy themes and mod metrics. Larger user sizes stay.
     pub(super) fn mobile_readability(&mut self) -> bool {
-        if !cfg!(target_os = "android") {
+        if !self.phone {
             return false;
         }
         let old = (self.ui, self.title, self.small, self.rows, self.target, self.pad);
@@ -518,18 +536,18 @@ impl Theme {
     }
 
     /// egui's zoom: the window's shorter side in pixels against 1080 times the size setting (percent), clamped to
-    /// 0.4 .. 3. The shorter side is the height of any window wider than tall; a window taller than wide (a screen
+    /// 0.25 .. 3. The shorter side is the height of any window wider than tall; a window taller than wide (a screen
     /// turned upright) goes by its width, so the interface keeps its size when the screen turns and its 1080-line
     /// design is not laid across a width narrower than that.
     /// egui multiplies in the monitor's scale, so a 200% panel draws the interface twice as large.
     pub fn zoom(&self, window: [u32; 2], scale: u32) -> f32 {
-        (window[0].min(window[1]) as f32 / 1080.0 * scale as f32 / 100.0).clamp(0.4, 3.0)
+        (window[0].min(window[1]) as f32 / 1080.0 * scale as f32 / 100.0).clamp(0.25, 3.0)
     }
 
     /// Android's UI scale uses physical screen dimensions, not desktop DPI multiplied in twice.
     /// The full viewport is used even when the keyboard reduces the safe content rectangle.
     pub(super) fn zoom_for_view(&self, ctx: &egui::Context, window: [u32; 2], scale: u32) -> f32 {
-        if cfg!(target_os = "android") {
+        if self.phone {
             let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.01);
             let viewport = ctx.viewport_rect().size() * ctx.pixels_per_point();
             let short = viewport.x.min(viewport.y);

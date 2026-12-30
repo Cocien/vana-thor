@@ -1410,10 +1410,11 @@ pub fn entry() -> Result<()> {
     }
     // The process's language, as retail's global DAT_10457bd8 +8 that PlayOnline fills before the game starts: every
     // language file, menu library and per-language rule reads it from here on.
-    dat::lang::set(config::Config::load().client_language());
+    let start = config::Config::load();
+    dat::lang::set(start.client_language());
     let companion_window = cli.companion_window;
     let Some(cmd) = cli.cmd else {
-        let mut cfg = config::Config::load();
+        let mut cfg = start;
         cfg.companion_cli = companion_window;
         return client::run(cfg, client::Drive::default());
     };

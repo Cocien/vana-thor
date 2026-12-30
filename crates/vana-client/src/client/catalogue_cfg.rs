@@ -2,14 +2,10 @@
 
 use crate::config::{self, ServerCatalogues};
 
-/// Saved `owner/repo` for the first key that has one, or the Android default secondary repo when none is set.
+/// Saved `owner/repo` for the first key that has one. vana-thor: no default repository, so a cleared one stays cleared.
 pub fn repo_for_keys(keys: &[String]) -> String {
     let store = ServerCatalogues::load();
-    #[cfg(target_os = "android")]
-    let default_repo = Some(config::DEFAULT_ANDROID_SERVER_CATALOGUE);
-    #[cfg(not(target_os = "android"))]
-    let default_repo = None;
-    repo_for_keys_with_default(&store, keys, default_repo)
+    repo_for_keys_with_default(&store, keys, None)
 }
 
 fn repo_for_keys_with_default(store: &ServerCatalogues, keys: &[String], default_repo: Option<&str>) -> String {

@@ -71,8 +71,10 @@ const KEEP: usize = 300;
 fn default_room(ctx: &egui::Context) -> Vec2 {
     vec2(ctx.content_rect().width() * 0.8715, 174.0)
 }
-/// The font sizes the settings offer.
-const FONT_SIZES: std::ops::RangeInclusive<f32> = (if cfg!(target_os = "android") { 18.0 } else { 10.0 })..=32.0;
+/// The font sizes the settings offer; the phone's sizes start higher.
+fn font_sizes(phone: bool) -> std::ops::RangeInclusive<f32> {
+    (if phone { 18.0 } else { 10.0 })..=32.0
+}
 /// The tab row's height and the gap under it.
 const TAB_H: f32 = 26.0;
 /// How far the chat line's box reaches over its row, above and below.
@@ -269,7 +271,7 @@ fn settings(
                     let now = *size;
                     let mut step = |ui: &mut Ui, label: &str, d: f32| {
                         let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                        let can = FONT_SIZES.contains(&(now + d));
+                        let can = font_sizes(m.theme.phone()).contains(&(now + d));
                         let face = if !can {
                             "controls/button_disabled"
                         } else if resp.hovered() {

@@ -168,7 +168,9 @@ impl Config {
         {
             return address.key();
         }
-        if k == server_key(server) { String::new() } else { k }
+        // vana-thor: a server from before the profiles keeps its logins (saved without a profile) under its own ports.
+        let [auth, data, view] = self.old_ports();
+        if k == server_key(server) || k == endpoint(server, auth, data, view) { String::new() } else { k }
     }
 
     #[cfg(any(target_os = "android", test))]
@@ -189,6 +191,33 @@ impl Config {
         self.server_game_dirs.insert(key, dir.clone());
         self.login_game_dir = Some(dir);
         self.refresh_lobby_version();
+    }
+
+    /// vana-thor: the login, data and view ports of servers without a profile. Every server shared the port fields
+    /// before the profiles, so they are the current ones until the first profile, and kept from then on.
+    pub(crate) fn old_ports(&self) -> [u16; 3] {
+        self.thor_old_ports.unwrap_or(if self.server_profiles.is_empty() {
+            [self.auth_port, self.data_port, self.view_port]
+        } else {
+            [54231, 54230, 54001]
+        })
+    }
+
+    /// vana-thor: `p` is a server saved before the profiles, on its own ports.
+    pub(crate) fn old_server(&self, p: &ServerProfile) -> bool {
+        self.old_ports() == [p.auth, p.data, p.view]
+            && (self.server_game_dirs.contains_key(&p.host)
+                || self.logins.iter().any(|l| l.profile.is_empty() && same_server(&l.server, &p.host)))
+    }
+
+    /// vana-thor: a login from before the profiles, picked on the title, goes to its server's own ports.
+    pub(crate) fn follow_old_ports(&mut self, l: &SavedLogin) {
+        let host = server_key(&l.server);
+        if l.profile.is_empty() && !host.is_empty() && host != "playonline" {
+            let bare = self.server_profiles.contains_key(&host);
+            [self.auth_port, self.data_port, self.view_port] =
+                if bare { [54231, 54230, 54001] } else { self.old_ports() };
+        }
     }
 
     pub fn select_retail(&mut self) {
@@ -233,6 +262,10 @@ impl Config {
                 pack.enabled = selected.contains(&pack.name);
             }
             self.profile_dats.insert(old.to_owned(), enabled);
+        }
+        // vana-thor: the first profile takes the port fields over; servers without one keep theirs.
+        if self.thor_old_ports.is_none() && !self.server_profiles.contains_key(old) {
+            self.thor_old_ports = Some([self.auth_port, self.data_port, self.view_port]);
         }
         self.server = server.into();
         (self.auth_port, self.data_port, self.view_port) = (auth, data, view);

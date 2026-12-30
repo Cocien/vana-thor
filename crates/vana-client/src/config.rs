@@ -153,7 +153,7 @@ pub fn active_server_keys(cfg: &Config, search: Option<(std::net::Ipv4Addr, u16)
     keys
 }
 
-/// Default secondary (server) mod/DAT catalogue repository when no per-server override is saved.
+/// Upstream's template of a server mod/DAT catalogue. vana-thor: never a default; the player adds one.
 pub const DEFAULT_ANDROID_SERVER_CATALOGUE: &str = "arusiasotto/vana-server-catalogue-template";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -237,11 +237,7 @@ impl ServerCatalogues {
     }
 
     pub fn url_for(&self, keys: &[String], list_file: &str) -> Option<String> {
-        #[cfg(target_os = "android")]
-        let default_repo = Some(DEFAULT_ANDROID_SERVER_CATALOGUE);
-        #[cfg(not(target_os = "android"))]
-        let default_repo = None;
-        self.url_for_with_default(keys, list_file, default_repo)
+        self.url_for_with_default(keys, list_file, None)
     }
 
     fn url_for_with_default(&self, keys: &[String], list_file: &str, default_repo: Option<&str>) -> Option<String> {
@@ -253,8 +249,12 @@ impl ServerCatalogues {
                 e.dats.clone().or_else(|| (!e.repo.is_empty()).then(|| e.repo.clone()))
             };
             let Some(v) = raw.filter(|s| !s.is_empty()) else { continue };
-            if v.starts_with("http") {
+            if v.starts_with("https://") {
                 return Some(v);
+            }
+            if v.contains("://") {
+                log::warn!("server catalogues: {key}: only https addresses are read");
+                continue;
             }
             if let Some(u) = expand_server_catalogue(&v, list_file) {
                 return Some(u);
@@ -835,6 +835,14 @@ pub struct Config {
     /// vana-thor: the one-time Android frame-limit change (300 -> 60) has run. A limit picked after it stays.
     #[serde(default)]
     pub thor_fps_migrated: bool,
+    /// vana-thor: this install keeps 0.7.3's text, row and chat sizes and its zoom (true: it was there before the
+    /// android branch's phone sizes) or has the phone sizes (false). None: not decided yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thor_own_sizes: Option<bool>,
+    /// vana-thor: the login, data and view ports every server used before servers had profiles, kept when the first
+    /// profile brings its own. None: still in the port fields, or the standard ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thor_old_ports: Option<[u16; 3]>,
     /// Tabs pinned on the companion's floating bar. The bar draws five. A hidden job pin can make the
     /// saved row longer. Missing key: Map, Chat, Party, Gear, Items.
     /// An empty list is a bar with only More and the shrink button.
@@ -1057,142 +1065,6 @@ impl Default for ModernModes {
 }
 
 /// A portable UI-only snapshot, never the full config (which contains login and trust data).
-#[cfg(any(target_os = "android", test))]
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UiBackup {
-    version: u32,
-    modern_scale: u32,
-    modern_opacity: f32,
-    android_auto_hud: bool,
-    modern_theme: String,
-    modern_places: std::collections::BTreeMap<String, ModernLayout>,
-    modern_chat_font: f32,
-    modern_folded: std::collections::BTreeMap<String, bool>,
-    modern_chat_hidden: Vec<String>,
-    modern_modes: ModernModes,
-    window_opacity: std::collections::BTreeMap<String, f32>,
-    modern_fav_strip: bool,
-}
-
-#[cfg(any(target_os = "android", test))]
-impl UiBackup {
-    fn capture(c: &Config) -> Self {
-        Self {
-            version: 1,
-            modern_scale: c.modern_scale,
-            modern_opacity: c.modern_opacity,
-            android_auto_hud: c.android_auto_hud,
-            modern_theme: c.modern_theme.clone(),
-            modern_places: c.modern_places.clone(),
-            modern_chat_font: c.modern_chat_font,
-            modern_folded: c.modern_folded.clone(),
-            modern_chat_hidden: c.modern_chat_hidden.clone(),
-            modern_modes: c.modern_modes.clone(),
-            window_opacity: c.window_opacity.clone(),
-            modern_fav_strip: c.modern_fav_strip,
-        }
-    }
-
-    fn restore(self, c: &mut Config) -> Result<()> {
-        anyhow::ensure!(self.version == 1, "unsupported UI backup version");
-        anyhow::ensure!((MODERN_SCALE.0..=MODERN_SCALE.1).contains(&self.modern_scale), "invalid interface size");
-        anyhow::ensure!((0.1..=1.0).contains(&self.modern_opacity), "invalid interface opacity");
-        anyhow::ensure!((8.0..=48.0).contains(&self.modern_chat_font), "invalid chat font size");
-        c.modern_scale = self.modern_scale;
-        c.modern_opacity = self.modern_opacity;
-        c.android_auto_hud = self.android_auto_hud;
-        c.modern_theme = self.modern_theme;
-        c.modern_places = self.modern_places;
-        c.modern_chat_font = self.modern_chat_font;
-        c.modern_folded = self.modern_folded;
-        c.modern_chat_hidden = self.modern_chat_hidden;
-        c.modern_modes = self.modern_modes;
-        c.window_opacity = self.window_opacity;
-        c.modern_fav_strip = self.modern_fav_strip;
-        c.modern_ui = true;
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "android")]
-impl Config {
-    /// Explicit recovery requests from shared storage, read before any game window is created.
-    fn android_ui_action(&mut self) -> Result<()> {
-        let Some(dir) = downloads_dir() else { return Ok(()) };
-        let request = dir.join("vana-ui-action.txt");
-        let action = match std::fs::read_to_string(&request) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let backup = dir.join("vana-ui-backup.json");
-        match action.trim() {
-            "reset" => {
-                let mut candidate = self.clone();
-                UiBackup::capture(&Self::default()).restore(&mut candidate)?;
-                candidate.save()?;
-                *self = candidate;
-            }
-            "export" => {
-                let tmp = backup.with_extension("json.tmp");
-                std::fs::write(&tmp, serde_json::to_vec_pretty(&UiBackup::capture(self))?)?;
-                std::fs::rename(tmp, &backup)?;
-            }
-            "restore" => {
-                anyhow::ensure!(std::fs::metadata(&backup)?.len() <= 2 * 1024 * 1024, "UI backup too large");
-                let snapshot: UiBackup = serde_json::from_slice(&std::fs::read(&backup)?)?;
-                let mut candidate = self.clone();
-                snapshot.restore(&mut candidate)?;
-                candidate.save()?;
-                *self = candidate;
-            }
-            _ => anyhow::bail!("unknown UI action: use reset, export or restore"),
-        }
-        std::fs::remove_file(request)?;
-        log::info!("Android UI recovery: {} completed", action.trim());
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod android_ui_recovery_tests {
-    use super::*;
-
-    #[test]
-    fn recovery_preserves_account_and_game_data() {
-        let mut c = Config::default();
-        c.modern_ui = false;
-        c.modern_scale = 100;
-        c.username = "test-user".into();
-        c.saved_password = "test-secret".into();
-        c.trust_token = "test-token".into();
-        c.game_dir = PathBuf::from("/test/game");
-        let before = serde_json::to_string(&UiBackup::capture(&c)).unwrap();
-        assert!(!before.contains("test-secret"));
-        assert!(!before.contains("test-user"));
-        assert!(!before.contains("test-token"));
-        UiBackup::capture(&Config::default()).restore(&mut c).unwrap();
-        assert!(c.modern_ui);
-        assert_eq!(c.modern_scale, Config::default().modern_scale);
-        assert_eq!(c.username, "test-user");
-        assert_eq!(c.saved_password, "test-secret");
-        assert_eq!(c.trust_token, "test-token");
-        assert_eq!(c.game_dir, PathBuf::from("/test/game"));
-        serde_json::from_str::<UiBackup>(&before).unwrap().restore(&mut c).unwrap();
-        assert_eq!(c.modern_scale, 100);
-    }
-
-    #[test]
-    fn invalid_ui_backup_does_not_change_config() {
-        let mut c = Config::default();
-        let mut backup = UiBackup::capture(&c);
-        backup.modern_scale = 0;
-        assert!(backup.restore(&mut c).is_err());
-        assert_eq!(c.modern_scale, Config::default().modern_scale);
-    }
-}
-
 /// A modern UI panel's place: its left and top (or, for the panels that grow upward, its bottom `b`) as fractions of the
 /// screen, so it keeps its place whatever the Interface Size or the resolution; for the chat window its room in points
 /// (0: the default); or held to another panel.
@@ -1530,7 +1402,8 @@ impl Default for Config {
             auto_sort: 0,
             mods: Vec::new(),
             modern_ui: true,
-            automatic_updates: true,
+            // vana-thor: off (upstream: on). Play checks and downloads server files only where the player asked for it.
+            automatic_updates: false,
             // vana-thor: off (upstream: on for Android). The Thor has its own sticks and buttons, and a config saved
             // before the field existed takes this value, so no pad appears over a game that never had one.
             lotekkie_tools: false,
@@ -1600,6 +1473,8 @@ impl Default for Config {
             thor_crossbar_top: false,
             thor_crossbar_top_migrated: true,
             thor_fps_migrated: true,
+            thor_own_sizes: None,
+            thor_old_ports: None,
             thor_nav_pins: default_nav_pins(),
             thor_nav_pins_migrated: true,
             thor_nav_shrunk: false,
@@ -1910,13 +1785,6 @@ impl Config {
         {
             Self::migrate_android_paths(&mut c);
             c.settle_phone_sizes();
-            if c.loaded_ok
-                && !c.first_start
-                && !is_copy()
-                && let Err(e) = c.android_ui_action()
-            {
-                log::warn!("Android UI recovery: {e:#}");
-            }
         }
         c.suspend_baseline = serde_json::to_string(&c.for_disk()).unwrap_or_default();
         c
@@ -1924,14 +1792,28 @@ impl Config {
 
     /// vana-thor: upstream moves an older config to its phone sizes and forces the Modern interface at each start. An
     /// installed vana-thor keeps the interface, sizes and opacity it was saved with; only a first start takes the
-    /// larger chat text.
+    /// phone sizes. Decided once (`thor_own_sizes`) and stored.
     #[cfg(any(target_os = "android", test))]
-    fn settle_phone_sizes(&mut self) {
-        if self.first_start {
-            self.modern_chat_font = self.modern_chat_font.max(22.0);
+    pub(crate) fn settle_phone_sizes(&mut self) {
+        if self.thor_own_sizes.is_none() {
+            self.thor_own_sizes = Some(!self.first_start);
+            if self.first_start {
+                self.modern_chat_font = self.modern_chat_font.max(22.0);
+            }
         }
         self.android_readability_migrated = true;
         self.android_readable_scale_migrated = true;
+    }
+
+    /// Upstream's phone sizes (larger text, rows and buttons, a zoom by the screen's short side) apply: Android, on an
+    /// install that started with them.
+    pub fn phone_sizes(&self) -> bool {
+        cfg!(any(target_os = "android", test)) && self.thor_own_sizes == Some(false)
+    }
+
+    /// The game folder in use: the login's server's own, else `game_dir`.
+    pub fn active_game_dir(&self) -> &std::path::Path {
+        self.login_game_dir.as_ref().unwrap_or(&self.game_dir)
     }
 
     /// A pause may write the file when it was read, or when a later change made it differ from that read.
@@ -2276,7 +2158,7 @@ impl Config {
 
     /// The game files in use: this login's server's own folder (login_game_dir), else `game_dir`'s.
     pub fn ffxi_dir(&self) -> PathBuf {
-        self.login_game_dir.as_ref().unwrap_or(&self.game_dir).join("FINAL FANTASY XI")
+        self.active_game_dir().join("FINAL FANTASY XI")
     }
 
     /// `game_dir`'s game files, whatever the login: the ones the updater patches and the first start installs.
@@ -2910,12 +2792,37 @@ mod tests {
             r#"{"modern_ui":false,"modern_scale":30,"modern_opacity":0.85,"modern_chat_font":15.0,"frame_limit":120}"#;
         let mut c: Config = serde_json::from_str(old).unwrap();
         c.settle_phone_sizes();
-        assert!(!c.modern_ui && !c.lotekkie_tools);
+        assert!(!c.modern_ui && !c.lotekkie_tools && !c.automatic_updates);
         assert_eq!((c.modern_scale, c.modern_opacity, c.modern_chat_font), (30, 0.85, 15.0));
         assert_eq!(c.frame_limit, 120);
+        assert_eq!(c.thor_own_sizes, Some(true));
         let mut fresh = Config { first_start: true, ..Default::default() };
         fresh.settle_phone_sizes();
-        assert!(fresh.modern_chat_font >= 22.0 && !fresh.lotekkie_tools);
+        assert!(fresh.modern_chat_font >= 22.0 && !fresh.lotekkie_tools && !fresh.automatic_updates);
+        assert_eq!(fresh.thor_own_sizes, Some(false));
+        // Decided once: the next start, no longer a first one, reads the stored answer.
+        for (first, own) in [(c, true), (fresh, false)] {
+            let mut again: Config = serde_json::from_str(&serde_json::to_string(&first).unwrap()).unwrap();
+            assert!(!again.first_start);
+            again.settle_phone_sizes();
+            assert_eq!(again.thor_own_sizes, Some(own));
+        }
+    }
+
+    /// No catalogue without the player's own, none after it is cleared, and never a plain http address.
+    #[test]
+    fn no_default_server_catalogue_and_https_only() {
+        let keys = ["home.example-54231".to_string()];
+        let mut store = ServerCatalogues::default();
+        assert_eq!(store.url_for(&keys, "mods.json"), None);
+        store.set(&keys[0], ServerCatalogueEntry { repo: "a/b".into(), ..Default::default() });
+        assert!(store.url_for(&keys, "mods.json").unwrap().starts_with("https://raw.githubusercontent.com/a/b/"));
+        store.clear(&keys[0]);
+        assert_eq!(store.url_for(&keys, "mods.json"), None);
+        for (url, ok) in [("https://h.example/mods.json", true), ("http://h.example/mods.json", false)] {
+            store.set(&keys[0], ServerCatalogueEntry { mods: Some(url.into()), ..Default::default() });
+            assert_eq!(store.url_for(&keys, "mods.json").is_some(), ok, "{url}");
+        }
     }
 
     #[test]

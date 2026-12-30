@@ -227,6 +227,9 @@ fn check(e: &Entry, any_host: bool) -> Result<()> {
         bail!("no files");
     }
     for f in &e.files {
+        if !f.url.starts_with("https://") {
+            bail!("{}: not an https address", f.url);
+        }
         if !any_host && !HOSTS.iter().any(|h| f.url.starts_with(h)) {
             bail!("{}: not a GitHub address", f.url);
         }
@@ -651,6 +654,9 @@ mod tests {
         let ids = |v: Vec<Entry>| v.into_iter().map(|e| e.id).collect::<Vec<_>>();
         assert_eq!(ids(parse(LIST, false).unwrap()), ["good"]);
         assert_eq!(ids(parse(LIST, true).unwrap()), ["good", "elsewhere"]);
+        // A server's list may name any host, but over https only.
+        let plain = LIST.replace("https://example.com", "http://example.com");
+        assert_eq!(ids(parse(&plain, true).unwrap()), ["good"]);
         assert!(parse(r#"{"format": 2, "mods": []}"#, false).is_err());
     }
 

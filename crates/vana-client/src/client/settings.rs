@@ -358,7 +358,7 @@ impl Settings {
         c.retail_aspect = self.retail_aspect;
         c.cursor_size = self.cursor_size;
         c.keys_hide_cursor = self.keys_hide_cursor;
-        c.modern_ui = cfg!(target_os = "android") || self.modern_ui;
+        c.modern_ui = self.modern_ui;
         c.modern_scale = self.modern_scale;
         c.modern_opacity = self.modern_opacity as f32 / 100.0;
         c.android_auto_hud = self.android_auto_hud;
@@ -1190,7 +1190,7 @@ const COMPANION_ROWS: &[SRow] = &[
     ),
     row(
         "Update check",
-        "On asks GitHub once a day whether a newer vana-thor release is out (github.com/Cocien/vana-thor) and shows it under Update on the title screen. Update there opens the release page in the browser; nothing is downloaded or installed by the app. No account or device detail is sent. Off asks nothing.",
+        "On asks GitHub once a day whether a newer vana-thor release is out (github.com/Cocien/vana-thor) and shows it under Update on the title screen. Update there opens the release page in the browser. Nothing is downloaded by itself: Server Select's App update page downloads and installs a release only when you tap it. No account or device detail is sent. Off asks nothing.",
         Val::UpdateCheck,
         OFF_ON,
         When::Now,
@@ -1464,7 +1464,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         #[cfg(target_os = "android")]
         row(
             "Update check",
-            "On asks GitHub once a day whether a newer vana-thor release is out (github.com/Cocien/vana-thor) and shows it under Update on the title screen. Update there opens the release page in the browser; nothing is downloaded or installed by the app. No account or device detail is sent. Off asks nothing.",
+            "On asks GitHub once a day whether a newer vana-thor release is out (github.com/Cocien/vana-thor) and shows it under Update on the title screen. Update there opens the release page in the browser. Nothing is downloaded by itself: Server Select's App update page downloads and installs a release only when you tap it. No account or device detail is sent. Off asks nothing.",
             UpdateCheck,
             OFF_ON,
             Now,
@@ -1725,20 +1725,11 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             NextZone,
         ),
         row("Party TP", "Shows each member's TP in the party window.", PartyTp, OFF_ON, Now),
-        #[cfg(not(target_os = "android"))]
         row(
             "Interface",
             "Classic uses the game's windows. Modern uses the new windows where there is one (not retail).",
             ModernUi,
             &[(0, "Classic"), (1, "Modern")],
-            Now,
-        ),
-        #[cfg(target_os = "android")]
-        row(
-            "Interface",
-            "Modern is required on Android until Classic is fully supported.",
-            ModernUi,
-            &[(1, "Modern")],
             Now,
         ),
         row("Interface Size", "How big the modern windows are (not retail).", ModernScale, MODERN_SCALES, Now),
@@ -2709,7 +2700,7 @@ impl SettingsUi {
             Val::PlayOnlineAutomation => self.s.playonline_automation = x != 0,
             Val::MoveRate => self.s.move_rate = x,
             Val::PartyTp => self.s.party_tp = x != 0,
-            Val::ModernUi => self.s.modern_ui = cfg!(target_os = "android") || x != 0,
+            Val::ModernUi => self.s.modern_ui = x != 0,
             Val::ModernScale => self.s.modern_scale = x,
             Val::ModernOpacity => self.s.modern_opacity = x,
             Val::AndroidAutoHud => self.s.android_auto_hud = x != 0,
@@ -4607,6 +4598,20 @@ mod tests {
         // A dropdown is set by stop, as its slider was.
         ui.item_set("Frame Limit", 0, true);
         assert_eq!(ui.s.frame_limit, FRAME_LIMITS[0]);
+    }
+
+    /// Classic can be picked on every platform and is stored as picked.
+    #[test]
+    fn classic_is_stored_as_chosen() {
+        let mut ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        let row = ui.find("Interface").unwrap();
+        assert_eq!(row.choices.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(), ["Classic", "Modern"]);
+        for modern in [false, true] {
+            ui.item_set("Interface", modern as usize, true);
+            let mut cfg = Config { modern_ui: !modern, ..Default::default() };
+            ui.s.store(&mut cfg);
+            assert_eq!(cfg.modern_ui, modern);
+        }
     }
 
     /// Neural Rendering's row by its state: the buttons, and the help (the engine's sentences, the DLL's three points,
