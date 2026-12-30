@@ -32,9 +32,13 @@ pub struct Opening {
 }
 
 impl Opening {
-    /// Opens `<dir>/mov999.pmv` and starts its decoder (FUN_10213720); None (done quietly) when it won't open.
-    pub fn open(dir: &Path) -> Option<Self> {
-        let mut d = crate::mpeg1::open_pmv(&dir.join("mov999.pmv"))?;
+    /// Opens the selected game's local or shared movie and starts its decoder (FUN_10213720).
+    pub fn open(game: &Path) -> Option<Self> {
+        #[cfg(target_os = "android")]
+        let path = crate::dat::library::movie_file(game, "mov999.pmv");
+        #[cfg(not(target_os = "android"))]
+        let path = game.join("mov/mov999.pmv");
+        let mut d = crate::mpeg1::open_pmv(&path)?;
         let first = d.next_frame()?;
         let fps = if d.fps > 0.0 { d.fps } else { 30000.0 / 1001.0 };
         let d_rows = d.height;
@@ -136,7 +140,7 @@ mod tests {
     #[test]
     fn skip_stops_the_picture() {
         let cfg = crate::config::Config::load();
-        let Some(mut o) = super::Opening::open(&cfg.ffxi_dir().join("mov")) else { return };
+        let Some(mut o) = super::Opening::open(&cfg.ffxi_dir()) else { return };
         assert_eq!(o.rows, 336);
         for _ in 0..100 {
             assert!(o.update(true));

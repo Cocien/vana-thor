@@ -26,8 +26,8 @@ bool WideToChar(const wchar *Src,char *Dest,size_t DestSize)
   if (WideCharToMultiByte(CP_ACP,0,Src,-1,Dest,(int)DestSize,NULL,NULL)==0)
     RetCode=false;
 
-// wcstombs is broken in Android NDK r9.
-#elif defined(_APPLE)
+// wcstombs is broken in Android NDK r9; Android paths are UTF-8 regardless of LC_CTYPE.
+#elif defined(_APPLE) || defined(_ANDROID)
   WideToUtf(Src,Dest,DestSize);
 
 #elif defined(MBFUNCTIONS)
@@ -91,8 +91,8 @@ bool CharToWide(const char *Src,wchar *Dest,size_t DestSize)
   if (MultiByteToWideChar(CP_ACP,0,Src,-1,Dest,(int)DestSize)==0)
     RetCode=false;
 
-// mbstowcs is broken in Android NDK r9.
-#elif defined(_APPLE)
+// mbstowcs is broken in Android NDK r9; Android paths are UTF-8 regardless of LC_CTYPE.
+#elif defined(_APPLE) || defined(_ANDROID)
   UtfToWide(Src,Dest,DestSize);
 
 #elif defined(MBFUNCTIONS)

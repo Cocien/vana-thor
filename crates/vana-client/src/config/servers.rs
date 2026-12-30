@@ -196,19 +196,36 @@ impl Config {
         self.activate_endpoint(&self.profile_key(&self.server), "playonline", "PlayOnline", 54231, 54230, 54001);
     }
 
+    /// Startup DATs can be installed from the launcher before switching to their server.
+    pub(crate) fn save_startup_dats(&mut self, key: String, dats: Vec<String>) -> bool {
+        let active = ServerProfile::from_config(self).key() == key;
+        let lua = crate::modpack::lua_folders();
+        for name in &dats {
+            if !lua.contains(name) && !self.mods.iter().any(|m| &m.name == name) {
+                self.mods.push(ModRef::new(name.clone(), false));
+            }
+        }
+        if active {
+            for pack in self.mods.iter_mut().filter(|m| !lua.contains(&m.name)) {
+                pack.enabled = dats.contains(&pack.name);
+            }
+        } else {
+            self.profile_dats.insert(key, dats);
+        }
+        active
+    }
+
     fn activate_endpoint(&mut self, old: &str, new: &str, server: &str, auth: u16, data: u16, view: u16) {
         if old != new && !self.mods.is_empty() {
             // Same distinction as the DAT and Lua pages in Settings.
             let lua = crate::modpack::lua_folders();
             let mut enabled = Vec::new();
-            let selected = self.profile_dats.remove(new);
+            let selected = self.profile_dats.remove(new).unwrap_or_default();
             for pack in self.mods.iter_mut().filter(|m| !lua.contains(&m.name)) {
                 if pack.enabled {
                     enabled.push(pack.name.clone())
                 }
-                if let Some(selected) = &selected {
-                    pack.enabled = selected.contains(&pack.name);
-                }
+                pack.enabled = selected.contains(&pack.name);
             }
             self.profile_dats.insert(old.to_owned(), enabled);
         }
@@ -323,6 +340,24 @@ mod tests {
             assert!(ServerProfile::new("Home", host, 54231, 54230, 54001).is_err());
         }
     }
+    #[test]
+    fn startup_dats_for_an_inactive_profile_survive_restart_and_switching() {
+        let mut cfg = Config { server: "live.example".into(), ..Default::default() };
+        let live = ServerProfile::new("Live", "live.example", 54231, 54230, 54001).unwrap();
+        let other = ServerProfile::new("Other", "other.example", 54231, 54230, 54001).unwrap();
+        cfg.select_profile(&live, "live".into());
+        assert!(!cfg.save_startup_dats(other.key(), vec!["one".into()]));
+        assert!(!cfg.mods.iter().any(|m| m.enabled && m.name == "one"));
+        let mut cfg: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        cfg.select_profile(&other, "other".into());
+        assert!(cfg.mods.iter().any(|m| m.enabled && m.name == "one"));
+        assert!(cfg.save_startup_dats(other.key(), vec!["two".into()]));
+        cfg.select_profile(&live, "live".into());
+        assert!(!cfg.mods.iter().any(|m| m.enabled && m.name == "two"));
+        cfg.select_profile(&other, "other".into());
+        assert_eq!(cfg.mods.iter().filter(|m| m.enabled).map(|m| m.name.as_str()).collect::<Vec<_>>(), ["two"]);
+    }
+
     #[test]
     fn server_profiles_keep_dat_choices_local() {
         let mut c = Config { server: "live.example".into(), ..Default::default() };

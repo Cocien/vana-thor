@@ -16,11 +16,7 @@ def vanaSigningReady = vanaKeystore != null && !vanaKeystore.isEmpty() && vanaSt
 
 // Tagged builds keep the exact name compared by the in-app updater.
 def buildNumber = project.property("vanaVersionCode").toInteger()
-def apkVersion = project.findProperty("vanaVersionName") ?: "${project.property('vanaVersionBase')}-sj${buildNumber}"
-def forkTag = apkVersion =~ /-sj([0-9]+)$/
-if (forkTag.find()) {
-    buildNumber = forkTag.group(1).toInteger()
-}
+def apkVersion = project.findProperty("vanaVersionName") ?: project.property("vanaVersionBase")
 if (buildNumber < 1) {
     throw new GradleException("Android build numbers must be positive")
 }

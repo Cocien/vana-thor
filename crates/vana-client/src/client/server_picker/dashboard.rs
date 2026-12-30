@@ -278,7 +278,7 @@ impl Picker {
                 4 => self.go(Page::Preferences),
                 5 => {
                     #[cfg(target_os = "android")]
-                    crate::android_fs::open_url("https://ko-fi.com/T8V12CVV2B");
+                    crate::android_fs::open_url("https://ko-fi.com/K3K51TO6S1");
                 }
                 _ => {}
             }

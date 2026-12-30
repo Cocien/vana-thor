@@ -1,0 +1,293 @@
+//! Updates the APK independently of the selected server, game files and storage permission.
+use super::dashboard::{GOLD, MUTE, SKY};
+use super::*;
+use crate::client::updater::{self, Release, apk};
+use std::sync::{
+    LazyLock, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+pub(super) fn version() -> &'static str {
+    static VERSION: LazyLock<String> = LazyLock::new(|| format!("v{}", updater::running_client_version()));
+    &VERSION
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Updates(Arc<Mutex<Screen>>);
+
+#[derive(Clone, Default)]
+enum Screen {
+    #[default]
+    Checking,
+    Offline,
+    Current,
+    Offer(Arc<Release>, Option<&'static str>),
+    Downloading(Arc<Release>, Instant, u64, Arc<AtomicBool>),
+    Ready(Arc<Release>, PathBuf),
+}
+
+impl Updates {
+    #[cfg(target_os = "android")]
+    pub(super) fn launcher() -> Self {
+        // Re-entering the dashboard (including from Android settings) keeps the same operation.
+        static UPDATES: LazyLock<Updates> = LazyLock::new(|| {
+            let updates = Updates::default();
+            updates.check(false);
+            updates
+        });
+        UPDATES.clone()
+    }
+
+    fn check(&self, manual: bool) {
+        *self.0.lock().unwrap() = Screen::Checking;
+        let updates = self.clone();
+        std::thread::spawn(move || {
+            let state = match apk::check(manual) {
+                Ok(r) if updater::newer_client(&r.tag, version()) => {
+                    let release = Arc::new(r);
+                    #[cfg(target_os = "android")]
+                    if let Ok(dest) = crate::android_fs::update_apk_path()
+                        && apk::verified(&dest, &release)
+                        && crate::android_fs::matches_update(&dest, updater::release_tag_version(&release.tag))
+                            .unwrap_or(false)
+                    {
+                        *updates.0.lock().unwrap() = Screen::Ready(release, dest);
+                        return;
+                    }
+                    Screen::Offer(release, None)
+                }
+                Ok(_) => Screen::Current,
+                Err(err) => {
+                    log::warn!("App update check failed: {err}");
+                    Screen::Offline
+                }
+            };
+            *updates.0.lock().unwrap() = state;
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    fn download(&self, r: Arc<Release>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.0.lock().unwrap() = Screen::Downloading(r.clone(), Instant::now(), 0, stop.clone());
+        let updates = self.clone();
+        std::thread::spawn(move || {
+            let result = apk::obtain(&r, |done, _| {
+                let mut state = updates.0.lock().unwrap();
+                if stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                if let Screen::Downloading(_, _, received, _) = &mut *state {
+                    *received = done;
+                }
+                true
+            });
+            let mut state = updates.0.lock().unwrap();
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            *state = match result {
+                Ok(dest) => Screen::Ready(r, dest),
+                Err(err) => {
+                    log::warn!("App update download failed: {err}");
+                    Screen::Offer(
+                        r,
+                        Some("Couldn’t download or verify the update. Check your connection and free space."),
+                    )
+                }
+            };
+        });
+    }
+
+    fn screen(&self, ctx: &egui::Context) -> Screen {
+        let state = self.0.lock().unwrap().clone();
+        if matches!(state, Screen::Checking | Screen::Downloading(..)) {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+        state
+    }
+
+    pub(super) fn badge(&self, ctx: &egui::Context) -> Option<(String, C, f32)> {
+        match self.screen(ctx) {
+            Screen::Offer(..) => Some(("App update".into(), SKY, 0.)),
+            Screen::Downloading(r, _, bytes, _) => {
+                let pct = bytes as f32 / r.size as f32;
+                Some((format!("{}%", (100. * pct) as u32), SKY, pct))
+            }
+            Screen::Ready(..) => Some(("Install update".into(), GOLD, 0.)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn page(&self, ui: &mut Ui, u: f32) -> bool {
+        let state = self.screen(ui.ctx());
+        let label = |s: &str, size: f32, color| RichText::new(s).size(size * u).color(color);
+        let button = |ui: &mut Ui, name: &str, main: bool| {
+            let (bg, fg) = if main { (GOLD, C::from_rgb(22, 29, 42)) } else { (C::from_rgb(19, 42, 62), C::WHITE) };
+            let b = egui::Button::new(label(name, 16., fg)).fill(bg).corner_radius(8. * u);
+            // A release of the finger on a newly finished download must not start installation.
+            ui.push_id(name, |ui| ui.add_sized([ui.available_width(), 46. * u], b).clicked()).inner
+        };
+        ui.add_space(5. * u);
+        let r = match &state {
+            Screen::Checking => {
+                ui.label(label("Checking for app updates…", 18., SKY));
+                return false;
+            }
+            Screen::Offline | Screen::Current => {
+                let offline = matches!(state, Screen::Offline);
+                ui.label(label(
+                    if offline { "Couldn’t check for updates" } else { "You’re up to date" },
+                    21.,
+                    C::WHITE,
+                ));
+                ui.add_space(12. * u);
+                if button(ui, if offline { "Try again" } else { "Check again" }, true) {
+                    self.check(true)
+                }
+                return button(ui, "Back to launcher", false);
+            }
+            Screen::Downloading(r, start, done, stop) => {
+                let progress = *done as f32 / r.size as f32;
+                ui.label(label(&format!("Downloading v{}", updater::release_tag_version(&r.tag)), 20., C::WHITE));
+                ui.label(label(&format!("{:.2} of {:.2} MB", *done as f64 / 1e6, r.size as f64 / 1e6), 16., SKY));
+                ui.add(egui::ProgressBar::new(progress).fill(SKY).desired_height(10. * u));
+                let elapsed = start.elapsed().as_secs_f64();
+                if elapsed >= 1. && *done > 0 {
+                    let speed = *done as f64 / elapsed;
+                    let left = (r.size - done) as f64 / speed;
+                    ui.label(label(&format!("{:.1} MB/s    ·    ~{:.0} s left", speed / 1e6, left.ceil()), 14., MUTE));
+                }
+                ui.add_space(10. * u);
+                if button(ui, "Return to launcher", true) {
+                    return true;
+                }
+                if button(ui, "Cancel download", false) {
+                    let mut current = self.0.lock().unwrap();
+                    stop.store(true, Ordering::Relaxed);
+                    *current = Screen::Offer(r.clone(), None);
+                }
+                return false;
+            }
+            Screen::Offer(r, _) | Screen::Ready(r, _) => r,
+        };
+        ui.horizontal(|ui| {
+            ui.label(label(&format!("v{}", updater::release_tag_version(&r.tag)), 21., C::WHITE));
+            ui.add_space(6. * u);
+            ui.label(label(&format!("{:.2} MB", r.size as f64 / 1e6), 15., SKY));
+        });
+        if !r.notes.is_empty() {
+            ui.label(label("What’s new", 16., C::WHITE));
+            ui.label(label(&r.notes, 14.5, MUTE));
+        }
+        ui.add_space(5. * u);
+        match &state {
+            Screen::Offer(_, error) => {
+                ui.label(label(
+                    error.unwrap_or("Your game files and settings stay in place."),
+                    14.,
+                    if error.is_some() { C::LIGHT_RED } else { MUTE },
+                ));
+                if button(ui, if error.is_some() { "Retry download" } else { "Download update" }, true) {
+                    #[cfg(target_os = "android")]
+                    self.download(r.clone());
+                }
+            }
+            Screen::Ready(_, _path) => {
+                #[cfg(target_os = "android")]
+                if storage::writing_files() {
+                    ui.label(label("Finish the game file operation before installing this update.", 15., GOLD));
+                    return button(ui, "Back to launcher", false);
+                }
+                ui.label(label("Android will ask you to confirm. Vana will close during the update.", 14., MUTE));
+                if button(ui, "Install update", true) {
+                    #[cfg(target_os = "android")]
+                    if !_path.is_file() || crate::android_fs::install_apk(_path).is_err() {
+                        *self.0.lock().unwrap() =
+                            Screen::Offer(r.clone(), Some("Couldn’t open the installer. Download the update again."));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        button(ui, "Later", false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_offer_and_download_survive_navigation_without_blocking_play() {
+        let cfg = Config::default();
+        let mut picker = Picker::dashboard(&cfg);
+        let release = Arc::new(Release {
+            tag: "android-v1.0.17-rc20".into(),
+            url: String::new(),
+            size: 40_585_774,
+            sig_url: None,
+            digest: String::new(),
+            notes: "Check for updates in the launcher.".into(),
+        });
+        let updates = picker.app_update.clone();
+        let ctx = egui::Context::default();
+        let mut render = |pos, pressed: Option<bool>| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Default::default(),
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 400.))),
+                events,
+                ..Default::default()
+            };
+            picker.ready_cache = Some((Instant::now(), true));
+            let mut out = ctx.run_ui(input, |ui| {
+                assert!(matches!(picker.show(ui.ctx(), &cfg), Action::Stay));
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        *updates.0.lock().unwrap() = Screen::Offer(release.clone(), None);
+        let at = egui::pos2(285., 32.);
+        render(at, None);
+        let home = render(at, None);
+        for name in ["Play now", "Ready to play", "App update"] {
+            assert!(home.iter().any(|t| t == name), "{home:?}");
+        }
+        render(at, Some(true));
+        render(at, Some(false));
+        render(at, None);
+        let page = render(at, None);
+        for name in ["v1.0.17-rc20", "40.59 MB", "Download update", "Later"] {
+            assert!(page.iter().any(|t| t == name), "{page:?}");
+        }
+        *updates.0.lock().unwrap() =
+            Screen::Downloading(release.clone(), Instant::now(), release.size / 2, Default::default());
+        let back = egui::pos2(55., 32.);
+        render(back, None);
+        render(back, Some(true));
+        render(back, Some(false));
+        let progress = render(at, None);
+        assert!(progress.iter().any(|t| t == "50%"), "{progress:?}");
+        *updates.0.lock().unwrap() = Screen::Ready(release, PathBuf::new());
+        assert!(render(at, None).iter().any(|t| t == "Install update"));
+        *updates.0.lock().unwrap() = Screen::Offline;
+        let offline = render(at, None);
+        assert!(offline.iter().any(|t| t == "Play now"));
+        assert!(!offline.iter().any(|t| t == "Install update"));
+    }
+}
