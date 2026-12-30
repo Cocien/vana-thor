@@ -181,6 +181,7 @@ impl Config {
     pub(crate) fn select_connection(&mut self, p: &ServerProfile, dir: PathBuf, address: Option<ServerProfile>) {
         let key = p.key();
         let old = self.profile_key(&self.server);
+        self.keep_old_ports(&old);
         if let Some(address) = address {
             self.set_connection(p, address);
         }
@@ -201,6 +202,14 @@ impl Config {
         } else {
             [54231, 54230, 54001]
         })
+    }
+
+    /// vana-thor: the first profile takes the port fields over; servers without one keep theirs. Before the new profile
+    /// is in the list: it can have the key of the server in use (`old`).
+    fn keep_old_ports(&mut self, old: &str) {
+        if self.thor_old_ports.is_none() && !self.server_profiles.contains_key(old) {
+            self.thor_old_ports = Some([self.auth_port, self.data_port, self.view_port]);
+        }
     }
 
     /// vana-thor: `p` is a server saved before the profiles, on its own ports.
@@ -263,10 +272,7 @@ impl Config {
             }
             self.profile_dats.insert(old.to_owned(), enabled);
         }
-        // vana-thor: the first profile takes the port fields over; servers without one keep theirs.
-        if self.thor_old_ports.is_none() && !self.server_profiles.contains_key(old) {
-            self.thor_old_ports = Some([self.auth_port, self.data_port, self.view_port]);
-        }
+        self.keep_old_ports(old);
         self.server = server.into();
         (self.auth_port, self.data_port, self.view_port) = (auth, data, view);
         self.login_game_dir = None;

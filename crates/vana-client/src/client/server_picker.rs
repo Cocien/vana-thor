@@ -353,7 +353,8 @@ impl Nav {
                         }
                         0
                     }
-                    Key::Escape => {
+                    // Android's Back arrives as BrowserBack.
+                    Key::Escape | Key::BrowserBack => {
                         back = true;
                         0
                     }
@@ -505,6 +506,7 @@ impl Picker {
             preset("Phoenix", overlay::PHOENIX),
             preset("Supernova", overlay::SUPERNOVA),
         ];
+        let presets: Vec<_> = private.iter().map(|p| p.host.clone()).collect();
         let retail = preset("Retail", RETAIL);
         for profile in cfg.server_profiles.values() {
             if profile.key() != retail.key() && !private.iter().any(|p| p.key() == profile.key()) {
@@ -520,6 +522,7 @@ impl Picker {
                 && p.host != config::OLD_CATSEYE
                 && !cfg.server_profiles.contains_key(&p.host)
                 && !cfg.server_connections.values().any(|c| c.host == p.host)
+                && !presets.contains(&p.host)
                 && !private.iter().any(|e| e.key() == p.key())
             {
                 private.push(p);
@@ -588,7 +591,8 @@ impl Picker {
             return None;
         }
         // vana-thor: an install that can already play goes to its title as before; Server Select opens the dashboard.
-        if super::has_server_setup(cfg) {
+        // Without files for its title, but with a server's, the launcher picks that or resumes its update.
+        if super::has_server_setup(cfg) && !(android && firstrun::only_server_files(cfg)) {
             return None;
         }
         Some(if android { Self::dashboard(cfg) } else { Self::setup(cfg) })
@@ -1957,6 +1961,79 @@ mod tests {
         cfg.select_connection(&profile, "local".into(), Some(address));
         assert_eq!(catalogue_key(cfg.connection(&profile)), super::super::catalogue_cfg::login_key(&cfg));
         assert_ne!(catalogue_key(cfg.connection(&profile)), profile.key());
+    }
+
+    /// Android's Back is egui's BrowserBack, not Escape: it leaves every page, and the launcher from its dashboard, as
+    /// its Close button does.
+    #[test]
+    fn android_back_leaves_every_page_and_the_dashboard() {
+        let cfg = Config::default();
+        let ctx = egui::Context::default();
+        let frame = |picker: &mut Picker, events: Vec<Event>| {
+            let mut closed = false;
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 400.))),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| closed |= matches!(picker.show(ui.ctx(), &cfg), Action::Close));
+            out.textures_delta.clear();
+            let close = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Close" => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            });
+            (closed, close)
+        };
+        let back = || {
+            [true, false]
+                .map(|pressed| Event::Key {
+                    key: Key::BrowserBack,
+                    pressed,
+                    repeat: false,
+                    physical_key: Some(Key::Escape),
+                    modifiers: Default::default(),
+                })
+                .to_vec()
+        };
+        for page in [Page::Home, Page::Library, Page::Verify, Page::Preferences, Page::Custom, Page::AppUpdate] {
+            let mut picker = Picker::dashboard(&cfg);
+            picker.go(page);
+            assert!(!frame(&mut picker, vec![]).0);
+            assert!(!frame(&mut picker, back()).0, "{page:?}");
+            assert_eq!(picker.page, Page::Dashboard, "{page:?}");
+            assert!(frame(&mut picker, back()).0, "{page:?}");
+        }
+        let mut picker = Picker::dashboard(&cfg);
+        frame(&mut picker, vec![]);
+        let at = frame(&mut picker, vec![]).1.expect("a visible Close");
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        assert!(!frame(&mut picker, vec![Event::PointerMoved(at), button(true)]).0);
+        assert!(frame(&mut picker, vec![button(false)]).0);
+    }
+
+    /// The ports of 0.7.3 stay known when the first pick is the same host's listed server, and a listed host has one row.
+    #[test]
+    fn a_listed_host_keeps_the_old_ports_and_has_one_row() {
+        let json = format!(
+            r#"{{"server":"{HORIZON}","auth_port":1001,"data_port":1002,"view_port":1003,
+                "logins":[{{"server":"{HORIZON}","username":"a"}},{{"server":"other.example","username":"b"}}]}}"#
+        );
+        let mut cfg: Config = serde_json::from_str(&json).unwrap();
+        let ports = |cfg: &Config, host: &str| -> Vec<_> {
+            let rows = Picker::new(cfg).private.into_iter().filter(|p| p.host == host);
+            rows.map(|p| [p.auth, p.data, p.view]).collect()
+        };
+        for _ in 0..2 {
+            assert_eq!(ports(&cfg, HORIZON), [[54231, 54230, 54001]]);
+            assert_eq!(ports(&cfg, "other.example"), [[1001, 1002, 1003]]);
+            cfg.select_profile(&horizon_profile(), "own".into());
+            assert_eq!(cfg.saved_login(&cfg.server, None).map(|l| l.username.as_str()), Some("a"));
+        }
     }
 
     #[test]

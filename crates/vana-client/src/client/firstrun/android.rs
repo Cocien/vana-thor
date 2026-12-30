@@ -451,7 +451,9 @@ impl FirstRun {
                         if pin_footer && matches!(action, Action::None) && !self.wipe_running() {
                             ui.add_space(8.0);
                             if ui.button(egui::RichText::new("Back").size(18.0)).clicked()
-                                || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                                || ctx.input(|i| {
+                                    i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::BrowserBack)
+                                })
                             {
                                 action = Action::Back;
                             }

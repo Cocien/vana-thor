@@ -182,11 +182,24 @@ pub fn sync_config(cfg: &mut crate::config::Config) {
     }
 }
 
+/// vana-thor: nothing to play in the folder in use, but a server has a folder with a game or an unfinished update: the
+/// server in use has none, or its update has to end first. The launcher is the place for that, not a first start.
+pub(super) fn only_server_files(cfg: &crate::config::Config) -> bool {
+    !interrupted_install(cfg.active_game_dir())
+        && incomplete(&cfg.ffxi_dir())
+        && cfg.server_game_dirs.values().any(|dir| {
+            crate::config::game_files_missing(&dir.join("FINAL FANTASY XI")).is_none() || super::horizon::pending(dir)
+        })
+}
+
 /// What `installed` and the setup marker become for the files on disk.
 #[cfg(any(target_os = "android", test))]
 fn settle(cfg: &crate::config::Config, mut done: bool) -> (bool, bool) {
     let (ffxi, game_dir) = (cfg.ffxi_dir(), cfg.active_game_dir());
     let mut installed = cfg.installed;
+    if only_server_files(cfg) {
+        return (installed, done);
+    }
     if interrupted_install(game_dir) || incomplete(&ffxi) {
         done = false;
     } else if done {
@@ -1091,11 +1104,25 @@ mod tests {
             ..Default::default()
         };
         cfg.server_game_dirs.insert("home.example".into(), own.clone());
-        assert_eq!(settle(&cfg, true), (false, false), "the shared folder has no game");
+        // Not entered: its update is unfinished, or the server in use is another one, without a folder. Nothing is
+        // cleared, and the launcher opens.
+        let startup = |cfg: &crate::config::Config| super::super::server_picker::Picker::startup(cfg, true, false);
+        for server in ["home.example", "other.example"] {
+            cfg.server = server.into();
+            assert_eq!(settle(&cfg, true), (true, true), "{server}");
+            assert!(startup(&cfg).is_some_and(|p| p.in_launcher()), "{server}");
+        }
+        cfg.server = "home.example".into();
+        // An installation that stopped half way still has its first start.
+        std::fs::create_dir_all(root.join("none")).unwrap();
+        std::fs::write(root.join("none").join(MARKER), b"").unwrap();
+        assert_eq!(settle(&cfg, true), (false, false));
+        std::fs::remove_dir_all(root.join("none")).unwrap();
         cfg.enter_server_game_dir().unwrap();
         assert_eq!(cfg.active_game_dir(), own);
         assert_eq!(settle(&cfg, true), (true, true));
         assert!(!gate(cfg.active_game_dir(), &cfg.ffxi_dir(), true, true));
+        assert!(startup(&cfg).is_none());
         assert_eq!(settle(&cfg, false), (false, false));
         std::fs::remove_file(ffxi.join("VTABLE.DAT")).unwrap();
         assert_eq!(settle(&cfg, true), (false, false));

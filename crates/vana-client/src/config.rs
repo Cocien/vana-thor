@@ -1064,7 +1064,6 @@ impl Default for ModernModes {
     }
 }
 
-/// A portable UI-only snapshot, never the full config (which contains login and trust data).
 /// A modern UI panel's place: its left and top (or, for the panels that grow upward, its bottom `b`) as fractions of the
 /// screen, so it keeps its place whatever the Interface Size or the resolution; for the chat window its room in points
 /// (0: the default); or held to another panel.

@@ -3310,6 +3310,26 @@ mod panel_tests {
         assert!(new.0 >= 24.0 && new.1 > 30.0 && new.4 == 13.0, "{new:?}");
     }
 
+    /// vana-thor: a character's row on the select screen is 0.7.3's (54 high, its lines 18 from the top and 15 from the
+    /// bottom) without the phone's sizes, and taller with them.
+    #[test]
+    fn a_character_row_follows_the_phone_sizes() {
+        for phone in [false, true] {
+            let ctx = egui::Context::default();
+            let raw = || egui::RawInput { max_texture_side: Some(8192), ..Default::default() };
+            egui_pass(&ctx, raw(), |_| {});
+            let mut m = Modern::new(&ctx);
+            m.set_phone_sizes(phone);
+            egui_pass(&ctx, raw(), |ui| {
+                m.follow_config_theme(ui.ctx(), "Neon", None);
+                let rect = Rect::from_min_size(Pos2::ZERO, lobby::row_size(&m, 200.0));
+                assert_eq!(!phone, rect.width() > 200.0 && rect.height() == 54.0, "{rect:?}");
+                assert_eq!(!phone, lobby::row_lines(&m, rect) == [18.0, 39.0], "{rect:?}");
+                assert_eq!(!phone, lobby::list_share(m.theme.phone(), true) == 0.55);
+            });
+        }
+    }
+
     /// A frame faded out leaves nothing showing, in every border style (the top bar's fade: the neon brackets stayed).
     #[test]
     fn faded_frames_vanish() {

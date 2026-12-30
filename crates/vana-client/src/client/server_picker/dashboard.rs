@@ -136,7 +136,8 @@ impl Picker {
                 if let egui::Event::Key { key, pressed: true, repeat, .. } = e {
                     match key {
                         Key::Enter | Key::Space if !repeat => clicked = Some(self.nav.row),
-                        Key::Escape => clicked = Some(6),
+                        // Android's Back arrives as BrowserBack.
+                        Key::Escape | Key::BrowserBack => clicked = Some(6),
                         Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Tab => {
                             self.nav.row = step(self.nav.row, *key)
                         }
@@ -209,7 +210,7 @@ impl Picker {
                     p.line_segment([point(text_x, 58.), point(text_x + 84., 58.)], Stroke::new(u, SKY));
                 }
                 let state = p.text(
-                    point(w - 6., 33.),
+                    point(w - 92., 33.),
                     right,
                     if ready { "Ready to play" } else { "Setup required" },
                     FontId::proportional(15. * u),
@@ -218,6 +219,16 @@ impl Picker {
                 if ready {
                     status::ready_check(&p, state.left_center() - vec2(11., 0.) * u, 1.2 * u, SKY);
                 }
+                let r = area(w - 78., 11., 78., 43.);
+                let ink = if press(6, r) { GOLD } else { C::WHITE };
+                p.rect(
+                    r,
+                    9. * u,
+                    C::from_rgb(14, 40, 57),
+                    Stroke::new(u, MUTE.gamma_multiply(0.6)),
+                    StrokeKind::Inside,
+                );
+                p.text(r.center(), Align2::CENTER_CENTER, "Close", FontId::proportional(14.5 * u), ink);
                 let big = w * 0.487;
                 let small = (w - big - 28.) * 0.5;
                 let hero = area(0., 65., big, 286.);

@@ -117,6 +117,38 @@ fn acceptable(path: &Path, r: &Release, running: &str, matches: impl FnOnce(&Pat
     Ok(())
 }
 
+/// The release tag of the APK at `dest`, in a file beside it.
+#[cfg(any(target_os = "android", test))]
+fn tag_file(dest: &Path) -> std::path::PathBuf {
+    dest.with_extension("tag")
+}
+
+/// Deletes a downloaded APK that is no newer than the running client: it was installed, or never will be.
+#[cfg(any(target_os = "android", test))]
+fn tidy(dest: &Path, running: &str) {
+    let tag = std::fs::read_to_string(tag_file(dest)).unwrap_or_default();
+    if !thor_update::newer(&tag, running) {
+        for file in [dest.to_owned(), tag_file(dest), dest.with_extension("part.apk")] {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// At the start of the client, before a check or download can run.
+#[cfg(target_os = "android")]
+pub(in crate::client) fn tidy_installed() {
+    match crate::android_fs::update_apk_path() {
+        Ok(dest) => {
+            tidy(&dest, &super::running_client_version());
+            // Where earlier builds kept it.
+            if let (Some(cache), Some(name)) = (dest.parent().and_then(Path::parent), dest.file_name()) {
+                let _ = std::fs::remove_file(cache.join(name));
+            }
+        }
+        Err(e) => log::warn!("update cache: {e:#}"),
+    }
+}
+
 /// Hands the downloaded APK to Android's installer, checked again first: it may have waited there for days. A file that
 /// fails is deleted.
 #[cfg(target_os = "android")]
@@ -178,6 +210,7 @@ pub(in crate::client) fn obtain(r: &Release, progress: impl Fn(u64, u64) -> bool
     if accept(&dest).is_err() {
         let _ = std::fs::remove_file(&dest);
         let reader = http(600).get(&r.url).call()?.into_body().into_reader();
+        std::fs::write(tag_file(&dest), &r.tag)?;
         stage(reader, &dest, r, progress, accept)?;
     }
     Ok(dest)
@@ -237,6 +270,27 @@ mod tests {
         let foreign = |p: &Path| acceptable(p, &r, "0.4.0", |_| Ok(false));
         assert!(stage(&b"abc"[..], &dest, &r, |_, _| true, foreign).is_err());
         assert!(!dest.exists() && !dest.with_extension("part.apk").exists());
+    }
+
+    #[test]
+    fn a_downloaded_apk_goes_once_it_is_not_newer_than_the_client() {
+        let dir = std::env::temp_dir().join(format!("vana-tidy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("vana-client-update.apk");
+        for (tag, running, kept) in [
+            (Some("thor-0.8.0"), "thor-0.7.3", true),
+            (Some("thor-0.8.0"), "thor-0.8.0", false),
+            (Some("thor-0.8.0-rc1"), "thor-0.8.0", false),
+            (None, "thor-0.7.3", false),
+        ] {
+            std::fs::write(&dest, b"abc").unwrap();
+            if let Some(tag) = tag {
+                std::fs::write(tag_file(&dest), tag).unwrap();
+            }
+            tidy(&dest, running);
+            assert_eq!((dest.exists(), tag_file(&dest).exists()), (kept, kept), "{tag:?} {running}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// What the Install button checks again: the bytes, the package and that the release is still newer. An rc and its

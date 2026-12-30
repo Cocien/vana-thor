@@ -17802,6 +17802,12 @@ impl App {
                 }
                 server_picker::Action::Stay => {}
                 server_picker::Action::Close if close_exits(launcher, self.server_select) => self.exit_requested = true,
+                // Its title's files are gone, another server's are there: the launcher stays.
+                #[cfg(target_os = "android")]
+                server_picker::Action::Close if self.server_select && firstrun::only_server_files(&self.cfg) => {
+                    self.server_select = false;
+                    picker.note = "Choose a server, or close again to leave.".into();
+                }
                 server_picker::Action::Close => {
                     self.server_picker = None;
                     self.server_select = false;
@@ -25883,6 +25889,8 @@ pub fn run(mut cfg: Config, drive: Drive) -> Result<()> {
     firstrun::sync_config(&mut cfg);
     #[cfg(target_os = "android")]
     lua::ensure_android_defaults(&mut cfg);
+    #[cfg(target_os = "android")]
+    updater::apk::tidy_installed();
     #[cfg(not(target_os = "android"))]
     let event_loop = EventLoop::new()?;
     #[cfg(target_os = "android")]

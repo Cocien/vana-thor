@@ -1024,13 +1024,32 @@ fn creator_prompts(p: &mut Panels, gu: &GameUi, c: &Page, out: &mut creator::Poi
 /// The select screen's list row height and its text sizes (larger than the in-game lists: read from the sofa).
 const SELECT_ROW: f32 = 54.0;
 
+/// The character list's share of the screen's height; the phone's sizes leave more for the buttons under it.
+pub(super) fn list_share(phone: bool, narrow: bool) -> f32 {
+    match (phone, narrow) {
+        (false, _) => 0.55,
+        (true, false) => 0.48,
+        (true, true) => 0.37,
+    }
+}
+
+pub(super) fn row_size(m: &Modern, room: f32) -> egui::Vec2 {
+    vec2(if m.theme.phone() { (W - 14.0).min(room) } else { W - 14.0 }, m.theme.row(SELECT_ROW))
+}
+
+/// The middles of a character row's two lines.
+pub(super) fn row_lines(m: &Modern, rect: egui::Rect) -> [f32; 2] {
+    if m.theme.phone() {
+        [rect.min.y + rect.height() * 0.29, rect.max.y - rect.height() * 0.27]
+    } else {
+        [rect.min.y + 18.0, rect.max.y - 15.0]
+    }
+}
+
 /// One character: the name in its colour and the job and level at the right, the race and area under them.
 fn row(ui: &mut Ui, m: &Modern, r: &super::super::select::RowView, on: bool, focused: bool) -> egui::Response {
-    let width = if cfg!(target_os = "android") { (W - 14.0).min(ui.available_width()) } else { W - 14.0 };
-    let (rect, resp) = ui.allocate_exact_size(
-        vec2(width, m.theme.row(SELECT_ROW)),
-        if focused { Sense::click() } else { Sense::hover() },
-    );
+    let size = row_size(m, ui.available_width());
+    let (rect, resp) = ui.allocate_exact_size(size, if focused { Sense::click() } else { Sense::hover() });
     let face = match () {
         _ if on && focused => "controls/list_row_selected",
         _ if on || focused && resp.hovered() => "controls/list_row_hover",
@@ -1038,7 +1057,7 @@ fn row(ui: &mut Ui, m: &Modern, r: &super::super::select::RowView, on: bool, foc
     };
     super::rows::face(ui.painter(), m, rect, face, Color32::WHITE);
     let [_, race, job, level, area] = &r.info;
-    let top = if cfg!(target_os = "android") { rect.min.y + rect.height() * 0.29 } else { rect.min.y + 18.0 };
+    let [top, low] = row_lines(m, rect);
     let strong = FontId::new(m.theme.title * 1.15, FontFamily::Name(super::STRONG.into()));
     // The job and the race whole; the name and the area fitted beside them.
     let job_r = ui.painter().text(
@@ -1050,7 +1069,6 @@ fn row(ui: &mut Ui, m: &Modern, r: &super::super::select::RowView, on: bool, foc
     );
     let (name, strong) = super::kit::fit(ui, &r.name, &strong, job_r.min.x - 10.0 - rect.min.x - 24.0, 0.8);
     ui.painter().text(pos2(rect.min.x + 24.0, top), Align2::LEFT_CENTER, name, strong, tint(m, r.tint));
-    let low = if cfg!(target_os = "android") { rect.max.y - rect.height() * 0.27 } else { rect.max.y - 15.0 };
     let race_r = ui.painter().text(
         pos2(rect.min.x + 24.0, low),
         Align2::LEFT_CENTER,
@@ -1078,9 +1096,8 @@ fn list_panel(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
     let title = if v.deleting { gu.lobby_msg(8, 0x6a, "Delete Character") } else { "Select Character".to_string() };
     let title = title.lines().next().unwrap_or_default().to_string();
     let gap = screen.width() * 0.0121;
-    let narrow = cfg!(target_os = "android") && screen.width() < W + 44.0 + 340.0 + 4.0 * gap;
-    let width =
-        if cfg!(target_os = "android") { (W + 44.0).min((screen.width() - 2.0 * gap).max(1.0)) } else { W + 44.0 };
+    let narrow = m.theme.phone() && screen.width() < W + 44.0 + 340.0 + 4.0 * gap;
+    let width = if m.theme.phone() { (W + 44.0).min((screen.width() - 2.0 * gap).max(1.0)) } else { W + 44.0 };
     let bottom = screen.max.y - screen.height() * 0.05;
     // The counts, top right.
     if !v.counts.is_empty() && !narrow {
@@ -1114,7 +1131,7 @@ fn list_panel(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
     }
     let corner = pos2(screen.max.x - gap, bottom);
     let mut at = from_bottom(m, "select", width, corner, true);
-    if cfg!(target_os = "android") {
+    if m.theme.phone() {
         at.y = at.y.max(screen.min.y + gap);
     }
     p.panel_at(
@@ -1124,7 +1141,7 @@ fn list_panel(p: &mut Panels, gu: &GameUi, v: &View, out: &mut Pointer) {
         at,
         |ui| {
             let focused = v.list_focus;
-            let tall = screen.height() * if narrow { 0.37 } else { 0.48 };
+            let tall = screen.height() * list_share(m.theme.phone(), narrow);
             egui::ScrollArea::vertical().id_salt("select rows").max_height(tall).auto_shrink([false, true]).show(
                 ui,
                 |ui| {

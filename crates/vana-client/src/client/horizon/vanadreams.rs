@@ -59,7 +59,8 @@ pub(super) fn plan(root: PathBuf, current: State, replay: bool) -> Result<Plan> 
         items,
         name: "VanaDreams".into(),
         server: DREAMS.into(),
-        catalogue: crate::config::DEFAULT_ANDROID_SERVER_CATALOGUE.into(),
+        // vana-thor: none is offered (upstream names its template here).
+        catalogue: String::new(),
     })
 }
 
