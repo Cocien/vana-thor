@@ -1,4 +1,7 @@
 //! Touch pages for Android setup and server selection.
+#[cfg(any(target_os = "android", test))]
+mod app_update;
+#[cfg(not(any(target_os = "android", test)))]
 mod app_update {
     #[derive(Default, Clone)]
     pub(super) struct Updates;
