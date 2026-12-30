@@ -311,6 +311,21 @@ mod write {
             self.index.lookup(rel)
         }
 
+        /// Both copies must still match the digest recorded before the batch was committed.
+        pub(super) fn verify_import(&self, rel: &Path, source: &Path) -> Result<()> {
+            let hash = number(rel)
+                .and_then(|id| self.index.files.get(&id))
+                .ok_or_else(|| anyhow::anyhow!("Missing shared DAT reference"))?;
+            let object = self.index.object(hash);
+            ensure!(
+                !object.parent().unwrap().is_symlink() && object.symlink_metadata()?.is_file(),
+                "Invalid shared DAT"
+            );
+            ensure!(copy_hash(&mut fs::File::open(&object)?, io::sink())? == *hash, "Damaged shared DAT");
+            ensure!(copy_hash(&mut fs::File::open(source)?, io::sink())? == *hash, "Source contents changed");
+            Ok(())
+        }
+
         /// A missing object may have several ROM paths. Try each until one
         /// restores the exact bytes. The profile's index never changes.
         pub(crate) fn missing_paths(&self) -> Result<Vec<PathBuf>> {
