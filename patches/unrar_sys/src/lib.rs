@@ -334,12 +334,12 @@ impl OpenArchiveData {
 }
 
 impl OpenArchiveDataEx {
-    #[cfg(any(target_os = "linux", target_os = "netbsd", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "netbsd"))]
     pub fn new(archive: *const c_char, mode: c_uint) -> Self {
         Self::new_internal(archive, std::ptr::null(), mode)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "netbsd", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
     pub fn new(archive: *const wchar_t, mode: c_uint) -> Self {
         Self::new_internal(std::ptr::null(), archive, mode)
     }
