@@ -543,15 +543,13 @@ fn set(p: &Progress, phase: impl Into<String>, done: u64, total: u64) {
 
 /// Whether to take the FXPK download: one already started, or no RAR volumes on Square Enix's server any more.
 fn use_fxpk(dl: &Path) -> bool {
-    let started = |prefix: &str| {
-        std::fs::read_dir(dl)
-            .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with(prefix)))
-            .unwrap_or(false)
-    };
-    if started("FFXI_US.p") {
+    let started_fxpk = std::fs::read_dir(dl)
+        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("FFXI_US.p")))
+        .unwrap_or(false);
+    if started_fxpk {
         return true;
     }
-    if started("FFXIFullSetup_US") {
+    if has_valid_rar_volume(dl) {
         return false;
     }
     let url = format!("{CDN}/{}", volume(1));
@@ -565,18 +563,47 @@ fn use_fxpk(dl: &Path) -> bool {
     }
 }
 
+fn has_valid_rar_volume(dl: &Path) -> bool {
+    (1..=VOLUMES).any(|i| {
+        let path = dl.join(volume(i));
+        path.is_file() && crate::install::installer_volume_ok(&path, i).is_ok()
+    })
+}
+
+fn remote_content_length(url: &str) -> Option<u64> {
+    let resp = super::updater::agent().head(url).call().ok()?;
+    resp.headers().get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok())
+}
+
+/// True when a cached RAR volume passes header/size validation and matches `expected_len` (when known).
+fn rar_volume_ready(dest: &Path, part: usize, expected_len: Option<u64>) -> bool {
+    if !dest.is_file() || crate::install::installer_volume_ok(dest, part).is_err() {
+        return false;
+    }
+    match expected_len {
+        Some(want) if want > 0 => std::fs::metadata(dest).is_ok_and(|m| m.len() == want),
+        _ => true,
+    }
+}
+
 /// The five RAR volumes; the first one's path.
 fn download_rar(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
     // Bytes already on disk count toward the bar, so a resumed download starts where it was.
     let mut before = 0u64;
     for i in 1..=VOLUMES {
         let dest = dl.join(volume(i));
+        let url = format!("{CDN}/{}", volume(i));
         if dest.is_file() {
-            before += std::fs::metadata(&dest)?.len();
-            continue;
+            let expected = remote_content_length(&url);
+            if rar_volume_ready(&dest, i, expected) {
+                before += std::fs::metadata(&dest)?.len();
+                continue;
+            }
+            log::warn!("removing incomplete or invalid cached installer volume {}", dest.display());
+            let _ = std::fs::remove_file(&dest);
         }
         let base = before;
-        super::updater::download(&format!("{CDN}/{}", volume(i)), &dest, &|d, _| {
+        super::updater::download(&url, &dest, &|d, _| {
             set(p, format!("Downloading from Square Enix (part {i} of {VOLUMES})"), base + d, TOTAL)
         })?;
         before += std::fs::metadata(&dest)?.len();
@@ -625,13 +652,32 @@ pub(super) fn spawn_install<T: Send + 'static>(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InstallerMethod {
+    Auto,
+    Rar,
+    Fxpk,
+}
+
+pub(super) fn has_fxpk_download(game_dir: &Path) -> bool {
+    let dl = game_dir.join(".download");
+    std::fs::read_dir(&dl)
+        .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with("FFXI_US.p")))
+        .unwrap_or(false)
+}
+
 /// Download, install, update, clean up.
 pub(super) fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
+    run_with_method(game_dir, p, InstallerMethod::Auto)
+}
+
+/// Download, install, update, clean up using an explicit installer source or auto-detection.
+pub(super) fn run_with_method(game_dir: &Path, p: &Arc<Progress>, method: InstallerMethod) -> Result<()> {
     #[cfg(target_os = "android")]
     let _storage = super::server_picker::changing_files(game_dir);
     run_steps(
         game_dir,
-        || install_base(game_dir, p),
+        || install_base(game_dir, p, method),
         |root| update_base(root, p),
         |done, total| {
             if done == 0 {
@@ -701,10 +747,55 @@ fn run_steps(
     Ok(())
 }
 
-fn install_base(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
+fn cleanup_corrupt_rar_volumes(dl: &Path, err: &anyhow::Error) {
+    if !err.chain().any(|c| c.downcast_ref::<unrar::error::UnrarError>().is_some()) {
+        return;
+    }
+    let msg = format!("{err:#}");
+    let mut removed_any = false;
+    for i in 1..=VOLUMES {
+        let name = volume(i);
+        if msg.contains(&name) {
+            let path = dl.join(&name);
+            if path.is_file() && std::fs::remove_file(&path).is_ok() {
+                log::warn!("removed unreadable installer volume {}", path.display());
+                removed_any = true;
+            }
+        }
+    }
+    if !removed_any {
+        let first = dl.join(volume(1));
+        if first.is_file() && std::fs::remove_file(&first).is_ok() {
+            log::warn!("removed unreadable installer volume {}", first.display());
+        }
+    }
+}
+
+fn remove_download_prefix(dl: &Path, prefix: &str) {
+    if let Ok(rd) = std::fs::read_dir(dl) {
+        for entry in rd.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(prefix) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn install_base(game_dir: &Path, p: &Arc<Progress>, method: InstallerMethod) -> Result<()> {
     p.begin(crate::install::BaseStep::Download, "Checking saved installer parts", 0);
     let dl = game_dir.join(".download");
-    let source = if use_fxpk(&dl) { download_fxpk(&dl, p)? } else { download_rar(&dl, p)? };
+    let use_fxpk_dl = match method {
+        InstallerMethod::Auto => use_fxpk(&dl),
+        InstallerMethod::Rar => {
+            remove_download_prefix(&dl, "FFXI_US.p");
+            false
+        }
+        InstallerMethod::Fxpk => {
+            remove_download_prefix(&dl, "FFXIFullSetup_US");
+            true
+        }
+    };
+    let source = if use_fxpk_dl { download_fxpk(&dl, p)? } else { download_rar(&dl, p)? };
     let opts = crate::install::Options {
         source,
         staging: game_dir.join(".staging"),
@@ -712,7 +803,13 @@ fn install_base(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
         verify: true,
         keep_staging: false,
     };
-    crate::install::install(&opts, p.clone())
+    let res = crate::install::install(&opts, p.clone());
+    if let Err(ref err) = res
+        && !use_fxpk_dl
+    {
+        cleanup_corrupt_rar_volumes(&dl, err);
+    }
+    res
 }
 
 fn update_base(root: &Path, p: &Progress) -> Result<()> {
@@ -963,6 +1060,59 @@ mod tests {
         std::fs::write(game.join(MARKER), b"").unwrap();
         assert!(existing(&ffxi).is_err());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn rar_volume_ready_rejects_stub_and_size_mismatch() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vana-rar-ready-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let part1 = dir.join(volume(1));
+        assert!(!rar_volume_ready(&part1, 1, None));
+        assert!(!has_valid_rar_volume(&dir));
+
+        // Too small / no RAR magic: rejected.
+        std::fs::write(&part1, b"html error page")?;
+        assert!(!rar_volume_ready(&part1, 1, None));
+        assert!(!has_valid_rar_volume(&dir));
+
+        // Valid magic and >= 1 MB: accepted when remote length is unknown or matches, rejected on mismatch.
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&part1)?;
+            f.write_all(b"Rar!\x1a\x07\x00")?;
+            f.set_len(1_000_001)?;
+        }
+        assert!(has_valid_rar_volume(&dir));
+        assert!(rar_volume_ready(&part1, 1, None));
+        assert!(rar_volume_ready(&part1, 1, Some(1_000_001)));
+        assert!(!rar_volume_ready(&part1, 1, Some(2_000_000)));
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cleanup_corrupt_rar_volumes_removes_only_failing_volume_on_unrar_error() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vana-rar-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let part1 = dir.join(volume(1));
+        let part2 = dir.join(volume(2));
+        std::fs::write(&part1, b"bad-rar")?;
+        std::fs::write(&part2, b"keep-part2")?;
+
+        // Non-UnrarError (e.g. disk full / network) leaves cached volumes alone.
+        cleanup_corrupt_rar_volumes(&dir, &anyhow::anyhow!("No space left on device"));
+        assert!(part1.is_file());
+        assert!(part2.is_file());
+
+        // Real UnrarError mentioning part1 removes part1 and preserves part2.
+        let err = unrar::Archive::new(&part1).open_for_listing().unwrap_err();
+        let wrapped = anyhow::Error::from(err).context(format!("opening RAR archive at {}", part1.display()));
+        cleanup_corrupt_rar_volumes(&dir, &wrapped);
+        assert!(!part1.exists());
+        assert!(part2.is_file());
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }
 

@@ -196,19 +196,41 @@ impl Config {
         self.activate_endpoint(&self.profile_key(&self.server), "playonline", "PlayOnline", 54231, 54230, 54001);
     }
 
+    /// Startup DATs can be installed from the launcher before switching to their server.
+    pub(crate) fn save_startup_dats(&mut self, key: String, dats: Vec<String>) -> bool {
+        let active = ServerProfile::from_config(self).key() == key;
+        let lua = crate::modpack::lua_folders();
+        for name in &dats {
+            if !lua.contains(name) && !self.mods.iter().any(|m| &m.name == name) {
+                self.mods.push(ModRef::new(name.clone(), false));
+            }
+        }
+        if active {
+            for pack in self.mods.iter_mut().filter(|m| !lua.contains(&m.name)) {
+                pack.enabled = dats.contains(&pack.name);
+            }
+        } else {
+            self.profile_dats.insert(key, dats);
+        }
+        active
+    }
+
     fn activate_endpoint(&mut self, old: &str, new: &str, server: &str, auth: u16, data: u16, view: u16) {
-        if old != new && !self.mods.is_empty() {
+        // vana-thor: an install from before the profiles knows a server on its own ports by its host only.
+        let same = old == new
+            || (old == server_key(&self.server)
+                && !self.server_profiles.contains_key(old)
+                && endpoint(&self.server, self.auth_port, self.data_port, self.view_port) == new);
+        if !same && !self.mods.is_empty() {
             // Same distinction as the DAT and Lua pages in Settings.
             let lua = crate::modpack::lua_folders();
             let mut enabled = Vec::new();
-            let selected = self.profile_dats.remove(new);
+            let selected = self.profile_dats.remove(new).unwrap_or_default();
             for pack in self.mods.iter_mut().filter(|m| !lua.contains(&m.name)) {
                 if pack.enabled {
                     enabled.push(pack.name.clone())
                 }
-                if let Some(selected) = &selected {
-                    pack.enabled = selected.contains(&pack.name);
-                }
+                pack.enabled = selected.contains(&pack.name);
             }
             self.profile_dats.insert(old.to_owned(), enabled);
         }
@@ -323,6 +345,41 @@ mod tests {
             assert!(ServerProfile::new("Home", host, 54231, 54230, 54001).is_err());
         }
     }
+    #[test]
+    fn startup_dats_for_an_inactive_profile_survive_restart_and_switching() {
+        let mut cfg = Config { server: "live.example".into(), ..Default::default() };
+        let live = ServerProfile::new("Live", "live.example", 54231, 54230, 54001).unwrap();
+        let other = ServerProfile::new("Other", "other.example", 54231, 54230, 54001).unwrap();
+        cfg.select_profile(&live, "live".into());
+        assert!(!cfg.save_startup_dats(other.key(), vec!["one".into()]));
+        assert!(!cfg.mods.iter().any(|m| m.enabled && m.name == "one"));
+        let mut cfg: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        cfg.select_profile(&other, "other".into());
+        assert!(cfg.mods.iter().any(|m| m.enabled && m.name == "one"));
+        assert!(cfg.save_startup_dats(other.key(), vec!["two".into()]));
+        cfg.select_profile(&live, "live".into());
+        assert!(!cfg.mods.iter().any(|m| m.enabled && m.name == "two"));
+        cfg.select_profile(&other, "other".into());
+        assert_eq!(cfg.mods.iter().filter(|m| m.enabled).map(|m| m.name.as_str()).collect::<Vec<_>>(), ["two"]);
+    }
+
+    #[test]
+    fn an_older_install_keeps_its_dats_when_its_own_server_gets_a_profile() {
+        for ports in [(54231, 54230, 54001), (55231, 55230, 55001)] {
+            let mut c = Config { server: "Home.example".into(), ..Default::default() };
+            (c.auth_port, c.data_port, c.view_port) = ports;
+            c.mods.push(ModRef::new("custom-dats", true));
+            let home = ServerProfile::new("Home", "home.example", ports.0, ports.1, ports.2).unwrap();
+            let other = ServerProfile::new("Other", "other.example", 54231, 54230, 54001).unwrap();
+            c.select_profile(&home, "a".into());
+            assert!(c.mods[0].enabled, "{ports:?}");
+            c.select_profile(&other, "b".into());
+            assert!(!c.mods[0].enabled, "{ports:?}");
+            c.select_profile(&home, "a".into());
+            assert!(c.mods[0].enabled, "{ports:?}");
+        }
+    }
+
     #[test]
     fn server_profiles_keep_dat_choices_local() {
         let mut c = Config { server: "live.example".into(), ..Default::default() };

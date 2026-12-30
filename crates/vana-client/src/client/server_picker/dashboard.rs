@@ -180,7 +180,7 @@ impl Picker {
                 let text_x = if self.logo.is_some() { 54. } else { 0. };
                 label(text_x, 22., left, "Vana Client", 24., C::WHITE);
                 label(text_x, 47., left, super::app_update::version(), 14., MUTE);
-                if let Some((text, colour, fraction)) = self.app_update.badge(ctx) {
+                if let Some((text, colour, fraction)) = self.app_update.badge(ctx, cfg) {
                     let r = area(text_x + 147., 11., 144., 43.);
                     let down = press(7, r);
                     let fill = if down { C::from_rgb(28, 65, 84) } else { C::from_rgb(14, 40, 57) };
@@ -278,7 +278,7 @@ impl Picker {
                 4 => self.go(Page::Preferences),
                 5 => {
                     #[cfg(target_os = "android")]
-                    crate::android_fs::open_url("https://ko-fi.com/T8V12CVV2B");
+                    crate::android_fs::open_url("https://ko-fi.com/K3K51TO6S1");
                 }
                 _ => {}
             }

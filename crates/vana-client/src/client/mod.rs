@@ -10587,14 +10587,17 @@ impl App {
         crate::render::MAP_COMPRESSED.store(cfg.tool("0019") == 0, std::sync::atomic::Ordering::Relaxed);
         crate::render::SHINE_WRAP.store(cfg.tool("0040") == 0, std::sync::atomic::Ordering::Relaxed);
         let (tasks_tx, tasks) = channel();
+        #[cfg(target_os = "android")]
+        if !drive.driven() && !is_playonline(&cfg.server) && cfg.server_game_dir(&cfg.server).is_some() {
+            let _ = cfg.enter_server_game_dir();
+        }
         let phase = Phase::login(&cfg);
-        let needs_server_setup = !drive.driven() && !has_server_setup(&cfg);
-        let server_picker = needs_server_setup.then(|| server_picker::Picker::setup(&cfg));
+        let server_picker = server_picker::Picker::startup(&cfg, cfg!(target_os = "android"), drive.driven());
         // Config 0022 (FUN_10010d20 state 1): the opening movie before the title; in a test drive only with FFXI_OPENING.
-        let opening = (!needs_server_setup
+        let opening = (server_picker.is_none()
             && cfg.tool("0022") != 0
             && (!drive.driven() || std::env::var_os("FFXI_OPENING").is_some()))
-        .then(|| opening::Opening::open(&cfg.ffxi_dir().join("mov")))
+        .then(|| opening::Opening::open(&cfg.ffxi_dir()))
         .flatten();
         let installed = crate::dat::installed(&cfg.ffxi_dir());
         let monitor = cfg.monitor.clone();
@@ -10602,9 +10605,10 @@ impl App {
         let _ = updater::exe();
         // A test drive checks for updates only with FFXI_UPDATE_CHECK set.
         let drive_checks = drive.login.is_none() || std::env::var_os("FFXI_UPDATE_CHECK").is_some();
-        let updates = (drive_checks && cfg.ffxi_dir().join("VTABLE.DAT").is_file()).then(|| {
+        let update_dir = if cfg!(target_os = "android") { cfg.main_ffxi_dir() } else { cfg.ffxi_dir() };
+        let updates = (drive_checks && update_dir.join("VTABLE.DAT").is_file()).then(|| {
             updater::tidy();
-            updater::start(cfg.ffxi_dir(), uses_playonline(&cfg))
+            updater::start(update_dir, uses_playonline(&cfg))
         });
         let whats_new = notes::pending();
         // A test drive asks for the notes only with FFXI_NOTES_CHECK set (or FFXI_UPDATE_CHECK).
@@ -11227,6 +11231,10 @@ impl App {
 
     /// Music for the current screen and the zone, the music task's ticks, and creator foley.
     fn update_audio(&mut self, dt: f32) {
+        #[cfg(target_os = "android")]
+        if self.server_picker.as_ref().is_some_and(|p| p.in_launcher()) {
+            return;
+        }
         // Config-tool 0007 = 0: the sound system is never started (FUN_100347d0).
         if !self.audio_tried && self.cfg.tool("0007") != 0 {
             self.audio_tried = true;
@@ -17696,6 +17704,8 @@ impl App {
         // The game UI is the only UI: until its data loads nothing draws, and if it fails one plain error shows.
         if let Some(picker) = self.server_picker.as_mut() {
             self.ui_drawn = true;
+            #[cfg(target_os = "android")]
+            self.lobby_ime.set(None);
             let launcher = picker.in_launcher();
             match picker.show(ctx, &self.cfg) {
                 server_picker::Action::Removed(profiles) => {
@@ -17711,24 +17721,7 @@ impl App {
                     }
                 }
                 server_picker::Action::SaveStartupDats(key, dats) => {
-                    let active = crate::config::ServerProfile::from_config(&self.cfg).key() == key;
-                    if active {
-                        let lua = crate::modpack::lua_folders();
-                        for pack in self.cfg.mods.iter_mut().filter(|m| !lua.contains(&m.name)) {
-                            pack.enabled = dats.contains(&pack.name);
-                        }
-                        for name in &dats {
-                            if !self.cfg.mods.iter().any(|m| &m.name == name) {
-                                self.cfg.mods.push(crate::config::ModRef {
-                                    name: name.clone(),
-                                    enabled: true,
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                    } else {
-                        self.cfg.profile_dats.insert(key, dats);
-                    }
+                    let active = self.cfg.save_startup_dats(key, dats);
                     if let Err(e) = self.cfg.save() {
                         picker.note = format!("Could not save startup DATs: {e}");
                     } else {
@@ -17746,24 +17739,34 @@ impl App {
                 server_picker::Action::Close => self.server_picker = None,
                 action @ (server_picker::Action::Play | server_picker::Action::PlayUpdated) => {
                     self.server_picker = None;
+                    #[cfg(target_os = "android")]
+                    self.touch_pad.release();
                     if matches!(action, server_picker::Action::PlayUpdated) {
                         #[cfg(target_os = "android")]
                         self.android_reload_profile();
                         #[cfg(not(target_os = "android"))]
                         self.reload_profile();
                     }
-                    self.opening = (self.cfg.tool("0022") != 0)
-                        .then(|| opening::Opening::open(&self.cfg.ffxi_dir().join("mov")))
-                        .flatten();
+                    self.opening =
+                        (self.cfg.tool("0022") != 0).then(|| opening::Opening::open(&self.cfg.ffxi_dir())).flatten();
+                    #[cfg(target_os = "android")]
+                    self.scene_loads();
                 }
                 server_picker::Action::Manual => {
                     self.server_picker = None;
+                    #[cfg(target_os = "android")]
+                    self.touch_pad.release();
                     self.first_run = Some(firstrun::FirstRun::manual(self.cfg.game_dir.clone()));
                 }
                 server_picker::Action::Toggle(key) => {
                     match key {
                         "automatic_updates" => self.cfg.automatic_updates = !self.cfg.automatic_updates,
                         "modern" => self.cfg.modern_ui = !self.cfg.modern_ui,
+                        #[cfg(target_os = "android")]
+                        "tools" => {
+                            self.touch_pad.release();
+                            self.cfg.lotekkie_tools = !self.cfg.lotekkie_tools;
+                        }
                         _ => self.cfg.set_tool(key, u32::from(self.cfg.tool(key) == 0)),
                     }
                     if let Err(e) = self.cfg.save() {
@@ -17773,6 +17776,11 @@ impl App {
                 server_picker::Action::Use(p, dir, connection) => {
                     self.server_picker = None;
                     let first = self.first_run.take().is_some() || !self.cfg.installed;
+                    #[cfg(target_os = "android")]
+                    let first = {
+                        self.touch_pad.release();
+                        first || !crate::android_fs::setup_done()
+                    };
                     let retail = is_playonline(&p.host);
                     if retail {
                         self.cfg.select_retail()
@@ -17797,6 +17805,8 @@ impl App {
                         self.server_picker = Some(server_picker::Picker::dashboard(&self.cfg));
                     }
                     self.window_dirty = true;
+                    #[cfg(target_os = "android")]
+                    self.scene_loads();
                 }
             }
             return;
@@ -17816,10 +17826,12 @@ impl App {
                     #[cfg(target_os = "android")]
                     {
                         log::info!("first start ready: {}", dir.display());
-                        self.status = "Loading game data…".into();
+                        if horizon::installed_source(&dir).as_deref() == Some("") {
+                            self.cfg.select_profile(&server_picker::horizon_profile(), dir.clone());
+                        }
                         self.android_use_game_dir(dir);
+                        self.server_picker = Some(server_picker::Picker::dashboard(&self.cfg));
                         self.window_dirty = true;
-                        self.scene_loads();
                     }
                     #[cfg(not(target_os = "android"))]
                     {
@@ -20355,6 +20367,15 @@ impl App {
     /// Parses the lobby DATs and font on a worker thread.
     fn load_game_ui(&mut self) {
         self.game_ui_state = LoadState::Loading;
+        #[cfg(target_os = "android")]
+        if firstrun::before_title(&self.cfg.game_dir, &self.cfg.ffxi_dir(), self.cfg.installed) {
+            if self.first_run.is_none() {
+                self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
+            }
+            self.game_ui_state = LoadState::Idle;
+            return;
+        }
+        #[cfg(not(target_os = "android"))]
         if firstrun::needed(&self.cfg.main_ffxi_dir(), self.cfg.installed) {
             if self.first_run.is_none() {
                 self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
@@ -20704,6 +20725,10 @@ impl App {
     /// The scenes behind the lobby and the game UI load as they are wanted: the title flyover, the select ring, the
     /// creator's backdrop and dancer, the nation step's flyover.
     fn scene_loads(&mut self) {
+        #[cfg(target_os = "android")]
+        if self.server_picker.as_ref().is_some_and(|p| p.in_launcher()) {
+            return;
+        }
         if self.game_ui_state == LoadState::Idle {
             self.load_game_ui();
         }

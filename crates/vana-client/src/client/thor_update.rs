@@ -1,7 +1,7 @@
 //! vana-thor's own update check (not upstream's updater): the public GitHub releases of `Cocien/vana-thor`, asked at
 //! most once a day while Config's "Update check" is on. A newer release shows as the Update window's vana-thor row
-//! (client/updater.rs) with its version and title; Update there opens the release page in the browser. Nothing is
-//! downloaded or installed by the app. The request is a plain GET with the client's usual user agent: no account,
+//! (client/updater.rs) with its version and title; Update there opens the release page in the browser. Only the
+//! launcher's App update page (client/updater/apk.rs) downloads an APK, when the player asks for it. The request is a plain GET with the client's usual user agent: no account,
 //! token or device detail. A failed check (offline, rate limit, bad JSON) is logged and tried again later.
 //!
 //! When it asks: never before the title screen has drawn (the first-start window is over, so Config is reachable);
@@ -188,9 +188,26 @@ pub fn kept(f: &Found, running: &str, pre: bool) -> Option<Found> {
     })
 }
 
+/// Whether the saved check knows a release to offer this build (the launcher's badge; asks nothing).
+pub fn known(cfg: &crate::config::Config, running: &str) -> bool {
+    let found = Found { tag: cfg.thor_update_tag.clone(), title: String::new(), pre: cfg.thor_update_tag_pre };
+    cfg.thor_update_check
+        && running_thor(running).is_some_and(|running| kept(&found, running, cfg.thor_update_prerelease).is_some())
+}
+
 /// The Update window's row for a found release: Update opens `url`, the release page.
 pub fn release(f: &Found) -> updater::Release {
-    updater::Release { tag: f.tag.clone(), url: page_url(&f.tag), size: 0, sig_url: None, page: Some(f.title.clone()) }
+    updater::Release {
+        tag: f.tag.clone(),
+        url: page_url(&f.tag),
+        size: 0,
+        sig_url: None,
+        page: Some(f.title.clone()),
+        #[cfg(any(target_os = "android", test))]
+        notes: String::new(),
+        #[cfg(any(target_os = "android", test))]
+        digest: String::new(),
+    }
 }
 
 /// The config's part of the check (`thor_update_*`), as `Check::step` reads and writes it.
@@ -623,6 +640,19 @@ mod tests {
         }
         assert!(!due(now - HOUR, RETRIES + 1, now) && due(now - DAY, RETRIES + 1, now));
         assert!(!due(now - HOUR, u8::MAX, now));
+    }
+
+    #[test]
+    fn the_launcher_badge_follows_the_saved_check() {
+        let mut cfg = crate::config::Config { thor_update_tag: "thor-0.4.1".into(), ..Default::default() };
+        assert!(known(&cfg, "thor-0.4.0") && !known(&cfg, "thor-0.4.1") && !known(&cfg, "1.0.17"));
+        cfg.thor_update_tag_pre = true;
+        assert!(!known(&cfg, "thor-0.4.0"));
+        cfg.thor_update_prerelease = true;
+        assert!(known(&cfg, "thor-0.4.0"));
+        cfg.thor_update_check = false;
+        assert!(!known(&cfg, "thor-0.4.0"));
+        assert!(!known(&crate::config::Config::default(), "thor-0.4.0"));
     }
 
     #[test]

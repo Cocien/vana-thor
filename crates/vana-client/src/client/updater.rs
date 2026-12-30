@@ -10,6 +10,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(target_os = "android", test))]
+pub(super) mod apk;
+
 /// Desktop releases (mods catalogue and client binaries).
 pub const RELEASE_REPO: &str = "lenonk/vana-client";
 
@@ -87,6 +90,10 @@ pub struct Release {
     /// vana-thor (client/thor_update.rs): a release that is only pointed at. `url` is its web page, this its title;
     /// Update opens the page in the browser and nothing is downloaded.
     pub page: Option<String>,
+    #[cfg(any(target_os = "android", test))]
+    pub notes: String,
+    #[cfg(any(target_os = "android", test))]
+    pub digest: String,
 }
 
 pub enum Client {
@@ -158,6 +165,12 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
     }
     let g = s.clone();
     std::thread::spawn(move || {
+        #[cfg(target_os = "android")]
+        if super::horizon::managed(&root) {
+            // A server-pinned folder is updated independently of the retail patch service.
+            g.locked().game = Game::Current;
+            return;
+        }
         // The button shows as soon as the version says so; the file check sizes it afterwards.
         let game = match crate::patch::behind(&root) {
             Ok(Some(server)) => {
@@ -244,49 +257,36 @@ pub(super) fn get_text(url: &str) -> Result<String> {
 }
 
 /// One release row with this platform's asset.
-fn release_from_json(v: &serde_json::Value) -> Option<Release> {
+fn release_from_json(v: &serde_json::Value, asset: &str) -> Option<Release> {
     let tag = v["tag_name"].as_str()?.to_string();
     let find = |name: &str| v["assets"].as_array()?.iter().find(|x| x["name"].as_str() == Some(name));
     let url = |a: &serde_json::Value| a["browser_download_url"].as_str().unwrap_or_default().to_string();
-    let asset = asset_name();
     let sig_url = find(&format!("{asset}.sig")).map(url);
-    find(asset).map(|a| Release { tag, url: url(a), size: a["size"].as_u64().unwrap_or(0), sig_url, page: None })
+    find(asset).map(|a| Release {
+        tag,
+        url: url(a),
+        size: a["size"].as_u64().unwrap_or(0),
+        sig_url,
+        page: None,
+        #[cfg(any(target_os = "android", test))]
+        notes: apk::notes(v["body"].as_str().unwrap_or_default()),
+        #[cfg(any(target_os = "android", test))]
+        digest: a["digest"].as_str().unwrap_or_default().to_owned(),
+    })
 }
 
-/// Android prereleases (`android-v1.0.14-rc4`); desktop `/releases/latest` only.
+/// The desktop's latest release. Android asks for vana-thor's own releases (client/thor_update.rs, updater/apk.rs).
+#[cfg(not(target_os = "android"))]
 fn latest_release() -> Result<Option<Release>> {
-    #[cfg(target_os = "android")]
-    {
-        let url = std::env::var("VANA_RELEASES_API")
-            .unwrap_or_else(|_| format!("https://api.github.com/repos/{}/releases?per_page=30", client_release_repo()));
-        let v: serde_json::Value = serde_json::from_str(&get_text(&url)?)?;
-        let mut best: Option<Release> = None;
-        for r in v
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|r| !r["draft"].as_bool().unwrap_or(false))
-            .filter(|r| r["tag_name"].as_str().is_some_and(|t| t.starts_with("android-v")))
-            .filter_map(release_from_json)
-        {
-            if best.as_ref().is_none_or(|b| newer_client(&r.tag, &b.tag)) {
-                best = Some(r);
-            }
-        }
-        Ok(best)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let url = std::env::var("VANA_RELEASE_API")
-            .unwrap_or_else(|_| format!("https://api.github.com/repos/{}/releases/latest", client_release_repo()));
-        let mut resp = match agent().get(&url).header("Accept", "application/vnd.github+json").call() {
-            Ok(r) => r,
-            Err(ureq::Error::StatusCode(404)) => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        let v: serde_json::Value = serde_json::from_str(&resp.body_mut().read_to_string()?)?;
-        Ok(release_from_json(&v))
-    }
+    let url = std::env::var("VANA_RELEASE_API")
+        .unwrap_or_else(|_| format!("https://api.github.com/repos/{}/releases/latest", client_release_repo()));
+    let mut resp = match agent().get(&url).header("Accept", "application/vnd.github+json").call() {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let v: serde_json::Value = serde_json::from_str(&resp.body_mut().read_to_string()?)?;
+    Ok(release_from_json(&v, asset_name()))
 }
 
 /// The release signing key's public half (release/signing-key.pub; release/publish.sh signs with the private one).
@@ -574,6 +574,8 @@ impl UpdateUi {
                     let total_files = plan.todo.len();
                     let total_bytes: u64 = plan.todo.iter().map(|t| t.2).sum();
                     let version = plan.server.version.clone();
+                    #[cfg(target_os = "android")]
+                    let _storage = super::server_picker::changing_files(&root);
                     crate::patch::apply(&root, &plan, 4, &|f, b| {
                         set(Progress {
                             label: "Updating game files".into(),
@@ -618,29 +620,14 @@ impl UpdateUi {
                     lines.push(format!("PlayOnline Viewer updated to {version} ({total_files} files)."));
                 }
                 if let Some(r) = release {
-                    // vana-thor: its release page in the browser. The app downloads and installs nothing.
+                    // vana-thor: its release page in the browser. Only the launcher's App update page downloads an APK.
                     #[cfg(target_os = "android")]
-                    if r.page.is_some() {
+                    {
                         crate::android_fs::open_url(&r.url);
                         lines.push(format!(
                             "The vana-thor {} page is opening in the browser. Install the APK from there.",
                             r.tag
                         ));
-                    }
-                    #[cfg(target_os = "android")]
-                    if r.page.is_none() {
-                        let dest = crate::android_fs::update_apk_path()?;
-                        download(&r.url, &dest, &|d, t| {
-                            set(Progress {
-                                label: format!("Downloading vana-client {}", r.tag),
-                                done: d,
-                                total: t.max(r.size),
-                                detail: format!("{:.1} of {:.1} MB", d as f64 / 1e6, t.max(r.size) as f64 / 1e6),
-                            })
-                        })?;
-                        crate::android_fs::install_apk(&dest)?;
-                        status.locked().client = Client::Current;
-                        lines.push(format!("vana-client {} downloaded; confirm install in the system prompt.", r.tag));
                     }
                     #[cfg(not(target_os = "android"))]
                     {

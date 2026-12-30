@@ -354,8 +354,9 @@ public class VanaClientNativeActivity extends NativeActivity {
             PackageInfo candidate = pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES);
             return candidate != null && getPackageName().equals(candidate.packageName)
                     && version.equals(candidate.versionName)
-                    && candidate.versionCode > installed.versionCode
-                    && version.endsWith("-sj" + candidate.versionCode)
+                    // RC tags can share a versionCode. The launcher checks release order before download.
+                    && candidate.versionCode >= installed.versionCode
+                    && !version.equals(installed.versionName)
                     && installed.signatures != null && installed.signatures.length != 0
                     && java.util.Arrays.equals(installed.signatures, candidate.signatures);
         } catch (PackageManager.NameNotFoundException | RuntimeException e) {

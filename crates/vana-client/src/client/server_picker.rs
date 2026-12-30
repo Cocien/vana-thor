@@ -1,4 +1,7 @@
 //! Touch pages for Android setup and server selection.
+#[cfg(any(target_os = "android", test))]
+mod app_update;
+#[cfg(not(any(target_os = "android", test)))]
 mod app_update {
     #[derive(Default, Clone)]
     pub(super) struct Updates;
@@ -8,11 +11,15 @@ mod app_update {
             Self
         }
 
-        pub(super) fn page(&mut self, _ui: &mut egui::Ui, _u: f32) -> bool {
+        pub(super) fn page(&mut self, _ui: &mut egui::Ui, _u: f32, _cfg: &super::Config) -> bool {
             true
         }
 
-        pub(super) fn badge(&mut self, _ctx: &egui::Context) -> Option<(String, egui::Color32, f32)> {
+        pub(super) fn badge(
+            &mut self,
+            _ctx: &egui::Context,
+            _cfg: &super::Config,
+        ) -> Option<(String, egui::Color32, f32)> {
             None
         }
     }
@@ -151,12 +158,21 @@ enum Page {
     Busy,
 }
 
+// The lobby catalogues use login host + auth port. DAT choices use the profile key.
+fn catalogue_key(p: &ServerProfile) -> String {
+    config::server_catalogue_key_login(&p.host, p.auth)
+}
+
 fn default_server_repo(p: &ServerProfile) -> String {
-    config::ServerCatalogues::load().get(&p.key()).map(|e| e.repo.clone()).filter(|r| !r.is_empty()).unwrap_or_else(
-        || {
+    let store = config::ServerCatalogues::load();
+    store
+        .get(&catalogue_key(p))
+        .or_else(|| store.get(&p.key()))
+        .map(|e| e.repo.clone())
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| {
             if p.host == horizon::DREAMS { config::DEFAULT_ANDROID_SERVER_CATALOGUE.into() } else { String::new() }
-        },
-    )
+        })
 }
 
 struct Form {
@@ -276,6 +292,8 @@ pub struct Picker {
     storage: storage::Usage,
     meter: Arc<std::sync::Mutex<progress::Meter>>,
     resume_update: bool,
+    base_failures: u32,
+    base_method: firstrun::InstallerMethod,
     art: Option<egui::TextureHandle>,
     logo: Option<egui::TextureHandle>,
     import_profile: bool,
@@ -531,6 +549,8 @@ impl Picker {
             storage: Default::default(),
             meter: Default::default(),
             resume_update: false,
+            base_failures: 0,
+            base_method: firstrun::InstallerMethod::Auto,
             art: None,
             logo: None,
             import_profile: false,
@@ -563,6 +583,17 @@ impl Picker {
             theme: modern::Theme::named("Neon"),
         }
     }
+    pub(super) fn startup(cfg: &Config, android: bool, driven: bool) -> Option<Self> {
+        if driven {
+            return None;
+        }
+        // vana-thor: an install that can already play goes to its title as before; Server Select opens the dashboard.
+        if super::has_server_setup(cfg) {
+            return None;
+        }
+        Some(if android { Self::dashboard(cfg) } else { Self::setup(cfg) })
+    }
+
     pub fn setup(cfg: &Config) -> Self {
         let mut picker = Self::new(cfg);
         picker.setup = true;
@@ -612,6 +643,10 @@ impl Picker {
         self.page = page;
         self.states.clear();
         self.meter = Default::default();
+        if !matches!(page, Page::ConfirmBase | Page::Busy) {
+            self.base_failures = 0;
+            self.base_method = firstrun::InstallerMethod::Auto;
+        }
         self.resume_update =
             matches!(page, Page::Install | Page::ConfirmBase) && firstrun::ready_to_patch(&self.base_dir());
         if page != Page::Busy {
@@ -736,7 +771,7 @@ impl Picker {
             Ok(Finished::Inspected(inspect(&dir, &progress)?))
         }));
     }
-    fn fetch_base(&mut self) {
+    fn fetch_base(&mut self, method: firstrun::InstallerMethod) {
         let dir = self.base_dir();
         self.progress = Default::default();
         let progress = Arc::new(crate::install::Progress::default());
@@ -756,7 +791,7 @@ impl Picker {
                     "Folder occupied. Choose existing files instead."
                 );
             }
-            firstrun::run(&dir, &progress)?;
+            firstrun::run_with_method(&dir, &progress, method)?;
             Ok(Finished::Ready(dir))
         }));
     }
@@ -959,7 +994,7 @@ impl Picker {
             Page::Remove | Page::ConfirmDelete => return self.remove_page(ui, u, cfg),
             Page::Dashboard => unreachable!(),
             Page::AppUpdate => {
-                if self.app_update.page(ui, u) {
+                if self.app_update.page(ui, u, cfg) {
                     return self.back();
                 }
             }
@@ -1155,7 +1190,7 @@ impl Picker {
                     if self.nav.row(ui, u, &p.name, detail, None, Some(self.states[i + 1])) {
                         self.home_row = self.nav.row;
                         self.chosen = p.clone();
-                        self.form.repo = default_server_repo(p);
+                        self.form.repo = default_server_repo(cfg.connection(p));
                         self.source.clear();
                         self.go(Page::Details);
                         return Action::Stay;
@@ -1209,8 +1244,9 @@ impl Picker {
                 if (choose_install || select_dats || try_now)
                     && let Ok(p) = valid
                 {
-                    if !repo.is_empty() {
-                        save_server_repo(&p.key(), &repo);
+                    if !repo.is_empty() && !save_server_repo(cfg.connection(&p), &repo) {
+                        self.note = "Could not save the repository. Check the owner/repo name.".into();
+                        return Action::Stay;
                     }
                     self.chosen = p.clone();
                     self.source.clear();
@@ -1343,7 +1379,10 @@ impl Picker {
                         if repo.is_empty() { "Enter a repository above first" } else { "Choose DATs from repo" },
                     ) && !repo.is_empty()
                     {
-                        save_server_repo(&key, &repo);
+                        if !save_server_repo(cfg.connection(&self.chosen), &repo) {
+                            self.note = "Could not save the repository. Check the owner/repo name.".into();
+                            return Action::Stay;
+                        }
                         self.start_repo_dats(cfg, key);
                         self.go(Page::RepoDats);
                         return Action::Stay;
@@ -1428,6 +1467,14 @@ impl Picker {
                     #[cfg(not(target_os = "android"))]
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
+                if self.launcher
+                    && retail
+                    && dir.as_ref().is_some_and(|d| d.join("FINAL FANTASY XI").is_dir())
+                    && self.nav.button(ui, u, "Remove installation", "Review files and affected servers")
+                {
+                    self.start_removal(cfg);
+                    return Action::Stay;
+                }
                 if !retail
                     && (dir.as_ref().is_some_and(|d| d.join("FINAL FANTASY XI").is_dir())
                         || cfg.server_profiles.contains_key(&self.chosen.key()))
@@ -1495,7 +1542,22 @@ impl Picker {
                 };
                 ui.label(self.base_dir().display().to_string());
                 if self.nav.button(ui, u, label, "") {
-                    self.fetch_base();
+                    self.fetch_base(self.base_method);
+                }
+                if !self.resume_update && self.base_failures > 2 {
+                    let using_fxpk = self.base_method == firstrun::InstallerMethod::Fxpk
+                        || (self.base_method == firstrun::InstallerMethod::Auto
+                            && firstrun::has_fxpk_download(&self.base_dir()));
+                    let (alt_label, alt_method) = if using_fxpk {
+                        ("Try RAR installer instead", firstrun::InstallerMethod::Rar)
+                    } else {
+                        ("Try PlayOnline FXPK installer instead", firstrun::InstallerMethod::Fxpk)
+                    };
+                    if self.nav.button(ui, u, alt_label, "") {
+                        self.base_method = alt_method;
+                        self.base_failures = 0;
+                        self.fetch_base(alt_method);
+                    }
                 }
             }
             Page::Review => {
@@ -1629,6 +1691,9 @@ impl Picker {
                         }
                         Err(e) => {
                             let _ = self.previous();
+                            if self.page == Page::ConfirmBase && !self.resume_update {
+                                self.base_failures = self.base_failures.saturating_add(1);
+                            }
                             self.note = if self.removal.is_some() {
                                 format!("Removal stopped. {e:#}")
                             } else {
@@ -1667,13 +1732,9 @@ pub(super) fn checked_folder(folder: &Path, p: &ServerProfile) -> Result<PathBuf
     Ok(dir)
 }
 
-fn save_server_repo(key: &str, repo: &str) {
-    let mut catalogues = config::ServerCatalogues::load();
-    catalogues.set(key, config::ServerCatalogueEntry { repo: repo.trim().to_owned(), ..Default::default() });
-    if let Err(e) = catalogues.save() {
-        log::warn!("saving server catalogues: {e:#}");
-    }
-    super::catalogue::clear_server_cache_for_keys(&[key.to_owned()]);
+fn save_server_repo(p: &ServerProfile, repo: &str) -> bool {
+    let login = catalogue_key(p);
+    super::catalogue_cfg::save_repo(&login, std::slice::from_ref(&login), repo).is_some()
 }
 
 impl Picker {
@@ -1681,14 +1742,13 @@ impl Picker {
         let result: Arc<std::sync::Mutex<Option<Result<Vec<super::catalogue::Entry>, String>>>> =
             Arc::new(std::sync::Mutex::new(None));
         let out = result.clone();
-        let k = key.clone();
+        let k = catalogue_key(cfg.connection(&self.chosen));
         std::thread::spawn(move || {
             let res =
                 super::catalogue::fetch_from(super::catalogue::Source::Server, super::catalogue::List::Dats, &[k])
                     .map_err(|e| format!("{e:#}"));
             *out.lock().unwrap() = Some(res);
         });
-        let _ = cfg;
         self.repo_dats = Some(RepoDatsState::Loading(key, result));
     }
 
@@ -1745,13 +1805,12 @@ impl Picker {
                     ui.label("No DAT packs listed in this repository.");
                 } else {
                     for entry in entries.iter() {
-                        let folder = super::catalogue::root_of(entry).to_string_lossy().into_owned();
-                        let on = selected.contains(&folder);
+                        let on = selected.contains(&entry.id);
                         if self.nav.row_button(ui, u, &entry.name, &entry.description, Some(on)) {
                             if on {
-                                selected.retain(|s| s != &folder);
+                                selected.retain(|s| s != &entry.id);
                             } else {
-                                selected.push(folder);
+                                selected.push(entry.id.clone());
                             }
                         }
                     }
@@ -1765,9 +1824,8 @@ impl Picker {
                     let missing: Vec<_> = entries
                         .iter()
                         .filter(|e| {
-                            let folder = super::catalogue::root_of(e);
-                            selected.contains(&folder.to_string_lossy().into_owned())
-                                && super::catalogue::installed(&folder, &e.id).is_none()
+                            selected.contains(&e.id)
+                                && super::catalogue::installed(&super::catalogue::root_of(e), &e.id).is_none()
                         })
                         .cloned()
                         .collect();
@@ -1780,7 +1838,7 @@ impl Picker {
                     let done = Arc::new(std::sync::Mutex::new(None));
                     *installing = Some(prog.clone());
                     *install_done = Some(done.clone());
-                    let k = key.clone();
+                    let k = catalogue_key(cfg.connection(&self.chosen));
                     std::thread::spawn(move || {
                         let mut res = Ok(String::new());
                         for e in missing {
@@ -1819,6 +1877,7 @@ impl Picker {
         if ServerProfile::from_config(cfg).key() == key {
             cfg.select_retail();
         }
+        let login = catalogue_key(cfg.connection(&p));
         cfg.server_profiles.remove(&key);
         cfg.server_connections.remove(&key);
         cfg.server_game_dirs.remove(&key);
@@ -1827,6 +1886,7 @@ impl Picker {
         cfg.server_files_needed.remove(&key);
         let mut catalogues = config::ServerCatalogues::load();
         catalogues.clear(&key);
+        catalogues.clear(&login);
         let _ = catalogues.save();
         self.private.retain(|x| x.key() != key);
         self.states.clear();
@@ -1864,6 +1924,112 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn launcher_starts_before_setup_and_restores_the_selected_profile() {
+        let mut cfg = Config::default();
+        assert_eq!(Picker::startup(&cfg, true, false).unwrap().page, Page::Dashboard);
+        assert!(!Picker::startup(&cfg, false, false).unwrap().in_launcher());
+        cfg.select_profile(&horizon_profile(), "saved".into());
+        let cfg: Config = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(Picker::startup(&cfg, true, false).is_none());
+        let saved = Config { installed: true, ..Default::default() };
+        assert!(Picker::startup(&saved, true, false).is_none());
+        let picker = Picker::dashboard(&cfg);
+        assert!(picker.in_launcher());
+        assert_eq!(picker.page, Page::Dashboard);
+        assert_eq!(picker.chosen.key(), HORIZON);
+        assert!(Picker::startup(&cfg, false, false).is_none());
+        assert!(Picker::startup(&cfg, true, true).is_none());
+    }
+
+    #[test]
+    fn launcher_uses_the_lobby_catalogue_key_even_with_a_login_override() {
+        let mut cfg = Config::default();
+        let profile = horizon_profile();
+        let address = ServerProfile::new("Other", "example.org", 50123, 54230, 54001).unwrap();
+        cfg.select_connection(&profile, "local".into(), Some(address));
+        assert_eq!(catalogue_key(cfg.connection(&profile)), super::super::catalogue_cfg::login_key(&cfg));
+        assert_ne!(catalogue_key(cfg.connection(&profile)), profile.key());
+    }
+
+    #[test]
+    fn launcher_selects_single_dat_by_pack_id() {
+        let cfg = Config::default();
+        let mut picker = Picker::dashboard(&cfg);
+        picker.chosen = horizon_profile();
+        let packs = serde_json::from_str(
+            r#"[
+            {"id":"one","kind":"pack","name":"One","version":"1","files":[]},
+            {"id":"two","kind":"pack","name":"Two","version":"1","files":[]}
+        ]"#,
+        )
+        .unwrap();
+        picker.repo_dats = Some(RepoDatsState::Ready {
+            key: picker.chosen.key(),
+            entries: packs,
+            selected: Vec::new(),
+            installing: None,
+            install_done: None,
+        });
+        picker.go(Page::RepoDats);
+        let ctx = egui::Context::default();
+        launcher_key(&mut picker, &cfg, &ctx, None);
+        launcher_key(&mut picker, &cfg, &ctx, Some(Key::Enter));
+        let Some(RepoDatsState::Ready { selected, .. }) = &picker.repo_dats else { panic!() };
+        assert_eq!(selected, &["one"]);
+    }
+
+    #[test]
+    fn launcher_keeps_the_server_repo_and_startup_dats_across_back() {
+        let cfg = Config::default();
+        let mut picker = Picker::dashboard(&cfg);
+        picker.chosen = horizon_profile();
+        picker.form.repo = "example/catalogue".into();
+        picker.go(Page::Details);
+        let labels = screen_text(&mut picker, &cfg);
+        assert!(labels.iter().any(|s| s == "Select startup DATs"), "{labels:?}");
+        picker.repo_dats = Some(RepoDatsState::Error(picker.chosen.key(), "Offline".into()));
+        picker.go(Page::RepoDats);
+        let labels = screen_text(&mut picker, &cfg);
+        assert!(labels.iter().any(|s| s == "Retry"), "{labels:?}");
+        assert!(matches!(picker.back(), Action::Stay));
+        assert_eq!(picker.page, Page::Details);
+        assert_eq!(picker.form.repo, "example/catalogue");
+        assert_eq!(picker.chosen.key(), HORIZON);
+        assert!(matches!(picker.back(), Action::Stay));
+        assert_eq!(picker.page, Page::Dashboard);
+    }
+
+    #[test]
+    fn launcher_app_update_stays_open_until_back() {
+        let cfg = Config::default();
+        let mut picker = Picker::dashboard(&cfg);
+        picker.go(Page::AppUpdate);
+        let labels = screen_text(&mut picker, &cfg);
+        assert_eq!(picker.page, Page::AppUpdate, "{labels:?}");
+        assert!(matches!(picker.back(), Action::Stay));
+        assert_eq!(picker.page, Page::Dashboard);
+    }
+
+    #[test]
+    fn launcher_retail_files_offer_removal_without_removing_a_server() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("vana-retail-files-{}", std::process::id()));
+        let game = dir.join("FINAL FANTASY XI");
+        std::fs::create_dir_all(&game)?;
+        for file in ["VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll"] {
+            std::fs::write(game.join(file), b"game")?;
+        }
+        let cfg = Config { game_dir: dir.clone(), installed: true, ..Default::default() };
+        let mut picker = Picker::dashboard(&cfg);
+        picker.chosen = picker.retail.clone();
+        picker.go(Page::Files);
+        let labels = screen_text(&mut picker, &cfg);
+        std::fs::remove_dir_all(dir)?;
+        assert!(labels.iter().any(|t| t == "Remove installation"), "{labels:?}");
+        assert!(!labels.iter().any(|t| t == "Remove server"));
+        Ok(())
     }
 
     #[test]
