@@ -157,7 +157,23 @@ pub fn read(dir: &Path) -> Result<Manifest> {
     let path = dir.join("mod.toml");
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
     let folder = dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    parse(&text, &folder).with_context(|| format!("parsing {}", path.display()))
+    let mut m = parse(&text, &folder).with_context(|| format!("parsing {}", path.display()))?;
+    if cfg!(target_os = "android") {
+        gamepad_first(&mut m);
+    }
+    Ok(m)
+}
+
+/// vana-thor: Hotbars starts in gamepad mode on a handheld, as it has no number keys. Only the default changes, so a
+/// saved mode stays, and copies installed earlier or from the catalogue follow it too.
+fn gamepad_first(m: &mut Manifest) {
+    const PAD: &str = "Gamepad";
+    if m.id == crate::client::thor_cross::MOD_ID
+        && let Some(mode) = m.settings.get_mut("mode")
+        && mode.options.iter().any(|o| o == PAD)
+    {
+        mode.default = Some(toml::Value::String(PAD.into()));
+    }
 }
 
 /// A manifest's text; `folder` is the id when it names none.
@@ -217,4 +233,39 @@ pub fn parse(text: &str, folder: &str) -> Result<Manifest> {
         }
     }
     Ok(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotbars_starts_in_gamepad_mode_on_a_handheld() {
+        let text = include_str!("../../../assets/mods/hotbar/mod.toml");
+        let mode = |m: &Manifest| m.settings["mode"].default.as_ref().and_then(|v| v.as_str()).map(str::to_string);
+        let mut m = parse(text, "hotbar").unwrap();
+        assert_eq!(mode(&m).as_deref(), Some("Hotbars"), "the desktop default is the mod's own");
+        gamepad_first(&mut m);
+        assert_eq!(mode(&m).as_deref(), Some("Gamepad"));
+
+        let mut other = parse(text, "someone-elses-bars").unwrap();
+        gamepad_first(&mut other);
+        assert_eq!(mode(&other).as_deref(), Some("Hotbars"), "only Hotbars");
+        let mut old = parse("[settings.mode]\ntype = \"enum\"\noptions = [\"Hotbars\"]\ndefault = \"Hotbars\"", "hotbar").unwrap();
+        gamepad_first(&mut old);
+        assert_eq!(mode(&old).as_deref(), Some("Hotbars"), "a version without gamepad mode");
+    }
+
+    #[test]
+    fn a_saved_mode_wins_over_the_handheld_default() {
+        let mut m = parse(include_str!("../../../assets/mods/hotbar/mod.toml"), "hotbar").unwrap();
+        gamepad_first(&mut m);
+        let dir = std::env::temp_dir().join(format!("vana-hotbar-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings-character-W-A.json"), "{\"mode\":\"Hotbars\"}").unwrap();
+        let saved = super::super::load_settings(&m, &dir, Some("character-W-A.json"));
+        assert_eq!(saved.get("mode").and_then(|v| v.as_str()), Some("Hotbars"));
+        assert!(super::super::load_settings(&m, &dir, Some("character-W-B.json")).get("mode").is_none(), "the default");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
