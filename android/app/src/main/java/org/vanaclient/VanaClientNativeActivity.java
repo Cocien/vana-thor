@@ -2,12 +2,15 @@ package org.vanaclient;
 
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.speech.RecognizerIntent;
+import java.util.ArrayList;
 import java.io.File;
 import androidx.core.content.FileProvider;
 import android.util.Log;
@@ -30,24 +33,164 @@ public class VanaClientNativeActivity extends NativeActivity {
     }
 
     private static native void nativeAfterUiActivity();
+    private static native void nativePause();
+    private static native void nativeImeInset(int bottom);
+
+    private void installImeInsets() {
+        final View decor = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            decor.setOnApplyWindowInsetsListener((view, insets) -> {
+                nativeImeInset(insets.isVisible(WindowInsets.Type.ime())
+                        ? insets.getInsets(WindowInsets.Type.ime()).bottom : 0);
+                return view.onApplyWindowInsets(insets);
+            });
+            decor.requestApplyInsets();
+        } else {
+            // Older Android: best effort visible frame (the full-screen window is not resized).
+            decor.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
+                android.graphics.Rect visible = new android.graphics.Rect();
+                decor.getWindowVisibleDisplayFrame(visible);
+                int[] location = new int[2];
+                decor.getLocationOnScreen(location);
+                int bottom = Math.max(0, location[1] + decor.getHeight() - visible.bottom);
+                nativeImeInset(bottom > decor.getHeight() / 5 ? bottom : 0);
+            });
+        }
+    }
+    private static final int INSTALL_NOTIFICATIONS = 704;
+
+    /** The install worker owns this notification, including while the activity is paused. */
+    public void updateInstall(boolean active) {
+        runOnUiThread(() -> {
+            if (!active || (!isDestroyed() && !isFinishing())) {
+                InstallService.update(this, active);
+                if (active && Build.VERSION.SDK_INT >= 33
+                        && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                                != PackageManager.PERMISSION_GRANTED
+                        && !getPreferences(MODE_PRIVATE).getBoolean("askedInstallNotifications", false)) {
+                    getPreferences(MODE_PRIVATE).edit().putBoolean("askedInstallNotifications", true).apply();
+                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS},
+                            INSTALL_NOTIFICATIONS);
+                }
+            }
+        });
+    }
+
+    public void updateInstallProgress(String title, String detail, int percent) {
+        runOnUiThread(() -> InstallService.progress(title, detail, percent));
+    }
+
+    public void installationFinished(long removed) {
+        runOnUiThread(() -> {
+            String size = android.text.format.Formatter.formatShortFileSize(this, removed);
+            String summary = removed > 0 ? "Installation complete · " + size + " of downloads removed"
+                    : "Installation complete · Could not remove downloads";
+            android.widget.Toast.makeText(this, summary, android.widget.Toast.LENGTH_LONG).show();
+        });
+    }
+
+    /** Called from the native event loop on world entry, renewal and logout. */
+    public void updateGameSession(boolean active) {
+        runOnUiThread(() -> {
+            if (!isDestroyed() && !isFinishing()) {
+                GameSessionService.update(this, active);
+            }
+        });
+    }
+
+    // The system recogniser owns audio capture. Only the final transcript crosses JNI.
+    private static final int SPEECH_REQUEST = 702;
+    private static final int PLACE_REQUEST = 703;
+    private NavigatorPicker picker, speaking;
+
+    public void showNavigator(long id, String json) {
+        runOnUiThread(() -> {
+            if (isDestroyed() || isFinishing() || picker != null) {
+                NavigatorPicker.complete(id, -1, "");
+                return;
+            }
+            try {
+                picker = new NavigatorPicker(this, id, json);
+                picker.showOrPreview();
+            } catch (org.json.JSONException | WindowManager.BadTokenException e) {
+                picker = null;
+                NavigatorPicker.complete(id, -1, "");
+            }
+        });
+    }
+
+    void pickerClosed(NavigatorPicker dialog) {
+        if (picker == dialog) picker = null;
+        if (speaking == dialog) speaking = null;
+        applyImmersiveUi();
+    }
+
+    void speakDestination(NavigatorPicker dialog) {
+        if (speaking != null || speechId != 0 || dialog != picker) return;
+        speaking = dialog;
+        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak a name");
+        try {
+            startActivityForResult(intent, PLACE_REQUEST);
+        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+            speaking = null;
+            android.widget.Toast.makeText(this, "Speech unavailable. Type a name instead.",
+                    android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+    private long speechId;
+    private static native void nativeDictation(long id, String[] words, boolean unavailable);
+
+    public void dictate(long id) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || speechId != 0) {
+                nativeDictation(id, new String[0], true);
+                return;
+            }
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+            intent.putExtra(RecognizerIntent.EXTRA_PROMPT, "Dictate text to review in Vana");
+            speechId = id;
+            try {
+                startActivityForResult(intent, SPEECH_REQUEST);
+            } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                speechId = 0;
+                nativeDictation(id, new String[0], true);
+            }
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == PLACE_REQUEST) {
+            NavigatorPicker target = speaking;
+            speaking = null;
+            ArrayList<String> names = result == RESULT_OK && data != null
+                    ? data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS) : null;
+            if (target != null && target == picker && names != null && !names.isEmpty()) {
+                target.transcript(names.get(0));
+            }
+            return;
+        }
+        if (request != SPEECH_REQUEST || speechId == 0) return;
+        long id = speechId;
+        speechId = 0;
+        ArrayList<String> words = result == RESULT_OK && data != null
+                ? data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS) : null;
+        String[] readings = words == null ? new String[0]
+                : words.subList(0, Math.min(3, words.size())).toArray(new String[0]);
+        nativeDictation(id, readings, result != RESULT_OK && result != RESULT_CANCELED);
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        installImeInsets();
         applyImmersiveUi();
         ThorScreen.onActivityCreated(this);
-    }
-
-    @Override
-    protected void onPause() {
-        ThorScreen.onPause();
-        super.onPause();
-    }
-
-    @Override
-    protected void onDestroy() {
-        ThorScreen.onActivityDestroyed();
-        super.onDestroy();
     }
 
     @Override
@@ -55,6 +198,7 @@ public class VanaClientNativeActivity extends NativeActivity {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) {
             applyImmersiveUi();
+            getWindow().getDecorView().requestApplyInsets();
         }
     }
 
@@ -62,8 +206,35 @@ public class VanaClientNativeActivity extends NativeActivity {
     protected void onResume() {
         super.onResume();
         applyImmersiveUi();
+        getWindow().getDecorView().requestApplyInsets();
+        GameSessionService.setVisible(this, true);
         nativeAfterUiActivity();
         ThorScreen.onResume(this);
+    }
+
+    @Override
+    protected void onPause() {
+        nativePause();
+        GameSessionService.setVisible(this, false);
+        ThorScreen.onPause();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        boolean finishing = isFinishing() && !isChangingConfigurations();
+        if (picker != null) picker.dismiss();
+        if (!isChangingConfigurations()) {
+            GameSessionService.update(this, false);
+        }
+        ThorScreen.onActivityDestroyed();
+        super.onDestroy();
+        // NativeActivity has now joined android_main. winit only permits one event loop
+        // per process, so a relaunch after Exit needs a fresh process. Home, Settings
+        // and configuration changes must leave the live game alone.
+        if (finishing) {
+            android.os.Process.killProcess(android.os.Process.myPid());
+        }
     }
 
     /** Status and navigation bars hidden; a swipe from the edge shows them for a moment. */
@@ -172,6 +343,25 @@ public class VanaClientNativeActivity extends NativeActivity {
     /** Right-stick scroll of the wiki page. Safe from the game thread. */
     public void wikiScroll(int dx, int dy) {
         ThorScreen.wikiScroll(this, dx, dy);
+    }
+
+    /** Check the downloaded package on the worker before offering it to the system installer. */
+    @SuppressWarnings("deprecation") // Also supports the API 26 and 27 package manager.
+    public boolean matchesUpdate(String path, String version) {
+        try {
+            PackageManager pm = getPackageManager();
+            PackageInfo installed = pm.getPackageInfo(getPackageName(), PackageManager.GET_SIGNATURES);
+            PackageInfo candidate = pm.getPackageArchiveInfo(path, PackageManager.GET_SIGNATURES);
+            return candidate != null && getPackageName().equals(candidate.packageName)
+                    && version.equals(candidate.versionName)
+                    && candidate.versionCode > installed.versionCode
+                    && version.endsWith("-sj" + candidate.versionCode)
+                    && installed.signatures != null && installed.signatures.length != 0
+                    && java.util.Arrays.equals(installed.signatures, candidate.signatures);
+        } catch (PackageManager.NameNotFoundException | RuntimeException e) {
+            Log.w(TAG, "Cannot validate app update", e);
+            return false;
+        }
     }
 
     /** Opens the system installer for an APK the client downloaded. */

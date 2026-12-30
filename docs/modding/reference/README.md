@@ -79,6 +79,7 @@ actions.cast(spell, target?) -> nil
 | Page | What it covers |
 | --- | --- |
 | [mods](mods.md) | The other mods: functions one mod offers the others, events between mods. |
+| [nav](nav.md) | Walking routes over the zone's ground. |
 | [ipc](ipc.md) | Messages between copies of your mod in several game windows. |
 | [lobby](lobby.md) | The screens before login, for mods with `lobby = true`. |
 

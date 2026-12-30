@@ -12,14 +12,60 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-/// Square Enix's download of the full client, five RAR volumes (part1 is the self-extractor).
+/// Square Enix's download of the full client, five RAR volumes (part1 is the self-extractor): the 2019 package.
 const CDN: &str = "https://gdl.square-enix.com/ffxi/download/us";
 const VOLUMES: usize = 5;
 /// 7,734,210,712 bytes, what the CDN's lengths add up to (for the estimate before the first response).
 const TOTAL: u64 = 7_734_210_712;
 
+/// The fallback once those volumes are gone: FFXIDownloaderUS.exe's manifest and split `FXPK` parts. That CDN
+/// serves only requests with the downloader's User-Agent.
+const FXPK_CDN: &str = "https://download.playonline.com/installer/us";
+const MANIFEST_URL: &str = "https://download.playonline.com/installer/us/manifest_us.json";
+const FXPK_AGENT: &str = "FFXIDownloader/1.0";
+
 fn volume(i: usize) -> String {
     crate::install::installer_volume_name(i)
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    total_compressed_size: u64,
+    parts: Vec<ManifestPart>,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestPart {
+    name: String,
+    sha256: String,
+}
+
+fn fetch_manifest() -> Result<Manifest> {
+    let body = super::updater::agent()
+        .get(MANIFEST_URL)
+        .header("User-Agent", FXPK_AGENT)
+        .call()
+        .with_context(|| MANIFEST_URL.to_string())?
+        .body_mut()
+        .read_to_string()?;
+    serde_json::from_str(&body).context("parsing installer manifest")
+}
+
+fn file_sha256_matches(path: &Path, want_hex: &str) -> Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finish();
+    let got: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(got.eq_ignore_ascii_case(want_hex))
 }
 
 /// The first-start window's size (fixed; the configured size applies once the game files are in).
@@ -27,6 +73,7 @@ pub const WINDOW: [u32; 2] = [760, 540];
 
 /// Left in the game folder while the first start runs: one stopped part-way resumes in this window.
 const MARKER: &str = ".vana-installing";
+const BASE_VERIFIED: &[u8] = b"base-verified-v1";
 
 /// Install staging under the game folder (parent of `FINAL FANTASY XI`): a partial run may leave the marker while the
 /// retail tree already has `VTABLE.DAT`.
@@ -34,11 +81,16 @@ pub fn interrupted_install(game_dir: &Path) -> bool {
     game_dir.join(MARKER).is_file()
         || game_dir.join(".staging").is_dir()
         || game_dir.join(".download").join(volume(1)).is_file()
+        || game_dir.join(".download").join(crate::install::fxpk_volume_name(1)).is_file()
         || game_dir.join(".download").is_dir()
 }
 
 /// The install at `ffxi_dir` is missing game files or was stopped part-way.
 pub fn incomplete(ffxi_dir: &Path) -> bool {
+    #[cfg(target_os = "android")]
+    if super::horizon::incomplete(ffxi_dir) {
+        return true;
+    }
     if !ffxi_dir.join("VTABLE.DAT").is_file() {
         return true;
     }
@@ -180,6 +232,10 @@ pub fn existing(picked: &Path) -> Result<PathBuf> {
             picked.display()
         );
     };
+    #[cfg(target_os = "android")]
+    if super::horizon::incomplete(&game_dir.join("FINAL FANTASY XI")) {
+        anyhow::bail!("Server install unfinished. Resume it from the same installation source.");
+    }
     if incomplete(&game_dir.join("FINAL FANTASY XI")) {
         anyhow::bail!(
             "The install in {} did not finish: choose Download and install with that folder to resume it.",
@@ -207,14 +263,16 @@ enum Stage {
     Recovery,
     Ask,
     Working,
-    /// Install finished; the user chooses whether to delete staged installer volumes.
-    CleanupOffer(PathBuf),
     Done,
     Failed(String),
 }
 
 pub enum Action {
+    Servers,
+    /// Leave manual setup without accepting the displayed folder.
+    Back,
     None,
+    #[cfg(not(target_os = "android"))]
     Quit,
     /// The download starts in this folder: the config keeps it, so a resumed start finds it.
     Begin(PathBuf),
@@ -264,6 +322,10 @@ impl FirstRun {
         }
     }
 
+    pub fn manual(game_dir: PathBuf) -> Self {
+        Self::new(game_dir)
+    }
+
     /// Where the game files go (the config default, or the folder picked).
     pub fn game_dir(&self) -> &Path {
         &self.game_dir
@@ -306,7 +368,7 @@ impl FirstRun {
         let stage = match &*self.stage.locked() {
             Stage::Recovery | Stage::Ask => 0,
             Stage::Working => 1,
-            Stage::Done | Stage::CleanupOffer(_) => 2,
+            Stage::Done => 2,
             Stage::Failed(_) => 3,
         };
         if stage == 2 && !super::desktop::supported() {
@@ -479,11 +541,32 @@ fn set(p: &Progress, phase: impl Into<String>, done: u64, total: u64) {
     p.total.store(total, Ordering::Relaxed);
 }
 
-/// Download, install, update, clean up.
-fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
-    let dl = game_dir.join(".download");
-    std::fs::create_dir_all(&dl).with_context(|| dl.display().to_string())?;
-    std::fs::write(game_dir.join(MARKER), b"")?;
+/// Whether to take the FXPK download: one already started, or no RAR volumes on Square Enix's server any more.
+fn use_fxpk(dl: &Path) -> bool {
+    let started = |prefix: &str| {
+        std::fs::read_dir(dl)
+            .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with(prefix)))
+            .unwrap_or(false)
+    };
+    if started("FFXI_US.p") {
+        return true;
+    }
+    if started("FFXIFullSetup_US") {
+        return false;
+    }
+    let url = format!("{CDN}/{}", volume(1));
+    // Only an answer from the server counts: with no network the RAR download's own error is shown.
+    match super::updater::agent().head(&url).call() {
+        Err(ureq::Error::StatusCode(code)) => {
+            log::warn!("{url}: HTTP {code}; downloading the FXPK installer instead");
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The five RAR volumes; the first one's path.
+fn download_rar(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
     // Bytes already on disk count toward the bar, so a resumed download starts where it was.
     let mut before = 0u64;
     for i in 1..=VOLUMES {
@@ -498,28 +581,148 @@ fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
         })?;
         before += std::fs::metadata(&dest)?.len();
     }
-    // A finished install from an earlier, stopped run is not unpacked again.
+    Ok(dl.join(volume(1)))
+}
+
+/// The manifest's FXPK parts, each checked against its SHA-256; the first one's path.
+fn download_fxpk(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
+    set(p, "Fetching installer manifest", 0, 0);
+    let manifest = fetch_manifest()?;
+    anyhow::ensure!(!manifest.parts.is_empty(), "installer manifest had no parts");
+    let (total, count) = (manifest.total_compressed_size, manifest.parts.len());
+    let mut before = 0u64;
+    for (idx, part) in manifest.parts.iter().enumerate() {
+        let i = idx + 1;
+        let dest = dl.join(&part.name);
+        if dest.is_file() && file_sha256_matches(&dest, &part.sha256).unwrap_or(false) {
+            before += std::fs::metadata(&dest)?.len();
+            continue;
+        }
+        let _ = std::fs::remove_file(&dest);
+        let base = before;
+        super::updater::download_as(&format!("{FXPK_CDN}/{}", part.name), &dest, Some(FXPK_AGENT), &|d, _| {
+            set(p, format!("Downloading from Square Enix (part {i} of {count})"), base + d, total)
+        })?;
+        if !file_sha256_matches(&dest, &part.sha256)? {
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!("{} failed its SHA-256 check", part.name);
+        }
+        before += std::fs::metadata(&dest)?.len();
+    }
+    Ok(dl.join(&manifest.parts[0].name))
+}
+
+/// Start while the activity is visible. The worker releases the service even on error or unwind.
+pub(super) fn spawn_install<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    #[cfg(target_os = "android")]
+    let service = android::InstallGuard::start();
+    std::thread::spawn(move || {
+        #[cfg(target_os = "android")]
+        let _service = service;
+        work()
+    })
+}
+
+/// Download, install, update, clean up.
+pub(super) fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
+    #[cfg(target_os = "android")]
+    let _storage = super::server_picker::changing_files(game_dir);
+    run_steps(
+        game_dir,
+        || install_base(game_dir, p),
+        |root| update_base(root, p),
+        |done, total| {
+            if done == 0 {
+                p.begin(crate::install::BaseStep::Share, "Sharing game files", total as u64);
+            }
+            set(p, format!("Sharing game files ({done} of {total})"), done as u64, total as u64);
+            Ok(())
+        },
+    )
+}
+
+pub(super) fn ready_to_patch(game_dir: &Path) -> bool {
     let root = game_dir.join("FINAL FANTASY XI");
-    let installed = root.join("VTABLE.DAT").is_file() && !dl.join(volume(1)).is_file();
+    let marker = game_dir.join(MARKER);
+    if !marker.metadata().is_ok_and(|m| m.is_file() && m.len() <= BASE_VERIFIED.len() as u64)
+        || !root.join("ROM").is_dir()
+        || !["VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll"]
+            .iter()
+            .all(|name| root.join(name).metadata().is_ok_and(|m| m.is_file() && m.len() > 0))
+    {
+        return false;
+    }
+    let Ok(stage) = std::fs::read(marker) else { return false };
+    // Older installs left an empty marker. Only the updater stages these files, after
+    // extraction has finished. The patch planner checks their contents before reuse.
+    stage == BASE_VERIFIED
+        || (stage.is_empty()
+            && !game_dir.join(".staging").exists()
+            && ["VTABLE.DAT.tmp2", "FTABLE.DAT.tmp2", "patch.sin.tmp2", "file.txt.tmp2"]
+                .iter()
+                .any(|name| root.join(name).is_file()))
+}
+
+fn run_steps(
+    game_dir: &Path,
+    install: impl FnOnce() -> Result<()>,
+    update: impl FnOnce(&Path) -> Result<()>,
+    progress: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    let dl = game_dir.join(".download");
+    std::fs::create_dir_all(&dl).with_context(|| dl.display().to_string())?;
+    let marker = game_dir.join(MARKER);
+    let patched = dl.join(".vana-patched");
+    if !ready_to_patch(game_dir) {
+        if patched.try_exists()? {
+            std::fs::remove_file(&patched)?;
+        }
+        std::fs::write(&marker, b"")?;
+        install()?;
+    }
+    // Retain the checkpoint through patching and cleanup, including when upgrading a legacy marker.
+    if std::fs::metadata(&marker)?.len() == 0 {
+        std::fs::write(&marker, BASE_VERIFIED)?;
+    }
+    if !patched.is_file() {
+        update(&game_dir.join("FINAL FANTASY XI"))?;
+    }
+    if crate::dat::library::is_base(game_dir) {
+        if !patched.is_file() {
+            std::fs::File::create_new(patched)?;
+        }
+        crate::dat::library::pool_base(game_dir, progress)?;
+    }
+    std::fs::remove_dir_all(&dl).with_context(|| format!("removing {}", dl.display()))?;
+    let _ = std::fs::remove_dir_all(game_dir.join(".staging"));
+    std::fs::remove_file(marker)?;
+    Ok(())
+}
+
+fn install_base(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
+    p.begin(crate::install::BaseStep::Download, "Checking saved installer parts", 0);
+    let dl = game_dir.join(".download");
+    let source = if use_fxpk(&dl) { download_fxpk(&dl, p)? } else { download_rar(&dl, p)? };
     let opts = crate::install::Options {
-        source: dl.join(volume(1)),
+        source,
         staging: game_dir.join(".staging"),
         game_dir: game_dir.to_path_buf(),
         verify: true,
         keep_staging: false,
     };
-    if !installed {
-        crate::install::install(&opts, p.clone())?;
-    }
-    set(p, "Checking for game updates", 0, 0);
-    let plan = crate::patch::plan(&root, true, false)?;
+    crate::install::install(&opts, p.clone())
+}
+
+fn update_base(root: &Path, p: &Progress) -> Result<()> {
+    p.begin(crate::install::BaseStep::Update, "Comparing game files with Square Enix", 0);
+    // Validate staged files even if an earlier attempt wrote a version stamp before cleanup.
+    let plan = crate::patch::plan(root, true, true)?;
     let total: u64 = plan.todo.iter().map(|t| t.2).sum();
     let n = plan.todo.len();
-    crate::patch::apply(&root, &plan, 4, &|f, b| set(p, format!("Updating game files ({f} of {n})"), b, total))?;
+    crate::patch::apply(root, &plan, 4, &|f, b| set(p, format!("Updating game files ({f} of {n})"), b, total))?;
     set(p, "Cleaning up", 0, 0);
-    std::fs::remove_dir_all(&dl).with_context(|| format!("removing {}", dl.display()))?;
-    let _ = std::fs::remove_dir_all(game_dir.join(".staging"));
-    std::fs::remove_file(game_dir.join(MARKER))?;
     Ok(())
 }
 
@@ -527,10 +730,145 @@ fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
 mod android;
 #[cfg(target_os = "android")]
 pub use android::FirstRun;
+#[cfg(target_os = "android")]
+pub(super) use android::notify_progress;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn square_enix_base_and_server_share_only_matching_rom_files() -> Result<()> {
+        use crate::dat::{DatIndex, library};
+        use std::fs;
+        let home = std::env::temp_dir().join(format!("vana-first-{}", std::process::id())).join("Game/Vana");
+        let base = home.join("Bases/server.catseyexi.com");
+        let game = base.join("FINAL FANTASY XI");
+        let profile = home.join("Library/profiles/horizon");
+        fs::create_dir_all(profile.join("SquareEnix/FINAL FANTASY XI"))?;
+        let mut server = library::Writer::open(&profile)?;
+        let shared = Path::new("ROM/0/1.DAT");
+        let distinct = Path::new("ROM/0/2.DAT");
+        server.put(shared, &mut &b"common"[..])?;
+        server.put(distinct, &mut &b"private"[..])?;
+        server.commit()?;
+        run_steps(
+            &base,
+            || {
+                fs::create_dir_all(game.join("ROM/0"))?;
+                fs::write(game.join("VTABLE.DAT"), [1, 1])?;
+                fs::write(game.join("FTABLE.DAT"), [1, 0, 2, 0])?;
+                fs::write(game.join("FFXiMain.dll"), b"se")?;
+                fs::write(game.join(shared), b"old")?;
+                fs::write(game.join(distinct), b"retail")?;
+                fs::write(game.join("ROM/0/custom.DAT"), b"keep")?;
+                Ok(())
+            },
+            |root| Ok(fs::write(root.join(shared), b"common")?),
+            |_, _| Ok(()),
+        )?;
+        let retail = DatIndex::open_stock(&game)?;
+        assert_eq!(retail.path(0), server.lookup(shared));
+        assert_ne!(retail.path(1), server.lookup(distinct));
+        assert_eq!(retail.read(1)?, b"retail");
+        assert_eq!(fs::read(game.join("FFXiMain.dll"))?, b"se");
+        assert_eq!(fs::read(game.join("ROM/0/custom.DAT"))?, b"keep");
+        assert!(!game.join(shared).exists() && !game.join(distinct).exists());
+        assert!(install_complete(&game));
+        fs::remove_dir_all(home.parent().unwrap().parent().unwrap())?;
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_sharing_resumes_without_another_extract_or_patch() -> Result<()> {
+        use crate::dat::library;
+        use std::fs;
+        let temp = std::env::temp_dir().join(format!("vana-checkpoint-{}", std::process::id()));
+        let dir = temp.join("Game/Vana/Bases/retail");
+        let game = library::game_path(&dir);
+        let name = Path::new("ROM/0/1.DAT");
+        let stopped = run_steps(
+            &dir,
+            || {
+                fs::create_dir_all(game.join("ROM/0"))?;
+                for file in ["VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll", "ROM/0/1.DAT"] {
+                    fs::write(game.join(file), b"file")?;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+            |_, _| anyhow::bail!("paused"),
+        );
+        assert_eq!(stopped.unwrap_err().to_string(), "paused");
+        assert!(ready_to_patch(&dir));
+        let retry = || run_steps(&dir, || panic!("unpacked twice"), |_| panic!("patched twice"), |_, _| Ok(()));
+        // Simulate a failed index write, then restart from disk.
+        let block = dir.join(".vana-rom.tmp");
+        fs::create_dir(&block)?;
+        assert!(retry().is_err());
+        assert_eq!(fs::read(game.join(name))?, b"file");
+        fs::remove_dir(block)?;
+        retry()?;
+        let object = library::Index::open(&game)?.lookup(name).unwrap();
+        assert_eq!(fs::read(object)?, b"file");
+        assert!(install_complete(&game));
+        assert!(!game.join(name).exists() && !library::needs_pooling(&dir));
+        fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[test]
+    fn resumes_legacy_staged_patch_but_retries_incomplete_extraction() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vana-legacy-resume-{}", std::process::id()));
+        let root = dir.join("FINAL FANTASY XI");
+        std::fs::create_dir_all(root.join("ROM"))?;
+        for f in ["VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll"] {
+            std::fs::write(root.join(f), b"base")?;
+        }
+        std::fs::write(dir.join(MARKER), b"")?;
+        let retry = || run_steps(&dir, || anyhow::bail!("needs install"), |_| Ok(()), |_, _| Ok(()));
+        assert_eq!(retry().unwrap_err().to_string(), "needs install");
+        std::fs::write(root.join("VTABLE.DAT.tmp2"), b"pending")?;
+        std::fs::create_dir_all(dir.join(".staging"))?;
+        assert_eq!(retry().unwrap_err().to_string(), "needs install");
+        std::fs::remove_dir(dir.join(".staging"))?;
+        retry()?;
+        assert_eq!(std::fs::read(root.join("VTABLE.DAT.tmp2"))?, b"pending");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn resumes_update_without_unpacking_again() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("vana-patch-resume-{}", std::process::id()));
+        let root = dir.join("FINAL FANTASY XI");
+        let install = || -> Result<()> {
+            std::fs::create_dir_all(root.join("ROM"))?;
+            for f in ["VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll"] {
+                std::fs::write(root.join(f), b"base")?;
+            }
+            std::fs::write(dir.join(".download").join(volume(1)), b"archive")?;
+            Ok(())
+        };
+        let stopped = run_steps(&dir, install, |_| anyhow::bail!("connection lost"), |_, _| Ok(()));
+        assert_eq!(stopped.unwrap_err().to_string(), "connection lost");
+        assert!(incomplete(&root));
+        assert!(dir.join(".download").join(volume(1)).is_file());
+        let result = run_steps(
+            &dir,
+            || anyhow::bail!("unpacked twice"),
+            |path| {
+                assert_eq!(path, root);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
+        let complete = install_complete(&root);
+        std::fs::remove_dir_all(&dir)?;
+        result?;
+        assert!(complete);
+        Ok(())
+    }
 
     #[test]
     fn before_title_sees_marker_on_game_dir_with_retail_tree() {
@@ -596,11 +934,11 @@ mod tests {
         std::fs::write(ffxi.join("VTABLE.DAT"), b"").unwrap();
         assert!(incomplete(&ffxi));
         assert!(needed(&ffxi, false));
-        #[cfg(not(target_os = "android"))]
-        assert!(!needed(&ffxi, false));
         std::fs::write(ffxi.join("FTABLE.DAT"), &[0u8; 2]).unwrap();
         std::fs::write(ffxi.join("FFXiMain.dll"), b"").unwrap();
         assert!(!incomplete(&ffxi));
+        #[cfg(not(target_os = "android"))]
+        assert!(!needed(&ffxi, false));
         #[cfg(target_os = "android")]
         assert!(!needed(&ffxi, true));
         #[cfg(target_os = "android")]
@@ -616,6 +954,8 @@ mod tests {
         std::fs::create_dir_all(&ffxi).unwrap();
         assert!(existing(&base).is_err());
         std::fs::write(ffxi.join("VTABLE.DAT"), b"").unwrap();
+        std::fs::write(ffxi.join("FTABLE.DAT"), &[0u8; 2]).unwrap();
+        std::fs::write(ffxi.join("FFXiMain.dll"), b"").unwrap();
         for picked in [&ffxi, &game, &base.join("PlayOnline"), &base] {
             assert_eq!(existing(picked).unwrap(), game, "picked {}", picked.display());
         }

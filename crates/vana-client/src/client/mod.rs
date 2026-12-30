@@ -56,12 +56,12 @@ mod clock;
 mod configui;
 mod configui2;
 mod desktop;
+mod distribution;
 mod doors;
 mod event;
 mod favs;
 mod firstrun;
 mod flash;
-#[cfg(target_os = "android")]
 mod folder_pick;
 mod footsteps;
 #[cfg(target_os = "android")]
@@ -80,6 +80,7 @@ mod gamepad_mute;
 mod gamepad_sdl;
 #[cfg(any(windows, test))]
 mod gamepad_xinput;
+pub(crate) mod horizon;
 mod hudtop;
 mod input;
 mod iteminfo;
@@ -102,6 +103,7 @@ mod photo;
 mod portrait;
 pub mod script;
 pub mod select;
+mod server_picker;
 mod settings;
 pub(crate) mod shadows;
 mod ships;
@@ -110,6 +112,8 @@ mod subarea;
 mod suggest;
 mod swkbd;
 mod target;
+#[cfg(any(target_os = "android", test))]
+mod touch_gesture;
 pub(crate) mod updater;
 mod widescan;
 pub use lamps::Lamps;
@@ -546,6 +550,29 @@ fn typing_elsewhere(w: &World) -> bool {
         || modern::pad_takes_keys(w)
         || modern::mods_takes_keys(w)
         || modern::config_finding(w)
+}
+
+/// The Android system keyboard follows editable text, not every window that owns navigation keys.
+#[cfg(target_os = "android")]
+fn world_ime_target(w: &World) -> Option<android_ime::Target> {
+    let menu = event::input(w).is_some()
+        || w.map.as_ref().is_some_and(|m| m.typing())
+        || post::typing(w)
+        || searchmenu::typing(w)
+        || linkshell::typing(w)
+        || seacom::typing(w)
+        || macroedit::typing(w)
+        || faqmain::typing(w)
+        || polmail::composing(w)
+        || w.lua.typing()
+        || w.voice.typing()
+        || (w.modern && w.scan_typing)
+        || (w.modern && w.full_log.is_some() && w.log_find.is_some())
+        || modern::gm_editing_text(w)
+        || modern::mods_editing_text(w)
+        || modern::config_finding(w)
+        || w.list_search.is_some();
+    android_ime::target(w.ui_hidden || w.downloading.is_some() || w.swkbd.is_some() || w.ctx_menu_open, menu, w.typing)
 }
 
 /// A window that has the focus or blocks targeting (FUN_101585f0's T+0x74 bit 0 / T+0x6a; ours the open windows).
@@ -1085,6 +1112,33 @@ fn inside(r: &[f32; 4], p: (f32, f32)) -> bool {
     p.0 >= r[0] && p.0 < r[0] + r[2] && p.1 >= r[1] && p.1 < r[1] + r[3]
 }
 
+#[cfg(any(target_os = "android", test))]
+fn floating_layer_open(layer: Option<egui::LayerId>, modern: bool, editing: bool) -> bool {
+    layer.is_none_or(|l| {
+        l.order == egui::Order::Background
+            || (modern
+                && !editing
+                && l.order == egui::Order::Middle
+                && l.id == egui::Id::unique(("modern panel", "where")))
+    })
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_pointer_events(
+    events: &mut Vec<egui::Event>,
+    pos: egui::Pos2,
+    button: Option<(egui::PointerButton, bool)>,
+    launcher_touch: bool,
+) {
+    events.push(egui::Event::PointerMoved(pos));
+    if let Some((button, pressed)) = button {
+        events.push(egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() });
+        if launcher_touch && !pressed {
+            events.push(egui::Event::PointerGone);
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
 pub(crate) struct LobbyIme {
     rect: [f32; 4],
@@ -1093,6 +1147,7 @@ pub(crate) struct LobbyIme {
 }
 
 #[cfg(target_os = "android")]
+#[derive(Clone, Copy)]
 pub(crate) struct LobbyImeHint {
     pub rect: egui::Rect,
     pub retap: bool,
@@ -1203,8 +1258,8 @@ enum LoginChoice {
     LogIn,
     Create,
     Exit,
+    Servers,
     TwoFa,
-    Catalogue,
     Update,
     Picked(usize),
     Forget(usize, usize),
@@ -1245,6 +1300,88 @@ fn keep_trust_token(cfg: &mut Config, save: bool, server: &str, username: &str, 
     }
 }
 
+/// Fit the login form within the usable viewport. Prefer the area below the title logo, but
+/// never let the logo anchor or the monitor's DPI force the action buttons out of view.
+fn login_form_geometry(
+    sw: f32,
+    sh: f32,
+    base_w: f32,
+    base_h: f32,
+    preferred_scale: f32,
+    bottom: f32,
+) -> (f32, [f32; 4]) {
+    let margin = (sw.min(sh) * 0.025).min(16.0);
+    let bottom = bottom.min(sh) - margin;
+    let f = preferred_scale.min((sw - 2.0 * margin) / base_w).min((bottom - margin) / base_h).min(0.4 * sh / base_h);
+    let (ww, wh) = (base_w * f, base_h * f);
+    let wx = ((sw - ww) / 2.0).round();
+    let wy = (sh * 0.65 - wh / 2.0).max(sh * 0.52).min(bottom - wh).max(margin).floor();
+    (f, [wx, wy, ww, wh])
+}
+
+/// The phone's login may occupy the logo area, rather than being squeezed into the
+/// desktop's lower 40%. Work in the same game-UI coordinates used by pointer hit tests.
+#[cfg(any(target_os = "android", test))]
+fn mobile_login_form_geometry(sw: f32, sh: f32, base_w: f32, base_h: f32, bottom: f32) -> (f32, [f32; 4]) {
+    let margin = (sw.min(sh) * 0.025).clamp(2.0, 16.0);
+    let bottom = bottom.min(sh).max(margin * 3.0);
+    let available = (bottom - 2.0 * margin).max(1.0);
+    let height = (sh * 0.64).min(available);
+    let f = (height / base_h).min((sw - 2.0 * margin).max(1.0) / base_w);
+    let (ww, wh) = (base_w * f, base_h * f);
+    let x = (sw - ww) * 0.5;
+    let y = (bottom - margin - wh).max(margin);
+    (f, [x, y, ww, wh])
+}
+
+#[cfg(test)]
+mod login_viewport_tests {
+    use super::{login_form_geometry, mobile_login_form_geometry};
+
+    #[test]
+    fn login_form_fits_short_and_high_dpi_viewports() {
+        for (sw, sh) in
+            [(640.0, 288.0), (854.0, 480.0), (1280.0, 720.0), (1536.0, 691.0), (1920.0, 1080.0), (480.0, 640.0)]
+        {
+            for fields in [5, 6] {
+                for dpi in [1.0, 1.5, 2.0, 3.0] {
+                    let bottom = sh * 0.85;
+                    let h = 52.0 + (fields + 1) as f32 * 20.0;
+                    let (f, [x, y, w, h]) = login_form_geometry(sw, sh, 520.0, h, dpi * 1.5, bottom);
+                    assert!(f > 0.0);
+                    assert!(x >= 0.0 && y >= 0.0 && x + w <= sw && y + h <= bottom);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mobile_login_is_visibly_larger_and_keyboard_safe() {
+        for (sw, sh) in [(1536.0, 691.0), (2400.0, 1080.0), (854.0, 480.0), (640.0, 288.0)] {
+            for n in [5, 6] {
+                let h = 52.0 + (n + 1) as f32 * 20.0;
+                let (old, _) = login_form_geometry(sw, sh, 520.0, h, 5.0, sh * 0.95);
+                let (new, [x, y, w, h2]) = mobile_login_form_geometry(sw, sh, 520.0, h, sh * 0.95);
+                assert!(new >= old * 1.3, "phone login must be materially larger");
+                assert!(x >= 0.0 && y >= 0.0 && x + w <= sw && y + h2 <= sh * 0.95);
+                for fraction in [0.35, 0.50, 0.65] {
+                    let bottom = sh * fraction;
+                    let (f, [x, y, w, h]) = mobile_login_form_geometry(sw, sh, 520.0, h, bottom);
+                    assert!(f > 0.0 && x >= 0.0 && y >= 0.0);
+                    assert!(x + w <= sw && y + h <= bottom);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn login_form_keeps_logo_anchor_when_space_allows() {
+        let (f, [_, y, _, _]) = login_form_geometry(1920.0, 1080.0, 520.0, 192.0, 1.0, 950.0);
+        assert_eq!(f, 1.0);
+        assert!(y >= 0.52 * 1080.0);
+    }
+}
+
 /// The credentials window over the title art (ours: retail logged in through PlayOnline). Focus 0..n-1 are the
 /// fields, n Remember password, n+1..n+3 Log in / Create account / Exit, n+4 Two-factor (client/twofa.rs; not for
 /// PlayOnline, where Create account is off too), n+5 Update (only with `update`: something is out of date; here
@@ -1271,6 +1408,7 @@ fn login_window(
     sounds: &mut Vec<crate::audio::Ui>,
     modern: Option<&mut Option<LoginView>>,
     monitor_scale: f32,
+    usable_bottom: f32,
     #[cfg(target_os = "android")] ime: &mut Option<LobbyIme>,
 ) -> Option<LoginChoice> {
     const CHOICES: [LoginChoice; 3] = [LoginChoice::LogIn, LoginChoice::Create, LoginChoice::Exit];
@@ -1298,9 +1436,6 @@ fn login_window(
     // Rows 22 px apart, 20 with more than four fields so the form stays between the logo and the copyright line.
     let pitch = if n > 4 { 20.0 } else { 22.0 };
     let base_h = 52.0 + (n + 1) as f32 * pitch;
-    // The modern layer's form is half again as large (its text sized to the fields), times the monitor's scale, up to
-    // what fits.
-    let f = if modern.is_some() { (1.5 * monitor_scale).min(0.4 * sh / base_h).max(1.5) } else { 1.0 };
     const CAPTION: &str = "Remember password";
     const TRUST: &str = "Trust this computer";
     const UPD: &str = "Update";
@@ -1310,13 +1445,26 @@ fn login_window(
     let code_w = lu.text_width("00000000").max(lu.text_width(fields[n - 1].hint)) + 12.0;
     let upd_w = (lu.label_width(UPD) + 14.0).max(88.0);
     // Room for Update beside the box whether it shows or not, so nothing moves when it appears.
-    let (ww, wh) = (
-        380.0f32.max(148.0 + check_w + 8.0 + upd_w + 16.0).max(148.0 + code_w + 16.0 + trust_w + 16.0) * f,
-        base_h * f,
-    );
-    // Centred between the title logo's foot (about half the height) and the copyright line (about 0.8); a larger
-    // form stays below the logo's "ONLINE" line.
-    let (wx, wy) = (((sw - ww) / 2.0).round(), (sh * 0.65 - wh / 2.0).max(sh * 0.52).round());
+    let base_w = 380.0f32.max(148.0 + check_w + 8.0 + upd_w + 16.0).max(148.0 + code_w + 16.0 + trust_w + 16.0);
+    // Keep the entire form above the help strip and version text, even on a short, high-DPI viewport.
+    // The same layout drives drawing and pointer hit testing in both UI modes.
+    let bottom = lu.help_rects(sw, sh).map_or(sh * 0.88, |(strip, (_, version_y))| {
+        [strip[1], version_y].into_iter().filter(|&y| y > sh * 0.25 && y <= sh).fold(sh * 0.95, f32::min)
+    });
+    let preferred_scale = if modern.is_some() { 1.5 * monitor_scale } else { 1.0 };
+    #[cfg(target_os = "android")]
+    let (f, [wx, wy, ww, wh]) = if modern.is_some() {
+        // Leave the help strip below the form even if the IME is open.
+        let safe = bottom.min(usable_bottom - sh * 0.055);
+        mobile_login_form_geometry(sw, sh, base_w, base_h, safe)
+    } else {
+        login_form_geometry(sw, sh, base_w, base_h, preferred_scale, bottom)
+    };
+    #[cfg(not(target_os = "android"))]
+    let (f, [wx, wy, ww, wh]) = {
+        let _ = usable_bottom;
+        login_form_geometry(sw, sh, base_w, base_h, preferred_scale, bottom)
+    };
     let row = |i: usize| wy + 14.0 * f + i as f32 * pitch * f;
     let field_rect = |i: usize| {
         let w = if trusting && i == n - 1 { code_w * f } else { ww - 164.0 * f };
@@ -1341,11 +1489,11 @@ fn login_window(
     let enabled = [filled, filled && !playonline, true];
     // Two-factor (also needing them) under the labels, on the box's row.
     const TF: &str = "Account";
-    const CAT: &str = "Catalogue";
+    const CAT: &str = "Server Select";
     let tf_rect = (!playonline)
         .then(|| [wx + 16.0 * f, row(check) + 1.0 * f, ((lu.label_width(TF) + 14.0).max(88.0) * f).round(), 16.0 * f]);
-    // Catalogue on the right of the Remember-password row (Update sits further right when shown).
-    let cat_w = (!playonline).then(|| ((lu.label_width(CAT) + 14.0).max(88.0) * f).round());
+    // Server Select on the right of the Remember-password row (Update sits further right when shown).
+    let cat_w = Some(((lu.label_width(CAT) + 14.0).max(88.0) * f).round());
     let cat_rect = cat_w.map(|w| [wx + ww - 16.0 * f - w, row(check) + 1.0 * f, w, 16.0 * f]);
     let upd_rect = update.then(|| {
         let w = (upd_w * f).round();
@@ -1357,9 +1505,21 @@ fn login_window(
         let r = field_rect(i);
         [r[0] + r[2] - 16.0 * f, r[1], 16.0 * f, r[3]]
     };
+    #[cfg(target_os = "android")]
+    let list_counts: Vec<usize> = fields.iter().map(|field| field.options.len().min(COMBO_ROWS)).collect();
     let list_row = |i: usize, k: usize| {
         let r = field_rect(i);
-        [r[0], r[1] + r[3] + k as f32 * 18.0 * f, r[2], 18.0 * f]
+        let row_h = 18.0 * f;
+        let y = r[1] + r[3];
+        #[cfg(target_os = "android")]
+        let y = {
+            let full = list_counts[i] as f32 * row_h;
+            let safe = bottom.min(usable_bottom);
+            let above = r[1] - full;
+            let start = if y + full > safe && above >= 0.0 { above } else { y };
+            start.min((safe - full).max(0.0)).max(0.0)
+        };
+        [r[0], y + k as f32 * row_h, r[2], row_h]
     };
     if combo.is_some_and(|(i, _)| i >= n || fields[i].options.is_empty()) {
         *combo = None;
@@ -1453,7 +1613,7 @@ fn login_window(
         }
         if cat_rect.is_some_and(|r| inside(&r, p)) {
             *focus = cat;
-            chosen = Some(LoginChoice::Catalogue);
+            chosen = Some(LoginChoice::Servers);
             sounds.push(crate::audio::Ui::Select);
         }
         if upd_rect.is_some_and(|r| inside(&r, p)) {
@@ -1573,7 +1733,7 @@ fn login_window(
                     sounds.push(crate::audio::Ui::Select);
                 }
                 egui::Key::Enter if *focus == cat => {
-                    chosen = Some(LoginChoice::Catalogue);
+                    chosen = Some(LoginChoice::Servers);
                     sounds.push(crate::audio::Ui::Select);
                 }
                 egui::Key::Enter if *focus < first => {
@@ -3261,6 +3421,18 @@ fn world_hud(
     } else {
         input
     };
+    #[cfg(target_os = "android")]
+    let converted = if world_ime_target(world) == Some(android_ime::Target::Menu)
+        && input.events.iter().any(|e| matches!(e, egui::Event::Ime(egui::ImeEvent::Commit(_))))
+    {
+        let mut copy = UiInput { events: input.events.clone(), ..*input };
+        android_ime::menu_commits(&mut copy.events);
+        Some(copy)
+    } else {
+        None
+    };
+    #[cfg(target_os = "android")]
+    let input = converted.as_ref().unwrap_or(input);
     // A middle click is this frame's only: one made while the HUD is down (downloading, hidden) is dropped.
     let middle = std::mem::take(&mut world.middle_click);
     // FUN_1022eca0: keytops3 165 + (n >> 2) % 5 at (W - 234, H - 48 + 8 - min(2n, 8)), y scale min(n / 4, 1), n
@@ -9966,6 +10138,10 @@ pub struct App {
     /// The left button's gesture since its press turned into a camera look (the release is no window's).
     left_look: bool,
     left_down: bool,
+    #[cfg(target_os = "android")]
+    touch_pointer: touch_gesture::Pointer,
+    #[cfg(target_os = "android")]
+    touch_list: Option<scrollbar::Swipe>,
     middle_down: bool,
     /// Where and when the middle button went down (a click is told from a look drag on release).
     middle_press: Option<((f64, f64), Instant)>,
@@ -10169,8 +10345,17 @@ pub struct App {
     index_warm: LoadState,
     #[cfg(target_os = "android")]
     index_warm_gen: u64,
+    server_picker: Option<server_picker::Picker>,
     #[cfg(target_os = "android")]
     game_data: Option<game_data::Editor>,
+    #[cfg(target_os = "android")]
+    background: background::BackgroundSession,
+    #[cfg(target_os = "android")]
+    touch_pad: vana_touch_pad::Overlay,
+    #[cfg(target_os = "android")]
+    finger_pointer: Option<u64>,
+    #[cfg(target_os = "android")]
+    tools_map: tools_map::ToolsMap,
     update_ui: Option<updater::UpdateUi>,
     /// The Update window opened by itself for an out-of-date PlayOnline Viewer (once a run).
     viewer_asked: bool,
@@ -10367,6 +10552,27 @@ fn forward_from_dir(dir: u8) -> Vec3 {
     Vec3::new(theta.cos(), 0.0, -theta.sin())
 }
 
+/// True when a server is already configured. vana-thor: an install from before the server picker has no profiles, only
+/// its game files and saved logins, and goes to its title as before.
+fn has_server_setup(cfg: &Config) -> bool {
+    cfg.installed || !cfg.logins.is_empty() || !cfg.server_profiles.is_empty() || !cfg.server_game_dirs.is_empty()
+}
+
+#[cfg(test)]
+mod server_setup_tests {
+    use super::*;
+
+    #[test]
+    fn an_install_from_before_the_picker_skips_it() {
+        let fresh = Config::default();
+        assert!(!has_server_setup(&fresh));
+        assert!(has_server_setup(&Config { installed: true, ..Config::default() }));
+        let mut saved = Config::default();
+        saved.logins.push(crate::config::SavedLogin { server: "play.example".into(), ..Default::default() });
+        assert!(has_server_setup(&saved));
+    }
+}
+
 impl App {
     pub fn new(mut cfg: Config, drive: Drive) -> Self {
         // A test drive types its account (never saved over the user's, see login()).
@@ -10382,10 +10588,14 @@ impl App {
         crate::render::SHINE_WRAP.store(cfg.tool("0040") == 0, std::sync::atomic::Ordering::Relaxed);
         let (tasks_tx, tasks) = channel();
         let phase = Phase::login(&cfg);
+        let needs_server_setup = !drive.driven() && !has_server_setup(&cfg);
+        let server_picker = needs_server_setup.then(|| server_picker::Picker::setup(&cfg));
         // Config 0022 (FUN_10010d20 state 1): the opening movie before the title; in a test drive only with FFXI_OPENING.
-        let opening = (cfg.tool("0022") != 0 && (!drive.driven() || std::env::var_os("FFXI_OPENING").is_some()))
-            .then(|| opening::Opening::open(&cfg.ffxi_dir().join("mov")))
-            .flatten();
+        let opening = (!needs_server_setup
+            && cfg.tool("0022") != 0
+            && (!drive.driven() || std::env::var_os("FFXI_OPENING").is_some()))
+        .then(|| opening::Opening::open(&cfg.ffxi_dir().join("mov")))
+        .flatten();
         let installed = crate::dat::installed(&cfg.ffxi_dir());
         let monitor = cfg.monitor.clone();
         // The executable's path while it is still the running file (a restart after an update needs it).
@@ -10404,6 +10614,7 @@ impl App {
         Self {
             cfg,
             applied_volumes: None,
+            server_picker,
             drive,
             line_hist: linehist::LineHistory::default(),
             gfx: None,
@@ -10416,6 +10627,10 @@ impl App {
             dragging: false,
             left_look: false,
             left_down: false,
+            #[cfg(target_os = "android")]
+            touch_pointer: Default::default(),
+            #[cfg(target_os = "android")]
+            touch_list: None,
             middle_down: false,
             middle_press: None,
             drag_from: None,
@@ -10547,6 +10762,16 @@ impl App {
             index_warm_gen: 0,
             #[cfg(target_os = "android")]
             game_data: None,
+            #[cfg(target_os = "android")]
+            background: background::BackgroundSession::default(),
+            #[cfg(target_os = "android")]
+            touch_pad: vana_touch_pad::Overlay::new(vana_touch_pad::Settings::load(
+                &crate::config::data_dir().join("touch-pad.json"),
+            )),
+            #[cfg(target_os = "android")]
+            finger_pointer: None,
+            #[cfg(target_os = "android")]
+            tools_map: Default::default(),
             update_ui: None,
             viewer_asked: false,
             whats_new,
@@ -17340,6 +17565,37 @@ impl App {
         })
     }
 
+    fn use_game_dir(&mut self, game_dir: std::path::PathBuf) {
+        self.cfg.game_dir = game_dir;
+        self.cfg.installed = true;
+        self.reload_profile();
+        self.updates = Some(updater::start(self.cfg.main_ffxi_dir(), uses_playonline(&self.cfg)));
+        self.gamepad.reload_retail(self.cfg.game_dir.clone());
+    }
+
+    fn reload_profile(&mut self) {
+        if let Err(e) = self.cfg.save() {
+            self.status = format!("Could not save server settings: {e}");
+            log::warn!("saving the config: {e:#}");
+        }
+        crate::dat::dll_files_changed();
+        crate::dat::overlays_changed();
+        self.name_tables = None;
+        self.audio = None;
+        self.audio_tried = false;
+        self.index = None;
+        self.keys_table = None;
+        self.knock_table = None;
+        self.search_words = None;
+        self.blu_data = None;
+        self.cnq_tables = None;
+        self.game_ui = None;
+        self.game_ui_state = LoadState::Idle;
+        let old = self.flyover.take();
+        self.stop_fly(old);
+        self.flyover_state = LoadState::Idle;
+    }
+
     fn ui(&mut self, ctx: &egui::Context, window: [u32; 2]) {
         let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
         self.ui_drawn = false;
@@ -17348,6 +17604,8 @@ impl App {
             self.lobby_ime.set(None);
             if let Some(m) = self.modern.as_mut() {
                 m.lobby_ime.set(None);
+                m.world_ime.set(None);
+                m.ime_caret.set(None);
             }
         }
         // Config-tool 0037 / 0038: the UI is laid out at its size and stretched to the window.
@@ -17361,6 +17619,8 @@ impl App {
         if self.cfg.modern_ui {
             let m = self.modern.get_or_insert_with(|| modern::Modern::new(ctx));
             m.follow_config_theme(ctx, &self.cfg.modern_theme, self.game_ui.as_ref());
+            #[cfg(target_os = "android")]
+            m.keyboard_inset(android::ime_bottom());
             let read = m.theme_read();
             if let Some(gu) = self.game_ui.as_mut() {
                 gu.skin_reread(read);
@@ -17378,18 +17638,41 @@ impl App {
         // Over a modern panel the pointer is egui's: the game's windows get no clicks or wheel there.
         let mine = !(matches!(&self.phase, Phase::World(w) if w.modern)
             && (ctx.is_pointer_over_egui() || ctx.egui_is_using_pointer()));
+        #[cfg(target_os = "android")]
+        let (finger, tap, list_drag) = (
+            self.touch_pointer.is_touch(),
+            self.touch_pointer.tapped(),
+            self.touch_pointer.active() && self.touch_list.is_some(),
+        );
+        #[cfg(not(target_os = "android"))]
+        let (finger, tap, list_drag) = (false, false, false);
         let input = ctx.input(|i| UiInput {
             wheel: if mine { notches as i32 } else { 0 },
-            // No pointer while the mouse is outside the window, warped or not.
-            pointer: match (&self.ptr_warp, i.pointer.hover_pos()) {
-                (_, None) => None,
-                (Some(pw), Some(_)) => pw.shifted(ptr_dy).pointer(),
-                (None, Some(p)) => Some((p.x * ppp * k.0, p.y * ppp * k.1 + ptr_dy)),
+            // Touch has no hover and no focus warp. Only a genuine tap selects a row.
+            pointer: if finger {
+                ((!list_drag && i.pointer.primary_down()) || (tap && i.pointer.primary_clicked()))
+                    .then(|| i.pointer.interact_pos())
+                    .flatten()
+                    .map(|p| (p.x * ppp * k.0, p.y * ppp * k.1 + ptr_dy))
+            } else {
+                match (&self.ptr_warp, i.pointer.hover_pos()) {
+                    (_, None) => None,
+                    (Some(pw), Some(_)) => pw.shifted(ptr_dy).pointer(),
+                    (None, Some(p)) => Some((p.x * ppp * k.0, p.y * ppp * k.1 + ptr_dy)),
+                }
             },
-            moved: i.pointer.delta() != egui::Vec2::ZERO,
-            clicked: i.pointer.primary_clicked() && !swallow && mine,
-            pressed: i.pointer.primary_pressed() && mine,
-            down: i.pointer.primary_down() && mine,
+            moved: if finger {
+                mine && ((tap && i.pointer.primary_clicked())
+                    || (!list_drag
+                        && i.pointer.primary_down()
+                        && i.pointer.is_decidedly_dragging()
+                        && i.pointer.delta() != egui::Vec2::ZERO))
+            } else {
+                i.pointer.delta() != egui::Vec2::ZERO
+            },
+            clicked: i.pointer.primary_clicked() && !swallow && mine && (!finger || tap),
+            pressed: i.pointer.primary_pressed() && mine && !list_drag,
+            down: i.pointer.primary_down() && mine && !list_drag,
             // A left drag that turned into a camera look is the camera's gesture: no window takes its release.
             released: i.pointer.primary_released() && !swallow && mine && !self.left_look,
             right_clicked: i.pointer.secondary_clicked() && mine,
@@ -17411,12 +17694,121 @@ impl App {
         let mut settings_new = false;
         let mut lobby_apply = LobbyApply::default();
         // The game UI is the only UI: until its data loads nothing draws, and if it fails one plain error shows.
+        if let Some(picker) = self.server_picker.as_mut() {
+            self.ui_drawn = true;
+            let launcher = picker.in_launcher();
+            match picker.show(ctx, &self.cfg) {
+                server_picker::Action::Removed(profiles) => {
+                    picker.finish_removal(&mut self.cfg, profiles);
+                    if let Err(e) = self.cfg.save() {
+                        picker.note = format!("Could not save settings: {e}");
+                    }
+                }
+                server_picker::Action::RemoveServer(p) => {
+                    picker.finish_server_removal(&mut self.cfg, p);
+                    if let Err(e) = self.cfg.save() {
+                        picker.note = format!("Could not save settings: {e}");
+                    }
+                }
+                server_picker::Action::SaveStartupDats(key, dats) => {
+                    let active = crate::config::ServerProfile::from_config(&self.cfg).key() == key;
+                    if active {
+                        let lua = crate::modpack::lua_folders();
+                        for pack in self.cfg.mods.iter_mut().filter(|m| !lua.contains(&m.name)) {
+                            pack.enabled = dats.contains(&pack.name);
+                        }
+                        for name in &dats {
+                            if !self.cfg.mods.iter().any(|m| &m.name == name) {
+                                self.cfg.mods.push(crate::config::ModRef {
+                                    name: name.clone(),
+                                    enabled: true,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    } else {
+                        self.cfg.profile_dats.insert(key, dats);
+                    }
+                    if let Err(e) = self.cfg.save() {
+                        picker.note = format!("Could not save startup DATs: {e}");
+                    } else {
+                        picker.note = "Saved startup DATs.".into();
+                        if active {
+                            #[cfg(target_os = "android")]
+                            self.android_reload_profile();
+                            #[cfg(not(target_os = "android"))]
+                            self.reload_profile();
+                        }
+                    }
+                }
+                server_picker::Action::Stay => {}
+                server_picker::Action::Close if launcher => self.exit_requested = true,
+                server_picker::Action::Close => self.server_picker = None,
+                action @ (server_picker::Action::Play | server_picker::Action::PlayUpdated) => {
+                    self.server_picker = None;
+                    if matches!(action, server_picker::Action::PlayUpdated) {
+                        #[cfg(target_os = "android")]
+                        self.android_reload_profile();
+                        #[cfg(not(target_os = "android"))]
+                        self.reload_profile();
+                    }
+                    self.opening = (self.cfg.tool("0022") != 0)
+                        .then(|| opening::Opening::open(&self.cfg.ffxi_dir().join("mov")))
+                        .flatten();
+                }
+                server_picker::Action::Manual => {
+                    self.server_picker = None;
+                    self.first_run = Some(firstrun::FirstRun::manual(self.cfg.game_dir.clone()));
+                }
+                server_picker::Action::Toggle(key) => {
+                    match key {
+                        "automatic_updates" => self.cfg.automatic_updates = !self.cfg.automatic_updates,
+                        "modern" => self.cfg.modern_ui = !self.cfg.modern_ui,
+                        _ => self.cfg.set_tool(key, u32::from(self.cfg.tool(key) == 0)),
+                    }
+                    if let Err(e) = self.cfg.save() {
+                        picker.note = format!("Could not save settings: {e}");
+                    }
+                }
+                server_picker::Action::Use(p, dir, connection) => {
+                    self.server_picker = None;
+                    let first = self.first_run.take().is_some() || !self.cfg.installed;
+                    let retail = is_playonline(&p.host);
+                    if retail {
+                        self.cfg.select_retail()
+                    } else {
+                        self.cfg.select_connection(&p, dir.clone(), connection)
+                    }
+                    self.phase = Phase::login(&self.cfg);
+                    self.trust_for = (self.cfg.server.clone(), self.cfg.username.clone());
+                    self.status.clear();
+                    if first || (retail && self.cfg.game_dir != dir) {
+                        #[cfg(target_os = "android")]
+                        self.android_use_game_dir(dir);
+                        #[cfg(not(target_os = "android"))]
+                        self.use_game_dir(dir);
+                    } else {
+                        #[cfg(target_os = "android")]
+                        self.android_reload_profile();
+                        #[cfg(not(target_os = "android"))]
+                        self.reload_profile();
+                    }
+                    if launcher || first {
+                        self.server_picker = Some(server_picker::Picker::dashboard(&self.cfg));
+                    }
+                    self.window_dirty = true;
+                }
+            }
+            return;
+        }
         if let Some(fr) = self.first_run.as_mut() {
-            #[cfg(target_os = "android")]
-            let action = fr.ui(ctx);
-            #[cfg(not(target_os = "android"))]
-            let action = fr.ui(ctx, self.modern.as_ref().filter(|_| self.cfg.modern_ui));
-            match action {
+            match fr.ui(ctx, self.modern.as_ref().filter(|_| self.cfg.modern_ui)) {
+                firstrun::Action::Servers => self.server_picker = Some(server_picker::Picker::setup(&self.cfg)),
+                firstrun::Action::Back => {
+                    self.first_run = None;
+                    self.server_picker = Some(server_picker::Picker::dashboard(&self.cfg));
+                }
+                #[cfg(not(target_os = "android"))]
                 firstrun::Action::Quit => self.exit_requested = true,
                 firstrun::Action::Ready => {
                     let dir = fr.game_dir().to_path_buf();
@@ -17664,6 +18056,7 @@ impl App {
                         &mut sounds,
                         modern_ui.then_some(&mut view),
                         ctx.native_pixels_per_point().unwrap_or(1.0),
+                        ctx.content_rect().max.y * ctx.pixels_per_point() * self.ui_k.1,
                         #[cfg(target_os = "android")]
                         &mut field_ime,
                     );
@@ -18032,76 +18425,82 @@ impl App {
                             None => e.clone(),
                         };
                         let (sw, sh) = (size[0] as f32, size[1] as f32);
+                        #[cfg(target_os = "android")]
+                        let cert_mismatch = android::tls_pin_mismatch_message(&text);
                         #[cfg(not(target_os = "android"))]
-                        let login_err_ok = false;
-                        #[cfg(target_os = "android")]
-                        let mut login_err_ok = false;
-                        #[cfg(target_os = "android")]
-                        if android::tls_pin_mismatch_message(&text) {
-                            login_err_ok = true;
-                            let ack = if modern_ui {
-                                let r = lu.popup_rects("menu    ok", sw, sh);
-                                let frame = r.as_ref().map_or([0.0; 4], |r| lift(r.frame));
-                                self.modern.get_or_insert_with(|| modern::Modern::new(ctx)).ok_trust_popup(
-                                    ctx,
-                                    window,
-                                    self.cfg.modern_scale,
-                                    self.ui_k,
-                                    frame,
-                                    &text,
-                                )
-                            } else {
-                                match android::cert_trust_dialog(lu, &text, &input, sw, sh) {
-                                    android::CertTrustAction::Trust => modern::LoginErrorAck::Trust,
-                                    android::CertTrustAction::Dismiss => modern::LoginErrorAck::Ok,
-                                    _ => modern::LoginErrorAck::None,
-                                }
-                            };
-                            let key_dismiss = input.events.iter().any(|ev| {
-                                matches!(
-                                    ev,
-                                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Escape, pressed: true, .. }
-                                )
-                            });
-                            let ack = if key_dismiss && ack == modern::LoginErrorAck::None {
-                                modern::LoginErrorAck::Ok
-                            } else {
-                                ack
-                            };
-                            match ack {
-                                modern::LoginErrorAck::Trust => {
-                                    let host = self.cfg.server.clone();
-                                    let port = android::tls_trust_port(&text, self.cfg.auth_port);
-                                    match android::forget_server_tls_pins(&host, port) {
-                                        Ok(lines) => {
-                                            let forgot = lines.iter().any(|l| l.contains("forgotten"));
-                                            let kept = lines.iter().any(|l| l.contains("kept (a fixed fingerprint"));
-                                            let summary = lines.join("\n");
-                                            if kept && !forgot {
-                                                self.login_error = Some(summary);
-                                            } else {
-                                                self.login_error = None;
-                                                self.status = summary;
+                        let cert_mismatch = false;
+                        if cert_mismatch {
+                            #[cfg(target_os = "android")]
+                            {
+                                let ack = if modern_ui {
+                                    let r = lu.popup_rects("menu    ok", sw, sh);
+                                    let frame = r.as_ref().map_or([0.0; 4], |r| lift(r.frame));
+                                    self.modern.get_or_insert_with(|| modern::Modern::new(ctx)).ok_trust_popup(
+                                        ctx,
+                                        window,
+                                        self.cfg.modern_scale,
+                                        self.ui_k,
+                                        frame,
+                                        &text,
+                                    )
+                                } else {
+                                    match android::cert_trust_dialog(lu, &text, &input, sw, sh) {
+                                        android::CertTrustAction::Trust => modern::LoginErrorAck::Trust,
+                                        android::CertTrustAction::Dismiss => modern::LoginErrorAck::Ok,
+                                        android::CertTrustAction::None => modern::LoginErrorAck::None,
+                                    }
+                                };
+                                let key_dismiss = input.events.iter().any(|ev| {
+                                    matches!(
+                                        ev,
+                                        egui::Event::Key {
+                                            key: egui::Key::Enter | egui::Key::Escape,
+                                            pressed: true,
+                                            ..
+                                        }
+                                    )
+                                });
+                                let ack = if key_dismiss && ack == modern::LoginErrorAck::None {
+                                    modern::LoginErrorAck::Ok
+                                } else {
+                                    ack
+                                };
+                                match ack {
+                                    modern::LoginErrorAck::Trust => {
+                                        let host = self.cfg.server.clone();
+                                        let port = android::tls_trust_port(&text, self.cfg.auth_port);
+                                        match android::forget_server_tls_pins(&host, port) {
+                                            // A fixed fingerprint stays: say so rather than claim a reset.
+                                            Ok(lines) => {
+                                                let forgot = lines.iter().any(|l| l.contains("forgotten"));
+                                                let kept =
+                                                    lines.iter().any(|l| l.contains("kept (a fixed fingerprint"));
+                                                let summary = lines.join("\n");
+                                                if kept && !forgot {
+                                                    self.login_error = Some(summary);
+                                                } else {
+                                                    self.login_error = None;
+                                                    self.status = summary;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                self.login_error = Some(format!("Could not trust the server: {err:#}"));
                                             }
                                         }
-                                        Err(err) => {
-                                            self.login_error = Some(format!("Could not trust the server: {err:#}"));
+                                        if let Some(a) = self.audio.as_mut() {
+                                            a.ui(crate::audio::Ui::Select);
                                         }
                                     }
-                                    if let Some(a) = self.audio.as_mut() {
-                                        a.ui(crate::audio::Ui::Select);
+                                    modern::LoginErrorAck::Ok => {
+                                        self.login_error = None;
+                                        if let Some(a) = self.audio.as_mut() {
+                                            a.ui(crate::audio::Ui::Select);
+                                        }
                                     }
+                                    modern::LoginErrorAck::None => {}
                                 }
-                                modern::LoginErrorAck::Ok => {
-                                    self.login_error = None;
-                                    if let Some(a) = self.audio.as_mut() {
-                                        a.ui(crate::audio::Ui::Select);
-                                    }
-                                }
-                                modern::LoginErrorAck::None => {}
                             }
-                        }
-                        if !login_err_ok {
+                        } else {
                             let key = input.events.iter().any(|ev| {
                                 matches!(
                                     ev,
@@ -18153,14 +18552,12 @@ impl App {
                     }
                     match chosen.filter(|_| self.login_error.is_none()) {
                         Some(LoginChoice::Exit) => self.exit_requested = true,
+                        Some(LoginChoice::Servers) => {
+                            self.server_picker = Some(server_picker::Picker::new(&self.cfg));
+                        }
                         Some(LoginChoice::TwoFa) => {
                             let own = self.cfg.server_game_dir(&self.cfg.server);
                             self.twofa = Some(twofa::TwoFa::new().folders(own, &self.cfg.game_dir));
-                        }
-                        Some(LoginChoice::Catalogue) if !is_playonline(&self.cfg.server) => {
-                            let login = catalogue_cfg::login_key(&self.cfg);
-                            let keys = catalogue_cfg::catalogue_keys_for_cfg(&self.cfg);
-                            self.login_catalogue = Some(login_catalogue::LoginCatalogue::new(login, keys));
                         }
                         Some(LoginChoice::Update) => {
                             if let Some(s) = self.updates.clone() {
@@ -18526,6 +18923,15 @@ impl App {
                             }
                             if let Some(s) = self.lobby_settings.as_mut() {
                                 s.tick();
+                                #[cfg(target_os = "android")]
+                                let taken = if !modern_title && !settings_new {
+                                    scrollbar::lobby_frame(lu, s, &input)
+                                } else {
+                                    None
+                                };
+                                #[cfg(not(target_os = "android"))]
+                                let taken: Option<UiInput> = None;
+                                let input = taken.as_ref().unwrap_or(&input);
                                 let mut closed = false;
                                 // The Enter that opened it is not its first key; modern: the Config panel has its keys and mouse.
                                 for ev in input.events.iter().filter(|_| !settings_new && !modern_title) {
@@ -19949,7 +20355,7 @@ impl App {
     /// Parses the lobby DATs and font on a worker thread.
     fn load_game_ui(&mut self) {
         self.game_ui_state = LoadState::Loading;
-        if firstrun::before_title(&self.cfg.game_dir, &self.cfg.ffxi_dir(), self.cfg.installed) {
+        if firstrun::needed(&self.cfg.main_ffxi_dir(), self.cfg.installed) {
             if self.first_run.is_none() {
                 self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
             }
@@ -20576,6 +20982,15 @@ impl App {
     fn frame_input(&mut self, gfx: &mut Gfx, dt: f32) -> egui::RawInput {
         self.window_upkeep(gfx);
         let mut raw = gfx.egui_state.take_egui_input(&gfx.window);
+        #[cfg(target_os = "android")]
+        {
+            // Keep the full rendering surface; only the UI's usable rectangle changes.
+            let ppp = gfx.egui_ctx.pixels_per_point().max(0.01);
+            let mut margin = raw.safe_area_insets.unwrap_or_default().0;
+            let height = gfx.window.inner_size().height as f32 / ppp;
+            margin.bottom = margin.bottom.max((android::ime_bottom() as f32 / ppp).min((height - 48.0).max(0.0)));
+            raw.safe_area_insets = Some(egui::SafeAreaInsets(margin));
+        }
         // egui-winit passes the texture limit in its first input only; lost, egui assumes 2048 and the modern atlases
         // (status_0@2x is 2184 wide) fail its debug check.
         raw.max_texture_side = Some(gfx.gpu.max_texture_2d as usize);
@@ -20607,6 +21022,35 @@ impl App {
         if let Phase::World(w) = &self.phase {
             thor::sync_menu(w);
         }
+        #[cfg(target_os = "android")]
+        if self.cfg.lotekkie_tools && self.server_picker.is_none() {
+            self.touch_pad.viewport([gfx.config.width, gfx.config.height], field);
+            let bounds = if let Phase::World(w) = &mut self.phase {
+                dictation::update(w, gfx.egui_ctx.memory(|m| m.focused()));
+                w.swkbd.as_ref().map(|k| {
+                    let [x, y, width, height] = k.speech.bounds.get().unwrap_or([0., 0., 0., 0.]);
+                    let (sx, sy) = if w.modern { (1., 1.) } else { self.ui_k };
+                    [x / sx, y / sy, width / sx, height / sy]
+                })
+            } else {
+                None
+            };
+            let chat = matches!(&self.phase, Phase::World(w) if w.typing);
+            self.touch_pad.keyboard(bounds, chat);
+            if matches!(&self.phase, Phase::World(w) if lua::mobile_picker::open(w)) {
+                self.touch_pad.release();
+            } else if self.touch_pad.has_floating()
+                && !matches!(&self.phase, Phase::World(w) if android::floating_field(w))
+            {
+                self.touch_pad.cancel_floating();
+            }
+            self.gamepad.touch = self.touch_pad.poll();
+        } else {
+            self.touch_pad.release();
+            self.gamepad.touch = Default::default();
+        }
+        #[cfg(windows)]
+        self.gamepad.set_window(&gfx.window);
         let phase = &mut self.phase;
         let pad_away = thor_focus::focused();
         let axis_dead = self.cfg.gamepad_deadzone;
@@ -20625,8 +21069,6 @@ impl App {
                 _ => gamepad::Taken::default(),
             }
         };
-        #[cfg(windows)]
-        self.gamepad.set_window(&gfx.window);
         #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
         let mut pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
         // FUN_10007ae0: the frame's rumble, from the world only (the creator's foley tracks carry none).
@@ -20959,7 +21401,37 @@ impl App {
         let ctx = gfx.egui_ctx.clone();
         self.update_netwait(dt);
         let before = self.ui_snap();
-        let mut output = perf::timed(|| "egui".into(), || ctx.run_ui(raw, |ui| self.ui(ui.ctx(), size)));
+        let mut output = perf::timed(
+            || "egui".into(),
+            || {
+                ctx.run_ui(raw, |ui| {
+                    self.ui(ui.ctx(), size);
+                    #[cfg(target_os = "android")]
+                    if self.cfg.lotekkie_tools
+                        && self.server_picker.is_none()
+                        && self.first_run.is_none()
+                        && self.opening.is_none()
+                    {
+                        let frame = if self.touch_pad.wants_mini_map()
+                            && let (Phase::World(w), Some(gu)) = (&self.phase, self.game_ui.as_ref())
+                        {
+                            self.tools_map.frame(ui.ctx(), w, gu.map_regions(), lua::mobile_picker::panel(w))
+                        } else {
+                            if !self.touch_pad.settings().mini_map.enabled || !matches!(self.phase, Phase::World(_)) {
+                                self.tools_map = Default::default();
+                            }
+                            None
+                        };
+                        if let Phase::World(w) = &mut self.phase {
+                            lua::mobile_picker::journal_button(ui.ctx(), w);
+                        }
+                        self.touch_pad.set_mini_frame(frame);
+                        let theme = self.modern.as_ref().map(|m| &m.theme);
+                        self.touch_pad.paint(ui.ctx(), |key| theme.map_or(egui::Color32::WHITE, |t| t.color(key)));
+                    }
+                })
+            },
+        );
         // Presses no key event took (no world this frame, or a window's text field had the keys).
         self.numpad_presses.clear();
         self.egui_deltas.append(std::mem::take(&mut output.textures_delta));
@@ -21055,8 +21527,43 @@ impl App {
             });
         }
         #[cfg(target_os = "android")]
-        if matches!(&self.phase, Phase::World(_)) {
-            platform.ime = None;
+        if let Phase::World(w) = &self.phase {
+            let target = world_ime_target(w);
+            let hint = self.modern.as_ref().and_then(|m| m.world_ime.take());
+            let (ppp, k) = (ctx.pixels_per_point(), self.ui_k);
+            let chat_caret = if w.modern {
+                self.modern.as_ref().and_then(|m| m.ime_caret.take())
+            } else {
+                w.ime_at.take().map(|r| {
+                    egui::Rect::from_min_size(
+                        egui::pos2(r[0] / k.0 / ppp, r[1] / k.1 / ppp),
+                        egui::vec2(r[2] / k.0 / ppp, r[3] / k.1 / ppp),
+                    )
+                })
+            };
+            let caret = match target {
+                Some(android_ime::Target::Chat) => chat_caret,
+                Some(android_ime::Target::Menu) => hint.as_ref().map(|h| h.rect),
+                None => None,
+            };
+            // vana-thor: the bottom screen has its own keyboard for the chat line, so the system one stays down there.
+            let on_companion = target == Some(android_ime::Target::Chat) && thor::companion_showing();
+            if w.swkbd.is_some() || w.ui_hidden || w.downloading.is_some() || on_companion {
+                // The game's own keyboard remains a manual fallback; never open both.
+                platform.ime = None;
+            } else if platform.ime.is_none() {
+                platform.ime = android_ime::output(target, caret, ctx.content_rect());
+            }
+            // Android can dismiss its keyboard independently of egui's allowed-state cache.
+            // Re-tapping a real field explicitly requests show again without resetting composition.
+            let retap = hint.as_ref().is_some_and(|h| h.retap)
+                || (!w.modern
+                    && target.is_some()
+                    && self.touch_pointer.tapped()
+                    && ctx.input(|i| i.pointer.primary_clicked()));
+            if target.is_some() && platform.ime.is_some() && gfx.egui_state.allow_ime() && retap {
+                gfx.window.set_ime_allowed(true);
+            }
         }
         // The open chat line takes an IME (ours): its caret places the candidate window; closed, the IME is off.
         #[cfg(not(target_os = "android"))]
@@ -21568,7 +22075,11 @@ impl App {
             use mousecur::{AUTOSCROLL, CAMERA_DRAG, MOVE_DRAG, SCROLL_DRAG};
             let dragging = matches!(self.mouse.kind, SCROLL_DRAG | MOVE_DRAG | CAMERA_DRAG | AUTOSCROLL)
                 || lu.bar_hold.as_ref().is_some_and(|h| h.dragging());
-            if let Some(mv) = lu.take_focus_warp() {
+            #[cfg(target_os = "android")]
+            let finger = self.touch_pointer.is_touch();
+            #[cfg(not(target_os = "android"))]
+            let finger = false;
+            if let Some(mv) = lu.take_focus_warp().filter(|_| !finger) {
                 let k = self.ui_k;
                 let mouse = self.last_cursor.map(|(x, y)| (x as f32 * k.0, y as f32 * k.1 + dy));
                 let cur = self.ptr_warp.map(|pw| pw.shifted(dy));
@@ -21666,7 +22177,7 @@ impl App {
             };
         }
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point };
-        let mut textures = std::mem::take(&mut self.egui_deltas);
+        let textures = &self.egui_deltas;
         if !textures.set.is_empty() {
             perf::note(|| format!("egui textures {}", textures.set.len()));
         }
@@ -21705,10 +22216,6 @@ impl App {
         {
             lu.render_top(encoder, &view, self.cfg.ui_size(size), size);
         }
-        for id in &textures.free {
-            gfx.egui_renderer.free_texture(id);
-        }
-        textures.clear();
         extra
     }
 
@@ -21762,7 +22269,7 @@ impl App {
     /// the measures and the next frame's time; gfx goes back.
     fn finish_frame(
         &mut self,
-        gfx: Gfx,
+        mut gfx: Gfx,
         g: FrameGpu,
         size: [u32; 2],
         extra: Vec<wgpu::CommandBuffer>,
@@ -21797,7 +22304,12 @@ impl App {
         if let Some(t) = gpu_time.as_mut() {
             t.finish(&mut encoder, self.perf.seq());
         }
-        perf::timed(|| "submit".into(), || gfx.gpu.queue.submit(extra.into_iter().chain([encoder.finish()])));
+        submit_ui_frame(
+            &gfx.gpu.queue,
+            extra.into_iter().chain([encoder.finish()]),
+            &mut gfx.egui_renderer,
+            &mut self.egui_deltas,
+        );
         if let Some(t) = gpu_time.as_mut() {
             t.after_submit();
         }
@@ -24642,6 +25154,10 @@ impl ApplicationHandler for App {
             _ => {}
         }
         #[cfg(target_os = "android")]
+        if matches!(&event, WindowEvent::Focused(false)) {
+            self.touch_pad.release();
+        }
+        #[cfg(target_os = "android")]
         if self.android_system_back(&event) {
             return;
         }
@@ -24670,12 +25186,55 @@ impl ApplicationHandler for App {
             gfx.egui_state.on_window_event(&gfx.window, &event)
         }
         .consumed;
+        #[cfg(target_os = "android")]
+        match &event {
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) => {
+                self.touch_pad.release();
+                if self.finger_pointer.take().is_some() {
+                    self.left_down = false;
+                    self.press_at = None;
+                }
+            }
+            WindowEvent::Touch(t)
+                if self.cfg.lotekkie_tools
+                    && self.server_picker.is_none()
+                    && self.first_run.is_none()
+                    && self.opening.is_none() =>
+            {
+                let phase = android::finger(t.phase);
+                if !matches!(&self.phase, Phase::World(w) if lua::mobile_picker::open(w))
+                    && self.touch_pad.touch(t.id, phase, [t.location.x as f32, t.location.y as f32])
+                {
+                    if let Some(request) = self.touch_pad.request()
+                        && let Phase::World(w) = &mut self.phase
+                    {
+                        let focus = self.gfx.as_ref().and_then(|g| g.egui_ctx.memory(|m| m.focused()));
+                        dictation::request(w, request, focus);
+                    }
+                    if self.touch_pad.take_changed() {
+                        let path = crate::config::data_dir().join("touch-pad.json");
+                        self.touch_pad.save_failed = self.touch_pad.settings().save(&path).is_err();
+                    }
+                    return;
+                }
+            }
+            _ => {}
+        }
         if pointer_first
             && self.opening.is_none()
             && let Phase::World(w) = &mut self.phase
-            && lua::input::window_event(w, &event)
         {
-            return;
+            if let WindowEvent::Touch(touch) = &event
+                && touch.phase == TouchPhase::Started
+            {
+                let ppp = gfx.egui_ctx.pixels_per_point().max(0.01);
+                let pos = egui::pos2(touch.location.x as f32 / ppp, touch.location.y as f32 / ppp);
+                let over_ui = gfx.egui_ctx.layer_id_at(pos).is_some_and(|l| l.order != egui::Order::Background);
+                lua::input::set_over_ui(w, over_ui);
+            }
+            if lua::input::window_event(w, &event) {
+                return;
+            }
         }
         match event {
             // Retail takes Close off its window menu (RemoveMenu SC_CLOSE). Ours logs out first in the world
@@ -24837,6 +25396,13 @@ impl ApplicationHandler for App {
             #[cfg(target_os = "android")]
             WindowEvent::Touch(touch) => self.android_touch(touch),
             WindowEvent::CursorMoved { position, .. } => {
+                #[cfg(target_os = "android")]
+                {
+                    if self.touch_pointer.active() {
+                        return;
+                    }
+                    self.touch_pointer.mouse();
+                }
                 self.pointer_moved((position.x, position.y));
                 // FUN_100016c0: window-message motion shows the cursor only past 2 px (not while a look drag holds it).
                 if self.look_grab.is_none()
@@ -24875,7 +25441,7 @@ impl ApplicationHandler for App {
                 }
                 self.last_cursor = Some((position.x, position.y));
                 #[cfg(target_os = "android")]
-                self.android_egui_pointer((position.x, position.y), None);
+                self.android_egui_pointer((position.x, position.y), None, false);
             }
             WindowEvent::MouseWheel { delta, .. } if !consumed => {
                 if let Phase::World(world) = &mut self.phase {
@@ -25251,6 +25817,8 @@ pub fn run(mut cfg: Config, drive: Drive) -> Result<()> {
     crate::patch::adopt_old_ffximain(&cfg.ffxi_dir());
     #[cfg(target_os = "android")]
     firstrun::sync_config(&mut cfg);
+    #[cfg(target_os = "android")]
+    lua::ensure_android_defaults(&mut cfg);
     #[cfg(not(target_os = "android"))]
     let event_loop = EventLoop::new()?;
     #[cfg(target_os = "android")]
@@ -25260,13 +25828,36 @@ pub fn run(mut cfg: Config, drive: Drive) -> Result<()> {
     Ok(())
 }
 
+fn submit_ui_frame(
+    queue: &wgpu::Queue,
+    commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+    renderer: &mut egui_wgpu::Renderer,
+    textures: &mut egui::TexturesDelta,
+) {
+    // Leaving a page can drop its last TextureHandle in the same frame that draws it.
+    // egui-wgpu destroys the texture immediately, so submit every draw that uses it first.
+    perf::timed(|| "submit".into(), || queue.submit(commands));
+    for id in &textures.free {
+        renderer.free_texture(id);
+    }
+    textures.clear();
+}
+
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(any(target_os = "android", test))]
+mod android_ime;
 #[cfg(target_os = "android")]
 pub(crate) use android::{
     android_activity_ptr, android_block_reentry, android_event_loop_running, android_resume_after_activity,
     set_android_app,
 };
+#[cfg(target_os = "android")]
+mod background;
+#[cfg(any(target_os = "android", test))]
+mod dictation;
+#[cfg(any(target_os = "android", test))]
+mod tools_map;
 
 /// The window's egui context: no egui keyboard zoom (Ctrl+0 / Ctrl+Plus / Ctrl+Minus are macro keys), and no quit
 /// shortcut (egui consumes Ctrl+Q, and we never act on its close).

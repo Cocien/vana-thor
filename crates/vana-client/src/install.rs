@@ -3,6 +3,7 @@
 //! the name dictionary the character creator reads is copied (poldic.rs).
 
 use crate::cabx;
+use crate::fxpk;
 use crate::lock::Locked;
 use crate::msi_db::{Database, DirResolver};
 use anyhow::{Context, Result, anyhow, bail};
@@ -19,19 +20,38 @@ pub fn installer_volume_name(i: usize) -> String {
     if i == 1 { "FFXIFullSetup_US.part1.exe".into() } else { format!("FFXIFullSetup_US.part{i}.rar") }
 }
 
-/// One installer volume under `dir`, matching [`installer_volume_name`] without regard to case (Android shared storage
-/// and some download managers keep different casing).
-pub fn find_installer_volume(dir: &Path, part: usize) -> Option<PathBuf> {
-    let want = installer_volume_name(part);
-    let exact = dir.join(&want);
+pub fn fxpk_volume_name(i: usize) -> String {
+    format!("FFXI_US.p{i:02}")
+}
+
+fn find_volume_named(dir: &Path, want: &str) -> Option<PathBuf> {
+    let exact = dir.join(want);
     if exact.is_file() {
         return Some(exact);
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return None };
     rd.flatten()
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(&want))
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(want))
         .map(|e| e.path())
+}
+
+fn dir_uses_fxpk(dir: &Path) -> bool {
+    find_volume_named(dir, &fxpk_volume_name(1)).is_some()
+}
+
+fn volume_name_for_dir(dir: &Path, i: usize) -> String {
+    if dir_uses_fxpk(dir) { fxpk_volume_name(i) } else { installer_volume_name(i) }
+}
+
+/// First staged installer entry under `dir` (`FFXI_US.p01` or `FFXIFullSetup_US.part1.exe`).
+pub fn staged_installer_entry(dir: &Path) -> Option<PathBuf> {
+    find_volume_named(dir, &fxpk_volume_name(1)).or_else(|| find_volume_named(dir, &installer_volume_name(1)))
+}
+
+/// One installer volume under `dir`, matching `FFXI_US.p01`..`p05` or `FFXIFullSetup_US.part1..5` without regard to case.
+pub fn find_installer_volume(dir: &Path, part: usize) -> Option<PathBuf> {
+    find_volume_named(dir, &volume_name_for_dir(dir, part))
 }
 
 fn missing_volume_hint(dir: &Path, want: &str) -> String {
@@ -60,21 +80,41 @@ fn missing_volume_hint(dir: &Path, want: &str) -> String {
 const PACKAGE_DIR: &str = "FFXIFullSetup_US";
 const FFXI_MSI: &str = "FINAL_FANTASY_XI/FINAL_FANTASY_XI.msi";
 const POL_MSI: &str = "PlayOnline/PlayOnlineViewer.msi";
-/// The viewer's dictionary folder under its INSTALLDIR (the "PlayOnline" folder), as `DirResolver` writes it.
+/// The viewer's dictionary folder under the "PlayOnline" folder, as `DirResolver` writes it.
 const VIEWER_DIC_DIR: &str = "SquareEnix\\PlayOnlineViewer\\data\\dic\\";
+
+/// The first of `ids` the package has, pinned to "": the 2019 packages name their root folder `DIR_FF11` /
+/// `INSTALLDIR`, the 2026 WiX rebuild (the FXPK download) `INSTALLFOLDER` / `POL_BASE_DIR`.
+fn root_of(db: &Database, ids: &[&str]) -> HashMap<String, String> {
+    let id = ids.iter().find(|id| db.directories.contains_key(**id)).unwrap_or(&ids[0]);
+    HashMap::from([(id.to_string(), String::new())])
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum BaseStep {
+    #[default]
+    Download,
+    Unpack,
+    Install,
+    Update,
+    Share,
+}
 
 #[derive(Default)]
 pub struct Progress {
+    pub(crate) step: Mutex<BaseStep>,
     pub phase: Mutex<String>,
     pub done: AtomicU64,
     pub total: AtomicU64,
 }
 
 impl Progress {
-    fn begin(&self, phase: impl Into<String>, total: u64) {
+    pub(crate) fn begin(&self, step: BaseStep, phase: impl Into<String>, total: u64) {
+        let mut current = self.step.locked();
         *self.phase.locked() = phase.into();
         self.done.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
+        *current = step;
     }
 
     pub fn fraction(&self) -> f32 {
@@ -101,18 +141,29 @@ fn has_rar_magic(buf: &[u8]) -> bool {
     buf.windows(7).any(|w| w.starts_with(b"Rar!\x1a\x07"))
 }
 
-/// True when a volume looks like a real Square Enix part, not a stub or a failed browser download.
+/// True when a volume looks like a real Square Enix part (`FXPK` or `RAR5`), not a stub or failed browser download.
 pub fn installer_volume_ok(path: &Path, part: usize) -> Result<()> {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?");
     let meta = std::fs::metadata(path).with_context(|| format!("cannot read {name}"))?;
     let size = meta.len();
-    let min = if part == 1 { 1_000_000 } else { 50_000_000 };
+    let is_fxpk = name.to_ascii_lowercase().starts_with("ffxi_us.p");
+    let min = if is_fxpk || part == 1 { 1_000_000 } else { 50_000_000 };
     if size < min {
         bail!(
-            "{name} is only {size} bytes (expected at least {min}). Download all five FFXIFullSetup parts from Square Enix into one folder — partial or placeholder files cannot install."
+            "{name} is only {size} bytes (expected at least {min}). Download all five installer parts from Square Enix into one folder — partial or placeholder files cannot install."
         );
     }
     let mut f = std::fs::File::open(path).with_context(|| format!("cannot open {name}"))?;
+    if is_fxpk {
+        if part == 1 {
+            let mut magic = [0u8; 4];
+            f.read_exact(&mut magic)?;
+            if &magic != b"FXPK" {
+                bail!("{name} is not a valid FXPK installer part.");
+            }
+        }
+        return Ok(());
+    }
     let mut head = vec![0u8; if part == 1 { 1 << 20 } else { 16 }];
     let n = f.read(&mut head)?;
     let head = &head[..n];
@@ -142,10 +193,10 @@ pub fn stage_installer_volumes(src: &Path, stash: &Path, progress: &Progress) ->
     let total: u64 = (1..=INSTALLER_VOLUMES)
         .map(|i| find_installer_volume(src, i).and_then(|p| std::fs::metadata(&p).ok().map(|m| m.len())).unwrap_or(0))
         .sum();
-    progress.begin("Preparing installer files", total);
+    progress.begin(BaseStep::Download, "Preparing installer files", total);
     let mut done = 0u64;
     for i in 1..=INSTALLER_VOLUMES {
-        let name = installer_volume_name(i);
+        let name = volume_name_for_dir(src, i);
         let from = find_installer_volume(src, i).with_context(|| format!("missing {name} under {}", src.display()))?;
         let dest = stash.join(&name);
         installer_volume_ok(&from, i)?;
@@ -199,13 +250,88 @@ pub fn remove_installer_volumes(dir: &Path) -> Result<()> {
 /// All five volumes in one folder, each readable and large enough to unpack.
 pub fn validate_installer_dir(dir: &Path) -> Result<()> {
     for i in 1..=INSTALLER_VOLUMES {
-        let want = installer_volume_name(i);
+        let want = volume_name_for_dir(dir, i);
         let Some(path) = find_installer_volume(dir, i) else {
             bail!("missing {want}{}", missing_volume_hint(dir, &want));
         };
         installer_volume_ok(&path, i)?;
     }
     Ok(())
+}
+
+/// Returns ordered `FFXI_US.p01`..`pNN` part paths when `source` is an `FXPK` part or a folder holding them.
+fn fxpk_parts(source: &Path) -> Option<Vec<PathBuf>> {
+    let first = if source.is_dir() {
+        let p = source.join("FFXI_US.p01");
+        p.is_file().then_some(p)?
+    } else if source.is_file() {
+        let ext = source.extension()?.to_str()?;
+        if !ext.eq_ignore_ascii_case("p01") {
+            return None;
+        }
+        source.to_path_buf()
+    } else {
+        return None;
+    };
+    let stem = first.file_stem()?.to_string_lossy().into_owned();
+    let dir = first.parent()?.to_path_buf();
+    let mut parts = vec![first];
+    for idx in 2..=99 {
+        let next = dir.join(format!("{stem}.p{idx:02}"));
+        if !next.is_file() {
+            break;
+        }
+        parts.push(next);
+    }
+    Some(parts)
+}
+
+/// Sequential reader over split `FXPK` part files.
+struct ChainFiles {
+    paths: Vec<PathBuf>,
+    idx: usize,
+    cur: Option<std::fs::File>,
+}
+
+impl ChainFiles {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths, idx: 0, cur: None }
+    }
+}
+
+impl std::io::Read for ChainFiles {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cur.is_none() {
+                let Some(path) = self.paths.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.cur = Some(std::fs::File::open(path)?);
+                self.idx += 1;
+            }
+            let n = self.cur.as_mut().unwrap().read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.cur = None;
+        }
+    }
+}
+
+/// Unpacks wanted entries from split `FXPK` (`lzms-block` + TAR) installer parts into `staging`.
+fn unpack_fxpk(
+    parts: &[PathBuf],
+    staging: &Path,
+    progress: &Progress,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<PathBuf> {
+    let total: u64 = parts.iter().filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len())).sum();
+    progress.begin(BaseStep::Unpack, "Unpacking installer archive", total);
+    std::fs::create_dir_all(staging)?;
+    let reader = std::io::BufReader::new(ChainFiles::new(parts.to_vec()));
+    let fxpk = fxpk::FxpkReader::new(reader)?;
+    fxpk::extract_tar(fxpk, staging, progress, wanted)?;
+    Ok(staging.to_path_buf())
 }
 
 /// Extracts the wanted files from the multi-volume RAR self-extractor; the package folder they land in.
@@ -220,29 +346,35 @@ fn unpack_rar(
     }
     let first_volume = std::fs::canonicalize(first_volume).unwrap_or_else(|_| first_volume.to_path_buf());
     let mut total = 0;
-    let mut listing = unrar::Archive::new(&first_volume)
+    let listing = unrar::Archive::new(&first_volume)
         .open_for_listing()
         .with_context(|| format!("opening RAR archive at {}", first_volume.display()))?;
-    while let Some(Ok(entry)) = listing.next() {
+    for item in listing {
+        let entry = item.with_context(|| format!("listing RAR archive at {}", first_volume.display()))?;
         if entry.is_file() && wanted(&entry.filename) && !entry.is_split_before() {
             total += entry.unpacked_size;
         }
     }
-    progress.begin("Unpacking installer archive", total);
+    progress.begin(BaseStep::Unpack, "Unpacking installer archive", total);
 
     std::fs::create_dir_all(staging)?;
-    let mut archive = unrar::Archive::new(&first_volume).open_for_processing()?;
-    while let Some(header) = archive.read_header()? {
+    let mut archive = unrar::Archive::new(&first_volume)
+        .open_for_processing()
+        .with_context(|| format!("opening RAR archive at {} for extraction", first_volume.display()))?;
+    while let Some(header) =
+        archive.read_header().with_context(|| format!("reading RAR header from {}", first_volume.display()))?
+    {
         let entry = header.entry();
         archive = if entry.is_file() && wanted(&entry.filename) {
             let (name, size) = (entry.filename.clone(), entry.unpacked_size);
             log::info!("unpacking {}", name.display());
             *progress.phase.locked() = format!("Unpacking {}", name.file_name().unwrap_or_default().to_string_lossy());
-            let next = header.extract_with_base(staging)?;
+            let next = header.extract_with_base(staging).with_context(|| format!("unpacking {}", name.display()))?;
             progress.done.fetch_add(size, Ordering::Relaxed);
             next
         } else {
-            header.skip()?
+            let name = entry.filename.clone();
+            header.skip().with_context(|| format!("skipping {}", name.display()))?
         };
     }
     Ok(staging.join(PACKAGE_DIR))
@@ -253,7 +385,8 @@ fn unpack_rar(
 pub fn copy_name_dic(msi: &Path, game_dir: &Path, verify: bool) -> Result<PathBuf> {
     let (db, mut pkg) = Database::open(msi)?;
     // The row the viewer installs into its data\dic folder, as install() picks rows.
-    let resolver = DirResolver::new(&db, HashMap::from([("INSTALLDIR".to_string(), String::new())]));
+    // The "PlayOnline" folder.
+    let resolver = DirResolver::new(&db, root_of(&db, &["INSTALLDIR", "POL_BASE_DIR"]));
     let row = db
         .files
         .iter()
@@ -292,6 +425,12 @@ pub fn install_name_dic(source: &Path, game_dir: &Path, staging: &Path, progress
     if let Some(msi) = direct {
         return copy_name_dic(&msi, game_dir, true);
     }
+    if let Some(parts) = fxpk_parts(source) {
+        let root = unpack_fxpk(&parts, staging, progress, |name| name == Path::new(POL_MSI))?;
+        let copied = copy_name_dic(&root.join(POL_MSI), game_dir, true);
+        std::fs::remove_dir_all(staging).ok();
+        return copied;
+    }
     if !source.is_file() {
         bail!("{} is neither the installer, an extracted copy of it, nor {POL_MSI}", source.display());
     }
@@ -305,6 +444,16 @@ pub fn install_name_dic(source: &Path, game_dir: &Path, staging: &Path, progress
 pub fn install(opts: &Options, progress: Arc<Progress>) -> Result<()> {
     let (root, unpacked) = match package_root(&opts.source) {
         Some(root) => (root, false),
+        None if fxpk_parts(&opts.source).is_some() => {
+            let parts = fxpk_parts(&opts.source).unwrap();
+            let root = unpack_fxpk(&parts, &opts.staging, &progress, |name| {
+                name.starts_with("FINAL_FANTASY_XI") || name == Path::new(POL_MSI)
+            })?;
+            if !root.join(FFXI_MSI).is_file() {
+                bail!("archive did not contain {FFXI_MSI}");
+            }
+            (root, true)
+        }
         None if opts.source.is_file() => {
             let (game, pol) = (Path::new(PACKAGE_DIR).join("FINAL_FANTASY_XI"), Path::new(PACKAGE_DIR).join(POL_MSI));
             let root =
@@ -319,8 +468,8 @@ pub fn install(opts: &Options, progress: Arc<Progress>) -> Result<()> {
 
     let (db, _) = Database::open(&root.join(FFXI_MSI))?;
     let install_root = opts.game_dir.join("FINAL FANTASY XI");
-    // Map DIR_FF11 to "" so every path it resolves is relative to the game folder.
-    let resolver = DirResolver::new(&db, HashMap::from([("DIR_FF11".to_string(), String::new())]));
+    // The game folder's row maps to "", so every path it resolves is relative to the game folder.
+    let resolver = DirResolver::new(&db, root_of(&db, &["DIR_FF11", "INSTALLFOLDER"]));
 
     let mut targets: HashMap<String, (PathBuf, u64)> = HashMap::new();
     for file in &db.files {
@@ -341,39 +490,36 @@ pub fn install(opts: &Options, progress: Arc<Progress>) -> Result<()> {
     // (crate::patch::forget_applied), since it no longer describes the folder, so the next update reads every file. An
     // install that fails before writing any (a bad cabinet) leaves the folder's version as it was.
     let forgot: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
-    progress.begin(format!("Installing {} files", targets.len()), total);
+    progress.begin(BaseStep::Install, format!("Installing {} files", targets.len()), total);
 
     let cab_dir = root.join("FINAL_FANTASY_XI");
-    let results: Vec<Result<Vec<cabx::Extracted>>> = std::thread::scope(|s| {
-        let handles: Vec<_> = db
-            .media
-            .iter()
-            .map(|media| {
-                let (targets, progress, cab) = (&targets, &progress, cab_dir.join(&media.cabinet));
-                let (forgot, install_root) = (&forgot, &install_root);
-                s.spawn(move || {
-                    let file = std::fs::File::open(&cab).with_context(|| format!("opening {}", cab.display()))?;
-                    cabx::extract_all_with(
-                        file,
-                        |name| targets.get(name).map(|(p, _)| p.clone()),
-                        || {
-                            forgot
-                                .get_or_init(|| {
-                                    crate::patch::forget_applied(install_root).map_err(|e| format!("{e:#}"))
-                                })
-                                .clone()
-                                .map_err(|e| anyhow!("dropping the applied version: {e}"))
-                        },
-                        |n| {
-                            progress.done.fetch_add(n, Ordering::Relaxed);
-                        },
-                    )
-                    .with_context(|| format!("extracting {}", cab.display()))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("extract thread panicked")))).collect()
-    });
+    let extract_one = |media: &crate::msi_db::Media| -> Result<Vec<cabx::Extracted>> {
+        let cab = cab_dir.join(&media.cabinet);
+        let file = std::fs::File::open(&cab).with_context(|| format!("opening {}", cab.display()))?;
+        cabx::extract_all_with(
+            file,
+            |name| targets.get(name).map(|(p, _)| p.clone()),
+            || {
+                forgot
+                    .get_or_init(|| crate::patch::forget_applied(&install_root).map_err(|e| format!("{e:#}")))
+                    .clone()
+                    .map_err(|e| anyhow!("dropping the applied version: {e}"))
+            },
+            |n| {
+                progress.done.fetch_add(n, Ordering::Relaxed);
+            },
+        )
+        .with_context(|| format!("extracting {}", cab.display()))
+    };
+    let results: Vec<Result<Vec<cabx::Extracted>>> = if cfg!(target_os = "android") {
+        // Android shared storage goes through MediaProvider FUSE; sequential cabinet extraction avoids FUSE contention.
+        db.media.iter().map(extract_one).collect()
+    } else {
+        std::thread::scope(|s| {
+            let handles: Vec<_> = db.media.iter().map(|media| s.spawn(|| extract_one(media))).collect();
+            handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("extract thread panicked")))).collect()
+        })
+    };
 
     if let Some(Err(e)) = forgot.get() {
         bail!("dropping the applied version: {e}");
@@ -413,6 +559,21 @@ pub fn install(opts: &Options, progress: Arc<Progress>) -> Result<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn opens_rar_by_absolute_installer_path() -> Result<()> {
+        // A valid empty RAR4 (marker, main header and end block), independent of game files.
+        let rar = b"Rar!\x1a\x07\x00\xcf\x90\x73\x00\x00\x0d\x00\x00\x00\x00\x00\x00\x00\xc4\x3d\x7b\x00\x40\x07\x00";
+        let dir = std::env::temp_dir().join(format!("vana rar-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join(installer_volume_name(1));
+        std::fs::write(&path, rar)?;
+        let path = std::fs::canonicalize(path)?;
+        let result = unrar::Archive::new(&path).open_for_listing().map(|mut entries| entries.next().is_none());
+        std::fs::remove_dir_all(dir)?;
+        assert!(result?);
+        Ok(())
+    }
 
     fn fake_volume(path: &Path, part: usize) {
         let mut f = std::fs::File::create(path).unwrap();

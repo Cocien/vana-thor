@@ -107,9 +107,10 @@ impl ThemeFile {
             ok
         });
         self.sizes.retain(|k, v| {
-            let ok = (6.0..=64.0).contains(v);
+            let (min, max) = SIZES.iter().find(|s| s.0 == k).map_or((6.0, 64.0), |s| (s.2, s.3));
+            let ok = (min..=max).contains(v);
             if !ok {
-                warn(k, v, "not 6 .. 64");
+                warn(k, v, &format!("not {min} .. {max}"));
             }
             ok
         });
@@ -185,6 +186,25 @@ pub struct Look {
     pub window: usize,
 }
 
+/// The sizes a theme's `[sizes]` names, and a mod may set over it (ui.skin.metric): name, the standard value, and
+/// the least and most. `ui`, `title` and `small` are the point sizes of body text, titles and small print; `pad` is
+/// the room between a window's frame and its contents, as a share of the standard room; `rows` every list row's,
+/// button's and tab's height as a share of the one its window was drawn for, and `target` the least height of
+/// anything pressed, in the interface's points (0: none). A touch screen's layout gives rows of 1.5 and a target of
+/// 44, the least a finger hits surely. Ours, not retail's.
+pub const SIZES: [(&str, f32, f32, f32); 6] = [
+    ("ui", 16.0, 6.0, 64.0),
+    ("title", 18.0, 6.0, 64.0),
+    ("small", 14.5, 6.0, 64.0),
+    ("pad", 1.0, 0.0, 3.0),
+    ("rows", if cfg!(target_os = "android") { 1.2 } else { 1.0 }, 0.6, 2.0),
+    ("target", if cfg!(target_os = "android") { 40.0 } else { 0.0 }, 0.0, 64.0),
+];
+
+/// The standard room between a window's frame and its contents, and a window's with a grip under them.
+const MARGIN: egui::Margin = egui::Margin { left: 22, right: 22, top: 16, bottom: 18 };
+const ROOM_MARGIN: egui::Margin = egui::Margin { bottom: 26, ..MARGIN };
+
 pub struct Theme {
     pub name: String,
     colors: HashMap<String, Color32>,
@@ -194,6 +214,18 @@ pub struct Theme {
     pub ui: f32,
     pub title: f32,
     pub small: f32,
+    /// The room inside a window's frame, as a share of the standard room.
+    pub pad: f32,
+    /// Rows' and controls' heights as a share of their windows' (`Theme::row`), and the least height of anything
+    /// pressed (`Theme::control`).
+    pub rows: f32,
+    pub target: f32,
+    /// Whether a finger is what points now (`Theme::touch`).
+    finger: std::cell::Cell<bool>,
+    /// The theme's own sizes (`SIZES` order), under the mods' (ui.skin.metric).
+    own: [f32; 6],
+    /// The sizes mods set, by name.
+    metrics: HashMap<String, f32>,
     pub look: Look,
     /// Faces by role (body, title, label, name, mono): a bundled face's name or a font file's path.
     pub fonts: HashMap<String, String>,
@@ -368,6 +400,12 @@ impl Theme {
             ui: size("ui", 16.0),
             title: size("title", 18.0),
             small: size("small", 14.5),
+            pad: size("pad", 1.0),
+            rows: size("rows", SIZES[4].1),
+            target: size("target", SIZES[5].1),
+            finger: Default::default(),
+            own: SIZES.map(|(k, d, ..)| size(k, d)),
+            metrics: HashMap::new(),
             look,
             fonts: f.fonts,
             sprites: f.sprites.into_iter().map(|(k, v)| (k, PathBuf::from(v))).collect(),
@@ -382,8 +420,81 @@ impl Theme {
     }
 
     /// The mods' colours from the theme before this one.
-    pub fn carry_skin(&self, from: &Theme) {
+    pub fn carry_skin(&mut self, from: &Theme) {
         *self.skin.borrow_mut() = from.skin.borrow().clone();
+        self.set_metrics(&from.metrics);
+        self.finger.set(from.finger.get());
+    }
+
+    /// The sizes mods set (ui.skin.metric) over the theme's: every size not named is the theme's again, and one out
+    /// of its range is brought into it.
+    pub fn set_metrics(&mut self, set: &HashMap<String, f32>) {
+        self.metrics = set.clone();
+        for ((name, _, min, max), own) in SIZES.iter().zip(self.own) {
+            let v = set.get(*name).map_or(own, |v| v.clamp(*min, *max));
+            match *name {
+                "ui" => self.ui = v,
+                "title" => self.title = v,
+                "small" => self.small = v,
+                "pad" => self.pad = v,
+                "rows" => self.rows = v,
+                _ => self.target = v,
+            }
+        }
+    }
+
+    /// Mobile minimums survive legacy themes and mod metrics. Larger user sizes stay.
+    pub(super) fn mobile_readability(&mut self) -> bool {
+        if !cfg!(target_os = "android") {
+            return false;
+        }
+        let old = (self.ui, self.title, self.small, self.rows, self.target, self.pad);
+        self.ui = self.ui.max(24.0);
+        self.title = self.title.max(28.0);
+        self.small = self.small.max(22.0);
+        self.rows = self.rows.max(1.55);
+        self.target = self.target.max(48.0);
+        self.pad = self.pad.min(0.80);
+        old != (self.ui, self.title, self.small, self.rows, self.target, self.pad)
+    }
+
+    /// Whether a finger is what points now, as the client last saw (modern/mod.rs `ui`): a touch, and not a mouse
+    /// button since. Not a setting and not a theme's: it is what the pointer is.
+    pub fn set_finger(&self, on: bool) {
+        self.finger.set(on);
+    }
+
+    /// Whether a finger points: its drag scrolls a list as a wheel does, and its tap on a status icon shows what the
+    /// icon is. The sizes are a separate matter, the theme's and the mods' (`rows`, `target`).
+    pub fn touch(&self) -> bool {
+        self.finger.get()
+    }
+
+    /// A row's, button's or tab's height from the `h` its window was drawn for: `h` itself with `rows` 1 and no
+    /// `target`. A thin row (a bar, a rule) is at most doubled by the target.
+    pub fn row(&self, h: f32) -> f32 {
+        (h * self.rows).max(self.target.min(h * 2.0))
+    }
+
+    /// A small control's height (a chip, a tab, a stepper's arrow) from its `h`: the `target` at least, and no
+    /// taller, so a strip of them does not grow as the rows do. `h` itself with no target.
+    pub fn control(&self, h: f32) -> f32 {
+        h.max(self.target)
+    }
+
+    /// The room between a window's frame and its contents (`pad` of the standard room).
+    pub fn margin(&self) -> egui::Margin {
+        self.padded(MARGIN)
+    }
+
+    /// `margin` for a window with a grip under its contents (the chat window).
+    pub fn room_margin(&self) -> egui::Margin {
+        self.padded(ROOM_MARGIN)
+    }
+
+    fn padded(&self, m: egui::Margin) -> egui::Margin {
+        let k = |v: i8| (v as f32 * self.pad).round() as i8;
+        egui::Margin { left: k(m.left), right: k(m.right), top: k(m.top), bottom: k(m.bottom) }
     }
 
     /// The colours mods set, in place of the palette's.
@@ -406,12 +517,51 @@ impl Theme {
         v
     }
 
-    /// egui's zoom: the window height in pixels against 1080 times the size setting (percent), clamped to 0.25 .. 3.
-    /// egui multiplies in the monitor's scale, so a 200% panel draws the interface twice as large. 0.25 (vana-thor
-    /// 0.3.10's floor; upstream's is 0.4) is Interface Size 25% on a 1080-line screen, so the row's small stops still
-    /// change the size on the Thor.
-    pub fn zoom(&self, height_px: f32, scale: u32) -> f32 {
-        (height_px / 1080.0 * scale as f32 / 100.0).clamp(0.25, 3.0)
+    /// egui's zoom: the window's shorter side in pixels against 1080 times the size setting (percent), clamped to
+    /// 0.4 .. 3. The shorter side is the height of any window wider than tall; a window taller than wide (a screen
+    /// turned upright) goes by its width, so the interface keeps its size when the screen turns and its 1080-line
+    /// design is not laid across a width narrower than that.
+    /// egui multiplies in the monitor's scale, so a 200% panel draws the interface twice as large.
+    pub fn zoom(&self, window: [u32; 2], scale: u32) -> f32 {
+        (window[0].min(window[1]) as f32 / 1080.0 * scale as f32 / 100.0).clamp(0.4, 3.0)
+    }
+
+    /// Android's UI scale uses physical screen dimensions, not desktop DPI multiplied in twice.
+    /// The full viewport is used even when the keyboard reduces the safe content rectangle.
+    pub(super) fn zoom_for_view(&self, ctx: &egui::Context, window: [u32; 2], scale: u32) -> f32 {
+        if cfg!(target_os = "android") {
+            let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.01);
+            let viewport = ctx.viewport_rect().size() * ctx.pixels_per_point();
+            let short = viewport.x.min(viewport.y);
+            mobile_zoom(if short > 1.0 { short } else { window[0].min(window[1]) as f32 }, native, scale)
+        } else {
+            self.zoom(window, scale)
+        }
+    }
+}
+
+fn mobile_zoom(short_px: f32, native: f32, scale: u32) -> f32 {
+    // At 60%, body text occupies about 3% of the short screen side. The setting is
+    // relative to this phone baseline; changing device density cannot shrink the type.
+    let physical = (short_px.max(1.0) / 720.0) * 0.90 * (scale as f32 / 60.0);
+    physical / native.max(0.01)
+}
+
+#[cfg(test)]
+mod mobile_readability_tests {
+    use super::mobile_zoom;
+
+    #[test]
+    fn android_physical_font_size_is_independent_of_density() {
+        for short in [288.0, 480.0, 691.0, 1080.0, 1440.0] {
+            for density in [1.0, 1.5, 2.0, 3.0, 4.0] {
+                let px = mobile_zoom(short, density, 60) * density * 24.0;
+                assert!((px / short - 0.03).abs() < 0.0001);
+                assert!(mobile_zoom(short, density, 80) > mobile_zoom(short, density, 60));
+            }
+        }
+        let px = mobile_zoom(691.0, 3.0, 60) * 3.0 * 24.0;
+        assert!((20.0..=22.0).contains(&px));
     }
 }
 
@@ -1017,6 +1167,64 @@ mod tests {
             use skrifa::MetadataProvider;
             assert!(sym.charmap().map(c).is_some(), "{SYMBOLS} lacks {c}");
         }
+    }
+
+    /// A theme's `[sizes]` stand under a mod's (ui.skin.metric), kept in their ranges, and come back with no mod's;
+    /// a theme switch keeps the mod's.
+    #[test]
+    fn sizes_from_the_theme_then_the_mods() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let dir = target.join(format!("vana-sizes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Roomy.toml"), "[sizes]\nsmall = 13\npad = 2\n").unwrap();
+        std::fs::write(dir.join("Over.toml"), "[sizes]\npad = 5\n").unwrap();
+        let mut t = Theme::named_in(&dir, "Roomy");
+        let over = Theme::named_in(&dir, "Over");
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!((over.pad, over.problems.len()), (1.0, 1), "{:?}", over.problems);
+        let b = Theme::load();
+        assert_eq!(
+            (b.ui, b.title, b.small, b.pad, b.margin().left, b.room_margin().bottom),
+            (16.0, 18.0, 14.5, 1.0, 22, 26)
+        );
+        assert_eq!((t.small, t.pad, t.margin().left, t.margin().top), (13.0, 2.0, 44, 32));
+        t.set_metrics(&HashMap::from([("ui".into(), 14.0), ("pad".into(), 0.5), ("small".into(), 99.0)]));
+        assert_eq!((t.ui, t.title, t.small), (14.0, 18.0, 64.0));
+        assert_eq!((t.margin().left, t.margin().top, t.room_margin().bottom), (11, 8, 13));
+        let mut b2 = Theme::load();
+        b2.carry_skin(&t);
+        assert_eq!((b2.ui, b2.pad), (14.0, 0.5));
+        t.set_metrics(&HashMap::new());
+        assert_eq!((t.ui, t.small, t.pad), (16.0, 13.0, 2.0));
+    }
+
+    /// With no `rows` or `target` every height is its window's own; a touch layout's rows are a finger tall, and a
+    /// thin row (a bar, a rule) is not blown up to one.
+    #[test]
+    fn rows_and_target_size_rows() {
+        let mut t = Theme::load();
+        for h in [20.0, 26.0, 28.0, 34.0, 60.0] {
+            assert_eq!((t.row(h), t.control(h)), (h, h));
+        }
+        t.set_metrics(&HashMap::from([("rows".into(), 1.5), ("target".into(), 44.0)]));
+        assert_eq!((t.row(28.0), t.row(34.0), t.row(60.0), t.row(8.0)), (44.0, 51.0, 90.0, 16.0));
+        assert_eq!((t.control(20.0), t.control(52.0)), (44.0, 52.0));
+        t.set_metrics(&HashMap::new());
+        assert_eq!(t.row(28.0), 28.0);
+        assert!(!t.touch());
+        t.set_finger(true);
+        assert!(t.touch());
+    }
+
+    /// A window wider than tall is zoomed by its height, as before; one turned upright by its width, so both ways of
+    /// holding a screen give the same size.
+    #[test]
+    fn zoom_goes_by_the_shorter_side() {
+        let t = Theme::load();
+        assert_eq!(t.zoom([1920, 1080], 100), 1.0);
+        assert_eq!(t.zoom([3840, 2160], 60), 1.2);
+        assert_eq!(t.zoom([2670, 1878], 100), t.zoom([1878, 2670], 100));
+        assert_eq!(t.zoom([1080, 1920], 100), 1.0);
     }
 
     /// The game UI's copy of a sprite is its 2x atlas cell.

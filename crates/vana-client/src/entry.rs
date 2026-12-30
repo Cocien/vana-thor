@@ -738,7 +738,8 @@ enum Cmd {
         /// Title rows with long notes: the Commands window on long target names, a target with a long name.
         #[arg(long)]
         titles: bool,
-        /// Edge windows held by the top edge under the top bar: one open, one folded.
+        /// Edge windows held by the top edge under the top bar (one open, one folded), and tab groups of them held by
+        /// the left and the right edges.
         #[arg(long)]
         top_edge: bool,
     },
@@ -1316,6 +1317,7 @@ fn run_catalogue(cmd: CatalogueCmd) -> Result<()> {
 
 fn login(cfg: &config::Config, creds: &Credentials) -> Result<net::lobby::Lobby> {
     use net::auth::{self, Command, Reply, Request};
+    cfg.require_native_login().map_err(anyhow::Error::msg)?;
     let req = Request { username: &creds.username, password: &creds.password, ..Default::default() };
     let Reply::LoggedIn { account_id, session_hash, lobby_key, .. } =
         auth::send(&cfg.server, cfg.auth_port, Command::Login, &req)?
@@ -2873,6 +2875,7 @@ pub fn entry() -> Result<()> {
         Cmd::AccountCreate { credentials, user } => {
             use net::auth::{self, Command, Request};
             let cfg = config::Config::load();
+            cfg.require_native_login().map_err(anyhow::Error::msg)?;
             let creds = Credentials { username: user, password: random_password()? };
             let req = Request { username: &creds.username, password: &creds.password, ..Default::default() };
             auth::send(&cfg.server, cfg.auth_port, Command::CreateAccount, &req)?;

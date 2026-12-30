@@ -32,6 +32,7 @@ dlss = ["dep:dlss_wgpu", "dep:uuid"]
 dev-tools = []
 
 [dependencies]
+vana-navigation = { path = "../vana-navigation" }
 anyhow = "1.0.104"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.7", features = ["derive"] }
@@ -94,12 +95,21 @@ rfd = "0.15"
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Time", "Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_Devices_HumanInterfaceDevice", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_Security", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(target_os = "android")'.dependencies.vana-touch-pad]
+path = "../vana-touch-pad"
+
+[dev-dependencies.vana-touch-pad]
+path = "../vana-touch-pad"
+
 [target."cfg(target_os = \"android\")".dependencies]
 # winit's NativeActivity glue (the patched winit also takes the controllers off its input queue).
 winit = { version = "0.30.13", features = ["android-native-activity"] }
 android_log-sys = "0.3"
 jni = "0.21"
 ndk-context = "0.1"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
+rustls-platform-verifier = "0.7.1"
+jni_verifier = { package = "jni", version = "0.22" }
 
 [target."cfg(target_os = \"linux\")".dependencies]
 # Keeps the screen awake while a controller plays (client/keepawake.rs); already in the tree through rfd.

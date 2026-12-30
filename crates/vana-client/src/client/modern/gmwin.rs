@@ -42,6 +42,11 @@ pub fn takes_keys(w: &World) -> bool {
     shown(w) && !super::super::window_over_actions(w) && w.prompt.is_none() && !super::super::event::active(w)
 }
 
+#[cfg(target_os = "android")]
+pub(in crate::client) fn editing_text(w: &World) -> bool {
+    takes_keys(w) && !w.typing && (w.gm.typing.is_some() || w.gm.find_typing)
+}
+
 /// Typed text, Backspace, Tab, Enter and Escape while the window is open. True when it took them.
 pub fn events(w: &mut World, events: &[egui::Event]) -> bool {
     if w.typing || !takes_keys(w) {

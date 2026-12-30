@@ -960,6 +960,13 @@ pub const FUNCS: &[Func] = &[
     },
     Func {
         ns: "input",
+        name: "on_touch",
+        doc: "Sees multi-touch finger events before the pointer/UI layer does: {id, kind = 'start' | 'move' | 'end' | 'cancel', x, y (window pixels), blocked}. Return true on start to claim that finger id until end/cancel (needs input.capture); unclaimed fingers continue as normal pointer input.",
+        params: &[("handler", "fun(e: vana.TouchEvent): boolean?", "")],
+        ret: "integer",
+    },
+    Func {
+        ns: "input",
         name: "pad",
         doc: "The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1); move_x, move_y, cam_x, cam_y (the movement and camera sticks as the player's button settings and dead zone give them to the game, -1..1, up positive, taken ones too), map {confirm, cancel, menu} (the button each is on, absent when on none).",
         params: &[],
@@ -975,8 +982,8 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "input",
         name: "off",
-        doc: "Removes a key, mouse or pad filter.",
-        params: &[("id", "integer", "what on_key / on_mouse / on_pad returned")],
+        doc: "Removes a key, mouse, pad or touch filter.",
+        params: &[("id", "integer", "what on_key / on_mouse / on_pad / on_touch returned")],
         ret: "",
     },
     Func {
@@ -2346,6 +2353,53 @@ pub const FUNCS: &[Func] = &[
         params: &[("key", "string", "")],
         ret: "any",
     },
+    Func {
+        ns: "input",
+        name: "pad_send",
+        doc: "Holds a controller button down for the game (down true) or lets it go. Needs input.capture.",
+        params: &[("button", "string", "a name as in input.pad().buttons"), ("down", "boolean", "")],
+        ret: "",
+    },
+    Func {
+        ns: "input",
+        name: "pad_press",
+        doc: "Taps a controller button for the game. Needs input.capture.",
+        params: &[("button", "string", "a name as in input.pad().buttons")],
+        ret: "",
+    },
+    Func {
+        ns: "nav",
+        name: "travel_speeds",
+        doc: "Current walking and mounted (chocobo) speeds in world units per second.",
+        params: &[],
+        ret: "number, number",
+    },
+    Func { ns: "nav", name: "cancel", doc: "Cancels any in-progress background route search.", params: &[], ret: "" },
+    Func {
+        ns: "nav",
+        name: "step",
+        doc: "Starts or polls the background terrain route search to one or more goal tables.",
+        params: &[
+            ("start", "table?", "{x, y, z}"),
+            ("goals", "table?", "array of {x, y, z, tolerance?}"),
+            ("rejoin", "boolean?", ""),
+        ],
+        ret: "boolean, table?",
+    },
+    Func {
+        ns: "nav",
+        name: "sub_area",
+        doc: "Current sub-area id in the active zone scene, if any.",
+        params: &[],
+        ret: "integer?",
+    },
+    Func {
+        ns: "nav",
+        name: "reaches",
+        doc: "Whether a straight walking check between two {x, y, z} points succeeds on the zone ground.",
+        params: &[("a", "table", "{x, y, z}"), ("b", "table", "{x, y, z}")],
+        ret: "boolean",
+    },
 ];
 
 pub const EVENTS: &[Event] = &[
@@ -2887,6 +2941,17 @@ pub const CLASSES: &[Class] = &[
             ("x", "integer", "window pixels"),
             ("y", "integer", "window pixels"),
             ("delta", "number?", ""),
+            ("blocked", "boolean", ""),
+        ],
+    },
+    Class {
+        name: "vana.TouchEvent",
+        doc: "A touch finger event as input.on_touch sees it.",
+        fields: &[
+            ("id", "integer", "finger id"),
+            ("kind", "'start'|'move'|'end'|'cancel'", ""),
+            ("x", "integer", "window pixels"),
+            ("y", "integer", "window pixels"),
             ("blocked", "boolean", ""),
         ],
     },

@@ -121,6 +121,15 @@ androidComponents {
     }
 }
 
+// The tracker client uses the Android verifier through JNI. Its AAR follows the
+// companion crate version, which differs from the Rust verifier's own version.
+def cargoLock = rootProject.file("../Cargo.lock").getText("UTF-8")
+def verifier = cargoLock =~ /(?m)^name = "rustls-platform-verifier-android"\s+version = "([^"]+)"/
+if (verifier.count != 1) {
+    throw new GradleException("Expected one rustls-platform-verifier-android version in Cargo.lock")
+}
+
 dependencies {
     implementation "androidx.core:core:1.13.1"
+    implementation "org.rustls:rustls-platform-verifier:${verifier[0][1]}"
 }

@@ -338,6 +338,15 @@ The in-game text is drawn with the game's own font, read from your FFXI files at
       is not available, and in source code comments of resulting package.
 ```
 
+## Icons (inherited from vana-client's Android branch)
+
+- The touch controls' drawer and Navigator use icons from [Lucide](https://github.com/lucide-icons/lucide), under the
+  ISC License (some from Feather, MIT). The text is in
+  `android/app/src/main/assets/licenses/lucide-icons.txt` and ships in the APK under `assets/licenses/`.
+- Navigator's transport icons come from [Material Design Icons](https://github.com/Templarian/MaterialDesign) 7.4.47,
+  under the Apache License 2.0 (`Apache-2.0.txt`). Details are in
+  `crates/vana-client/assets/navigator/transport-icons.txt`.
+
 ## Android libraries
 
 - **AndroidX Core** (`androidx.core:core`): Apache License 2.0, Copyright The Android Open Source Project.

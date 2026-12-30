@@ -11,7 +11,7 @@ export TMP="$TMPDIR"
 export TEMP="$TMPDIR"
 mkdir -p "$TMPDIR"
 
-STUB_DIR="$ROOT/release/android-link-stubs"
+STUB_DIR="release/android-link-stubs"
 NDK_PREBUILT="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt"
 NDK_HOST="$(ls -1 "$NDK_PREBUILT" 2>/dev/null | head -1 || true)"
 if [[ -z "$NDK_HOST" ]]; then
@@ -23,6 +23,7 @@ if [[ ! -x "$NDK_BIN/clang" ]]; then
   echo "NDK clang missing: $NDK_BIN/clang (set ANDROID_NDK_HOME to a full SDK NDK install)" >&2
   exit 1
 fi
+cd "$ROOT"
 if [[ ! -f "$STUB_DIR/libpthread.a" ]]; then
   "$NDK_BIN/aarch64-linux-android26-clang" -c -o "$STUB_DIR/pthread_stub.o" "$STUB_DIR/pthread_stub.c"
   "$NDK_BIN/llvm-ar" rcs "$STUB_DIR/libpthread.a" "$STUB_DIR/pthread_stub.o"
@@ -36,7 +37,6 @@ SYSROOT_LIB="$NDK_PREBUILT/$NDK_HOST/sysroot/usr/lib/aarch64-linux-android/26"
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-L$STUB_DIR -C link-arg=-L$SYSROOT_LIB -C link-arg=-lc++_shared"
 export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
 
-cd "$ROOT"
 unset CARGO_TARGET_DIR
 export ANDROID_NDK_HOME
 if ! rustup target list --installed | grep -q '^aarch64-linux-android$'; then

@@ -3,8 +3,13 @@
 //! wake-ups; what the mods asked for is applied after it.
 
 mod actions;
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod android_navigator;
 mod api;
 pub(super) mod audio;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod destinations;
 mod devices;
 mod docs;
 mod draw;
@@ -13,7 +18,10 @@ pub(super) mod input;
 mod ipc;
 pub(super) mod lobby;
 mod manifest;
+#[cfg(target_os = "android")]
+pub(super) mod mobile_picker;
 mod native;
+mod navigation;
 mod net;
 mod pattern;
 mod process;
@@ -691,6 +699,209 @@ fn read_json(path: &std::path::Path) -> serde_json::Value {
     std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(serde_json::Value::Null)
 }
 
+#[cfg(any(target_os = "android", test))]
+const TOUCH_CONTROLS_VERSION: &str = "1.8.5";
+
+#[cfg(any(target_os = "android", test))]
+const TOUCH_CONTROLS_FILES: [(&str, &str); 4] = [
+    ("mod.toml", include_str!("../../../assets/touch-controls/mod.toml")),
+    ("init.lua", include_str!("../../../assets/touch-controls/init.lua")),
+    ("src/keys.lua", include_str!("../../../assets/touch-controls/src/keys.lua")),
+    ("src/panel.lua", include_str!("../../../assets/touch-controls/src/panel.lua")),
+];
+
+#[cfg(any(target_os = "android", test))]
+const MOBILE_HOTBAR_VERSION: &str = "1.0.9";
+
+#[cfg(any(target_os = "android", test))]
+const MOBILE_UI_VERSION: &str = "0.1.49";
+
+#[cfg(any(target_os = "android", test))]
+const MOBILE_UI_FILES: [(&str, &str); 31] = [
+    ("mod.toml", include_str!("../../../assets/mobile-ui/mod.toml")),
+    ("init.lua", include_str!("../../../assets/mobile-ui/init.lua")),
+    ("data/status_duration.tsv", include_str!("../../../assets/mobile-ui/data/status_duration.tsv")),
+    ("data/status_flags.tsv", include_str!("../../../assets/mobile-ui/data/status_flags.tsv")),
+    ("modules/bags.lua", include_str!("../../../assets/mobile-ui/modules/bags.lua")),
+    ("modules/bags/categories.lua", include_str!("../../../assets/mobile-ui/modules/bags/categories.lua")),
+    ("modules/bags/match.lua", include_str!("../../../assets/mobile-ui/modules/bags/match.lua")),
+    ("modules/bags/organize.lua", include_str!("../../../assets/mobile-ui/modules/bags/organize.lua")),
+    ("modules/bags/rema_scan.lua", include_str!("../../../assets/mobile-ui/modules/bags/rema_scan.lua")),
+    ("modules/bags/style.lua", include_str!("../../../assets/mobile-ui/modules/bags/style.lua")),
+    ("modules/chat.lua", include_str!("../../../assets/mobile-ui/modules/chat.lua")),
+    ("modules/dock.lua", include_str!("../../../assets/mobile-ui/modules/dock.lua")),
+    ("modules/dock/opts.lua", include_str!("../../../assets/mobile-ui/modules/dock/opts.lua")),
+    ("modules/dock/scan.lua", include_str!("../../../assets/mobile-ui/modules/dock/scan.lua")),
+    ("modules/dock/style.lua", include_str!("../../../assets/mobile-ui/modules/dock/style.lua")),
+    ("modules/dock/util.lua", include_str!("../../../assets/mobile-ui/modules/dock/util.lua")),
+    ("modules/frame.lua", include_str!("../../../assets/mobile-ui/modules/frame.lua")),
+    ("modules/native_hide.lua", include_str!("../../../assets/mobile-ui/modules/native_hide.lua")),
+    ("modules/notify.lua", include_str!("../../../assets/mobile-ui/modules/notify.lua")),
+    ("modules/party.lua", include_str!("../../../assets/mobile-ui/modules/party.lua")),
+    ("modules/party/status.lua", include_str!("../../../assets/mobile-ui/modules/party/status.lua")),
+    ("modules/party/style.lua", include_str!("../../../assets/mobile-ui/modules/party/style.lua")),
+    ("modules/status_packets.lua", include_str!("../../../assets/mobile-ui/modules/status_packets.lua")),
+    ("modules/targets.lua", include_str!("../../../assets/mobile-ui/modules/targets.lua")),
+    ("modules/targets/combat.lua", include_str!("../../../assets/mobile-ui/modules/targets/combat.lua")),
+    ("modules/targets/debuffs.lua", include_str!("../../../assets/mobile-ui/modules/targets/debuffs.lua")),
+    ("modules/targets/duration.lua", include_str!("../../../assets/mobile-ui/modules/targets/duration.lua")),
+    ("modules/targets/style.lua", include_str!("../../../assets/mobile-ui/modules/targets/style.lua")),
+    ("modules/where.lua", include_str!("../../../assets/mobile-ui/modules/where.lua")),
+    ("modules/where/netstat.lua", include_str!("../../../assets/mobile-ui/modules/where/netstat.lua")),
+    ("modules/where/style.lua", include_str!("../../../assets/mobile-ui/modules/where/style.lua")),
+];
+
+#[cfg(any(target_os = "android", test))]
+const MOBILE_HOTBAR_FILES: [(&str, &str); 22] = [
+    ("mod.toml", include_str!("../../../assets/mobile-hotbar/mod.toml")),
+    ("init.lua", include_str!("../../../assets/mobile-hotbar/init.lua")),
+    ("src/actions.lua", include_str!("../../../assets/mobile-hotbar/src/actions.lua")),
+    ("src/bar.lua", include_str!("../../../assets/mobile-hotbar/src/bar.lua")),
+    ("src/builder.lua", include_str!("../../../assets/mobile-hotbar/src/builder.lua")),
+    ("src/chooser.lua", include_str!("../../../assets/mobile-hotbar/src/chooser.lua")),
+    ("src/data.lua", include_str!("../../../assets/mobile-hotbar/src/data.lua")),
+    ("src/ghost.lua", include_str!("../../../assets/mobile-hotbar/src/ghost.lua")),
+    ("src/iconpick.lua", include_str!("../../../assets/mobile-hotbar/src/iconpick.lua")),
+    ("src/jobs.lua", include_str!("../../../assets/mobile-hotbar/src/jobs.lua")),
+    ("src/keys.lua", include_str!("../../../assets/mobile-hotbar/src/keys.lua")),
+    ("src/manager.lua", include_str!("../../../assets/mobile-hotbar/src/manager.lua")),
+    ("src/menu.lua", include_str!("../../../assets/mobile-hotbar/src/menu.lua")),
+    ("src/mode.lua", include_str!("../../../assets/mobile-hotbar/src/mode.lua")),
+    ("src/overlay.lua", include_str!("../../../assets/mobile-hotbar/src/overlay.lua")),
+    ("src/pad.lua", include_str!("../../../assets/mobile-hotbar/src/pad.lua")),
+    ("src/runner.lua", include_str!("../../../assets/mobile-hotbar/src/runner.lua")),
+    ("src/slotview.lua", include_str!("../../../assets/mobile-hotbar/src/slotview.lua")),
+    ("src/stock.lua", include_str!("../../../assets/mobile-hotbar/src/stock.lua")),
+    ("src/subjob.lua", include_str!("../../../assets/mobile-hotbar/src/subjob.lua")),
+    ("src/tiledrag.lua", include_str!("../../../assets/mobile-hotbar/src/tiledrag.lua")),
+    ("src/tooltip.lua", include_str!("../../../assets/mobile-hotbar/src/tooltip.lua")),
+];
+
+/// Installs, enables, and grants permissions for a bundled Android mod on first run,
+/// and auto-upgrades an older installed copy when a newer version is bundled.
+/// Returns `true` when `cfg.mods` was updated.
+#[cfg(any(target_os = "android", test))]
+fn ensure_bundled_mod(
+    id: &str,
+    version: &str,
+    files: &[(&str, &str)],
+    perms: &[&str],
+    mods_root: &Path,
+    data_root: &Path,
+    cfg: &mut crate::config::Config,
+) -> bool {
+    let dir = mods_root.join(id);
+    if dir.join("mod.toml").is_file()
+        && let Ok(existing) = manifest::read(&dir)
+        && !crate::client::updater::newer(version, &existing.version)
+    {
+        return false;
+    }
+    for (rel, content) in files {
+        let dest = dir.join(rel);
+        if let Some(parent) = dest.parent()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            log::warn!("{id} mkdir {}: {e}", parent.display());
+            return false;
+        }
+        if let Err(e) = std::fs::write(&dest, content) {
+            log::warn!("{id} write {}: {e}", dest.display());
+            return false;
+        }
+    }
+    // Mark as installed from the default secondary (server) catalogue so updates track it cleanly.
+    let _ = std::fs::write(dir.join(".catalogue"), version);
+    let _ = std::fs::write(dir.join(".catalogue-source"), "server");
+    let _ = std::fs::write(dir.join(".catalogue-list"), crate::config::DEFAULT_ANDROID_SERVER_CATALOGUE);
+    let grants_path = data_root.join("grants.json");
+    let mut g = match read_json(&grants_path) {
+        serde_json::Value::Object(o) => o,
+        _ => serde_json::Map::new(),
+    };
+    let entry = g.entry(id.to_string()).or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if let serde_json::Value::Array(list) = entry {
+        for &perm in perms {
+            if !list.iter().any(|v| v.as_str() == Some(perm)) {
+                list.push(serde_json::Value::String(perm.into()));
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(data_root);
+    if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::Value::Object(g)) {
+        let _ = std::fs::write(&grants_path, bytes);
+    }
+    if cfg.mods.iter().all(|r| r.name != id) {
+        cfg.mods.push(crate::config::ModRef::new(id, true));
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+fn ensure_touch_controls(mods_root: &Path, data_root: &Path, cfg: &mut crate::config::Config) -> bool {
+    ensure_bundled_mod(
+        "touch-controls",
+        TOUCH_CONTROLS_VERSION,
+        &TOUCH_CONTROLS_FILES,
+        &["input.capture", "ui.native"],
+        mods_root,
+        data_root,
+        cfg,
+    )
+}
+
+#[cfg(test)]
+fn ensure_mobile_hotbar(mods_root: &Path, data_root: &Path, cfg: &mut crate::config::Config) -> bool {
+    ensure_bundled_mod(
+        "mobile-hotbar",
+        MOBILE_HOTBAR_VERSION,
+        &MOBILE_HOTBAR_FILES,
+        &["actions", "automation", "input.capture", "ui.native"],
+        mods_root,
+        data_root,
+        cfg,
+    )
+}
+
+#[cfg(any(target_os = "android", test))]
+fn ensure_mobile_ui(mods_root: &Path, data_root: &Path, cfg: &mut crate::config::Config) -> bool {
+    ensure_bundled_mod(
+        "mobile-ui",
+        MOBILE_UI_VERSION,
+        &MOBILE_UI_FILES,
+        &["ui.native", "actions", "automation", "input.capture", "packets.read", "mods"],
+        mods_root,
+        data_root,
+        cfg,
+    )
+}
+
+/// vana-thor: upstream installs, enables and grants the bundled mobile-ui mod on every Android start. Here a mod is
+/// installed, enabled and granted by the player only.
+#[cfg(target_os = "android")]
+const INSTALL_MOBILE_UI: bool = false;
+
+#[cfg(target_os = "android")]
+pub(in crate::client) fn ensure_android_defaults(cfg: &mut crate::config::Config) {
+    if !INSTALL_MOBILE_UI {
+        return;
+    }
+    let changed = ensure_mobile_ui(&mods_dir(), &data_dir(), cfg);
+    if changed {
+        let _ = cfg.save();
+    }
+}
+
+#[cfg(target_os = "android")]
+fn ensure_android_defaults_from_disk() {
+    if !INSTALL_MOBILE_UI {
+        return;
+    }
+    let mut cfg = crate::config::Config::load();
+    ensure_android_defaults(&mut cfg);
+}
+
 impl Host {
     /// A client event for the mods (delivered in the next mod phase).
     pub fn raise(&mut self, name: &'static str, args: Vec<serde_json::Value>) {
@@ -944,6 +1155,8 @@ impl Host {
         vm.st.borrow_mut().gone = true;
         // The keys it held for the game come up.
         let held = std::mem::take(&mut vm.st.borrow_mut().keys_down);
+        vm.st.borrow_mut().pad_buttons_down.clear();
+        vm.st.borrow_mut().pad_presses.clear();
         self.synth.extend(held.into_iter().map(|key| input::Synth {
             key,
             down: Some(false),
@@ -962,6 +1175,8 @@ impl Host {
         self.lobby.borrow_mut().screen = "world";
         // The list as saved: the app's copy (follow_scope's) differs only between a change and its save, and a scope
         // or switch change is saved at once.
+        #[cfg(target_os = "android")]
+        ensure_android_defaults_from_disk();
         let cfg = crate::config::Config::load();
         let root = mods_dir();
         install_stubs(root.clone());
@@ -1007,6 +1222,8 @@ impl Host {
     /// Before login: the enabled mods whose manifest asks for the lobby (`lobby = true`).
     fn start_lobby(&mut self) {
         self.lobby_started = true;
+        #[cfg(target_os = "android")]
+        ensure_android_defaults_from_disk();
         let cfg = crate::config::Config::load();
         let root = mods_dir();
         for r in cfg.mods.iter().filter(|r| r.enabled) {
@@ -2465,6 +2682,7 @@ fn install_stubs(root: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod navigator;
 
     /// The item events diff the bags only when the inventory changed; an unchanged inventory shares the last copy.
     #[test]
@@ -2498,6 +2716,7 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| p.join("mod.toml").is_file())
             .collect();
+        dirs.push(root.with_file_name("navigator"));
         dirs.sort();
         dirs
     }
@@ -4205,8 +4424,9 @@ impl Host {
             for (name, lua, f, st) in &list {
                 // A loot line is stored with a high byte so the companion can move it. Mods still see no mode,
                 // which is what these prints had before that tag.
-                let game_mode = (mode != NO_MODE && mode != super::combat::BATTLE_MODE && !super::combat::is_loot(mode))
-                    .then_some(mode as u8);
+                let game_mode =
+                    (mode != NO_MODE && mode != super::combat::BATTLE_MODE && !super::combat::is_loot(mode))
+                        .then_some(mode as u8);
                 st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
                 let r = f.call::<mlua::MultiValue>((text.as_str(), game_mode, is_battle(mode)));
                 st.borrow_mut().deadline = None;
@@ -5850,6 +6070,8 @@ mod stub_tests {
 pub(super) fn installed(
     at: Option<&(String, Option<String>)>,
 ) -> Vec<(String, String, String, bool, bool, Vec<String>)> {
+    #[cfg(target_os = "android")]
+    ensure_android_defaults_from_disk();
     let cfg = crate::config::Config::load();
     let (c, j) = at.map_or((None, None), |(c, j)| (Some(c.as_str()), j.as_deref()));
     let enabled = |id: &str, bundled: bool| {
@@ -6102,5 +6324,110 @@ impl Host {
             | if fout { super::net::HOOK_OUT } else { 0 }
             | if last { super::net::HOOK_LAST } else { 0 };
         w.net.hooks.store(flags, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod touch_controls_default_tests {
+    use super::*;
+
+    #[test]
+    fn android_touch_controls_auto_installs_enables_and_grants() {
+        let root = std::env::temp_dir().join(format!("vana-touch-controls-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods_root = root.join("mods");
+        let data_root = root.join("mod-data");
+        let mut cfg = crate::config::Config::default();
+
+        assert!(ensure_touch_controls(&mods_root, &data_root, &mut cfg));
+        let mod_dir = mods_root.join("touch-controls");
+        let m = manifest::read(&mod_dir).expect("touch-controls manifest");
+        assert_eq!(m.id, "touch-controls");
+        assert!(mod_dir.join("init.lua").is_file());
+        assert!(mod_dir.join("src/keys.lua").is_file());
+        assert!(mod_dir.join("src/panel.lua").is_file());
+        assert_eq!(std::fs::read_to_string(mod_dir.join(".catalogue")).unwrap(), TOUCH_CONTROLS_VERSION);
+        assert_eq!(std::fs::read_to_string(mod_dir.join(".catalogue-source")).unwrap(), "server");
+        assert_eq!(
+            std::fs::read_to_string(mod_dir.join(".catalogue-list")).unwrap(),
+            crate::config::DEFAULT_ANDROID_SERVER_CATALOGUE
+        );
+        assert!(cfg.mods.iter().any(|r| r.name == "touch-controls" && r.enabled));
+
+        let grants_val = read_json(&data_root.join("grants.json"));
+        let granted = grants_val["touch-controls"].as_array().unwrap();
+        assert!(granted.iter().any(|v| v.as_str() == Some("input.capture")));
+        assert!(granted.iter().any(|v| v.as_str() == Some("ui.native")));
+
+        // User turning it off later is respected because the current version is already installed.
+        cfg.mods.iter_mut().find(|r| r.name == "touch-controls").unwrap().enabled = false;
+        assert!(!ensure_touch_controls(&mods_root, &data_root, &mut cfg));
+        assert!(!cfg.mods.iter().find(|r| r.name == "touch-controls").unwrap().enabled);
+
+        // Older installed version auto-upgrades in place without re-enabling if the user turned it off.
+        let old_manifest =
+            std::fs::read_to_string(mod_dir.join("mod.toml")).unwrap().replace(TOUCH_CONTROLS_VERSION, "1.7.0");
+        std::fs::write(mod_dir.join("mod.toml"), old_manifest).unwrap();
+        std::fs::write(mod_dir.join(".catalogue"), "1.7.0").unwrap();
+        assert!(!ensure_touch_controls(&mods_root, &data_root, &mut cfg));
+        assert_eq!(manifest::read(&mod_dir).unwrap().version, TOUCH_CONTROLS_VERSION);
+        assert_eq!(std::fs::read_to_string(mod_dir.join(".catalogue")).unwrap(), TOUCH_CONTROLS_VERSION);
+        assert!(!cfg.mods.iter().find(|r| r.name == "touch-controls").unwrap().enabled);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_mobile_hotbar_auto_installs_enables_and_grants() {
+        let root = std::env::temp_dir().join(format!("vana-mobile-hotbar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods_root = root.join("mods");
+        let data_root = root.join("mod-data");
+        let mut cfg = crate::config::Config::default();
+
+        assert!(ensure_mobile_hotbar(&mods_root, &data_root, &mut cfg));
+        let mod_dir = mods_root.join("mobile-hotbar");
+        let m = manifest::read(&mod_dir).expect("mobile-hotbar manifest");
+        assert_eq!(m.id, "mobile-hotbar");
+        assert_eq!(m.version, MOBILE_HOTBAR_VERSION);
+        assert!(mod_dir.join("init.lua").is_file());
+        assert!(mod_dir.join("src/pad.lua").is_file());
+        assert!(mod_dir.join("src/overlay.lua").is_file());
+        assert!(cfg.mods.iter().any(|r| r.name == "mobile-hotbar" && r.enabled));
+
+        let grants_val = read_json(&data_root.join("grants.json"));
+        let granted = grants_val["mobile-hotbar"].as_array().unwrap();
+        for perm in ["actions", "automation", "input.capture", "ui.native"] {
+            assert!(granted.iter().any(|v| v.as_str() == Some(perm)), "missing grant {perm}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_mobile_ui_auto_installs_enables_and_grants() {
+        let root = std::env::temp_dir().join(format!("vana-mobile-ui-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods_root = root.join("mods");
+        let data_root = root.join("mod-data");
+        let mut cfg = crate::config::Config::default();
+
+        assert!(ensure_mobile_ui(&mods_root, &data_root, &mut cfg));
+        let mod_dir = mods_root.join("mobile-ui");
+        let m = manifest::read(&mod_dir).expect("mobile-ui manifest");
+        assert_eq!(m.id, "mobile-ui");
+        assert_eq!(m.version, MOBILE_UI_VERSION);
+        assert!(mod_dir.join("init.lua").is_file());
+        assert!(mod_dir.join("modules/party.lua").is_file());
+        assert!(mod_dir.join("modules/chat.lua").is_file());
+        assert!(cfg.mods.iter().any(|r| r.name == "mobile-ui" && r.enabled));
+
+        let grants_val = read_json(&data_root.join("grants.json"));
+        let granted = grants_val["mobile-ui"].as_array().unwrap();
+        for perm in ["ui.native", "actions", "automation", "input.capture", "packets.read", "mods"] {
+            assert!(granted.iter().any(|v| v.as_str() == Some(perm)), "missing grant {perm}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

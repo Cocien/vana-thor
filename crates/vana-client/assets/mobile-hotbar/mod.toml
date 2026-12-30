@@ -1,0 +1,117 @@
+name = "Mobile Hotbar"
+version = "1.0.9"
+description = "Hotbars of multi-line macros with their actions' icons and recasts, loaded by main job and sub job; a macro library with a builder to drag macros from. Play with the keyboard's hotbars or the gamepad's crossbars (LT, RT or both with the d-pad, face buttons, L1 / R1 and L3 / R3), and switch between them with //hb mode. Gamepad mode needs input.capture (to take the triggers and buttons) and automation (a slot fires from a timer, since a pad filter cannot wait for a macro's waits)."
+authors = ["Arusiasotto"]
+permissions = ["actions", "automation", "input.capture", "ui.native"]
+
+[settings.on]
+type = "bool"
+default = true
+label = "Hotbars"
+help = "Shows the hotbars in an edge window and binds their keys, or in gamepad mode shows the crossbars and takes the controller's triggers, and with one held its d-pad, face buttons, bumpers and stick clicks. //hb opens the manager; //hb mode switches between the two."
+
+[settings.hide_stock]
+type = "bool"
+default = true
+label = "Hide Stock Macro Bar"
+help = "Hides the game's macro palette (the hotbars' or the crossbars') while Hotbars shows. Its Ctrl and Alt keys still run macros unless a bar uses them."
+
+[settings.mode]
+type = "enum"
+options = ["Hotbars", "Gamepad"]
+default = "Gamepad"
+label = "Mode"
+scope = "character"
+help = "Hotbars: the keyboard's bars. Gamepad: the controller's crossbars (hold LT, RT or both, then the d-pad, a face button, L1 / R1 or L3 / R3: three sets). //hb mode switches for the session."
+
+[settings.pad_detect]
+type = "bool"
+default = false
+label = "Detect Gamepad"
+help = "Switches to the crossbars when a controller is connected and back to the hotbars when it is gone. //hb mode still switches by hand until the controller comes or goes again."
+
+[settings.visible]
+type = "bool"
+default = true
+label = "Show Hotbars"
+help = "Draw the hotbars on screen. //hb show and //hb hide switch them for this session."
+
+[settings.display]
+type = "enum"
+options = ["Desktop", "Mobile"]
+default = "Mobile"
+label = "Display"
+help = "Desktop: the bars live in the dockable edge window. Mobile: the same slots as transparent HUD tiles on the screen (no canvas frame). Slot count and gamepad layout are unchanged."
+
+[settings.bars]
+type = "int"
+default = 3
+min = 1
+max = 3
+step = 1
+label = "Bars"
+help = "How many bars to show."
+
+[settings.slots]
+type = "int"
+default = 10
+min = 1
+max = 12
+step = 1
+label = "Slots per Bar"
+
+[settings.size]
+type = "int"
+default = 52
+min = 24
+max = 80
+step = 2
+label = "Slot Size"
+help = "Width and height of one slot."
+
+[settings.gap]
+type = "int"
+default = 4
+min = 0
+max = 16
+step = 1
+label = "Slot Gap"
+
+[settings.show_keys]
+type = "bool"
+default = true
+label = "Show Key Hints"
+help = "Show each slot's hotkey in its corner."
+
+[settings.pad_size]
+type = "int"
+default = 56
+min = 30
+max = 84
+step = 2
+label = "Crossbar Slot Size"
+help = "Width and height of one crossbar slot in gamepad mode."
+
+[settings.pad_autohide]
+type = "bool"
+default = false
+label = "Crossbar Only While Triggered"
+help = "In gamepad mode, hide the crossbars until LT, RT or both are held, then show only that set (hold a trigger and press Start to open the manager). Without a controller, or while the manager is open, all three sets stay shown to set up."
+
+[commands.hb]
+help = "Opens the hotbar manager."
+args = ""
+forms = [
+  { args = "show", help = "Shows the bars." },
+  { args = "hide", help = "Hides the bars." },
+  { args = "more", help = "Shows one more bar." },
+  { args = "fewer", help = "Shows one bar fewer." },
+  { args = "mode", help = "Switches between the keyboard hotbars and the gamepad crossbars." },
+  { args = "mode hotbars", help = "Uses the keyboard hotbars." },
+  { args = "mode gamepad", help = "Uses the gamepad crossbars: hold LT, RT or both, then the d-pad, a face button, L1 / R1 or L3 / R3." },
+  { args = "assign", help = "Starts or ends assigning crossbar slots with the controller (or hold a trigger and press Back; a trigger and Start open the manager): a slot press opens the library's list, A puts the macro there." },
+  { args = "run <bar> <slot>", help = "Fires a slot." },
+  { args = "reload", help = "Reads this world's macros file (macros-<World>.json) and sticky.json again." },
+  { args = "wipestock", help = "Empties the game's macro palette (it can be restored)." },
+  { args = "restorestock", help = "Puts the game's macro palette back." },
+]

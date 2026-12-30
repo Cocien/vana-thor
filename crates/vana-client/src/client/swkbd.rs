@@ -461,6 +461,8 @@ fn text(t: Typed) -> String {
 /// first draws, win_keypad_v04).
 #[derive(Clone, Debug)]
 pub struct Keyboard {
+    #[cfg(target_os = "android")]
+    pub speech: super::dictation::Session,
     page: u8,
     tabs_capped: bool,
     pub cursor: u16,
@@ -472,7 +474,14 @@ impl Keyboard {
     fn open() -> Self {
         let page = first_page(MODE, CLASS);
         let tabs_capped = ja() && self::page(page).is_some_and(|p| p.single);
-        Keyboard { page, tabs_capped, cursor: 8, at: Default::default() }
+        Keyboard {
+            #[cfg(target_os = "android")]
+            speech: Default::default(),
+            page,
+            tabs_capped,
+            cursor: 8,
+            at: Default::default(),
+        }
     }
 }
 
@@ -513,7 +522,7 @@ pub fn android_back(w: &mut World) -> bool {
         close(w);
         return true;
     }
-    if w.ui_hidden || super::event::active(w) {
+    if w.ui_hidden || (super::event::active(w) && super::event::input(w).is_none()) {
         return false;
     }
     open_over_field(w);
@@ -839,6 +848,8 @@ pub fn draw(gu: &mut GameUi, w: &World, sw: f32, sh: f32) -> Option<[f32; 4]> {
         gu.sprite_scaled(HAND, 0, r[0] + 14.0 * s, r[1] + 14.0 * s, s, s, 0x8080_8080);
     }
     super::winhits::record_rects(w, name, win.frame, kids);
+    #[cfg(target_os = "android")]
+    k.speech.bounds.set(Some(win.frame));
     Some(win.frame)
 }
 

@@ -2,9 +2,17 @@
 
 use crate::config::{self, ServerCatalogues};
 
-/// Saved `owner/repo` for the first key that has one.
+/// Saved `owner/repo` for the first key that has one, or the Android default secondary repo when none is set.
 pub fn repo_for_keys(keys: &[String]) -> String {
     let store = ServerCatalogues::load();
+    #[cfg(target_os = "android")]
+    let default_repo = Some(config::DEFAULT_ANDROID_SERVER_CATALOGUE);
+    #[cfg(not(target_os = "android"))]
+    let default_repo = None;
+    repo_for_keys_with_default(&store, keys, default_repo)
+}
+
+fn repo_for_keys_with_default(store: &ServerCatalogues, keys: &[String], default_repo: Option<&str>) -> String {
     for key in keys {
         if let Some(e) = store.get(key)
             && !e.repo.is_empty()
@@ -12,7 +20,7 @@ pub fn repo_for_keys(keys: &[String]) -> String {
             return e.repo.clone();
         }
     }
-    String::new()
+    default_repo.unwrap_or_default().to_string()
 }
 
 /// Login host-port row for this config (hostname or IP + auth port).
@@ -166,5 +174,23 @@ mod tests {
         assert!(normalize_repo("").is_empty());
         assert!(normalize_repo("https://gitlab.com/foo/bar").is_empty());
         assert!(normalize_repo("not-a-repo").is_empty());
+    }
+
+    #[test]
+    fn default_repo_used_until_overwritten() {
+        let mut store = ServerCatalogues::default();
+        let keys = vec!["login:example:54030".into()];
+        assert_eq!(
+            repo_for_keys_with_default(&store, &keys, Some(config::DEFAULT_ANDROID_SERVER_CATALOGUE)),
+            config::DEFAULT_ANDROID_SERVER_CATALOGUE
+        );
+        store.set(
+            "login:example:54030",
+            config::ServerCatalogueEntry { repo: "other/repo".into(), ..Default::default() },
+        );
+        assert_eq!(
+            repo_for_keys_with_default(&store, &keys, Some(config::DEFAULT_ANDROID_SERVER_CATALOGUE)),
+            "other/repo"
+        );
     }
 }

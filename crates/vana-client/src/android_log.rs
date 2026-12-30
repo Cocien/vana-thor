@@ -51,8 +51,8 @@ fn priority(level: Level) -> LogPriority {
 
 impl Log for Tee {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        let t = metadata.target();
-        if (t.starts_with("naga") || t.starts_with("wgpu")) && metadata.level() > Level::Warn {
+        let target = metadata.target();
+        if (target.starts_with("wgpu") || target.starts_with("naga")) && metadata.level() > Level::Warn {
             return false;
         }
         metadata.level() <= log::max_level()

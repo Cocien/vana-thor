@@ -166,6 +166,10 @@ pub struct Names {
 }
 
 impl Names {
+    pub(crate) fn place_count(&self) -> usize {
+        self.places.len()
+    }
+
     pub fn load(index: &DatIndex, lang: Lang) -> Result<Names> {
         let l = lang as usize;
         let key_items = DMsg::load(index, KEY_ITEMS[l])?;

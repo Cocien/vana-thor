@@ -19,6 +19,7 @@ end)
 | [`input.on_key(handler)`](#inputon_key) | Sees every key press, repeat and release first, and can take it. |
 | [`input.on_mouse(handler)`](#inputon_mouse) | Sees the mouse's buttons, movement and wheel first, and can take them. |
 | [`input.on_pad(handler)`](#inputon_pad) | Sees the game controller's buttons first, and can take them. |
+| [`input.on_touch(handler)`](#inputon_touch) | Sees multi-touch finger events first, and can claim a finger id. |
 | [`input.pad()`](#inputpad) | The game controller's buttons, sticks and triggers now. |
 | [`input.take_sticks(movement, camera)`](#inputtake_sticks) | Takes the controller's sticks from the game, or gives them back. |
 | [`input.off(id)`](#inputoff) | Removes a key, mouse or pad filter. |
@@ -28,6 +29,8 @@ end)
 | [`input.typing()`](#inputtyping) | Whether a text field has the keyboard. |
 | [`input.press(key)`](#inputpress) | Taps a key, with modifiers, for the game. |
 | [`input.send(key, down)`](#inputsend) | Holds a key down for the game, or lets it go. |
+| [`input.pad_press(button)`](#inputpad_press) | Taps a controller button for the game. |
+| [`input.pad_send(button, down)`](#inputpad_send) | Holds a controller button down for the game, or lets it go. |
 
 ## `input.on_key`
 
@@ -162,6 +165,33 @@ end)
 ```
 
 It is the player's input: actions may act from the handler, as from key filters.
+
+## `input.on_touch`
+
+```lua
+input.on_touch(handler) -> integer
+```
+
+Calls `handler` for multi-touch finger events before the pointer/UI layer sees them. Return `true` on `"start"` to
+claim that finger `id` until `"end"` or `"cancel"` (needs the `input.capture` permission); unclaimed fingers
+continue as normal pointer input.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `handler` | `function` | yes | Called as `handler(e)`; return `true` to claim the finger. |
+
+`e` is a table:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `id` | `integer` | Finger id for the touch sequence. |
+| `kind` | `string` | `"start"`, `"move"`, `"end"` or `"cancel"`. |
+| `x`, `y` | `integer` | Position in window pixels. |
+| `blocked` | `boolean` | An earlier filter claimed this finger. |
+
+**Returns** `integer`: an id for [`input.off`](#inputoff).
 
 ## `input.pad`
 
@@ -468,3 +498,41 @@ Other names are accepted as aliases (but `on_key` always reports the names above
 | Win | `win+`, `super+`, `cmd+` | `@` |
 
 So `"ctrl+f1"`, `"^f1"`, `"alt+shift+1"`, `"!~1"` and `"Ctrl+Numpad+"` are all valid. The key comes last and is a [key name](#key-names). A symbol is a modifier only when something follows it: `"-"` is the minus key, but `"~"` or `"^"` alone is not a key.
+
+## `input.pad_press`
+
+```lua
+input.pad_press(button)
+```
+
+Taps a controller button for the game. Needs the `input.capture` permission.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `button` | `string` | yes | A button name as in `input.pad().buttons`. |
+
+**Returns** nothing.
+
+**Errors** `no pad button "<name>"` for a name that is not a button.
+
+## `input.pad_send`
+
+```lua
+input.pad_send(button, down)
+```
+
+Holds a controller button down for the game (`down` true), or lets it go (false). Needs the `input.capture` permission.
+What a mod still holds is let go when it unloads.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `button` | `string` | yes | A button name as in `input.pad().buttons`. |
+| `down` | `boolean` | yes | `true` holds it, `false` lets it go. |
+
+**Returns** nothing.
+
+**Errors** `no pad button "<name>"` for a name that is not a button.

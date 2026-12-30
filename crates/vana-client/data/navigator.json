@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "places": {
+    "Janshura-Rashura": {"zone":240,"pos":[-230.626,-8.398,184.05],"npc":true},
+    "Hakkuru-Rinkuru": {"zone":240,"pos":[-111.145,-4.249,102.058],"npc":true},
+    "Kuroido-Moido": {"zone":240,"pos":[-112.708,-4.249,102.058],"npc":true},
+    "Mokyokyo": {"zone":238,"pos":[-55.997,-5.398,230.367],"npc":true},
+    "Moreno-Toeno": {"zone":238,"pos":[168.465,-1.25,156.888],"npc":true},
+    "Rakoh Buuma": {"zone":241,"pos":[110.462,-5.398,-24.05],"npc":true},
+    "Apururu": {"zone":241,"pos":[-12.093,-2.75,15.935],"npc":true},
+    "Nanaa Mihgo": {"zone":241,"pos":[65.036,-4.75,239.561],"npc":true},
+    "Zokima-Rokima": {"zone":239,"pos":[0,-16.749,127],"npc":true},
+    "Pore-Ohre": {"zone":116,"pos":[262.275,-17.249,-459.613],"npc":true},
+    "Sama Gohjima": {"zone":116,"pos":[378.574,-13.249,98.102],"npc":true},
+    "Isacio": {"zone":248,"pos":[-58.083,-0.894,-46.438],"npc":true},
+    "Vera": {"zone":249,"pos":[-53.022,-3.913,17.223],"npc":true},
+    "Inner gate": {"zone":192,"pos":[419,0,-27]},
+    "Outer gate": {"zone":194,"pos":[584,0,-660]},
+    "Inner gizmo 1": {"zone":192,"pos":[464.506,-3.508,100.004]},
+    "Inner gizmo 2": {"zone":192,"pos":[406.511,-3.024,59.987]},
+    "Inner gizmo 3": {"zone":192,"pos":[464.5,-3.519,20]},
+    "Inner gizmo 4": {"zone":192,"pos":[295.501,-3.522,19.995]},
+    "Inner gizmo 5": {"zone":192,"pos":[353.497,-3.003,60.001]},
+    "Inner gizmo 6": {"zone":192,"pos":[295.501,-3.491,100.011]},
+    "Outer gizmo 1": {"zone":194,"pos":[541.98,-3.265,-617.991]},
+    "Outer gizmo 2": {"zone":194,"pos":[500.005,-3.254,-572.998]},
+    "Outer gizmo 3": {"zone":194,"pos":[458.005,-3.271,-618.008]},
+    "Outer gizmo 4": {"zone":194,"pos":[457.995,-3.293,-701.998]},
+    "Outer gizmo 5": {"zone":194,"pos":[499.996,-3.314,-747.005]},
+    "Outer gizmo 6": {"zone":194,"pos":[542.02,-3.293,-702.004]}
+  },
+  "guides": {
+    "m:2:0": [
+      ["Hakkuru-Rinkuru","Visit the Orastery"],
+      ["Sama Gohjima","Find the Lily Tower entrance"],
+      ["Inner gate","Examine the gate"],
+      ["Inner gizmo 1","Check for the cracked orb"],
+      ["Inner gizmo 2","Check for the cracked orb"],
+      ["Inner gizmo 3","Check for the cracked orb"],
+      ["Inner gizmo 4","Check for the cracked orb"],
+      ["Inner gizmo 5","Check for the cracked orb"],
+      ["Inner gizmo 6","Check for the cracked orb"],
+      ["Hakkuru-Rinkuru","Return with the cracked orb"]
+    ],
+    "m:2:1": [
+      ["Apururu","Collect the dark orbs"],
+      ["Pore-Ohre","Get the star charm"],
+      ["Outer gizmo 1","Place an orb"],
+      ["Outer gizmo 2","Place an orb"],
+      ["Outer gizmo 3","Place an orb"],
+      ["Outer gizmo 4","Place an orb"],
+      ["Outer gizmo 5","Place an orb"],
+      ["Outer gizmo 6","Place an orb"],
+      ["Outer gate","Examine the gate"],
+      ["Outer gizmo 1","Retrieve an orb"],
+      ["Outer gizmo 2","Retrieve an orb"],
+      ["Outer gizmo 3","Retrieve an orb"],
+      ["Outer gizmo 4","Retrieve an orb"],
+      ["Outer gizmo 5","Retrieve an orb"],
+      ["Outer gizmo 6","Retrieve an orb"],
+      ["Apururu","Return to the Manustery"]
+    ],
+    "q:2:25": [
+      ["Nanaa Mihgo","Turn in the necklaces"]
+    ],
+    "q:2:28": [
+      ["Moreno-Toeno","Return to the school"]
+    ],
+    "q:4:10": [
+      ["Vera","Return to Vera"]
+    ],
+    "q:4:24": [
+      ["Isacio","Return to Isacio"]
+    ]
+  }
+}

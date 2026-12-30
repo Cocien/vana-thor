@@ -116,6 +116,10 @@ pub(super) struct ModState {
     pub char_file: Option<String>,
     /// Keys it holds down for the game (input.send), let go when it unloads.
     pub keys_down: Vec<winit::keyboard::KeyCode>,
+    /// Virtual gamepad buttons held down (input.pad_send), let go when it unloads.
+    pub pad_buttons_down: Vec<u8>,
+    /// One-frame virtual gamepad button presses (input.pad_press), drained on the next gamepad poll.
+    pub pad_presses: Vec<u8>,
     /// The sticks it takes from the game (input.take_sticks: movement, camera), until it unloads.
     pub sticks_taken: [bool; 2],
     pub handlers: Vec<Handler>,
@@ -167,6 +171,7 @@ pub(super) struct ModState {
     pub key_filters: Vec<(u64, RegistryKey)>,
     pub mouse_filters: Vec<(u64, RegistryKey)>,
     pub pad_filters: Vec<(u64, RegistryKey)>,
+    pub touch_filters: Vec<(u64, RegistryKey)>,
     pub binds: Vec<super::input::Bind>,
     /// Functions other mods may call (mods.provide).
     pub provided: Vec<(String, RegistryKey)>,

@@ -83,6 +83,8 @@ const PAGES: [(&str, &str, &[Item]); 17] = [
             Ours("Theme"),
             Ours("Interface Size"),
             Ours("Panel Opacity"),
+            #[cfg(target_os = "android")]
+            Ours("Auto HUD layout"),
             Ours("UI Setup"),
             Ours("Edit Layout"),
             Retail("conf3win", 12),

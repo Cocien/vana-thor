@@ -48,6 +48,7 @@ mod retail;
 mod skin;
 pub use modwin::Click as ModClick;
 mod minor;
+mod mobile_hud;
 mod modes;
 mod paint;
 mod pending;
@@ -88,10 +89,14 @@ pub use config::{
     lobby_settings as lobby_config_settings,
 };
 use egui::{Color32, Context, FontFamily, FontId, Id, LayerId, Order, Pos2, Rect, Sense, Shape, Ui, Vec2, pos2, vec2};
+#[cfg(target_os = "android")]
+pub(super) use gmwin::editing_text as gm_editing_text;
 pub use gmwin::{events as gm_events, takes_keys as gm_takes_keys};
 pub use journal::key as journal_key;
 pub use lists::key as magic_key;
 pub use macros::key as macro_key;
+#[cfg(target_os = "android")]
+pub(super) use modmgr::editing_text as mods_editing_text;
 pub use modmgr::{ModMgr, events as mods_events, open as open_mods, takes_keys as mods_takes_keys};
 pub use padwin::{events as pad_events, takes_keys as pad_takes_keys};
 pub use retail::Source as RetroSource;
@@ -146,6 +151,11 @@ pub struct Modern {
     pub(crate) lobby_ime: std::cell::Cell<Option<super::LobbyImeHint>>,
     /// The windows' background opacity (config `modern_opacity`).
     opacity: std::cell::Cell<f32>,
+    auto_hud: std::cell::Cell<bool>,
+    #[cfg(target_os = "android")]
+    ime_bottom: std::cell::Cell<u32>,
+    #[cfg(target_os = "android")]
+    ime_reflow: std::cell::Cell<bool>,
     /// The panel a drag has really moved (show): a press alone moves nothing.
     dragging: std::cell::RefCell<Option<String>>,
     /// How menu rows look (rows.rs), and window borders (borders.rs).
@@ -231,6 +241,8 @@ pub struct Modern {
     line_sel: std::cell::Cell<bool>,
     /// The chat line's caret this frame, for an IME's candidate window.
     pub ime_caret: std::cell::Cell<Option<egui::Rect>>,
+    #[cfg(target_os = "android")]
+    pub(super) world_ime: std::cell::Cell<Option<super::LobbyImeHint>>,
     chat_menu: std::cell::RefCell<Option<chatsel::Menu>>,
     chat_act: std::cell::RefCell<Option<chatsel::Act>>,
     /// The open right-click menu on an item, a party row or an actor (ctxmenu.rs).
@@ -277,6 +289,11 @@ impl Modern {
             #[cfg(target_os = "android")]
             lobby_ime: Default::default(),
             opacity: std::cell::Cell::new(0.85),
+            auto_hud: Default::default(),
+            #[cfg(target_os = "android")]
+            ime_bottom: Default::default(),
+            #[cfg(target_os = "android")]
+            ime_reflow: Default::default(),
             row_style: std::cell::Cell::new(look.rows),
             border_style: std::cell::Cell::new(look.frame),
             retro: Default::default(),
@@ -323,6 +340,8 @@ impl Modern {
             line_req: Default::default(),
             line_sel: Default::default(),
             ime_caret: Default::default(),
+            #[cfg(target_os = "android")]
+            world_ime: Default::default(),
             chat_menu: Default::default(),
             chat_act: Default::default(),
             ctx_menu: Default::default(),
@@ -416,11 +435,17 @@ impl Modern {
                 // Scroll bars always shown where a list is longer than its room (egui's float hidden until hovered),
                 // in the pack's colours.
                 s.spacing.scroll = egui::style::ScrollStyle {
-                    bar_width: 8.0,
-                    handle_min_length: 24.0,
+                    bar_width: if cfg!(target_os = "android") { 13.0 } else { 8.0 },
+                    handle_min_length: if cfg!(target_os = "android") { 36.0 } else { 24.0 },
                     foreground_color: false,
                     ..egui::style::ScrollStyle::solid()
                 };
+                // Menus must be stationary as soon as the finger lifts. In egui 0.37 the
+                // default half-second coast and rubber-band spring can move a row under the next tap.
+                if cfg!(target_os = "android") {
+                    s.spacing.scroll.kinetic.decay_time = 0.0;
+                    s.spacing.scroll.kinetic.rubber_band = false;
+                }
                 s.visuals.widgets.inactive.bg_fill = bronze;
                 s.visuals.widgets.hovered.bg_fill = gold;
                 s.visuals.widgets.active.bg_fill = gold;
@@ -435,9 +460,48 @@ impl Modern {
     pub fn follow_config_theme(&mut self, ctx: &Context, want: &str, gu: Option<&GameUi>) {
         self.now.set(ctx.input(|i| i.time));
         self.follow_theme(ctx, want);
+        self.auto_hud.set(false);
+        if self.theme.mobile_readability() {
+            self.styled = false;
+        }
+        self.sync_pointer_mode(ctx);
         self.style_egui(ctx);
         if let Some(gu) = gu {
             self.follow_retail(ctx, gu);
+        }
+    }
+
+    /// Touch mode is also updated in the lobby; navigation keys (including pad-generated keys)
+    /// re-enable cursor-follow without requiring a mouse press.
+    fn sync_pointer_mode(&self, ctx: &Context) {
+        let (finger, other) = ctx.input(|i| {
+            let finger = i.any_touches() || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. }));
+            let navigation = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: egui::Key::ArrowUp
+                            | egui::Key::ArrowDown
+                            | egui::Key::ArrowLeft
+                            | egui::Key::ArrowRight
+                            | egui::Key::PageUp
+                            | egui::Key::PageDown
+                            | egui::Key::Home
+                            | egui::Key::End
+                            | egui::Key::Tab
+                            | egui::Key::Enter
+                            | egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            (finger, i.pointer.any_pressed() || navigation)
+        });
+        if finger {
+            self.theme.set_finger(true);
+        } else if other {
+            self.theme.set_finger(false);
         }
     }
 
@@ -459,6 +523,12 @@ impl Modern {
         c.gamma_multiply(self.opacity.get())
     }
 
+    #[cfg(target_os = "android")]
+    pub(super) fn keyboard_inset(&self, bottom: u32) {
+        let old = self.ime_bottom.replace(bottom);
+        self.ime_reflow.set(bottom > 0 && bottom.abs_diff(old) >= 4);
+    }
+
     /// One frame: egui's zoom for the window height, the panels. True when the config (the layout, the chat font) is
     /// to be saved.
     pub fn ui(
@@ -473,7 +543,12 @@ impl Modern {
         self.follow_retail(ctx, gu);
         self.now.set(ctx.input(|i| i.time));
         self.new_frame();
-        let zoom = self.theme.zoom(window[1] as f32, cfg.modern_scale);
+        self.auto_hud.set(cfg!(target_os = "android") && cfg.android_auto_hud && !w.ui_edit);
+        if cfg!(target_os = "android") {
+            cfg.modern_chat_font = cfg.modern_chat_font.max(20.0);
+        }
+        let zoom = self.theme.zoom_for_view(ctx, window, cfg.modern_scale);
+        self.sync_pointer_mode(ctx);
         if (zoom - self.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
             self.zoom = zoom;
@@ -1451,7 +1526,16 @@ impl<'a> Panels<'a> {
 
     /// A panel's place: the saved one, else its default (a bottom-placed panel saved before it had one keeps the
     /// default bottom).
+    fn auto_managed(&self, id: &str) -> bool {
+        self.m.auto_hud.get() && !self.editing && mobile_hud::corner(id).is_some()
+    }
+
     fn place(&self, id: &str) -> Place {
+        if self.auto_managed(id) {
+            let c = mobile_hud::corner(id).unwrap();
+            let (x, y) = mobile_hud::hint(c);
+            return Place { x, y, b: 0.995, float: true, ..Default::default() };
+        }
         // The recasts' window takes the one Timers window's saved place, the buffs' and debuffs' windows steps under it
         // (its sections' order) until they are moved.
         let below = |k: f32| {
@@ -1478,7 +1562,9 @@ impl<'a> Panels<'a> {
     fn room(&self, id: &str, size: Vec2) -> Vec2 {
         let p = self.place(id);
         let want = vec2(if p.w > 0.0 { p.w } else { size.x }, if p.h > 0.0 { p.h } else { size.y });
-        fit_room(want, self.ctx.content_rect().size())
+        let screen = self.ctx.content_rect().size();
+        let room = fit_room(want, screen);
+        if self.auto_managed(id) && id == "chat" { vec2(room.x.min(screen.x * 0.49), room.y) } else { room }
     }
 
     /// A panel's top left for its height `h`: held to the panel it is anchored to, else from its place.
@@ -1575,7 +1661,10 @@ impl<'a> Panels<'a> {
 
     /// The host of the tab group `id` is in: the panel it is tabbed into, itself when others are tabbed into it.
     fn host(&self, id: &str) -> Option<String> {
-        if let Some(h) = self.place(id).tab.filter(|h| h != id) {
+        if self.auto_managed(id) {
+            return None;
+        }
+        if let Some(h) = self.place(id).tab.filter(|h| h != id && !self.auto_managed(h)) {
             return Some(h);
         }
         (!self.gone(id) && self.layout.values().any(|p| p.tab.as_deref() == Some(id))).then(|| id.to_string())
@@ -1670,6 +1759,7 @@ impl<'a> Panels<'a> {
         // what it sits on.
         // A mod's place (ui.native.place) fades it too, and its opacity (per-window opacity); faded out, it is
         // not drawn either.
+        let auto = self.auto_managed(id) && o.at.is_none();
         let placed = self.placed.get(id).copied();
         let vis = self.vis(id) * placed.map_or(1.0, |p| p.alpha) * self.opacity.get(id).copied().unwrap_or(1.0);
         // The layout editor shows every panel the modes hide or fade (but what its Show list leaves out).
@@ -1712,7 +1802,23 @@ impl<'a> Panels<'a> {
         // A mod's top left (window pixels, negative from the right or bottom edge) makes it a panel at a fixed point:
         // the player's drag no longer moves it, and its place stays saved.
         let ppp = ctx.pixels_per_point();
-        let at = o.at.or_else(|| {
+        let managed_at = if auto && id != "chat" {
+            let measured = m.rects.borrow().get(id).map(|r| r.size()).unwrap_or(vec2(room.x, 70.0));
+            let others: Vec<Rect> = self
+                .this
+                .iter()
+                .filter(|(k, _)| mobile_hud::corner(k).is_some() && k.as_str() != id)
+                .map(|(_, r)| *r)
+                .collect();
+            // The first pass has an estimate; later frames have the real drawn bounds.
+            let corner = mobile_hud::corner(id).unwrap();
+            mobile_hud::place(screen, measured, corner, &others)
+                .or_else(|| mobile_hud::least_overlap(screen, measured, corner, &others))
+                .or_else(|| Some(on_screen(Rect::from_min_size(self.resolve(key, &place, h), measured), screen)))
+        } else {
+            None
+        };
+        let at = o.at.or(managed_at).or_else(|| {
             let p = placed.filter(|p| p.x.is_some() || p.y.is_some())?;
             let own = self.resolve(key, &place, h);
             let side =
@@ -1788,7 +1894,7 @@ impl<'a> Panels<'a> {
             .order(if id == edit::EDITOR { Order::Foreground } else { Order::Middle })
             .current_pos(pos)
             // The editor's window moves under the editor too (where it is kept: edit.rs toolbar).
-            .movable((at.is_none() && !self.editing && held.is_none()) || id == edit::EDITOR)
+            .movable((!auto && at.is_none() && !self.editing && held.is_none()) || id == edit::EDITOR)
             .interactable(!o.inert || self.editing)
             .constrain(at.is_none() && !exact && held.is_none())
             .show(ctx, |ui| {
@@ -1864,7 +1970,7 @@ impl<'a> Panels<'a> {
                     None => borders::window(m, frame, showing),
                 };
                 back.set(bg, paint::faded(shape, alpha));
-                if !o.resizable {
+                if !o.resizable || auto {
                     return None;
                 }
                 // The glyph sits left of the frame's corner ornament; the whole corner takes the drag.
@@ -1954,7 +2060,7 @@ impl<'a> Panels<'a> {
         if id == edit::EDITOR && shown.response.dragged() {
             m.edit.borrow_mut().at = Some(shown.response.rect.min);
         }
-        if at.is_some() {
+        if at.is_some() || auto {
             return Some(showing);
         }
         if let Some(d) = held_drag
@@ -2029,7 +2135,8 @@ impl Modern {
     /// Whether keyboard list `key`'s cursor moved to `at` since last frame: the row then scrolls into view (only then,
     /// so the wheel stays free).
     pub(super) fn moved(&self, key: &'static str, at: usize) -> bool {
-        self.cursors.borrow_mut().insert(key, at) != Some(at)
+        let changed = self.cursors.borrow_mut().insert(key, at) != Some(at);
+        changed && !self.theme.touch()
     }
 
     /// A tooltip (ours) while the pointer rests on `r` and `ui`'s layer is the one under it: `title` in gold over `body`

@@ -147,13 +147,14 @@ pub fn active_server_keys(cfg: &Config, search: Option<(std::net::Ipv4Addr, u16)
         keys.push(server_catalogue_key_search(ip, port));
     }
     let login = server_catalogue_key_login(&cfg.server, cfg.auth_port);
-    if keys.first().is_some_and(|s| *s != login) {
-        keys.push(login);
-    } else if search.is_none() && !cfg.server.trim().is_empty() {
+    if keys.first().is_some_and(|s| *s != login) || (search.is_none() && !cfg.server.trim().is_empty()) {
         keys.push(login);
     }
     keys
 }
+
+/// Default secondary (server) mod/DAT catalogue repository when no per-server override is saved.
+pub const DEFAULT_ANDROID_SERVER_CATALOGUE: &str = "arusiasotto/vana-server-catalogue-template";
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -236,6 +237,14 @@ impl ServerCatalogues {
     }
 
     pub fn url_for(&self, keys: &[String], list_file: &str) -> Option<String> {
+        #[cfg(target_os = "android")]
+        let default_repo = Some(DEFAULT_ANDROID_SERVER_CATALOGUE);
+        #[cfg(not(target_os = "android"))]
+        let default_repo = None;
+        self.url_for_with_default(keys, list_file, default_repo)
+    }
+
+    fn url_for_with_default(&self, keys: &[String], list_file: &str, default_repo: Option<&str>) -> Option<String> {
         for key in keys {
             let Some(e) = self.servers.get(key) else { continue };
             let raw = if list_file == "mods.json" {
@@ -254,7 +263,7 @@ impl ServerCatalogues {
                 return Some(v);
             }
         }
-        None
+        default_repo.and_then(|repo| expand_server_catalogue(repo, list_file))
     }
 }
 
@@ -352,6 +361,9 @@ pub fn ui_step_moved(old: [u32; 2], new: [u32; 2], ui: [u32; 2]) -> Option<[u32;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedLogin {
+    /// Non-standard endpoints have their own accounts, even on the same machine.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
     pub server: String,
     pub username: String,
     pub pol_id: String,
@@ -444,6 +456,9 @@ fn json_has_quick_row(bytes: &[u8]) -> bool {
     let pins = v.get("thor_pins").and_then(|p| p.as_array()).is_some_and(|a| !a.is_empty());
     ready || pins
 }
+mod servers;
+pub use servers::ServerProfile;
+pub(crate) use servers::{CATSEYE, OLD_CATSEYE, RETIRED_HOST};
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -463,6 +478,23 @@ pub struct Config {
     /// ids follow older or newer game files than `game_dir`'s, such as one that pins its own copy. Not retail, where
     /// each server ships its install.
     pub server_game_dirs: std::collections::BTreeMap<String, PathBuf>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub server_profiles: std::collections::BTreeMap<String, ServerProfile>,
+    /// User-selected login endpoints. Install ownership stays with the original profile.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub server_connections: std::collections::BTreeMap<String, ServerProfile>,
+    /// Local choices keyed by the installation's profile. Never supplied by a download manifest.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub server_login_adapters: std::collections::BTreeMap<String, String>,
+    /// Enabled data packs for inactive profiles. Lua switches continue to use their own scopes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profile_dats: std::collections::BTreeMap<String, Vec<String>>,
+    /// Prevent a removed installation from silently inheriting another server's files.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub server_files_needed: std::collections::BTreeSet<String>,
+    /// The version resolved for the selected server. Never save it over another install's version.
+    #[serde(skip)]
+    pub login_version: Option<String>,
     /// The game folder this login uses: its server's in `server_game_dirs`, none for `game_dir` (set by
     /// enter_server_game_dir at login).
     #[serde(skip)]
@@ -918,10 +950,20 @@ pub struct Config {
     /// Not retail (docs/modern-ui.md): the modern UI layer instead of the retail HUD windows it replaces, its panels'
     /// places by character, then panel, and the chat window's font size in points.
     pub modern_ui: bool,
+    /// Let the launcher check the selected server's managed files before play.
+    pub automatic_updates: bool,
+    /// Use the bundled native touch gamepad overlay on Android.
+    pub lotekkie_tools: bool,
     /// The modern layer's size in percent of its 1080-line design.
     pub modern_scale: u32,
     /// How opaque the modern windows' backgrounds are (0.1 ..= 1).
     pub modern_opacity: f32,
+    /// Optional Android HUD corner arrangement, independent of saved manual positions.
+    pub android_auto_hud: bool,
+    /// One-time migration of the previous default panel opacity.
+    pub android_readability_migrated: bool,
+    /// Separate migration for the physical-pixel phone scale (old values compensated desktop DPI).
+    pub android_readable_scale_migrated: bool,
     /// The modern UI's theme by name (assets/modern/themes, or a folder in the themes folder on disk).
     pub modern_theme: String,
     pub modern_places: std::collections::BTreeMap<String, ModernLayout>,
@@ -1011,6 +1053,143 @@ impl Default for ModernModes {
             pinned: Vec::new(),
             fades: true,
         }
+    }
+}
+
+/// A portable UI-only snapshot, never the full config (which contains login and trust data).
+#[cfg(any(target_os = "android", test))]
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UiBackup {
+    version: u32,
+    modern_scale: u32,
+    modern_opacity: f32,
+    android_auto_hud: bool,
+    modern_theme: String,
+    modern_places: std::collections::BTreeMap<String, ModernLayout>,
+    modern_chat_font: f32,
+    modern_folded: std::collections::BTreeMap<String, bool>,
+    modern_chat_hidden: Vec<String>,
+    modern_modes: ModernModes,
+    window_opacity: std::collections::BTreeMap<String, f32>,
+    modern_fav_strip: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl UiBackup {
+    fn capture(c: &Config) -> Self {
+        Self {
+            version: 1,
+            modern_scale: c.modern_scale,
+            modern_opacity: c.modern_opacity,
+            android_auto_hud: c.android_auto_hud,
+            modern_theme: c.modern_theme.clone(),
+            modern_places: c.modern_places.clone(),
+            modern_chat_font: c.modern_chat_font,
+            modern_folded: c.modern_folded.clone(),
+            modern_chat_hidden: c.modern_chat_hidden.clone(),
+            modern_modes: c.modern_modes.clone(),
+            window_opacity: c.window_opacity.clone(),
+            modern_fav_strip: c.modern_fav_strip,
+        }
+    }
+
+    fn restore(self, c: &mut Config) -> Result<()> {
+        anyhow::ensure!(self.version == 1, "unsupported UI backup version");
+        anyhow::ensure!((MODERN_SCALE.0..=MODERN_SCALE.1).contains(&self.modern_scale), "invalid interface size");
+        anyhow::ensure!((0.1..=1.0).contains(&self.modern_opacity), "invalid interface opacity");
+        anyhow::ensure!((8.0..=48.0).contains(&self.modern_chat_font), "invalid chat font size");
+        c.modern_scale = self.modern_scale;
+        c.modern_opacity = self.modern_opacity;
+        c.android_auto_hud = self.android_auto_hud;
+        c.modern_theme = self.modern_theme;
+        c.modern_places = self.modern_places;
+        c.modern_chat_font = self.modern_chat_font;
+        c.modern_folded = self.modern_folded;
+        c.modern_chat_hidden = self.modern_chat_hidden;
+        c.modern_modes = self.modern_modes;
+        c.window_opacity = self.window_opacity;
+        c.modern_fav_strip = self.modern_fav_strip;
+        c.modern_ui = true;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Config {
+    /// Explicit recovery requests from shared storage, read before any game window is created.
+    fn android_ui_action(&mut self) -> Result<()> {
+        let Some(dir) = downloads_dir() else { return Ok(()) };
+        let request = dir.join("vana-ui-action.txt");
+        let action = match std::fs::read_to_string(&request) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let backup = dir.join("vana-ui-backup.json");
+        match action.trim() {
+            "reset" => {
+                let mut candidate = self.clone();
+                UiBackup::capture(&Self::default()).restore(&mut candidate)?;
+                candidate.save()?;
+                *self = candidate;
+            }
+            "export" => {
+                let tmp = backup.with_extension("json.tmp");
+                std::fs::write(&tmp, serde_json::to_vec_pretty(&UiBackup::capture(self))?)?;
+                std::fs::rename(tmp, &backup)?;
+            }
+            "restore" => {
+                anyhow::ensure!(std::fs::metadata(&backup)?.len() <= 2 * 1024 * 1024, "UI backup too large");
+                let snapshot: UiBackup = serde_json::from_slice(&std::fs::read(&backup)?)?;
+                let mut candidate = self.clone();
+                snapshot.restore(&mut candidate)?;
+                candidate.save()?;
+                *self = candidate;
+            }
+            _ => anyhow::bail!("unknown UI action: use reset, export or restore"),
+        }
+        std::fs::remove_file(request)?;
+        log::info!("Android UI recovery: {} completed", action.trim());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod android_ui_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_preserves_account_and_game_data() {
+        let mut c = Config::default();
+        c.modern_ui = false;
+        c.modern_scale = 100;
+        c.username = "test-user".into();
+        c.saved_password = "test-secret".into();
+        c.trust_token = "test-token".into();
+        c.game_dir = PathBuf::from("/test/game");
+        let before = serde_json::to_string(&UiBackup::capture(&c)).unwrap();
+        assert!(!before.contains("test-secret"));
+        assert!(!before.contains("test-user"));
+        assert!(!before.contains("test-token"));
+        UiBackup::capture(&Config::default()).restore(&mut c).unwrap();
+        assert!(c.modern_ui);
+        assert_eq!(c.modern_scale, Config::default().modern_scale);
+        assert_eq!(c.username, "test-user");
+        assert_eq!(c.saved_password, "test-secret");
+        assert_eq!(c.trust_token, "test-token");
+        assert_eq!(c.game_dir, PathBuf::from("/test/game"));
+        serde_json::from_str::<UiBackup>(&before).unwrap().restore(&mut c).unwrap();
+        assert_eq!(c.modern_scale, 100);
+    }
+
+    #[test]
+    fn invalid_ui_backup_does_not_change_config() {
+        let mut c = Config::default();
+        let mut backup = UiBackup::capture(&c);
+        backup.modern_scale = 0;
+        assert!(backup.restore(&mut c).is_err());
+        assert_eq!(c.modern_scale, Config::default().modern_scale);
     }
 }
 
@@ -1261,6 +1440,12 @@ impl Default for Config {
             pol_id: String::new(),
             logins: Vec::new(),
             server_game_dirs: Default::default(),
+            server_profiles: Default::default(),
+            server_connections: Default::default(),
+            server_login_adapters: Default::default(),
+            profile_dats: Default::default(),
+            server_files_needed: Default::default(),
+            login_version: None,
             login_game_dir: None,
             remember_password: false,
             saved_password: String::new(),
@@ -1345,8 +1530,15 @@ impl Default for Config {
             auto_sort: 0,
             mods: Vec::new(),
             modern_ui: true,
+            automatic_updates: true,
+            // vana-thor: off (upstream: on for Android). The Thor has its own sticks and buttons, and a config saved
+            // before the field existed takes this value, so no pad appears over a game that never had one.
+            lotekkie_tools: false,
             modern_scale: 60,
-            modern_opacity: 0.85,
+            modern_opacity: if cfg!(target_os = "android") { 0.94 } else { 0.85 },
+            android_auto_hud: false,
+            android_readability_migrated: false,
+            android_readable_scale_migrated: false,
             modern_theme: DEFAULT_THEME.into(),
             modern_places: Default::default(),
             modern_chat_font: 15.0,
@@ -1466,6 +1658,10 @@ const HISTORY_KEYS: &[&str] = &["thor_recent", "thor_pins", "modern_recent", "mo
 /// list would miss them). The keys are blanked; the values stay.
 const NAMED_MAPS: &[&str] = &["modern_places", "window_opacity", "modern_folded", "server_game_dirs"];
 
+/// The server picker's maps, all keyed by server address: left out of an export.
+const SERVER_MAPS: &[&str] =
+    &["server_profiles", "server_connections", "server_login_adapters", "profile_dats", "server_files_needed"];
+
 /// Drops secrets and command history, blanks character-name keys (a mod's `on` map included),
 /// then redacts secrets inside object keys and string values. Numbers are left alone, so a pol
 /// id of "1234" cannot rewrite `minimap_span`.
@@ -1476,7 +1672,11 @@ fn redact_value(v: &mut serde_json::Value, secrets: &[String]) {
             // A mod entry is `name` + `enabled`, and `on` is keyed by "<World>-<Name>" or "<World>-<Name>/WHM".
             let mod_switch = old.contains_key("name") && old.contains_key("enabled");
             for (k, mut child) in old {
-                if secret_key(&k) || k == "rest_models" || HISTORY_KEYS.contains(&k.as_str()) {
+                if secret_key(&k)
+                    || k == "rest_models"
+                    || HISTORY_KEYS.contains(&k.as_str())
+                    || SERVER_MAPS.contains(&k.as_str())
+                {
                     continue;
                 }
                 if NAMED_MAPS.contains(&k.as_str()) || (mod_switch && k == "on") {
@@ -1699,6 +1899,7 @@ impl Config {
             }
             c.thor_fps_migrated = true;
         }
+        c.repair_catseye_preset();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
@@ -1706,9 +1907,31 @@ impl Config {
         // vana-thor 0.3.9: the auto scan's steps are 15 s / 20 s (the 20 s scan TTL); a saved 30 runs as 20.
         c.thor_auto_scan = crate::client::thor_logic::auto_scan_setting(c.thor_auto_scan);
         #[cfg(target_os = "android")]
-        Self::migrate_android_paths(&mut c);
+        {
+            Self::migrate_android_paths(&mut c);
+            c.settle_phone_sizes();
+            if c.loaded_ok
+                && !c.first_start
+                && !is_copy()
+                && let Err(e) = c.android_ui_action()
+            {
+                log::warn!("Android UI recovery: {e:#}");
+            }
+        }
         c.suspend_baseline = serde_json::to_string(&c.for_disk()).unwrap_or_default();
         c
+    }
+
+    /// vana-thor: upstream moves an older config to its phone sizes and forces the Modern interface at each start. An
+    /// installed vana-thor keeps the interface, sizes and opacity it was saved with; only a first start takes the
+    /// larger chat text.
+    #[cfg(any(target_os = "android", test))]
+    fn settle_phone_sizes(&mut self) {
+        if self.first_start {
+            self.modern_chat_font = self.modern_chat_font.max(22.0);
+        }
+        self.android_readability_migrated = true;
+        self.android_readable_scale_migrated = true;
     }
 
     /// A pause may write the file when it was read, or when a later change made it differ from that read.
@@ -1867,14 +2090,36 @@ impl Config {
         out
     }
 
+    /// The lobby version follows the selected install, falling back to `client_version`.
+    pub fn lobby_version(&self) -> &str {
+        self.login_version.as_deref().unwrap_or(&self.client_version)
+    }
+
+    /// Resolve on selection and again before login, never during frame rendering.
+    pub(crate) fn refresh_lobby_version(&mut self) {
+        self.login_version = self
+            .server_game_dir(&self.server)
+            .filter(|_| !crate::client::is_playonline(&self.server))
+            .and_then(|dir| crate::patch::profile_version(&dir.join("FINAL FANTASY XI")))
+            .filter(|v| crate::patch::version_key(v).is_some());
+    }
+
     /// The accounts logged in with on a server, most recent first.
     pub fn accounts(&self, server: &str) -> Vec<String> {
-        self.logins.iter().filter(|l| same_server(&l.server, server)).map(|l| l.username.clone()).collect()
+        let scope = self.account_scope(server);
+        self.logins
+            .iter()
+            .filter(|l| l.profile == scope && same_server(&l.server, server))
+            .map(|l| l.username.clone())
+            .collect()
     }
 
     /// The saved login for a server and account; with no account, the server's most recent.
     pub fn saved_login(&self, server: &str, username: Option<&str>) -> Option<&SavedLogin> {
-        self.logins.iter().find(|l| same_server(&l.server, server) && username.is_none_or(|u| l.username == u))
+        let scope = self.account_scope(server);
+        self.logins
+            .iter()
+            .find(|l| l.profile == scope && same_server(&l.server, server) && username.is_none_or(|u| l.username == u))
     }
 
     /// Makes a saved login the form's: its server, account, PlayOnline ID, Remember password and sealed passwords,
@@ -1892,7 +2137,8 @@ impl Config {
     /// The saved login for a server and account (outer spaces aside), to change.
     pub fn saved_login_mut(&mut self, server: &str, username: &str) -> Option<&mut SavedLogin> {
         let username = username.trim();
-        self.logins.iter_mut().find(|l| same_server(&l.server, server) && l.username == username)
+        let scope = self.account_scope(server);
+        self.logins.iter_mut().find(|l| l.profile == scope && same_server(&l.server, server) && l.username == username)
     }
 
     /// A trust token for a server and account (sealed; empty: none): the form's when it is that login, and the saved
@@ -1909,14 +2155,16 @@ impl Config {
     /// The form's login, first in the lists (after a login that worked, or a change to its Remember password).
     pub fn remember_login(&mut self) {
         let (server, username) = (self.server.trim().to_string(), self.username.trim().to_string());
+        let profile = self.account_scope(&server);
         // A newer client's fields of this login stay with it.
         let unknown = self
             .logins
             .iter()
-            .find(|o| same_server(&o.server, &server) && o.username == username)
+            .find(|o| o.profile == profile && same_server(&o.server, &server) && o.username == username)
             .map(|o| o.unknown.clone())
             .unwrap_or_default();
         let l = SavedLogin {
+            profile,
             server,
             username,
             pol_id: self.pol_id.clone(),
@@ -1926,36 +2174,54 @@ impl Config {
             trust_token: self.trust_token.clone(),
             unknown,
         };
-        self.logins.retain(|o| !(same_server(&o.server, &l.server) && o.username == l.username));
+        self.logins
+            .retain(|o| !(o.profile == l.profile && same_server(&o.server, &l.server) && o.username == l.username));
         self.logins.insert(0, l);
     }
 
     /// Drops a saved login (with its password); with no account, every login of the server.
     pub fn forget_login(&mut self, server: &str, username: Option<&str>) {
-        self.logins.retain(|l| !(same_server(&l.server, server) && username.is_none_or(|u| l.username == u)));
-        // The server's last login gone: its game folder too.
-        if !self.logins.iter().any(|l| same_server(&l.server, server)) {
-            self.server_game_dirs.remove(&server_key(server));
+        let scope = self.account_scope(server);
+        self.logins.retain(|l| {
+            !(l.profile == scope && same_server(&l.server, server) && username.is_none_or(|u| l.username == u))
+        });
+        // An explicit profile survives forgetting its last account.
+        let key = self.profile_key(server);
+        if !self.server_profiles.contains_key(&key) && self.accounts(server).is_empty() {
+            self.server_game_dirs.remove(&key);
         }
     }
 
     /// The server's own game folder (the one holding "FINAL FANTASY XI"), if it has one.
     pub fn server_game_dir(&self, server: &str) -> Option<&std::path::Path> {
-        self.server_game_dirs.get(&server_key(server)).map(PathBuf::as_path)
+        self.server_game_dirs.get(&self.profile_key(server)).map(PathBuf::as_path)
     }
 
     /// Gives the server its own game folder; none: `game_dir` again.
     pub fn set_server_game_dir(&mut self, server: &str, dir: Option<PathBuf>) {
+        let key = self.profile_key(server);
+        if dir.is_some() {
+            self.server_files_needed.remove(&key);
+        }
         match dir {
-            Some(d) => self.server_game_dirs.insert(server_key(server), d),
-            None => self.server_game_dirs.remove(&server_key(server)),
+            Some(d) => self.server_game_dirs.insert(key, d),
+            None => self.server_game_dirs.remove(&key),
         };
+        if same_server(server, &self.server) {
+            self.refresh_lobby_version();
+        }
     }
 
     /// At login: the form's server's game folder (server_game_dirs, else `game_dir`) is the one ffxi_dir names from here
     /// on. Err: that folder has no game files left.
     pub fn enter_server_game_dir(&mut self) -> Result<(), String> {
         let dir = self.server_game_dir(&self.server).map(PathBuf::from);
+        if self.server_files_needed.contains(&self.profile_key(&self.server)) {
+            return Err("Choose or install game files for this server first.".into());
+        }
+        if dir.is_none() && self.server_profiles.contains_key(&self.profile_key(&self.server)) {
+            return Err("Choose files for this server before logging in.".into());
+        }
         if let Some(d) = &dir
             && let Some(missing) = game_files_missing(&d.join("FINAL FANTASY XI"))
         {
@@ -1965,7 +2231,17 @@ impl Config {
                 d.display()
             ));
         }
+        #[cfg(target_os = "android")]
+        crate::client::horizon::check_owner(
+            dir.as_ref().unwrap_or(&self.game_dir),
+            &ServerProfile::from_config(self).host,
+        )?;
+        #[cfg(target_os = "android")]
+        if crate::client::horizon::incomplete(&dir.as_ref().unwrap_or(&self.game_dir).join("FINAL FANTASY XI")) {
+            return Err("Finish the server update in Game files before logging in.".into());
+        }
         self.login_game_dir = dir;
+        self.refresh_lobby_version();
         Ok(())
     }
 
@@ -2130,6 +2406,9 @@ impl Config {
         }
         // Servers with a game folder of their own, which need not be among the logins.
         out.extend(self.server_game_dirs.keys().cloned());
+        for (key, p) in self.server_profiles.iter().chain(&self.server_connections) {
+            out.extend([key.clone(), p.host.clone()]);
+        }
         let mut out: Vec<String> = out.iter().map(|s| s.trim().to_string()).collect();
         out.retain(|s| s.len() >= 3);
         out
@@ -2606,6 +2885,39 @@ mod tests {
         assert_eq!(redact_secrets("Ünïcode ok", &["zzz".to_string()]), "Ünïcode ok");
     }
 
+    /// The server picker's maps name servers in their keys and labels: none of them is exported, and their addresses
+    /// are redacted elsewhere.
+    #[test]
+    fn export_leaves_out_the_server_picker() {
+        let mut c = Config::default();
+        let p = ServerProfile::new("Friends", "hidden.example", 55231, 55230, 55001).unwrap();
+        c.server_profiles.insert(p.key(), p.clone());
+        c.server_connections.insert(p.key(), ServerProfile { host: "other-address.example".into(), ..p.clone() });
+        c.server_login_adapters.insert(p.key(), "offline".into());
+        c.profile_dats.insert(p.key(), vec!["pack".into()]);
+        c.server_files_needed.insert(p.key());
+        c.unknown.insert("note".into(), serde_json::json!("other-address.example"));
+        let red = c.redacted_json();
+        for s in ["hidden.example", "other-address.example", "Friends", "server_profiles", "profile_dats"] {
+            assert!(!red.contains(s), "{s}: {red}");
+        }
+    }
+
+    /// An installed copy keeps its interface, sizes and opacity through the sync, and gets no touch pad.
+    #[test]
+    fn an_installed_config_keeps_its_look() {
+        let old =
+            r#"{"modern_ui":false,"modern_scale":30,"modern_opacity":0.85,"modern_chat_font":15.0,"frame_limit":120}"#;
+        let mut c: Config = serde_json::from_str(old).unwrap();
+        c.settle_phone_sizes();
+        assert!(!c.modern_ui && !c.lotekkie_tools);
+        assert_eq!((c.modern_scale, c.modern_opacity, c.modern_chat_font), (30, 0.85, 15.0));
+        assert_eq!(c.frame_limit, 120);
+        let mut fresh = Config { first_start: true, ..Default::default() };
+        fresh.settle_phone_sizes();
+        assert!(fresh.modern_chat_font >= 22.0 && !fresh.lotekkie_tools);
+    }
+
     #[test]
     fn unreadable_config_is_not_a_first_save() {
         let dir = std::env::temp_dir().join(format!("vana-thor-unreadable-{}", std::process::id()));
@@ -2967,5 +3279,24 @@ mod tests {
         assert_eq!(chat_history_path("../x").file_name().unwrap(), "_2e2e2f78.json");
         assert!(device_name("Con") && device_name("nul") && device_name("COM1") && device_name("Lpt9"));
         assert!(!device_name("Conan") && !device_name("Comx") && !device_name("Nine"));
+    }
+
+    #[test]
+    fn default_secondary_catalogue_can_be_overwritten() {
+        let mut store = super::ServerCatalogues::default();
+        let keys = vec!["login:example:54030".into()];
+        let default_url =
+            store.url_for_with_default(&keys, "mods.json", Some(super::DEFAULT_ANDROID_SERVER_CATALOGUE)).unwrap();
+        assert_eq!(
+            default_url,
+            "https://raw.githubusercontent.com/arusiasotto/vana-server-catalogue-template/master/catalogue/mods.json"
+        );
+        store.set(
+            "login:example:54030",
+            super::ServerCatalogueEntry { repo: "custom-org/custom-mods".into(), ..Default::default() },
+        );
+        let overridden =
+            store.url_for_with_default(&keys, "mods.json", Some(super::DEFAULT_ANDROID_SERVER_CATALOGUE)).unwrap();
+        assert_eq!(overridden, "https://raw.githubusercontent.com/custom-org/custom-mods/master/catalogue/mods.json");
     }
 }

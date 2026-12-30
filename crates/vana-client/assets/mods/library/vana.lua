@@ -220,6 +220,14 @@
 ---@field delta number?
 ---@field blocked boolean
 
+--- A touch finger event as input.on_touch sees it.
+---@class vana.TouchEvent
+---@field id integer finger id
+---@field kind 'start'|'move'|'end'|'cancel'
+---@field x integer window pixels
+---@field y integer window pixels
+---@field blocked boolean
+
 --- The time (game.time): Vana'diel's date and clock, the moon, and Earth's.
 ---@class vana.Time
 ---@field earth integer
@@ -312,6 +320,7 @@ devices = {}
 lobby = {}
 --- The settings declared in mod.toml.
 settings = {}
+nav = {}
 
 --- Writes its arguments to the chat log (dim) and vana-client.log.
 ---@param ... any values, tab-separated
@@ -936,6 +945,11 @@ function input.on_mouse(handler) end
 ---@return integer
 function input.on_pad(handler) end
 
+--- Sees multi-touch finger events before the pointer/UI layer does: {id, kind = 'start' | 'move' | 'end' | 'cancel', x, y (window pixels), blocked}. Return true on start to claim that finger id until end/cancel (needs input.capture); unclaimed fingers continue as normal pointer input.
+---@param handler fun(e: vana.TouchEvent): boolean? 
+---@return integer
+function input.on_touch(handler) end
+
 --- The game controller now: connected (one plays: Settings' gamepad on, the window focused or gamepad_background), buttons {a = true, ...} (held, taken ones too), lx, ly, rx, ry (sticks, -1..1, up positive), lt, rt (triggers, 0..1); move_x, move_y, cam_x, cam_y (the movement and camera sticks as the player's button settings and dead zone give them to the game, -1..1, up positive, taken ones too), map {confirm, cancel, menu} (the button each is on, absent when on none).
 ---@return {connected: boolean, buttons: table<string, boolean>, lx: number, ly: number, rx: number, ry: number, lt: number, rt: number, move_x: number, move_y: number, cam_x: number, cam_y: number, map: {confirm: string?, cancel: string?, menu: string?}}
 function input.pad() end
@@ -945,8 +959,8 @@ function input.pad() end
 ---@param camera boolean 
 function input.take_sticks(movement, camera) end
 
---- Removes a key, mouse or pad filter.
----@param id integer what on_key / on_mouse / on_pad returned
+--- Removes a key, mouse, pad or touch filter.
+---@param id integer what on_key / on_mouse / on_pad / on_touch returned
 function input.off(id) end
 
 --- Whether a key is held (a name as on_key gives it, or shift / ctrl / alt / win for either side).
@@ -1900,6 +1914,39 @@ function lobby.play(character) end
 ---@param key string 
 ---@return any
 function settings.get(key) end
+
+--- Holds a controller button down for the game (down true) or lets it go. Needs input.capture.
+---@param button string a name as in input.pad().buttons
+---@param down boolean 
+function input.pad_send(button, down) end
+
+--- Taps a controller button for the game. Needs input.capture.
+---@param button string a name as in input.pad().buttons
+function input.pad_press(button) end
+
+--- Current walking and mounted (chocobo) speeds in world units per second.
+---@return number, number
+function nav.travel_speeds() end
+
+--- Cancels any in-progress background route search.
+function nav.cancel() end
+
+--- Starts or polls the background terrain route search to one or more goal tables.
+---@param start table? {x, y, z}
+---@param goals table? array of {x, y, z, tolerance?}
+---@param rejoin boolean? 
+---@return boolean, table?
+function nav.step(start, goals, rejoin) end
+
+--- Current sub-area id in the active zone scene, if any.
+---@return integer?
+function nav.sub_area() end
+
+--- Whether a straight walking check between two {x, y, z} points succeeds on the zone ground.
+---@param a table {x, y, z}
+---@param b table {x, y, z}
+---@return boolean
+function nav.reaches(a, b) end
 
 -- Events (events.on):
 --   load(): The mod's entry file has run.

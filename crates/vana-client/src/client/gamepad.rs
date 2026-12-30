@@ -552,6 +552,10 @@ fn trigger_value(button: Option<f32>, z: Option<f32>, z_triggers: bool) -> f32 {
 
 #[derive(Default)]
 pub struct Gamepad {
+    #[cfg(target_os = "android")]
+    pub touch: vana_touch_pad::Sample,
+    #[cfg(target_os = "android")]
+    pub palettes: vana_touch_pad::Palettes,
     gilrs: Option<Gilrs>,
     /// When Gilrs::new may be tried (again), and its last error (logged once, not every retry).
     next_try: Option<Instant>,
@@ -947,8 +951,15 @@ impl Gamepad {
     /// framework's pad plays in place of a pad of gilrs's that gilrs cannot read.
     fn read_pad(&mut self, set: &Settings, dt: f32) -> Option<Pad> {
         #[cfg(target_os = "android")]
-        if let Some(p) = super::gamepad_android::state() {
-            return Some(p);
+        {
+            let mut pad = super::gamepad_android::state();
+            if self.touch.buttons != 0 || self.touch.sticks != [[0.; 2]; 2] {
+                let p = pad.get_or_insert_with(|| Pad { buttons: Vec::new(), axes: [0.; 6], di: None });
+                self.touch.mix(&mut p.buttons, &mut p.axes);
+            }
+            if pad.is_some() {
+                return pad;
+            }
         }
         #[cfg(windows)]
         if self.dinput.is_some() {
@@ -1268,6 +1279,70 @@ mod tests {
     }
 
     const DEAD: f32 = 42.0 / 127.0;
+
+    #[test]
+    fn android_touch_layout_reaches_ffxi_slots_and_both_sticks() {
+        use vana_touch_pad::{Overlay, Phase};
+        let mut pad = Overlay::default();
+        pad.viewport([800, 400], true);
+        let map = PadMap::parse(DEFAULT_PADSIN);
+        let alt = PadMap::parse(DEFAULT_PADEXSIN);
+        let read_touch = |pad: &mut Overlay| {
+            let (mut buttons, mut axes) = (Vec::new(), [0.; 6]);
+            pad.poll().mix(&mut buttons, &mut axes);
+            let axis = |code| match code {
+                1 => axes[0] * 127.,
+                2 => axes[1] * 127.,
+                4 => axes[2] * 127.,
+                5 => axes[3] * 127.,
+                _ => 0.,
+            };
+            read(&map, &alt, &dev(&buttons, &axis), 0, (false, false), DEAD)
+        };
+        for (x, y, slot) in [
+            (710., 250., slot::CONFIRM),
+            (752., 208., slot::CANCEL),
+            (668., 208., slot::MENU),
+            (710., 166., 2),
+            (90., 165., slot::UP),
+            (90., 250., slot::DOWN),
+            (46., 208., slot::LEFT),
+            (134., 208., slot::RIGHT),
+            (90., 51., slot::MACRO_CTRL),
+            (710., 51., slot::MACRO_ALT),
+            (90., 103., 8),
+            (710., 103., 12),
+            (290., 344., 10),
+            (510., 344., 14),
+            (351., 295., 16),
+            (449., 295., 15),
+        ] {
+            assert!(pad.touch(1, Phase::Down, [x, y]));
+            assert_eq!(read_touch(&mut pad).0, bit(slot), "slot {slot}");
+            assert!(pad.touch(1, Phase::Up, [x, y]));
+            assert_eq!(read_touch(&mut pad).0, 0);
+        }
+        // Login and character selection consume the same menu key events as a physical pad.
+        pad.viewport([800, 400], false);
+        for (x, y, key) in [
+            (710., 250., KeyCode::Enter),
+            (752., 208., KeyCode::Escape),
+            (90., 165., KeyCode::ArrowUp),
+            (210., 340., KeyCode::ArrowDown),
+            (710., 103., KeyCode::Tab),
+        ] {
+            assert!(pad.touch(1, Phase::Down, [x, y]));
+            assert_eq!(keys_of(read_touch(&mut pad).0, true, false, true).0, [key]);
+            assert!(pad.touch(1, Phase::Up, [x, y]));
+            assert_eq!(read_touch(&mut pad).0, 0);
+        }
+        pad.viewport([800, 400], true);
+        pad.touch(1, Phase::Down, [226., 310.]);
+        pad.touch(2, Phase::Down, [590., 278.]);
+        let (_, [camera_x, camera_y, move_x, move_y]) = read_touch(&mut pad);
+        assert!(camera_x.abs() < 0.01 && (camera_y + 127.).abs() < 0.01);
+        assert!((move_x - 63.5).abs() < 0.01 && move_y.abs() < 0.01);
+    }
 
     /// A stick a mod took (input.take_sticks: movement, camera) is centred for the game; the other is left alone.
     #[test]

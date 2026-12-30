@@ -326,6 +326,7 @@ pub(super) struct State {
     /// Presses a mod took: their repeats and releases are taken too.
     taken_keys: HashSet<K>,
     taken_buttons: Vec<MouseButton>,
+    taken_touches: HashSet<u64>,
     hud_press: Option<HudPress>,
     /// The pointer is over a window or panel (egui's, last frame): HUD elements under it take no press or hover.
     pub over_ui: bool,
@@ -357,6 +358,33 @@ impl State {
         let rt = PAD_BUTTONS.iter().position(|n| *n == "rt").unwrap_or(12);
         ((self.pad & (1 << lt)) != 0, (self.pad & (1 << rt)) != 0)
     }
+}
+
+fn pad_button_of(name: &str) -> Option<u8> {
+    let lower = name.trim().to_ascii_lowercase();
+    PAD_BUTTONS.iter().position(|&b| b == lower).map(|i| i as u8)
+}
+
+/// Virtual gamepad buttons held or pulsed by running mods this frame (consumed once for `pad_press`).
+pub(in crate::client) fn virtual_pad_buttons(w: &mut World) -> Vec<u8> {
+    let mut out = Vec::new();
+    for vm in &w.lua.vms {
+        if vm.suspended.is_some() {
+            continue;
+        }
+        let mut s = vm.st.borrow_mut();
+        for &b in &s.pad_buttons_down {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+        for b in s.pad_presses.drain(..) {
+            if !out.contains(&b) {
+                out.push(b);
+            }
+        }
+    }
+    out
 }
 
 /// A press on a mod's HUD element: its mod, element, button, where it went down, and whether it is a drag yet.
@@ -410,6 +438,7 @@ pub(in crate::client) fn window_event(w: &mut World, event: &WindowEvent) -> boo
             s.buttons = [false; 3];
             s.taken_keys.clear();
             s.taken_buttons.clear();
+            s.taken_touches.clear();
             false
         }
         WindowEvent::KeyboardInput { event: k, .. } => {
@@ -425,6 +454,7 @@ pub(in crate::client) fn window_event(w: &mut World, event: &WindowEvent) -> boo
                 MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
             },
         ),
+        WindowEvent::Touch(touch) => touch_event(w, *touch),
         _ => false,
     }
 }
@@ -627,6 +657,44 @@ fn wheel(w: &mut World, d: f64) -> bool {
     filter(w, true, serde_json::json!({"kind": "wheel", "delta": d, "x": x.round() as i64, "y": y.round() as i64}))
 }
 
+fn touch_event(w: &mut World, touch: winit::event::Touch) -> bool {
+    use winit::event::TouchPhase;
+    let kind = match touch.phase {
+        TouchPhase::Started => "start",
+        TouchPhase::Moved => "move",
+        TouchPhase::Ended => "end",
+        TouchPhase::Cancelled => "cancel",
+    };
+    let id = touch.id;
+    let (x, y) = (touch.location.x, touch.location.y);
+    let st = w.lua.input.clone();
+    let was_taken = kind != "start" && st.borrow().taken_touches.contains(&id);
+    let over_ui = st.borrow().over_ui;
+    let took = filter_list(
+        w,
+        Filters::Touch,
+        serde_json::json!({
+            "id": id,
+            "kind": kind,
+            "x": x.round() as i64,
+            "y": y.round() as i64,
+            "over_ui": over_ui,
+        }),
+        was_taken,
+    );
+    if kind == "start" {
+        if took {
+            st.borrow_mut().taken_touches.insert(id);
+        }
+        took
+    } else {
+        if matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            st.borrow_mut().taken_touches.remove(&id);
+        }
+        was_taken || took
+    }
+}
+
 /// Every running mod's key (or mouse) filters, in load order: a blocked event still reaches later ones (blocked =
 /// true). True when one with input.capture returned true.
 fn filter(w: &mut World, mouse: bool, e: serde_json::Value) -> bool {
@@ -643,6 +711,7 @@ enum Filters {
     Key,
     Mouse,
     Pad,
+    Touch,
 }
 
 fn filters_of(st: &super::vm::ModState, kind: Filters) -> &Vec<(u64, RegistryKey)> {
@@ -650,6 +719,7 @@ fn filters_of(st: &super::vm::ModState, kind: Filters) -> &Vec<(u64, RegistryKey
         Filters::Key => &st.key_filters,
         Filters::Mouse => &st.mouse_filters,
         Filters::Pad => &st.pad_filters,
+        Filters::Touch => &st.touch_filters,
     }
 }
 
@@ -836,7 +906,9 @@ fn combo_arg(s: &str) -> mlua::Result<Combo> {
 pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
     use super::api::{need, next_id, state};
     let t = lua.create_table()?;
-    for (name, kind) in [("on_key", Filters::Key), ("on_mouse", Filters::Mouse), ("on_pad", Filters::Pad)] {
+    for (name, kind) in
+        [("on_key", Filters::Key), ("on_mouse", Filters::Mouse), ("on_pad", Filters::Pad), ("on_touch", Filters::Touch)]
+    {
         t.set(
             name,
             lua.create_function(move |lua, func: Function| {
@@ -848,6 +920,7 @@ pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
                     Filters::Key => s.key_filters.push((id, key)),
                     Filters::Mouse => s.mouse_filters.push((id, key)),
                     Filters::Pad => s.pad_filters.push((id, key)),
+                    Filters::Touch => s.touch_filters.push((id, key)),
                 }
                 Ok(id)
             })?,
@@ -898,7 +971,7 @@ pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
                 let mut guard = st.borrow_mut();
                 let s: &mut super::vm::ModState = &mut guard;
                 let mut gone = Vec::new();
-                for list in [&mut s.key_filters, &mut s.mouse_filters, &mut s.pad_filters] {
+                for list in [&mut s.key_filters, &mut s.mouse_filters, &mut s.pad_filters, &mut s.touch_filters] {
                     let (g, keep): (Vec<_>, Vec<_>) = std::mem::take(list).into_iter().partition(|(i, _)| *i == id);
                     *list = keep;
                     gone.extend(g.into_iter().map(|(_, k)| k));
@@ -970,6 +1043,34 @@ pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
             if down {
                 s.keys_down.push(key);
             }
+            Ok(())
+        })?,
+    )?;
+    t.set(
+        "pad_send",
+        lua.create_function(|lua, (button, down): (String, bool)| {
+            need(lua, "input.capture")?;
+            let btn =
+                pad_button_of(&button).ok_or_else(|| mlua::Error::runtime(format!("no pad button {button:?}")))?;
+            let st = super::api::state(lua);
+            let mut s = st.borrow_mut();
+            s.pad_buttons_down.retain(|b| *b != btn);
+            if down {
+                s.pad_buttons_down.push(btn);
+                if !s.pad_presses.contains(&btn) {
+                    s.pad_presses.push(btn);
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    t.set(
+        "pad_press",
+        lua.create_function(|lua, button: String| {
+            need(lua, "input.capture")?;
+            let btn =
+                pad_button_of(&button).ok_or_else(|| mlua::Error::runtime(format!("no pad button {button:?}")))?;
+            super::api::state(lua).borrow_mut().pad_presses.push(btn);
             Ok(())
         })?,
     )?;

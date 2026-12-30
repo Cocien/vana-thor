@@ -34,6 +34,24 @@ EXTRA = {
                              "fonts/emoji-icon-font-mit-license.txt"],
     "unrar_sys": ["vendor/unrar/license.txt"],
 }
+ZLIB = """zlib License
+
+Copyright (c) {holders}
+
+This software is provided 'as-is', without any express or implied warranty. In no event will the authors be held
+liable for any damages arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose, including commercial applications, and to alter
+it and redistribute it freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not claim that you wrote the original software. If
+   you use this software in a product, an acknowledgment in the product documentation would be appreciated but is not
+   required.
+2. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original
+   software.
+3. This notice may not be removed or altered from any source distribution.
+"""
+
 MIT = """MIT License
 
 Copyright (c) {holders}
@@ -114,6 +132,9 @@ def standard_text(p: dict) -> tuple:
     if "MIT" in lic:
         holders = ", ".join(a.split(" <")[0] for a in p.get("authors") or []) or f"the {p['name']} authors"
         return "MIT (standard text)", MIT.format(holders=holders)
+    if lic == "Zlib":
+        holders = ", ".join(a.split(" <")[0] for a in p.get("authors") or []) or f"the {p['name']} authors"
+        return "Zlib (standard text)", ZLIB.format(holders=holders)
     raise SystemExit(f"gen_crate_licenses.py: {p['name']} has no licence file and no known licence ({lic})")
 
 
