@@ -768,10 +768,19 @@ impl Picker {
             }
         }
     }
-    fn inspect_folder(&mut self, folder: &Path) {
+    /// The mod packs `p` plays with (config::Config::profile_dats while another server is in use).
+    fn packs(cfg: &Config, p: &ServerProfile) -> Vec<PathBuf> {
+        if ServerProfile::from_config(cfg).key() == p.key() {
+            return config::enabled_mod_dirs();
+        }
+        let Some(names) = cfg.profile_dats.get(&p.key()) else { return Vec::new() };
+        let packs = cfg.mods.iter().filter(|m| names.contains(&m.name));
+        packs.map(|m| config::mods_dir().join(&m.name)).filter(|d| d.is_dir()).collect()
+    }
+    fn inspect_folder(&mut self, cfg: &Config, folder: &Path) {
         self.inspecting = true;
         // An installed folder gets its report, which can offer a repair. A new one that can't load is refused.
-        let picked = self.page == Page::Folders;
+        let picked = (self.page == Page::Folders).then(|| Self::packs(cfg, &self.chosen));
         let p = self.chosen.clone();
         let folder = folder.to_owned();
         self.progress = Default::default();
@@ -779,7 +788,9 @@ impl Picker {
         self.go(Page::Busy);
         self.worker = Some(std::thread::spawn(move || {
             let dir = checked_folder(&folder, &p).map_err(anyhow::Error::msg)?;
-            if picked && let Some(p) = crate::dat::check::explain(&dir.join("FINAL FANTASY XI")) {
+            if let Some(packs) = picked
+                && let Some(p) = crate::dat::check::explain_with(&dir.join("FINAL FANTASY XI"), &packs)
+            {
                 anyhow::bail!(p.text());
             }
             Ok(Finished::Inspected(inspect(&dir, &progress)?))
@@ -1043,7 +1054,7 @@ impl Picker {
                         if p.host == config::RETIRED_HOST {
                             self.start_removal(cfg);
                         } else if verify && complete {
-                            self.inspect_folder(&dir)
+                            self.inspect_folder(cfg, &dir)
                         } else {
                             self.go(Page::Files)
                         }
@@ -1437,7 +1448,7 @@ impl Picker {
                     && d.join("FINAL FANTASY XI/VTABLE.DAT").is_file()
                 {
                     if self.nav.button(ui, u, "Check game files", "") {
-                        self.inspect_folder(d);
+                        self.inspect_folder(cfg, d);
                         return Action::Stay;
                     }
                 }
@@ -1500,7 +1511,7 @@ impl Picker {
             Page::Folders => {
                 ui.label(self.cwd.display().to_string());
                 if self.nav.button(ui, u, "Use this folder", "") {
-                    self.inspect_folder(&self.cwd.clone());
+                    self.inspect_folder(cfg, &self.cwd.clone());
                     return Action::Stay;
                 }
                 if self.nav.button(ui, u, "Up one level", "") {

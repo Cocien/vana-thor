@@ -1328,7 +1328,7 @@ mod view {
                 return Choice::Stay;
             }
             if let Some(cwd) = self.browse.clone() {
-                match folder_pick::browser(ui, &cwd, folder_pick::dir_listing(&cwd)) {
+                match folder_pick::browser(ui, &cwd, folder_pick::dir_listing(&cwd), false) {
                     folder_pick::BrowserAction::Enter(p) => self.browse = Some(p),
                     folder_pick::BrowserAction::Up => self.browse = Some(folder_pick::go_up(&cwd)),
                     folder_pick::BrowserAction::Use => {

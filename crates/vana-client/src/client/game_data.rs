@@ -36,8 +36,18 @@ pub struct Editor {
     note: String,
     /// Opened from the error screen: the folder replaces the one in use, which can be a server's own.
     pub replaces_active: bool,
-    /// The controller starts on Browse.
-    focus: bool,
+    /// The button to give the controller's focus on the next frame.
+    focus: Option<Focus>,
+    /// The folder's text box had the focus.
+    typing: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Browse,
+    Start,
+    /// Use this folder, in the folder list.
+    List,
 }
 
 impl Editor {
@@ -48,13 +58,20 @@ impl Editor {
             browser_at: None,
             note: String::new(),
             replaces_active: false,
-            focus: true,
+            focus: Some(Focus::Browse),
+            typing: false,
         }
     }
 
     /// For the folder in use (Config::active_game_dir), whose files did not load.
     pub fn after_error(active: PathBuf) -> Self {
         Self { replaces_active: true, ..Self::new(active) }
+    }
+
+    /// The folder list closed without a choice.
+    fn close_list(&mut self) {
+        self.note = "No folder was chosen.".into();
+        self.focus = Some(Focus::Browse);
     }
 
     pub fn refuse(&mut self, why: String) {
@@ -65,6 +82,24 @@ impl Editor {
         let _ = crate::android_fs::poll_all_files_access();
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
         let mut action = Action::None;
+        let (back, arrow) = ctx.input(|i| {
+            use egui::Key;
+            let any = |keys: &[Key]| keys.iter().any(|k| i.key_pressed(*k));
+            let arrows = [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight];
+            (any(&[Key::Escape, Key::BrowserBack]), any(&arrows))
+        });
+        if back {
+            // One step at a time: out of the text box, out of the folder list, out of the window.
+            if std::mem::take(&mut self.typing) {
+                self.focus = Some(Focus::Browse);
+            } else if self.browser_at.take().is_some() {
+                self.close_list();
+            } else {
+                action = Action::Close;
+            }
+        } else if arrow && self.focus.is_none() && ctx.memory(|m| m.focused()).is_none() {
+            self.focus = Some(if self.browser_at.is_some() { Focus::List } else { Focus::Browse });
+        }
         let screen = ctx.content_rect();
         ctx.layer_painter(egui::LayerId::background()).rect_filled(
             screen,
@@ -93,7 +128,8 @@ impl Editor {
                     );
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Folder:").size(15.0));
-                    egui::TextEdit::singleline(&mut self.path_input).desired_width(f32::INFINITY).show(ui);
+                    let path = egui::TextEdit::singleline(&mut self.path_input).desired_width(f32::INFINITY).show(ui);
+                    self.typing = path.response.has_focus();
                     ui.add_space(6.0);
                     let typed = PathBuf::from(self.path_input.trim());
                     let (install_line, install_color) = if !typed.as_os_str().is_empty() {
@@ -122,17 +158,26 @@ impl Editor {
                     ui.add_space(8.0);
                     if let Some(cwd) = self.browser_at.clone() {
                         let listing = folder_pick::dir_listing(&cwd);
-                        match folder_pick::browser(ui, &cwd, listing) {
-                            folder_pick::BrowserAction::Up => self.browser_at = Some(folder_pick::go_up(&cwd)),
-                            folder_pick::BrowserAction::Enter(dir) => self.browser_at = Some(dir),
+                        let focus = self.focus.take_if(|f| *f == Focus::List).is_some();
+                        // Another folder's rows are other buttons: the focus starts over.
+                        match folder_pick::browser(ui, &cwd, listing, focus) {
+                            folder_pick::BrowserAction::Up => {
+                                self.browser_at = Some(folder_pick::go_up(&cwd));
+                                self.focus = Some(Focus::List);
+                            }
+                            folder_pick::BrowserAction::Enter(dir) => {
+                                self.browser_at = Some(dir);
+                                self.focus = Some(Focus::List);
+                            }
                             folder_pick::BrowserAction::Use => {
                                 self.path_input = cwd.display().to_string();
                                 self.browser_at = None;
+                                self.focus = Some(Focus::Start);
                                 self.note.clear();
                             }
                             folder_pick::BrowserAction::Cancel => {
                                 self.browser_at = None;
-                                self.note = "No folder was chosen.".into();
+                                self.close_list();
                             }
                             folder_pick::BrowserAction::None => {}
                         }
@@ -141,15 +186,20 @@ impl Editor {
                         let typed = PathBuf::from(self.path_input.trim());
                         let listing = self.browser_at.is_some();
                         let browse = ui.add_enabled(!listing, egui::Button::new("Browse…"));
-                        if std::mem::take(&mut self.focus) {
+                        if self.focus.take_if(|f| *f == Focus::Browse).is_some() {
                             browse.request_focus();
                         }
                         if browse.clicked() {
                             self.note.clear();
                             let hint = if typed.as_os_str().is_empty() { self.game_dir.clone() } else { typed.clone() };
                             self.browser_at = Some(folder_pick::start_dir(&hint));
+                            self.focus = Some(Focus::List);
                         }
-                        if ui.add_enabled(!listing, egui::Button::new("Start")).clicked() {
+                        let start = ui.add_enabled(!listing, egui::Button::new("Start"));
+                        if self.focus.take_if(|f| *f == Focus::Start).is_some() {
+                            start.request_focus();
+                        }
+                        if start.clicked() {
                             self.note.clear();
                             if typed.as_os_str().is_empty() {
                                 self.note = "Choose a folder first.".into();

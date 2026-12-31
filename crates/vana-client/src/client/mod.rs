@@ -270,9 +270,9 @@ impl Task {
             Task::AreaLoaded(..) => "area loaded",
             Task::SubAreaLoaded(..) => "sub-area loaded",
             Task::CharacterLoaded(..) => "model loaded",
-            Task::GameUi(_) => "game ui",
+            Task::GameUi(..) => "game ui",
             Task::LoadProblem(..) => "load problem",
-            Task::Flyover(_) => "flyover",
+            Task::Flyover(..) => "flyover",
             Task::Nation(..) => "nation",
             Task::Select(..) => "select",
             Task::CreatorBackdrop(_) => "backdrop",
@@ -445,10 +445,11 @@ enum Task {
     SubAreaLoaded(u16, u32, Result<subarea::Loaded>),
     /// A model by its source key, prepared for the GPU on the loader thread.
     CharacterLoaded(String, Result<Model>),
-    GameUi(Result<GameUiData>),
-    /// Why the game files in this folder did not load, for the error screen (none: not known).
-    LoadProblem(std::path::PathBuf, Option<crate::dat::check::Problem>),
-    Flyover(Result<flyover::FlyoverData>),
+    /// This one, LoadProblem and Flyover carry their load's number (load_error::Loads).
+    GameUi(u64, Result<GameUiData>),
+    /// Why the game files did not load, for the error screen (none: nothing wrong found).
+    LoadProblem(u64, Option<crate::dat::check::Problem>),
+    Flyover(u64, Result<flyover::FlyoverData>),
     /// A nation step flyover (file 24 + nation) has loaded.
     Nation(usize, Result<flyover::FlyoverData>),
     Select(Result<Box<select::SelectData>>, String),
@@ -10245,7 +10246,11 @@ pub struct App {
     game_ui: Option<GameUi>,
     game_ui_state: LoadState,
     /// Why, while `game_ui_state` is Failed (game_ui_failed).
-    load_problem: Option<crate::dat::check::Problem>,
+    load_reason: load_error::Reason,
+    /// The last load of the game UI (or check of why it failed), and of the title's flyover.
+    ui_load: load_error::Loads,
+    fly_load: load_error::Loads,
+    reload: load_error::Reload,
     /// The modern UI layer (client/modern), made the first time it is switched on.
     modern: Option<modern::Modern>,
     /// Whether this frame's UI pass drew game UI (lobby art or the HUD).
@@ -10773,7 +10778,10 @@ impl App {
             game_ui: None,
             modern: None,
             game_ui_state: LoadState::Idle,
-            load_problem: None,
+            load_reason: load_error::Reason::Unknown,
+            ui_load: Default::default(),
+            fly_load: Default::default(),
+            reload: Default::default(),
             ui_drawn: false,
             screen_fx: None,
             screen_fx_world: None,
@@ -11503,7 +11511,7 @@ impl App {
     fn start_index_warm(&mut self) {
         if !crate::android_fs::has_all_files_access() {
             self.index_warm = LoadState::Failed;
-            self.status = "Turn on All files access for vana-client in system settings.".into();
+            self.status = load_error::NO_ACCESS.into();
             return;
         }
         if self.index.is_some() {
@@ -11838,9 +11846,9 @@ impl App {
         // time-out freed the UI (update_netwait), maybe during the next job.
         if !matches!(
             task,
-            Task::GameUi(_)
+            Task::GameUi(..)
                 | Task::LoadProblem(..)
-                | Task::Flyover(_)
+                | Task::Flyover(..)
                 | Task::Nation(..)
                 | Task::Select(..)
                 | Task::CreatorBackdrop(_)
@@ -11972,7 +11980,8 @@ impl App {
                 log::warn!("select scene: {e:#}");
                 self.select_state = LoadState::Failed;
             }
-            Task::Flyover(Ok(mut data)) => {
+            Task::Flyover(n, _) if !self.fly_load.is_last(n) || self.flyover_state != LoadState::Loading => {}
+            Task::Flyover(_, Ok(mut data)) => {
                 self.flyover_next = std::mem::take(&mut data.rest);
                 let mut f = flyover::Flyover::new(data, select::TITLE_VOICES);
                 f.clip_x = crate::dat::weather::clipping_factor(self.cfg.game.for_character(None).get(0x3e));
@@ -11992,26 +12001,36 @@ impl App {
                     }
                 }
             }
-            Task::Flyover(Err(e)) => {
+            Task::Flyover(_, Err(e)) => {
                 log::warn!("title flyover: {e:#}");
                 self.flyover_state = LoadState::Failed;
             }
-            Task::GameUi(Ok(data)) => {
+            Task::GameUi(n, _) if !self.ui_load.is_last(n) || self.game_ui_state != LoadState::Loading => {
+                log::info!("lobby UI: the result of an older load is dropped");
+            }
+            Task::GameUi(_, Ok(data)) => {
+                self.reload.reset();
                 let mut gu = GameUi::new(data);
                 // The lobby's windows wear the modern frames when Modern is chosen (the default stays retail).
                 gu.skin_theme(&self.cfg.modern_theme);
                 gu.modern_skin(self.cfg.modern_ui);
                 self.game_ui = Some(gu);
             }
-            Task::GameUi(Err(e)) => {
+            Task::GameUi(_, Err(e)) => {
                 log::warn!("lobby UI: {e:#}");
                 self.game_ui_failed();
             }
-            Task::LoadProblem(dir, problem) => {
-                if dir == self.cfg.ffxi_dir() {
-                    self.load_problem = problem;
-                }
+            Task::LoadProblem(n, _) if !self.ui_load.is_last(n) || self.game_ui_state != LoadState::Failed => {}
+            Task::LoadProblem(_, Some(p)) => self.load_reason = load_error::Reason::Known(p),
+            // The files are all there: the open index can be older than they are (a base shared since).
+            Task::LoadProblem(_, None) if self.reload.once(&self.cfg.ffxi_dir()) => {
+                log::info!("game files: nothing wrong found, loading them once more");
+                #[cfg(target_os = "android")]
+                self.android_reload_profile();
+                #[cfg(not(target_os = "android"))]
+                self.reload_profile();
             }
+            Task::LoadProblem(_, None) => self.load_reason = load_error::Reason::Unknown,
             Task::TwoFa(r) => {
                 if matches!(r, Ok(Reply::TotpRemoved)) {
                     let (server, username) = (self.cfg.server.clone(), self.cfg.username.clone());
@@ -17895,6 +17914,7 @@ impl App {
                 }
                 server_picker::Action::Use(p, dir, connection) => {
                     self.server_picker = None;
+                    self.reload.reset();
                     let first = self.first_run.take().is_some() || !self.cfg.installed;
                     #[cfg(target_os = "android")]
                     let first = {
@@ -17956,6 +17976,7 @@ impl App {
                     #[cfg(not(target_os = "android"))]
                     {
                         self.cfg.game_dir = dir;
+                        self.reload.reset();
                         self.audio = None;
                         self.audio_tried = false;
                         self.music_installed = crate::dat::installed(&self.cfg.main_ffxi_dir());
@@ -17992,14 +18013,18 @@ impl App {
             match editor.ui(ctx) {
                 game_data::Action::Close => self.game_data = None,
                 game_data::Action::Apply(dir) => {
-                    let replaces = editor.replaces_active;
-                    self.game_data = None;
-                    if !replaces {
-                        self.android_use_game_dir(dir);
-                    } else if let Err(e) = self.android_replace_game_dir(dir) {
-                        let mut editor = game_data::Editor::after_error(self.cfg.active_game_dir().to_path_buf());
-                        editor.refuse(e);
-                        self.game_data = Some(editor);
+                    let used = if editor.replaces_active {
+                        self.android_replace_game_dir(dir)
+                    } else {
+                        self.cfg.check_main_game_dir(&dir).map(|()| self.android_use_game_dir(dir))
+                    };
+                    match used {
+                        Ok(()) => self.game_data = None,
+                        Err(e) => {
+                            if let Some(editor) = self.game_data.as_mut() {
+                                editor.refuse(e);
+                            }
+                        }
                     }
                 }
                 game_data::Action::None => {}
@@ -18028,7 +18053,7 @@ impl App {
                 // With Modern on, in the theme's frame and colours. Android's Game data window can fix it from here.
                 let m = self.modern.as_ref().filter(|_| self.cfg.modern_ui);
                 let android = cfg!(target_os = "android");
-                let _open = load_error::show(ctx, m, self.load_problem, &status, android);
+                let _open = load_error::show(ctx, m, self.load_reason, android);
                 #[cfg(target_os = "android")]
                 {
                     self.ui_drawn = true;
@@ -20478,11 +20503,11 @@ impl App {
         }
         #[cfg(target_os = "android")]
         if self.index.is_none() {
-            if self.index_warm == LoadState::Loading {
-                return;
-            }
+            // It can fail at once (All files access is off): then game_data() below says so.
             if self.index_warm == LoadState::Idle {
                 self.start_index_warm();
+            }
+            if self.index_warm == LoadState::Loading {
                 return;
             }
         }
@@ -20499,7 +20524,7 @@ impl App {
             }
         };
         let dll = crate::dat::ffximain(&self.cfg.ffxi_dir());
-        let tx = self.tasks_tx.clone();
+        let (load, tx) = (self.ui_load.begin(), self.tasks_tx.clone());
         // Config-tool 0036 (FUN_10119400): the font texture.
         let quality = match self.cfg.tool("0036") {
             0 => crate::dat::font::Quality::Compressed,
@@ -20510,22 +20535,23 @@ impl App {
             let data = std::fs::read(&dll)
                 .map_err(anyhow::Error::from)
                 .and_then(|b| GameUiData::load_with(&index, &b, quality));
-            let _ = tx.send(Task::GameUi(data));
+            let _ = tx.send(Task::GameUi(load, data));
         });
     }
 
     /// The game UI can't load: the error screen shows. A worker finds the reason, once for each failure.
     fn game_ui_failed(&mut self) {
         self.game_ui_state = LoadState::Failed;
-        self.load_problem = None;
+        let load = self.ui_load.begin();
         #[cfg(target_os = "android")]
         if !crate::android_fs::has_all_files_access() {
+            self.load_reason = load_error::Reason::NoAccess;
             return;
         }
+        self.load_reason = load_error::Reason::Checking;
         let (dir, tx) = (self.cfg.ffxi_dir(), self.tasks_tx.clone());
         std::thread::spawn(move || {
-            let problem = crate::dat::check::explain(&dir);
-            let _ = tx.send(Task::LoadProblem(dir, problem));
+            let _ = tx.send(Task::LoadProblem(load, crate::dat::check::explain(&dir)));
         });
     }
 
@@ -20534,11 +20560,11 @@ impl App {
         self.flyover_state = LoadState::Loading;
         #[cfg(target_os = "android")]
         if self.index.is_none() {
-            if self.index_warm == LoadState::Loading {
-                return;
-            }
+            // It can fail at once (All files access is off): then game_data() below says so.
             if self.index_warm == LoadState::Idle {
                 self.start_index_warm();
+            }
+            if self.index_warm == LoadState::Loading {
                 return;
             }
         }
@@ -20550,7 +20576,7 @@ impl App {
             self.flyover_state = LoadState::Failed;
             return;
         };
-        let tx = self.tasks_tx.clone();
+        let (load, tx) = (self.fly_load.begin(), self.tasks_tx.clone());
         let queue = std::mem::take(&mut self.flyover_next);
         // Op 0xaf's content bits: the account's and the installed ones; before login the installed alone (inferred).
         let enabled = match &self.phase {
@@ -20558,7 +20584,7 @@ impl App {
             _ => self.installed,
         };
         std::thread::spawn(move || {
-            let _ = tx.send(Task::Flyover(flyover::FlyoverData::load_next(&index, &keys, queue, enabled)));
+            let _ = tx.send(Task::Flyover(load, flyover::FlyoverData::load_next(&index, &keys, queue, enabled)));
         });
     }
 

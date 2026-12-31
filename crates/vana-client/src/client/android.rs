@@ -326,6 +326,7 @@ impl App {
 
     /// The Game data window's folder: saved, and the game files loaded again from it (as a first start's end).
     pub(super) fn android_use_game_dir(&mut self, game_dir: std::path::PathBuf) {
+        self.reload.reset();
         self.cfg.game_dir = game_dir.clone();
         crate::android_fs::mark_setup_done(&game_dir);
         self.cfg.installed = true;
@@ -336,16 +337,19 @@ impl App {
 
     /// The error screen's Game data window: its folder replaces the one that did not load. Err: it can't.
     pub(super) fn android_replace_game_dir(&mut self, dir: std::path::PathBuf) -> Result<(), String> {
-        if self.cfg.login_game_dir.is_none() {
+        let main = self.cfg.login_game_dir.is_none();
+        self.cfg.replace_active_game_dir(dir.clone())?;
+        if main {
             self.android_use_game_dir(dir);
             return Ok(());
         }
-        self.cfg.replace_active_game_dir(dir)?;
+        self.reload.reset();
         self.android_reload_profile();
         Ok(())
     }
 
     pub(super) fn android_reload_profile(&mut self) {
+        self.status.clear();
         // The index worker reads enabled overlays from disk. Publish that selection before starting it.
         if let Err(e) = self.cfg.save() {
             self.status = format!("Could not save server settings: {e}");
@@ -353,6 +357,7 @@ impl App {
         }
         crate::dat::dll_files_changed();
         crate::dat::overlays_changed();
+        self.music_installed = crate::dat::installed(&self.cfg.main_ffxi_dir());
         self.codec = None;
         self.name_tables = None;
         self.audio = None;

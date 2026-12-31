@@ -371,7 +371,7 @@ impl FirstRun {
         }
         let cwd = self.browser_at.clone();
         let listing = crate::client::folder_pick::dir_listing(&cwd);
-        match crate::client::folder_pick::browser(ui, &cwd, listing) {
+        match crate::client::folder_pick::browser(ui, &cwd, listing, false) {
             crate::client::folder_pick::BrowserAction::Up => {
                 self.browser_at = crate::client::folder_pick::go_up(&cwd);
             }

@@ -92,35 +92,36 @@ fn owners(game: &Path) -> impl Iterator<Item = &Path> {
     base.into_iter().chain(game.ancestors().nth(2).filter(|_| game.ends_with(GAME)))
 }
 
-/// `root` holds an index of any version.
-fn any_index(root: &Path) -> bool {
+/// `root` holds an index of another version than ours.
+fn other_index(root: &Path) -> bool {
     fs::read_dir(root).into_iter().flatten().flatten().any(|e| {
         let name = e.file_name();
-        name.to_str().is_some_and(|n| n.starts_with(".vana-rom-v") && n.ends_with(".json"))
+        name.to_str().is_some_and(|n| n != MANIFEST && n.starts_with(".vana-rom-v") && n.ends_with(".json"))
     })
+}
+
+/// On an error of Index::open: the index is valid JSON of a shape this version does not know.
+#[derive(Debug)]
+pub(super) struct UnknownFormat;
+
+impl std::fmt::Display for UnknownFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Unknown library index format")
+    }
 }
 
 /// `game` was a base or a profile of a shared library, by the files left in it, and is not in a library now.
 pub(super) fn moved(game: &Path) -> bool {
     !owners(game).any(|r| is_base(r) || is_profile(r))
-        && owners(game).any(|r| r.join(INDEXED_BASE).is_file() || any_index(r))
+        && owners(game).any(|r| r.join(INDEXED_BASE).is_file() || has_index(r) || other_index(r))
 }
 
-/// The library folder that owns `game` has an index this version does not know: another version's file alone, or
-/// JSON of another shape. For a folder that did not load.
-pub(super) fn newer_index(game: &Path) -> bool {
+/// The library folder that owns `game` has no index of ours, but one of another version. A linked index, or one that
+/// can't be looked at, is ours: only one that is truly not there counts.
+pub(crate) fn newer_index(game: &Path) -> bool {
     owners(game).filter(|r| is_base(r) || is_profile(r)).any(|root| {
-        let index = root.join(MANIFEST);
-        if !index.exists() {
-            return any_index(root);
-        }
-        if !index.metadata().is_ok_and(|m| m.len() <= 32 << 20) {
-            return false;
-        }
-        fs::read(index).is_ok_and(|b| {
-            serde_json::from_slice::<serde::de::IgnoredAny>(&b).is_ok()
-                && serde_json::from_slice::<BTreeMap<u32, String>>(&b).is_err()
-        })
+        let ours = root.join(MANIFEST).symlink_metadata();
+        ours.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) && other_index(root)
     })
 }
 
@@ -154,7 +155,12 @@ impl Index {
         };
         let path = root.join(MANIFEST);
         ensure!(!path.is_symlink() && path.metadata()?.len() <= 32 << 20, "Invalid library index");
-        let files: BTreeMap<u32, String> = serde_json::from_slice(&fs::read(path)?)?;
+        let json = fs::read(path)?;
+        let files: BTreeMap<u32, String> = serde_json::from_slice(&json).map_err(|e| {
+            let known = serde_json::from_slice::<serde::de::IgnoredAny>(&json).is_err();
+            let e = anyhow::Error::from(e);
+            if known { e } else { e.context(UnknownFormat) }
+        })?;
         ensure!(files.values().all(|s| digest_ok(s)), "Invalid DAT fingerprint");
         Ok(Self { pool: pool(root)?, files })
     }

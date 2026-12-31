@@ -73,16 +73,21 @@ pub fn dir_listing(cwd: &Path) -> DirListing {
     }
 }
 
-/// In-app folder list. `cwd` is shown; the caller applies [`BrowserAction`].
+/// In-app folder list. `cwd` is shown; the caller applies [`BrowserAction`]. `focus`: the controller starts on Use this
+/// folder.
 #[cfg(target_os = "android")]
-pub fn browser(ui: &mut egui::Ui, cwd: &Path, listing: DirListing) -> BrowserAction {
+pub fn browser(ui: &mut egui::Ui, cwd: &Path, listing: DirListing, focus: bool) -> BrowserAction {
     let mut action = BrowserAction::None;
     ui.label(egui::RichText::new(cwd.display().to_string()).size(12.0).font(egui::FontId::monospace(12.0)));
     ui.horizontal(|ui| {
         if ui.button("Up").clicked() {
             action = BrowserAction::Up;
         }
-        if ui.button("Use this folder").clicked() {
+        let this = ui.button("Use this folder");
+        if focus {
+            this.request_focus();
+        }
+        if this.clicked() {
             action = BrowserAction::Use;
         }
         if ui.button("Cancel").clicked() {

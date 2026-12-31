@@ -105,6 +105,11 @@ pub fn install_complete(ffxi_dir: &Path) -> bool {
     !incomplete(ffxi_dir)
 }
 
+/// A server's profile that only looks unfinished: a newer version of the app stored it.
+pub(super) fn newer_profile(ffxi_dir: &Path) -> bool {
+    super::horizon::incomplete(ffxi_dir) && crate::dat::library::newer_index(ffxi_dir)
+}
+
 /// Short explanation for the recovery screen when [`incomplete`] is true.
 pub fn install_incomplete_detail(ffxi_dir: &Path) -> String {
     let mut parts = Vec::new();
@@ -200,7 +205,7 @@ fn settle(cfg: &crate::config::Config, mut done: bool) -> (bool, bool) {
     if only_server_files(cfg) {
         return (installed, done);
     }
-    if interrupted_install(game_dir) || incomplete(&ffxi) {
+    if interrupted_install(game_dir) || incomplete(&ffxi) && !newer_profile(&ffxi) {
         done = false;
     } else if done {
         installed = true;
@@ -240,7 +245,11 @@ fn unfinished(game_dir: &Path, ffxi_dir: &Path) -> bool {
 /// [`before_title`] on Android, for a setup marker that is there or not.
 #[cfg(any(target_os = "android", test))]
 fn gate(game_dir: &Path, ffxi_dir: &Path, installed: bool, setup_done: bool) -> bool {
-    unfinished(game_dir, ffxi_dir) || recovery(game_dir, setup_done) || !setup_done || !installed
+    if !setup_done || !installed || interrupted_install(game_dir) {
+        return true;
+    }
+    // A newer version's files need the error screen's advice, not an install.
+    (unfinished(game_dir, ffxi_dir) || recovery(game_dir, setup_done)) && !newer_profile(ffxi_dir)
 }
 
 /// Whether the client should open the first-start window before the title screen.
@@ -267,6 +276,9 @@ pub fn existing(picked: &Path) -> Result<PathBuf> {
     };
     #[cfg(target_os = "android")]
     if super::horizon::incomplete(&game_dir.join("FINAL FANTASY XI")) {
+        if newer_profile(&game_dir.join("FINAL FANTASY XI")) {
+            anyhow::bail!(crate::dat::check::Problem::NewerFormat.text());
+        }
         anyhow::bail!("Server install unfinished. Resume it from the same installation source.");
     }
     if incomplete(&game_dir.join("FINAL FANTASY XI")) {
@@ -282,7 +294,7 @@ pub fn existing(picked: &Path) -> Result<PathBuf> {
 /// the file tables and the library's index, so not for every frame.
 pub(super) fn usable(picked: &Path) -> Result<PathBuf> {
     let game_dir = existing(picked)?;
-    if let Some(p) = crate::dat::check::explain(&game_dir.join("FINAL FANTASY XI")) {
+    if let Some(p) = crate::dat::check::explain_now(&game_dir.join("FINAL FANTASY XI")) {
         anyhow::bail!(p.text());
     }
     Ok(game_dir)
@@ -1072,6 +1084,26 @@ mod tests {
         assert!(needs_recovery(&game));
         std::fs::remove_file(game.join(MARKER)).unwrap();
         assert!(!needs_recovery(&game));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A server's profile with only a newer version's index goes on to the error screen, which names the reason.
+    #[test]
+    fn a_newer_profile_is_not_an_unfinished_install() {
+        let base = std::env::temp_dir().join(format!("vana-newer-{}", std::process::id()));
+        let root = base.join("Library/profiles/server");
+        let game = root.join("SquareEnix");
+        let ffxi = game.join("FINAL FANTASY XI");
+        std::fs::create_dir_all(&ffxi).unwrap();
+        std::fs::write(ffxi.join("VTABLE.DAT"), b"").unwrap();
+        std::fs::write(ffxi.join("FTABLE.DAT"), [0u8; 2]).unwrap();
+        std::fs::write(ffxi.join("FFXiMain.dll"), b"").unwrap();
+        assert!(super::super::horizon::incomplete(&ffxi) && !newer_profile(&ffxi));
+        std::fs::write(root.join(".vana-rom-v2.json"), b"{}").unwrap();
+        assert!(newer_profile(&ffxi) && !gate(&game, &ffxi, true, true));
+        assert!(gate(&game, &ffxi, true, false) && gate(&game, &ffxi, false, true));
+        std::fs::write(game.join(MARKER), b"").unwrap();
+        assert!(gate(&game, &ffxi, true, true));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

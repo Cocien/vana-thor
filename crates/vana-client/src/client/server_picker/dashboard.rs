@@ -114,6 +114,10 @@ impl Picker {
             }
             return Action::Play;
         }
+        if firstrun::newer_profile(&cfg.ffxi_dir()) {
+            self.note = crate::dat::check::Problem::NewerFormat.text().into();
+            return Action::Stay;
+        }
         self.open_storage(Page::Home);
         Action::Stay
     }

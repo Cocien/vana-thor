@@ -3,6 +3,7 @@
 //! cannot do without are there. Nothing is hashed and no ROM folder is walked.
 
 use super::{add_new_ids, find, library, tables};
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum Problem {
     FilesMissing,
     /// No usable file tables.
     NoTables,
+    /// The storage gave an error, twice or more; nothing is known about the files.
+    ReadFailed,
 }
 
 impl Problem {
@@ -26,8 +29,8 @@ impl Problem {
     pub fn text(self) -> &'static str {
         match self {
             Self::Moved => {
-                "These game files were moved out of the folder they were shared in. Choose the original Game/Vana \
-                 folder, or install the game again."
+                "These game files were moved out of the folder they were shared in. Move them back to where they \
+                 were in Game/Vana, or install the game again."
             }
             Self::SharedFilesMissing => {
                 "Some of the shared files this game needs are missing. Choose another game folder, or install the game \
@@ -45,15 +48,70 @@ impl Problem {
                 "This folder does not hold a complete game. Choose the folder that contains FINAL FANTASY XI, or install \
                  the game again."
             }
+            Self::ReadFailed => "The game files could not be read. Try again.",
         }
     }
 }
 
-/// The problem with the "FINAL FANTASY XI" folder `game`, its details in the log. The enabled mod packs count.
+/// How long to wait before each new look at a folder with a problem, in ms: a storage error can pass.
+const WORKER: &[u64] = &[100, 400];
+const UI: &[u64] = &[120];
+
+/// The problem with the "FINAL FANTASY XI" folder `game`, its details in the log. The enabled mod packs count. For a
+/// worker thread: it can wait half a second.
 pub fn explain(game: &Path) -> Option<Problem> {
-    let (problem, detail) = find_problem(game, &crate::config::enabled_mod_dirs())?;
-    log::warn!("game files in {}: {problem:?}: {detail}", game.display());
-    Some(problem)
+    explain_with(game, &crate::config::enabled_mod_dirs())
+}
+
+/// `explain`, with these mod packs.
+pub fn explain_with(game: &Path, packs: &[PathBuf]) -> Option<Problem> {
+    logged(game, packs, WORKER)
+}
+
+/// `explain` for a press on the UI thread, with one short wait at most.
+pub fn explain_now(game: &Path) -> Option<Problem> {
+    logged(game, &crate::config::enabled_mod_dirs(), UI)
+}
+
+fn logged(game: &Path, packs: &[PathBuf], waits: &[u64]) -> Option<Problem> {
+    let start = std::time::Instant::now();
+    let found = look_again(waits, || find_problem(game, packs));
+    let ms = start.elapsed().as_millis();
+    match &found {
+        Some((p, detail)) => log::warn!("game files in {}: {p:?}: {detail} ({ms} ms)", game.display()),
+        None => log::info!("game files in {}: no problem found ({ms} ms)", game.display()),
+    }
+    found.map(|f| f.0)
+}
+
+/// The problem that is still there after every wait.
+fn look_again<T>(waits: &[u64], mut look: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut found = look()?;
+    for &ms in waits {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        found = look()?;
+    }
+    Some(found)
+}
+
+/// Not there, as opposed to a storage error that says nothing about the file.
+fn missing(e: &io::Error) -> bool {
+    matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+}
+
+/// Whether the file is there. Err: that could not be found out.
+fn is_there(path: &Path) -> Result<bool, (Problem, String)> {
+    match path.metadata() {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if missing(&e) => Ok(false),
+        Err(e) => Err((Problem::ReadFailed, format!("{}: {e}", path.display()))),
+    }
+}
+
+/// `p`, unless `e` is a storage error.
+fn problem_of(e: &anyhow::Error, p: Problem) -> (Problem, String) {
+    let storage = e.chain().filter_map(|c| c.downcast_ref::<io::Error>()).any(|e| !missing(e));
+    (if storage { Problem::ReadFailed } else { p }, format!("{e:#}"))
 }
 
 /// What the title screen cannot open without (GameUiData::load_with).
@@ -64,18 +122,20 @@ fn needed() -> Vec<u32> {
 
 /// The problem and its details, or none for a folder that can load. `packs`: the mod packs on top.
 fn find_problem(game: &Path, packs: &[PathBuf]) -> Option<(Problem, String)> {
-    let mut entries = match tables(game) {
-        Ok(e) if e.iter().any(|e| e.0 != 0) => e,
-        Ok(_) => return Some((Problem::NoTables, "no file tables, or empty ones".into())),
-        Err(e) => return Some((Problem::NoTables, format!("{e:#}"))),
-    };
-    let index = match library::Index::open(game) {
-        Ok(i) => i,
-        Err(e) => {
-            let newer = library::newer_index(game);
-            return Some((if newer { Problem::NewerFormat } else { Problem::IndexUnreadable }, format!("{e:#}")));
-        }
-    };
+    check(game, packs).err()
+}
+
+fn check(game: &Path, packs: &[PathBuf]) -> Result<(), (Problem, String)> {
+    let mut entries = tables(game).map_err(|e| problem_of(&e, Problem::NoTables))?;
+    if !entries.iter().any(|e| e.0 != 0) {
+        // `tables` passes over a table it can't look at.
+        is_there(&game.join("VTABLE.DAT"))?;
+        return Err((Problem::NoTables, "no file tables, or empty ones".into()));
+    }
+    let index = library::Index::open(game).map_err(|e| {
+        let newer = e.is::<library::UnknownFormat>() || library::newer_index(game);
+        problem_of(&e, if newer { Problem::NewerFormat } else { Problem::IndexUnreadable })
+    })?;
     for pack in packs {
         if let Ok(t) = tables(pack) {
             add_new_ids(&mut entries, &t);
@@ -83,26 +143,30 @@ fn find_problem(game: &Path, packs: &[PathBuf]) -> Option<(Problem, String)> {
     }
     for id in needed() {
         let Some(&(rom, packed)) = entries.get(id as usize).filter(|e| e.0 != 0) else {
-            return Some((Problem::NoTables, format!("file id {id} is not in the tables")));
+            return Err((Problem::NoTables, format!("file id {id} is not in the tables")));
         };
         let shared = index.path(rom, packed);
         let path = shared.clone().unwrap_or_else(|| super::loose_path(game, rom, packed));
-        if path.is_file() {
-            continue;
+        let in_pack = || packs.iter().any(|p| pack_has(p, rom, packed));
+        match is_there(&path) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(_) if in_pack() => continue,
+            Err(e) => return Err(e),
         }
         let detail = format!("{} (file id {id}) is missing", path.display());
         // The stock files decide these two: a pack's copy of a title file does not bring the rest of the game back.
         if library::moved(game) {
-            return Some((Problem::Moved, detail));
+            return Err((Problem::Moved, detail));
         }
         if shared.is_none() && library::newer_index(game) {
-            return Some((Problem::NewerFormat, detail));
+            return Err((Problem::NewerFormat, detail));
         }
-        if !packs.iter().any(|p| pack_has(p, rom, packed)) {
-            return Some((if shared.is_some() { Problem::SharedFilesMissing } else { Problem::FilesMissing }, detail));
+        if !in_pack() {
+            return Err((if shared.is_some() { Problem::SharedFilesMissing } else { Problem::FilesMissing }, detail));
         }
     }
-    None
+    Ok(())
 }
 
 /// The pack has its own copy of the file at this place, its names in any case (as overlay::Overlays::scan finds it).
@@ -317,6 +381,69 @@ mod tests {
         Ok(())
     }
 
+    /// Another version's index counts only when ours is truly not there.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_index_is_not_a_newer_one() -> Result<()> {
+        let t = Temp::new("link");
+        for root in [pooled(&t.home()), profile(&t.home())] {
+            let (game, index) = (library::game_path(&root), root.join(".vana-rom-v1.json"));
+            fs::remove_file(&index)?;
+            std::os::unix::fs::symlink(root.join("gone"), &index)?;
+            assert_eq!(problem(&game), Some(Problem::IndexUnreadable));
+            fs::write(root.join(".vana-rom-v2.json"), b"{}")?;
+            assert_eq!(problem(&game), Some(Problem::IndexUnreadable));
+            fs::write(root.join("other.json"), br#"{"version":2}"#)?;
+            fs::remove_file(&index)?;
+            std::os::unix::fs::symlink(root.join("other.json"), &index)?;
+            assert_eq!(problem(&game), Some(Problem::IndexUnreadable));
+        }
+        Ok(())
+    }
+
+    /// A storage error says nothing about the files.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_is_not_damage() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Temp::new("read");
+        let plain = t.0.join("FINAL FANTASY XI");
+        loose(&plain);
+        let (base, server) = (pooled(&t.home()), profile(&t.home()));
+        for (game, blocked) in [
+            (plain.clone(), plain.join("VTABLE.DAT")),
+            (plain.clone(), plain.join("ROM/0")),
+            (plain.clone(), plain.clone()),
+            (library::game_path(&base), base.join(".vana-rom-v1.json")),
+            (library::game_path(&server), server.join(".vana-rom-v1.json")),
+            (library::game_path(&server), t.home().join("Library/objects")),
+        ] {
+            let mode = fs::metadata(&blocked)?.permissions();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0))?;
+            let found = problem(&game);
+            fs::set_permissions(&blocked, mode)?;
+            assert_eq!(found, Some(Problem::ReadFailed), "{}", blocked.display());
+            assert_eq!(problem(&game), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_problem_that_passes_is_not_named() {
+        let run = |waits: &[u64], bad: usize| {
+            let mut looks = 0;
+            let found = look_again(waits, || {
+                looks += 1;
+                (looks <= bad).then_some(looks)
+            });
+            (found, looks)
+        };
+        assert_eq!(run(&[1, 1], 0), (None, 1));
+        assert_eq!(run(&[1, 1], 1), (None, 2));
+        assert_eq!(run(&[1, 1], 9), (Some(3), 3));
+        assert!(WORKER.iter().sum::<u64>() <= 500 && UI.iter().sum::<u64>() <= 150);
+    }
+
     #[test]
     fn tables_without_their_files() {
         let t = Temp::new("rom");
@@ -354,6 +481,7 @@ mod tests {
             Problem::NewerFormat,
             Problem::FilesMissing,
             Problem::NoTables,
+            Problem::ReadFailed,
         ] {
             let text = p.text();
             assert!(text.len() < 170 && text.ends_with('.') && text.matches(". ").count() == 1, "{text}");

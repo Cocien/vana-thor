@@ -2093,11 +2093,28 @@ impl Config {
         }
     }
 
+    /// Err: `dir` belongs to a server that does not play from `game_dir`. The login's does when it has no folder of its
+    /// own; else `game_dir` is PlayOnline's. The folder that is `game_dir` already stays: a first start can put a
+    /// server's there.
+    #[cfg(any(target_os = "android", test))]
+    pub fn check_main_game_dir(&self, dir: &std::path::Path) -> Result<(), String> {
+        if dir == self.game_dir {
+            return Ok(());
+        }
+        let host = if self.login_game_dir.is_some() {
+            "playonline".to_string()
+        } else {
+            ServerProfile::from_config(self).host
+        };
+        crate::client::horizon::check_owner(dir, &host)
+    }
+
     /// Another folder in place of the one in use, whose files did not load: the server's own when this login has one,
     /// else `game_dir`. Err: it can't be that server's, and nothing changed.
     #[cfg(any(target_os = "android", test))]
     pub fn replace_active_game_dir(&mut self, dir: PathBuf) -> Result<(), String> {
         if self.login_game_dir.is_none() {
+            self.check_main_game_dir(&dir)?;
             self.game_dir = dir;
             return Ok(());
         }
@@ -3067,9 +3084,23 @@ mod tests {
         let mut c = Config { game_dir: main.clone(), server: "test.example".into(), ..Config::default() };
         assert_eq!(c.replace_active_game_dir(new.clone()), Ok(()));
         assert_eq!((c.active_game_dir(), &c.game_dir), (new.as_path(), &new));
+        // A folder installed for another server is not for this one, nor for the main game folder.
+        let owned = |server: &str| {
+            let state = format!(r#"{{"format":"vana-zip-1","source":"other","server":"{server}","build":1}}"#);
+            let dir = game(&format!("{server}/SquareEnix"));
+            std::fs::write(dir.parent().unwrap().join(".vana-install.json"), state).unwrap();
+            dir
+        };
+        let (theirs, ours) = (owned("other.example"), owned("test.example"));
+        assert!(c.replace_active_game_dir(theirs.clone()).is_err_and(|e| e.contains("another server")));
+        assert_eq!(c.game_dir, new);
+        assert_eq!(c.check_main_game_dir(&ours), Ok(()));
+        c.game_dir = theirs.clone();
+        assert_eq!(c.check_main_game_dir(&theirs), Ok(()));
         c.game_dir = main.clone();
         c.set_server_game_dir("test.example", Some(own.clone()));
         c.enter_server_game_dir().unwrap();
+        assert!(c.check_main_game_dir(&ours).is_err() && c.check_main_game_dir(&main).is_ok());
         assert!(c.replace_active_game_dir(base.join("none")).is_err());
         assert_eq!((c.active_game_dir(), c.server_game_dir("test.example")), (own.as_path(), Some(own.as_path())));
         assert_eq!(c.replace_active_game_dir(new.clone()), Ok(()));
