@@ -20485,6 +20485,8 @@ impl App {
     /// Parses the lobby DATs and font on a worker thread.
     fn load_game_ui(&mut self) {
         self.game_ui_state = LoadState::Loading;
+        // Before the wait for the index: a result of the folder before must not count as this load's.
+        let load = self.ui_load.begin();
         #[cfg(target_os = "android")]
         if firstrun::before_title(self.cfg.active_game_dir(), &self.cfg.ffxi_dir(), self.cfg.installed) {
             if self.first_run.is_none() {
@@ -20524,7 +20526,7 @@ impl App {
             }
         };
         let dll = crate::dat::ffximain(&self.cfg.ffxi_dir());
-        let (load, tx) = (self.ui_load.begin(), self.tasks_tx.clone());
+        let tx = self.tasks_tx.clone();
         // Config-tool 0036 (FUN_10119400): the font texture.
         let quality = match self.cfg.tool("0036") {
             0 => crate::dat::font::Quality::Compressed,
@@ -20558,6 +20560,7 @@ impl App {
     /// Loads a random title movie and its zone on a worker thread.
     fn load_flyover(&mut self) {
         self.flyover_state = LoadState::Loading;
+        let load = self.fly_load.begin();
         #[cfg(target_os = "android")]
         if self.index.is_none() {
             // It can fail at once (All files access is off): then game_data() below says so.
@@ -20576,7 +20579,7 @@ impl App {
             self.flyover_state = LoadState::Failed;
             return;
         };
-        let (load, tx) = (self.fly_load.begin(), self.tasks_tx.clone());
+        let tx = self.tasks_tx.clone();
         let queue = std::mem::take(&mut self.flyover_next);
         // Op 0xaf's content bits: the account's and the installed ones; before login the installed alone (inferred).
         let enabled = match &self.phase {
