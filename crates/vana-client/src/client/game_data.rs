@@ -88,10 +88,12 @@ impl Editor {
             let arrows = [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight];
             (any(&[Key::Escape, Key::BrowserBack]), any(&arrows))
         });
+        let mut leave_box = false;
         if back {
             // One step at a time: out of the text box, out of the folder list, out of the window.
             if std::mem::take(&mut self.typing) {
-                self.focus = Some(Focus::Browse);
+                leave_box = true;
+                self.focus = Some(if self.browser_at.is_some() { Focus::List } else { Focus::Browse });
             } else if self.browser_at.take().is_some() {
                 self.close_list();
             } else {
@@ -129,7 +131,11 @@ impl Editor {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Folder:").size(15.0));
                     let path = egui::TextEdit::singleline(&mut self.path_input).desired_width(f32::INFINITY).show(ui);
-                    self.typing = path.response.has_focus();
+                    if leave_box {
+                        // egui drops it for Escape only, not for Android's Back.
+                        path.response.surrender_focus();
+                    }
+                    self.typing = !leave_box && path.response.has_focus();
                     ui.add_space(6.0);
                     let typed = PathBuf::from(self.path_input.trim());
                     let (install_line, install_color) = if !typed.as_os_str().is_empty() {
