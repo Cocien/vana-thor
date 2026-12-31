@@ -140,8 +140,9 @@ install; check your server's rules before you turn it on. An existing setting is
 
 **Updates are installed by you.** Once a day the app asks GitHub whether a newer vana-thor release is out; when one
 is, the title screen shows **Update**, and the window names the version and its title. Update there opens the
-release page in your browser: the app itself downloads and installs nothing. Download the APK from that page and
-install it over the old one; settings are kept. Config → Settings → Screen → **Update check** turns the check off, and **Test
+release page in your browser; download the APK from that page and install it over the old one. The **App update**
+page in Server Select can download it for you instead: only when you ask, it checks the file and hands it to
+Android's installer, which asks you before it installs. Settings are kept either way. Config → Settings → Screen → **Update check** turns the check off, and **Test
 builds** also offers pre-releases. Releases are signed with vana-thor's own key, so an update installs over an
 earlier vana-thor release, but not over a build signed with another key.
 
