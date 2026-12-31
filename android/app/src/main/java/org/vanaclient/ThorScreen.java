@@ -273,6 +273,20 @@ public final class ThorScreen {
         });
     }
 
+    /**
+     * A field on the TOP screen wants Android's keyboard. The Thor can open that keyboard on the bottom display,
+     * where the companion would cover it: until {@code on} is false the companion stays behind it.
+     */
+    public static void setTopIme(Activity a, boolean on) {
+        a.runOnUiThread(() -> {
+            topIme = on;
+            Screen screen = presentation;
+            if (screen != null) {
+                screen.applyTopIme();
+            }
+        });
+    }
+
     /** The Keyboard tab's text box (Config Keyboard → Android), in surface pixels. */
     public static void setImeField(Activity a, boolean show, boolean enabled, String hint, int x, int y, int w, int h) {
         a.runOnUiThread(() -> {
@@ -579,6 +593,13 @@ public final class ThorScreen {
         return d == null ? -1 : d.getDisplayId();
     }
 
+    /** A top-screen field wants the keyboard ({@link #setTopIme}). UI thread only. */
+    private static boolean topIme;
+    /** The companion has been told of that keyboard's insets once, so it does go behind it on this device. */
+    private static boolean topImeInFront;
+    /** How long the keyboard gets to show before {@link Screen#makeRoom} looks for it. */
+    private static final long TOP_IME_WAIT_MS = 900;
+
     /** The "keyboard opened on the top screen" note is shown once per process. */
     private static boolean notedImeTop;
 
@@ -624,6 +645,10 @@ public final class ThorScreen {
         private static int nextSeq = 1;
         /** Last typing, Enter or tap in the box: the idle release counts from here. */
         private long fieldUsedAt;
+        /** Bumped by each {@link #applyTopIme}, so an older delayed check does nothing. */
+        private int topWatch;
+        /** The window is cut to the upper half to leave room for the keyboard. */
+        private boolean halved;
         /** Set while a key is being handed to the activity, so that path cannot call back in here. */
         private boolean routing;
 
@@ -637,7 +662,8 @@ public final class ThorScreen {
             Window w = getWindow();
             if (w != null) {
                 // Keys stay with the game. Touch still arrives here, and is not forwarded to the activity.
-                w.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                w.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                applyFocusFlags();
                 w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
                 // The bottom panel defaults to 120 Hz. The companion draws at 10-30 fps: ask for 60.
                 WindowManager.LayoutParams lp = w.getAttributes();
@@ -654,6 +680,7 @@ public final class ThorScreen {
             root.addView(sv, new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
             setContentView(root);
+            applyTopIme();
             root.getViewTreeObserver().addOnGlobalLayoutListener(() -> {
                 Rect vis = new Rect();
                 root.getWindowVisibleDisplayFrame(vis);
@@ -682,6 +709,17 @@ public final class ThorScreen {
         }
 
         void noteImeVisible(boolean visible) {
+            if (!ime) {
+                // Not ours: the top screen's keyboard, in front of this window as asked.
+                if (visible && topIme) {
+                    if (!topImeInFront) {
+                        topImeInFront = true;
+                        logi("android keyboard: in front of the companion for the top screen");
+                    }
+                    halve(false);
+                }
+                return;
+            }
             if (visible) {
                 if (!imeSeen && ime) {
                     Display d = getDisplay();
@@ -802,17 +840,14 @@ public final class ThorScreen {
 
         void applyWiki(boolean show, String url, boolean back, boolean forward, boolean home, int x, int y, int w, int h) {
             wikiShown = show;
-            Window window = getWindow();
             if (!show) {
                 setIme(false);
                 if (web != null) {
                     web.setVisibility(View.GONE);
                     pauseWeb();
                 }
-                // The Keyboard tab's box may hold the keyboard: leave the window focusable for it.
-                if (window != null && !ime) {
-                    window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
-                }
+                // The Keyboard tab's box may hold the keyboard: this leaves the window focusable for it.
+                applyFocusFlags();
                 return;
             }
             ensureWeb();
@@ -835,6 +870,91 @@ public final class ThorScreen {
                 web.goBack();
             } else if (forward && web.canGoForward()) {
                 web.goForward();
+            }
+        }
+
+        /**
+         * Who gets the keys, and whether Android's keyboard goes in front of this window. The two flags are set
+         * together: FLAG_ALT_FOCUSABLE_IM puts a window that is not focusable behind the keyboard, but keeps a
+         * focusable one from using it.
+         */
+        private void applyFocusFlags() {
+            Window window = getWindow();
+            if (window == null) {
+                return;
+            }
+            int both = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+            int flags = ime ? 0 : topIme ? both : WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+            window.setFlags(flags, both);
+        }
+
+        /** {@link #setTopIme} changed (or this window is new). */
+        void applyTopIme() {
+            applyFocusFlags();
+            final int watch = ++topWatch;
+            if (!topIme) {
+                halve(false);
+            } else if (!topImeInFront && root != null) {
+                root.postDelayed(() -> makeRoom(watch), TOP_IME_WAIT_MS);
+            }
+        }
+
+        /**
+         * The fallback for a device where the flags do not bring the keyboard in front: a window behind the keyboard
+         * gets its insets, and none came. If Android says the keyboard is up and it is not on the top screen, it is
+         * covered, so the companion keeps to the upper half until the field is done.
+         */
+        private void makeRoom(final int watch) {
+            Activity a = activity;
+            if (watch != topWatch || !topIme || ime || topImeInFront || a == null || hardKeyboard()) {
+                return;
+            }
+            if (imeLikelyOpen()) {
+                noteImeVisible(true);
+                return;
+            }
+            View served = a.getCurrentFocus();
+            InputMethodManager imm = (InputMethodManager) a.getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (served == null || imm == null || imeOnTop()) {
+                return;
+            }
+            imm.showSoftInput(served, InputMethodManager.SHOW_IMPLICIT, new android.os.ResultReceiver(new Handler(Looper.getMainLooper())) {
+                @Override
+                protected void onReceiveResult(int code, Bundle data) {
+                    if (code != InputMethodManager.RESULT_SHOWN && code != InputMethodManager.RESULT_UNCHANGED_SHOWN) {
+                        return;
+                    }
+                    root.postDelayed(() -> {
+                        if (watch != topWatch || !topIme || ime || topImeInFront || imeOnTop()) {
+                            return;
+                        }
+                        if (imeLikelyOpen()) {
+                            noteImeVisible(true);
+                            return;
+                        }
+                        logi("android keyboard: up but not in front of the companion; companion in the upper half");
+                        halve(true);
+                    }, TOP_IME_WAIT_MS);
+                }
+            });
+        }
+
+        /** Cuts the window to the upper half of the display, or gives it the whole display again. */
+        private void halve(boolean on) {
+            Window window = getWindow();
+            if (window == null || halved == on) {
+                return;
+            }
+            halved = on;
+            WindowManager.LayoutParams lp = window.getAttributes();
+            if (on) {
+                DisplayMetrics m = new DisplayMetrics();
+                getDisplay().getRealMetrics(m);
+                window.setGravity(android.view.Gravity.TOP);
+                window.setLayout(lp.width, m.heightPixels / 2);
+            } else {
+                window.setGravity(android.view.Gravity.FILL);
+                window.setLayout(lp.width, WindowManager.LayoutParams.MATCH_PARENT);
             }
         }
 
@@ -862,7 +982,8 @@ public final class ThorScreen {
                 imeTarget = target;
                 imeShownAt = android.os.SystemClock.uptimeMillis();
                 final int watch = ++imeWatch;
-                window.clearFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                applyFocusFlags();
+                halve(false);
                 target.requestFocus();
                 target.post(() -> {
                     if (!ime || imeTarget != target) {
@@ -916,7 +1037,7 @@ public final class ThorScreen {
                 if (was != null) {
                     was.clearFocus();
                 }
-                window.addFlags(WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE);
+                applyFocusFlags();
             }
         }
 
@@ -967,6 +1088,10 @@ public final class ThorScreen {
             root.postDelayed(() -> {
                 if (watch != imeWatch || !ime) {
                     return;
+                }
+                if (!imeSeen && imeLikelyOpen()) {
+                    // Already up for the top screen when this window asked: no inset change came with the show.
+                    noteImeVisible(true);
                 }
                 boolean top = imeOnTop();
                 if (top && !topImeSeen) {

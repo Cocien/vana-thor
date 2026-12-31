@@ -330,6 +330,11 @@ public class VanaClientNativeActivity extends NativeActivity {
         ThorScreen.setImeField(this, show, enabled, hint, x, y, w, h);
     }
 
+    /** A field on the top screen wants Android's keyboard (on), or no longer does. Safe from the game thread. */
+    public void setTopIme(boolean on) {
+        ThorScreen.setTopIme(this, on);
+    }
+
     /**
      * Whether the companion took the Android keyboard's line {@code seq}; {@code tell}: refused on the Tell
      * channel. Safe from the game thread.

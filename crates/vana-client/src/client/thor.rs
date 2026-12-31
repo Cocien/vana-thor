@@ -257,6 +257,7 @@ pub(super) fn after_frame(
     gfx: &mut Gfx,
     gu: Option<&mut super::game_ui::GameUi>,
     foreground: bool,
+    title_field: Option<super::thor_ui::TitleField>,
 ) -> Option<Instant> {
     #[cfg(target_os = "android")]
     sync_enabled(cfg.second_screen, cfg.second_screen_user);
@@ -290,6 +291,7 @@ pub(super) fn after_frame(
         return None;
     }
     g.model.note_screen(true);
+    g.model.note_title(!matches!(phase, Phase::World(_)), title_field);
     // Before the pacing wait: the scan is due on the clock, not on a companion frame.
     if let Phase::World(w) = phase {
         let map_tab = g.model.tab == 0;
@@ -1481,6 +1483,32 @@ pub(crate) fn gesture_from_batch(batch: Vec<TouchEv>, reset: bool) -> Vec<super:
         }
     }
     out
+}
+
+/// What the companion's keys typed for a text field before the game world, for this game frame's input.
+pub(super) fn take_title_keys() -> Vec<egui::Event> {
+    shared().model.take_title_out()
+}
+
+/// The companion's own keys are up, so Android's keyboard is not asked for as well.
+#[cfg(target_os = "android")]
+pub(super) fn own_keys_up() -> bool {
+    companion_showing() && shared().model.own_keys_up()
+}
+
+/// A field on the top screen wants Android's keyboard. That keyboard may open on the bottom display, where the
+/// companion's window covers it unless Java lets it in front.
+#[cfg(target_os = "android")]
+pub(super) fn set_top_ime(on: bool) {
+    static SENT: Mutex<bool> = Mutex::new(false);
+    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
+    if *sent == on {
+        return;
+    }
+    match call_activity("setTopIme", "(Z)V", &[jni::objects::JValue::from(on)]) {
+        Ok(()) => *sent = on,
+        Err(e) => log::warn!("thor: setTopIme: {e}"),
+    }
 }
 
 static NOTED: Mutex<Vec<String>> = Mutex::new(Vec::new());

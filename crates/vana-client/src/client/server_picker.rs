@@ -3231,6 +3231,42 @@ mod tests {
         assert_eq!(picker.form.host, "192.168.1.2");
     }
 
+    /// The companion's keys (client/thor_ui.rs) arrive as these events, with the window itself perhaps not focused.
+    #[test]
+    fn companion_keys_type_into_the_open_box() {
+        let cfg = Config::default();
+        let mut picker = Picker::new(&cfg);
+        picker.enter(Page::Custom);
+        let ctx = egui::Context::default();
+        launcher_key(&mut picker, &cfg, &ctx, None);
+        assert!(!ctx.text_edit_focused());
+        launcher_key(&mut picker, &cfg, &ctx, Some(Key::Enter));
+        launcher_key(&mut picker, &cfg, &ctx, None);
+        assert!(ctx.text_edit_focused());
+        let mut m = super::super::thor_ui::Model::new();
+        let mut frame = |typed: &str| {
+            m.note_title(true, Some(super::super::thor_ui::TitleField::Plain));
+            for ch in typed.chars() {
+                m.title_key(ch);
+            }
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 400.))),
+                events: m.take_title_out(),
+                focused: false,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(matches!(picker.show(ui.ctx(), &cfg), Action::Stay));
+            });
+            out.textures_delta.clear();
+            (picker.form.host.clone(), ctx.text_edit_focused())
+        };
+        assert_eq!(frame("local"), ("local".to_string(), true));
+        assert_eq!(frame("\u{8}"), ("loca".to_string(), true));
+        assert_eq!(frame(""), ("loca".to_string(), true));
+        assert_eq!(frame("\n"), ("loca".to_string(), false), "Enter closes the box, as a keyboard's does");
+    }
+
     #[test]
     fn server_profiles_navigate_back_without_changing_login() {
         let cfg = Config { server: HORIZON.to_owned(), ..Config::default() };

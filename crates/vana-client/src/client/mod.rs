@@ -10336,6 +10336,8 @@ pub struct App {
     lobby_values: crate::gamecfg::Values,
     #[cfg(target_os = "android")]
     lobby_ime: std::cell::Cell<Option<LobbyIme>>,
+    /// The text field this frame's screen types into before the game world, for the companion's keys.
+    title_field: Option<thor_ui::TitleField>,
     lobby_settings: Option<settings::SettingsUi>,
     /// The start-up update checks (not retail) and the Update window over the title.
     updates: Option<updater::Shared>,
@@ -10822,6 +10824,7 @@ impl App {
             lobby_values: Default::default(),
             #[cfg(target_os = "android")]
             lobby_ime: std::cell::Cell::new(None),
+            title_field: None,
             lobby_settings: None,
             updates,
             first_run: None,
@@ -17672,6 +17675,7 @@ impl App {
     fn ui(&mut self, ctx: &egui::Context, window: [u32; 2]) {
         let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
         self.ui_drawn = false;
+        self.title_field = None;
         #[cfg(target_os = "android")]
         {
             self.lobby_ime.set(None);
@@ -18158,6 +18162,10 @@ impl App {
                     if self.login_error.is_none() && self.update_ui.is_none() && self.twofa.is_none() && !busy {
                         self.lobby_ime.set(field_ime);
                     }
+                    if self.login_error.is_none() && self.update_ui.is_none() && self.twofa.is_none() && !busy {
+                        self.title_field =
+                            fields.get(*focus).filter(|f| !f.read_only).map(|f| thor_ui::TitleField::of(f.secret));
+                    }
                     drop(fields);
                     // Trust this computer is the account's: unticked, its token goes at once.
                     if trusted != self.cfg.trust_computer {
@@ -18254,6 +18262,9 @@ impl App {
                         }
                         let mut tv = None;
                         let act = twofa::window(lu, &input, size, t, busy, &mut sounds, modern_ui.then_some(&mut tv));
+                        if self.login_error.is_none() && !busy && !matches!(act, Some(twofa::Act::Close)) {
+                            self.title_field = t.keyboard().map(thor_ui::TitleField::of);
+                        }
                         #[cfg(target_os = "android")]
                         {
                             account_ime = (!busy && !matches!(act, Some(twofa::Act::Close)))
@@ -19210,6 +19221,9 @@ impl App {
                                 self.lobby_ime.set(Some(lobby_ime_from_hint(h, ctx.pixels_per_point(), self.ui_k)));
                             }
                         }
+                        if !busy && matches!(self.select_ui.focus, select::Focus::Rename(_)) {
+                            self.title_field = Some(thor_ui::TitleField::Plain);
+                        }
                         #[cfg(target_os = "android")]
                         if !modern_ui && !busy && matches!(self.select_ui.focus, select::Focus::Rename(_)) {
                             let r = gu.chmkname_field_rect(sw, sh);
@@ -19449,6 +19463,13 @@ impl App {
                             creator::draw_ui(gu, &view, sw, sh, status_line, None);
                             creator::Pointer::default()
                         };
+                        if step == 5 && !name_hidden && self.creator_ok.is_none() && !busy {
+                            // The name, or the world pass over it (the world list itself takes no text).
+                            self.title_field = match &self.creator_world {
+                                None => Some(thor_ui::TitleField::Plain),
+                                Some(w) => w.pass.as_ref().map(|_| thor_ui::TitleField::Secret),
+                            };
+                        }
                         #[cfg(target_os = "android")]
                         if step == 5
                             && !name_hidden
@@ -21237,6 +21258,11 @@ impl App {
             }
             raw.events.append(&mut w.mouse_keys);
         }
+        // The companion's keys before the world. Any left over from there are dropped, never typed into the chat line.
+        let title_keys = thor::take_title_keys();
+        if !matches!(self.phase, Phase::World(_)) {
+            raw.events.extend(title_keys);
+        }
         raw
     }
 
@@ -21573,6 +21599,8 @@ impl App {
             self.mouse.invalidate();
         }
         #[cfg(target_os = "android")]
+        let mut retap = false;
+        #[cfg(target_os = "android")]
         if platform.ime.is_none()
             && !matches!(&self.phase, Phase::World(_))
             && let Some(ime) = self.lobby_ime.take()
@@ -21586,8 +21614,27 @@ impl App {
                 purpose: if ime.password { egui::IMEPurpose::Password } else { egui::IMEPurpose::Normal },
                 rect,
                 cursor_rect: rect,
-                should_interrupt_composition: ime.retap,
+                should_interrupt_composition: false,
             });
+            retap = ime.retap;
+        }
+        // An egui text box (the server screen) has the focus. A tap on it asks for the keyboard again.
+        if !matches!(self.phase, Phase::World(_)) && self.title_field.is_none() && ctx.text_edit_focused() {
+            self.title_field = Some(thor_ui::TitleField::Plain);
+            #[cfg(target_os = "android")]
+            {
+                retap = ctx.input(|i| i.pointer.primary_clicked());
+            }
+        }
+        #[cfg(target_os = "android")]
+        if !matches!(self.phase, Phase::World(_)) {
+            if thor::own_keys_up() {
+                // One keyboard at a time: the companion's own keys type into the field.
+                platform.ime = None;
+            } else if retap && platform.ime.is_some() && gfx.egui_state.allow_ime() {
+                // As in the world below: ask again without hiding it first, which would drop a composition.
+                gfx.window.set_ime_allowed(true);
+            }
         }
         #[cfg(target_os = "android")]
         if let Phase::World(w) = &self.phase {
@@ -21654,6 +21701,8 @@ impl App {
                 });
             }
         }
+        #[cfg(target_os = "android")]
+        thor::set_top_ime(platform.ime.is_some());
         gfx.egui_state.handle_platform_output(&gfx.window, platform);
         let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
         // egui-wgpu writes its meshes too (update_buffers): counted with ours.
@@ -22460,9 +22509,11 @@ impl App {
     fn thor_after_frame(&mut self) {
         let main_up = self.gfx.as_ref().is_some_and(|g| g.surface.is_some());
         let due = {
+            // Taken: a pass with no game frame before it (the main surface is gone) has no field to type into.
+            let field = self.title_field.take();
             let App { phase, cfg, gfx, game_ui, .. } = self;
             let Some(gfx) = gfx.as_mut() else { return };
-            thor::after_frame(phase, cfg, gfx, game_ui.as_mut(), main_up)
+            thor::after_frame(phase, cfg, gfx, game_ui.as_mut(), main_up, field)
         };
         // Not before the title screen can draw: the first-start window is over and Config is reachable.
         let at_title = self.first_run.is_none() && self.game_ui.is_some() && self.opening.is_none();
@@ -22480,9 +22531,10 @@ impl App {
             return;
         }
         let main_up = self.gfx.as_ref().is_some_and(|g| g.surface.is_some());
+        let field = self.title_field.take();
         let App { phase, cfg, gfx, game_ui, .. } = self;
         let Some(gfx) = gfx.as_mut() else { return };
-        let _ = thor::after_frame(phase, cfg, gfx, game_ui.as_mut(), main_up);
+        let _ = thor::after_frame(phase, cfg, gfx, game_ui.as_mut(), main_up, field);
     }
 
     fn redraw(&mut self) {

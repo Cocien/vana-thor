@@ -148,7 +148,6 @@ impl TwoFa {
     }
 
     /// The focused field takes the soft keyboard: true when that field is a password.
-    #[cfg(target_os = "android")]
     pub fn keyboard(&self) -> Option<bool> {
         (self.focus < self.fields().len()).then(|| matches!(self.step, Step::Password) && self.focus < 2)
     }
@@ -624,6 +623,18 @@ mod tests {
         assert_eq!(password_step().refused(1), None);
         let code = TwoFa { step: Step::Code(Ask::Off), ..TwoFa::new() };
         assert_eq!(code.refused(0), Some("Enter a code first."));
+    }
+
+    #[test]
+    fn password_fields_are_named_as_such_for_the_keyboards() {
+        let mut t = password_step();
+        let kinds: Vec<_> = (0..4)
+            .map(|i| {
+                t.focus = i;
+                t.keyboard()
+            })
+            .collect();
+        assert_eq!(kinds, [Some(true), Some(true), Some(false), None]);
     }
 
     /// A password field takes plain ASCII (spaces and symbols too), a code letters and digits; both stop at 32.
