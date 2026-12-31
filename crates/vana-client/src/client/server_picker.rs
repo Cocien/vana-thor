@@ -3245,7 +3245,7 @@ mod tests {
         assert!(ctx.text_edit_focused());
         let mut m = super::super::thor_ui::Model::new();
         let mut frame = |typed: &str| {
-            m.note_title(true, Some(super::super::thor_ui::TitleField::Plain));
+            m.note_title(true, Some(super::super::thor_ui::TitleField::new(false, 1)));
             for ch in typed.chars() {
                 m.title_key(ch);
             }

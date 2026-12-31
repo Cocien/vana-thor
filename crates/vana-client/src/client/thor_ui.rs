@@ -352,15 +352,16 @@ struct ChipUndo {
 
 /// The text field that takes the keys on the screens before the game world (servers, login, character name).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TitleField {
-    Plain,
+pub(super) struct TitleField {
     /// A password: no swipes, and the preview line says so.
-    Secret,
+    secret: bool,
+    /// Which field it is, so a press that began on another one is dropped.
+    id: u64,
 }
 
 impl TitleField {
-    pub(super) fn of(secret: bool) -> Self {
-        if secret { Self::Secret } else { Self::Plain }
+    pub(super) const fn new(secret: bool, id: u64) -> Self {
+        Self { secret, id }
     }
 }
 
@@ -1768,7 +1769,7 @@ impl Model {
         h = fold(h, self.rules.pass_rest as u64);
         h = fold(h, self.server_menu as u64);
         h = fold(h, self.gm_tab as u64);
-        h = fold(h, self.title as u64 | (self.title_field.map_or(0, |f| f as u64 + 1)) << 1);
+        h = fold(h, self.title as u64 | (self.title_field.map_or(0, |f| f.secret as u64 + 1)) << 1);
         h = fold(h, self.pets_on as u64);
         h = fold(h, self.pets_chip as u64);
         h = fold(h, self.blue_chip as u64);
@@ -5092,7 +5093,7 @@ impl Model {
         let shown = self.case_word(&best);
         if self.title_keys() {
             // Hosts, accounts and names: no spaces around the word, and no other guesses kept or offered.
-            if self.title_field == Some(TitleField::Plain) {
+            if self.title_field.is_some_and(|f| !f.secret) {
                 self.push_text(None, &shown);
                 self.shift = false;
             }
@@ -5255,19 +5256,26 @@ impl Model {
     }
 
     /// Each frame, before the touches: whether the title and lobby screens are up, and their active text field.
-    /// A Tell name belongs to the chat line, so it does not cross between those screens and the world.
-    pub(super) fn note_title(&mut self, title: bool, field: Option<TitleField>) {
+    /// A Tell name belongs to the chat line, so it does not cross between those screens and the world. True when the
+    /// screen or the field changed: a swipe, a held key or a press that began before is dropped, not typed after it.
+    pub(super) fn note_title(&mut self, title: bool, field: Option<TitleField>) -> bool {
         if title || self.title {
             self.tell = None;
         }
-        if title != self.title || field != self.title_field {
+        let field = field.filter(|_| title);
+        let changed = title != self.title || field != self.title_field;
+        if changed {
             self.discard_swipe();
-        }
-        self.title = title;
-        self.title_field = field.filter(|_| title);
-        if self.title_field.is_none() {
+            self.clear_pointer();
             self.title_out.clear();
         }
+        self.title = title;
+        self.title_field = field;
+        changed
+    }
+
+    pub(super) fn title_waiting(&self) -> bool {
+        !self.title_out.is_empty()
     }
 
     /// What the keys typed for the top screen's field, once.
@@ -5275,9 +5283,13 @@ impl Model {
         std::mem::take(&mut self.title_out)
     }
 
-    /// The Keyboard tab shows the companion's own keys, and they type into the top screen's field.
+    /// The companion's own keys show with nothing over them: the Keyboard tab's, for the top screen's field, or those
+    /// of a search box down here.
+    #[cfg(any(test, target_os = "android"))]
     pub(super) fn own_keys_up(&self) -> bool {
-        self.tab == 4 && !self.android_kb && self.ask.is_none() && self.help.is_none() && self.pin_edit.is_none()
+        let covered = self.help.is_some() || self.nav_sheet || self.menu_open;
+        let keyboard = self.tab == 4 && !self.android_kb && self.ask.is_none() && self.pin_edit.is_none();
+        !covered && (keyboard || self.typing_search() || self.finding())
     }
 
     /// The keys are for the top screen: not in the world, and no search box down here has them.
@@ -5286,11 +5298,12 @@ impl Model {
     }
 
     fn secret_keys(&self) -> bool {
-        self.title_keys() && self.title_field == Some(TitleField::Secret)
+        self.title_keys() && self.title_field.is_some_and(|f| f.secret)
     }
 
     fn title_event(&mut self, ev: egui::Event) {
-        if self.title_field.is_some() {
+        // The Android text box page has no keys: a controller's Enter, Space or Backspace there is not for the field.
+        if self.title_field.is_some() && !self.ime_page_up() {
             self.title_out.push(ev);
         }
     }
@@ -12234,12 +12247,12 @@ impl Model {
         }
         if self.title {
             // Never the text: it may be a password.
+            let on = if cfg!(target_os = "android") { "on the top screen" } else { "in the game window" };
             return match self.title_field {
-                Some(TitleField::Plain) => "Typing on the top screen",
-                Some(TitleField::Secret) => "Typing a password on the top screen",
-                None => "No text box is active on the top screen",
-            }
-            .to_string();
+                Some(f) if !f.secret => format!("Typing {on}"),
+                Some(_) => format!("Typing a password {on}"),
+                None => format!("No text box is active {on}"),
+            };
         }
         let body = w.map(|world| preview_body(&world.chat_input).to_string()).unwrap_or_default();
         let channel = CHANNELS.get(self.channel as usize).copied().unwrap_or("Say");
@@ -16988,6 +17001,9 @@ mod tests {
         assert!(m.swipe_word.is_empty() && m.swipe_alts.is_empty());
     }
 
+    const PLAIN: TitleField = TitleField::new(false, 1);
+    const SECRET: TitleField = TitleField::new(true, 2);
+
     fn title_typed(m: &mut Model) -> String {
         m.take_title_out()
             .iter()
@@ -17002,7 +17018,7 @@ mod tests {
     #[test]
     fn before_the_world_the_keys_type_into_the_top_screen_field_once() {
         let mut span = 1.0;
-        for field in [TitleField::Plain, TitleField::Secret] {
+        for field in [PLAIN, SECRET] {
             let mut m = Model::new();
             m.tab = 4;
             m.note_title(true, Some(field));
@@ -17030,10 +17046,10 @@ mod tests {
         m.insert_swipe(None, vec!["bob".into(), "bib".into()]);
         assert!(m.take_title_out().is_empty());
         assert!(m.swipe_alts.is_empty());
-        assert_eq!(m.preview_line(None, false), "No text box is active on the top screen");
-        m.note_title(true, Some(TitleField::Plain));
+        assert_eq!(m.preview_line(None, false), "No text box is active in the game window");
+        m.note_title(true, Some(PLAIN));
         assert_ne!(m.stamp(), idle, "the preview line repaints");
-        assert_eq!(m.preview_line(None, false), "Typing on the top screen");
+        assert_eq!(m.preview_line(None, false), "Typing in the game window");
     }
 
     #[test]
@@ -17042,13 +17058,13 @@ mod tests {
         let mut m = Model::new();
         m.tab = 4;
         m.swipe = true;
-        m.note_title(true, Some(TitleField::Secret));
+        m.note_title(true, Some(SECRET));
         for ch in "hunter".chars() {
             m.act(Kind::Char(ch), None, &mut span);
         }
         let preview = m.preview_line(None, false);
-        assert_eq!(preview, "Typing a password on the top screen");
-        // No swipe starts, and one that began on another field is dropped.
+        assert_eq!(preview, "Typing a password in the game window");
+        // No swipe starts, and a word that gets here anyway is dropped.
         m.press = Some(Kind::Char('h'));
         m.arm_swipe([10.0, 10.0], std::time::Instant::now());
         assert!(!m.swiping && m.swipe_path.is_empty());
@@ -17063,7 +17079,7 @@ mod tests {
         let mut m = Model::new();
         m.tab = 4;
         m.shift = true;
-        m.note_title(true, Some(TitleField::Plain));
+        m.note_title(true, Some(PLAIN));
         m.insert_swipe(None, vec!["bob".into(), "bib".into()]);
         assert_eq!(title_typed(&mut m), "Bob");
         assert!(!m.shift && m.swipe_word.is_empty() && m.swipe_alts.is_empty());
@@ -17080,7 +17096,7 @@ mod tests {
         let mut span = 1.0;
         let mut m = Model::new();
         m.tab = 4;
-        m.note_title(true, Some(TitleField::Plain));
+        m.note_title(true, Some(PLAIN));
         // Tell has nobody to ask for here: the letters stay with the field.
         m.act(Kind::Channel(5), None, &mut span);
         m.act(Kind::Char('a'), None, &mut span);
@@ -17091,7 +17107,7 @@ mod tests {
         assert!(m.take_title_out().is_empty(), "in the world the keys are the chat line's");
         // A Tell name half typed in the world is gone on the title.
         m.tell = Some("Bo".into());
-        m.note_title(true, Some(TitleField::Plain));
+        m.note_title(true, Some(PLAIN));
         assert_eq!(m.tell, None);
     }
 
@@ -17103,8 +17119,77 @@ mod tests {
         m.android_kb = true;
         assert!(!m.own_keys_up(), "Android's text box, not keys");
         m.android_kb = false;
+        m.nav_sheet = true;
+        assert!(!m.own_keys_up(), "the More sheet covers them");
+        m.nav_sheet = false;
+        m.menu_open = true;
+        assert!(!m.own_keys_up(), "the menu covers them");
+        m.menu_open = false;
         m.tab = 0;
         assert!(!m.own_keys_up());
+        m.tab = 5;
+        assert!(!m.own_keys_up());
+        m.search_on = true;
+        assert!(m.own_keys_up(), "the wiki search has keys of its own");
+        m.search_on = false;
+        m.tab = thor_logic::CHAT_TAB;
+        m.chat.find = true;
+        assert!(m.own_keys_up(), "so has Find");
+    }
+
+    /// Down on the 's' key, the change, then the lift.
+    fn press_across(m: &mut Model, change: impl FnOnce(&mut Model)) {
+        let mut cfg = crate::config::Config::default();
+        let (box_, mut span, t0) = ([400u32, 400], 1.0, std::time::Instant::now());
+        let down = [Touch::Down { id: 1, pos: [50.0, 10.0], tool: 1 }];
+        let up = [Touch::Up { id: 1, pos: [50.0, 10.0] }];
+        m.hits = vec![([40.0, 0.0, 20.0, 20.0], Kind::Char('s'))];
+        m.apply_at(None, &mut cfg, &down, box_, box_, &mut span, t0);
+        assert!(m.press == Some(Kind::Char('s')));
+        assert!(m.swiping);
+        change(m);
+        assert!(!m.swiping && m.swipe_path.is_empty() && m.press.is_none() && !m.finger_down());
+        m.hits = vec![([40.0, 0.0, 20.0, 20.0], Kind::Char('s'))];
+        let t1 = t0 + std::time::Duration::from_millis(50);
+        m.apply_at(None, &mut cfg, &up, box_, box_, &mut span, t1);
+    }
+
+    #[test]
+    fn a_press_does_not_outlive_its_screen_or_field() {
+        let new = |title, field| {
+            let mut m = Model::new();
+            m.tab = 4;
+            m.note_title(title, field);
+            m
+        };
+        let mut m = new(true, Some(PLAIN));
+        press_across(&mut m, |m| assert!(m.note_title(false, None)));
+        assert!(m.take_title_out().is_empty(), "title to world");
+        let mut m = new(false, None);
+        press_across(&mut m, |m| assert!(m.note_title(true, Some(PLAIN))));
+        assert!(m.take_title_out().is_empty(), "world to title");
+        let mut m = new(true, Some(PLAIN));
+        press_across(&mut m, |m| assert!(m.note_title(true, Some(SECRET))));
+        assert!(m.take_title_out().is_empty(), "plain to secret");
+        let mut m = new(true, Some(PLAIN));
+        press_across(&mut m, |m| assert!(m.note_title(true, Some(TitleField::new(false, 9)))));
+        assert!(m.take_title_out().is_empty(), "one plain field to another");
+        assert!(!m.note_title(true, Some(TitleField::new(false, 9))), "the same field is no change");
+    }
+
+    #[test]
+    fn controller_keys_on_the_android_text_box_page_stay_off_the_title_field() {
+        let mut m = Model::new();
+        m.tab = 4;
+        m.android_kb = true;
+        m.note_title(true, Some(PLAIN));
+        m.backspace(None);
+        m.type_user_char(None, ' ');
+        m.enter(None);
+        assert!(m.take_title_out().is_empty());
+        m.android_kb = false;
+        m.enter(None);
+        assert_eq!(title_typed(&mut m), "<Enter>");
     }
 
     #[test]

@@ -3674,7 +3674,17 @@ impl GameUi {
     /// The chmkname name field in UI pixels (`name_entry`'s text area).
     #[cfg(target_os = "android")]
     pub fn chmkname_field_rect(&self, w: f32, h: f32) -> [f32; 4] {
-        let Some(m) = self.data.lobby.menu("menu    chmkname") else { return [0.0, 0.0, 2.0, 16.0] };
+        self.lobby_field_rect("menu    chmkname", w, h)
+    }
+
+    /// chmkpass, 8 px below its layout as [`Self::world_step`] draws it.
+    pub fn chmkpass_field_rect(&self, w: f32, h: f32) -> [f32; 4] {
+        let [x, y, fw, fh] = self.lobby_field_rect("menu    chmkpass", w, h);
+        [x, y + 8.0, fw, fh]
+    }
+
+    fn lobby_field_rect(&self, name: &str, w: f32, h: f32) -> [f32; 4] {
+        let Some(m) = self.data.lobby.menu(name) else { return [0.0, 0.0, 2.0, 16.0] };
         let (fx, fy, fw, fh) = screens::frame_rect(m, w, h, 1.0, 1.0);
         [fx + 16.0, fy + 4.0, (fw - 32.0).max(2.0), (fh - 8.0).max(16.0)]
     }

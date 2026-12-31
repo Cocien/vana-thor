@@ -137,6 +137,8 @@ struct Shared {
     /// Do not rebuild the surface before this. A failed open or paint sets it so the next game frames
     /// wait instead of warning again.
     retry_at: Option<Instant>,
+    /// The page on the bottom screen is a drawn one: not a blank surface, nor one that is being rebuilt.
+    painted: bool,
 }
 
 impl Shared {
@@ -153,7 +155,13 @@ impl Shared {
             pad_zoom: false,
             auto_scan_at: None,
             retry_at: None,
+            painted: false,
         }
+    }
+
+    #[cfg(any(test, target_os = "android"))]
+    fn keys_usable(&self) -> bool {
+        self.painted && self.model.own_keys_up()
     }
 }
 
@@ -236,6 +244,7 @@ fn release_window(window: usize) {
 /// Drops the wgpu surface first, then releases the native window. Holds the companion lock, so a present
 /// on the game thread finishes before the window goes away.
 fn drop_surface(g: &mut Shared) {
+    g.painted = false;
     g.model.cancel();
     g.view = None;
     release_window(g.window);
@@ -291,7 +300,15 @@ pub(super) fn after_frame(
         return None;
     }
     g.model.note_screen(true);
-    g.model.note_title(!matches!(phase, Phase::World(_)), title_field);
+    if g.model.note_title(!matches!(phase, Phase::World(_)), title_field) {
+        // Touches and keys still queued were meant for the field or the chat line before the change.
+        clear_touches();
+        #[cfg(not(target_os = "android"))]
+        clear_desktop_input();
+    }
+    if gu.is_none() {
+        g.painted = false;
+    }
     // Before the pacing wait: the scan is due on the clock, not on a companion frame.
     if let Phase::World(w) = phase {
         let map_tab = g.model.tab == 0;
@@ -311,6 +328,7 @@ pub(super) fn after_frame(
             }
             Err(e) => {
                 log::warn!("thor: creating the companion surface: {e}");
+                g.painted = false;
                 // Queued touches would make about_to_wait wake at once instead of waiting for this retry.
                 // The UP in that queue is discarded, so the finger is not still held.
                 g.model.cancel();
@@ -459,12 +477,14 @@ pub(super) fn after_frame(
     }
     #[cfg(not(target_os = "android"))]
     desktop_input(&mut g, phase, layout.size, [width, height], now);
+    TITLE_KEYS.store(g.model.title_waiting(), Ordering::Relaxed);
     if g.model.tab != tab0 {
         g.hot_until = Some(now + Duration::from_millis(400));
     }
     prepare_map(phase, g.view.as_mut().unwrap());
     refresh_set(phase, g.view.as_mut().unwrap());
     let paint = paint_side(&mut g, gfx, gu, phase, span, [width, height], &layout);
+    g.painted = matches!(paint, Ok(true));
     match paint {
         Ok(true) => {}
         // The menu renderer is created by the main UI. Keep this surface and try again shortly.
@@ -1485,29 +1505,41 @@ pub(crate) fn gesture_from_batch(batch: Vec<TouchEv>, reset: bool) -> Vec<super:
     out
 }
 
-/// What the companion's keys typed for a text field before the game world, for this game frame's input.
-pub(super) fn take_title_keys() -> Vec<egui::Event> {
-    shared().model.take_title_out()
+/// `title_out` may hold something, so an idle game frame takes no lock.
+static TITLE_KEYS: AtomicBool = AtomicBool::new(false);
+
+/// What the companion's keys typed for a text field before the game world goes into this game frame's input. Any
+/// left over from there are dropped once in the world, never typed into the chat line.
+pub(super) fn title_keys(in_world: bool, events: &mut Vec<egui::Event>) {
+    if !TITLE_KEYS.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let typed = shared().model.take_title_out();
+    if !in_world {
+        events.extend(typed);
+    }
 }
 
-/// The companion's own keys are up, so Android's keyboard is not asked for as well.
+/// The companion's own keys are drawn and nothing covers them, so Android's keyboard is not asked for as well.
 #[cfg(target_os = "android")]
 pub(super) fn own_keys_up() -> bool {
-    companion_showing() && shared().model.own_keys_up()
+    companion_showing() && shared().keys_usable()
 }
 
 /// A field on the top screen wants Android's keyboard. That keyboard may open on the bottom display, where the
 /// companion's window covers it unless Java lets it in front.
 #[cfg(target_os = "android")]
 pub(super) fn set_top_ime(on: bool) {
-    static SENT: Mutex<bool> = Mutex::new(false);
-    let mut sent = SENT.lock().unwrap_or_else(|e| e.into_inner());
-    if *sent == on {
+    static SENT: AtomicBool = AtomicBool::new(false);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if SENT.load(Ordering::Relaxed) == on {
         return;
     }
     match call_activity("setTopIme", "(Z)V", &[jni::objects::JValue::from(on)]) {
-        Ok(()) => *sent = on,
-        Err(e) => log::warn!("thor: setTopIme: {e}"),
+        Ok(()) => SENT.store(on, Ordering::Relaxed),
+        // Tried again on the next frame, but said once.
+        Err(e) if !WARNED.swap(true, Ordering::Relaxed) => log::warn!("thor: setTopIme: {e}"),
+        Err(_) => {}
     }
 }
 
@@ -2158,6 +2190,7 @@ fn host_enabled(cfg: &crate::config::Config) -> bool {
 /// so a finger that was held is not still down on the new surface.
 fn begin_surface(window: usize, width: i32, height: i32, density: f32) {
     let mut g = shared();
+    g.painted = false;
     g.model.cancel();
     g.view = None;
     clear_touches();
@@ -2387,6 +2420,39 @@ mod tests {
         assert_eq!(q.refuse(), vec![(3, false, false), (4, false, false)]);
         assert!(q.refuse().is_empty());
         assert!(q.take().is_empty());
+    }
+
+    #[test]
+    fn title_keys_are_typed_once_and_dropped_on_entering_the_world() {
+        use super::super::thor_ui::TitleField;
+        let key = |ch| {
+            let mut g = shared();
+            g.model.note_title(true, Some(TitleField::new(false, 1)));
+            g.model.title_key(ch);
+            TITLE_KEYS.store(g.model.title_waiting(), Ordering::Relaxed);
+        };
+        let mut events = Vec::new();
+        key('a');
+        title_keys(false, &mut events);
+        title_keys(false, &mut events);
+        assert!(matches!(events.as_slice(), [egui::Event::Text(t)] if t == "a"), "{events:?}");
+        events.clear();
+        key('b');
+        title_keys(true, &mut events);
+        title_keys(false, &mut events);
+        assert!(events.is_empty(), "the world drops it, and it does not come back on the title");
+        shared().model.note_title(false, None);
+    }
+
+    #[test]
+    fn keys_count_as_usable_only_once_they_are_painted() {
+        let mut s = Shared::empty();
+        s.model.tab = 4;
+        assert!(!s.keys_usable(), "nothing drawn yet: Android's keyboard is asked for");
+        s.painted = true;
+        assert!(s.keys_usable());
+        s.painted = false;
+        assert!(!s.keys_usable());
     }
 
     #[test]

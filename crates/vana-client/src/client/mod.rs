@@ -1138,6 +1138,11 @@ fn android_pointer_events(
     }
 }
 
+/// The `at`th field of one of the screens before the world, as the companion's keys know it.
+fn title_field(secret: bool, screen: u64, at: usize) -> thor_ui::TitleField {
+    thor_ui::TitleField::new(secret, (at as u64) << 3 | screen)
+}
+
 #[cfg(target_os = "android")]
 pub(crate) struct LobbyIme {
     rect: [f32; 4],
@@ -18164,7 +18169,7 @@ impl App {
                     }
                     if self.login_error.is_none() && self.update_ui.is_none() && self.twofa.is_none() && !busy {
                         self.title_field =
-                            fields.get(*focus).filter(|f| !f.read_only).map(|f| thor_ui::TitleField::of(f.secret));
+                            fields.get(*focus).filter(|f| !f.read_only).map(|f| title_field(f.secret, 0, *focus));
                     }
                     drop(fields);
                     // Trust this computer is the account's: unticked, its token goes at once.
@@ -18263,7 +18268,7 @@ impl App {
                         let mut tv = None;
                         let act = twofa::window(lu, &input, size, t, busy, &mut sounds, modern_ui.then_some(&mut tv));
                         if self.login_error.is_none() && !busy && !matches!(act, Some(twofa::Act::Close)) {
-                            self.title_field = t.keyboard().map(thor_ui::TitleField::of);
+                            self.title_field = t.keyboard().map(|secret| title_field(secret, 1, t.focus));
                         }
                         #[cfg(target_os = "android")]
                         {
@@ -19222,7 +19227,7 @@ impl App {
                             }
                         }
                         if !busy && matches!(self.select_ui.focus, select::Focus::Rename(_)) {
-                            self.title_field = Some(thor_ui::TitleField::Plain);
+                            self.title_field = Some(title_field(false, 2, 0));
                         }
                         #[cfg(target_os = "android")]
                         if !modern_ui && !busy && matches!(self.select_ui.focus, select::Focus::Rename(_)) {
@@ -19466,28 +19471,34 @@ impl App {
                         if step == 5 && !name_hidden && self.creator_ok.is_none() && !busy {
                             // The name, or the world pass over it (the world list itself takes no text).
                             self.title_field = match &self.creator_world {
-                                None => Some(thor_ui::TitleField::Plain),
-                                Some(w) => w.pass.as_ref().map(|_| thor_ui::TitleField::Secret),
+                                None => Some(title_field(false, 3, 0)),
+                                Some(w) => w.pass.as_ref().map(|_| title_field(true, 3, 1)),
                             };
                         }
                         #[cfg(target_os = "android")]
                         if step == 5
                             && !name_hidden
-                            && self.creator_world.is_none()
+                            && self.creator_world.as_ref().is_none_or(|w| w.pass.is_some())
                             && self.creator_ok.is_none()
                             && !busy
                         {
+                            let password = self.creator_world.is_some();
                             if modern_ui {
                                 if let Some(m) = self.modern.as_ref()
                                     && let Some(h) = m.lobby_ime.take()
                                 {
-                                    self.lobby_ime.set(Some(lobby_ime_from_hint(h, ctx.pixels_per_point(), self.ui_k)));
+                                    let ime = lobby_ime_from_hint(h, ctx.pixels_per_point(), self.ui_k);
+                                    self.lobby_ime.set(Some(LobbyIme { password, ..ime }));
                                 }
                             } else {
-                                let r = gu.chmkname_field_rect(sw, sh);
+                                let r = if password {
+                                    gu.chmkpass_field_rect(sw, sh)
+                                } else {
+                                    gu.chmkname_field_rect(sw, sh)
+                                };
                                 self.lobby_ime.set(Some(LobbyIme {
                                     rect: r,
-                                    password: false,
+                                    password,
                                     retap: input.clicked && input.pointer.is_some_and(|p| inside(&r, p)),
                                 }));
                             }
@@ -21258,11 +21269,7 @@ impl App {
             }
             raw.events.append(&mut w.mouse_keys);
         }
-        // The companion's keys before the world. Any left over from there are dropped, never typed into the chat line.
-        let title_keys = thor::take_title_keys();
-        if !matches!(self.phase, Phase::World(_)) {
-            raw.events.extend(title_keys);
-        }
+        thor::title_keys(matches!(self.phase, Phase::World(_)), &mut raw.events);
         raw
     }
 
@@ -21620,7 +21627,8 @@ impl App {
         }
         // An egui text box (the server screen) has the focus. A tap on it asks for the keyboard again.
         if !matches!(self.phase, Phase::World(_)) && self.title_field.is_none() && ctx.text_edit_focused() {
-            self.title_field = Some(thor_ui::TitleField::Plain);
+            let id = ctx.memory(|m| m.focused()).map_or(0, |id| id.value() as usize);
+            self.title_field = Some(title_field(false, 4, id));
             #[cfg(target_os = "android")]
             {
                 retap = ctx.input(|i| i.pointer.primary_clicked());
@@ -21628,7 +21636,7 @@ impl App {
         }
         #[cfg(target_os = "android")]
         if !matches!(self.phase, Phase::World(_)) {
-            if thor::own_keys_up() {
+            if platform.ime.is_some() && thor::own_keys_up() {
                 // One keyboard at a time: the companion's own keys type into the field.
                 platform.ime = None;
             } else if retap && platform.ime.is_some() && gfx.egui_state.allow_ime() {
@@ -26218,6 +26226,76 @@ mod tests {
         let mut p = Vec::new();
         super::twin_presses(&mut p, &[key(K::Minus, true), key(K::Minus, false), key(K::Num1, true), key(K::H, true)]);
         assert_eq!(p, [(K::Minus, true), (K::Num1, false)]);
+    }
+
+    /// The companion's keys (client/thor_ui.rs) on the login form: each lands once, and Enter logs in once.
+    #[test]
+    fn the_login_form_takes_the_companions_keys_once() {
+        let mut gu = super::game_ui::GameUi::with_font(crate::dat::font::Font::mono(8));
+        let (mut account, mut password, mut code) = (String::new(), String::new(), String::new());
+        let mut m = super::thor_ui::Model::new();
+        m.tab = 4;
+        let mut frame = |focus: usize, typed: &str| {
+            m.note_title(true, Some(super::title_field(focus == 1, 0, focus)));
+            for ch in typed.chars() {
+                m.title_key(ch);
+            }
+            let input = super::UiInput {
+                pointer: None,
+                moved: false,
+                clicked: false,
+                pressed: false,
+                down: false,
+                released: false,
+                right_clicked: false,
+                wheel: 0,
+                page: false,
+                events: m.take_title_out(),
+            };
+            let field = |text, secret| super::LoginField {
+                label: "",
+                text,
+                secret,
+                hint: "",
+                help: "",
+                options: Vec::new(),
+                read_only: false,
+            };
+            let mut fields = vec![field(&mut account, false), field(&mut password, true), field(&mut code, false)];
+            let (mut at, mut view) = (focus, None);
+            #[cfg(target_os = "android")]
+            let mut ime = None;
+            let chosen = super::login_window(
+                &mut gu,
+                &input,
+                [800, 600],
+                &mut fields,
+                false,
+                &mut None,
+                &mut false,
+                None,
+                &mut at,
+                false,
+                false,
+                "",
+                None,
+                "",
+                &mut Vec::new(),
+                Some(&mut view),
+                1.0,
+                600.0,
+                #[cfg(target_os = "android")]
+                &mut ime,
+            );
+            drop(fields);
+            (account.clone(), password.clone(), matches!(chosen, Some(super::LoginChoice::LogIn)))
+        };
+        let is = |a: &str, p: &str, login| (a.to_string(), p.to_string(), login);
+        assert_eq!(frame(0, "bobx\u{8}"), is("bob", "", false));
+        assert_eq!(frame(0, ""), is("bob", "", false));
+        assert_eq!(frame(1, "pw7"), is("bob", "pw7", false));
+        assert_eq!(frame(1, "\n"), is("bob", "pw7", true));
+        assert_eq!(frame(1, ""), is("bob", "pw7", false));
     }
 
     #[test]
