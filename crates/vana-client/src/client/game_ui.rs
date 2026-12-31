@@ -3331,11 +3331,12 @@ impl GameUi {
 
     /// Draws `draw` with the classic frames and the retail font into a side batch, then presents that batch
     /// on `target` with the same renderer (and so the same menu textures and font atlas) as the main UI.
-    /// The HUD batch is restored. Returns false when that renderer does not exist yet: this does not create
-    /// it, so a companion surface with another format cannot steal the main surface's pipelines.
+    /// The HUD batch is restored. Before the main UI's first frame (the opening movie) the renderer is made here, for
+    /// the main surface's format `main`, so a companion in another `format` does not take over its pipelines.
     pub fn render_side(
         &mut self,
         gpu: &Gpu,
+        main: wgpu::TextureFormat,
         format: wgpu::TextureFormat,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
@@ -3343,10 +3344,7 @@ impl GameUi {
         size: [u32; 2],
         clear: wgpu::Color,
         draw: impl FnOnce(&mut Self),
-    ) -> bool {
-        if self.renderer.is_none() {
-            return false;
-        }
+    ) {
         let saved = std::mem::take(&mut self.batch);
         self.batch.modern = None;
         self.batch.ttf = false;
@@ -3355,19 +3353,36 @@ impl GameUi {
         draw(self);
         self.companion = was_companion;
         let pending = std::mem::take(&mut self.pending);
-        if let Some(r) = self.renderer.as_mut() {
-            for (name, w, h, rgba) in &pending {
-                r.load_image(gpu, name, *w, *h, rgba);
-            }
-        }
         let side = std::mem::replace(&mut self.batch, saved);
-        if let Some(r) = self.renderer.as_mut() {
-            let fade = r.fade;
-            r.fade = 1.0;
-            r.render_format(gpu, format, encoder, target, layout, size, Some(clear), &side);
-            r.fade = fade;
+        let r = Self::renderer(&mut self.renderer, &self.data, gpu, main);
+        for (name, w, h, rgba) in &pending {
+            r.load_image(gpu, name, *w, *h, rgba);
         }
-        true
+        let fade = r.fade;
+        r.fade = 1.0;
+        r.render_format(gpu, format, encoder, target, layout, size, Some(clear), &side);
+        r.fade = fade;
+    }
+
+    /// The menu renderer, made on first use for the main surface's `format`, with the lobby's images and the font.
+    fn renderer<'a>(
+        slot: &'a mut Option<UiRenderer>,
+        data: &GameUiData,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+    ) -> &'a mut UiRenderer {
+        slot.get_or_insert_with(|| {
+            let t0 = Instant::now();
+            let mut r = UiRenderer::new(gpu, format);
+            r.load(gpu, &data.lobby);
+            let a = &data.font.atlas;
+            r.load_image(gpu, ATLAS, a.width, a.height, a.rgba());
+            for (name, t) in &data.font.textures {
+                r.load_image(gpu, &crate::dat::ui::norm_name(name.as_bytes()), t.width, t.height, t.rgba());
+            }
+            log::info!("menu renderer ready in {} ms", t0.elapsed().as_millis());
+            r
+        })
     }
 
     /// Draws this frame's batch, over the lobby clear colour or (`over`) on top of the 3D scene.
@@ -3385,16 +3400,7 @@ impl GameUi {
         fade: f32,
         scene: f32,
     ) {
-        let r = self.renderer.get_or_insert_with(|| {
-            let mut r = UiRenderer::new(gpu, format);
-            r.load(gpu, &self.data.lobby);
-            let a = &self.data.font.atlas;
-            r.load_image(gpu, ATLAS, a.width, a.height, a.rgba());
-            for (name, t) in &self.data.font.textures {
-                r.load_image(gpu, &crate::dat::ui::norm_name(name.as_bytes()), t.width, t.height, t.rgba());
-            }
-            r
-        });
+        let r = Self::renderer(&mut self.renderer, &self.data, gpu, format);
         // Name plates not drawn for a while go too (every name ever seen stayed for the session).
         // Looked over once a second (a scan of every plate each frame otherwise).
         let now = std::time::Instant::now();
@@ -3969,6 +3975,33 @@ fn faq_hand_frame(frames: f32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{Focus, PtrMove, Walk, cursor_warp_due, faq_hand_frame, raise_in, under_high_layers};
+
+    /// The companion's page before the top screen's first menu frame (the opening movie): it is drawn, and the renderer
+    /// it makes is the top screen's, not one in the companion's format. Skipped without a GPU.
+    #[test]
+    fn side_page_draws_before_the_first_main_frame() {
+        let Ok(gpu) = crate::render::Gpu::headless() else { return };
+        let (main, side) = (wgpu::TextureFormat::Bgra8UnormSrgb, wgpu::TextureFormat::Rgba8Unorm);
+        let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: side,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut gu = super::GameUi::with_font(crate::dat::font::Font::mono(8));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        let mut drawn = false;
+        let size = [64, 64];
+        gu.render_side(&gpu, main, side, &mut enc, &view, size, size, wgpu::Color::BLACK, |_| drawn = true);
+        assert!(drawn, "no page without a main frame first");
+        gpu.queue.submit([enc.finish()]);
+        assert_eq!(gu.renderer.as_ref().map(|r| r.color_format()), Some(main));
+    }
 
     /// A HUD sprite cell's key changes with its texels (a window style's textures change under it) and keeps its
     /// library, index and cell before the last '#', which GameUi::image retires the older texture by.

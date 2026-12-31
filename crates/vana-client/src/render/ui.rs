@@ -1264,6 +1264,11 @@ impl UiRenderer {
         }
     }
 
+    #[cfg(test)]
+    pub fn color_format(&self) -> wgpu::TextureFormat {
+        self.color_format
+    }
+
     /// [`render`] for a target whose format may differ from the one this renderer was built for.
     /// The companion surface uses this so it shares the menu textures and the font atlas.
     pub fn render_format(

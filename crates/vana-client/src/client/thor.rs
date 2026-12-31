@@ -119,6 +119,31 @@ struct View {
     set_name: Option<String>,
 }
 
+/// Failed opens and paints in a row on one window: a warning for the first, one line when a page is drawn again.
+struct FailRun {
+    since: Option<Instant>,
+    count: u32,
+}
+
+impl FailRun {
+    const fn new() -> Self {
+        Self { since: None, count: 0 }
+    }
+
+    /// Counts a failure. True for the first of the run.
+    fn failed(&mut self, now: Instant) -> bool {
+        self.since.get_or_insert(now);
+        self.count += 1;
+        self.count == 1
+    }
+
+    /// A page was drawn: the run it ends, as its failures and how long it lasted.
+    fn drawn(&mut self, now: Instant) -> Option<(u32, Duration)> {
+        let since = self.since.take()?;
+        Some((std::mem::take(&mut self.count), now.saturating_duration_since(since)))
+    }
+}
+
 struct Shared {
     window: usize,
     width: u32,
@@ -137,6 +162,7 @@ struct Shared {
     /// Do not rebuild the surface before this. A failed open or paint sets it so the next game frames
     /// wait instead of warning again.
     retry_at: Option<Instant>,
+    fails: FailRun,
     /// The page on the bottom screen is a drawn one: not a blank surface, nor one that is being rebuilt.
     painted: bool,
 }
@@ -155,6 +181,7 @@ impl Shared {
             pad_zoom: false,
             auto_scan_at: None,
             retry_at: None,
+            fails: FailRun::new(),
             painted: false,
         }
     }
@@ -245,6 +272,7 @@ fn release_window(window: usize) {
 /// on the game thread finishes before the window goes away.
 fn drop_surface(g: &mut Shared) {
     g.painted = false;
+    g.fails = FailRun::new();
     g.model.cancel();
     g.view = None;
     release_window(g.window);
@@ -323,11 +351,17 @@ pub(super) fn after_frame(
         g.view = None;
         match View::open(gfx, g.window, g.width, g.height) {
             Ok(v) => {
+                // Not for every try of a failing run.
+                if g.fails.count == 0 {
+                    log::info!("thor: companion surface {}x{} {:?}", v.config.width, v.config.height, v.config.format);
+                }
                 g.view = Some(v);
                 g.retry_at = None;
             }
             Err(e) => {
-                log::warn!("thor: creating the companion surface: {e}");
+                if g.fails.failed(Instant::now()) {
+                    log::warn!("thor: creating the companion surface: {e}; trying again until it works");
+                }
                 g.painted = false;
                 // Queued touches would make about_to_wait wake at once instead of waiting for this retry.
                 // The UP in that queue is discarded, so the finger is not still held.
@@ -486,8 +520,12 @@ pub(super) fn after_frame(
     let paint = paint_side(&mut g, gfx, gu, phase, span, [width, height], &layout);
     g.painted = matches!(paint, Ok(true));
     match paint {
-        Ok(true) => {}
-        // The menu renderer is created by the main UI. Keep this surface and try again shortly.
+        Ok(true) => {
+            if let Some((n, t)) = g.fails.drawn(Instant::now()) {
+                log::info!("thor: companion drawn again after {n} failures in {:.1} s", t.as_secs_f32());
+            }
+        }
+        // The menu data is not loaded yet. Keep this surface and try again shortly.
         // The keyboard lines above were applied already: answer them, or Java would send them again.
         Ok(false) => {
             drop(g);
@@ -495,7 +533,9 @@ pub(super) fn after_frame(
             return Some(Instant::now() + Duration::from_millis(50));
         }
         Err(e) => {
-            log::warn!("thor: companion frame: {e}");
+            if g.fails.failed(Instant::now()) {
+                log::warn!("thor: companion frame: {e}; trying again until it works");
+            }
             // The window stays. The surface is dropped and rebuilt on a later frame.
             // Pointer state used to live on the view, so dropping it ended the hold.
             g.model.abandon();
@@ -1123,6 +1163,8 @@ fn paint_side(
     let density = g.density;
     let result = (|| {
         let view = g.view.as_mut().ok_or("no companion view")?;
+        // From here on the frame has to be presented. wgpu's Vulkan discard does nothing, so a frame dropped here
+        // stays taken, and after a few the swapchain has none left: Android answers with a lost surface.
         let frame = match view.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             other => return Err(format!("no frame ({other:?})")),
@@ -1143,8 +1185,9 @@ fn paint_side(
         let external = WIKI_EXTERNAL.load(Ordering::Relaxed);
         let mut encoder =
             gfx.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("thor") });
-        let drawn = gu.render_side(
+        gu.render_side(
             &gfx.gpu,
+            gfx.config.format,
             format,
             &mut encoder,
             &target,
@@ -1172,10 +1215,6 @@ fn paint_side(
                 model.draw(world, gu, layout, screen, span, map, set_name.as_deref(), external);
             },
         );
-        if !drawn {
-            drop(frame);
-            return Ok(false);
-        }
         gfx.gpu.queue.submit(std::iter::once(encoder.finish()));
         gfx.gpu.queue.present(frame);
         Ok(true)
@@ -1716,7 +1755,6 @@ impl View {
             .find(|m| caps.present_modes.contains(m))
             .unwrap_or(wgpu::PresentMode::AutoVsync);
         surface.configure(&gfx.gpu.device, &config);
-        log::info!("thor: companion surface {}x{} {:?}", config.width, config.height, config.format);
         Ok(Self {
             window,
             surface,
@@ -2191,6 +2229,7 @@ fn host_enabled(cfg: &crate::config::Config) -> bool {
 fn begin_surface(window: usize, width: i32, height: i32, density: f32) {
     let mut g = shared();
     g.painted = false;
+    g.fails = FailRun::new();
     g.model.cancel();
     g.view = None;
     clear_touches();
@@ -2442,6 +2481,18 @@ mod tests {
         title_keys(false, &mut events);
         assert!(events.is_empty(), "the world drops it, and it does not come back on the title");
         shared().model.note_title(false, None);
+    }
+
+    #[test]
+    fn a_run_of_failures_is_told_once_and_so_is_its_end() {
+        let t = Instant::now();
+        let at = |ms| t + Duration::from_millis(ms);
+        let mut run = FailRun::new();
+        assert_eq!(run.drawn(at(0)), None, "nothing failed");
+        assert_eq!([0, 500, 1000].map(|ms| run.failed(at(ms))), [true, false, false]);
+        assert_eq!(run.drawn(at(1500)), Some((3, Duration::from_millis(1500))));
+        assert_eq!(run.drawn(at(1600)), None, "told once");
+        assert!(run.failed(at(2000)), "a new run warns again");
     }
 
     #[test]
