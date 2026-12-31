@@ -770,6 +770,8 @@ impl Picker {
     }
     fn inspect_folder(&mut self, folder: &Path) {
         self.inspecting = true;
+        // An installed folder gets its report, which can offer a repair. A new one that can't load is refused.
+        let picked = self.page == Page::Folders;
         let p = self.chosen.clone();
         let folder = folder.to_owned();
         self.progress = Default::default();
@@ -777,6 +779,9 @@ impl Picker {
         self.go(Page::Busy);
         self.worker = Some(std::thread::spawn(move || {
             let dir = checked_folder(&folder, &p).map_err(anyhow::Error::msg)?;
+            if picked && let Some(p) = crate::dat::check::explain(&dir.join("FINAL FANTASY XI")) {
+                anyhow::bail!(p.text());
+            }
             Ok(Finished::Inspected(inspect(&dir, &progress)?))
         }));
     }

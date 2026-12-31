@@ -2093,6 +2093,24 @@ impl Config {
         }
     }
 
+    /// Another folder in place of the one in use, whose files did not load: the server's own when this login has one,
+    /// else `game_dir`. Err: it can't be that server's, and nothing changed.
+    #[cfg(any(target_os = "android", test))]
+    pub fn replace_active_game_dir(&mut self, dir: PathBuf) -> Result<(), String> {
+        if self.login_game_dir.is_none() {
+            self.game_dir = dir;
+            return Ok(());
+        }
+        let server = self.server.clone();
+        let before = self.server_game_dir(&server).map(PathBuf::from);
+        self.set_server_game_dir(&server, Some(dir));
+        let entered = self.enter_server_game_dir();
+        if entered.is_err() {
+            self.set_server_game_dir(&server, before);
+        }
+        entered
+    }
+
     /// At login: the form's server's game folder (server_game_dirs, else `game_dir`) is the one ffxi_dir names from here
     /// on. Err: that folder has no game files left.
     pub fn enter_server_game_dir(&mut self) -> Result<(), String> {
@@ -3030,6 +3048,33 @@ mod tests {
         assert_eq!(c.ffxi_dir(), base.join("main").join("FINAL FANTASY XI"));
         c.forget_login("CATSEYE.example", Some("u"));
         assert!(c.server_game_dirs.is_empty());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A folder picked after a failed load replaces the one that failed: the server's own, or the main one.
+    #[test]
+    fn a_new_folder_replaces_the_one_in_use() {
+        let base = std::env::temp_dir().join(format!("vana-replacedir-{}", std::process::id()));
+        let game = |name: &str| {
+            let ffxi = base.join(name).join("FINAL FANTASY XI");
+            std::fs::create_dir_all(&ffxi).unwrap();
+            for f in ["VTABLE.DAT", "FTABLE.DAT", "FFXiMain.dll"] {
+                std::fs::write(ffxi.join(f), b"").unwrap();
+            }
+            base.join(name)
+        };
+        let (main, own, new) = (game("main"), game("own"), game("new"));
+        let mut c = Config { game_dir: main.clone(), server: "test.example".into(), ..Config::default() };
+        assert_eq!(c.replace_active_game_dir(new.clone()), Ok(()));
+        assert_eq!((c.active_game_dir(), &c.game_dir), (new.as_path(), &new));
+        c.game_dir = main.clone();
+        c.set_server_game_dir("test.example", Some(own.clone()));
+        c.enter_server_game_dir().unwrap();
+        assert!(c.replace_active_game_dir(base.join("none")).is_err());
+        assert_eq!((c.active_game_dir(), c.server_game_dir("test.example")), (own.as_path(), Some(own.as_path())));
+        assert_eq!(c.replace_active_game_dir(new.clone()), Ok(()));
+        assert_eq!((c.active_game_dir(), c.server_game_dir("test.example")), (new.as_path(), Some(new.as_path())));
+        assert_eq!(c.game_dir, main);
         let _ = std::fs::remove_dir_all(&base);
     }
 

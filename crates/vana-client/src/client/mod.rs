@@ -154,6 +154,7 @@ mod levelsync;
 mod linehist;
 mod linklist;
 mod linkshell;
+mod load_error;
 mod lua;
 mod macroedit;
 mod macros;
@@ -270,6 +271,7 @@ impl Task {
             Task::SubAreaLoaded(..) => "sub-area loaded",
             Task::CharacterLoaded(..) => "model loaded",
             Task::GameUi(_) => "game ui",
+            Task::LoadProblem(..) => "load problem",
             Task::Flyover(_) => "flyover",
             Task::Nation(..) => "nation",
             Task::Select(..) => "select",
@@ -444,6 +446,8 @@ enum Task {
     /// A model by its source key, prepared for the GPU on the loader thread.
     CharacterLoaded(String, Result<Model>),
     GameUi(Result<GameUiData>),
+    /// Why the game files in this folder did not load, for the error screen (none: not known).
+    LoadProblem(std::path::PathBuf, Option<crate::dat::check::Problem>),
     Flyover(Result<flyover::FlyoverData>),
     /// A nation step flyover (file 24 + nation) has loaded.
     Nation(usize, Result<flyover::FlyoverData>),
@@ -10240,6 +10244,8 @@ pub struct App {
     /// Title art, buttons and font from the game's lobby DATs; egui stand-ins until loaded.
     game_ui: Option<GameUi>,
     game_ui_state: LoadState,
+    /// Why, while `game_ui_state` is Failed (game_ui_failed).
+    load_problem: Option<crate::dat::check::Problem>,
     /// The modern UI layer (client/modern), made the first time it is switched on.
     modern: Option<modern::Modern>,
     /// Whether this frame's UI pass drew game UI (lobby art or the HUD).
@@ -10767,6 +10773,7 @@ impl App {
             game_ui: None,
             modern: None,
             game_ui_state: LoadState::Idle,
+            load_problem: None,
             ui_drawn: false,
             screen_fx: None,
             screen_fx_world: None,
@@ -11832,6 +11839,7 @@ impl App {
         if !matches!(
             task,
             Task::GameUi(_)
+                | Task::LoadProblem(..)
                 | Task::Flyover(_)
                 | Task::Nation(..)
                 | Task::Select(..)
@@ -11896,7 +11904,16 @@ impl App {
                             self.load_flyover();
                         }
                     }
-                    Err(e) => log::warn!("game data: {e:#}"),
+                    // What waited for these files has failed with them, or the title stays black for good.
+                    Err(e) => {
+                        log::warn!("game data: {e:#}");
+                        if self.game_ui_state == LoadState::Loading && self.game_ui.is_none() {
+                            self.game_ui_failed();
+                        }
+                        if self.flyover_state == LoadState::Loading && self.flyover.is_none() {
+                            self.flyover_state = LoadState::Failed;
+                        }
+                    }
                 }
             }
             Task::Ship(res) => match (res, &mut self.phase) {
@@ -11988,7 +12005,12 @@ impl App {
             }
             Task::GameUi(Err(e)) => {
                 log::warn!("lobby UI: {e:#}");
-                self.game_ui_state = LoadState::Failed;
+                self.game_ui_failed();
+            }
+            Task::LoadProblem(dir, problem) => {
+                if dir == self.cfg.ffxi_dir() {
+                    self.load_problem = problem;
+                }
             }
             Task::TwoFa(r) => {
                 if matches!(r, Ok(Reply::TotpRemoved)) {
@@ -17970,8 +17992,15 @@ impl App {
             match editor.ui(ctx) {
                 game_data::Action::Close => self.game_data = None,
                 game_data::Action::Apply(dir) => {
+                    let replaces = editor.replaces_active;
                     self.game_data = None;
-                    self.android_use_game_dir(dir);
+                    if !replaces {
+                        self.android_use_game_dir(dir);
+                    } else if let Err(e) = self.android_replace_game_dir(dir) {
+                        let mut editor = game_data::Editor::after_error(self.cfg.active_game_dir().to_path_buf());
+                        editor.refuse(e);
+                        self.game_data = Some(editor);
+                    }
                 }
                 game_data::Action::None => {}
             }
@@ -17996,22 +18025,16 @@ impl App {
                     self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
                     return;
                 }
-                // With Modern on, in the theme's frame and colours.
+                // With Modern on, in the theme's frame and colours. Android's Game data window can fix it from here.
                 let m = self.modern.as_ref().filter(|_| self.cfg.modern_ui);
-                let shown = egui::Area::new(egui::Id::unique("error"))
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                    .show(ctx, |ui| {
-                        egui::Frame::new().inner_margin(if m.is_some() { 24.0 } else { 0.0 }).show(ui, |ui| {
-                            let text = format!("The game data could not be loaded.\n{status}");
-                            match m {
-                                Some(m) => ui.label(egui::RichText::new(text).color(m.plain_colour("text"))),
-                                None => ui.label(text),
-                            };
-                        });
-                    });
-                if let Some(m) = m {
-                    m.plain_backdrop(ctx);
-                    m.plain_frame(ctx, shown.response.rect);
+                let android = cfg!(target_os = "android");
+                let _open = load_error::show(ctx, m, self.load_problem, &status, android);
+                #[cfg(target_os = "android")]
+                {
+                    self.ui_drawn = true;
+                    if _open {
+                        self.game_data = Some(game_data::Editor::after_error(self.cfg.active_game_dir().to_path_buf()));
+                    }
                 }
             }
             return;
@@ -20471,7 +20494,7 @@ impl App {
                     return;
                 }
                 log::warn!("lobby UI: {e:#}");
-                self.game_ui_state = LoadState::Failed;
+                self.game_ui_failed();
                 return;
             }
         };
@@ -20488,6 +20511,21 @@ impl App {
                 .map_err(anyhow::Error::from)
                 .and_then(|b| GameUiData::load_with(&index, &b, quality));
             let _ = tx.send(Task::GameUi(data));
+        });
+    }
+
+    /// The game UI can't load: the error screen shows. A worker finds the reason, once for each failure.
+    fn game_ui_failed(&mut self) {
+        self.game_ui_state = LoadState::Failed;
+        self.load_problem = None;
+        #[cfg(target_os = "android")]
+        if !crate::android_fs::has_all_files_access() {
+            return;
+        }
+        let (dir, tx) = (self.cfg.ffxi_dir(), self.tasks_tx.clone());
+        std::thread::spawn(move || {
+            let problem = crate::dat::check::explain(&dir);
+            let _ = tx.send(Task::LoadProblem(dir, problem));
         });
     }
 

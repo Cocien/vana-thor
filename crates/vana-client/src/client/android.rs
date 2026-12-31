@@ -334,6 +334,17 @@ impl App {
         self.gamepad.reload_retail(self.cfg.game_dir.clone());
     }
 
+    /// The error screen's Game data window: its folder replaces the one that did not load. Err: it can't.
+    pub(super) fn android_replace_game_dir(&mut self, dir: std::path::PathBuf) -> Result<(), String> {
+        if self.cfg.login_game_dir.is_none() {
+            self.android_use_game_dir(dir);
+            return Ok(());
+        }
+        self.cfg.replace_active_game_dir(dir)?;
+        self.android_reload_profile();
+        Ok(())
+    }
+
     pub(super) fn android_reload_profile(&mut self) {
         // The index worker reads enabled overlays from disk. Publish that selection before starting it.
         if let Err(e) = self.cfg.save() {

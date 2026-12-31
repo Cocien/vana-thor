@@ -86,6 +86,44 @@ pub(crate) fn has_index(root: &Path) -> bool {
     root.join(MANIFEST).is_file()
 }
 
+/// The folder of the shared library that `game` would be the game folder of, by its layout: a base, then a profile.
+fn owners(game: &Path) -> impl Iterator<Item = &Path> {
+    let base = game.parent().filter(|_| game.ends_with("FINAL FANTASY XI"));
+    base.into_iter().chain(game.ancestors().nth(2).filter(|_| game.ends_with(GAME)))
+}
+
+/// `root` holds an index of any version.
+fn any_index(root: &Path) -> bool {
+    fs::read_dir(root).into_iter().flatten().flatten().any(|e| {
+        let name = e.file_name();
+        name.to_str().is_some_and(|n| n.starts_with(".vana-rom-v") && n.ends_with(".json"))
+    })
+}
+
+/// `game` was a base or a profile of a shared library, by the files left in it, and is not in a library now.
+pub(super) fn moved(game: &Path) -> bool {
+    !owners(game).any(|r| is_base(r) || is_profile(r))
+        && owners(game).any(|r| r.join(INDEXED_BASE).is_file() || any_index(r))
+}
+
+/// The library folder that owns `game` has an index this version does not know: another version's file alone, or
+/// JSON of another shape. For a folder that did not load.
+pub(super) fn newer_index(game: &Path) -> bool {
+    owners(game).filter(|r| is_base(r) || is_profile(r)).any(|root| {
+        let index = root.join(MANIFEST);
+        if !index.exists() {
+            return any_index(root);
+        }
+        if !index.metadata().is_ok_and(|m| m.len() <= 32 << 20) {
+            return false;
+        }
+        fs::read(index).is_ok_and(|b| {
+            serde_json::from_slice::<serde::de::IgnoredAny>(&b).is_ok()
+                && serde_json::from_slice::<BTreeMap<u32, String>>(&b).is_err()
+        })
+    })
+}
+
 fn key(rom: u8, packed: u16) -> u32 {
     (u32::from(rom) << 16) | u32::from(packed)
 }

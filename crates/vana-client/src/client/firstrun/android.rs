@@ -1,7 +1,9 @@
 //! The first-start window on Android: All files access first, then download and install Square Enix's client
 //! (with automatic cleanup) or pick an existing install on the device.
 
-use super::{Action, Stage, closing_note, existing, install_complete, install_incomplete_detail, needs_recovery, set};
+use super::{
+    Action, Stage, closing_note, existing, install_complete, install_incomplete_detail, needs_recovery, set, usable,
+};
 use crate::install::Progress;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -151,7 +153,7 @@ impl FirstRun {
         }
         let typed = PathBuf::from(self.path_input.trim());
         let pick = if typed.as_os_str().is_empty() { self.game_dir.clone() } else { typed };
-        match existing(&pick) {
+        match usable(&pick) {
             Ok(game_dir) => {
                 log::info!("using game files in {}", game_dir.display());
                 crate::android_fs::mark_setup_done(&game_dir);
@@ -335,7 +337,7 @@ impl FirstRun {
                 if !crate::android_fs::has_all_files_access() {
                     self.note = "Turn on All files access (step 1) to use this folder.".into();
                 } else {
-                    match existing(dir) {
+                    match usable(dir) {
                         Ok(game_dir) => {
                             log::info!("picked game files in {}", game_dir.display());
                             self.path_input = game_dir.display().to_string();
@@ -477,7 +479,7 @@ impl FirstRun {
             self.note = "Install is still incomplete (see details above).".into();
             return;
         }
-        match existing(&parent) {
+        match usable(&parent) {
             Ok(game_dir) => {
                 log::info!("recovery: install at {} is complete", game_dir.display());
                 crate::android_fs::mark_setup_done(&game_dir);

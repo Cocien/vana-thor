@@ -4,6 +4,7 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 
+pub mod check;
 pub(crate) mod library;
 
 /// The updater's copy of FFXiMain.dll under a game folder: ours, where retail, Windower and Ashita never load code from.
@@ -182,10 +183,7 @@ impl DatIndex {
         if rom == 0 {
             return None;
         }
-        let stock = self.library.path(rom, packed).unwrap_or_else(|| {
-            let rom_dir = if rom == 1 { "ROM".to_string() } else { format!("ROM{rom}") };
-            self.root.join(rom_dir).join((packed >> 7).to_string()).join(format!("{}.DAT", packed & 0x7F))
-        });
+        let stock = self.library.path(rom, packed).unwrap_or_else(|| loose_path(&self.root, rom, packed));
         match &self.overlays {
             Some(o) if o.has(id) => Some(o.resolve(id, &stock).unwrap_or(stock)),
             _ => Some(stock),
@@ -196,6 +194,12 @@ impl DatIndex {
         let path = self.path(id).with_context(|| format!("file id {id} is not in the index"))?;
         std::fs::read(&path).with_context(|| format!("reading {}", path.display()))
     }
+}
+
+/// Where a table entry's file is in a game folder that keeps its own ROM files.
+fn loose_path(root: &Path, rom: u8, packed: u16) -> PathBuf {
+    let rom_dir = if rom == 1 { "ROM".to_string() } else { format!("ROM{rom}") };
+    root.join(rom_dir).join((packed >> 7).to_string()).join(format!("{}.DAT", packed & 0x7F))
 }
 
 /// The file tables under `root` (an install, or a pack laid out as one): per file id (rom, dir << 7 | file), rom 0

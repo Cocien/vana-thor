@@ -261,7 +261,7 @@ pub fn existing(picked: &Path) -> Result<PathBuf> {
     let found = candidates.into_iter().flatten().find(|g| g.join("FINAL FANTASY XI").join("VTABLE.DAT").is_file());
     let Some(game_dir) = found else {
         anyhow::bail!(
-            "No game files in {}: pick the FINAL FANTASY XI folder (the one with VTABLE.DAT) or a folder above it.",
+            "No game files in {}. Choose the FINAL FANTASY XI folder or a folder above it.",
             picked.display()
         );
     };
@@ -274,6 +274,16 @@ pub fn existing(picked: &Path) -> Result<PathBuf> {
             "The install in {} did not finish: choose Download and install with that folder to resume it.",
             game_dir.display()
         );
+    }
+    Ok(game_dir)
+}
+
+/// [`existing`] for a folder the player picked: one whose game files can't load is refused with the reason. It reads
+/// the file tables and the library's index, so not for every frame.
+pub(super) fn usable(picked: &Path) -> Result<PathBuf> {
+    let game_dir = existing(picked)?;
+    if let Some(p) = crate::dat::check::explain(&game_dir.join("FINAL FANTASY XI")) {
+        anyhow::bail!(p.text());
     }
     Ok(game_dir)
 }
@@ -414,7 +424,7 @@ impl FirstRun {
             self.note.clear();
             match what {
                 Pick::Install => self.game_dir = dir,
-                Pick::Existing => match existing(&dir) {
+                Pick::Existing => match usable(&dir) {
                     Ok(game_dir) => {
                         self.game_dir = game_dir;
                         self.found = true;
@@ -1213,7 +1223,13 @@ mod tests {
 }
 
 /// A button: the theme's with Modern on, else egui's at `size`.
-fn button(ui: &mut egui::Ui, m: Option<&super::modern::Modern>, label: &str, size: f32, enabled: bool) -> bool {
+pub(super) fn button(
+    ui: &mut egui::Ui,
+    m: Option<&super::modern::Modern>,
+    label: &str,
+    size: f32,
+    enabled: bool,
+) -> bool {
     match m {
         Some(m) => m.plain_button(ui, label, enabled),
         None => ui.add_enabled(enabled, egui::Button::new(egui::RichText::new(label).size(size))).clicked(),

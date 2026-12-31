@@ -1,6 +1,6 @@
 //! Android: where the game files are read from, changed from the title's Config list (Game data).
 
-use super::firstrun::existing;
+use super::firstrun::{existing, usable};
 use super::folder_pick;
 use std::path::PathBuf;
 
@@ -34,11 +34,31 @@ pub struct Editor {
     /// Set while the in-app folder list is open.
     browser_at: Option<PathBuf>,
     note: String,
+    /// Opened from the error screen: the folder replaces the one in use, which can be a server's own.
+    pub replaces_active: bool,
+    /// The controller starts on Browse.
+    focus: bool,
 }
 
 impl Editor {
     pub fn new(game_dir: PathBuf) -> Self {
-        Self { path_input: game_dir.display().to_string(), game_dir, browser_at: None, note: String::new() }
+        Self {
+            path_input: game_dir.display().to_string(),
+            game_dir,
+            browser_at: None,
+            note: String::new(),
+            replaces_active: false,
+            focus: true,
+        }
+    }
+
+    /// For the folder in use (Config::active_game_dir), whose files did not load.
+    pub fn after_error(active: PathBuf) -> Self {
+        Self { replaces_active: true, ..Self::new(active) }
+    }
+
+    pub fn refuse(&mut self, why: String) {
+        self.note = why;
     }
 
     pub fn ui(&mut self, ctx: &egui::Context) -> Action {
@@ -120,7 +140,11 @@ impl Editor {
                     ui.horizontal(|ui| {
                         let typed = PathBuf::from(self.path_input.trim());
                         let listing = self.browser_at.is_some();
-                        if ui.add_enabled(!listing, egui::Button::new("Browse…")).clicked() {
+                        let browse = ui.add_enabled(!listing, egui::Button::new("Browse…"));
+                        if std::mem::take(&mut self.focus) {
+                            browse.request_focus();
+                        }
+                        if browse.clicked() {
                             self.note.clear();
                             let hint = if typed.as_os_str().is_empty() { self.game_dir.clone() } else { typed.clone() };
                             self.browser_at = Some(folder_pick::start_dir(&hint));
@@ -132,7 +156,7 @@ impl Editor {
                             } else if !crate::android_fs::has_all_files_access() {
                                 self.note = "Turn on All files access above, then pick the folder again.".into();
                             } else {
-                                match existing(&typed) {
+                                match usable(&typed) {
                                     Ok(game_dir) => action = Action::Apply(game_dir),
                                     Err(e) => self.note = format!("{e:#}"),
                                 }
